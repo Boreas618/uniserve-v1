@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use platform::DeviceId;
+use platform::runtime::CopyOp;
 use service::lock;
 use storage::protocol::{Region, Span};
 use storage::{Key, Location};
@@ -60,20 +61,10 @@ impl LiveDeviceBuffer {
     }
 }
 
-/// One resolved linear device-to-device copy operation ready for `CopyEngine::submit_ops`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ResolvedLinearOp {
-    pub(crate) src_device: DeviceId,
-    pub(crate) src_ptr: u64,
-    pub(crate) dst_device: DeviceId,
-    pub(crate) dst_ptr: u64,
-    pub(crate) bytes: usize,
-}
-
-/// Resolved spans alongside keepalive handles that pin every source and destination backing
-/// storage until the asynchronous copy ticket completes.
+/// Resolved linear or native 2D strided [`CopyOp`]s alongside keepalive handles that pin every
+/// source and destination backing storage until the asynchronous copy ticket completes.
 pub(crate) struct ResolvedCopyPlan {
-    pub(crate) ops: Vec<ResolvedLinearOp>,
+    pub(crate) ops: Vec<CopyOp>,
     pub(crate) total_bytes: u64,
     _keepalives: Vec<Arc<dyn Any + Send + Sync>>,
 }
@@ -208,18 +199,23 @@ impl DeviceBufferRegistry {
                     return None;
                 }
                 if row_bytes > 0 {
-                    ops.push(ResolvedLinearOp {
-                        src_device: src.device,
-                        src_ptr: src.read_ptr().checked_add(span.source_offset)?,
-                        dst_device: dst.device,
-                        dst_ptr: dst.write_ptr().checked_add(span.destination_offset)?,
-                        bytes: row_bytes,
-                    });
+                    ops.push(CopyOp::linear(
+                        src.device,
+                        src.read_ptr().checked_add(span.source_offset)?,
+                        dst.device,
+                        dst.write_ptr().checked_add(span.destination_offset)?,
+                        row_bytes,
+                    ));
                     total_bytes = total_bytes.checked_add(span.bytes)?;
                 }
             } else {
-                let rows = span.rows;
-                let last_row = rows.checked_sub(1)?;
+                let rows = usize::try_from(span.rows).ok()?;
+                let src_pitch = usize::try_from(span.source_pitch).ok()?;
+                let dst_pitch = usize::try_from(span.destination_pitch).ok()?;
+                if rows > 1 && (src_pitch < row_bytes || dst_pitch < row_bytes) {
+                    return None;
+                }
+                let last_row = span.rows.checked_sub(1)?;
                 let src_span_bytes = last_row
                     .checked_mul(span.source_pitch)?
                     .checked_add(span.bytes)?;
@@ -232,22 +228,18 @@ impl DeviceBufferRegistry {
                     return None;
                 }
                 if row_bytes > 0 {
-                    for row in 0..rows {
-                        let s_off = span
-                            .source_offset
-                            .checked_add(row.checked_mul(span.source_pitch)?)?;
-                        let d_off = span
-                            .destination_offset
-                            .checked_add(row.checked_mul(span.destination_pitch)?)?;
-                        ops.push(ResolvedLinearOp {
-                            src_device: src.device,
-                            src_ptr: src.read_ptr().checked_add(s_off)?,
-                            dst_device: dst.device,
-                            dst_ptr: dst.write_ptr().checked_add(d_off)?,
-                            bytes: row_bytes,
-                        });
-                        total_bytes = total_bytes.checked_add(span.bytes)?;
-                    }
+                    let span_bytes = span.bytes.checked_mul(span.rows)?;
+                    ops.push(CopyOp::strided(
+                        src.device,
+                        src.read_ptr().checked_add(span.source_offset)?,
+                        dst.device,
+                        dst.write_ptr().checked_add(span.destination_offset)?,
+                        row_bytes,
+                        rows,
+                        src_pitch,
+                        dst_pitch,
+                    ));
+                    total_bytes = total_bytes.checked_add(span_bytes)?;
                 }
             }
         }
@@ -356,26 +348,83 @@ mod tests {
             destination_pitch: 512,
         };
 
+        let packed_pitched = Span {
+            source: Region::Tensor {
+                key: k_src,
+                at: Some(Location::Device { gpu: gpu0 }),
+            },
+            source_offset: 2048,
+            destination: Region::Tensor {
+                key: k_dst,
+                at: Some(Location::Device { gpu: gpu1 }),
+            },
+            destination_offset: 4096,
+            bytes: 128,
+            rows: 4,
+            source_pitch: 128,
+            destination_pitch: 128,
+        };
+
         let plan = reg
-            .resolve_spans(&[linear, pitched])
+            .resolve_spans(&[linear, pitched, packed_pitched])
             .expect("plan resolves");
-        assert_eq!(plan.ops.len(), 4);
-        assert_eq!(plan.total_bytes, 256 + 3 * 128);
+        // Native 2D pitched span emits 1 strided CopyOp (never unrolled per row), while a
+        // tightly-packed pitched span collapses automatically into 1 contiguous linear CopyOp.
+        assert_eq!(plan.ops.len(), 3);
+        assert_eq!(plan.total_bytes, 256 + 3 * 128 + 4 * 128);
         assert_eq!(
             plan.ops[0],
-            ResolvedLinearOp {
-                src_device: DeviceId(0),
-                src_ptr: 0x1000_0000 + 64,
-                dst_device: DeviceId(1),
+            CopyOp::linear(
+                DeviceId(0),
+                0x1000_0000 + 64,
+                DeviceId(1),
                 // Must write through `write_ptr` alias, never hardware-RO `ptr`.
-                dst_ptr: 0x3000_0000 + 128,
-                bytes: 256,
-            }
+                0x3000_0000 + 128,
+                256,
+            )
         );
-        assert_eq!(plan.ops[1].src_ptr, 0x1000_0000 + 512);
-        assert_eq!(plan.ops[1].dst_ptr, 0x3000_0000 + 1024);
-        assert_eq!(plan.ops[3].src_ptr, 0x1000_0000 + 512 + 2 * 256);
-        assert_eq!(plan.ops[3].dst_ptr, 0x3000_0000 + 1024 + 2 * 512);
+        assert_eq!(
+            plan.ops[1],
+            CopyOp::strided(
+                DeviceId(0),
+                0x1000_0000 + 512,
+                DeviceId(1),
+                0x3000_0000 + 1024,
+                128,
+                3,
+                256,
+                512,
+            )
+        );
+        assert_eq!(
+            plan.ops[2],
+            CopyOp::linear(
+                DeviceId(0),
+                0x1000_0000 + 2048,
+                DeviceId(1),
+                0x3000_0000 + 4096,
+                512,
+            )
+        );
+
+        // Overlapping pitch (`src_pitch < bytes`) forces clean `None` fallback.
+        let bad_pitch = Span {
+            source: Region::Tensor {
+                key: k_src,
+                at: Some(Location::Device { gpu: gpu0 }),
+            },
+            source_offset: 0,
+            destination: Region::Tensor {
+                key: k_dst,
+                at: Some(Location::Device { gpu: gpu1 }),
+            },
+            destination_offset: 0,
+            bytes: 128,
+            rows: 2,
+            source_pitch: 64,
+            destination_pitch: 128,
+        };
+        assert!(reg.resolve_spans(&[bad_pitch]).is_none());
 
         // Out-of-bounds span or unregistered source forces clean `None` fallback.
         let oob = Span {

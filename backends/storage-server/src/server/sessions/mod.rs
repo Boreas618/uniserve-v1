@@ -309,6 +309,9 @@ pub(crate) struct Sessions {
     /// The deployments' peer secrets, which the server's admission checks, and which every
     /// helper that talks to another host proves there ([`super::peers`]).
     secrets: Secrets,
+    /// Bounded cache of verified 1-block handoff copy templates avoiding repeated full
+    /// `Manifest::compute` solves across concurrent imports of the same layout pair.
+    import_templates: arena::TemplateCache,
 }
 
 /// One rank's part of a host region: the storage that holds it, its bytes
@@ -646,6 +649,7 @@ impl Sessions {
             transfer_deadline: settings.transfer_deadline(),
             transports: settings.handoff_transports.clone(),
             secrets: Secrets::default(),
+            import_templates: arena::TemplateCache::new(),
         })
     }
 

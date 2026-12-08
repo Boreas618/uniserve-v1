@@ -60,6 +60,122 @@ pub(crate) struct ReclaimWatch {
     local_copy_thread: Option<JoinHandle<()>>,
 }
 
+/// Maximum in-flight asynchronous `LocalCopy` tickets pipelined between the submitter and
+/// completion-waiter stages of `head-local-copy`.
+const MAX_INFLIGHT_LOCAL_COPIES: usize = 32;
+
+/// One submitted in-process `LocalCopy` waiting for its asynchronous [`CopyTicket`] to complete
+/// while keeping every source/destination buffer mapping pinned via `_plan`.
+struct InFlightLocalCopy {
+    number: u64,
+    ticket: platform::runtime::CopyTicket,
+    _plan: crate::storage::pool::local_copy::ResolvedCopyPlan,
+    ops: usize,
+    bytes: u64,
+    started: Instant,
+}
+
+enum LocalCopySubmission {
+    InFlight(InFlightLocalCopy),
+    Immediate { ok: bool, fallback: bool },
+}
+
+/// Resolves `spans` against `registry` and asynchronously submits them to `runtime.copy_engine()`
+/// at `CopyPriority::Critical`, returning an [`InFlightLocalCopy`] whose `_plan` pins every source
+/// and destination mapping until completion.
+fn submit_local_copy_with(
+    number: u64,
+    runtime: Option<&dyn platform::runtime::DeviceRuntime>,
+    registry: &crate::storage::pool::local_copy::DeviceBufferRegistry,
+    spans: &[storage::protocol::Span],
+) -> LocalCopySubmission {
+    let Some(runtime) = runtime else {
+        return LocalCopySubmission::Immediate {
+            ok: false,
+            fallback: true,
+        };
+    };
+    let Some(plan) = registry.resolve_spans(spans) else {
+        return LocalCopySubmission::Immediate {
+            ok: false,
+            fallback: true,
+        };
+    };
+    let ops = plan.ops.len();
+    let bytes = plan.total_bytes;
+    let started = Instant::now();
+    // SAFETY: `plan` pins every source and destination backing storage keepalive inside the
+    // returned `InFlightLocalCopy` until `ticket.wait()` finishes, and `resolve_spans` verified
+    // exact byte bounds.
+    match unsafe {
+        runtime
+            .copy_engine()
+            .submit_ops(&plan.ops, platform::runtime::CopyPriority::Critical)
+    } {
+        Ok(ticket) => LocalCopySubmission::InFlight(InFlightLocalCopy {
+            number,
+            ticket,
+            _plan: plan,
+            ops,
+            bytes,
+            started,
+        }),
+        Err(error) => {
+            drop(plan);
+            tracing::warn!(
+                number,
+                %error,
+                ops,
+                bytes,
+                "in-process LocalCopy submission failed on CopyEngine"
+            );
+            LocalCopySubmission::Immediate {
+                ok: false,
+                fallback: false,
+            }
+        }
+    }
+}
+
+/// Waits for `entry.ticket` to finish on the device copy stream, drops its buffer keepalives, and
+/// emits the completion log.
+fn finish_local_copy(entry: InFlightLocalCopy) -> (bool, bool) {
+    let InFlightLocalCopy {
+        number,
+        ticket,
+        _plan: plan,
+        ops,
+        bytes,
+        started,
+    } = entry;
+    let result = ticket.wait();
+    drop(plan);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+    match result {
+        Ok(()) => {
+            tracing::info!(
+                number,
+                ops,
+                bytes,
+                elapsed_ms,
+                "completed in-process LocalCopy via CopyEngine"
+            );
+            (true, false)
+        }
+        Err(error) => {
+            tracing::warn!(
+                number,
+                %error,
+                ops,
+                bytes,
+                elapsed_ms,
+                "in-process LocalCopy failed on CopyEngine"
+            );
+            (false, false)
+        }
+    }
+}
+
 /// Resolves `spans` against `registry` and executes them through `runtime.copy_engine()` at
 /// `CopyPriority::Critical`.
 ///
@@ -73,58 +189,80 @@ pub(crate) fn execute_local_copy_with(
     registry: &crate::storage::pool::local_copy::DeviceBufferRegistry,
     spans: &[storage::protocol::Span],
 ) -> (bool, bool) {
-    let Some(runtime) = runtime else {
-        return (false, true);
-    };
-    let Some(plan) = registry.resolve_spans(spans) else {
-        return (false, true);
-    };
-    let ops: Vec<platform::runtime::CopyOp> = plan
-        .ops
-        .iter()
-        .map(|op| platform::runtime::CopyOp {
-            src_device: op.src_device,
-            src_ptr: op.src_ptr,
-            dst_device: op.dst_device,
-            dst_ptr: op.dst_ptr,
-            bytes: op.bytes,
-        })
-        .collect();
-    let total_bytes = plan.total_bytes;
-    // SAFETY: `plan` pins every source and destination backing storage keepalive across both
-    // `submit_ops` and `ticket.wait()`, and `resolve_spans` verified exact byte bounds.
-    let result = unsafe {
-        runtime
-            .copy_engine()
-            .submit_ops(&ops, platform::runtime::CopyPriority::Critical)
+    match submit_local_copy_with(0, runtime, registry, spans) {
+        LocalCopySubmission::InFlight(entry) => finish_local_copy(entry),
+        LocalCopySubmission::Immediate { ok, fallback } => (ok, fallback),
     }
-    .and_then(platform::runtime::CopyTicket::wait);
-    drop(plan);
-    match result {
-        Ok(()) => {
-            tracing::debug!(
-                ops = ops.len(),
-                bytes = total_bytes,
-                "completed in-process LocalCopy via CopyEngine"
-            );
-            (true, false)
+}
+
+/// Runs the two-stage asynchronous `LocalCopy` pipeline: the calling thread continuously submits
+/// arriving `Event::LocalCopy` requests onto `CopyEngine` without waiting on prior GPU events,
+/// while a scoped completion thread blocks on each `CopyTicket` in FIFO stream order, releases its
+/// buffer keepalives, and reports completion via `on_done`.
+fn run_local_copy_pipeline<R, F>(
+    rx: crossbeam_channel::Receiver<(u64, Vec<storage::protocol::Span>)>,
+    mut runtime: R,
+    registry: &crate::storage::pool::local_copy::DeviceBufferRegistry,
+    on_done: F,
+) where
+    R: FnMut() -> Option<Arc<dyn platform::runtime::DeviceRuntime>>,
+    F: Fn(u64, bool, bool) + Sync,
+{
+    let (wait_tx, wait_rx) =
+        crossbeam_channel::bounded::<InFlightLocalCopy>(MAX_INFLIGHT_LOCAL_COPIES);
+    let wait_ctx = crate::process::control::host::SlotContext::current();
+    let on_done_ref = &on_done;
+
+    std::thread::scope(|scope| {
+        let waiter = std::thread::Builder::new()
+            .name("head-local-copy-wait".into())
+            .spawn_scoped(scope, move || {
+                let _ctx = wait_ctx.enter();
+                for entry in wait_rx {
+                    let number = entry.number;
+                    let (ok, fallback) = finish_local_copy(entry);
+                    on_done_ref(number, ok, fallback);
+                }
+            });
+
+        match waiter {
+            Ok(_) => {
+                for (number, spans) in rx {
+                    let rt = runtime();
+                    match submit_local_copy_with(number, rt.as_deref(), registry, &spans) {
+                        LocalCopySubmission::InFlight(entry) => {
+                            if wait_tx.send(entry).is_err() {
+                                break;
+                            }
+                        }
+                        LocalCopySubmission::Immediate { ok, fallback } => {
+                            on_done_ref(number, ok, fallback);
+                        }
+                    }
+                }
+                drop(wait_tx);
+            }
+            Err(error) => {
+                drop(wait_tx);
+                tracing::warn!(
+                    %error,
+                    "failed to spawn head-local-copy-wait thread; running LocalCopy synchronously"
+                );
+                for (number, spans) in rx {
+                    let rt = runtime();
+                    let (ok, fallback) = execute_local_copy_with(rt.as_deref(), registry, &spans);
+                    on_done_ref(number, ok, fallback);
+                }
+            }
         }
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                ops = ops.len(),
-                bytes = total_bytes,
-                "in-process LocalCopy failed on CopyEngine"
-            );
-            (false, false)
-        }
-    }
+    });
 }
 
 impl ReclaimWatch {
     /// Starts watching `head` for unsolicited reclaim and same-PID `LocalCopy` events, invoking
-    /// `deliver` on each reclaim signal and executing `Event::LocalCopy` on a dedicated copy
-    /// worker thread so reclaim polling never blocks on P2P transfers.
+    /// `deliver` on each reclaim signal and executing `Event::LocalCopy` on a dedicated pipelined
+    /// copy worker so reclaim polling never blocks on P2P transfers and concurrent imports overlap
+    /// without host-side head-of-line stalls.
     pub(crate) fn start(
         head: &Arc<Mutex<StorageClient>>,
         deliver: impl Fn(ReclaimSignal) + Send + 'static,
@@ -143,25 +281,24 @@ impl ReclaimWatch {
             .name("head-local-copy".into())
             .spawn(move || {
                 let _ctx = copy_ctx.enter();
-                for (number, spans) in local_copy_rx {
-                    let runtime = crate::process::control::host::current_runtime();
-                    let (ok, fallback) = execute_local_copy_with(
-                        runtime.as_deref(),
-                        crate::storage::pool::local_copy::host_buffers(),
-                        &spans,
-                    );
-                    if let Some(head) = copy_weak.upgrade()
-                        && let Err(error) = lock(&head).local_copy_done(number, ok, fallback)
-                    {
-                        tracing::warn!(
-                            number,
-                            ok,
-                            fallback,
-                            %error,
-                            "reporting LocalCopyDone to Storage Server failed"
-                        );
-                    }
-                }
+                run_local_copy_pipeline(
+                    local_copy_rx,
+                    crate::process::control::host::current_runtime,
+                    crate::storage::pool::local_copy::host_buffers(),
+                    move |number, ok, fallback| {
+                        if let Some(head) = copy_weak.upgrade()
+                            && let Err(error) = lock(&head).local_copy_done(number, ok, fallback)
+                        {
+                            tracing::warn!(
+                                number,
+                                ok,
+                                fallback,
+                                %error,
+                                "reporting LocalCopyDone to Storage Server failed"
+                            );
+                        }
+                    },
+                );
             })
             .context("spawning head local-copy executor thread")?;
 
@@ -2880,13 +3017,7 @@ mod tests {
             rt.recorded_copy_ops(),
             vec![(
                 CopyPriority::Critical,
-                CopyOp {
-                    src_device: DeviceId(0),
-                    src_ptr: 0x1000_0100,
-                    dst_device: DeviceId(1),
-                    dst_ptr: 0x3000_0200,
-                    bytes: 1024,
-                }
+                CopyOp::linear(DeviceId(0), 0x1000_0100, DeviceId(1), 0x3000_0200, 1024)
             )]
         );
 
@@ -2918,5 +3049,157 @@ mod tests {
             (false, true)
         );
         assert_eq!(rt.recorded_copy_ops().len(), 1);
+    }
+
+    #[test]
+    fn local_copy_pipeline_overlaps_submissions_without_blocking_on_prior_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        use crate::storage::pool::local_copy::{DeviceBufferRegistry, LiveDeviceBuffer};
+        use platform::DeviceId;
+        use platform::runtime::{DeviceKind, DeviceRuntime, MockRuntime, RuntimeConfig};
+        use storage::protocol::{Region, Span};
+        use storage::{Key, Location};
+
+        let rt = Arc::new(
+            MockRuntime::open(
+                DeviceKind::Cpu,
+                &RuntimeConfig {
+                    devices: vec![DeviceId(0), DeviceId(1)],
+                    slab_bytes: None,
+                    preallocate_bytes: Vec::new(),
+                },
+            )
+            .expect("open MockRuntime"),
+        );
+        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+
+        let registry = Arc::new(DeviceBufferRegistry::new());
+        let gpu0 = [0x11u8; 16];
+        let gpu1 = [0x22u8; 16];
+        let k_src = Key([0x10u8; 32]);
+        let k_dst = Key([0x20u8; 32]);
+        let _s = registry.register(
+            k_src,
+            LiveDeviceBuffer::new(DeviceId(0), gpu0, 0x1000_0000, None, 16384, Arc::new(())),
+        );
+        let _d = registry.register(
+            k_dst,
+            LiveDeviceBuffer::new(
+                DeviceId(1),
+                gpu1,
+                0x2000_0000,
+                Some(0x3000_0000),
+                16384,
+                Arc::new(()),
+            ),
+        );
+
+        let make_span = |idx: u64| Span {
+            source: Region::Tensor {
+                key: k_src,
+                at: Some(Location::Device { gpu: gpu0 }),
+            },
+            source_offset: idx * 512,
+            destination: Region::Tensor {
+                key: k_dst,
+                at: Some(Location::Device { gpu: gpu1 }),
+            },
+            destination_offset: idx * 512,
+            bytes: 128,
+            rows: 2,
+            source_pitch: 256,
+            destination_pitch: 256,
+        };
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for n in 1..=6u64 {
+            tx.send((n, vec![make_span(n)])).expect("send local copy");
+        }
+        // Include a non-local fallback item interleaved in the stream.
+        tx.send((
+            7,
+            vec![Span {
+                source: Region::Tensor {
+                    key: Key([0xFFu8; 32]),
+                    at: Some(Location::Device { gpu: gpu0 }),
+                },
+                source_offset: 0,
+                destination: Region::Tensor {
+                    key: k_dst,
+                    at: Some(Location::Device { gpu: gpu1 }),
+                },
+                destination_offset: 0,
+                bytes: 64,
+                rows: 0,
+                source_pitch: 0,
+                destination_pitch: 0,
+            }],
+        ))
+        .expect("send fallback item");
+        drop(tx);
+
+        // Hold completion #1 in `on_done` until the submitter has already submitted all 6 GPU items.
+        // A serial submit-then-wait loop would deadlock here; the pipelined submitter advances
+        // through #2..#6 immediately and notifies the condvar.
+        let submitted = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let submitted_for_rt = Arc::clone(&submitted);
+        let submitted_for_done = Arc::clone(&submitted);
+        let seen_done = Arc::new(Mutex::new(Vec::new()));
+        let seen_done_for_cb = Arc::clone(&seen_done);
+        let first_blocked = Arc::new(AtomicUsize::new(0));
+        let first_blocked_for_cb = Arc::clone(&first_blocked);
+
+        run_local_copy_pipeline(
+            rx,
+            move || {
+                let (lock_cnt, cv) = &*submitted_for_rt;
+                let mut count = lock_cnt.lock().expect("lock");
+                *count += 1;
+                cv.notify_all();
+                Some(Arc::clone(&rt_dyn))
+            },
+            &registry,
+            move |number, ok, fallback| {
+                if number == 1 {
+                    let (lock_cnt, cv) = &*submitted_for_done;
+                    let count = lock_cnt.lock().expect("lock");
+                    let (guard, timed_out) = cv
+                        .wait_timeout_while(count, Duration::from_secs(2), |c| *c < 6)
+                        .expect("wait");
+                    assert!(
+                        !timed_out.timed_out(),
+                        "submitter stalled behind completion #1 (submitted={})",
+                        *guard
+                    );
+                    first_blocked_for_cb.store(*guard, Ordering::Release);
+                    drop(guard);
+                }
+                seen_done_for_cb
+                    .lock()
+                    .expect("lock")
+                    .push((number, ok, fallback));
+            },
+        );
+
+        assert!(first_blocked.load(Ordering::Acquire) >= 6);
+        let mut results = seen_done.lock().expect("lock").clone();
+        results.sort_by_key(|&(n, _, _)| n);
+        assert_eq!(
+            results,
+            vec![
+                (1, true, false),
+                (2, true, false),
+                (3, true, false),
+                (4, true, false),
+                (5, true, false),
+                (6, true, false),
+                (7, false, true),
+            ]
+        );
+        // Every 2D strided span stayed a single native 2D CopyOp (6 ops, not 12 unrolled rows).
+        assert_eq!(rt.copy_engine().stats().ops_submitted, 6);
+        assert_eq!(rt.copy_engine().stats().strided_ops_submitted, 6);
     }
 }

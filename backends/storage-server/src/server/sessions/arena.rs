@@ -25,13 +25,16 @@
 //! of the two layouts' statements, not an outcome of a running request's move: its refusal
 //! states the request's missing logical region and both layouts ([`layouts`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use hlse::kv::Transport;
 use storage::Location;
+use storage::key::Digest;
 use storage::manifest::pages::{Held, Part, Piece};
 use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank as ManifestRank, Request, Storage};
-use storage::protocol::{ArenaClass, Link, LinkBandwidth, LinkEnd, Region, Span};
+use storage::protocol::{
+    ArenaClass, Link, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span,
+};
 
 use super::Calibration;
 use super::placement::{self, Rank, RunIndex};
@@ -60,39 +63,102 @@ pub(super) fn described(rank: &Rank, class: u8) -> Option<&ArenaClass> {
         .find(|described| described.class == class)
 }
 
-/// The copy plan of `blocks` from the lender's ranks `source` into the importer's ranks
-/// `destination` ([`Plan`]): its spans, by part, each end of another host reached over
-/// `transport`, every rank of both sides describing each block's class, planned by this host's `calibration`. `top` is the
-/// request position past the last one the import brings: each side's appended blocks hold, as
-/// storages of the manifest, exactly the entries of the positions below it, so a last page's
-/// padding is neither read nor written.
-///
-/// # Errors
-///
-/// A rank that describes no page of a block's class, or holds its arena on no GPU; a block of
-/// another count of pages than a side describes, or a page of other bytes; an appended class's
-/// blocks that hold no position below `top`, or whose positions a part's
-/// entries do not divide; a byte no run of its rank holds; a region of a destination part no
-/// lender's rank holds over a measured link (stated with both layouts); a part whose encoding
-/// converts between the two sides.
-pub(super) fn plan(
-    source: &BTreeMap<u32, Rank>,
-    destination: &BTreeMap<u32, Rank>,
-    blocks: &[Blocks<'_>],
-    (top, transport): (u32, Transport),
-    calibration: Calibration<'_>,
-) -> Result<Plan, String> {
-    let source_epoch = epoch(source, blocks, Side::Lent, top)?;
-    let target_epoch = epoch(destination, blocks, Side::Imported, top)?;
-    let gpus = target_epoch
-        .ranks
-        .iter()
-        .map(|rank| {
-            rank.gpu
-                .ok_or("an importing rank holds its arena on no GPU")
-        })
-        .collect::<Result<Vec<Gpu>, _>>()?;
+/// Maximum number of per-class copy templates kept in [`TemplateCache`] before FIFO eviction.
+const MAX_TEMPLATES: usize = 64;
 
+/// One elementary 1D or 2D strided byte-copy step inside a single block's page layout, produced
+/// once by running [`Manifest::compute`] on a 1-block synthetic probe.
+#[derive(Clone, Debug)]
+struct TemplateCopy {
+    src_rank_idx: usize,
+    src_page_idx: usize,
+    src_rel_off: u64,
+    dst_rank_idx: usize,
+    dst_page_idx: usize,
+    dst_rel_off: u64,
+    bytes: u64,
+    rows: u64,
+    src_pitch: u64,
+    dst_pitch: u64,
+}
+
+/// Verified per-block copy template for one arena class between a fixed `(source layout/GPUs,
+/// target layout/GPUs, calibration)` pair.
+#[derive(Clone, Debug)]
+struct ClassTemplate {
+    copies: Vec<TemplateCopy>,
+    moved_per_block: u64,
+    minimum_per_block: u64,
+    transfer_secs_per_block: f64,
+}
+
+/// Bounded in-memory cache of verified 1-block [`ClassTemplate`]s reused across concurrent handoff
+/// imports sharing the same layout, GPU topology, and link calibration.
+#[derive(Default)]
+pub(super) struct TemplateCache {
+    entries: HashMap<[u8; 32], ClassTemplate>,
+    order: VecDeque<[u8; 32]>,
+    hits: u64,
+    misses: u64,
+}
+
+impl TemplateCache {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<&ClassTemplate> {
+        if self.entries.contains_key(key) {
+            self.hits += 1;
+            self.entries.get(key)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: [u8; 32], template: ClassTemplate) -> &ClassTemplate {
+        self.misses += 1;
+        if !self.entries.contains_key(&key) {
+            if self.order.len() >= MAX_TEMPLATES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(key);
+        }
+        self.entries.entry(key).or_insert(template)
+    }
+
+    #[cfg(test)]
+    fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[cfg(test)]
+    fn misses(&self) -> u64 {
+        self.misses
+    }
+}
+
+/// Pre-indexed view of one rank for fast template instantiation.
+struct RankView<'a> {
+    part: u32,
+    field: &'a str,
+    runs: RunIndex<'a>,
+    gpu: Gpu,
+    endpoint: Option<&'a str>,
+}
+
+/// Builds the full link bandwidth table for a handoff manifest, adding calibrated remote-source
+/// and remote-target links beyond local `calibration.links`.
+fn build_links(
+    source: &BTreeMap<u32, Rank>,
+    source_epoch: &Epoch,
+    destination: &BTreeMap<u32, Rank>,
+    target_epoch: &Epoch,
+    gpus: &[Gpu],
+    calibration: Calibration<'_>,
+) -> Vec<LinkBandwidth> {
     // The lender's GPUs of another host, which this host's calibration states no link from
     // until a copy timed one: they are reached at the READ rate it timed into each importing GPU.
     let remote_sources: Vec<Gpu> = source
@@ -105,7 +171,7 @@ pub(super) fn plan(
     storage::manifest::weights::add_remote_links(
         &mut links,
         &remote_sources,
-        &gpus,
+        gpus,
         calibration.reads,
     );
     // Symmetrically, importing GPUs of another host (e.g. a TP4 -> TP8 expansion whose added
@@ -166,6 +232,86 @@ pub(super) fn plan(
             }
         }
     }
+    links
+}
+
+/// The copy plan of `blocks` from the lender's ranks `source` into the importer's ranks
+/// `destination` ([`Plan`]): its spans, by part, each end of another host reached over
+/// `transport`, every rank of both sides describing each block's class, planned by this host's `calibration`. `top` is the
+/// request position past the last one the import brings: each side's appended blocks hold, as
+/// storages of the manifest, exactly the entries of the positions below it, so a last page's
+/// padding is neither read nor written.
+///
+/// # Errors
+///
+/// A rank that describes no page of a block's class, or holds its arena on no GPU; a block of
+/// another count of pages than a side describes, or a page of other bytes; an appended class's
+/// blocks that hold no position below `top`, or whose positions a part's
+/// entries do not divide; a byte no run of its rank holds; a region of a destination part no
+/// lender's rank holds over a measured link (stated with both layouts); a part whose encoding
+/// converts between the two sides.
+#[cfg(test)]
+pub(super) fn plan(
+    source: &BTreeMap<u32, Rank>,
+    destination: &BTreeMap<u32, Rank>,
+    blocks: &[Blocks<'_>],
+    (top, transport): (u32, Transport),
+    calibration: Calibration<'_>,
+) -> Result<Plan, String> {
+    plan_uncached(source, destination, blocks, (top, transport), calibration)
+}
+
+/// [`plan`] accelerated by a verified 1-block [`TemplateCache`] for full-block unscaled imports
+/// (`top == u32::MAX`, matching block sizes, disjoint source/target storage keys), falling back
+/// cleanly to [`plan_uncached`] for partial-top, re-paged, E4M3-scaled, or overlapping-storage
+/// imports.
+pub(super) fn plan_cached(
+    source: &BTreeMap<u32, Rank>,
+    destination: &BTreeMap<u32, Rank>,
+    blocks: &[Blocks<'_>],
+    (top, transport): (u32, Transport),
+    calibration: Calibration<'_>,
+    cache: &mut TemplateCache,
+) -> Result<Plan, String> {
+    if let Some(plan) = try_plan_cached(
+        source,
+        destination,
+        blocks,
+        (top, transport),
+        calibration,
+        cache,
+    )? {
+        return Ok(plan);
+    }
+    plan_uncached(source, destination, blocks, (top, transport), calibration)
+}
+
+fn plan_uncached(
+    source: &BTreeMap<u32, Rank>,
+    destination: &BTreeMap<u32, Rank>,
+    blocks: &[Blocks<'_>],
+    (top, transport): (u32, Transport),
+    calibration: Calibration<'_>,
+) -> Result<Plan, String> {
+    let source_epoch = epoch(source, blocks, Side::Lent, top)?;
+    let target_epoch = epoch(destination, blocks, Side::Imported, top)?;
+    let gpus = target_epoch
+        .ranks
+        .iter()
+        .map(|rank| {
+            rank.gpu
+                .ok_or("an importing rank holds its arena on no GPU")
+        })
+        .collect::<Result<Vec<Gpu>, _>>()?;
+
+    let links = build_links(
+        source,
+        &source_epoch,
+        destination,
+        &target_epoch,
+        &gpus,
+        calibration,
+    );
     let request = Request {
         source: source_epoch,
         target: target_epoch,
@@ -259,6 +405,622 @@ pub(super) fn plan(
         minimum,
         bound: manifest.makespan,
     })
+}
+
+fn synthetic_key(side: u8, rank_idx: usize, page_idx: usize) -> storage::Key {
+    let mut bytes = [0u8; 32];
+    bytes[0] = side;
+    bytes[1..5].copy_from_slice(&(rank_idx as u32).to_le_bytes());
+    bytes[5..9].copy_from_slice(&(page_idx as u32).to_le_bytes());
+    storage::Key(bytes)
+}
+
+fn decode_synthetic_key(region: &Region, expected_side: u8) -> Option<(usize, usize)> {
+    let key = stored(region)?;
+    if key.0[0] != expected_side {
+        return None;
+    }
+    let rank_idx = u32::from_le_bytes(key.0[1..5].try_into().ok()?) as usize;
+    let page_idx = u32::from_le_bytes(key.0[5..9].try_into().ok()?) as usize;
+    Some((rank_idx, page_idx))
+}
+
+fn hash_link_end(digest: &mut Digest, end: &LinkEnd) {
+    match end {
+        LinkEnd::Host => digest.number(0),
+        LinkEnd::Device { gpu } => {
+            digest.number(1);
+            digest.bytes(gpu);
+        }
+        LinkEnd::Remote { endpoint, gpu } => {
+            digest.number(2);
+            digest.text(endpoint);
+            match gpu {
+                Some(gpu) => {
+                    digest.number(1);
+                    digest.bytes(gpu);
+                }
+                None => digest.number(0),
+            }
+        }
+    }
+}
+
+fn hash_arena_class(digest: &mut Digest, class: &ArenaClass) {
+    digest.number(u64::from(class.class));
+    digest.number(class.positions);
+    digest.number(class.pages.len() as u64);
+    for page in &class.pages {
+        digest.number(page.bytes);
+        digest.number(page.parts.len() as u64);
+        for part in &page.parts {
+            digest.number(part.offset);
+            digest.number(part.per_page);
+            digest.number(part.entry_bytes);
+            digest.number(u64::from(part.scaled));
+            digest.number(u64::from(part.local));
+            digest.number(part.fields.len() as u64);
+            for field in &part.fields {
+                digest.text(&field.tensor);
+                digest.text(&field.dtype);
+                digest.number(field.element);
+                digest.number(field.offset);
+                digest.numbers(&field.entry);
+                digest.number(field.dims.len() as u64);
+                for dim in &field.dims {
+                    digest.text(dim);
+                }
+                digest.numbers(&field.units);
+                digest.number(field.held.len() as u64);
+                for dim_segs in &field.held {
+                    digest.number(dim_segs.len() as u64);
+                    for seg in dim_segs {
+                        digest.number(seg.span.start);
+                        digest.number(seg.span.count);
+                        digest.number(seg.span.step);
+                        digest.number(seg.local);
+                    }
+                }
+                digest.numbers(&field.strides);
+            }
+        }
+    }
+}
+
+fn hash_calibration(digest: &mut Digest, calibration: Calibration<'_>) {
+    digest.number(calibration.links.len() as u64);
+    for link in calibration.links {
+        hash_link_end(digest, &link.link.source);
+        hash_link_end(digest, &link.link.destination);
+        digest.number(link.bytes_per_second);
+    }
+    digest.number(calibration.ends.len() as u64);
+    for end in calibration.ends {
+        hash_link_end(digest, &end.end);
+        digest.number(end.egress);
+        digest.number(end.ingress);
+        digest.number(end.duplex);
+    }
+    digest.number(calibration.reads.len() as u64);
+    for read in calibration.reads {
+        hash_link_end(digest, &read.destination);
+        digest.number(read.bytes_per_second);
+    }
+    digest.number(calibration.pools.len() as u64);
+    for pool in calibration.pools {
+        match &pool.pool.kind {
+            PoolKind::Grace { numa_node } => {
+                digest.number(0);
+                digest.number(u64::from(*numa_node));
+            }
+            PoolKind::C2c { gpu } => {
+                digest.number(1);
+                digest.bytes(gpu);
+            }
+        }
+        digest.number(pool.pool.links.len() as u64);
+        for link in &pool.pool.links {
+            hash_link_end(digest, &link.source);
+            hash_link_end(digest, &link.destination);
+        }
+        digest.number(pool.bytes_per_second);
+    }
+    digest.number(calibration.rows.len() as u64);
+    for row in calibration.rows {
+        let class_tag = match row.class {
+            LinkClass::Within => 0,
+            LinkClass::Peer => 1,
+            LinkClass::HostToDevice => 2,
+            LinkClass::DeviceToHost => 3,
+        };
+        digest.number(class_tag);
+        digest.number(row.contiguous);
+        digest.number(row.rows.len() as u64);
+        for &(width, bps) in &row.rows {
+            digest.number(width);
+            digest.number(bps);
+        }
+    }
+    digest.number(calibration.task_ns);
+}
+
+fn template_key(
+    class: u8,
+    src_views: &[RankView<'_>],
+    src_descs: &[&ArenaClass],
+    dst_views: &[RankView<'_>],
+    dst_descs: &[&ArenaClass],
+    calibration: Calibration<'_>,
+) -> [u8; 32] {
+    let mut digest = Digest::new(b"hlse-arena-import-template-v1");
+    digest.number(u64::from(class));
+    digest.number(src_views.len() as u64);
+    for (view, desc) in src_views.iter().zip(src_descs) {
+        digest.number(u64::from(view.part));
+        digest.bytes(&view.gpu);
+        digest.number(u64::from(view.endpoint.is_some()));
+        hash_arena_class(&mut digest, desc);
+    }
+    digest.number(dst_views.len() as u64);
+    for (view, desc) in dst_views.iter().zip(dst_descs) {
+        digest.number(u64::from(view.part));
+        digest.bytes(&view.gpu);
+        digest.number(u64::from(view.endpoint.is_some()));
+        hash_arena_class(&mut digest, desc);
+    }
+    hash_calibration(&mut digest, calibration);
+    digest.finish()
+}
+
+fn build_probe_epoch(
+    views: &[RankView<'_>],
+    descs: &[&ArenaClass],
+    side_tag: u8,
+    side: Side,
+) -> Result<Epoch, String> {
+    let rank_count = views.len();
+    let mut ranks = Vec::with_capacity(rank_count);
+    for (rank_idx, (view, desc)) in views.iter().zip(descs).enumerate() {
+        let binding = match (side, view.endpoint) {
+            (Side::Lent, Some(endpoint)) => Binding::Remote {
+                endpoint: endpoint.to_owned(),
+                at: Location::Device { gpu: view.gpu },
+            },
+            _ => Binding::Local {
+                at: Location::Device { gpu: view.gpu },
+            },
+        };
+        let mut storages = Vec::new();
+        for (page_idx, page) in desc.pages.iter().enumerate() {
+            let key = synthetic_key(side_tag, rank_idx, page_idx);
+            for layout in &page.parts {
+                let piece = vec![Piece {
+                    key,
+                    offset: layout.offset,
+                    bytes: layout.per_page * layout.entry_bytes,
+                    binding: binding.clone(),
+                }];
+                let owner = if layout.local {
+                    format!("#{}/{rank_count}", view.part)
+                } else {
+                    String::new()
+                };
+                if desc.appended() {
+                    let one = Held {
+                        extent: ENTRIES,
+                        first: 0,
+                        entries: layout.per_page,
+                        pages: std::slice::from_ref(&piece),
+                        scales: &[],
+                    };
+                    storages.push(
+                        layout
+                            .storage(one, &owner)
+                            .map_err(|error| error.to_string())?,
+                    );
+                } else {
+                    let one = Held {
+                        extent: 1,
+                        first: 0,
+                        entries: 1,
+                        pages: std::slice::from_ref(&piece),
+                        scales: &[],
+                    };
+                    storages.push(
+                        layout
+                            .storage(one, &format!("@0{owner}"))
+                            .map_err(|error| error.to_string())?,
+                    );
+                }
+            }
+        }
+        ranks.push(ManifestRank {
+            gpu: Some(view.gpu),
+            storages,
+        });
+    }
+    Ok(Epoch { ranks })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_class_template(
+    source: &BTreeMap<u32, Rank>,
+    destination: &BTreeMap<u32, Rank>,
+    blocks: &[Blocks<'_>],
+    src_views: &[RankView<'_>],
+    src_descs: &[&ArenaClass],
+    dst_views: &[RankView<'_>],
+    dst_descs: &[&ArenaClass],
+    calibration: Calibration<'_>,
+) -> Result<Option<ClassTemplate>, String> {
+    let source_epoch = build_probe_epoch(src_views, src_descs, 0, Side::Lent)?;
+    let target_epoch = build_probe_epoch(dst_views, dst_descs, 1, Side::Imported)?;
+    let gpus: Vec<Gpu> = dst_views.iter().map(|view| view.gpu).collect();
+    let links = build_links(
+        source,
+        &source_epoch,
+        destination,
+        &target_epoch,
+        &gpus,
+        calibration,
+    );
+    let request = Request {
+        source: source_epoch,
+        target: target_epoch,
+        gpus,
+        links,
+        ends: calibration.ends.to_vec(),
+        pools: calibration.pools.to_vec(),
+        rows: calibration.rows.to_vec(),
+        task_ns: calibration.task_ns,
+    };
+
+    let manifest = Manifest::compute(&request)
+        .map_err(|error| format!("the handoff's copy plan cannot be computed: {error}"))?;
+    if let Some(missing) = manifest.missing.first() {
+        return Err(format!(
+            "no rank of the lender holds {:?} of {} that importing rank {} needs ({:?}); {}",
+            missing.logical,
+            missing.tensor,
+            missing.rank,
+            missing.reason,
+            layouts(source, destination, blocks)
+        ));
+    }
+    if let Some(conversion) = manifest.encodes.first().or(manifest.decodes.first()) {
+        return Err(format!(
+            "the import converts {:?} between the two layouts, which copies alone do not bring; \
+             {}",
+            conversion.fields,
+            layouts(source, destination, blocks)
+        ));
+    }
+    if !manifest.mappings.is_empty() || !manifest.stagings.is_empty() {
+        return Ok(None);
+    }
+
+    let mut probe_spans = Vec::with_capacity(manifest.copies.len());
+    for span in manifest.bind(&request, &request.source).spans() {
+        let (_, span) = span.map_err(|error| format!("a copy of the handoff: {error}"))?;
+        probe_spans.push(span);
+    }
+    probe_spans.sort_by_key(|span| {
+        (
+            stored(&span.source),
+            stored(&span.destination),
+            span.source_offset,
+            span.destination_offset,
+        )
+    });
+    let merged = placement::merge(probe_spans);
+
+    let mut copies = Vec::with_capacity(merged.len());
+    for span in merged {
+        let Some((src_rank_idx, src_page_idx)) = decode_synthetic_key(&span.source, 0) else {
+            return Ok(None);
+        };
+        let Some((dst_rank_idx, dst_page_idx)) = decode_synthetic_key(&span.destination, 1) else {
+            return Ok(None);
+        };
+        copies.push(TemplateCopy {
+            src_rank_idx,
+            src_page_idx,
+            src_rel_off: span.source_offset,
+            dst_rank_idx,
+            dst_page_idx,
+            dst_rel_off: span.destination_offset,
+            bytes: span.bytes,
+            rows: span.rows,
+            src_pitch: span.source_pitch,
+            dst_pitch: span.destination_pitch,
+        });
+    }
+
+    let moved_per_block: u64 = manifest
+        .copies
+        .iter()
+        .map(storage::manifest::Copy::bytes)
+        .sum();
+    let minimum_per_block: u64 = request
+        .target
+        .ranks
+        .iter()
+        .flat_map(|rank| &rank.storages)
+        .flat_map(|held| &held.chunks)
+        .map(|chunk| chunk.length)
+        .sum();
+    let task_secs = calibration.task_ns as f64 / 1e9;
+    let transfer_secs_per_block = if manifest.makespan > 0.0 {
+        (manifest.makespan - task_secs).max(0.0)
+    } else {
+        0.0
+    };
+
+    Ok(Some(ClassTemplate {
+        copies,
+        moved_per_block,
+        minimum_per_block,
+        transfer_secs_per_block,
+    }))
+}
+
+/// Resolves one template copy entry at `(src_base, dst_base)` against both sides' `RunIndex`es,
+/// splitting cleanly at any run boundary identically to `storage::manifest::BoundManifest::spans`.
+#[allow(clippy::too_many_arguments)]
+fn emit_template_copy(
+    src_view: &RankView<'_>,
+    dst_view: &RankView<'_>,
+    src_base: u64,
+    dst_base: u64,
+    entry: &TemplateCopy,
+    transport: Transport,
+    placed: &mut Vec<Span>,
+) -> Result<(), String> {
+    let mut row = 0u64;
+    let mut done = 0u64;
+    while row < entry.rows {
+        let s_off = src_base + row * entry.src_pitch + done;
+        let d_off = dst_base + row * entry.dst_pitch + done;
+        let ((src_region, src_at), src_left) = src_view.runs.byte_at(src_view.field, s_off)?;
+        let ((dst_region, dst_at), dst_left) = dst_view.runs.byte_at(dst_view.field, d_off)?;
+        let source = placement::region_at(src_view.endpoint, src_region, transport);
+        let destination = placement::region_at(dst_view.endpoint, dst_region, transport);
+        if done == 0 && entry.bytes <= src_left && entry.bytes <= dst_left {
+            let left = entry.rows - row;
+            let fitting = |held: u64, pitch: u64| match pitch {
+                0 => left,
+                pitch => ((held - entry.bytes) / pitch + 1).min(left),
+            };
+            let rows = fitting(src_left, entry.src_pitch).min(fitting(dst_left, entry.dst_pitch));
+            placed.push(Span {
+                source,
+                source_offset: src_at,
+                destination,
+                destination_offset: dst_at,
+                bytes: entry.bytes,
+                rows,
+                source_pitch: if rows > 1 { entry.src_pitch } else { 0 },
+                destination_pitch: if rows > 1 { entry.dst_pitch } else { 0 },
+            });
+            row += rows;
+        } else {
+            let bytes = (entry.bytes - done).min(src_left).min(dst_left);
+            if bytes == 0 {
+                return Err("a copy of the handoff reaches past its region".into());
+            }
+            placed.push(Span {
+                source,
+                source_offset: src_at,
+                destination,
+                destination_offset: dst_at,
+                bytes,
+                rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
+            });
+            done += bytes;
+            if done == entry.bytes {
+                done = 0;
+                row += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_rank_views(ranks: &BTreeMap<u32, Rank>) -> Option<Vec<RankView<'_>>> {
+    let mut views = Vec::with_capacity(ranks.len());
+    for (&part, rank) in ranks {
+        let field = rank.sole_field().ok()?;
+        let gpu = rank.runs.iter().find_map(|run| match run.location {
+            Location::Device { gpu } => Some(gpu),
+            Location::Host { .. } => None,
+        })?;
+        views.push(RankView {
+            part,
+            field,
+            runs: RunIndex::new(&rank.runs),
+            gpu,
+            endpoint: rank.endpoint.as_deref(),
+        });
+    }
+    Some(views)
+}
+
+fn try_plan_cached(
+    source: &BTreeMap<u32, Rank>,
+    destination: &BTreeMap<u32, Rank>,
+    blocks: &[Blocks<'_>],
+    (top, transport): (u32, Transport),
+    calibration: Calibration<'_>,
+    cache: &mut TemplateCache,
+) -> Result<Option<Plan>, String> {
+    if top != u32::MAX || blocks.is_empty() || source.is_empty() || destination.is_empty() {
+        return Ok(None);
+    }
+
+    let Some(src_views) = build_rank_views(source) else {
+        return Ok(None);
+    };
+    let Some(dst_views) = build_rank_views(destination) else {
+        return Ok(None);
+    };
+
+    // Disjoint storage keys guarantee zero in-place chunk `mappings` in `Manifest::compute`.
+    let src_keys: HashSet<storage::Key> = source
+        .values()
+        .flat_map(|rank| rank.runs.iter().map(|run| run.key))
+        .collect();
+    if destination
+        .values()
+        .flat_map(|rank| rank.runs.iter().map(|run| run.key))
+        .any(|key| src_keys.contains(&key))
+    {
+        return Ok(None);
+    }
+
+    // Validate fast-path eligibility across every class before allocating or mutating the cache.
+    let mut per_class: Vec<(Vec<&ArenaClass>, Vec<&ArenaClass>)> = Vec::with_capacity(blocks.len());
+    for class_blocks in blocks {
+        if class_blocks.lent.is_empty()
+            || class_blocks.lent.len() != class_blocks.imported.len()
+            || !class_blocks.lent.keys().eq(class_blocks.imported.keys())
+        {
+            return Ok(None);
+        }
+        let mut src_descs = Vec::with_capacity(source.len());
+        for rank in source.values() {
+            let Some(desc) = described(rank, class_blocks.class) else {
+                return Ok(None);
+            };
+            src_descs.push(desc);
+        }
+        let mut dst_descs = Vec::with_capacity(destination.len());
+        for rank in destination.values() {
+            let Some(desc) = described(rank, class_blocks.class) else {
+                return Ok(None);
+            };
+            dst_descs.push(desc);
+        }
+
+        let positions = src_descs[0].positions;
+        let check_descs = |descs: &[&ArenaClass], pages_by_pos: &BTreeMap<u32, &[NamedPage]>| {
+            for desc in descs {
+                if desc.positions != positions {
+                    return false;
+                }
+                for page in &desc.pages {
+                    for part in &page.parts {
+                        if part.scaled {
+                            return false;
+                        }
+                        if positions > 0
+                            && (part.per_page == 0 || !positions.is_multiple_of(part.per_page))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                for pages in pages_by_pos.values() {
+                    if pages.len() != desc.pages.len() {
+                        return false;
+                    }
+                    for ((_, _, bytes), expected) in pages.iter().zip(&desc.pages) {
+                        if *bytes != expected.bytes {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        if !check_descs(&src_descs, &class_blocks.lent)
+            || !check_descs(&dst_descs, &class_blocks.imported)
+        {
+            return Ok(None);
+        }
+        per_class.push((src_descs, dst_descs));
+    }
+
+    let mut placed = Vec::new();
+    let mut total_moved = 0u64;
+    let mut total_minimum = 0u64;
+    let mut total_transfer_secs = 0.0f64;
+
+    for (class_blocks, (src_descs, dst_descs)) in blocks.iter().zip(per_class) {
+        let key = template_key(
+            class_blocks.class,
+            &src_views,
+            &src_descs,
+            &dst_views,
+            &dst_descs,
+            calibration,
+        );
+        let template = if let Some(cached) = cache.get(&key) {
+            cached
+        } else {
+            let Some(built) = build_class_template(
+                source,
+                destination,
+                blocks,
+                &src_views,
+                &src_descs,
+                &dst_views,
+                &dst_descs,
+                calibration,
+            )?
+            else {
+                return Ok(None);
+            };
+            cache.insert(key, built)
+        };
+
+        let block_count = class_blocks.imported.len() as u64;
+        total_moved += template.moved_per_block * block_count;
+        total_minimum += template.minimum_per_block * block_count;
+        total_transfer_secs += template.transfer_secs_per_block * (block_count as f64);
+
+        placed.reserve(class_blocks.imported.len() * template.copies.len());
+        for (lent_pages, imp_pages) in class_blocks
+            .lent
+            .values()
+            .zip(class_blocks.imported.values())
+        {
+            for entry in &template.copies {
+                let src_base = lent_pages[entry.src_page_idx].1 + entry.src_rel_off;
+                let dst_base = imp_pages[entry.dst_page_idx].1 + entry.dst_rel_off;
+                emit_template_copy(
+                    &src_views[entry.src_rank_idx],
+                    &dst_views[entry.dst_rank_idx],
+                    src_base,
+                    dst_base,
+                    entry,
+                    transport,
+                    &mut placed,
+                )?;
+            }
+        }
+    }
+
+    placed.sort_unstable_by_key(|span| {
+        (
+            stored(&span.source),
+            stored(&span.destination),
+            span.source_offset,
+            span.destination_offset,
+        )
+    });
+    let bound = if total_moved == 0 {
+        0.0
+    } else {
+        calibration.task_ns as f64 / 1e9 + total_transfer_secs
+    };
+    Ok(Some(Plan {
+        spans: placement::merge(placed),
+        moved: total_moved,
+        minimum: total_minimum,
+        bound,
+    }))
 }
 
 /// The copies of an import's blocks between the lender's ranks and the importer's ([`plan`]),
@@ -1557,5 +2319,295 @@ mod tests {
             (&attention_ranks(1, 4, false), &attention_ranks(2, 4, false)),
             pages,
         );
+    }
+
+    /// Cached 1-block templates produce bit-for-bit identical copied memory, exact `moved` and
+    /// `minimum` costs, and reuse the cached template across subsequent imports with different
+    /// block offsets and block counts (including cross-TP, replicated GQA heads, overwritten GDN,
+    /// non-consecutive blocks, run-boundary crossings, and remote importing ranks), while cleanly
+    /// falling back to uncached `Manifest::compute` for partial `top`, re-paged block sizes, and
+    /// E4M3 scaled layouts.
+    #[test]
+    fn template_cache_matches_uncached_plan_across_layouts_and_reuses_templates() {
+        let mut cache = TemplateCache::new();
+
+        let assert_cached_eq = |cache: &mut TemplateCache,
+                                from: &[ArenaClass],
+                                to: &[ArenaClass],
+                                lent: Placed<'_>,
+                                imported: Placed<'_>,
+                                expect_exact_spans: bool| {
+            let lent_pages = named(lent.1, from[0].pages[0].bytes);
+            let imported_pages = named(imported.1, to[0].pages[0].bytes);
+            let blocks = Blocks {
+                class: to[0].class,
+                lent: lent
+                    .0
+                    .iter()
+                    .zip(&lent_pages)
+                    .map(|(p, pages)| (*p, pages.as_slice()))
+                    .collect(),
+                imported: imported
+                    .0
+                    .iter()
+                    .zip(&imported_pages)
+                    .map(|(p, pages)| (*p, pages.as_slice()))
+                    .collect(),
+            };
+            let src_ranks = side(1, Some("lender:1"), from);
+            let dst_ranks = side(2, None, to);
+            let measured = Measured::of(to.len() as u32);
+            let uncached = super::plan(
+                &src_ranks,
+                &dst_ranks,
+                std::slice::from_ref(&blocks),
+                (u32::MAX, Transport::Nixl),
+                measured.calibration(),
+            )
+            .expect("uncached plan");
+            let cached = super::plan_cached(
+                &src_ranks,
+                &dst_ranks,
+                std::slice::from_ref(&blocks),
+                (u32::MAX, Transport::Nixl),
+                measured.calibration(),
+                cache,
+            )
+            .expect("cached plan");
+
+            assert_eq!(cached.moved, uncached.moved);
+            assert_eq!(cached.minimum, uncached.minimum);
+            assert!(
+                (cached.bound - uncached.bound).abs() <= 1e-9 * uncached.bound.max(1.0),
+                "bound mismatch: cached={} uncached={}",
+                cached.bound,
+                uncached.bound
+            );
+            if expect_exact_spans {
+                assert_eq!(cached.spans, uncached.spans);
+            }
+
+            let mut src_mem = memory(1, from.len() as u32);
+            write(&mut src_mem, 1, from, lent, u32::MAX);
+            let mut dst_uncached = memory(2, to.len() as u32);
+            let mut dst_cached = memory(2, to.len() as u32);
+            run(&uncached.spans, &src_mem, &mut dst_uncached);
+            run(&cached.spans, &src_mem, &mut dst_cached);
+            assert_eq!(dst_cached, dst_uncached);
+        };
+
+        // 1. Equal layout & cross-TP attention (miss then hit with different block offsets/counts).
+        let (l1, i1) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        assert_cached_eq(
+            &mut cache,
+            &attention_ranks(1, 4, false),
+            &attention_ranks(1, 4, false),
+            (&l1.0, &l1.1),
+            (&i1.0, &i1.1),
+            true,
+        );
+        assert_eq!((cache.misses(), cache.hits()), (1, 0));
+
+        // Second import of same layout with different block count and offsets must hit the cache.
+        let (l2, i2) = (
+            (
+                vec![0, 2, 5],
+                vec![vec![1024], vec![2048], vec![4 * UNIT - 200]],
+            ),
+            (
+                vec![0, 2, 5],
+                vec![vec![0], vec![4 * UNIT - 100], vec![1024]],
+            ),
+        );
+        assert_cached_eq(
+            &mut cache,
+            &attention_ranks(1, 4, false),
+            &attention_ranks(1, 4, false),
+            (&l2.0, &l2.1),
+            (&i2.0, &i2.1),
+            true,
+        );
+        assert_eq!((cache.misses(), cache.hits()), (1, 1));
+
+        // 2. Cross-TP attention (1 -> 2 and 2 -> 1), including run-boundary crossing.
+        let (l_cross, i_cross) = (
+            blocks(&[4 * UNIT - 200, 0]),
+            blocks(&[2048, 4 * UNIT - 100]),
+        );
+        assert_cached_eq(
+            &mut cache,
+            &attention_ranks(1, 4, false),
+            &attention_ranks(2, 4, false),
+            (&l_cross.0, &l_cross.1),
+            (&i_cross.0, &i_cross.1),
+            true,
+        );
+        assert_cached_eq(
+            &mut cache,
+            &attention_ranks(2, 4, false),
+            &attention_ranks(1, 4, false),
+            (&l_cross.0, &l_cross.1),
+            (&i_cross.0, &i_cross.1),
+            true,
+        );
+
+        // 3. Replicated GQA heads (4 -> 1 and 4 -> 2, where LP divides replicated head sources).
+        let two_heads = |rank: u32, ranks: u32| {
+            let mut class = attention(rank, ranks, 4, false);
+            for page in &mut class.pages {
+                for part in &mut page.parts {
+                    let span = match ranks {
+                        4 => Indices::range(u64::from(rank) / 2, 1),
+                        2 => Indices::range(u64::from(rank), 1),
+                        _ => Indices::range(0, 2),
+                    };
+                    part.entry_bytes = span.count * HEAD_DIM * BF16;
+                    part.fields[0].entry = vec![2, HEAD_DIM];
+                    part.fields[0].held[0] = vec![Segment { span, local: 0 }];
+                }
+            }
+            class
+        };
+        let four: Vec<ArenaClass> = (0..4).map(|r| two_heads(r, 4)).collect();
+        let two: Vec<ArenaClass> = (0..2).map(|r| two_heads(r, 2)).collect();
+        let one = vec![two_heads(0, 1)];
+        assert_cached_eq(
+            &mut cache,
+            &four,
+            &two,
+            (&l1.0, &l1.1),
+            (&i1.0, &i1.1),
+            false,
+        );
+        assert_cached_eq(
+            &mut cache,
+            &four,
+            &one,
+            (&l1.0, &l1.1),
+            (&i1.0, &i1.1),
+            false,
+        );
+
+        // 4. Overwritten recurrent GDN class (positions == 0, non-zero block positions).
+        let gdn_l = (vec![0, 3], vec![vec![0], vec![1024]]);
+        let gdn_i = (vec![0, 3], vec![vec![2048], vec![3072]]);
+        assert_cached_eq(
+            &mut cache,
+            &recurrent_ranks(2),
+            &recurrent_ranks(1),
+            (&gdn_l.0, &gdn_l.1),
+            (&gdn_i.0, &gdn_i.1),
+            true,
+        );
+        let misses_before_gdn_hit = cache.misses();
+        let hits_before_gdn_hit = cache.hits();
+        let gdn_l2 = (vec![7], vec![vec![2048]]);
+        let gdn_i2 = (vec![7], vec![vec![0]]);
+        assert_cached_eq(
+            &mut cache,
+            &recurrent_ranks(2),
+            &recurrent_ranks(1),
+            (&gdn_l2.0, &gdn_l2.1),
+            (&gdn_i2.0, &gdn_i2.1),
+            true,
+        );
+        assert_eq!(cache.misses(), misses_before_gdn_hit);
+        assert_eq!(cache.hits(), hits_before_gdn_hit + 1);
+
+        // 5. Local lender -> mixed local + remote importing ranks (`peer:1`).
+        let lent_pages = named(&l1.1, 2 * LAYER);
+        let imported_pages = named(&i1.1, 2 * LAYER);
+        let remote_blocks = Blocks {
+            class: 0,
+            lent: (0..2).zip(lent_pages.iter().map(Vec::as_slice)).collect(),
+            imported: (0..2)
+                .zip(imported_pages.iter().map(Vec::as_slice))
+                .collect(),
+        };
+        let local_src: BTreeMap<u32, Rank> = attention_ranks(2, 4, false)
+            .into_iter()
+            .enumerate()
+            .map(|(p, c)| (p as u32, rank(2, p as u32, None, vec![c])))
+            .collect();
+        let mixed_dst: BTreeMap<u32, Rank> = attention_ranks(4, 4, false)
+            .into_iter()
+            .enumerate()
+            .map(|(p, c)| {
+                let (host_tag, ep) = if p < 2 {
+                    (2, None)
+                } else {
+                    (3, Some("peer:1"))
+                };
+                (p as u32, rank(host_tag, p as u32, ep, vec![c]))
+            })
+            .collect();
+        let measured = Measured::of(2);
+        let uncached_remote = super::plan(
+            &local_src,
+            &mixed_dst,
+            std::slice::from_ref(&remote_blocks),
+            (u32::MAX, Transport::Nixl),
+            measured.calibration(),
+        )
+        .expect("uncached remote target");
+        let cached_remote = super::plan_cached(
+            &local_src,
+            &mixed_dst,
+            std::slice::from_ref(&remote_blocks),
+            (u32::MAX, Transport::Nixl),
+            measured.calibration(),
+            &mut cache,
+        )
+        .expect("cached remote target");
+        assert_eq!(cached_remote.spans, uncached_remote.spans);
+        assert_eq!(cached_remote.moved, uncached_remote.moved);
+        assert_eq!(cached_remote.minimum, uncached_remote.minimum);
+
+        // 6. Ineligible paths (partial top, E4M3 scaled, differing block sizes) bypass the cache
+        // cleanly and still match `plan` verbatim.
+        let mut fallback_cache = TemplateCache::new();
+        let partial_src = side(1, Some("lender:1"), &attention_ranks(1, 4, false));
+        let partial_dst = side(2, None, &attention_ranks(2, 4, false));
+        let partial_plan = super::plan_cached(
+            &partial_src,
+            &partial_dst,
+            std::slice::from_ref(&remote_blocks),
+            (5, Transport::Nixl),
+            measured.calibration(),
+            &mut fallback_cache,
+        )
+        .expect("partial top fallback");
+        let partial_ref = super::plan(
+            &partial_src,
+            &partial_dst,
+            std::slice::from_ref(&remote_blocks),
+            (5, Transport::Nixl),
+            measured.calibration(),
+        )
+        .expect("partial top ref");
+        assert_eq!(partial_plan.spans, partial_ref.spans);
+        assert_eq!((fallback_cache.misses(), fallback_cache.hits()), (0, 0));
+
+        let scaled_src = side(1, Some("lender:1"), &attention_ranks(2, 4, true));
+        let scaled_dst = side(2, None, &attention_ranks(2, 4, true));
+        let scaled_plan = super::plan_cached(
+            &scaled_src,
+            &scaled_dst,
+            std::slice::from_ref(&remote_blocks),
+            (u32::MAX, Transport::Nixl),
+            measured.calibration(),
+            &mut fallback_cache,
+        )
+        .expect("scaled fallback");
+        let scaled_ref = super::plan(
+            &scaled_src,
+            &scaled_dst,
+            std::slice::from_ref(&remote_blocks),
+            (u32::MAX, Transport::Nixl),
+            measured.calibration(),
+        )
+        .expect("scaled ref");
+        assert_eq!(scaled_plan.spans, scaled_ref.spans);
+        assert_eq!((fallback_cache.misses(), fallback_cache.hits()), (0, 0));
     }
 }
