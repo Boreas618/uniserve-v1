@@ -149,7 +149,7 @@ fn cell(m: &Contexts, request: usize, ctx: usize, k: usize) -> Cell {
 
 /// The digests group `group` knows, sorted.
 fn catalogue(m: &Contexts, group: usize) -> Vec<Key> {
-    let mut keys: Vec<Key> = m.shared_blocks(group).into_iter().map(|(d, _)| d).collect();
+    let mut keys: Vec<Key> = m.shared_blocks(group).map(|(d, _)| d).collect();
     keys.sort();
     keys
 }
@@ -1032,7 +1032,7 @@ fn learned_binds_or_adds_a_block_and_reclaim_refuses_a_held_one() {
     let landed = step(&mut m, a, 2, Vec::new());
     let key = landed.published[0].2.clone();
     let digest = key.digest;
-    assert_eq!(m.shared_blocks(0)[0].1.id, None);
+    assert_eq!(m.shared_blocks(0).next().unwrap().1.id, None);
 
     // The pool names the block the commit published in group 0, and states a copy of it in
     // group 1.
@@ -1052,7 +1052,7 @@ fn learned_binds_or_adds_a_block_and_reclaim_refuses_a_held_one() {
             digest
         }]
     );
-    assert_eq!(m.shared_blocks(0)[0].1.id, Some(10));
+    assert_eq!(m.shared_blocks(0).next().unwrap().1.id, Some(10));
     let out = take(
         &mut m,
         Input::Learned {
@@ -1282,7 +1282,7 @@ fn move_group_keeps_positions_and_copies_the_shared_blocks_the_group_lacks() {
     assert_eq!((req.group, req.state, req.n), (1, RequestState::Running, 4));
     assert_eq!(req.tab, tab);
     assert_eq!(catalogue(&m, 1), held);
-    assert!(m.shared_blocks(1).iter().all(|(_, s)| s.id.is_none()));
+    assert!(m.shared_blocks(1).all(|(_, s)| s.id.is_none()));
 
     // Group 1 now serves the prefix; moving back copies nothing group 0 already holds.
     let b = add(&mut m, 1, vec![1, 2, 3, 4, 9]);
@@ -1596,7 +1596,7 @@ fn tier_evict_forgets_detached_tier_blocks_and_allows_re_storing() {
         take(&mut m, Input::TierEvict { digest }),
         vec![Output::TierEvicted { digest }]
     );
-    assert!(m.tier_blocks().is_empty());
+    assert_eq!(m.tier_blocks().len(), 0);
     assert!(m.tier_hits(b).is_empty());
     assert!(refused(&take(&mut m, Input::TierEvict { digest })));
 
@@ -1966,4 +1966,72 @@ fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
         learn_elapsed < std::time::Duration::from_millis(learn_limit),
         "learning {extra_unheld} blocks took {learn_elapsed:?}"
     );
+}
+
+#[test]
+fn commit_duplicate_keys_and_repeated_overwrite_snapshots_release_prior_snapshot_in_o1() {
+    let decls = vec![kv(), recurrent()];
+    let mut m = Contexts::new(2, 16, 6, 2, decls, 1);
+    // Request with identical 2-token blocks `[7, 7]` across boundaries and an overwritten state.
+    let r = add(&mut m, 0, vec![7, 7, 7, 7, 7, 7, 7]);
+    assert_eq!(admit_request(&mut m, r).0, 0);
+
+    // First step: prefill through position 4 (within prompt len 7, so 0 new tokens) + snapshot
+    // of overwritten context 1 at boundary 4 -> slot 1.
+    let top1 = pick(&mut m, r, 4);
+    place(&mut m, r, top1);
+    forward(&mut m, r, Vec::new());
+    let _ = commit(&mut m, r, vec![1]);
+    let non_empty_1: Vec<usize> = m.requests()[r].tab[1]
+        .iter()
+        .enumerate()
+        .filter_map(|(k, c)| (!matches!(c, Cell::Empty)).then_some(k))
+        .collect();
+    assert_eq!(non_empty_1, vec![1]);
+
+    // Second step: finish prefill through position 7 (producing 1 token) + snapshot at boundary
+    // 6 -> slot 2. O(1) `snap_slot` must release slot 1 and retain only slot 2.
+    let top2 = pick(&mut m, r, 3);
+    place(&mut m, r, top2);
+    forward(&mut m, r, vec![7]);
+    let landed2 = commit(&mut m, r, vec![1]);
+    assert!(
+        landed2.released.contains(&(1, 1)),
+        "prior snapshot cell (1, 1) must be released: {:?}",
+        landed2.released
+    );
+    let non_empty_2: Vec<usize> = m.requests()[r].tab[1]
+        .iter()
+        .enumerate()
+        .filter_map(|(k, c)| (!matches!(c, Cell::Empty)).then_some(k))
+        .collect();
+    assert_eq!(non_empty_2, vec![2]);
+}
+
+#[test]
+fn shared_blocks_and_tier_blocks_iterators_report_exact_len_and_slice() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    for id in 1..=5usize {
+        let k = BlockKey::stated(1, 0, KeyForm::Prefix, Key([id as u8; 32]));
+        let _ = take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: id,
+                key: k,
+            },
+        );
+    }
+    for id in 10..=13u8 {
+        let k = BlockKey::stated(1, 0, KeyForm::Prefix, Key([id; 32]));
+        let _ = take(&mut m, Input::TierLearned { key: k });
+    }
+
+    let shared_iter = m.shared_blocks(0);
+    assert_eq!(shared_iter.len(), 5);
+    assert_eq!(shared_iter.skip(1).take(2).count(), 2);
+
+    let tier_iter = m.tier_blocks();
+    assert_eq!(tier_iter.len(), 4);
+    assert_eq!(tier_iter.skip(1).take(2).count(), 2);
 }

@@ -1242,3 +1242,241 @@ fn a_grow_item_places_the_checkpoint_an_overwritten_context_s_reach_names() {
     let next = fixture.submit(queue, grow(4, vec![(PRODUCT, 4)]));
     assert_eq!(placed(fixture.response(next)), (0, vec![(PRODUCT, 4)]));
 }
+
+#[test]
+fn bounded_list_and_evict_yield_and_interleave_preserving_r1() {
+    let mut fixture = Fixture::new();
+    for i in 1..=3u8 {
+        fixture.cached(u64::from(i), i);
+    }
+
+    // Submit List with budget=1: scans 1 cache entry inline and queues the remainder.
+    fixture.number += 1;
+    let list_id = RequestId(fixture.number);
+    fixture.pool.take_budgeted(QUEUE, list_id, Request::List, 1);
+    fixture.checked();
+    assert!(fixture.pool.has_pending_maintenance());
+    assert!(
+        fixture.pool.snapshot().is_err(),
+        "snapshot must refuse while bounded maintenance is pending"
+    );
+
+    // Interleave high-priority Pin and Commit on the same queue pair while List is pending.
+    fixture.attach(10, PREFILL);
+    assert!(matches!(
+        fixture.pin(10, 0, &[1]),
+        Some(Completion::Pinned { blocks, .. }) if blocks.len() == 1
+    ));
+    let u = fixture.allocate(10, 1, 1)[0];
+    assert!(u > 0);
+    assert_eq!(
+        fixture.commit(10, 1, 4, Vec::new()),
+        Some(Completion::Committed)
+    );
+    assert_eq!(fixture.detach(10, Vec::new()), Some(Completion::Done));
+
+    // Enqueue batch Evict with budget=0 (enqueue only, zero scan inline).
+    fixture.number += 1;
+    let evict_id = RequestId(fixture.number);
+    fixture.pool.take_budgeted(
+        QUEUE,
+        evict_id,
+        Request::Evict {
+            keys: vec![key(1), key(2), key(3)],
+        },
+        0,
+    );
+    fixture.checked();
+    assert!(fixture.pool.has_pending_maintenance());
+
+    // Step with budget=0 (clamps to 1) then budget=1 until drained.
+    let mut steps = 0usize;
+    while fixture
+        .pool
+        .step_maintenance(if steps == 0 { 0 } else { 1 })
+    {
+        fixture.checked();
+        steps += 1;
+        assert!(steps < 32, "maintenance failed to terminate");
+    }
+    fixture.checked();
+    assert!(!fixture.pool.has_pending_maintenance());
+    assert!(fixture.pool.snapshot().is_ok());
+
+    match fixture.response(list_id) {
+        Some(Completion::Listing { keys }) => {
+            assert_eq!(keys.len(), 4);
+        }
+        other => panic!("expected Listing with 4 keys, got {other:?}"),
+    }
+    assert_eq!(
+        fixture.response(evict_id),
+        Some(Completion::Evicted {
+            keys: vec![key(1), key(2), key(3)],
+        })
+    );
+}
+
+#[test]
+fn bounded_shrink_resize_evict_region_trial_lifecycle_and_close_drop() {
+    let mut fixture = Fixture::new();
+    // Place 4 unpinned cached blocks across pages 1..=4.
+    for i in 1..=4u8 {
+        fixture.cached(u64::from(i), i);
+    }
+
+    // Bounded shrinking Resize from 5*PAGE down to 3*PAGE (evicts pages 3..=4 across steps).
+    fixture.number += 1;
+    let resize_id = RequestId(fixture.number);
+    fixture.pool.take_budgeted(
+        QUEUE,
+        resize_id,
+        Request::Resize {
+            arena: u32::from(UNITS),
+            bytes: 3 * PAGE,
+        },
+        1,
+    );
+    fixture.checked();
+    assert!(fixture.pool.has_pending_maintenance());
+
+    // Interleave a high-priority Attach + Pin for page-1 key mid-shrink.
+    fixture.attach(20, PREFILL);
+    assert!(matches!(
+        fixture.pin(20, 0, &[1]),
+        Some(Completion::Pinned { blocks, .. }) if blocks.len() == 1
+    ));
+
+    let mut steps = 0usize;
+    while fixture.pool.step_maintenance(1) {
+        fixture.checked();
+        steps += 1;
+        assert!(steps < 32);
+    }
+    fixture.checked();
+    assert_eq!(
+        fixture.response(resize_id),
+        Some(Completion::Resized { bytes: 3 * PAGE })
+    );
+    assert_eq!(fixture.detach(20, Vec::new()), Some(Completion::Done));
+
+    // Bounded evict_region_budgeted: bytes=0 evicts the whole region (including host copies).
+    let store = fixture.submit(
+        QUEUE,
+        Request::Store {
+            group: PREFILL,
+            keys: vec![key(1)],
+            tier: Medium::Host,
+        },
+    );
+    let _ = fixture.response(store);
+    let fin = fixture.submit(
+        QUEUE,
+        Request::Finish {
+            copy: store,
+            ok: true,
+            after: Vec::new(),
+        },
+    );
+    let _ = fixture.response(fin);
+    fixture.pool.evict_region_budgeted(HOST, 0, 1);
+    while fixture.pool.step_maintenance(1) {
+        fixture.checked();
+    }
+    fixture.checked();
+    fixture.pool.evict_region_budgeted(UNITS, 2 * PAGE, 1);
+    while fixture.pool.step_maintenance(1) {
+        fixture.checked();
+    }
+    fixture.checked();
+
+    // Open a trial epoch (session 2, epoch 2), commit a block, and promote via commit_update_budgeted.
+    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        2,
+        2,
+        true,
+        classes(),
+        vec![(PREFILL, group(0, 1, regions.clone(), PART))],
+    );
+    let trial_q = (2u32, 0u16);
+    fixture.lease(trial_q);
+    let _ = fixture.submit(
+        trial_q,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: PREFILL,
+        },
+    );
+    let _ = fixture.submit(
+        trial_q,
+        Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
+        },
+    );
+    let _ = fixture.submit(
+        trial_q,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(55),
+            tokens: 64,
+            after: Vec::new(),
+        },
+    );
+    let _ = fixture.submit(
+        trial_q,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    fixture.pool.commit_update_budgeted(2, 1);
+    while fixture.pool.step_maintenance(1) {
+        fixture.checked();
+    }
+    fixture.checked();
+    // Key 55 is now visible to epoch 1.
+    fixture.attach(30, PREFILL);
+    assert!(matches!(
+        fixture.pin(30, 0, &[55]),
+        Some(Completion::Pinned { blocks, .. }) if blocks.len() == 1
+    ));
+    assert_eq!(fixture.detach(30, Vec::new()), Some(Completion::Done));
+
+    // Open trial epoch 3, commit a block, queue a List for session 3, then close + roll_back_budgeted.
+    fixture.pool.open(
+        3,
+        3,
+        true,
+        classes(),
+        vec![(PREFILL, group(0, 1, regions, PART))],
+    );
+    let trial3_q = (3u32, 0u16);
+    fixture.lease(trial3_q);
+    fixture.number += 1;
+    let s1_list = RequestId(fixture.number);
+    fixture.pool.take_budgeted(QUEUE, s1_list, Request::List, 0);
+    fixture.number += 1;
+    let s3_list = RequestId(fixture.number);
+    fixture
+        .pool
+        .take_budgeted(trial3_q, s3_list, Request::List, 0);
+    // Closing session 3 drops session 3's maintenance while preserving session 1's queued List.
+    fixture.pool.close(3);
+    fixture.checked();
+    assert!(fixture.pool.has_pending_maintenance());
+    fixture.pool.roll_back_budgeted(3, 1);
+    while fixture.pool.step_maintenance(1) {
+        fixture.checked();
+    }
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(s1_list),
+        Some(Completion::Listing { .. })
+    ));
+    assert_eq!(fixture.response(s3_list), None);
+}

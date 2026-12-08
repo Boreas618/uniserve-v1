@@ -183,9 +183,9 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="Exactness",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
-                    old="                if self.evict_in(&key, regions[ri]) {",
-                    new="                if true { let _ = regions[ri];",
+                    rel_path="core/src/buffer_pool/maintenance.rs",
+                    old="            if self.evict_in(key, regions[ri]) {",
+                    new="            if true { let _ = regions[ri];",
                 ),
             ),
         ),
@@ -466,12 +466,12 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="DualMutablePublishedSurvivesRwClose",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/sessions.rs",
-                    old="                    self.block_has_page_in(id, region as u32)\n"
-                    "                        || (blk_region == region\n"
-                    "                            && !self.block_published_elsewhere(id, region as u32))",
-                    new="                    self.block_has_page_in(id, region as u32)\n"
-                    "                        || blk_region == region",
+                    rel_path="core/src/buffer_pool/maintenance.rs",
+                    old="                                self.block_has_page_in(id, region as u32)\n"
+                    "                                    || (blk_region == region\n"
+                    "                                        && !self.block_published_elsewhere(id, region as u32))",
+                    new="                                self.block_has_page_in(id, region as u32)\n"
+                    "                                    || blk_region == region",
                 ),
             ),
         ),
@@ -592,6 +592,28 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                     "            Some(Held::Shared(_)) => return Err(Cause::Position),\n"
                     "            None => return Err(Cause::Position),\n"
                     "        };",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="SnapshotDuringPendingMaintenance",
+            expected_prop="SnapshotRequiresQuiescentMaintenance",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/image.rs",
+                    old="        if self.has_pending_maintenance() {",
+                    new="        if false && self.has_pending_maintenance() {",
+                ),
+            ),
+        ),
+        shared_hazards.HazardSpec(
+            name="CloseLeavesStaleMaintenance",
+            expected_prop="CloseDropsClientMaintenance",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/sessions.rs",
+                    old="        self.maintenance_remove_client(client);",
+                    new="        let _ = client;",
                 ),
             ),
         ),

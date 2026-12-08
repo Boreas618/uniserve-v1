@@ -3453,4 +3453,117 @@ fn main() {
         }
         assert!(pool.check().is_ok());
     }
+
+    // =========================================================================
+    // 32. Bounded maintenance queue invariants:
+    //     - `SnapshotRequiresQuiescentMaintenance`: `snapshot()` refuses while
+    //       bounded maintenance is pending and succeeds once drained, with
+    //       high-priority requests interleaving under R1 monotonic numbering.
+    //     - `CloseDropsClientMaintenance`: `close(client)` drops queued
+    //       maintenance belonging to the closing session.
+    // =========================================================================
+    {
+        let mut rig = Rig::new((1_000_000, 1_000_000));
+        let (_kv, _, _) = rig.open(1, 1, false, 4, 4, None);
+        let q = (1u32, 0u16);
+        rig.attach(q, 1, GroupId(0));
+        rig.attach(q, 2, GroupId(0));
+        rig.placed(q, 1);
+        rig.placed(q, 2);
+        let ka = Key([0xA1u8; 32]);
+        let kb = Key([0xA2u8; 32]);
+        assert_eq!(
+            rig.take(
+                q,
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 0,
+                    key: ka,
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            ),
+            Some(Completion::Committed)
+        );
+        assert_eq!(
+            rig.take(
+                q,
+                Request::Commit {
+                    owner: OwnerId(2),
+                    class: 0,
+                    at: 0,
+                    key: kb,
+                    tokens: 1,
+                    after: Vec::new(),
+                },
+            ),
+            Some(Completion::Committed)
+        );
+
+        // Enqueue a bounded List (budget=0) so maintenance stays queued.
+        rig.seq += 1;
+        let list_id = RequestId(rig.seq);
+        rig.pool.take_budgeted(q, list_id, Request::List, 0);
+        if !rig.pool.has_pending_maintenance() {
+            fail(
+                "SnapshotRequiresQuiescentMaintenance",
+                "budget=0 List did not enqueue maintenance",
+            );
+        }
+        if rig.pool.snapshot().is_ok() {
+            fail(
+                "SnapshotRequiresQuiescentMaintenance",
+                "snapshot succeeded while bounded maintenance remained pending",
+            );
+        }
+
+        // Interleave a high-priority Pin on the same queue pair while List is pending.
+        rig.attach(q, 3, GroupId(0));
+        rig.seq += 1;
+        let pin_id = RequestId(rig.seq);
+        rig.pool.take_budgeted(
+            q,
+            pin_id,
+            Request::Pin {
+                owner: OwnerId(3),
+                class: 0,
+                at: 0,
+                keys: vec![ka],
+            },
+            1,
+        );
+        rig.settle();
+        let pin_res = rig.completion(q, pin_id);
+        assert!(
+            matches!(pin_res, Some(Completion::Pinned { ref blocks, .. }) if blocks.len() == 1)
+        );
+
+        // Step List 1 entry at a time to completion; snapshot succeeds once drained.
+        let mut steps = 0usize;
+        while rig.pool.step_maintenance(1) {
+            steps += 1;
+            assert!(steps < 16);
+        }
+        rig.settle();
+        let list_res = rig.completion(q, list_id);
+        assert!(matches!(list_res, Some(Completion::Listing { ref keys }) if keys.len() == 2));
+        assert!(rig.pool.snapshot().is_ok());
+        assert!(rig.pool.check().is_ok());
+
+        // Queue another List for session 1, then close session 1: maintenance must be dropped.
+        rig.seq += 1;
+        let stale_list = RequestId(rig.seq);
+        rig.pool.take_budgeted(q, stale_list, Request::List, 0);
+        assert!(rig.pool.has_pending_maintenance());
+        rig.pool.close(1);
+        if rig.pool.has_pending_maintenance() {
+            fail(
+                "CloseDropsClientMaintenance",
+                "close(client) left queued maintenance for closed session",
+            );
+        }
+        assert!(!rig.pool.step_maintenance(16));
+        assert!(rig.pool.check().is_ok());
+    }
 }

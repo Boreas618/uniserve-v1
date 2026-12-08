@@ -117,47 +117,17 @@ impl Serving {
     /// The pool's identities of the shared blocks a [`Migrate`] copied: each binds the copy
     /// `Contexts` keeps in the group under its digest, so a later [`Input::Reclaim`] of it finds
     /// it. A digest the group does not know, or one already bound, binds nothing.
-    pub(super) fn migrated(&mut self, migrated: Migrated)
+    pub(super) fn migrated_budgeted(&mut self, migrated: Migrated, budget: usize)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
         let Migrated { group, blocks } = migrated;
-        let mut keys: Vec<(usize, BlockKey)> = Vec::new();
-        let mut blocks = blocks;
-        if (group as usize) < self.contexts.shared.len() {
-            while blocks.len() > 0
-                invariant
-                    self.spec_inv(),
-                    (group as usize) < self.contexts.shared@.len(),
-                decreases blocks@.len(),
-            {
-                let (block, digest) = match blocks.pop() {
-                    Some(b) => b,
-                    None => break,
-                };
-                proof {
-                    assert(self.contexts.shared@[group as int].wf());
-                }
-                match self.contexts.shared[group as usize].get(&digest) {
-                    Some(entry) => {
-                        let unbound = entry.id.is_none();
-                        if unbound {
-                            keys.push((block, BlockKey {
-                                ver: entry.ver,
-                                ctx: entry.ctx,
-                                form: entry.form,
-                                digest,
-                                tokens: Ghost(entry.tokens@),
-                            }));
-                        }
-                    },
-                    None => {},
-                }
-            }
+        if (group as usize) >= self.contexts.shared.len() || blocks.len() == 0 {
+            return;
         }
-        self.learned(Learned { group, blocks: keys });
+        self.run_or_enqueue_work(PendingWork::MigrateBlocks { group, blocks, next: 0 }, budget);
     }
 }
 
