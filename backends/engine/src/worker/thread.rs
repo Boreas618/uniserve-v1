@@ -632,22 +632,37 @@ impl Thread {
     }
 
     /// Applies `requests` to the tables and stamps each with the number of the last job the rank
-    /// launched, as this group's stamp. A lend's request slot is settled first: its live blocks
-    /// hold the request's state on the device before the pool copies them
-    /// ([`Runner::settle_slot`]).
+    /// launched, as this group's stamp. Any lends in `requests` have their request slots settled
+    /// first in a single batched settle + wait so their live blocks hold the requests' state on
+    /// the device before the pool copies them ([`Runner::settle_slot`]).
     fn stamp(&mut self, mut requests: Vec<Request>) -> Result<Vec<Request>> {
         let group = self.tables.group();
 
-        for request in &mut requests {
+        // Batch state-ring settling across all `Request::Lend`s in this stamp call: a single
+        // lend settles its one slot (`Some(slot)`), while a multi-request cutover lend wave
+        // settles all active slots in one pre-compiled launch (`None`) and one event wait instead
+        // of `N` sequential settle launches + `N` `cuEventSynchronize` stalls.
+        let mut single_slot: Option<u32> = None;
+        let mut lend_slots = 0usize;
+        for request in &requests {
             if let Request::Lend { owner, .. } = request
                 && let Some(slot) = self.tables.slot(*owner)
+                && single_slot != Some(slot)
             {
-                let mut settled = Event::empty();
-                for runner in &mut self.runners {
-                    settled.join(runner.settle_slot(slot)?);
-                }
-                settled.wait()?;
+                single_slot = Some(slot);
+                lend_slots += 1;
             }
+        }
+        if lend_slots > 0 {
+            let target = (lend_slots == 1).then_some(single_slot).flatten();
+            let mut settled = Event::empty();
+            for runner in &mut self.runners {
+                settled.join(runner.settle_slot(target)?);
+            }
+            settled.wait()?;
+        }
+
+        for request in &mut requests {
             self.tables.apply_request(request)?;
             add_stamp(request, group, self.numbered.launched());
         }
