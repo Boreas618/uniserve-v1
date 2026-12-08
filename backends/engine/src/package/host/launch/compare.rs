@@ -228,17 +228,19 @@ impl TensorHost {
             return Ok(None);
         };
         let step = self.lent_step();
-        struct KeepGuard;
+        struct KeepGuard(bool);
         impl Drop for KeepGuard {
             fn drop(&mut self) {
-                let _ = ops::comparison::keep(false);
+                if self.0 {
+                    let _ = ops::comparison::keep(false);
+                }
             }
         }
         ops::comparison::keep(true).map_err(|error| error.to_string())?;
-        let keep = KeepGuard;
+        let mut keep = KeepGuard(true);
         let launched =
             replaced.launch_reference(key, arguments, handles, &mut self.launched, &step);
-        std::mem::forget(keep);
+        keep.0 = false;
         ops::comparison::keep(false).map_err(|error| error.to_string())?;
         launched
     }

@@ -845,7 +845,7 @@ fn the_qwen36_package_prefills_image_rows() {
     profiled(
         "a prefill of 2 rows of 256 tokens holding image rows",
         || {
-            let launches = step(&package, &batch, &[], |stated, ids, pages, state| {
+            step(&package, &batch, &[], |stated, ids, pages, state| {
                 let sampling = meta((rows, 4), DType::F32);
                 package
                     .step(
@@ -856,8 +856,7 @@ fn the_qwen36_package_prefills_image_rows() {
                         None,
                     )
                     .map(drop)
-            });
-            launches
+            })
         },
     );
 }
@@ -1120,7 +1119,7 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
             drafts + 1
         ),
         || {
-            let launches = step(model, &lent, axes, |stated, ids, pages, state| {
+            step(model, &lent, axes, |stated, ids, pages, state| {
                 let sampling = meta((tokens, 8), DType::F32);
                 model
                     .step(
@@ -1131,8 +1130,7 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
                         None,
                     )
                     .map(drop)
-            });
-            launches
+            })
         },
     );
 }

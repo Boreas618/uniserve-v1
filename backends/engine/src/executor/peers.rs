@@ -452,6 +452,10 @@ pub(crate) fn session(channel: &mut Connection) -> Result<(u64, Open, Opened)> {
 /// operation): its response, or why there is none.
 pub(crate) type PendingResponse = Receiver<std::result::Result<MainProcessResponse, String>>;
 
+/// One in-flight group job or generation lifecycle submission paired with its optional watermark
+/// reporter.
+type PendingSubmission = (Arc<SubmissionState>, Option<(Arc<Watermark>, usize)>);
+
 /// All in-flight submissions and non-group requests awaiting a response on one peer link, paired
 /// with the terminal close reason once the link stops accepting work. Keeping both maps and the
 /// terminal state under one mutex closes the TOCTOU window where an entry could be inserted after
@@ -459,7 +463,7 @@ pub(crate) type PendingResponse = Receiver<std::result::Result<MainProcessRespon
 #[derive(Default)]
 struct InFlight {
     /// Group jobs and generation lifecycle calls awaiting completion, keyed by frame id.
-    pending: HashMap<u64, (Arc<SubmissionState>, Option<(Arc<Watermark>, usize)>)>,
+    pending: HashMap<u64, PendingSubmission>,
     /// Non-group requests (session relay, data-plane operations) awaiting a response, by frame id.
     asked: HashMap<u64, Sender<std::result::Result<MainProcessResponse, String>>>,
     /// Set once `end_epoch` queues `Close` or the link fails and drains open entries.

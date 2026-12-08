@@ -277,20 +277,22 @@ pub(super) fn compute(
 
     // An update that keeps the model computes the reference by the call's own kernel launched
     // again over the real tensors, under the kept generation, whose modules it replaces.
-    struct KeepGuard;
+    struct KeepGuard(bool);
     impl Drop for KeepGuard {
         fn drop(&mut self) {
-            let _ = ops::comparison::keep(false);
+            if self.0 {
+                let _ = ops::comparison::keep(false);
+            }
         }
     }
     ops::comparison::keep(true).map_err(|error| error.to_string())?;
-    let keep = KeepGuard;
+    let mut keep = KeepGuard(true);
     let reference = loaded
         .registry
         .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
         .map(drop)
         .map_err(|error| error.to_string());
-    std::mem::forget(keep);
+    keep.0 = false;
     ops::comparison::keep(false).map_err(|error| error.to_string())?;
     let mut host = lock(&loaded.host);
     let handles = loaded.registry.objects_mut().handles_mut();
