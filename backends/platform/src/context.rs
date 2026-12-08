@@ -191,6 +191,11 @@ impl PrimaryContext {
         })
     }
 
+    /// Whether [`PrimaryContext::reset_all`] has already torn down this process's primary contexts.
+    pub fn is_reset() -> bool {
+        *RESET_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Destroys every active primary context of this process with
     /// `cuDevicePrimaryCtxReset`, whatever references to it remain, and
     /// returns the devices whose context was destroyed.

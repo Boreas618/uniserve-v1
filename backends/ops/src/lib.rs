@@ -68,8 +68,8 @@ pub use batch::{ContentBatch, ExpertExchange, ForwardBatch, NO_PAGE, NO_SLOT, sp
 pub use collective::Split;
 pub use comparison::{Compared, Comparison};
 pub use context::{
-    Context, ContextGuard, Generation, Group, InputCopy, Member, StepBarrier, clone_templates,
-    has_build, retarget, set_build, set_sources,
+    Context, ContextGuard, Generation, Group, InputCopy, Member, ScopeGuard, SourceScope,
+    StepBarrier, clone_templates, current_scope, retarget,
 };
 pub use dispatch::{begin_call, call, end_call, recording};
 pub use kernel::{

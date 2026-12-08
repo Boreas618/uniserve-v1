@@ -60,6 +60,7 @@ pub mod nccl;
 mod nvml;
 pub mod reclaim;
 mod regions;
+pub mod runtime;
 mod stream;
 mod sys;
 pub mod trace;
@@ -89,9 +90,8 @@ pub use memory::lease::{
 pub use memory::pool::{Budget, PoolKind, VirtualPool};
 pub use memory::private;
 pub use memory::vmm::{
-    DualMapping, GuardPage, HandleType, LiveReleasePacingGuard, PhysicalAllocation, Protection,
-    ReleasedSegments, SegmentKind, SegmentedMapping, ShareableHandle, created_bytes,
-    enter_live_release_pacing, live_release_pace_delay, live_release_pacing_active,
+    DualMapping, GuardPage, HandleType, PhysicalAllocation, Protection, ReleasedSegments,
+    SegmentKind, SegmentedMapping, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};
@@ -143,6 +143,12 @@ mod tests {
         shared::<Lease<ReadOnly>>();
         shared::<Lease<ReadWrite>>();
         shared::<Nvml>();
+        shared::<runtime::SlabLease>();
+        shared::<runtime::LoadedModule>();
+        shared::<runtime::RuntimeRegistry>();
+        shared::<runtime::MockRuntime>();
         movable::<nccl::Communicator>();
+        movable::<runtime::CommLease>();
+        movable::<runtime::CopyTicket>();
     }
 }
