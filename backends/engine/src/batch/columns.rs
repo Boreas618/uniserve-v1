@@ -138,6 +138,11 @@ pub(crate) fn write_adjustments(
             rows[2 * row + 1] = NO_SLOT;
             continue;
         }
+        if words == 0 {
+            return Err(ValidationError::message(
+                "banned tokens require a non-zero vocabulary",
+            ));
+        }
 
         let index = masks.len() / words;
         rows[2 * row + 1] = index as u32;
@@ -183,4 +188,22 @@ pub(crate) fn scored(
         });
     }
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_adjustments_handles_zero_vocabulary_without_panicking() {
+        let mut rows = vec![0_u32; 4];
+        let masks = write_adjustments(&[false, true], &[vec![], vec![]], 0, &mut rows)
+            .expect("empty ban lists succeed when vocabulary is zero");
+        assert!(masks.is_empty());
+        assert_eq!(rows, vec![0, NO_SLOT, 1, NO_SLOT]);
+
+        let err = write_adjustments(&[false], &[vec![1]], 0, &mut rows[..2])
+            .expect_err("non-empty banned tokens must be refused when vocabulary is zero");
+        assert!(err.to_string().contains("non-zero vocabulary"));
+    }
 }
