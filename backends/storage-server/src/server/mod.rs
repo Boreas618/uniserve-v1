@@ -126,6 +126,15 @@ enum Attachment {
     Storage(StorageId),
 }
 
+/// An in-flight same-PID device-to-device buffer-pool import delegated to the importing engine
+/// head ([`Event::LocalCopy`]), retained until [`Request::LocalCopyDone`] or head disconnect so
+/// fallback to the Transfer Server or clean failure always settles the pool task.
+struct PendingLocalCopy {
+    head: ClientId,
+    session: (String, u64),
+    spans: Vec<::storage::protocol::Span>,
+}
+
 /// The server's state and its listening socket.
 pub struct Server {
     listener: UnixListener,
@@ -177,6 +186,12 @@ pub struct Server {
     program: Option<Program>,
     /// A switchover of the server to a successor process under way ([`succession`]).
     switching: Option<succession::Switching>,
+    /// Same-PID local device-to-device buffer-pool imports delegated directly to the importing
+    /// engine head (`Event::LocalCopy`), keyed by pool task `number`.
+    local_copies: BTreeMap<u64, PendingLocalCopy>,
+    /// Delegated local copies whose engine head requested Transfer Server fallback while the
+    /// Transfer Server was still starting up.
+    fallback_local_copies: Vec<((String, u64), u64, Vec<::storage::protocol::Span>)>,
     /// The sessions of engine epochs with the deployments' buffer pools,
     /// and the pools' thread.
     sessions: sessions::Sessions,
@@ -236,6 +251,8 @@ impl Server {
             peer_weights: 0,
             events: Vec::new(),
             switching: None,
+            local_copies: BTreeMap::new(),
+            fallback_local_copies: Vec::new(),
             sessions: sessions::Sessions::new(&settings.server)?,
             readiness: None,
             directory: directory::Directory::new(node.clone(), &settings)?,
@@ -316,14 +333,31 @@ impl Server {
             derives,
             events,
             switching,
+            local_copies,
+            fallback_local_copies,
             sessions,
             directory,
             trace,
             ..
         } = self;
         drop((
-            listener, tcp, clients, peers, allocating, totals, reclaim, shootdowns, kv_storage,
-            moves, derives, events, switching, directory, trace,
+            listener,
+            tcp,
+            clients,
+            peers,
+            allocating,
+            totals,
+            reclaim,
+            shootdowns,
+            kv_storage,
+            moves,
+            derives,
+            events,
+            switching,
+            local_copies,
+            fallback_local_copies,
+            directory,
+            trace,
         ));
         let heavy = (storages, ledger, names, tally, sessions, transfers);
         let _ = std::thread::Builder::new()
@@ -1245,6 +1279,21 @@ impl Server {
                 self.reclaimed(id, *gpu, *exhausted)
             }
             (
+                Request::LocalCopyDone {
+                    number,
+                    ok,
+                    fallback,
+                },
+                Role::Head { epoch, .. },
+            ) => {
+                if !local || epoch == 0 {
+                    return Err(invalid(
+                        "local_copy_done must be reported by a local engine head (epoch > 0)",
+                    ));
+                }
+                self.local_copy_done(id, *number, *ok, *fallback)
+            }
+            (
                 Request::ExpirePending { deployment, epoch },
                 Role::Head {
                     deployment: caller_deployment,
@@ -2020,8 +2069,35 @@ impl Server {
                     number,
                     local,
                     remote,
+                    local_heads,
                 }) => {
                     if let Some(spans) = local {
+                        if let Some((dst_head, lender_head)) = local_heads
+                            && self.can_delegate_local_copy(dst_head, lender_head, &spans)
+                        {
+                            self.local_copies.insert(
+                                number,
+                                PendingLocalCopy {
+                                    head: dst_head,
+                                    session: session.clone(),
+                                    spans: spans.clone(),
+                                },
+                            );
+                            self.events.push((
+                                dst_head,
+                                Event::LocalCopy { number, spans },
+                                Vec::new(),
+                            ));
+                            let port = self.tcp.as_ref().map(|(_, address)| address.port());
+                            self.sessions.finish_transfer_start(
+                                session,
+                                number,
+                                Ok(()),
+                                remote,
+                                port,
+                            );
+                            continue;
+                        }
                         if self.transfers.starting() {
                             self.transfers.pending_pool_transfers.push(
                                 transfers::PendingPoolTransfer {
@@ -2045,7 +2121,7 @@ impl Server {
     /// Dispatches buffer pool transfers that arrived while the Transfer Server was starting up,
     /// once it has either connected or failed to start.
     fn drain_pending_pool_transfers(&mut self) {
-        if self.transfers.starting() || self.transfers.pending_pool_transfers.is_empty() {
+        if self.transfers.starting() {
             return;
         }
         let pending = std::mem::take(&mut self.transfers.pending_pool_transfers);
@@ -2056,6 +2132,129 @@ impl Server {
                 Some(transfer.local),
                 transfer.remote,
             );
+        }
+        let fallbacks = std::mem::take(&mut self.fallback_local_copies);
+        for (session, number, spans) in fallbacks {
+            if let Err((_, message)) = self.submit_for(
+                transfers::Owner::Pool { number },
+                &session.0,
+                &spans,
+                &::storage::protocol::Rounds::default(),
+                Priority::Request,
+                None,
+                &[],
+            ) {
+                tracing::warn!(
+                    deployment = session.0,
+                    number,
+                    %message,
+                    "fallback Transfer Server submission failed for delegated local copy"
+                );
+                self.sessions.end_pool_task(number, false);
+            }
+        }
+    }
+
+    /// Returns whether local import `spans` between `lender_head` and `dst_head` can run directly
+    /// inside their shared `hlse engine` OS process via [`Event::LocalCopy`] instead of the
+    /// Transfer Server: both heads must be local Unix clients sharing one OS PID, `dst_head` must
+    /// speak [`::storage::protocol::LOCAL_COPY_VERSION`], and every span must be a device-to-device
+    /// tensor copy.
+    fn can_delegate_local_copy(
+        &self,
+        dst_head: ClientId,
+        lender_head: ClientId,
+        spans: &[::storage::protocol::Span],
+    ) -> bool {
+        if spans.is_empty() {
+            return false;
+        }
+        let (Some(dst), Some(lender)) =
+            (self.clients.get(&dst_head), self.clients.get(&lender_head))
+        else {
+            return false;
+        };
+        if dst.pidfd.is_none()
+            || lender.pidfd.is_none()
+            || dst.pid != lender.pid
+            || dst.version < ::storage::protocol::LOCAL_COPY_VERSION
+        {
+            return false;
+        }
+        spans.iter().all(|span| {
+            matches!(
+                (&span.source, &span.destination),
+                (
+                    ::storage::protocol::Region::Tensor {
+                        at: Some(::storage::Location::Device { .. }),
+                        ..
+                    },
+                    ::storage::protocol::Region::Tensor {
+                        at: Some(::storage::Location::Device { .. }),
+                        ..
+                    }
+                )
+            )
+        })
+    }
+
+    /// Handles [`Request::LocalCopyDone`]: completes a same-PID delegated import or falls back to
+    /// the Transfer Server when the engine host reports `fallback = true`.
+    fn local_copy_done(
+        &mut self,
+        id: ClientId,
+        number: u64,
+        ok: bool,
+        fallback: bool,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let Some(pending) = self.local_copies.remove(&number) else {
+            return Err(invalid(&format!(
+                "local_copy_done named unknown or already completed task {number}"
+            )));
+        };
+        if pending.head != id {
+            self.local_copies.insert(number, pending);
+            return Err(invalid(&format!(
+                "local_copy_done for task {number} was sent by another client"
+            )));
+        }
+        if fallback {
+            if self.transfers.starting() {
+                self.fallback_local_copies
+                    .push((pending.session, number, pending.spans));
+            } else if let Err((_, message)) = self.submit_for(
+                transfers::Owner::Pool { number },
+                &pending.session.0,
+                &pending.spans,
+                &::storage::protocol::Rounds::default(),
+                Priority::Request,
+                None,
+                &[],
+            ) {
+                tracing::warn!(
+                    deployment = pending.session.0,
+                    number,
+                    %message,
+                    "fallback Transfer Server submission failed for delegated local copy"
+                );
+                self.sessions.end_pool_task(number, false);
+            }
+        } else {
+            self.sessions.end_pool_task(number, ok);
+        }
+        Ok(Handling::ok(Response::LocalCopyNoted))
+    }
+
+    /// Fails every in-flight [`Event::LocalCopy`] task delegated to a disconnected head client.
+    fn fail_local_copies_for(&mut self, id: ClientId) {
+        let lost: Vec<u64> = self
+            .local_copies
+            .iter()
+            .filter_map(|(&number, pending)| (pending.head == id).then_some(number))
+            .collect();
+        for number in lost {
+            self.local_copies.remove(&number);
+            self.sessions.end_pool_task(number, false);
         }
     }
 
@@ -2159,6 +2358,7 @@ impl Server {
             self.revoke(asked);
         }
         self.transfer_client_gone(id);
+        self.fail_local_copies_for(id);
         match &client.role {
             Some(Role::Worker { .. }) if client.pidfd.is_some() => {
                 self.reclaim_client_gone(id);

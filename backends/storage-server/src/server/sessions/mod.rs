@@ -199,6 +199,9 @@ pub(super) enum Dispatch {
         number: u64,
         local: Option<Vec<Span>>,
         remote: RemoteTransfers,
+        /// `(destination_head_client, lender_head_client)` for local buffer-pool imports whose
+        /// heads may share one OS `hlse engine` host process (`Event::LocalCopy`).
+        local_heads: Option<(ClientId, ClientId)>,
     },
     /// The parts of a retired host region, each as its storage and the pool number the connector
     /// maps it under: the main loop releases them ([`Sessions::fit_host_tiers`]).
@@ -962,6 +965,19 @@ impl Sessions {
             .chain(self.gone.iter().map(|(engine, id)| (engine, *id)))
             .find(|((of, ..), id)| of == deployment && *id == pool)
             .map(|((_, epoch, _), _)| *epoch)
+    }
+
+    /// Resolves the currently connected head [`ClientId`] owning buffer-pool session `pool` of
+    /// `deployment`, if that head is still connected.
+    pub(super) fn session_head_client(
+        &self,
+        deployment: &str,
+        pool: PoolSession,
+    ) -> Option<ClientId> {
+        self.open
+            .iter()
+            .find(|((of, ..), (_, id))| of == deployment && *id == pool)
+            .map(|(_, (client, _))| *client)
     }
 
     /// See [`Request::Grant`], from the local head `id` of `epoch` of `deployment`: the run of
@@ -2076,7 +2092,19 @@ impl Sessions {
         &mut self,
         session: &Session,
         number: u64,
+        tasks: BTreeMap<Option<String>, Vec<(Span, Here)>>,
+    ) -> Option<Dispatch> {
+        self.prepare_transfer_with_heads(session, number, tasks, None)
+    }
+
+    /// Like [`Self::prepare_transfer`], attaching `(dst_head, lender_head)` for same-host imports
+    /// eligible for in-process `Event::LocalCopy` delegation.
+    fn prepare_transfer_with_heads(
+        &mut self,
+        session: &Session,
+        number: u64,
         mut tasks: BTreeMap<Option<String>, Vec<(Span, Here)>>,
+        local_heads: Option<(ClientId, ClientId)>,
     ) -> Option<Dispatch> {
         if tasks.is_empty() {
             return None;
@@ -2097,6 +2125,7 @@ impl Sessions {
             number,
             local,
             remote: RemoteTransfers(remote),
+            local_heads,
         })
     }
 

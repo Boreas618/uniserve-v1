@@ -256,7 +256,8 @@ pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Res
                 | Event::AllocateBatch { .. }
                 | Event::Session { .. }
                 | Event::Reclaim { .. }
-                | Event::LiftReclaim { .. } => {}
+                | Event::LiftReclaim { .. }
+                | Event::LocalCopy { .. } => {}
             }
         }
         let finished = std::mem::take(&mut *lock(&shared.finished));
