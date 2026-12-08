@@ -32,9 +32,9 @@ use hlse::time::Instant;
 /// The time constant of the demand's moving average, in seconds.
 const SMOOTHING: f64 = 1.0;
 
-/// Prompts on the first groups, decodes on the others.
+/// Prompts on the first groups, decodes on the others, split in proportion to queued token demand.
 #[derive(Default)]
-pub struct Disaggregation {
+pub struct DemandSplit {
     /// The smoothed tokens waiting in prefill and in decode. Soft state: a replaced package
     /// starts again from the next queue it reads.
     prefill: f64,
@@ -43,7 +43,7 @@ pub struct Disaggregation {
     at: Option<Instant>,
 }
 
-impl Disaggregation {
+impl DemandSplit {
     /// Takes the demand the step's `requests` show into the averages, at the step's instant.
     fn observe(&mut self, requests: &Candidates<'_, Request>) {
         let (mut prefill, mut decode) = (0.0, 0.0);
@@ -85,9 +85,54 @@ impl Disaggregation {
     }
 }
 
-impl hlse::Checkpointable for Disaggregation {}
+/// Magic header and version tag for [`DemandSplit`] checkpoint snapshots.
+const CHECKPOINT_MAGIC: [u8; 4] = *b"DMND";
+const CHECKPOINT_VERSION: u8 = 1;
 
-impl Schedule for Disaggregation {
+impl hlse::Checkpointable for DemandSplit {
+    fn save(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 1 + 8 + 8 + 1 + 8);
+        out.extend_from_slice(&CHECKPOINT_MAGIC);
+        out.push(CHECKPOINT_VERSION);
+        out.extend_from_slice(&self.prefill.to_bits().to_le_bytes());
+        out.extend_from_slice(&self.decode.to_bits().to_le_bytes());
+        match self.at {
+            Some(at) => {
+                out.push(1);
+                out.extend_from_slice(&at.as_nanos().to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out
+    }
+
+    fn restore(&mut self, state: Vec<u8>) {
+        if state.len() < 22 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+            return;
+        }
+        let (Ok(prefill_bits), Ok(decode_bits)) = (
+            state[5..13].try_into().map(u64::from_le_bytes),
+            state[13..21].try_into().map(u64::from_le_bytes),
+        ) else {
+            return;
+        };
+        let at = match state[21] {
+            0 if state.len() == 22 => None,
+            1 if state.len() == 30 => {
+                let Ok(nanos) = state[22..30].try_into().map(u64::from_le_bytes) else {
+                    return;
+                };
+                Some(Instant::from_nanos(nanos))
+            }
+            _ => return,
+        };
+        self.prefill = f64::from_bits(prefill_bits);
+        self.decode = f64::from_bits(decode_bits);
+        self.at = at;
+    }
+}
+
+impl Schedule for DemandSplit {
     fn pick<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
@@ -164,7 +209,7 @@ impl Schedule for Disaggregation {
 
 /// Registers the schedule.
 pub fn register() {
-    register::policy::schedule(Disaggregation::default());
+    register::policy::schedule(DemandSplit::default());
 }
 
 #[cfg(test)]
@@ -199,7 +244,7 @@ mod tests {
         base.record(2, decoding(2, 1));
         base.record(3, waiting(3, 200));
         let work = base.pick(
-            &mut Disaggregation::default(),
+            &mut DemandSplit::default(),
             &[4096, 4096],
             budget(8192, 256),
         );
@@ -211,7 +256,7 @@ mod tests {
     #[test]
     fn a_new_request_is_routed_to_a_prefill_replica_then_transferred_to_a_decode_replica() {
         let mut base = Base::default();
-        let mut schedule = Disaggregation::default();
+        let mut schedule = DemandSplit::default();
         base.record(1, waiting(1, 64));
 
         let first = base.pick(&mut schedule, &[4096, 4096], budget(8192, 256));
@@ -228,7 +273,7 @@ mod tests {
         let mut base = Base::default();
         base.record(1, decoding(1, 0));
         base.record(2, waiting(2, 300));
-        let work = base.pick(&mut Disaggregation::default(), &[4096], budget(8192, 256));
+        let work = base.pick(&mut DemandSplit::default(), &[4096], budget(8192, 256));
 
         assert_eq!(work, [(0, 1, 1), (0, 2, 300)]);
     }
@@ -242,7 +287,7 @@ mod tests {
             base.record(id, waiting(id, 1));
         }
         let work = base.pick(
-            &mut Disaggregation::default(),
+            &mut DemandSplit::default(),
             &[100, 201, 200, 100],
             budget(8192, 256),
         );
@@ -256,11 +301,7 @@ mod tests {
             base.record(id, decoding(id, 0));
         }
         base.record(7, waiting(7, 2));
-        let work = base.pick(
-            &mut Disaggregation::default(),
-            &[4096; 4],
-            budget(8192, 256),
-        );
+        let work = base.pick(&mut DemandSplit::default(), &[4096; 4], budget(8192, 256));
         let groups: Vec<usize> = work.iter().map(|(group, ..)| *group).collect();
         assert_eq!(groups, [0, 1, 1, 2, 2, 3, 3]);
     }
@@ -268,7 +309,7 @@ mod tests {
     #[test]
     fn one_step_s_burst_does_not_move_the_ratio_but_a_lasting_change_does() {
         let mut base = Base::default();
-        let mut schedule = Disaggregation::default();
+        let mut schedule = DemandSplit::default();
         for id in 1..=6 {
             base.record(id, decoding(id, 3));
         }
@@ -297,8 +338,27 @@ mod tests {
             Block::new(BlockId(2), 0, Instant::from_nanos(3), 16),
         ];
 
-        let given = base.preempt(&mut Disaggregation::default(), Shortage::new(1, 16), blocks);
+        let given = base.preempt(&mut DemandSplit::default(), Shortage::new(1, 16), blocks);
 
         assert_eq!(given, ["block 2", "block 1", "request 2", "request 1"]);
+    }
+
+    #[test]
+    fn demand_split_checkpoint_roundtrip_preserves_ewma_state() {
+        use hlse::Checkpointable;
+
+        let mut sched = DemandSplit {
+            prefill: 120.5,
+            decode: 34.25,
+            at: Some(Instant::from_nanos(5_000_000)),
+        };
+        let snap = sched.save();
+        sched.prefill = 0.0;
+        sched.decode = 0.0;
+        sched.at = None;
+        sched.restore(snap);
+        assert_eq!(sched.prefill, 120.5);
+        assert_eq!(sched.decode, 34.25);
+        assert_eq!(sched.at, Some(Instant::from_nanos(5_000_000)));
     }
 }

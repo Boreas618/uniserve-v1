@@ -43,6 +43,20 @@ const PUBLISHER_LOW_BITS: u32 = 11;
 /// Nanoseconds in a millisecond.
 const MILLISECOND: u64 = 1_000_000;
 
+/// Maximum supported data-parallel ranks encoded in the 10-bit rank field of [`publisher_id`].
+pub const MAX_DP_RANKS: u32 = 1 << 10;
+
+/// Maximum per-call etcd timeout permitted on the shared probe thread, preventing multi-second
+/// network stalls from blocking synchronous response-close spans (`CloseSync`).
+const PROBE_ETCD_MAX_TIMEOUT: hlse::time::Duration = hlse::time::Duration::from_millis(500);
+
+/// Initial retry backoff after an etcd refresh failure on the event plane (1 second).
+const INITIAL_RETRY_BACKOFF_NS: u64 = 1_000_000_000;
+
+/// Maximum exponential backoff shift (`2^4 = 16x` initial retry backoff, capped at lease refresh
+/// period).
+const MAX_RETRY_SHIFT: u32 = 4;
+
 /// The storage tier Dynamo's router names `medium` by.
 fn storage_tier(medium: Medium) -> &'static str {
     match medium {
@@ -55,9 +69,15 @@ fn storage_tier(medium: Medium) -> &'static str {
 /// The id of the publisher of `topic` (0 KV events, 1 load) of rank `rank`, started at `now`
 /// (nanoseconds since the UNIX epoch): the start in milliseconds above 10 bits of the rank and
 /// the topic's bit, so a later start has the larger id.
-fn publisher_id(now: u64, rank: u32, topic: u64) -> u64 {
-    let low = (u64::from(rank) & 0x3ff) << 1 | topic;
-    ((now / MILLISECOND) << PUBLISHER_LOW_BITS | low) & PUBLISHER_IDS
+///
+/// Returns `None` if `rank >= MAX_DP_RANKS` (1024), preventing silent 10-bit truncation collisions
+/// across distinct data-parallel ranks.
+fn publisher_id(now: u64, rank: u32, topic: u64) -> Option<u64> {
+    if rank >= MAX_DP_RANKS {
+        return None;
+    }
+    let low = (u64::from(rank) << 1) | (topic & 1);
+    Some((((now / MILLISECOND) << PUBLISHER_LOW_BITS) | low) & PUBLISHER_IDS)
 }
 
 /// One publisher of one topic: its id and the sequence of its next message.
@@ -96,13 +116,24 @@ pub struct Publishers {
 }
 
 impl Publishers {
-    /// The publishers of rank `rank` started at `now` (nanoseconds since the UNIX epoch).
-    pub fn new(rank: u32, now: u64) -> Self {
-        Self {
-            events: Publisher::new(publisher_id(now, rank, 0)),
-            metrics: Publisher::new(publisher_id(now, rank, 1)),
+    /// The publishers of rank `rank` started at `now` (nanoseconds since the UNIX epoch), or
+    /// `None` if `rank >= MAX_DP_RANKS`.
+    pub fn try_new(rank: u32, now: u64) -> Option<Self> {
+        Some(Self {
+            events: Publisher::new(publisher_id(now, rank, 0)?),
+            metrics: Publisher::new(publisher_id(now, rank, 1)?),
             event: 0,
-        }
+        })
+    }
+
+    /// The publishers of rank `rank` started at `now` (nanoseconds since the UNIX epoch).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rank >= MAX_DP_RANKS`.
+    #[cfg(test)]
+    pub fn new(rank: u32, now: u64) -> Self {
+        Self::try_new(rank, now).expect("rank must be below MAX_DP_RANKS (1024)")
     }
 
     /// The id of the publisher of the rank's KV events.
@@ -223,19 +254,25 @@ pub struct EventPlane {
     etcd: Etcd,
     /// The worker's instance (its lease), once found.
     worker: Option<u64>,
-    /// When the records were last written, in nanoseconds since the UNIX epoch.
-    refreshed: Option<u64>,
+    /// Earliest instant (nanoseconds since the UNIX epoch) at which etcd refresh may run again,
+    /// enforcing lease-period spacing and exponential backoff on failure so etcd outages never
+    /// trigger per-step blocking retries on the probe thread.
+    next_refresh_ns: u64,
+    /// Consecutive etcd refresh failures for exponential retry backoff.
+    refresh_failures: u32,
     ranks: HashMap<u32, Rank>,
 }
 
 impl EventPlane {
     /// The event plane of the worker of `settings`, whose [`Settings::events`] states its port.
     pub fn new(settings: Settings) -> Self {
+        let probe_timeout = settings.timeout.min(PROBE_ETCD_MAX_TIMEOUT);
         Self {
-            etcd: Etcd::new(settings.etcd.clone(), settings.timeout),
+            etcd: Etcd::new(settings.etcd.clone(), probe_timeout),
             settings,
             worker: None,
-            refreshed: None,
+            next_refresh_ns: 0,
+            refresh_failures: 0,
             ranks: HashMap::new(),
         }
     }
@@ -261,6 +298,15 @@ impl EventPlane {
                 );
                 return;
             };
+            let Some(publishers) = Publishers::try_new(scheduler, now) else {
+                Self::log(
+                    Level::Warn,
+                    &format!(
+                        "rank {scheduler} exceeds maximum supported dp_rank ({MAX_DP_RANKS}); skipping event plane"
+                    ),
+                );
+                return;
+            };
             let host = self
                 .settings
                 .address
@@ -272,10 +318,14 @@ impl EventPlane {
                     tracker: Tracker::default(),
                     socket: Some(zmtp::Pub::new(format!("0.0.0.0:{port}"), true)),
                     endpoint: format!("tcp://{host}:{port}"),
-                    publishers: Publishers::new(scheduler, now),
+                    publishers,
                     recorded: false,
                 },
             );
+            // A newly discovered rank schedules an immediate refresh unless currently backing off.
+            if self.refresh_failures == 0 {
+                self.next_refresh_ns = 0;
+            }
         }
         if !matches!(event, SpanEvent::Flush { .. }) {
             if let Some(rank) = self.ranks.get_mut(&scheduler) {
@@ -306,17 +356,21 @@ impl EventPlane {
     }
 
     /// Finds the worker's instance and writes every rank's records under its lease, every third
-    /// of the lease's time to live and whenever a rank's records are not written: a new
-    /// instance makes every rank's publishers anew, since the routers of the last one forgot it.
+    /// of the lease's time to live and once for each newly seen rank, with bounded exponential
+    /// backoff on etcd failure so an outage never stalls every step flush on the probe thread.
     fn refresh(&mut self, now: u64) {
-        let period = u64::try_from(self.settings.lease_ttl.as_nanos() / 3).unwrap_or(u64::MAX);
-        let due = self
-            .refreshed
-            .is_none_or(|at| now.saturating_sub(at) >= period);
-        if !due && self.ranks.values().all(|rank| rank.recorded) {
+        if now < self.next_refresh_ns {
             return;
         }
-        self.refreshed = Some(now);
+        let period = u64::try_from(self.settings.lease_ttl.as_nanos() / 3).unwrap_or(u64::MAX);
+        let schedule_backoff = |failures: &mut u32, next_refresh_ns: &mut u64| {
+            let shift = (*failures).min(MAX_RETRY_SHIFT);
+            *failures = failures.saturating_add(1);
+            let delay = INITIAL_RETRY_BACKOFF_NS
+                .saturating_mul(1u64 << shift)
+                .min(period.max(INITIAL_RETRY_BACKOFF_NS));
+            *next_refresh_ns = now.saturating_add(delay);
+        };
 
         let worker = match worker::registered(&self.etcd, &self.settings) {
             Ok(instances) => instances.first().copied(),
@@ -325,24 +379,36 @@ impl EventPlane {
                     Level::Warn,
                     &format!("finding the worker's instance: {error}"),
                 );
+                schedule_backoff(&mut self.refresh_failures, &mut self.next_refresh_ns);
                 return;
             }
         };
         if worker != self.worker {
             for (&n, rank) in &mut self.ranks {
-                rank.publishers = Publishers::new(n, now);
-                rank.recorded = false;
+                if let Some(publishers) = Publishers::try_new(n, now) {
+                    rank.publishers = publishers;
+                    rank.recorded = false;
+                }
             }
             self.worker = worker;
         }
         let Some(worker) = worker else {
+            schedule_backoff(&mut self.refresh_failures, &mut self.next_refresh_ns);
             return;
         };
         let ranks: Vec<u32> = self.ranks.keys().copied().collect();
+        let mut had_error = false;
         for n in ranks {
             if let Err(error) = self.record(worker, n) {
+                had_error = true;
                 Self::log(Level::Warn, &format!("recording rank {n}: {error}"));
             }
+        }
+        if had_error {
+            schedule_backoff(&mut self.refresh_failures, &mut self.next_refresh_ns);
+        } else {
+            self.refresh_failures = 0;
+            self.next_refresh_ns = now.saturating_add(period);
         }
     }
 
@@ -620,5 +686,6 @@ mod tests {
         assert!(later.events_id() > earlier.metrics_id());
         assert!(earlier.events_id() <= PUBLISHER_IDS && later.metrics_id() <= PUBLISHER_IDS);
         assert_ne!(earlier.events_id(), earlier.metrics_id());
+        assert!(Publishers::try_new(MAX_DP_RANKS, now).is_none());
     }
 }

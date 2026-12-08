@@ -1,5 +1,6 @@
 //! Prometheus text exposition (`/metrics` [`Handler`](hlse::handler::Handler)) and
-//! OTLP/HTTP Protobuf push ([`Probe`](hlse::probe::Probe)) packaged for `wasm32-unknown-unknown`.
+//! OTLP/HTTP Protobuf push ([`Controller`](hlse::controller::Controller)) packaged for
+//! `wasm32-unknown-unknown`.
 //!
 //! Encodes Prometheus 0.0.4 text and OTLP Protobuf wire messages in pure Rust without linking
 //! `reqwest`, `opentelemetry-proto`, or `axum` into the daemon.
@@ -7,9 +8,12 @@
 pub mod otlp;
 pub mod prometheus;
 
+use hlse::Checkpointable;
+use hlse::controller::Controller;
 use hlse::handler::{Handler, Output, http};
-use hlse::probe::{Function, Probe, Span};
+use hlse::options::Options;
 use hlse::request::{Action, Request};
+use hlse::time::{Duration, Instant};
 
 pub use otlp::{ExportCursor, OtlpConfig, encode_logs_request, encode_metrics_request};
 pub use prometheus::exposition;
@@ -81,59 +85,86 @@ impl Handler for Prometheus {
     }
 }
 
-/// The OTLP/HTTP push of the deployment's series and events: attached to the schedule's `pick`
-/// for its clock, it pushes what the collector has not taken every `period_ns`.
-pub struct OtlpProbe {
+/// Magic header and version tag for [`OtlpExporter`] checkpoint snapshots.
+const CHECKPOINT_MAGIC: [u8; 4] = *b"OTLP";
+const CHECKPOINT_VERSION: u8 = 1;
+/// Maximum consecutive-failure backoff multiplier (`2^4 = 16x` base period).
+const MAX_BACKOFF_SHIFT: u32 = 4;
+
+/// The OTLP/HTTP exporter of the deployment's series and events: registered as a periodic
+/// [`Controller`] (completely off the inference/probe hot path), pushing unexported observations
+/// every `period_ns` with independent per-endpoint cursor advancement and failure backoff.
+pub struct OtlpExporter {
     config: OtlpConfig,
     cursor: ExportCursor,
     last_push_ns: u64,
+    consecutive_failures: u32,
 }
 
-impl OtlpProbe {
-    /// The push to the collector `config` states.
+impl OtlpExporter {
+    /// The exporter to the collector `config` states.
     pub fn new(config: OtlpConfig) -> Self {
         Self {
             config,
             cursor: ExportCursor::default(),
             last_push_ns: 0,
+            consecutive_failures: 0,
         }
     }
 
-    /// Pushes the `points` and `events` the collector has not taken once `period_ns` passed
-    /// since the last push. The cursor advances past them only once the collector accepted
-    /// both (a 2xx answer), so a refused or failed push is sent again at the next.
+    /// Returns the effective interval before the next push, applying bounded exponential backoff
+    /// after consecutive collector failures.
+    fn effective_period_ns(&self) -> u64 {
+        let shift = self.consecutive_failures.min(MAX_BACKOFF_SHIFT);
+        self.config.period_ns.saturating_mul(1u64 << shift)
+    }
+
+    /// Pushes the `points` and `events` the collector has not taken once the effective period has
+    /// passed since the last push. Each endpoint (`/v1/metrics` and `/v1/logs`) advances its own
+    /// cursor immediately upon a 2xx response so a failure on `/v1/logs` never duplicates already
+    /// accepted metrics.
     pub fn push_if_due(&mut self, now_ns: u64, points: &[StatRow], events: &[EventRow]) {
-        if now_ns.saturating_sub(self.last_push_ns) < self.config.period_ns {
+        if now_ns.saturating_sub(self.last_push_ns) < self.effective_period_ns() {
             return;
         }
         self.last_push_ns = now_ns;
 
         let (pending_points, pending_events) = self.cursor.select(points, events);
-        let pushes = [
-            (
-                "/v1/metrics",
-                !pending_points.is_empty(),
-                encode_metrics_request(&self.config.deployment, &pending_points),
-            ),
-            (
-                "/v1/logs",
-                !pending_events.is_empty(),
-                encode_logs_request(&self.config.deployment, &pending_events),
-            ),
-        ];
-        for (path, due, body) in pushes {
-            if !due {
-                continue;
-            }
-            if let Err(error) = self.post(path, body) {
-                hlse::base::log(
-                    hlse::abi::Level::Warn,
-                    &format!("telemetry.otlp: pushing {path}: {error}"),
-                );
-                return;
+        let mut failed = false;
+
+        if !pending_points.is_empty() {
+            let body = encode_metrics_request(&self.config.deployment, &pending_points);
+            match self.post("/v1/metrics", body) {
+                Ok(()) => self.cursor.advance_metrics(&pending_points),
+                Err(error) => {
+                    failed = true;
+                    hlse::base::log(
+                        hlse::abi::Level::Warn,
+                        &format!("telemetry.otlp: pushing /v1/metrics: {error}"),
+                    );
+                }
             }
         }
-        self.cursor.advance(&pending_points, &pending_events);
+
+        if !failed && !pending_events.is_empty() {
+            let body = encode_logs_request(&self.config.deployment, &pending_events);
+            match self.post("/v1/logs", body) {
+                Ok(()) => self.cursor.advance_events(&pending_events),
+                Err(error) => {
+                    failed = true;
+                    hlse::base::log(
+                        hlse::abi::Level::Warn,
+                        &format!("telemetry.otlp: pushing /v1/logs: {error}"),
+                    );
+                }
+            }
+        }
+
+        if failed {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        } else {
+            self.consecutive_failures = 0;
+        }
     }
 
     /// Posts the OTLP message `body` at `path` and checks the collector accepted it.
@@ -162,20 +193,48 @@ impl OtlpProbe {
     }
 }
 
-impl Probe for OtlpProbe {
-    fn enabled(&self, function: &Function) -> bool {
-        function.is("Schedule::pick")
+impl Checkpointable for OtlpExporter {
+    fn save(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 1 + 8 * 3);
+        out.extend_from_slice(&CHECKPOINT_MAGIC);
+        out.push(CHECKPOINT_VERSION);
+        out.extend_from_slice(&self.cursor.from_ns.to_le_bytes());
+        out.extend_from_slice(&self.cursor.after_event_id.to_le_bytes());
+        out.extend_from_slice(&self.last_push_ns.to_le_bytes());
+        out
     }
 
-    fn on_close(&mut self, span: &Span) {
-        let Some(points) = rows::<StatRow>(hlse::base::observation_stats(&[]), "stats") else {
+    fn restore(&mut self, state: Vec<u8>) {
+        if state.len() != 29 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+            return;
+        }
+        let Ok(from_ns) = state[5..13].try_into().map(i64::from_le_bytes) else {
             return;
         };
+        let Ok(after_event_id) = state[13..21].try_into().map(u64::from_le_bytes) else {
+            return;
+        };
+        let Ok(last_push_ns) = state[21..29].try_into().map(u64::from_le_bytes) else {
+            return;
+        };
+        self.cursor.from_ns = from_ns;
+        self.cursor.after_event_id = after_event_id;
+        self.last_push_ns = last_push_ns;
+        self.consecutive_failures = 0;
+    }
+}
+
+impl Controller for OtlpExporter {
+    fn period(&self) -> Duration {
+        Duration::from_nanos(self.config.period_ns)
+    }
+
+    fn tune(&mut self, _options: &Options) -> Option<Options> {
+        let points = rows::<StatRow>(hlse::base::observation_stats(&[]), "stats")?;
         let read = hlse::base::observation_events(&[], self.cursor.after_event_id, 65_536);
-        let Some(events) = rows::<EventRow>(read, "events") else {
-            return;
-        };
-        self.push_if_due(span.end().as_nanos(), &points, &events);
+        let events = rows::<EventRow>(read, "events")?;
+        self.push_if_due(Instant::now().as_nanos(), &points, &events);
+        None
     }
 }
 
@@ -209,11 +268,11 @@ pub fn register() {
     hlse::register::protocol::handler("/metrics", Prometheus);
 }
 
-/// Registers the Prometheus `/metrics` handler and the push of the deployment's series and
-/// events to the OTLP collector `config` states (`telemetry.otlp`), from a deployment's `main`.
+/// Registers the Prometheus `/metrics` handler and the periodic OTLP exporter controller
+/// (`telemetry.otlp`) to the collector `config` states, from a deployment's `main`.
 pub fn register_with(config: OtlpConfig) {
     register();
-    hlse::register::protocol::probe("telemetry.otlp", OtlpProbe::new(config));
+    hlse::register::policy::controller("telemetry.otlp", OtlpExporter::new(config));
 }
 
 #[cfg(test)]
@@ -461,14 +520,15 @@ mod tests {
         });
 
         let config = OtlpConfig::parse_endpoint("collector", "dev", 10).unwrap();
-        let mut probe = OtlpProbe::new(config);
+        let mut exporter = OtlpExporter::new(config);
         let (points, events) = observations(100, 1);
 
-        // A refused push takes nothing: the next one sends the same series and its events.
-        base.run(|| probe.push_if_due(10, &points, &events));
+        // A refused push backs off to 2x period; retrying at 30 succeeds and resets backoff.
+        base.run(|| exporter.push_if_due(10, &points, &events));
         *status.lock().unwrap() = 200;
-        base.run(|| probe.push_if_due(20, &points, &events));
-        base.run(|| probe.push_if_due(30, &points, &events));
+        base.run(|| exporter.push_if_due(20, &points, &events));
+        base.run(|| exporter.push_if_due(30, &points, &events));
+        base.run(|| exporter.push_if_due(40, &points, &events));
 
         let pushes = received.lock().unwrap().clone();
         assert_eq!(
@@ -480,5 +540,52 @@ mod tests {
             ]
         );
         assert!(base.logged().iter().any(|line| line.contains("503")));
+    }
+
+    #[test]
+    fn partial_metrics_success_does_not_duplicate_when_logs_fail_and_checkpoints_roundtrip() {
+        use std::sync::{Arc, Mutex};
+
+        let received: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
+        let fail_logs = Arc::new(Mutex::new(true));
+        let mut base = hlse_testing::Base::default();
+        let (log, should_fail) = (Arc::clone(&received), Arc::clone(&fail_logs));
+        base.serve("collector:4318", move |written| {
+            let (_, request) = http::parse_request(written).unwrap()?;
+            let status = if request.path() == "/v1/logs" && *should_fail.lock().unwrap() {
+                503
+            } else {
+                200
+            };
+            log.lock()
+                .unwrap()
+                .push((request.path().to_owned(), status));
+            Some(http::Response::new(status).to_http1_bytes())
+        });
+
+        let config = OtlpConfig::parse_endpoint("collector", "dev", 10).unwrap();
+        let mut exporter = OtlpExporter::new(config.clone());
+        let (points, events) = observations(100, 7);
+
+        // /v1/metrics succeeds (advances metrics cursor), /v1/logs fails (does not advance logs).
+        base.run(|| exporter.push_if_due(10, &points, &events));
+
+        // Checkpoint and restore into a fresh exporter; metrics cursor survives reload so only
+        // /v1/logs is retried once the collector recovers.
+        let snap = exporter.save();
+        let mut restored = OtlpExporter::new(config);
+        restored.restore(snap);
+        *fail_logs.lock().unwrap() = false;
+        base.run(|| restored.push_if_due(30, &points, &events));
+
+        let pushes = received.lock().unwrap().clone();
+        assert_eq!(
+            pushes,
+            vec![
+                ("/v1/metrics".to_owned(), 200),
+                ("/v1/logs".to_owned(), 503),
+                ("/v1/logs".to_owned(), 200),
+            ]
+        );
     }
 }

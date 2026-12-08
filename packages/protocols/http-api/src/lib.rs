@@ -7,7 +7,7 @@
 //! paths to the admin listener, before any handler reads it.
 
 use hlse::handler::{Failure, Handler, Output, http};
-use hlse::request::{Action, Request};
+use hlse::request::Request;
 use serde_json::json;
 
 /// The root HTTP/1.1 handler.
@@ -69,10 +69,7 @@ impl Handler for HttpApi {
 
     /// Every request this handler accepts is a reply it wrote whole.
     fn respond(&self, request: &Request, _outputs: &[Output]) -> hlse::handler::Response {
-        match request.action() {
-            Some(Action::Reply(bytes)) => hlse::handler::Response::finished(bytes.clone()),
-            _ => hlse::handler::Response::finished(Vec::new()),
-        }
+        openai::reply_only(request)
     }
 }
 

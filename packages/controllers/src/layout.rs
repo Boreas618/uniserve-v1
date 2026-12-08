@@ -107,7 +107,99 @@ impl Layout {
     }
 }
 
-impl hlse::Checkpointable for Layout {}
+/// Magic header and version tag for [`Layout`] checkpoint snapshots.
+const CHECKPOINT_MAGIC: [u8; 4] = *b"LAYT";
+const CHECKPOINT_VERSION: u8 = 1;
+
+impl hlse::Checkpointable for Layout {
+    fn save(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 1 + 8 + 1 + 16 + 4 + self.records.len() * 32);
+        out.extend_from_slice(&CHECKPOINT_MAGIC);
+        out.push(CHECKPOINT_VERSION);
+        out.extend_from_slice(&self.calls.to_le_bytes());
+        match self.serving {
+            Some((layout, since)) => {
+                out.push(1);
+                out.extend_from_slice(&(layout as u64).to_le_bytes());
+                out.extend_from_slice(&since.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        for (&(layout, range), record) in &self.records {
+            out.extend_from_slice(&(layout as u64).to_le_bytes());
+            out.extend_from_slice(&(range as u64).to_le_bytes());
+            out.extend_from_slice(&record.mean.to_bits().to_le_bytes());
+            out.extend_from_slice(&record.samples.to_le_bytes());
+        }
+        out
+    }
+
+    fn restore(&mut self, state: Vec<u8>) {
+        if state.len() < 18 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+            return;
+        }
+        fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = buf.split_at_checked(n)?;
+            *buf = rest;
+            Some(head)
+        }
+        fn take_u64(buf: &mut &[u8]) -> Option<u64> {
+            take(buf, 8)?.try_into().ok().map(u64::from_le_bytes)
+        }
+        let mut cursor = &state[5..];
+        let Some(calls) = take_u64(&mut cursor) else {
+            return;
+        };
+        let Some(&[has_serving]) = take(&mut cursor, 1) else {
+            return;
+        };
+        let serving = if has_serving == 1 {
+            let (Some(layout), Some(since)) = (take_u64(&mut cursor), take_u64(&mut cursor)) else {
+                return;
+            };
+            let Ok(layout) = usize::try_from(layout) else {
+                return;
+            };
+            Some((layout, since))
+        } else {
+            None
+        };
+        let Some(count_bytes) = take(&mut cursor, 4) else {
+            return;
+        };
+        let Ok(count) = count_bytes.try_into().map(u32::from_le_bytes) else {
+            return;
+        };
+        let mut records = BTreeMap::new();
+        for _ in 0..count {
+            let (Some(layout), Some(range), Some(mean_bits), Some(samples)) = (
+                take_u64(&mut cursor),
+                take_u64(&mut cursor),
+                take_u64(&mut cursor),
+                take_u64(&mut cursor),
+            ) else {
+                return;
+            };
+            let (Ok(layout), Ok(range)) = (usize::try_from(layout), usize::try_from(range)) else {
+                return;
+            };
+            records.insert(
+                (layout, range),
+                Record {
+                    mean: f64::from_bits(mean_bits),
+                    samples,
+                },
+            );
+        }
+        if !cursor.is_empty() {
+            return;
+        }
+        self.calls = calls;
+        self.serving = serving;
+        self.records = records;
+    }
+}
 
 impl Controller for Layout {
     fn period(&self) -> Duration {
@@ -227,5 +319,34 @@ mod tests {
         base.options_mut().tensor_parallel_size = 4;
         let options = base.options_mut().clone();
         assert_eq!(base.run(|| layout.tune(&options)), None);
+    }
+
+    #[test]
+    fn layout_checkpoint_roundtrip_preserves_records_serving_and_calls() {
+        use hlse::Checkpointable;
+
+        let mut layout = Layout::new(bounds());
+        layout.calls = 12;
+        layout.serving = Some((1, 5));
+        layout.records.insert(
+            (0, 2),
+            Record {
+                mean: 123.5,
+                samples: 4,
+            },
+        );
+        let snap = layout.save();
+
+        let mut restored = Layout::new(bounds());
+        restored.restore(snap);
+        assert_eq!(restored.calls, 12);
+        assert_eq!(restored.serving, Some((1, 5)));
+        assert_eq!(
+            restored.records.get(&(0, 2)),
+            Some(&Record {
+                mean: 123.5,
+                samples: 4,
+            })
+        );
     }
 }

@@ -17,8 +17,8 @@ fn main() {
     accept::register();
     host_tier::register();
     schedules::arrival::register();
-    // The pages of every arena, with a recurrent state's copy kept every 256 positions.
-    allocators::slab::register(256);
+    // The pages of every arena, with a recurrent state's copy kept at the default interval.
+    allocators::slab::register(allocators::slab::DEFAULT_CHECKPOINT_INTERVAL);
     graph_runner::register();
     qwen3::register();
     qwen36::register();
