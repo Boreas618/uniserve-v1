@@ -193,10 +193,16 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
     }
 
     trace_read(stream, from)?;
-    // SAFETY: the source is leased for the call; the destination is borrowed until the point
-    // below was observed, behind the copy.
+    // Drain preceding GPU work on `stream` via a blocking event wait BEFORE submitting the
+    // pageable `cuMemcpyAsync`: CUDA executes pageable D2H copies synchronously under the
+    // driver/context synchronization path while busy-spinning in userspace, which would
+    // otherwise stall co-resident serving threads on the same GPU whenever `stream` waits behind
+    // an active kernel or collective.
+    Point::record_blocking(stream)?.wait()?;
+    // SAFETY: the source is leased for the call; the destination is borrowed until the blocking
+    // point below is observed behind the copy.
     unsafe { memcpy_async(to.as_mut_ptr() as u64, from.address(), to.len(), stream) }?;
-    Point::record(stream)?.wait()?;
+    Point::record_blocking(stream)?.wait()?;
     Ok(())
 }
 

@@ -93,7 +93,7 @@ pub use memory::vmm::{
     DualMapping, GuardPage, HandleType, PhysicalAllocation, Protection, ReleasedSegments,
     SegmentKind, SegmentedMapping, ShareableHandle, created_bytes,
 };
-pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
+pub use nccl::{Communicator, DataType, HostExchange, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};
 pub use stream::{
     CaptureStatus, CudaEvent, Device, EventFlags, Observed, Point, Quiet, Stream, WaitValue, Watch,

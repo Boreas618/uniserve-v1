@@ -32,6 +32,17 @@ use crate::{DeviceId, Error, Lease, PrimaryContext, Result, Stream};
 /// overrides this attribute.
 const GRAPH_USAGE_ONE_GRAPH: i32 = 1;
 
+/// Host-side byte exchange across every rank of one communicator group.
+///
+/// Multi-host MNNVL fabric setup uses this to exchange capability metadata, 64-byte
+/// `CUmemFabricHandle` descriptors, and all-or-nothing consensus over CPU sockets without
+/// launching GPU collectives on devices concurrently serving a co-resident epoch.
+pub trait HostExchange {
+    /// Gathers `send` (identical byte length on every rank of the communicator group) in
+    /// communicator-rank order `0..size`, returning `size * send.len()` bytes.
+    fn all_gather(&self, send: &[u8]) -> Result<Vec<u8>>;
+}
+
 /// The 128-byte rendezvous token every rank of a communicator initializes
 /// with. Rank 0 creates it and the caller hands it to the other ranks.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,26 +240,32 @@ impl Communicator {
     /// (`CU_MEM_HANDLE_TYPE_FABRIC`), also establishes a cross-process/multi-host
     /// [`SymmetricHeap`]; otherwise falls back transparently to standard NCCL.
     pub fn init(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
-        Self::init_with_local_count(device, size, rank, None, id)
+        let mut comm = Self::init_nccl(device, size, rank, id)?;
+        if size >= 2 {
+            let began = std::time::Instant::now();
+            comm.symmetric = fabric::rendezvous_fabric_over_nccl(&comm, device, size, rank, id);
+            comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
+        }
+        Ok(comm)
     }
 
-    /// Joins communicator `id` as `rank` of `size` on `device`, with an optional count of ranks
-    /// belonging to the current OS process (`local_count`).
+    /// Joins communicator `id` as `rank` of `size` on `device`, conducting multi-host MNNVL
+    /// fabric multicast setup over `exchange` (CPU sockets) instead of GPU NCCL collectives.
     ///
-    /// When `local_count` is provided, multi-host fabric multicast setup aligns even its initial
-    /// Phase 1 NCCL collective across all local ranks under [`crate::driver_gate`], preventing
-    /// driver-syncing VMM calls from overlapping a partially-launched local collective.
-    pub fn init_with_local_count(
+    /// Avoiding GPU collective launches during fabric setup eliminates cross-node AB-BA deadlocks
+    /// when a co-resident epoch is simultaneously running multi-node collectives on the same GPUs.
+    pub fn init_with_exchange(
         device: DeviceId,
         size: i32,
         rank: i32,
-        local_count: Option<usize>,
+        exchange: &dyn HostExchange,
         id: &UniqueId,
     ) -> Result<Self> {
         let mut comm = Self::init_nccl(device, size, rank, id)?;
         if size >= 2 {
             let began = std::time::Instant::now();
-            comm.symmetric = fabric::rendezvous_fabric(&comm, device, size, rank, local_count, id);
+            comm.symmetric =
+                fabric::rendezvous_fabric_with_exchange(device, size, rank, exchange, id);
             comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
         }
         Ok(comm)

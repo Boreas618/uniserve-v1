@@ -261,6 +261,85 @@ impl HostGroup {
         })
     }
 
+    /// Gathers one fixed-width record from every member of `members` into `records` in `members`
+    /// order (`0..members.len()`), exchanging frames only over the pairwise connections joining
+    /// `members`.
+    ///
+    /// Disjoint subgroups of a [`HostGroup`] may call this concurrently and for different numbers
+    /// of rounds without interfering on each other's connections.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when `records` is not `local.len() * members.len()`, when `members`
+    /// names an out-of-range or duplicate rank, or when this rank is not in `members`; a transport
+    /// error when a peer is lost or sends a record of another width.
+    pub(crate) fn all_gather_subgroup(
+        &self,
+        members: &[usize],
+        local: &[u8],
+        records: &mut [u8],
+    ) -> Result<()> {
+        let width = local.len();
+        let expected = width
+            .checked_mul(members.len())
+            .ok_or_else(|| Error::Invalid("subgroup host gather byte length overflows".into()))?;
+        if records.len() != expected {
+            return Err(Error::Invalid(format!(
+                "a fixed subgroup host gather of {width}-byte records fills {expected} bytes, not \
+                 {} bytes",
+                records.len()
+            )));
+        }
+
+        let mut my_pos = None;
+        for (pos, &member) in members.iter().enumerate() {
+            if member >= self.size() {
+                return Err(Error::Invalid(format!(
+                    "subgroup member {member} is outside the host group of {}",
+                    self.size()
+                )));
+            }
+            if members[..pos].contains(&member) {
+                return Err(Error::Invalid(format!(
+                    "subgroup names member {member} more than once"
+                )));
+            }
+            if member == self.rank {
+                my_pos = Some(pos);
+            }
+        }
+        let my_pos = my_pos.ok_or_else(|| {
+            Error::Invalid(format!(
+                "host group member {} is not in the subgroup",
+                self.rank
+            ))
+        })?;
+
+        records[my_pos * width..(my_pos + 1) * width].copy_from_slice(local);
+        let others: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|&member| member != self.rank)
+            .collect();
+        if others.is_empty() {
+            return Ok(());
+        }
+
+        self.exchange_peers(Some(local), &others, &others, |member, received| {
+            if received.len() != width {
+                return Err(Error::transport(format!(
+                    "host group member {member} sent a record of another width"
+                )));
+            }
+            let pos = members
+                .iter()
+                .position(|&m| m == member)
+                .ok_or_else(|| Error::Invariant(format!("unexpected subgroup member {member}")))?;
+            records[pos * width..(pos + 1) * width].copy_from_slice(&received);
+            Ok(())
+        })
+    }
+
     /// Broadcasts member `root`'s bytes and returns them on every member. Only `root` supplies
     /// `value`.
     ///
@@ -330,26 +409,39 @@ impl HostGroup {
         &self,
         value: Option<&[u8]>,
         sources: Option<&[usize]>,
+        take: impl FnMut(usize, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let all_others: Vec<usize> = (0..self.size)
+            .filter(|&member| member != self.rank)
+            .collect();
+        let targets: &[usize] = if value.is_some() { &all_others } else { &[] };
+        let sources: &[usize] = sources.unwrap_or(&all_others);
+        self.exchange_peers(value, targets, sources, take)
+    }
+
+    /// Exchanges frames only with the specified `targets` (sends) and `sources` (receives) so
+    /// disjoint subgroups can run independent collectives over their own pairwise connections.
+    fn exchange_peers(
+        &self,
+        value: Option<&[u8]>,
+        targets: &[usize],
+        sources: &[usize],
         mut take: impl FnMut(usize, Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let mut peers = lock(&self.peers);
         if let Some(value) = value {
             let frame = Value(value.to_vec());
-            for (member, peer) in peers.iter_mut().enumerate() {
-                if let Some(connection) = peer {
-                    connection
-                        .send(&frame)
-                        .map_err(|error| lost(member, error))?;
-                }
+            for &member in targets {
+                let connection = peers[member].as_mut().ok_or_else(|| {
+                    Error::Invariant(format!("host group has no connection to {member}"))
+                })?;
+                connection
+                    .send(&frame)
+                    .map_err(|error| lost(member, error))?;
             }
         }
 
-        let mut waiting: Vec<usize> = match sources {
-            Some(sources) => sources.to_vec(),
-            None => (0..peers.len())
-                .filter(|&member| member != self.rank)
-                .collect(),
-        };
+        let mut waiting: Vec<usize> = sources.to_vec();
         loop {
             // Every value that arrived whole is taken.
             let mut index = 0;
@@ -370,8 +462,8 @@ impl HostGroup {
 
             // Every send writes what its socket takes now.
             let mut writing = false;
-            for (member, peer) in peers.iter_mut().enumerate() {
-                if let Some(connection) = peer
+            for &member in targets {
+                if let Some(connection) = peers[member].as_mut()
                     && connection.wants_write()
                 {
                     writing |= !connection
@@ -393,7 +485,7 @@ impl HostGroup {
                     if waiting.contains(&member) {
                         events |= libc::POLLIN;
                     }
-                    if connection.wants_write() {
+                    if targets.contains(&member) && connection.wants_write() {
                         events |= libc::POLLOUT;
                     }
                     (events != 0).then(|| poll_fd(connection.as_raw_fd(), events))
@@ -1054,5 +1146,89 @@ mod tests {
 
         let refused = HostGroup::world(alone, &[0], 2).map(drop).unwrap_err();
         assert!(refused.to_string().contains("in time"), "{refused}");
+    }
+
+    /// Disjoint subgroups run independent rounds without cross-talk, and subsequent full-group
+    /// collectives remain aligned even when one subgroup ran fewer rounds than the other.
+    #[test]
+    fn disjoint_subgroups_gather_independently_before_full_group_barrier() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let results = world(listener, &[&[0, 1, 2], &[3, 4, 5]], 6, |group| {
+            let sub_a = [0usize, 3, 5];
+            let sub_b = [1usize, 2, 4];
+            if sub_a.contains(&group.rank()) {
+                // Subgroup A runs 1 round.
+                let mut out = [0u8; 6];
+                group
+                    .all_gather_subgroup(
+                        &sub_a,
+                        &(group.rank() as u16 + 100).to_le_bytes(),
+                        &mut out,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    out,
+                    [100u16, 103, 105]
+                        .into_iter()
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                );
+            } else {
+                // Subgroup B runs 3 rounds concurrently with A finishing early.
+                for round in 0u16..3 {
+                    let mut out = [0u8; 6];
+                    group
+                        .all_gather_subgroup(
+                            &sub_b,
+                            &(group.rank() as u16 + round * 10).to_le_bytes(),
+                            &mut out,
+                        )
+                        .unwrap();
+                    let expected: Vec<u8> = [1u16, 2, 4]
+                        .into_iter()
+                        .flat_map(|r| (r + round * 10).to_le_bytes())
+                        .collect();
+                    assert_eq!(out.as_slice(), expected.as_slice());
+                }
+            }
+            // Full-group collective afterwards confirms zero stray frames across subgroups.
+            let mut all = [0u8; 6];
+            group
+                .all_gather_fixed(&[group.rank() as u8], &mut all)
+                .unwrap();
+            all
+        });
+        for all in results {
+            assert_eq!(all, [0, 1, 2, 3, 4, 5]);
+        }
+    }
+
+    #[test]
+    fn subgroup_gather_rejects_invalid_membership_and_buffer_length() {
+        let members = HostGroup::local(3).unwrap();
+        let r0 = &members[0];
+        let mut buf = [0u8; 4];
+        assert!(
+            r0.all_gather_subgroup(&[1, 2], &[0u8; 2], &mut buf)
+                .is_err()
+        );
+        assert!(
+            r0.all_gather_subgroup(&[0, 0], &[0u8; 2], &mut buf)
+                .is_err()
+        );
+        assert!(
+            r0.all_gather_subgroup(&[0, 3], &[0u8; 2], &mut buf)
+                .is_err()
+        );
+        let mut short = [0u8; 3];
+        assert!(
+            r0.all_gather_subgroup(&[0, 1], &[0u8; 2], &mut short)
+                .is_err()
+        );
+        // Single-member subgroup copies directly without touching any socket.
+        let mut single = [0u8; 2];
+        r0.all_gather_subgroup(&[0], &[7, 9], &mut single).unwrap();
+        assert_eq!(single, [7, 9]);
     }
 }

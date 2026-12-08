@@ -2,24 +2,24 @@
 //!
 //! When a communicator spans processes or hosts joined by an MNNVL fabric domain (e.g. multi-tray
 //! GB200 NVLink domains with IMEX active), [`rendezvous_fabric`] establishes one shared multicast
-//! fabric arena during [`super::Communicator::init`]:
+//! fabric arena during [`super::Communicator::init_with_exchange`] (over CPU/TCP [`HostExchange`],
+//! launching zero GPU collectives on co-resident serving devices) or standalone
+//! [`super::Communicator::init`]:
 //!
-//! 1. All ranks exchange local capability, granularity, and a per-process identity tag over NCCL
-//!    (`all_gather`) to agree all-or-nothing on fabric multicast and group local GPUs sharing a
-//!    process.
+//! 1. All ranks exchange local capability, granularity, and a per-process identity tag (`all_gather`)
+//!    to agree all-or-nothing on fabric multicast and group local GPUs sharing a process.
 //! 2. Rank 0 creates one `CU_MEM_HANDLE_TYPE_FABRIC` multicast object (`ARENA_BYTES`, rounded up
-//!    to `N` whole granules), exports its 64-byte fabric handle, and broadcasts it via NCCL. Each
-//!    process imports the multicast handle once and adds every local device
-//!    (`cuMulticastAddDevice`), followed by an NCCL barrier so all devices join before any rank
-//!    binds physical memory.
+//!    to `N` whole granules), exports its 64-byte fabric handle, and broadcasts it. Each process
+//!    imports the multicast handle once and adds every local device (`cuMulticastAddDevice`),
+//!    followed by a global barrier so all devices join before any rank binds physical memory.
 //! 3. Each rank allocates `N` independent granule-sized (`gran`, 2 MiB on GB200)
 //!    `CU_MEM_HANDLE_TYPE_FABRIC` physical handles, binds granule `g` at offset `g * gran` onto
 //!    the multicast object (`cuMulticastBindMem`), maps its full multicast view, zeroes all `N`
 //!    granules, exports their 64-byte fabric handles, and exchanges all ranks' fabric handles via
-//!    NCCL `all_gather`.
+//!    `all_gather`.
 //! 4. Each process builds one shared [`FabricTeam`] holding local ranks' physical handles and
 //!    remote ranks' fabric descriptors (imported lazily on first carve), confirms readiness with
-//!    a final NCCL barrier, and returns a [`SymmetricHeap`].
+//!    a final global barrier, and returns a [`SymmetricHeap`].
 //!
 //! Later [`SymmetricHeap::reserve`] calls carve `k` contiguous granules deterministically from the
 //! pre-backed arena and map each rank's `k` granule handles with `offset = 0, size = gran` into a
@@ -30,23 +30,22 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::multicast::{
     CU_MULTICAST_GRANULARITY_MINIMUM, CuMulticastObjectProp, Fill, MulticastApi, NOMINAL_BYTES,
     RENDEZVOUS_TIMEOUT, Reservation, SymmetricHeap, SymmetricWindow, fill_device_memory, lcm,
     map_and_grant_at, wait_condvar_timeout,
 };
-use super::{Communicator, DataType, ReduceOp, UniqueId};
+use super::{Communicator, DataType, HostExchange, ReduceOp, UniqueId};
 use crate::driver::{Driver, driver, in_context};
 use crate::memory::copy::{copy_from_host, copy_to_host, memset_d8};
 use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
 use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, PrimaryContext,
+    DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, Point, PrimaryContext,
     Result, Stream, lock, reclaim,
 };
 
@@ -69,6 +68,11 @@ fn process_tag() -> u64 {
         if tag == 0 { 1 } else { tag }
     })
 }
+
+/// Number of granules processed per `enter_background()` + `lock_device_window()` chunk during
+/// Phase 3a fabric arena allocation and temporary zeroing map so co-resident serving epochs
+/// interleave collective launches without stalls.
+const FABRIC_SETUP_CHUNK: usize = 4;
 
 /// Maximum granules coalesced into one `cuMemUnmap` call under `driver_gate` (16 × 2 MiB = 32 MiB),
 /// bounding each driver-gate hold while cutting TLB shootdowns by 16× vs per-granule unmaps.
@@ -141,101 +145,142 @@ fn unmap_chunk_runs(
     runs
 }
 
-/// Synchronous NCCL `all_gather` of host byte slices (`send.len()` per rank -> `size * send.len()`).
+/// Control-plane transport used by [`rendezvous_fabric`] to exchange small metadata, 64-byte
+/// `CUmemFabricHandle` descriptors, and all-or-nothing consensus flags across ranks.
 ///
-/// When `launch_align` is `Some((key, local_count))`, all `local_count` local ranks rendezvous
-/// after completing private buffer allocation and H2D copy, enter
-/// [`crate::driver_gate::enter_collective_submit`] together across the non-blocking NCCL enqueue,
-/// and exit before waiting for remote hosts in `copy_to_host`.
-fn nccl_all_gather(
-    comm: &Communicator,
-    stream: &Stream,
-    send: &[u8],
-    recv: &mut [u8],
-    launch_align: Option<(LocalGatherKey, usize)>,
-) -> Result<()> {
-    let device = comm.device();
-    let d_send = private::allocate(device, send.len())?;
-    let d_recv = private::allocate(device, recv.len())?;
-    let send_lease = d_send.lease();
-    let recv_lease = d_recv.lease();
-    let issued = copy_from_host(&send_lease, send, stream)?;
-    {
-        let _permit = match launch_align {
-            Some((key, local_count)) => Some(acquire_collective_launch_permit(
-                key,
-                local_count,
-                RENDEZVOUS_TIMEOUT,
-            )?),
-            None => None,
-        };
-        comm.all_gather(
-            stream,
-            &send_lease,
-            &recv_lease,
-            send.len(),
-            DataType::Uint8,
-        )?;
-    }
-    copy_to_host(recv, &recv_lease, stream)?;
-    drop(issued);
-    Ok(())
+/// Engine callers supply [`Self::Host`], which runs purely over CPU/TCP sockets with zero GPU
+/// collective launches on co-resident serving devices. Standalone [`Communicator::init`] callers
+/// without a host socket mesh fall back to [`Self::Nccl`].
+enum FabricTransport<'a> {
+    Host {
+        exchange: &'a dyn HostExchange,
+        size: usize,
+    },
+    Nccl {
+        comm: &'a Communicator,
+        stream: Stream,
+    },
 }
 
-/// Synchronous NCCL `broadcast` of a host byte slice from `root` to every rank.
-fn nccl_broadcast(
-    comm: &Communicator,
-    stream: &Stream,
-    buf: &mut [u8],
-    root: i32,
-    launch_align: Option<(LocalGatherKey, usize)>,
-) -> Result<()> {
-    let device = comm.device();
-    let d_buf = private::allocate(device, buf.len())?;
-    let lease = d_buf.lease();
-    let issued = copy_from_host(&lease, buf, stream)?;
-    {
-        let _permit = match launch_align {
-            Some((key, local_count)) => Some(acquire_collective_launch_permit(
-                key,
-                local_count,
-                RENDEZVOUS_TIMEOUT,
-            )?),
-            None => None,
-        };
-        comm.broadcast(stream, &lease, &lease, buf.len(), DataType::Uint8, root)?;
+impl FabricTransport<'_> {
+    fn all_gather(&self, send: &[u8], recv: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Host { exchange, size } => {
+                let expected = send
+                    .len()
+                    .checked_mul(*size)
+                    .ok_or_else(|| Error::invalid("fabric host all_gather byte length overflow"))?;
+                if recv.len() != expected {
+                    return Err(Error::invalid(format!(
+                        "fabric host all_gather buffer length {} != expected {expected}",
+                        recv.len()
+                    )));
+                }
+                let gathered = exchange.all_gather(send)?;
+                if gathered.len() != expected {
+                    return Err(Error::invalid(format!(
+                        "fabric host all_gather returned {} bytes, expected {expected}",
+                        gathered.len()
+                    )));
+                }
+                recv.copy_from_slice(&gathered);
+                Ok(())
+            }
+            Self::Nccl { comm, stream } => {
+                let device = comm.device();
+                let d_send = private::allocate(device, send.len())?;
+                let d_recv = private::allocate(device, recv.len())?;
+                let send_lease = d_send.lease();
+                let recv_lease = d_recv.lease();
+                let issued = copy_from_host(&send_lease, send, stream)?;
+                comm.all_gather(
+                    stream,
+                    &send_lease,
+                    &recv_lease,
+                    send.len(),
+                    DataType::Uint8,
+                )?;
+                copy_to_host(recv, &recv_lease, stream)?;
+                drop(issued);
+                Ok(())
+            }
+        }
     }
-    copy_to_host(buf, &lease, stream)?;
-    drop(issued);
-    Ok(())
-}
 
-/// Synchronous NCCL `all_reduce(Min)` over one `u64` flag for all-or-nothing cross-host consensus.
-fn nccl_all_reduce_min(
-    comm: &Communicator,
-    stream: &Stream,
-    value: u64,
-    launch_align: Option<(LocalGatherKey, usize)>,
-) -> Result<u64> {
-    let device = comm.device();
-    let d_buf = private::allocate(device, size_of::<u64>())?;
-    let lease = d_buf.lease();
-    let issued = copy_from_host(&lease, &value.to_ne_bytes(), stream)?;
-    {
-        let _permit = match launch_align {
-            Some((key, local_count)) => Some(acquire_collective_launch_permit(
-                key,
-                local_count,
-                RENDEZVOUS_TIMEOUT,
-            )?),
-            None => None,
-        };
-        comm.all_reduce(stream, &lease, &lease, 1, DataType::Uint64, ReduceOp::Min)?;
+    fn broadcast(&self, buf: &mut [u8], root: usize) -> Result<()> {
+        match self {
+            Self::Host { exchange, size } => {
+                if root >= *size {
+                    return Err(Error::invalid(format!(
+                        "fabric host broadcast root {root} outside group of {size}"
+                    )));
+                }
+                let expected = buf
+                    .len()
+                    .checked_mul(*size)
+                    .ok_or_else(|| Error::invalid("fabric host broadcast byte length overflow"))?;
+                let gathered = exchange.all_gather(buf)?;
+                if gathered.len() != expected {
+                    return Err(Error::invalid(format!(
+                        "fabric host broadcast returned {} bytes, expected {expected}",
+                        gathered.len()
+                    )));
+                }
+                let offset = root * buf.len();
+                buf.copy_from_slice(&gathered[offset..offset + buf.len()]);
+                Ok(())
+            }
+            Self::Nccl { comm, stream } => {
+                let root_i32 = i32::try_from(root)
+                    .map_err(|_| Error::invalid("fabric broadcast root overflows i32"))?;
+                let device = comm.device();
+                let d_buf = private::allocate(device, buf.len())?;
+                let lease = d_buf.lease();
+                let issued = copy_from_host(&lease, buf, stream)?;
+                comm.broadcast(stream, &lease, &lease, buf.len(), DataType::Uint8, root_i32)?;
+                copy_to_host(buf, &lease, stream)?;
+                drop(issued);
+                Ok(())
+            }
+        }
     }
-    let mut out = [0_u8; size_of::<u64>()];
-    copy_to_host(&mut out, &lease, stream)?;
-    drop(issued);
-    Ok(u64::from_ne_bytes(out))
+
+    fn all_reduce_min_u64(&self, value: u64) -> Result<u64> {
+        match self {
+            Self::Host { exchange, size } => {
+                let expected = size_of::<u64>() * *size;
+                let gathered = exchange.all_gather(&value.to_ne_bytes())?;
+                if gathered.len() != expected {
+                    return Err(Error::invalid(format!(
+                        "fabric host all_reduce_min returned {} bytes, expected {expected}",
+                        gathered.len()
+                    )));
+                }
+                let (chunks, remainder) = gathered.as_chunks::<{ size_of::<u64>() }>();
+                if !remainder.is_empty() {
+                    return Err(Error::invalid(
+                        "unaligned fabric host all_reduce_min buffer",
+                    ));
+                }
+                let mut minimum = u64::MAX;
+                for &chunk in chunks {
+                    minimum = minimum.min(u64::from_ne_bytes(chunk));
+                }
+                Ok(minimum)
+            }
+            Self::Nccl { comm, stream } => {
+                let device = comm.device();
+                let d_buf = private::allocate(device, size_of::<u64>())?;
+                let lease = d_buf.lease();
+                let issued = copy_from_host(&lease, &value.to_ne_bytes(), stream)?;
+                comm.all_reduce(stream, &lease, &lease, 1, DataType::Uint64, ReduceOp::Min)?;
+                let mut out = [0_u8; size_of::<u64>()];
+                copy_to_host(&mut out, &lease, stream)?;
+                drop(issued);
+                Ok(u64::from_ne_bytes(out))
+            }
+        }
+    }
 }
 
 /// One local rank's device state inside a [`FabricTeam`].
@@ -506,7 +551,7 @@ impl FabricTeam {
                 let stream = Stream::new(slice.device)?;
                 // SAFETY: fresh allocation exclusively owned by this buffer.
                 unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
-                stream.synchronize()?;
+                Point::record_blocking(&stream)?.wait()?;
                 Ok(local)
             })();
             match alloc_res {
@@ -731,140 +776,8 @@ impl Drop for FabricTeam {
     }
 }
 
-/// Process-local multi-GPU launch alignment barrier for NCCL collectives inside
-/// [`rendezvous_fabric`]. Ensures all `local_count` ranks enter
-/// [`crate::driver_gate::enter_collective_submit`] together across the non-blocking NCCL stream
-/// enqueue and exit once every local rank finishes enqueueing, preventing concurrent VMM driver
-/// calls from draining a partially-launched local collective.
-struct LocalLaunchState {
-    arrived: usize,
-    released: bool,
-    aborted: bool,
-}
-
-struct LocalLaunchSlot {
-    state: Mutex<LocalLaunchState>,
-    ready: Condvar,
-    remaining: AtomicUsize,
-}
-
-type LocalLaunchTable = Mutex<HashMap<LocalGatherKey, Arc<LocalLaunchSlot>>>;
-
-fn local_launch_table() -> &'static LocalLaunchTable {
-    static TABLE: OnceLock<LocalLaunchTable> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-struct FabricLaunchPermit {
-    slot: Option<Arc<LocalLaunchSlot>>,
-}
-
-impl Drop for FabricLaunchPermit {
-    fn drop(&mut self) {
-        match self.slot.take() {
-            Some(slot) => {
-                if slot.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    crate::driver_gate::exit_collective_submit();
-                }
-            }
-            None => {
-                crate::driver_gate::exit_collective_submit();
-            }
-        }
-    }
-}
-
-fn acquire_collective_launch_permit(
-    key: LocalGatherKey,
-    local_count: usize,
-    timeout: Duration,
-) -> Result<FabricLaunchPermit> {
-    if local_count <= 1 {
-        crate::driver_gate::enter_collective_submit();
-        return Ok(FabricLaunchPermit { slot: None });
-    }
-
-    let slot = {
-        let mut table = lock(local_launch_table());
-        Arc::clone(table.entry(key).or_insert_with(|| {
-            Arc::new(LocalLaunchSlot {
-                state: Mutex::new(LocalLaunchState {
-                    arrived: 0,
-                    released: false,
-                    aborted: false,
-                }),
-                ready: Condvar::new(),
-                remaining: AtomicUsize::new(local_count),
-            })
-        }))
-    };
-
-    let is_last = {
-        let mut state = lock(&slot.state);
-        if state.aborted {
-            drop(state);
-            lock(local_launch_table()).remove(&key);
-            return Err(Error::invalid(
-                "fabric collective launch barrier aborted by a peer rank",
-            ));
-        }
-        state.arrived += 1;
-        state.arrived == local_count
-    };
-
-    if is_last {
-        // Acquire the process-wide collective submit gate outside `slot.state` so waiting peers
-        // never contend on the barrier mutex while the gate drains active driver ops.
-        crate::driver_gate::enter_collective_submit();
-        let mut state = lock(&slot.state);
-        if state.aborted {
-            drop(state);
-            crate::driver_gate::exit_collective_submit();
-            lock(local_launch_table()).remove(&key);
-            return Err(Error::invalid(
-                "fabric collective launch barrier timed out before release",
-            ));
-        }
-        state.released = true;
-        slot.ready.notify_all();
-        drop(state);
-        lock(local_launch_table()).remove(&key);
-        return Ok(FabricLaunchPermit { slot: Some(slot) });
-    }
-
-    let deadline = Instant::now() + timeout;
-    let mut state = lock(&slot.state);
-    while !state.released && !state.aborted {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            state.aborted = true;
-            slot.ready.notify_all();
-            break;
-        };
-        if remaining.is_zero() {
-            state.aborted = true;
-            slot.ready.notify_all();
-            break;
-        }
-        let wait_res;
-        (state, wait_res) = wait_condvar_timeout(&slot.ready, state, remaining);
-        if wait_res.timed_out() && !state.released {
-            state.aborted = true;
-            slot.ready.notify_all();
-            break;
-        }
-    }
-    if !state.released {
-        drop(state);
-        lock(local_launch_table()).remove(&key);
-        return Err(Error::invalid(
-            "fabric collective launch barrier timed out waiting for local peers",
-        ));
-    }
-    drop(state);
-    Ok(FabricLaunchPermit { slot: Some(slot) })
-}
-
-/// Process-local multi-GPU gathering barrier used between NCCL phases (never held across NCCL).
+/// Process-local multi-GPU gathering barrier used between cross-host phases (never held across
+/// cross-host communication).
 struct LocalGatherState {
     items: Vec<Option<Box<dyn std::any::Any + Send>>>,
     arrived: usize,
@@ -1119,22 +1032,51 @@ fn probe_local_fabric(
     Some(lcm(mc_gran, phys_gran))
 }
 
+/// Establish a cross-process / multi-host MNNVL fabric [`SymmetricHeap`] using a CPU-side
+/// [`HostExchange`] transport (zero GPU collective launches during setup).
+pub(super) fn rendezvous_fabric_with_exchange(
+    device: DeviceId,
+    size: i32,
+    rank: i32,
+    exchange: &dyn HostExchange,
+    id: &UniqueId,
+) -> Option<SymmetricHeap> {
+    let size_usize = usize::try_from(size).ok()?;
+    let transport = FabricTransport::Host {
+        exchange,
+        size: size_usize,
+    };
+    rendezvous_fabric(device, size, rank, &transport, id)
+}
+
 /// Establish a cross-process / multi-host MNNVL fabric [`SymmetricHeap`] over an already-initialized
-/// NCCL [`Communicator`].
-///
-/// All-or-nothing across all `size` ranks: if any rank lacks NVSwitch multicast or MNNVL fabric
-/// handles, or if any setup step fails, every rank returns `None` cleanly and falls back to NCCL.
-///
-/// When `local_count_hint` is `Some(n)` (known upfront by the caller from process identity
-/// exchange), Phase 1's initial NCCL `all_gather` also aligns all `n` local ranks through
-/// `driver_gate::enter_collective_submit()`; Phases 2–4 always use the exact discovered
-/// `local_count`.
-pub(super) fn rendezvous_fabric(
+/// NCCL [`Communicator`] (used only by standalone [`Communicator::init`] callers without a host
+/// socket exchange).
+pub(super) fn rendezvous_fabric_over_nccl(
     comm: &Communicator,
     device: DeviceId,
     size: i32,
     rank: i32,
-    local_count_hint: Option<usize>,
+    id: &UniqueId,
+) -> Option<SymmetricHeap> {
+    let stream = Stream::new(device).ok()?;
+    let transport = FabricTransport::Nccl { comm, stream };
+    rendezvous_fabric(device, size, rank, &transport, id)
+}
+
+/// Establish a cross-process / multi-host MNNVL fabric [`SymmetricHeap`] over `transport`.
+///
+/// All-or-nothing across all `size` ranks: if any rank lacks NVSwitch multicast or MNNVL fabric
+/// handles, or if any setup step fails, every rank returns `None` cleanly and falls back to NCCL.
+///
+/// Heavy local CUDA RM/VMM/multicast operations are serialized through
+/// [`crate::driver_gate::enter_background`] in small chunks and never held across any cross-host
+/// `transport` call, keeping co-resident serving epochs free of both deadlocks and long stalls.
+fn rendezvous_fabric(
+    device: DeviceId,
+    size: i32,
+    rank: i32,
+    transport: &FabricTransport<'_>,
     id: &UniqueId,
 ) -> Option<SymmetricHeap> {
     let size_usize = usize::try_from(size).ok()?;
@@ -1142,11 +1084,10 @@ pub(super) fn rendezvous_fabric(
     if size_usize < 2 || rank_usize >= size_usize {
         return None;
     }
-    let stream = Stream::new(device).ok()?;
     let api = MulticastApi::get();
     let driver_res = driver().ok();
 
-    // Phase 1: Exchange `(ok, local_gran, proc_tag)` across all ranks via NCCL.
+    // Phase 1: Exchange `(ok, local_gran, proc_tag)` across all ranks.
     let my_tag = process_tag();
     let local_gran = api
         .zip(driver_res)
@@ -1157,10 +1098,7 @@ pub(super) fn rendezvous_fabric(
     send_p1[16..24].copy_from_slice(&my_tag.to_ne_bytes());
 
     let mut recv_p1 = vec![0_u8; size_usize * 24];
-    let p1_align = local_count_hint
-        .filter(|&n| n >= 1)
-        .map(|n| ((id.0, 10), n));
-    nccl_all_gather(comm, &stream, &send_p1, &mut recv_p1, p1_align).ok()?;
+    transport.all_gather(&send_p1, &mut recv_p1).ok()?;
 
     let mut global_gran = 1usize;
     let mut local_ranks = Vec::new();
@@ -1196,6 +1134,7 @@ pub(super) fn rendezvous_fabric(
                 handle_types: u64::from(sys::CU_MEM_HANDLE_TYPE_FABRIC),
                 flags: 0,
             };
+            let _background = crate::driver_gate::enter_background();
             let mut raw = 0_u64;
             {
                 let _gate = crate::driver_gate::enter_driver_op();
@@ -1222,14 +1161,7 @@ pub(super) fn rendezvous_fabric(
         None
     };
 
-    nccl_broadcast(
-        comm,
-        &stream,
-        &mut mc_bcast,
-        0,
-        Some(((id.0, 11), local_count)),
-    )
-    .ok()?;
+    transport.broadcast(&mut mc_bcast, 0).ok()?;
     let mc_ok = u64::from_ne_bytes(mc_bcast[0..8].try_into().ok()?);
     if mc_ok == 0 {
         return None;
@@ -1261,9 +1193,13 @@ pub(super) fn rendezvous_fabric(
             }
             let mc_handle = match rank0_owned {
                 Some(owned) => owned,
-                None => import_fabric(driver, &mc_fabric).ok()?,
+                None => {
+                    let _background = crate::driver_gate::enter_background();
+                    import_fabric(driver, &mc_fabric).ok()?
+                }
             };
             for &dh in &dev_handles {
+                let _background = crate::driver_gate::enter_background();
                 let _gate = crate::driver_gate::enter_driver_op();
                 driver
                     .check(
@@ -1281,13 +1217,9 @@ pub(super) fn rendezvous_fabric(
 
     // Phase 2d: Global barrier confirming every device across all hosts joined `mc_handle` before
     // any rank calls `cuMulticastBindMem`.
-    let add_ok = nccl_all_reduce_min(
-        comm,
-        &stream,
-        u64::from(shared_mc.is_some()),
-        Some(((id.0, 12), local_count)),
-    )
-    .ok()?;
+    let add_ok = transport
+        .all_reduce_min_u64(u64::from(shared_mc.is_some()))
+        .ok()?;
     if add_ok == 0 {
         return None;
     }
@@ -1317,62 +1249,74 @@ pub(super) fn rendezvous_fabric(
             reservation: Some(reservation),
         };
         let mut my_fabrics = Vec::with_capacity(num_granules);
-        {
-            // Lock order: `lock_device_window(device) < driver_gate < CUDA driver locks`.
-            // Release `driver_gate` after every single granule so co-resident serving epochs can
-            // interleave collective `cuGraphLaunch` calls without driver-lock stalls.
-            let _window = private::lock_device_window(device);
-            for g in 0..num_granules {
-                let (phys, fab) = {
-                    let _gate = crate::driver_gate::enter_driver_op();
-                    let mut raw_phys = 0_u64;
-                    driver.check(
-                        // SAFETY: driver allocates one `global_gran`-sized fabric physical granule.
-                        unsafe { (driver.mem_create)(&mut raw_phys, global_gran, &alloc_prop, 0) },
-                        "cuMemCreate",
-                    )?;
-                    // SAFETY: fresh physical allocation owned here.
-                    let phys = unsafe { OwnedAllocationHandle::from_raw(raw_phys) };
-                    driver.check(
-                        // SAFETY: all devices joined `mc_handle` before Phase 2d barrier.
-                        unsafe {
-                            (api.bind_mem)(
-                                shared_mc.handle.raw(),
-                                g * global_gran,
-                                phys.raw(),
-                                0,
-                                global_gran,
-                                0,
-                            )
-                        },
-                        "cuMulticastBindMem",
-                    )?;
-                    let fab = export_fabric(driver, phys.raw())?;
-                    (phys, fab)
-                };
-                bound.phys.push(phys);
-                bound.bound_granules = g + 1;
-                my_fabrics.push(fab);
-                if (g + 1) % 8 == 0 && g + 1 < num_granules {
-                    std::thread::yield_now();
+        // Lock order: `background_lane < capture_plan_gate < lock_device_window(device) <
+        // driver_gate < CUDA driver locks`. Release both `lock_device_window` and `background_lane`
+        // every `FABRIC_SETUP_CHUNK` granules while marking each created granule live immediately
+        // inside `lock_device_window` so NVML accounting stays exact and co-resident serving epochs
+        // interleave without stalls.
+        for chunk_start in (0..num_granules).step_by(FABRIC_SETUP_CHUNK) {
+            let chunk_end = (chunk_start + FABRIC_SETUP_CHUNK).min(num_granules);
+            {
+                let _background = crate::driver_gate::enter_background();
+                let _window = private::lock_device_window(device);
+                for g in chunk_start..chunk_end {
+                    let (phys, fab) = {
+                        let _gate = crate::driver_gate::enter_driver_op();
+                        let mut raw_phys = 0_u64;
+                        driver.check(
+                            // SAFETY: driver allocates one `global_gran`-sized fabric physical
+                            // granule.
+                            unsafe {
+                                (driver.mem_create)(&mut raw_phys, global_gran, &alloc_prop, 0)
+                            },
+                            "cuMemCreate",
+                        )?;
+                        // SAFETY: fresh physical allocation owned here.
+                        let phys = unsafe { OwnedAllocationHandle::from_raw(raw_phys) };
+                        if let Some(ref res) = bound.reservation {
+                            res.add_nvml_live(global_gran as u64);
+                        }
+                        driver.check(
+                            // SAFETY: all devices joined `mc_handle` before Phase 2d barrier.
+                            unsafe {
+                                (api.bind_mem)(
+                                    shared_mc.handle.raw(),
+                                    g * global_gran,
+                                    phys.raw(),
+                                    0,
+                                    global_gran,
+                                    0,
+                                )
+                            },
+                            "cuMulticastBindMem",
+                        )?;
+                        let fab = export_fabric(driver, phys.raw())?;
+                        (phys, fab)
+                    };
+                    bound.phys.push(phys);
+                    bound.bound_granules = g + 1;
+                    my_fabrics.push(fab);
                 }
             }
-            if let Some(ref res) = bound.reservation {
-                res.mark_nvml_live();
+            if chunk_end < num_granules {
+                std::thread::yield_now();
             }
         }
 
         let self_access =
             sys::CUmemAccessDesc::device(dev_handle, sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
         let mc_res = ReservedAddress::reserve(driver, arena_bytes, global_gran)?;
-        map_and_grant_at(
-            driver,
-            mc_res.address(),
-            arena_bytes,
-            0,
-            shared_mc.handle.raw(),
-            std::slice::from_ref(&self_access),
-        )?;
+        {
+            let _background = crate::driver_gate::enter_background();
+            map_and_grant_at(
+                driver,
+                mc_res.address(),
+                arena_bytes,
+                0,
+                shared_mc.handle.raw(),
+                std::slice::from_ref(&self_access),
+            )?;
+        }
         bound.mc_base = mc_res.into_raw();
 
         // Zero all `num_granules` granules in one contiguous temporary unicast mapping so every
@@ -1380,24 +1324,37 @@ pub(super) fn rendezvous_fabric(
         let init_uc = ReservedAddress::reserve(driver, arena_bytes, global_gran)?;
         let mut mapped_init = 0usize;
         let map_init_res = (|| -> Result<()> {
-            for (g, phys) in bound.phys.iter().enumerate() {
-                let addr = init_uc.address() + (g * global_gran) as u64;
-                map_and_grant_at(
-                    driver,
-                    addr,
-                    global_gran,
-                    0,
-                    phys.raw(),
-                    std::slice::from_ref(&self_access),
-                )?;
-                mapped_init = g + 1;
-                if (g + 1) % 8 == 0 && g + 1 < num_granules {
+            for chunk_start in (0..num_granules).step_by(FABRIC_SETUP_CHUNK) {
+                let chunk_end = (chunk_start + FABRIC_SETUP_CHUNK).min(num_granules);
+                {
+                    let _background = crate::driver_gate::enter_background();
+                    for (g, phys) in bound
+                        .phys
+                        .iter()
+                        .enumerate()
+                        .take(chunk_end)
+                        .skip(chunk_start)
+                    {
+                        let addr = init_uc.address() + (g * global_gran) as u64;
+                        map_and_grant_at(
+                            driver,
+                            addr,
+                            global_gran,
+                            0,
+                            phys.raw(),
+                            std::slice::from_ref(&self_access),
+                        )?;
+                        mapped_init = g + 1;
+                    }
+                }
+                if chunk_end < num_granules {
                     std::thread::yield_now();
                 }
             }
+            let zero_stream = Stream::new(device)?;
             // SAFETY: `init_uc` maps all `arena_bytes` read-write on `device`.
-            unsafe { memset_d8(init_uc.address(), 0, arena_bytes, &stream)? };
-            stream.synchronize()
+            unsafe { memset_d8(init_uc.address(), 0, arena_bytes, &zero_stream)? };
+            Point::record_blocking(&zero_stream)?.wait().map(|_| ())
         })();
         // Coalesce `cuMemUnmap` into bounded chunks through the serving-priority background lane
         // and `driver_gate`, releasing both between chunks so live collective graph launches on
@@ -1427,7 +1384,7 @@ pub(super) fn rendezvous_fabric(
     })()
     .ok();
 
-    // Phase 3b: Exchange every rank's `(ok, [fabric; num_granules])` via NCCL `all_gather`.
+    // Phase 3b: Exchange every rank's `(ok, [fabric; num_granules])`.
     let per_rank_bytes = 8 + num_granules * FABRIC_HANDLE_BYTES;
     let mut send_p3 = vec![0_u8; per_rank_bytes];
     if let Some((_, ref fabs)) = local_bound {
@@ -1438,14 +1395,7 @@ pub(super) fn rendezvous_fabric(
         }
     }
     let mut recv_p3 = vec![0_u8; size_usize * per_rank_bytes];
-    nccl_all_gather(
-        comm,
-        &stream,
-        &send_p3,
-        &mut recv_p3,
-        Some(((id.0, 13), local_count)),
-    )
-    .ok()?;
+    transport.all_gather(&send_p3, &mut recv_p3).ok()?;
 
     let mut all_phys_fabrics = Vec::with_capacity(size_usize);
     for r in 0..size_usize {
@@ -1511,13 +1461,9 @@ pub(super) fn rendezvous_fabric(
 
     // Phase 4b: Final cross-host barrier confirming every host zeroed and built `FabricTeam`
     // before handing `SymmetricHeap` to any rank.
-    let ready = nccl_all_reduce_min(
-        comm,
-        &stream,
-        u64::from(team.is_some()),
-        Some(((id.0, 14), local_count)),
-    )
-    .ok()?;
+    let ready = transport
+        .all_reduce_min_u64(u64::from(team.is_some()))
+        .ok()?;
     if ready == 0 {
         return None;
     }
@@ -1574,13 +1520,114 @@ fn carved_layout_digest<'a>(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::sync::{Arc, Condvar, Mutex};
 
     use super::{
-        Fill, Reservation, acquire_collective_launch_permit, carved_layout_digest, unmap_chunk_runs,
+        FabricTransport, Fill, HostExchange, Reservation, carved_layout_digest, unmap_chunk_runs,
     };
+    use crate::Result;
+
+    /// In-memory multi-thread [`HostExchange`] for CPU verification of [`FabricTransport::Host`].
+    struct MemoryExchange {
+        size: usize,
+        state: Mutex<MemoryExchangeState>,
+        ready: Condvar,
+    }
+
+    struct MemoryExchangeState {
+        round: usize,
+        arrived: usize,
+        slots: Vec<Vec<u8>>,
+        last_completed: Vec<u8>,
+    }
+
+    impl MemoryExchange {
+        fn new(size: usize) -> Arc<Self> {
+            Arc::new(Self {
+                size,
+                state: Mutex::new(MemoryExchangeState {
+                    round: 0,
+                    arrived: 0,
+                    slots: vec![Vec::new(); size],
+                    last_completed: Vec::new(),
+                }),
+                ready: Condvar::new(),
+            })
+        }
+    }
+
+    struct MemoryRankExchange {
+        rank: usize,
+        shared: Arc<MemoryExchange>,
+    }
+
+    impl HostExchange for MemoryRankExchange {
+        fn all_gather(&self, send: &[u8]) -> Result<Vec<u8>> {
+            let mut state = self.shared.state.lock().unwrap();
+            let my_round = state.round;
+            state.slots[self.rank] = send.to_vec();
+            state.arrived += 1;
+            if state.arrived == self.shared.size {
+                let mut gathered = Vec::with_capacity(send.len() * self.shared.size);
+                for slot in &state.slots {
+                    gathered.extend_from_slice(slot);
+                }
+                state.last_completed = gathered.clone();
+                state.arrived = 0;
+                state.round += 1;
+                self.shared.ready.notify_all();
+                Ok(gathered)
+            } else {
+                while state.round == my_round {
+                    state = self.shared.ready.wait(state).unwrap();
+                }
+                Ok(state.last_completed.clone())
+            }
+        }
+    }
+
+    #[test]
+    fn host_transport_round_trips_all_gather_broadcast_and_min_reduce() {
+        let size = 4usize;
+        let shared = MemoryExchange::new(size);
+        let handles: Vec<_> = (0..size)
+            .map(|rank| {
+                let ex = MemoryRankExchange {
+                    rank,
+                    shared: Arc::clone(&shared),
+                };
+                std::thread::spawn(move || {
+                    let transport = FabricTransport::Host {
+                        exchange: &ex,
+                        size,
+                    };
+
+                    // Round 1: all_gather 4-byte rank records.
+                    let send = (rank as u32 + 10).to_ne_bytes();
+                    let mut recv = vec![0_u8; size * 4];
+                    transport.all_gather(&send, &mut recv).unwrap();
+                    for r in 0..size {
+                        let got = u32::from_ne_bytes(recv[r * 4..(r + 1) * 4].try_into().unwrap());
+                        assert_eq!(got, r as u32 + 10);
+                    }
+
+                    // Round 2: broadcast 8-byte payload from root = 2.
+                    let mut bcast = if rank == 2 { *b"FABHNDLE" } else { [0_u8; 8] };
+                    transport.broadcast(&mut bcast, 2).unwrap();
+                    assert_eq!(&bcast, b"FABHNDLE");
+
+                    // Round 3: all_reduce_min_u64 consensus (one rank passes 0 -> all observe 0).
+                    let flag = if rank == 1 { 0 } else { 1 };
+                    let min_flag = transport.all_reduce_min_u64(flag).unwrap();
+                    assert_eq!(min_flag, 0);
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
 
     #[test]
     fn unmap_chunk_runs_covers_contiguous_granules_without_gaps() {
@@ -1614,72 +1661,6 @@ mod tests {
                 (0x3000_0000 + (16 * gran) as u64, 3 * gran)
             ]
         );
-    }
-
-    #[test]
-    fn collective_launch_permit_aligns_local_ranks_and_excludes_driver_ops() {
-        let key = ([0x5A_u8; 128], 10);
-        let in_collective = Arc::new(AtomicUsize::new(0));
-        let overlap_detected = Arc::new(AtomicBool::new(false));
-        let entered_driver = Arc::new(AtomicBool::new(false));
-
-        let driver_in_collective = Arc::clone(&in_collective);
-        let driver_overlap = Arc::clone(&overlap_detected);
-        let driver_entered = Arc::clone(&entered_driver);
-
-        // Concurrently contend with Side B (`enter_driver_op`) while 4 local ranks align and
-        // enter Side A (`acquire_collective_launch_permit`). Neither side may overlap or wedge.
-        let driver_thread = std::thread::spawn(move || {
-            for _ in 0..8 {
-                let _gate = crate::driver_gate::enter_driver_op();
-                driver_entered.store(true, Ordering::Release);
-                if driver_in_collective.load(Ordering::Acquire) > 0 {
-                    driver_overlap.store(true, Ordering::Release);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
-
-        let handles: Vec<_> = (0..4)
-            .map(|rank| {
-                let active = Arc::clone(&in_collective);
-                std::thread::spawn(move || {
-                    // Stagger rank arrivals before the barrier, simulating uneven `private::allocate`
-                    // slow paths on one rank while peers are ready to launch NCCL.
-                    if rank == 3 {
-                        std::thread::sleep(Duration::from_millis(5));
-                        let _pre_alloc = crate::driver_gate::enter_driver_op();
-                    }
-                    let permit = acquire_collective_launch_permit(key, 4, Duration::from_secs(5));
-                    assert!(permit.is_ok(), "all 4 local ranks must acquire permit");
-                    active.fetch_add(1, Ordering::AcqRel);
-                    std::thread::sleep(Duration::from_millis(2));
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    drop(permit);
-                })
-            })
-            .collect();
-
-        for h in handles {
-            assert!(h.join().is_ok());
-        }
-        assert!(driver_thread.join().is_ok());
-        assert!(entered_driver.load(Ordering::Acquire));
-        assert!(
-            !overlap_detected.load(Ordering::Acquire),
-            "driver_op overlapped a local fabric collective launch"
-        );
-        // Verify driver_gate Side A returned to 0 cleanly so subsequent Side B enters immediately.
-        let _post = crate::driver_gate::enter_driver_op();
-    }
-
-    #[test]
-    fn collective_launch_permit_timeout_aborts_cleanly_without_wedging_driver_gate() {
-        let key = ([0xA5_u8; 128], 11);
-        let res = acquire_collective_launch_permit(key, 2, Duration::from_millis(20));
-        assert!(res.is_err());
-        // Side A must not have been entered on timeout; Side B must enter without blocking.
-        let _gate = crate::driver_gate::enter_driver_op();
     }
 
     fn simulate_carve(requests: &[(&str, Reservation)], gran: usize) -> u64 {
