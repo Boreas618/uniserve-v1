@@ -86,6 +86,46 @@ struct Read {
 /// The first read that fails, naming its shard; a shard shorter than a piece states is a shard
 /// changed after it was opened.
 pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> Result<()> {
+    // Validate piece bounds, shard indices, and monotonic non-overlapping destinations before
+    // planning or splitting `into`, so callers receive a structured error instead of a panic.
+    let mut prev_end = 0_usize;
+    for piece in pieces {
+        if piece.shard >= shards.len() {
+            return Err(Error::weight(
+                "",
+                format!(
+                    "piece references shard {} out of {} open shards",
+                    piece.shard,
+                    shards.len()
+                ),
+            ));
+        }
+        let end = piece
+            .into
+            .checked_add(piece.length)
+            .ok_or_else(|| Error::weight("", "piece destination offset overflows usize"))?;
+        if piece.into < prev_end {
+            return Err(Error::weight(
+                "",
+                format!(
+                    "piece destination {} overlaps or precedes previous end {prev_end}",
+                    piece.into
+                ),
+            ));
+        }
+        if end > into.len() {
+            return Err(Error::weight(
+                "",
+                format!(
+                    "piece destination {}..{end} exceeds destination buffer of {} bytes",
+                    piece.into,
+                    into.len()
+                ),
+            ));
+        }
+        prev_end = end;
+    }
+
     let reads = plan(pieces);
 
     // Each read's own part of the destination: the reads follow the pieces' order, so their
@@ -96,6 +136,14 @@ pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> R
     for read in &reads {
         let part = destination(read, pieces);
         let (from, to) = (part.start, part.end);
+        if from < consumed || to < from || to - consumed > rest.len() {
+            return Err(Error::weight(
+                "",
+                format!(
+                    "planned read destination {from}..{to} is invalid after {consumed} consumed bytes"
+                ),
+            ));
+        }
 
         let tail = std::mem::take(&mut rest);
         let (_, tail) = tail.split_at_mut(from - consumed);
@@ -362,5 +410,42 @@ mod tests {
         let mut into = vec![0_u8; 200];
         let error = read(&shards, &pieces, &mut into).unwrap_err().to_string();
         assert!(error.contains("ends before byte 1100"), "{error}");
+    }
+
+    #[test]
+    fn out_of_order_or_overlapping_pieces_return_error_instead_of_panicking() {
+        let (file, _) = shard(64);
+        let opened = File::open(file.path()).unwrap();
+        let shards = [Shard {
+            file: &opened,
+            path: file.path(),
+        }];
+        let mut into = vec![0_u8; 32];
+
+        // Overlapping destination ranges.
+        let overlapping = [
+            Piece {
+                shard: 0,
+                offset: 0,
+                length: 16,
+                into: 0,
+            },
+            Piece {
+                shard: 0,
+                offset: 16,
+                length: 16,
+                into: 8,
+            },
+        ];
+        assert!(read(&shards, &overlapping, &mut into).is_err());
+
+        // Out-of-bounds destination.
+        let oob = [Piece {
+            shard: 0,
+            offset: 0,
+            length: 40,
+            into: 0,
+        }];
+        assert!(read(&shards, &oob, &mut into).is_err());
     }
 }

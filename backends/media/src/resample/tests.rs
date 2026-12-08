@@ -1,8 +1,10 @@
-//! The resamplers' identities and refusals. Their agreement with the
-//! libraries whose mathematics they implement is tested against checked-in
-//! fixtures in `tests/resample.rs`.
+//! The resamplers' identities and refusals. LANCZOS agreement with Pillow is tested against
+//! checked-in fixtures in `tests/resample.rs`; sinc agreement with torchaudio runs here under
+//! `ffmpeg` since `sinc_resample` is internal to that build.
 
-use super::{bicubic_antialias_f32, bicubic_antialias_u8, lanczos_resize, sinc_resample};
+use super::lanczos_resize;
+#[cfg(feature = "ffmpeg")]
+use super::sinc_resample;
 
 #[test]
 fn lanczos_resizes_to_the_same_size_as_a_copy() {
@@ -18,20 +20,7 @@ fn lanczos_refuses_a_mismatched_extent() {
     assert!(lanczos_resize(&[], 0, 3, 8, 6).is_err());
 }
 
-#[test]
-fn bicubic_resizes_to_the_same_size_as_a_copy() {
-    let source: Vec<u8> = (0..(2 * 3 * 4)).map(|value| value as u8 * 3).collect();
-    let actual = bicubic_antialias_u8(&source, 2, 3, 4, 3, 4).unwrap();
-    assert_eq!(actual, source);
-}
-
-#[test]
-fn bicubic_refuses_a_mismatched_extent() {
-    let source = vec![0u8; 3 * 4 * 5 - 1];
-    assert!(bicubic_antialias_u8(&source, 3, 4, 5, 8, 10).is_err());
-    assert!(bicubic_antialias_u8(&[], 0, 4, 5, 8, 10).is_err());
-}
-
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn sinc_at_an_unchanged_rate_is_a_copy() {
     let input: Vec<f32> = (0..20).map(|value| value as f32 / 8.0).collect();
@@ -39,6 +28,7 @@ fn sinc_at_an_unchanged_rate_is_a_copy() {
     assert_eq!(actual, input);
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn sinc_refuses_a_mismatched_extent() {
     let input = vec![0.0f32; 19];
@@ -46,11 +36,66 @@ fn sinc_refuses_a_mismatched_extent() {
     assert!(sinc_resample(&input, 1, 19, 0, 8_000).is_err());
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
-fn bicubic_f32_resizes_to_the_same_size_as_a_copy() {
-    let source: Vec<f32> = (0..(2 * 3 * 4)).map(|value| value as f32 / 16.0).collect();
-    let actual = bicubic_antialias_f32(&source, 2, 3, 4, 3, 4).unwrap();
-    assert_eq!(actual, source);
+fn sinc_matches_torchaudio() {
+    const TOLERANCE: f32 = 1e-5;
+    const MANIFEST: &str = include_str!("../../tests/fixtures/resample/sinc/cases.txt");
+    macro_rules! case {
+        ($name:literal) => {
+            (
+                $name,
+                include_bytes!(concat!("../../tests/fixtures/resample/sinc/", $name, ".in"))
+                    .as_slice(),
+                include_bytes!(concat!(
+                    "../../tests/fixtures/resample/sinc/",
+                    $name,
+                    ".out"
+                ))
+                .as_slice(),
+            )
+        };
+    }
+    const CASES: &[(&str, &[u8], &[u8])] = &[
+        case!("mono_down"),
+        case!("stereo_up"),
+        case!("same"),
+        case!("ratio"),
+    ];
+    let floats = |bytes: &[u8]| -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
+    };
+    let mut seen = 0usize;
+    for line in MANIFEST.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (name, input_bytes, expected_bytes) = *CASES
+            .iter()
+            .find(|(name, _, _)| *name == fields[0])
+            .unwrap_or_else(|| panic!("the fixture case {} is not embedded", fields[0]));
+        let values: Vec<usize> = fields[1..]
+            .iter()
+            .map(|value| value.parse().expect("a numeric field"))
+            .collect();
+        let (channels, orig, new, length) =
+            (values[0], values[1] as u32, values[2] as u32, values[3]);
+        let input = floats(input_bytes);
+        let expected = floats(expected_bytes);
+        let actual = sinc_resample(&input, channels, length, orig, new).unwrap();
+        assert_eq!(actual.len(), expected.len(), "sinc case {name}");
+        for (index, (value, reference)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                (value - reference).abs() <= TOLERANCE,
+                "sinc case {name} sample {index}: {value} against {reference}",
+            );
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, CASES.len());
 }
 
 /// Extents whose buffers overflow, or exceed the bound on what one resample holds
@@ -59,9 +104,6 @@ fn bicubic_f32_resizes_to_the_same_size_as_a_copy() {
 fn rasters_beyond_the_resample_bound_are_refused() {
     use crate::Error;
 
-    // 2^28 channels of 2^28 x 256 pixels: 2^64 bytes, which wraps to zero unchecked.
-    let wrapping = bicubic_antialias_u8(&[], 1 << 28, 1 << 28, 256, 1 << 28, 255);
-    assert!(matches!(wrapping, Err(Error::Invalid(_))), "{wrapping:?}");
     // 4294853786 x 1431693603 x 3 bytes is 2^64 + 41258, which wraps to 41258 unchecked.
     let source = vec![0u8; 41_258];
     let wrapping = lanczos_resize(
@@ -73,14 +115,15 @@ fn rasters_beyond_the_resample_bound_are_refused() {
     );
     assert!(matches!(wrapping, Err(Error::Invalid(_))), "{wrapping:?}");
 
-    // A one-pixel image enlarged to 65535 x 65535: a 12.9 GB result.
-    let enlarged = bicubic_antialias_u8(&[0; 3], 3, 1, 1, 65_535, 65_535);
-    assert!(matches!(enlarged, Err(Error::Invalid(_))), "{enlarged:?}");
     // A column turned into a row passes through a 65535 x 65535 intermediate raster.
     let column = vec![0u8; 65_535 * 3];
     let turned = lanczos_resize(&column, 1, 65_535, 65_535, 1);
     assert!(matches!(turned, Err(Error::Invalid(_))), "{turned:?}");
-    // Coprime rates need 48001 filters of 44114 taps.
-    let coprime = sinc_resample(&[0.0; 2], 1, 2, 44_100, 48_001);
-    assert!(matches!(coprime, Err(Error::Invalid(_))), "{coprime:?}");
+
+    #[cfg(feature = "ffmpeg")]
+    {
+        // Coprime rates need 48001 filters of 44114 taps.
+        let coprime = sinc_resample(&[0.0; 2], 1, 2, 44_100, 48_001);
+        assert!(matches!(coprime, Err(Error::Invalid(_))), "{coprime:?}");
+    }
 }

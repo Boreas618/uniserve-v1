@@ -20,12 +20,12 @@ use std::time::Duration;
 
 use media::probe::{AudioStream, VideoStream, decoded_track, probe_container};
 use media::{
-    Error, MediaRunner, Mp4Muxer, MuxSession, Rgb24Frames, VideoClip, audio_samples,
-    encode_audio_track, encode_video_unit, read_video, require_codecs,
+    Error, Mp4Muxer, Rgb24Frames, VideoClip, encode_audio_track, encode_video_unit, read_video,
 };
 
 const FRAME_RATE: u32 = 24;
 const AUDIO_RATE: u32 = 32_000;
+const AUDIO_FRAME_SAMPLES: usize = 1024;
 
 /// The MP4 demuxer, by its FFmpeg name.
 const MP4: &[&str] = &["mov"];
@@ -106,11 +106,6 @@ fn noise(samples: usize) -> Vec<i16> {
         pcm.push((((state >> 48) % 40_001) as i32 - 20_000) as i16);
     }
     pcm
-}
-
-#[test]
-fn the_serving_encoders_are_available() {
-    require_codecs().expect("the runtime provides libx264 and aac");
 }
 
 #[test]
@@ -197,7 +192,7 @@ fn units_play_back_in_order_on_one_timeline() {
     // two frames of encoder padding.
     let decoded = decoded_samples(&payload);
     assert!(
-        (samples..samples + 2 * media::AUDIO_FRAME_SAMPLES).contains(&decoded),
+        (samples..samples + 2 * AUDIO_FRAME_SAMPLES).contains(&decoded),
         "the soundtrack decoded to {decoded} samples, {samples} were encoded"
     );
 }
@@ -226,12 +221,11 @@ fn the_soundtrack_is_aac_stereo_at_the_model_rate_and_lasts_its_samples() {
         .as_secs_f64();
     let expected = samples as f64 / f64::from(AUDIO_RATE);
     assert!(
-        (duration - expected).abs()
-            <= 2.0 * media::AUDIO_FRAME_SAMPLES as f64 / f64::from(AUDIO_RATE),
+        (duration - expected).abs() <= 2.0 * AUDIO_FRAME_SAMPLES as f64 / f64::from(AUDIO_RATE),
         "the soundtrack lasts {duration} s, its samples last {expected} s"
     );
     let decoded = decoded_samples(&track);
-    assert!((samples..samples + 2 * media::AUDIO_FRAME_SAMPLES).contains(&decoded));
+    assert!((samples..samples + 2 * AUDIO_FRAME_SAMPLES).contains(&decoded));
 }
 
 #[test]
@@ -247,118 +241,43 @@ fn audio_tracks_are_cut_or_padded_to_the_video_duration() {
         assert_eq!(audio.channels, 2);
         let decoded = decoded_samples(&track);
         assert!(
-            (samples..samples + 2 * media::AUDIO_FRAME_SAMPLES).contains(&decoded),
+            (samples..samples + 2 * AUDIO_FRAME_SAMPLES).contains(&decoded),
             "the {name} soundtrack decoded to {decoded} samples"
         );
     }
 }
 
 #[test]
-fn a_session_assembles_a_complete_request_and_refuses_the_rest() {
-    let frames = 5u32;
-    let encoded = encode(64, 48, frames as usize, 90);
-    let samples = audio_samples(frames as usize, FRAME_RATE, AUDIO_RATE);
+fn a_container_refuses_mismatched_units_and_missing_streams() {
+    let encoded = encode(64, 48, 5, 90);
+    let samples = 6_667;
     let silence = vec![0i16; samples * 2];
     let track = encode_audio_track(&silence, samples, AUDIO_RATE).expect("a soundtrack encodes");
-
-    let mut session = MuxSession::open(64, 48, FRAME_RATE, AUDIO_RATE, &[frames, frames])
-        .expect("a valid session");
-    assert_eq!(
-        session.samples(),
-        audio_samples(2 * frames as usize, FRAME_RATE, AUDIO_RATE)
-    );
-
-    // Finalization needs every unit and the audio.
-    assert!(matches!(session.finish(), Err(Error::Invalid(_))));
-    session
-        .append(std::slice::from_ref(&encoded))
-        .expect("the first unit");
-
-    // An audio-only file is not a video unit.
-    assert!(matches!(
-        session.append(std::slice::from_ref(&track)),
-        Err(Error::Invalid(_))
-    ));
-
-    // A unit of another resolution is not this request's.
-    let mut wrong_resolution = MuxSession::open(64, 48, FRAME_RATE, AUDIO_RATE, &[frames, frames])
-        .expect("a valid session");
-    wrong_resolution
-        .append(std::slice::from_ref(&encoded))
-        .expect("the first unit");
-    assert!(matches!(
-        wrong_resolution.append(&[encode(96, 64, frames as usize, 90)]),
-        Err(Error::Invalid(_))
-    ));
-
-    // More units than the request has are refused before any packet.
-    let mut excess =
-        MuxSession::open(64, 48, FRAME_RATE, AUDIO_RATE, &[frames]).expect("a valid session");
-    assert!(matches!(
-        excess.append(&[encoded.clone(), encoded.clone()]),
-        Err(Error::Invalid(_))
-    ));
-
-    session
-        .append(std::slice::from_ref(&encoded))
-        .expect("the second unit");
-    // The audio track arrives once, before finalization.
-    assert!(matches!(session.finish(), Err(Error::Invalid(_))));
-    session.set_audio(track.clone()).expect("the soundtrack");
-    assert!(matches!(
-        session.set_audio(track.clone()),
-        Err(Error::Invalid(_))
-    ));
-    let payload = session.finish().expect("the complete assembly");
-    let video = video_stream(&payload);
-    assert_eq!(video.codec, "h264");
-    assert_eq!(video.frames, 10);
-    // The soundtrack is in the file because the request set it.
-    let audio = audio_stream(&payload);
-    assert_eq!(audio.codec, "aac");
-    assert_eq!(audio.channels, 2);
-
-    // No call follows finalization.
-    assert!(matches!(session.append(&[]), Err(Error::Invalid(_))));
-    assert!(matches!(
-        session.set_audio(track.clone()),
-        Err(Error::Invalid(_))
-    ));
-    assert!(matches!(session.finish(), Err(Error::Invalid(_))));
 
     // A container is templated from a unit with a video stream.
     assert!(matches!(
         Mp4Muxer::open(&track, FRAME_RATE, AUDIO_RATE),
         Err(Error::Invalid(_))
     ));
-}
 
-#[test]
-fn a_runner_holds_the_assembly_of_a_named_request_only() {
-    let runner = MediaRunner::new();
+    let mut container =
+        Mp4Muxer::open(&encoded, FRAME_RATE, AUDIO_RATE).expect("the first unit templates it");
+    let offset = container.append(&encoded, 0).expect("the first unit");
+
+    // An audio-only file is not a video unit.
     assert!(matches!(
-        runner.append_units(7, &[]),
+        container.append(&track, offset),
         Err(Error::Invalid(_))
     ));
-    assert!(matches!(runner.finish_mux(7), Err(Error::Invalid(_))));
-    let frames = 3u32;
-    runner
-        .open_mux(7, 64, 48, FRAME_RATE, AUDIO_RATE, &[frames])
-        .expect("a valid assembly");
+
+    // A unit of another resolution is refused.
     assert!(matches!(
-        runner.open_mux(7, 64, 48, FRAME_RATE, AUDIO_RATE, &[frames]),
+        container.append(&encode(96, 64, 5, 90), offset),
         Err(Error::Invalid(_))
     ));
-    let encoded = encode(64, 48, frames as usize, 70);
-    runner.append_units(7, &[encoded]).expect("the unit");
-    let samples = audio_samples(frames as usize, FRAME_RATE, AUDIO_RATE);
-    let silence = vec![0i16; samples * 2];
-    let track = encode_audio_track(&silence, samples, AUDIO_RATE).expect("a soundtrack");
-    runner.set_audio(7, track).expect("the soundtrack");
-    let payload = runner.finish_mux(7).expect("the complete assembly");
-    assert!(!payload.is_empty());
-    // The assembly is gone after finalization.
-    assert!(matches!(runner.finish_mux(7), Err(Error::Invalid(_))));
+
+    // Finalizing with a video-only payload (no audio stream) is refused.
+    assert!(matches!(container.finish(&encoded), Err(Error::Invalid(_))));
 }
 
 #[test]

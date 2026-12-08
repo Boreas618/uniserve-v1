@@ -336,6 +336,7 @@ impl Adapter {
         }
 
         let mut placed = BTreeSet::new();
+        let mut to_place = Vec::with_capacity(assigned.len());
         for (target, name) in &assigned {
             if checkpoint.tensor(target).is_some() {
                 return Err(refuse(format!(
@@ -345,9 +346,10 @@ impl Adapter {
             }
             let mut location = take(name);
             location.tensor = target.clone();
-            checkpoint.place(location);
+            to_place.push(location);
             placed.insert(target.clone());
         }
+        checkpoint.place_all(to_place);
 
         // The adapter's file lies in the directory it was opened from.
         let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -488,6 +490,32 @@ pub(crate) fn fused(
         }
     }
 
+    // Coalesce all base (and optional full-rank diff) row reads into one parallel `reads::read`
+    // batch per tensor before entering the FP32 accumulation workers, avoiding per-row syscalls
+    // and allocations.
+    let read_runs = |location: &TensorLocation, width_bytes: usize| -> Result<Vec<u8>> {
+        let mut pieces = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let start = (run.row * columns + run.first) as usize * width_bytes;
+            let len = (run.last - run.first) as usize * width_bytes;
+            let into = run.output * width_bytes;
+            pieces.push(checkpoint.piece(location, start..start + len, into)?);
+        }
+        let mut buf = vec![0_u8; elements * width_bytes];
+        if !pieces.is_empty() {
+            checkpoint.read(&pieces, &mut buf)?;
+        }
+        Ok(buf)
+    };
+    let base_bytes = read_runs(base, element)?;
+    let diff_data = match &delta.diff {
+        Some(diff) => {
+            let width = element_bytes(diff)?;
+            Some((diff.dtype, width, read_runs(diff, width)?))
+        }
+        None => None,
+    };
+
     // The factors are read whole, once per call: the down projection is `rank × in` and the up
     // projection `out × rank`, both a small fraction of the parameter.
     let factors = match &delta.low_rank {
@@ -530,7 +558,6 @@ pub(crate) fn fused(
         let offset = runs.first().map_or(0, |run| run.output);
         for run in runs {
             let width = (run.last - run.first) as usize;
-            let start = (run.row * columns + run.first) as usize;
             let slot = &mut out[run.output - offset..][..width];
             if let Some((up, down, rank)) = &factors {
                 let in_features = columns as usize;
@@ -544,13 +571,21 @@ pub(crate) fn fused(
                     }
                 }
             }
-            if let Some(diff) = &delta.diff {
-                for (value, diff) in slot.iter_mut().zip(decode(diff, start, start + width)?) {
+            if let Some((diff_dtype, diff_width, diff_bytes)) = &diff_data {
+                let slice = &diff_bytes[run.output * diff_width..(run.output + width) * diff_width];
+                for (value, diff) in slot
+                    .iter_mut()
+                    .zip(ops::values::decode(*diff_dtype, slice)?)
+                {
                     *value += diff;
                 }
             }
-            for (value, base) in slot.iter_mut().zip(decode(base, start, start + width)?) {
-                *value += base;
+            let base_slice = &base_bytes[run.output * element..(run.output + width) * element];
+            for (value, base_val) in slot
+                .iter_mut()
+                .zip(ops::values::decode(base.dtype, base_slice)?)
+            {
+                *value += base_val;
             }
         }
         Ok(())

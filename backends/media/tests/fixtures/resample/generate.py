@@ -5,25 +5,21 @@
 #     "pillow==12.3.0",
 #     "torch==2.13.0",
 #     "torchaudio==2.11.0",
-#     "torchvision==0.28.0",
 # ]
 # ///
 """Generates the resampler fixtures the media crate's tests compare with.
 
 This is a code generator, not a test: it runs the libraries whose mathematics
-the crate's resamplers implement (Pillow's LANCZOS resize, torchvision's
-antialiased bicubic resize of uint8 images, torch's antialiased bicubic
-interpolation of float32 images and torchaudio's bandlimited sinc resample) on
-small fixed inputs, at the versions the script's metadata pins, and writes
-their outputs beside the inputs. The outputs are checked in beside this
-script; regenerate them with `uv run generate.py .` from this directory.
+the crate's resamplers implement (Pillow's LANCZOS resize and torchaudio's
+bandlimited sinc resample) on small fixed inputs, at the versions the script's
+metadata pins, and writes their outputs beside the inputs. The outputs are
+checked in beside this script; regenerate them with `uv run generate.py .`
+from this directory.
 
 Each kind has a directory with a `cases.txt` (one case per line) and, per case,
 `<name>.in` and `<name>.out` raw files:
 
 - `lanczos/cases.txt`:   `name channels in_h in_w out_h out_w`, RGB24 rows.
-- `bicubic/cases.txt`:   `name channels in_h in_w out_h out_w`, planar CHW u8.
-- `bicubic_f32/cases.txt`: the same extents, planar CHW float32.
 - `sinc/cases.txt`:      `name channels orig_freq new_freq length`, planar f32.
 """
 
@@ -36,7 +32,6 @@ import numpy as np
 import torch
 import torchaudio
 from PIL import Image
-from torchvision.transforms import v2 as vision
 
 ROOT = sys.argv[1]
 
@@ -69,7 +64,7 @@ def write_case(
 
 
 def clean() -> None:
-    for kind in ("lanczos", "bicubic", "bicubic_f32", "sinc"):
+    for kind in ("lanczos", "sinc"):
         directory = os.path.join(ROOT, kind)
         os.makedirs(directory, exist_ok=True)
         for entry in os.listdir(directory):
@@ -103,61 +98,6 @@ def lanczos_cases() -> None:
             f"{name} {channels} {height} {width} {out_height} {out_width}",
             source,
             expected.tobytes(),
-        )
-
-
-def bicubic_cases() -> None:
-    """Torchvision's antialiased bicubic resize of a uint8 CHW tensor."""
-    cases = {
-        "upscale": (3, 5, 7, 11, 13),
-        "downscale": (3, 16, 9, 5, 3),
-        "aspect": (3, 9, 7, 12, 4),
-        "wide": (3, 24, 17, 6, 4),
-        "single": (1, 5, 7, 11, 13),
-    }
-    for name, (channels, height, width, out_height, out_width) in cases.items():
-        pixels = pattern(channels, height, width)
-        source = torch.from_numpy(pixels.copy())
-        expected = vision.functional.resize(
-            source,
-            [out_height, out_width],
-            interpolation=vision.InterpolationMode.BICUBIC,
-            antialias=True,
-        )
-        write_case(
-            "bicubic",
-            name,
-            f"{name} {channels} {height} {width} {out_height} {out_width}",
-            pixels.tobytes(),
-            expected.contiguous().numpy().tobytes(),
-        )
-
-
-def bicubic_f32_cases() -> None:
-    """Torch's antialiased bicubic resize of a float32 CHW tensor."""
-    cases = {
-        "upscale": (3, 5, 7, 11, 13),
-        "downscale": (3, 16, 9, 5, 3),
-        "aspect": (3, 9, 7, 12, 4),
-        "wide": (3, 24, 17, 6, 4),
-        "single": (1, 5, 7, 11, 13),
-    }
-    for name, (channels, height, width, out_height, out_width) in cases.items():
-        pixels = pattern(channels, height, width).astype(np.float32) / 255.0
-        source = torch.from_numpy(pixels.copy())
-        expected = torch.nn.functional.interpolate(
-            source[None],
-            size=[out_height, out_width],
-            mode="bicubic",
-            align_corners=False,
-            antialias=True,
-        )[0]
-        write_case(
-            "bicubic_f32",
-            name,
-            f"{name} {channels} {height} {width} {out_height} {out_width}",
-            pixels.tobytes(),
-            expected.contiguous().numpy().tobytes(),
         )
 
 
@@ -195,11 +135,9 @@ def sinc_cases() -> None:
 def main() -> None:
     clean()
     lanczos_cases()
-    bicubic_cases()
-    bicubic_f32_cases()
     sinc_cases()
     total = 0
-    for kind in ("lanczos", "bicubic", "bicubic_f32", "sinc"):
+    for kind in ("lanczos", "sinc"):
         directory = os.path.join(ROOT, kind)
         total += sum(
             os.path.getsize(os.path.join(directory, entry))

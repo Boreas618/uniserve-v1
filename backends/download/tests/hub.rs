@@ -1,10 +1,12 @@
-//! Hugging Face Hub checkpoint resolution (`download::HubSource`) against a loopback stand-in for
+//! Hugging Face Hub checkpoint resolution (`download::Hub`) against a loopback stand-in for
 //! the Hub endpoint (`HF_ENDPOINT`): what a resolution returns as a checkpoint, which names it
-//! lets become paths, and how long it waits for a Hub that stops answering.
+//! lets become paths, how it resumes partial/full `.incomplete` blobs, and how long it waits for
+//! a Hub that stops answering.
 //!
 //! The stub serves a revision's listing (`/api/models/<repo>/revision/<rev>?blobs=true`) and each
-//! file's `resolve` URL the way the Hub does (sizes, blob ids and LFS digests in the listing;
-//! `Range` requests answered with `206` and `Content-Range`). Nothing leaves the host.
+//! file's `resolve` URL the way the Hub does (sizes, Git blob SHA-1 ids and LFS SHA-256 digests in
+//! the listing; `Range` requests answered with `206` and `Content-Range`, or `416` when out of
+//! range). Nothing leaves the host.
 
 #![cfg(test)]
 
@@ -14,10 +16,73 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use download::{CheckpointSource as _, HubSettings, HubSource};
+use download::{Hub, HubAsset, HubSettings};
 use sha2::{Digest as _, Sha256};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Computes the Git blob SHA-1 (`sha1("blob <len>\0" + bytes)`) for the test stub.
+fn git_blob_sha1(bytes: &[u8]) -> String {
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let mut data = format!("blob {}\0", bytes.len()).into_bytes();
+    data.extend_from_slice(bytes);
+    let bit_len = (data.len() as u64) * 8;
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    hex(&out)
+}
 
 /// How the stub answers a request for one file.
 #[derive(Clone)]
@@ -39,6 +104,8 @@ struct Served {
     bytes: Vec<u8>,
     /// Listed as an LFS file with this SHA-256 (the bytes' own unless a test states another).
     lfs: Option<String>,
+    /// Optional override for the listed non-LFS Git blob SHA-1.
+    blob_id: Option<String>,
     answer: Answer,
 }
 
@@ -48,6 +115,7 @@ impl Served {
             name: name.to_owned(),
             bytes: bytes.to_vec(),
             lfs: None,
+            blob_id: None,
             answer: Answer::Bytes,
         }
     }
@@ -161,11 +229,14 @@ fn answer(stream: TcpStream, listing: &Listing, files: &[Served], seen: &Mutex<V
                         file.bytes.len()
                     )
                 });
+                let blob_id = file
+                    .blob_id
+                    .clone()
+                    .unwrap_or_else(|| git_blob_sha1(&file.bytes));
                 format!(
-                    "{{\"rfilename\":{},\"size\":{},\"blobId\":\"{}\"{lfs}}}",
+                    "{{\"rfilename\":{},\"size\":{},\"blobId\":\"{blob_id}\"{lfs}}}",
                     serde_json::to_string(&file.name).unwrap(),
                     file.bytes.len(),
-                    hex(&Sha256::digest(file.name.as_bytes()))[..40].to_owned(),
                 )
             })
             .collect();
@@ -189,7 +260,11 @@ fn answer(stream: TcpStream, listing: &Listing, files: &[Served], seen: &Mutex<V
         .and_then(|range| range.split('-').next())
         .and_then(|start| start.parse::<usize>().ok())
         .unwrap_or(0);
-    let body = &file.bytes[start.min(file.bytes.len())..];
+    if range.is_some() && start >= file.bytes.len() {
+        head(&mut out, "416 Range Not Satisfiable", &[], 0);
+        return;
+    }
+    let body = &file.bytes[start..];
     let (status, headers) = if range.is_some() {
         let last = file.bytes.len().saturating_sub(1);
         (
@@ -235,8 +310,8 @@ fn settings(cache: &Path, endpoint: &str, timeout: Duration) -> HubSettings {
     }
 }
 
-fn source(cache: &Path, endpoint: &str) -> HubSource {
-    HubSource::with_settings(settings(cache, endpoint, Duration::from_secs(10)))
+fn hub_client(cache: &Path, endpoint: &str) -> Hub {
+    Hub::new(settings(cache, endpoint, Duration::from_secs(10))).unwrap()
 }
 
 fn snapshot(cache: &Path) -> PathBuf {
@@ -254,35 +329,36 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
     let config = Served::new("config.json", b"{\"max_position_embeddings\": 4096}");
     let weights: Vec<u8> = (0..20_000u32).map(|index| (index % 251) as u8).collect();
     let model = Served::new("model.safetensors", &weights).lfs();
+    let asset = HubAsset::parse("org/model").unwrap();
 
     let cut = Stub::start(
         Listing::Files(SHA),
         vec![config.clone(), model.clone().answered(Answer::Cut(8_000))],
     );
-    let first = source(&cache, &cut.endpoint)
-        .resolve("org/model", None)
+    let first = hub_client(&cache, &cut.endpoint)
+        .snapshot(&asset, None)
         .await;
     assert!(first.is_err(), "a cut transfer fails the resolution");
     assert_eq!(
-        source(&cache, &cut.endpoint)
-            .resolve_cached("org/model")
+        hub_client(&cache, &cut.endpoint)
+            .try_cached_snapshot(&asset)
             .unwrap(),
         None,
         "the cache holds no complete snapshot of the revision"
     );
 
     let hub = Stub::start(Listing::Files(SHA), vec![config.clone(), model.clone()]);
-    let resolved = source(&cache, &hub.endpoint)
-        .resolve("org/model", None)
+    let resolved = hub_client(&cache, &hub.endpoint)
+        .snapshot(&asset, None)
         .await
         .expect("the second resolution completes the snapshot");
-    assert_eq!(resolved.directory, snapshot(&cache));
+    assert_eq!(resolved.directory(), snapshot(&cache));
     assert_eq!(
-        std::fs::read(resolved.directory.join("config.json")).unwrap(),
+        std::fs::read(resolved.directory().join("config.json")).unwrap(),
         config.bytes
     );
     assert_eq!(
-        std::fs::read(resolved.directory.join("model.safetensors")).unwrap(),
+        std::fs::read(resolved.directory().join("model.safetensors")).unwrap(),
         weights
     );
     let fetched: Vec<Seen> = hub
@@ -303,11 +379,11 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
     );
 
     let before = hub.seen().len();
-    let again = source(&cache, &hub.endpoint)
-        .resolve("org/model", None)
+    let again = hub_client(&cache, &hub.endpoint)
+        .snapshot(&asset, None)
         .await
         .unwrap();
-    assert_eq!(again.directory, resolved.directory);
+    assert_eq!(again.directory(), resolved.directory());
     assert_eq!(
         hub.seen().len(),
         before,
@@ -315,31 +391,99 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
     );
 }
 
-/// A file whose bytes differ from what the listing states, or that fails at the Hub, never
-/// enters the snapshot, and the snapshot is not complete.
+/// If a previous crash left `<blob>.incomplete` at `have == file.size`, a valid partial file is
+/// promoted without issuing a `Range: bytes=<size>-` (HTTP 416) request, while a corrupt full-size
+/// partial file is discarded and re-downloaded cleanly.
+#[tokio::test]
+async fn full_size_incomplete_blob_promotes_valid_or_redownloads_corrupt_without_416() {
+    let weights: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let model = Served::new("model.safetensors", &weights).lfs();
+    let blob_name = model.lfs.clone().unwrap();
+    let asset = HubAsset::parse("org/model").unwrap();
+
+    // Case 1: valid full-size `.incomplete` -> promoted directly with zero `/resolve/` requests.
+    let root1 = tempfile::tempdir().unwrap();
+    let cache1 = root1.path().join("hub");
+    let blobs1 = cache1.join("models--org--model/blobs");
+    std::fs::create_dir_all(&blobs1).unwrap();
+    std::fs::write(blobs1.join(format!("{blob_name}.incomplete")), &weights).unwrap();
+
+    let hub1 = Stub::start(Listing::Files(SHA), vec![model.clone()]);
+    let snap1 = hub_client(&cache1, &hub1.endpoint)
+        .snapshot(&asset, None)
+        .await
+        .expect("valid full-size incomplete promotes cleanly");
+    assert_eq!(
+        std::fs::read(snap1.directory().join("model.safetensors")).unwrap(),
+        weights
+    );
+    assert!(
+        hub1.seen()
+            .iter()
+            .all(|seen| !seen.path.contains("/resolve/")),
+        "no HTTP download needed when full-size .incomplete matches SHA-256"
+    );
+
+    // Case 2: corrupt full-size `.incomplete` -> truncated and downloaded from byte 0.
+    let root2 = tempfile::tempdir().unwrap();
+    let cache2 = root2.path().join("hub");
+    let blobs2 = cache2.join("models--org--model/blobs");
+    std::fs::create_dir_all(&blobs2).unwrap();
+    std::fs::write(
+        blobs2.join(format!("{blob_name}.incomplete")),
+        vec![0xaa; weights.len()],
+    )
+    .unwrap();
+
+    let hub2 = Stub::start(Listing::Files(SHA), vec![model]);
+    let snap2 = hub_client(&cache2, &hub2.endpoint)
+        .snapshot(&asset, None)
+        .await
+        .expect("corrupt full-size incomplete recovers cleanly");
+    assert_eq!(
+        std::fs::read(snap2.directory().join("model.safetensors")).unwrap(),
+        weights
+    );
+    let fetches: Vec<_> = hub2
+        .seen()
+        .into_iter()
+        .filter(|s| s.path.contains("/resolve/"))
+        .collect();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(fetches[0].range, None, "corrupt file re-downloaded from 0");
+}
+
+/// A file whose bytes differ from what the listing states (both LFS SHA-256 and non-LFS Git blob
+/// SHA-1), or that fails at the Hub, never enters the snapshot, and the snapshot is not complete.
 #[tokio::test]
 async fn a_file_that_differs_from_its_listing_is_refused() {
-    let wrong_digest = Served::new("model.safetensors", &[7u8; 4096]).lfs();
-    let wrong_digest = Served {
+    let wrong_lfs = Served {
         lfs: Some("ab".repeat(32)),
-        ..wrong_digest
+        ..Served::new("model.safetensors", &[7u8; 4096]).lfs()
+    };
+    let wrong_git_blob = Served {
+        blob_id: Some("cd".repeat(20)),
+        ..Served::new("model.safetensors", b"tampered non-lfs payload")
     };
     let failing = Served::new("model.safetensors", &[7u8; 4096]).answered(Answer::Fail);
-    for file in [wrong_digest, failing] {
+    let asset = HubAsset::parse("org/model").unwrap();
+    let pinned_asset = HubAsset::parse(&format!("org/model@{SHA}")).unwrap();
+
+    for file in [wrong_lfs, wrong_git_blob, failing] {
         let root = tempfile::tempdir().unwrap();
         let cache = root.path().join("hub");
         let hub = Stub::start(
             Listing::Files(SHA),
             vec![Served::new("config.json", b"{}"), file],
         );
-        let resolved = source(&cache, &hub.endpoint)
-            .resolve("org/model", None)
+        let resolved = hub_client(&cache, &hub.endpoint)
+            .snapshot(&asset, None)
             .await;
         assert!(resolved.is_err());
         assert!(!snapshot(&cache).join("model.safetensors").exists());
         assert_eq!(
-            source(&cache, &hub.endpoint)
-                .resolve_cached(&format!("org/model@{SHA}"))
+            hub_client(&cache, &hub.endpoint)
+                .try_cached_snapshot(&pinned_asset)
                 .unwrap(),
             None
         );
@@ -354,6 +498,7 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
     let outside = root.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     let absolute = outside.join("placed.txt");
+    let asset = HubAsset::parse("org/model").unwrap();
 
     for name in [
         "../../../../outside/escaped.txt".to_owned(),
@@ -368,8 +513,8 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
             Listing::Files(SHA),
             vec![Served::new(&name, b"placed by the Hub")],
         );
-        let resolved = source(&cache, &hub.endpoint)
-            .resolve("org/model", None)
+        let resolved = hub_client(&cache, &hub.endpoint)
+            .snapshot(&asset, None)
             .await;
         assert!(resolved.is_err(), "{name:?} is refused");
         assert!(
@@ -390,8 +535,8 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
         Listing::Files("../../../elsewhere"),
         vec![Served::new("config.json", b"{}")],
     );
-    let resolved = source(&cache, &hub.endpoint)
-        .resolve("org/model", None)
+    let resolved = hub_client(&cache, &hub.endpoint)
+        .snapshot(&asset, None)
         .await;
     assert!(resolved.is_err(), "a listed commit must be a commit id");
     assert!(!cache.join("models--org--model/refs/main").exists());
@@ -403,6 +548,7 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
 #[tokio::test]
 async fn a_hub_that_stops_sending_fails_the_resolution_within_its_timeout() {
     let timeout = Duration::from_millis(300);
+    let asset = HubAsset::parse("org/model").unwrap();
     let stalls = [
         Stub::start(Listing::Stall, Vec::new()),
         Stub::start(
@@ -413,8 +559,9 @@ async fn a_hub_that_stops_sending_fails_the_resolution_within_its_timeout() {
     for hub in stalls {
         let root = tempfile::tempdir().unwrap();
         let started = Instant::now();
-        let resolved = HubSource::with_settings(settings(root.path(), &hub.endpoint, timeout))
-            .resolve("org/model", None)
+        let resolved = Hub::new(settings(root.path(), &hub.endpoint, timeout))
+            .unwrap()
+            .snapshot(&asset, None)
             .await;
         let elapsed = started.elapsed();
         assert!(resolved.is_err());

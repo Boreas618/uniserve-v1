@@ -6,6 +6,54 @@ use tensor::{CpuStorage, DType, Storage, Tensor};
 use crate::error::{Error, Result};
 use crate::store::{Layout, Rows, Tiles};
 
+/// Column tile width for [`Tiles::BlockMajorK`] packing.
+const BLOCK_MAJOR_K_COLS: usize = 64;
+/// Column tile width for [`Tiles::Swizzled`] 128x4 atom packing.
+const SWIZZLE_COLS: usize = 4;
+
+/// Contiguous column run width shared by a tile packing.
+fn tile_width(tiles: Tiles, cols: usize) -> usize {
+    match tiles {
+        Tiles::RowMajor => cols,
+        Tiles::BlockMajorK => BLOCK_MAJOR_K_COLS,
+        Tiles::Swizzled => SWIZZLE_COLS,
+    }
+}
+
+/// Visits `(plain_row, held_row)` pairs for one matrix under `rows` and `direction`, unifying
+/// row iteration across [`convert_layout`] and [`layout_runs`].
+fn visit_row_pairs(
+    rows: Rows,
+    stored_rows: usize,
+    dest_rows: &[usize],
+    direction: Direction,
+    mut visit: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    match rows {
+        Rows::Expanded { block } => {
+            let block = block as usize;
+            match direction {
+                Direction::Arrange => {
+                    for (r, &held_row) in dest_rows.iter().enumerate() {
+                        visit(r / block, held_row)?;
+                    }
+                }
+                Direction::Canonical => {
+                    for stored_r in 0..stored_rows {
+                        visit(stored_r, dest_rows[stored_r * block])?;
+                    }
+                }
+            }
+        }
+        Rows::Stored | Rows::Shuffled { .. } => {
+            for (r, &held_row) in dest_rows.iter().enumerate() {
+                visit(r, held_row)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates that logical extents `shape` satisfy all divisibility and rank invariants required
 /// by [`arrange`] for `layout`.
 pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()> {
@@ -34,10 +82,10 @@ pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()
     }
     // The tiles arrange the padded matrix.
     let (_, padded_cols) = layout.padding.whole((rows, cols));
-    if layout.tiles == Tiles::BlockMajorK && !padded_cols.is_multiple_of(64) {
+    if layout.tiles == Tiles::BlockMajorK && !padded_cols.is_multiple_of(BLOCK_MAJOR_K_COLS) {
         return Err(Error::weight(
             tensor,
-            format!("layout `{layout}` requires cols ({padded_cols}) % 64 == 0"),
+            format!("layout `{layout}` requires cols ({padded_cols}) % {BLOCK_MAJOR_K_COLS} == 0"),
         ));
     }
     Ok(())
@@ -93,6 +141,21 @@ fn convert_layout(
         return Err(Error::weight("", "arrange requires non-zero element width"));
     }
     if layout == Layout::ROW_MAJOR {
+        let expected = shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .and_then(|elems| elems.checked_mul(element))
+            .ok_or_else(|| Error::weight("", "arrange byte length overflow"))?;
+        if bytes.len() != expected {
+            return Err(Error::weight(
+                "",
+                format!(
+                    "a layout conversion received {} bytes, expected {expected} for {shape:?} in \
+                     `{layout}` ({element} B/elem)",
+                    bytes.len()
+                ),
+            ));
+        }
         return Ok(bytes.to_vec());
     }
     check_arrange("", shape, layout)?;
@@ -146,64 +209,34 @@ fn convert_layout(
     // The tiles arrange the padded matrix: its rows and columns past the matrix's own are the
     // zeros the output starts as.
     let (padded_rows, padded_cols) = layout.padding.whole((rows, cols));
-    let width = match layout.tiles {
-        Tiles::RowMajor => cols,
-        Tiles::BlockMajorK => 64,
-        Tiles::Swizzled => 4,
-    };
+    let width = tile_width(layout.tiles, cols);
     let row_major_matrix = stored_rows * cols * element;
     let held_matrix = held_bytes / matrices;
 
     // One matrix: each run of `width` columns of each row, copied between its row-major
     // position and its held one. Expanded rows replicate each stored row `block` times on arrange
     // and recover the first copy on canonicalization.
-    let convert_matrix = |source: &[u8], target: &mut [u8]| match layout.rows {
-        Rows::Expanded { block } => {
-            let block = block as usize;
-            match direction {
-                Direction::Arrange => {
-                    for (r, &held_row) in dest_rows.iter().enumerate() {
-                        let stored_r = r / block;
-                        for c in (0..cols).step_by(width) {
-                            let run = width.min(cols - c) * element;
-                            let plain = (stored_r * cols + c) * element;
-                            let held =
-                                held_position(layout.tiles, padded_rows, padded_cols, held_row, c)
-                                    * element;
-                            target[held..held + run].copy_from_slice(&source[plain..plain + run]);
-                        }
-                    }
-                }
-                Direction::Canonical => {
-                    for stored_r in 0..stored_rows {
-                        let held_row = dest_rows[stored_r * block];
-                        for c in (0..cols).step_by(width) {
-                            let run = width.min(cols - c) * element;
-                            let plain = (stored_r * cols + c) * element;
-                            let held =
-                                held_position(layout.tiles, padded_rows, padded_cols, held_row, c)
-                                    * element;
-                            target[plain..plain + run].copy_from_slice(&source[held..held + run]);
-                        }
-                    }
-                }
-            }
-        }
-        Rows::Stored | Rows::Shuffled { .. } => {
-            for (r, &held_row) in dest_rows.iter().enumerate() {
+    let convert_matrix = |source: &[u8], target: &mut [u8]| {
+        let _ = visit_row_pairs(
+            layout.rows,
+            stored_rows,
+            &dest_rows,
+            direction,
+            |plain_r, held_r| {
                 for c in (0..cols).step_by(width) {
                     let run = width.min(cols - c) * element;
-                    let plain = (r * cols + c) * element;
-                    let held = held_position(layout.tiles, padded_rows, padded_cols, held_row, c)
-                        * element;
+                    let plain = (plain_r * cols + c) * element;
+                    let held =
+                        held_position(layout.tiles, padded_rows, padded_cols, held_r, c) * element;
                     let (from, to) = match direction {
                         Direction::Arrange => (plain, held),
                         Direction::Canonical => (held, plain),
                     };
                     target[to..to + run].copy_from_slice(&source[from..from + run]);
                 }
-            }
-        }
+                Ok(())
+            },
+        );
     };
     let (source_matrix, target_matrix) = match direction {
         Direction::Arrange => (row_major_matrix, held_matrix),
@@ -272,7 +305,10 @@ impl Runs {
     ///
     /// When `input` is not `matrices` input matrices.
     pub fn apply(&self, input: &[u8], matrices: usize) -> Result<Vec<u8>> {
-        if input.len() != matrices * self.input {
+        let expected_input = matrices
+            .checked_mul(self.input)
+            .ok_or_else(|| Error::weight("", "gather input byte length overflow"))?;
+        if input.len() != expected_input {
             return Err(Error::weight(
                 "",
                 format!(
@@ -282,10 +318,14 @@ impl Runs {
                 ),
             ));
         }
-        let mut output = vec![0u8; matrices * self.output()];
+        let output_per_matrix = self.output();
+        let total_output = matrices
+            .checked_mul(output_per_matrix)
+            .ok_or_else(|| Error::weight("", "gather output byte length overflow"))?;
+        let mut output = vec![0u8; total_output];
         for matrix in 0..matrices {
             let from = &input[matrix * self.input..(matrix + 1) * self.input];
-            let into = &mut output[matrix * self.output()..(matrix + 1) * self.output()];
+            let into = &mut output[matrix * output_per_matrix..(matrix + 1) * output_per_matrix];
             for (run, &source) in self.index.iter().enumerate() {
                 if source != Self::ZERO {
                     let at = source as usize * self.run;
@@ -342,22 +382,27 @@ fn layout_runs(
             .ok_or_else(|| Error::weight("", "arrange expanded row count overflow"))?,
         _ => stored_rows,
     };
-    let width = match layout.tiles {
-        Tiles::RowMajor => cols,
-        Tiles::BlockMajorK => 64,
-        Tiles::Swizzled => 4,
-    };
+    let width = tile_width(layout.tiles, cols);
     // The tiles arrange the padded matrix ([`convert_layout`]): a run divides its rows, a tile
     // and a padded row, so every run starts at a multiple of its length in both forms.
     let (padded_rows, padded_cols) = layout.padding.whole((rows, cols));
     let run_elements = gcd(gcd(width, cols), padded_cols);
-    let run = run_elements * element;
-    let plain_runs = stored_rows * cols / run_elements;
-    let held_runs = layout
-        .extents(&[stored_rows, cols])
-        .iter()
-        .product::<usize>()
-        / run_elements;
+    let run = run_elements
+        .checked_mul(element)
+        .ok_or_else(|| Error::weight("", "gather run byte length overflow"))?;
+    let plain_elems = stored_rows
+        .checked_mul(cols)
+        .ok_or_else(|| Error::weight("", "gather plain element count overflow"))?;
+    let plain_runs = plain_elems / run_elements;
+    let held_elems =
+        layout
+            .extents(&[stored_rows, cols])
+            .iter()
+            .try_fold(1usize, |acc, &dim| {
+                acc.checked_mul(dim)
+                    .ok_or_else(|| Error::weight("", "gather held element count overflow"))
+            })?;
+    let held_runs = held_elems / run_elements;
     let to_index = |value: usize| {
         u32::try_from(value)
             .ok()
@@ -369,56 +414,33 @@ fn layout_runs(
         Direction::Arrange => (plain_runs, held_runs),
         Direction::Canonical => (held_runs, plain_runs),
     };
+    let input_bytes = input
+        .checked_mul(run)
+        .ok_or_else(|| Error::weight("", "gather input byte size overflow"))?;
     let mut index = vec![Runs::ZERO; length];
     let dest_rows = held_rows(layout.rows, rows);
-    match layout.rows {
-        Rows::Expanded { block } => {
-            let block = block as usize;
-            match direction {
-                Direction::Arrange => {
-                    for (r, &held_row) in dest_rows.iter().enumerate() {
-                        let stored_r = r / block;
-                        for c in (0..cols).step_by(run_elements) {
-                            let plain = (stored_r * cols + c) / run_elements;
-                            let held =
-                                held_position(layout.tiles, padded_rows, padded_cols, held_row, c)
-                                    / run_elements;
-                            index[held] = to_index(plain)?;
-                        }
-                    }
-                }
-                Direction::Canonical => {
-                    for stored_r in 0..stored_rows {
-                        let held_row = dest_rows[stored_r * block];
-                        for c in (0..cols).step_by(run_elements) {
-                            let plain = (stored_r * cols + c) / run_elements;
-                            let held =
-                                held_position(layout.tiles, padded_rows, padded_cols, held_row, c)
-                                    / run_elements;
-                            index[plain] = to_index(held)?;
-                        }
-                    }
+    visit_row_pairs(
+        layout.rows,
+        stored_rows,
+        &dest_rows,
+        direction,
+        |plain_r, held_r| {
+            for c in (0..cols).step_by(run_elements) {
+                let plain = (plain_r * cols + c) / run_elements;
+                let held =
+                    held_position(layout.tiles, padded_rows, padded_cols, held_r, c) / run_elements;
+                match direction {
+                    Direction::Arrange => index[held] = to_index(plain)?,
+                    Direction::Canonical => index[plain] = to_index(held)?,
                 }
             }
-        }
-        Rows::Stored | Rows::Shuffled { .. } => {
-            for (r, &held_row) in dest_rows.iter().enumerate() {
-                for c in (0..cols).step_by(run_elements) {
-                    let plain = (r * cols + c) / run_elements;
-                    let held = held_position(layout.tiles, padded_rows, padded_cols, held_row, c)
-                        / run_elements;
-                    match direction {
-                        Direction::Arrange => index[held] = to_index(plain)?,
-                        Direction::Canonical => index[plain] = to_index(held)?,
-                    }
-                }
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     Ok(Runs {
         run,
-        input: input * run,
+        input: input_bytes,
         index,
     })
 }
@@ -499,7 +521,10 @@ pub(crate) fn host_bytes(name: &str, tensor: &Tensor) -> Result<Vec<u8>> {
     }
 
     Ok(match storage {
-        CpuStorage::U8(values) => values[start..end].to_vec(),
+        CpuStorage::U8(values) | CpuStorage::I8(values) | CpuStorage::F8E8M0(values) => {
+            values[start..end].to_vec()
+        }
+        CpuStorage::F8E4M3(values) => values[start..end].iter().map(|v| v.to_bits()).collect(),
         CpuStorage::U32(values) => collect(&values[start..end], u32::to_le_bytes),
         CpuStorage::I16(values) => collect(&values[start..end], i16::to_le_bytes),
         CpuStorage::I32(values) => collect(&values[start..end], i32::to_le_bytes),
@@ -864,5 +889,14 @@ mod tests {
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect();
         assert_eq!(elements, [0, 3, 1, 4, 2, 5]);
+    }
+
+    #[test]
+    fn row_major_arrange_and_canonical_validate_byte_length() {
+        let short = [0u8; 4];
+        assert!(arrange(&short, &[2, 2], 2, Layout::ROW_MAJOR).is_err());
+        assert!(canonical(&short, &[2, 2], 2, Layout::ROW_MAJOR).is_err());
+        let ok = [1u8; 8];
+        assert_eq!(arrange(&ok, &[2, 2], 2, Layout::ROW_MAJOR).unwrap(), ok);
     }
 }

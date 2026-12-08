@@ -88,20 +88,23 @@ exec \"$rustc\" \"$@\"
 /// The wrapper installations this process started, which name their temporary files apart.
 static WRAPPER_INSTALLS: AtomicU64 = AtomicU64::new(0);
 
-/// Ensures the constant [`RUSTC_REMAP_WRAPPER`] script exists in `target` without rewriting its
-/// mtime when already up to date, and returns the `--config build.rustc-wrapper=...` argument.
+/// Ensures the constant [`RUSTC_REMAP_WRAPPER`] script exists in `dir` (which lies outside the
+/// build child's writable `target` directory, preventing build scripts or proc macros from
+/// tampering with the wrapper) without rewriting its mtime when already up to date, and returns
+/// the `--config build.rustc-wrapper=...` argument.
 ///
-/// Builds of one target directory may run at once, in one process or several, and each may find
-/// the script missing. Each installation therefore writes the script into a temporary file of its
-/// own, created exclusively and named by the process and the installation, and renames it over
-/// the script: a build sees the whole script or none, and no installation moves away a file
-/// another is still writing. A failed installation removes its temporary file.
-fn rustc_wrapper_config(target: &Path) -> Result<String> {
-    let path = target.join(".hlse-rustc-remap.sh");
+/// Builds sharing one wrapper directory may run concurrently, in one process or several, and each
+/// may find the script missing. Each installation therefore writes the script into a temporary
+/// file of its own, created exclusively and named by the process and installation sequence, and
+/// renames it over the script. A failed installation removes its temporary file.
+fn rustc_wrapper_config(dir: &Path) -> Result<String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|error| Error::Load(format!("creating {}: {error}", dir.display())))?;
+    let path = dir.join(".hlse-rustc-remap.sh");
     let up_to_date = std::fs::read_to_string(&path).is_ok_and(|cur| cur == RUSTC_REMAP_WRAPPER);
     if !up_to_date {
         let install = WRAPPER_INSTALLS.fetch_add(1, Ordering::Relaxed);
-        let tmp = target.join(format!(
+        let tmp = dir.join(format!(
             ".hlse-rustc-remap.{}.{install}.tmp",
             std::process::id()
         ));
@@ -185,7 +188,7 @@ impl Module {
     /// toolchain the host defaults to ([`builder::cargo`]).
     ///
     /// The module's device slice is built at the same time, from the same sources, into
-    /// `target`'s [`SLICE_TARGET`], and its digest is the module's [`Module::slice`].
+    /// `target`'s `slice` subdirectory, and its digest is the module's [`Module::slice`].
     ///
     /// # Errors
     ///
@@ -218,7 +221,7 @@ impl Module {
     /// not compile.
     pub fn build_module(directory: &Path, target: &Path, cache: &Path) -> Result<Self> {
         outside(cache, target)?;
-        let (file, kernels) = binary(directory, target, Image::Module)?;
+        let (file, kernels) = binary(directory, target, cache, Image::Module)?;
         let bytes = std::fs::read(&file)
             .map_err(|error| Error::Load(format!("reading {}: {error}", file.display())))?;
 
@@ -240,14 +243,14 @@ impl Module {
     /// Builds only the device slice of the root crate in `directory` into `target/slice` and
     /// returns its digest ([`Module::slice`]), caching compiled wasmtime artifacts in `cache`:
     /// the empty digest when the slice registers nothing, as no module computes nothing on the
-    /// devices, and otherwise the SHA-256 of its sections ([`sections_digest`]).
+    /// devices, and otherwise the SHA-256 of its sections.
     ///
     /// # Errors
     ///
     /// [`Error::Load`] when the slice does not build, compile, or parse.
     pub fn build_slice(directory: &Path, target: &Path, cache: &Path) -> Result<String> {
         outside(cache, target)?;
-        let (file, _) = binary(directory, &target.join(SLICE_TARGET), Image::Slice)?;
+        let (file, _) = binary(directory, &target.join(SLICE_TARGET), cache, Image::Slice)?;
         let bytes = std::fs::read(&file)
             .map_err(|error| Error::Load(format!("reading {}: {error}", file.display())))?;
 
@@ -381,13 +384,26 @@ fn target_directory(target: &Path) -> Result<()> {
         .map_err(|error| Error::Load(format!("creating {}: {error}", target.display())))?;
     let tag = target.join("CACHEDIR.TAG");
     if !tag.is_file() {
-        std::fs::write(&tag, CACHE_DIRECTORY_TAG)
-            .map_err(|error| Error::Load(format!("writing {}: {error}", tag.display())))?;
+        let seq = WRAPPER_INSTALLS.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.join(format!(".CACHEDIR.TAG.{}.{seq}.tmp", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(CACHE_DIRECTORY_TAG.as_bytes())?;
+            drop(file);
+            std::fs::rename(&tmp, &tag)
+        })();
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::Load(format!("writing {}: {error}", tag.display())));
+        }
     }
     Ok(())
 }
 
-/// Removes what the target directory `target`, and its device slice's ([`SLICE_TARGET`]), hold of
+/// Removes what the target directory `target`, and its device slice's `slice` subdirectory, hold of
 /// the root crate in `directory`, so the next [`Module::build`] into `target` compiles that crate
 /// from `directory`'s sources, and keeps every unit of its dependencies.
 ///
@@ -484,13 +500,16 @@ pub fn clean_root(directory: &Path, target: &Path) -> Result<()> {
 fn binary(
     directory: &Path,
     target: &Path,
+    wrapper_dir: &Path,
     image: Image,
 ) -> Result<(PathBuf, Vec<(String, PathBuf)>)> {
     let manifest = directory.join("Cargo.toml");
     let lockfile = lockfile(directory)?;
     target_directory(target)?;
     let rustflags = rustflags_config(image);
-    let wrapper = rustc_wrapper_config(target)?;
+    // Keep the rustc wrapper outside child-writable `target` so build scripts / proc macros
+    // cannot overwrite it during compilation.
+    let wrapper = rustc_wrapper_config(wrapper_dir)?;
 
     let mut child = builder::cargo::child(directory, BUILD_TIMEOUT, build_memory()?)
         .map_err(|error| Error::Load(format!("building {}: {error}", directory.display())))?
@@ -641,15 +660,39 @@ const KERNELS: &str = "kernels";
 /// # Errors
 ///
 /// [`Error::Load`] when the build read a kernel source, or its dep-info does not read.
+/// Normalizes `path` by resolving symlinks when it exists on disk, falling back to lexical
+/// `.` / `..` normalization so paths such as `src/../kernels/foo.cu` cannot bypass prefix checks.
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 fn read_no_kernel_source(binary: &Path, packages: &[PathBuf]) -> Result<()> {
     let info = binary.with_extension("d");
     let text = std::fs::read_to_string(&info)
         .map_err(|error| Error::Load(format!("reading {}: {error}", info.display())))?;
     let read = dependencies(&text);
+    let kernel_dirs: Vec<PathBuf> = packages
+        .iter()
+        .map(|package| normalize_path(&package.join(KERNELS)))
+        .collect();
     let kernel = read.iter().find(|file| {
-        packages
-            .iter()
-            .any(|package| file.starts_with(package.join(KERNELS)))
+        let normalized = normalize_path(file);
+        kernel_dirs.iter().any(|dir| normalized.starts_with(dir))
     });
     match kernel {
         Some(file) => Err(Error::Load(format!(
@@ -817,8 +860,10 @@ mod tests {
         // 1. Completely separate checkouts and target dirs produce identical executable sections.
         let target_a = dir_a.path().join("target");
         let target_b = dir_b.path().join("target");
-        let (wasm_a, _) = super::binary(&app_a, &target_a, super::Image::Module).unwrap();
-        let (wasm_b, _) = super::binary(&app_b, &target_b, super::Image::Module).unwrap();
+        let cache_a = dir_a.path().join("cache");
+        let cache_b = dir_b.path().join("cache");
+        let (wasm_a, _) = super::binary(&app_a, &target_a, &cache_a, super::Image::Module).unwrap();
+        let (wasm_b, _) = super::binary(&app_b, &target_b, &cache_b, super::Image::Module).unwrap();
         let digest_a = sections_digest(&std::fs::read(&wasm_a).unwrap()).unwrap();
         let digest_b = sections_digest(&std::fs::read(&wasm_b).unwrap()).unwrap();
         assert_eq!(
@@ -850,7 +895,8 @@ mod tests {
         // Ensure filesystem mtime resolution would distinguish a rebuild.
         std::thread::sleep(std::time::Duration::from_millis(50));
         write_app(&app_a, &dep_b);
-        let (wasm_moved, _) = super::binary(&app_a, &target_a, super::Image::Module).unwrap();
+        let (wasm_moved, _) =
+            super::binary(&app_a, &target_a, &cache_a, super::Image::Module).unwrap();
         let digest_moved = sections_digest(&std::fs::read(&wasm_moved).unwrap()).unwrap();
         assert_eq!(digest_moved, digest_a);
         let rlib_after = stable_rlib();
@@ -863,7 +909,7 @@ mod tests {
 
         // 3. Any actual source edit in the moved path dependency must still alter sections_digest.
         write_helper(&dep_b, "changed");
-        let (wasm_c, _) = super::binary(&app_a, &target_a, super::Image::Module).unwrap();
+        let (wasm_c, _) = super::binary(&app_a, &target_a, &cache_a, super::Image::Module).unwrap();
         assert_ne!(
             sections_digest(&std::fs::read(&wasm_c).unwrap()).unwrap(),
             digest_a,
@@ -899,6 +945,7 @@ mod tests {
                 .map(|index| crate_at(root.path(), &format!("app{index}")))
                 .collect();
             let target = root.path().join("target");
+            let cache = root.path().join("cache");
             let start = std::sync::Barrier::new(apps.len());
 
             std::thread::scope(|scope| {
@@ -907,7 +954,7 @@ mod tests {
                     .map(|app| {
                         scope.spawn(|| {
                             start.wait();
-                            super::binary(app, &target, super::Image::Module)
+                            super::binary(app, &target, &cache, super::Image::Module)
                         })
                     })
                     .collect();

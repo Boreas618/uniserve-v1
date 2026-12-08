@@ -415,7 +415,10 @@ fn interface_eq(registered: &'static str, candidate: &str) -> bool {
         || registered == candidate
 }
 
-/// Verifies every tensor handle referenced by an operator call `arguments`.
+/// Verifies every handle referenced by an operator call `arguments`: tensor reads/writes/clobbers
+/// and tensor `Borrow` handles are checked jointly against `TENSOR_INTERFACE` (enforcing
+/// `Fault::Aliased` between `Borrow` and `Write`/`Clobber`), and non-tensor `Borrow` handles are
+/// checked jointly per interface.
 pub fn check_operator_arguments(
     handles: &Handles<ObjectEntry>,
     arguments: &[Argument],
@@ -423,11 +426,28 @@ pub fn check_operator_arguments(
     let mut inline = [(0 as Handle, Access::Read); INLINE_BORROWS];
     let mut count = 0usize;
     let mut overflow: Option<Vec<(Handle, Access)>> = None;
+    let mut non_tensor: Vec<(&'static str, Vec<(Handle, Access)>)> = Vec::new();
 
     for arg in arguments {
         let borrow = match arg {
             Argument::Read(h) => (*h, Access::Read),
             Argument::Write(h) | Argument::Clobber(h) => (*h, Access::Write),
+            Argument::Borrow(h) => {
+                let iface = handles.interface_of(*h)?;
+                if interface_eq(iface, Objects::TENSOR_INTERFACE) {
+                    (*h, Access::Read)
+                } else {
+                    if let Some((_, list)) = non_tensor
+                        .iter_mut()
+                        .find(|(existing, _)| interface_eq(existing, iface))
+                    {
+                        list.push((*h, Access::Read));
+                    } else {
+                        non_tensor.push((iface, vec![(*h, Access::Read)]));
+                    }
+                    continue;
+                }
+            }
             _ => continue,
         };
         if let Some(vec) = overflow.as_mut() {
@@ -444,12 +464,14 @@ pub fn check_operator_arguments(
     }
 
     if let Some(vec) = overflow {
-        handles.borrow(<dyn Tensor as Interface>::NAME, &vec)
-    } else if count == 0 {
-        Ok(())
-    } else {
-        handles.borrow(<dyn Tensor as Interface>::NAME, &inline[..count])
+        handles.borrow(<dyn Tensor as Interface>::NAME, &vec)?;
+    } else if count > 0 {
+        handles.borrow(<dyn Tensor as Interface>::NAME, &inline[..count])?;
     }
+    for (iface, borrows) in non_tensor {
+        handles.borrow(iface, &borrows)?;
+    }
+    Ok(())
 }
 
 /// A service of the base (the rank's device, the scheduler, metrics, I/O): an object the base
@@ -490,8 +512,8 @@ struct CSpace {
     services: Vec<(&'static str, Handle)>,
 }
 
-/// The base objects and native [`HostObject`] backends held by one [`crate::Registry`] or
-/// [`crate::Instance`], and the handle table of every module instance of the store.
+/// The base objects and native [`HostObject`] backends held by one [`crate::Registry`],
+/// and the handle table of every module instance of the store.
 ///
 /// Each role registers only the base objects it actually provides, and every call from a package
 /// is checked against the handle table of the instance whose code runs: an instance names only
@@ -499,9 +521,11 @@ struct CSpace {
 /// number means nothing outside the table of the instance that holds it.
 pub struct Objects {
     /// The handle table of every module instance, by the instance's number. Number 0 is the
-    /// base's own table, which no module instance reaches; the table of an instance that ended
-    /// is empty.
+    /// base's own table, which no module instance reaches; exited slots are reclaimed via
+    /// `free_instances` so repeated reinstantiations do not grow `tables` unboundedly.
     tables: Vec<CSpace>,
+    /// Freed instance slots (all `> 0`) available for reuse by [`Self::instantiate`].
+    free_instances: Vec<usize>,
     /// The number of the instance whose code runs.
     current: usize,
     /// The services, each with the access every instance is lent it with, stored inline in a
@@ -535,6 +559,7 @@ impl Objects {
     pub fn empty() -> Self {
         Self {
             tables: vec![CSpace::default()],
+            free_instances: Vec::new(),
             current: 0,
             services: Vec::new(),
             backends: Vec::new(),
@@ -564,17 +589,25 @@ impl Objects {
             )?;
             table.services.push((interface, handle));
         }
-        self.tables.push(table);
-        Ok(self.tables.len() - 1)
+        if let Some(reused) = self.free_instances.pop() {
+            self.tables[reused] = table;
+            Ok(reused)
+        } else {
+            self.tables.push(table);
+            Ok(self.tables.len() - 1)
+        }
     }
 
     /// Ends the instance `instance`: every handle its table holds ends with it, the services
-    /// lent to it among them.
+    /// lent to it among them, and its slot is returned for reuse by subsequent instantiations.
     pub fn exit(&mut self, instance: usize) {
         if instance != 0
             && let Some(table) = self.tables.get_mut(instance)
         {
             *table = CSpace::default();
+            if !self.free_instances.contains(&instance) {
+                self.free_instances.push(instance);
+            }
         }
     }
 
@@ -656,7 +689,7 @@ impl Objects {
     }
 
     /// Attaches a closing-span reader (`Metrics::span_field`) to the built-in `Metrics` service.
-    pub fn set_spans(&mut self, spans: Box<dyn Metrics>) {
+    pub(crate) fn set_spans(&mut self, spans: Box<dyn Metrics>) {
         if let Some(metrics) = self.metrics_backend_mut() {
             metrics.set_spans(spans);
         }
@@ -811,9 +844,12 @@ impl Objects {
         handle: Handle,
     ) -> std::result::Result<(), Fault> {
         let (callee, caller) = self.cspaces(from, to).ok_or(Fault::NoHandle(there))?;
-        let interface = callee.handles.interface_of(there)?;
-        let object = callee.handles.take(there, interface)?;
-        caller.handles.inherit(handle, object).map(drop)
+        let info = callee.handles.info(there)?;
+        // Validate and reclaim `caller`'s reborrowed slot BEFORE removing `there` from `callee`,
+        // so an invalid `handle` leaves `callee` untouched instead of losing the object.
+        caller.handles.inherit(handle, ObjectEntry::Reborrowed)?;
+        let object = callee.handles.take(there, info.interface)?;
+        caller.handles.replace_object(handle, object).map(drop)
     }
 
     /// Gives the tensor `handle` the instance `from` made (one it holds until it ends) to the
@@ -823,7 +859,7 @@ impl Objects {
     /// # Errors
     ///
     /// [`Fault::NoHandle`] or [`Fault::Stale`] when `handle` names no tensor `from` made;
-    /// [`Fault::Full`] when `to`'s table is full.
+    /// [`Fault::Full`] when `to`'s table is full (leaving `from`'s handle intact).
     pub fn transfer(
         &mut self,
         from: usize,
@@ -834,6 +870,9 @@ impl Objects {
         let info = callee.handles.info(handle)?;
         if info.term != Term::Mount || !interface_eq(info.interface, Self::TENSOR_INTERFACE) {
             return Err(Fault::NoHandle(handle));
+        }
+        if !caller.handles.can_lend() {
+            return Err(Fault::Full);
         }
         let object = callee.handles.take(handle, info.interface)?;
         caller.handles.lend(
@@ -973,7 +1012,9 @@ impl Objects {
             Some((_, _, Service::Charged(object))) => (object.access(method), true),
             _ => return Err(Fault::NoHandle(resolved)),
         };
-        handles.check(resolved, found_interface, required)?;
+        if required != Access::Read {
+            handles.check(resolved, found_interface, required)?;
+        }
         let object = match self.services.get_mut(index) {
             Some((_, _, Service::Object(object) | Service::Charged(object))) => &mut **object,
             _ => return Err(Fault::NoHandle(resolved)),

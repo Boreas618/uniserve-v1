@@ -7,9 +7,11 @@
 
 #![cfg(test)]
 
-use std::path::PathBuf;
-use std::process::Command;
+mod common;
+
 use std::sync::OnceLock;
+
+use common::build_package_wasm;
 
 use hlse::decision::Brand;
 use hlse::interface::Stub;
@@ -29,27 +31,8 @@ const BUDGET: Budget = Budget {
 /// The test deployment's module, built once for wasm32 with the cargo that runs the test.
 fn module() -> Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    let bytes = BYTES.get_or_init(|| {
-        let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
-        let build = Command::new(env!("CARGO"))
-            .args(["build", "--release", "--offline", "--quiet"])
-            .args(["--target", "wasm32-unknown-unknown"])
-            .args([
-                "--config",
-                r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#,
-            ])
-            .args(["--package", "registry-composition", "--target-dir"])
-            .arg(&target)
-            .output()
-            .expect("cargo runs");
-        assert!(
-            build.status.success(),
-            "building the composition deployment: {}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        std::fs::read(target.join("wasm32-unknown-unknown/release/registry-composition.wasm"))
-            .expect("the build wrote the module")
-    });
+    let bytes = BYTES
+        .get_or_init(|| build_package_wasm(None, "registry-composition", "registry-composition"));
     Module::new(bytes).expect("the module compiles")
 }
 

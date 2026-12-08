@@ -7,6 +7,7 @@
 //! observation tables (`Objects::set_observation`) onto the same `Metrics` service without
 //! overwriting the default capabilities.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,6 +97,10 @@ pub(crate) struct MetricsBackend {
     clock: Box<dyn Fn() -> u64 + Send>,
     spans: Option<Box<dyn Metrics>>,
     observation: Option<Box<dyn Metrics>>,
+    /// Previously lent handles per series name, validated against the calling instance's
+    /// `Handles` table on reuse so repeated `Metrics::series(name)` calls do not exhaust the
+    /// handle table.
+    series_handles: HashMap<String, Vec<Handle>>,
 }
 
 impl MetricsBackend {
@@ -106,6 +111,7 @@ impl MetricsBackend {
             clock: Box::new(crate::clock::now),
             spans: None,
             observation: None,
+            series_handles: HashMap::new(),
         }
     }
 
@@ -145,16 +151,36 @@ impl HostObject for MetricsBackend {
             // series(&mut self, name: &str) -> u32
             0 => {
                 let (name,): (&str,) = decode_borrowed(input)?;
+                let iface = self.interface();
+                if let Some(candidates) = self.series_handles.get(name) {
+                    for &existing in candidates {
+                        let matches = handles
+                            .check(existing, iface, Access::Read)
+                            .ok()
+                            .and_then(ObjectEntry::downcast_ref::<SeriesName>)
+                            .is_some_and(|series| series.0 == name);
+                        if matches {
+                            return ok_reply(&existing);
+                        }
+                    }
+                }
                 // The series handle is read-only and lives until the instance ends.
                 let lent = handles
                     .lend(
-                        self.interface(),
+                        iface,
                         ObjectEntry::Payload(Box::new(SeriesName(name.to_owned()))),
                         Extent::whole(),
                         Access::Read,
                         Term::Mount,
                     )
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
+                let list = self.series_handles.entry(name.to_owned()).or_default();
+                if !list.contains(&lent) {
+                    if list.len() >= 8 {
+                        list.clear();
+                    }
+                    list.push(lent);
+                }
                 ok_reply(&lent)
             }
             // metric(&mut self, kind: u32, message: &[u8], value: f64)

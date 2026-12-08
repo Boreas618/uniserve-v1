@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use wasmtime::Store;
 
 use crate::instance::{
-    Budget, Entry, KERNEL, Module, Origin, Span, StoreState, arm_budget, classify_trap, exchange,
-    new_store, observe, respond, shared_linker,
+    Budget, Entry, KERNEL, Module, Origin, Span, StoreState, arm_budget, classify_trap,
+    exchange_respond, new_store, observe, shared_linker,
 };
 use crate::mount_table::MountTable;
 use crate::objects::Objects;
@@ -38,15 +38,15 @@ use crate::{Error, Result};
 ///   down.
 pub struct Registry {
     store: Store<StoreState>,
+    builtins_module: Option<Module>,
     deployment_module: Option<Module>,
     budget: Budget,
-    deployment_ended: Option<Error>,
+    /// What `builtins`'s `main` registered, in order, checked when rebuilding the store on
+    /// [`Self::reinstantiate_deployment`].
+    builtins_registered: Vec<(String, String, Entry)>,
     /// What the deployment's `main` registered, in order: what a fresh instance of the module
     /// must register again for the table's entries to name its code.
     deployment_registered: Vec<(String, String, Entry)>,
-    /// The `(interface, key)` of every registration taken down after its fault, in order
-    /// ([`Self::taken_down`]).
-    taken_down: Vec<(String, String)>,
     /// The fuel, WebAssembly instructions, the calls through the registry consumed since
     /// [`Self::take_fuel`] last read it.
     fuel_used: u64,
@@ -111,11 +111,11 @@ impl Registry {
 
         Ok(Self {
             store,
+            builtins_module: builtins.cloned(),
             deployment_module: deployment.cloned(),
             budget,
-            deployment_ended: None,
+            builtins_registered,
             deployment_registered,
-            taken_down: Vec::new(),
             fuel_used: 0,
         })
     }
@@ -207,7 +207,11 @@ impl Registry {
 
     /// Why the deployment instance ended, if it trapped.
     pub fn deployment_ended(&self) -> Option<String> {
-        self.deployment_ended.as_ref().map(ToString::to_string)
+        self.store
+            .data()
+            .deployment_ended
+            .as_ref()
+            .map(ToString::to_string)
     }
 
     /// Removes the currently active implementation for `(interface, key)`: its mount point is
@@ -248,7 +252,7 @@ impl Registry {
             return false;
         };
         let mut without = self.store.data().table.clone();
-        let covered = without.unregister(interface, key).is_some()
+        let covered = without.unregister(interface, &path).is_some()
             && without.resolve(interface, key).is_some();
         // Taking an implementation down unmounts it, which needs the whole of its mount point.
         let covered = covered
@@ -259,8 +263,9 @@ impl Registry {
                 .unmount(interface, &path)
                 .is_ok();
         if covered {
-            self.store.data_mut().table = without;
-            self.taken_down.push((interface.to_owned(), key.to_owned()));
+            let state = self.store.data_mut();
+            state.table = without;
+            state.taken_down.push((interface.to_owned(), path));
         }
         covered
     }
@@ -315,7 +320,7 @@ impl Registry {
             )));
         }
 
-        let result = self.invoke(interface, key, method, input);
+        let result = self.invoke_inner(interface, key, method, input, Some((interface, &path)));
 
         let state = self.store.data_mut();
         let revealed = match &result {
@@ -329,6 +334,7 @@ impl Registry {
     /// The mount points that fell back: the table unregisters each one's implementation, so its
     /// path resolves to what the mount point now names.
     fn fall_back(&mut self, revealed: Vec<crate::mount_table::Revealed>) {
+        let state = self.store.data_mut();
         for (interface, path, implementation) in revealed {
             tracing::warn!(
                 interface,
@@ -336,8 +342,8 @@ impl Registry {
                 revealed = ?implementation,
                 "a call ended without an answer: its mount point falls back"
             );
-            self.store.data_mut().table.unregister(&interface, &path);
-            self.taken_down.push((interface, path));
+            state.table.unregister(&interface, &path);
+            state.taken_down.push((interface, path));
         }
     }
 
@@ -346,55 +352,152 @@ impl Registry {
         &self.store.data().mount_table
     }
 
-    /// The `(interface, key)` of every registration this registry took down, in order: what a
+    /// The `(interface, path)` of every registration this registry took down, in order: what a
     /// registry built again from the same modules (a model's instance reloaded over its cached
     /// tensors) takes down again, so a faulted implementation stays down.
     pub fn taken_down(&self) -> &[(String, String)] {
-        &self.taken_down
+        &self.store.data().taken_down
     }
 
     /// Loads a fresh instance of the deployment's module in place of the one that trapped, under
-    /// the registration table as it stands: every built-in registration a deployment
-    /// registration covers stays beneath it, every registration taken down stays down, and the
-    /// key that covered nothing is served again by the fresh instance. The fresh instance's
-    /// `main` must register exactly what the first one did, so the table's entries name the same
-    /// code of it; one that registers otherwise is refused and the deployment's instance stays
-    /// ended.
+    /// the registration table as it stands, in a freshly allocated wasmtime `Store` so the ended
+    /// Wasm instance and its linear memory are reclaimed rather than accumulating against
+    /// `StoreLimits`. On any failure, the previous `Store`, handles, and `deployment_ended` state
+    /// are restored atomically.
     ///
     /// # Errors
     ///
     /// [`Error::Load`] if no deployment module was provided, its instantiation or `main` fails,
     /// or its `main` registers otherwise than the first instance's did.
     pub fn reinstantiate_deployment(&mut self) -> Result<()> {
-        let Some(module) = self.deployment_module.clone() else {
+        let Some(deployment_module) = self.deployment_module.clone() else {
             return Err(Error::Load("no deployment module is loaded".to_owned()));
         };
         let linker = shared_linker()?;
 
-        // The fresh `main` registers into a table of its own; the serving table stays as it is.
-        let previous = self.store.data().deployment_exports.clone();
-        let table = std::mem::replace(&mut self.store.data_mut().table, CoreRegistry::new());
-        self.store.data_mut().registered.clear();
-        let loaded = module.run_main(&mut self.store, linker, Origin::Deployment, self.budget);
-        let state = self.store.data_mut();
-        state.table = table;
-        let registered = std::mem::take(&mut state.registered);
-
-        let refused = match loaded {
-            Err(error) => Some(error),
-            Ok(_) if registered != self.deployment_registered => Some(Error::Load(
-                "the deployment's module registers otherwise when it is loaded again, so the \
-                 registrations of its first instance name no code of the new one"
-                    .to_owned(),
-            )),
-            Ok(_) => None,
+        // Move host state into a fresh `Store` while preserving the old handle-table slots so a
+        // failed rebuild can roll back without disturbing the old store or `builtins` handles.
+        let (
+            objects,
+            serving_table,
+            observer,
+            mount_table,
+            implementations,
+            taken_down,
+            prev_ended,
+            old_builtin_slot,
+            old_deploy_slot,
+            prev_active,
+        ) = {
+            let old = self.store.data_mut();
+            (
+                std::mem::replace(&mut old.objects, Objects::empty()),
+                std::mem::replace(&mut old.table, CoreRegistry::new()),
+                old.observer.take(),
+                std::mem::take(&mut old.mount_table),
+                std::mem::take(&mut old.implementations),
+                std::mem::take(&mut old.taken_down),
+                old.deployment_ended.take(),
+                old.instance(Origin::Builtin),
+                old.instance(Origin::Deployment),
+                old.active_origin,
+            )
         };
-        if let Some(error) = refused {
-            state.deployment_exports = previous;
-            return Err(error);
+
+        let mut fresh_store = match new_store(objects, self.budget) {
+            Ok(store) => store,
+            Err(error) => {
+                // `new_store` only fails if `crate::engine()` fails, which cannot happen after
+                // initial construction; still restore what we took.
+                let old = self.store.data_mut();
+                old.table = serving_table;
+                old.observer = observer;
+                old.mount_table = mount_table;
+                old.implementations = implementations;
+                old.taken_down = taken_down;
+                old.deployment_ended = prev_ended;
+                return Err(error);
+            }
+        };
+
+        let mut new_builtin_slot = None;
+        let mut new_deploy_slot = None;
+        let rebuild: Result<()> = (|| {
+            if let Some(builtins) = &self.builtins_module {
+                let (_, slot) = builtins.run_main_fresh(
+                    &mut fresh_store,
+                    linker,
+                    Origin::Builtin,
+                    self.budget,
+                )?;
+                new_builtin_slot = Some(slot);
+                let registered = std::mem::take(&mut fresh_store.data_mut().registered);
+                if registered != self.builtins_registered {
+                    return Err(Error::Load(
+                        "the built-in module registered otherwise during store rebuild".to_owned(),
+                    ));
+                }
+            }
+            fresh_store.data_mut().table = CoreRegistry::new();
+            let (_, slot) = deployment_module.run_main_fresh(
+                &mut fresh_store,
+                linker,
+                Origin::Deployment,
+                self.budget,
+            )?;
+            new_deploy_slot = Some(slot);
+            let registered = std::mem::take(&mut fresh_store.data_mut().registered);
+            if registered != self.deployment_registered {
+                return Err(Error::Load(
+                    "the deployment's module registers otherwise when it is loaded again, so the \
+                     registrations of its first instance name no code of the new one"
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        })();
+
+        match rebuild {
+            Ok(()) => {
+                let state = fresh_store.data_mut();
+                if new_builtin_slot.is_some() {
+                    state.objects.exit(old_builtin_slot);
+                } else {
+                    state.set_instance(Origin::Builtin, old_builtin_slot);
+                }
+                state.objects.exit(old_deploy_slot);
+                state.table = serving_table;
+                state.observer = observer;
+                state.mount_table = mount_table;
+                state.implementations = implementations;
+                state.taken_down = taken_down;
+                state.deployment_ended = None;
+                state.activate(prev_active);
+                // Dropping the old `Store` reclaims every ended Wasm instance and linear memory.
+                self.store = fresh_store;
+                Ok(())
+            }
+            Err(error) => {
+                let mut objects =
+                    std::mem::replace(&mut fresh_store.data_mut().objects, Objects::empty());
+                if let Some(slot) = new_builtin_slot {
+                    objects.exit(slot);
+                }
+                if let Some(slot) = new_deploy_slot {
+                    objects.exit(slot);
+                }
+                let old = self.store.data_mut();
+                old.objects = objects;
+                old.table = serving_table;
+                old.observer = observer;
+                old.mount_table = mount_table;
+                old.implementations = implementations;
+                old.taken_down = taken_down;
+                old.deployment_ended = prev_ended;
+                old.activate(prev_active);
+                Err(error)
+            }
         }
-        self.deployment_ended = None;
-        Ok(())
     }
 
     /// Calls method `method` of the implementation of `interface` covering `key` on `input`.
@@ -405,8 +508,19 @@ impl Registry {
         method: u32,
         input: &[u8],
     ) -> Result<Vec<u8>> {
+        self.invoke_inner(interface, key, method, input, None)
+    }
+
+    fn invoke_inner(
+        &mut self,
+        interface: &str,
+        key: &str,
+        method: u32,
+        input: &[u8],
+        leased_point: Option<(&str, &str)>,
+    ) -> Result<Vec<u8>> {
         let observed = self.store.data().observer.is_some();
-        let (path, entry) = if observed {
+        let (path, entry) = {
             let (path, entry) = self
                 .store
                 .data()
@@ -416,25 +530,14 @@ impl Registry {
                     interface: interface.to_owned(),
                     key: key.to_owned(),
                 })?;
-            (Some(path.to_owned()), *entry)
-        } else {
-            let entry = self
-                .store
-                .data()
-                .table
-                .resolve(interface, key)
-                .copied()
-                .ok_or_else(|| Error::Unresolved {
-                    interface: interface.to_owned(),
-                    key: key.to_owned(),
-                })?;
-            (None, entry)
+            let keep_path = observed || entry.origin == Origin::Deployment;
+            (keep_path.then(|| path.to_owned()), *entry)
         };
 
         if entry.origin == Origin::Deployment
-            && let Some(ended) = &self.deployment_ended
+            && let Some(ended) = self.store.data().deployment_ended.clone()
         {
-            return Err(ended.clone());
+            return Err(ended);
         }
         let exports = self
             .store
@@ -446,25 +549,32 @@ impl Registry {
             })?;
 
         arm_budget(&mut self.store, self.budget)?;
-        self.store.data_mut().activate(entry.origin);
-        self.store.data_mut().fault = None;
-        self.store.data_mut().panic = None;
-        self.store.data_mut().unwound = None;
+        {
+            let state = self.store.data_mut();
+            state.activate(entry.origin);
+            state.fault = None;
+            state.panic = None;
+            state.unwound = None;
+            state.fuel_accumulated = 0;
+        }
 
         let start = observed.then(Clock::now);
         self.store.data_mut().calls.push(entry);
-        let result = exchange(&mut self.store, &exports, entry, method, input);
+        let result = exchange_respond(&mut self.store, &exports, entry, method, input);
         self.store.data_mut().calls.pop();
-        // The call consumed what its budget armed less what is left; a call that ran out of fuel
-        // consumed all of it.
+        // The call consumed any fuel accumulated across `replenish_budget` resets plus what its
+        // final budget slice consumed.
         let left = self.store.get_fuel().unwrap_or(0);
+        let accumulated = self.store.data_mut().fuel_accumulated;
+        self.store.data_mut().fuel_accumulated = 0;
         self.fuel_used = self
             .fuel_used
+            .saturating_add(accumulated)
             .saturating_add(self.budget.fuel.saturating_sub(left));
         if let Some(start) = start {
             let span = Span {
                 interface: interface.to_owned(),
-                key: path.unwrap_or_default(),
+                key: path.clone().unwrap_or_default(),
                 method,
                 module: entry.origin == Origin::Deployment,
                 start,
@@ -474,7 +584,7 @@ impl Registry {
         }
 
         match result {
-            Ok(message) => respond(&message),
+            Ok(outcome) => outcome,
             Err(error) => {
                 let classified = classify_trap(self.store.data_mut(), &error);
                 // The trap unwound the deployment's instance when it ran in it, or in a kernel
@@ -482,14 +592,19 @@ impl Registry {
                 // fault, and a kernel called by the base is at fault itself.
                 let unwound = self.store.data_mut().unwound.take();
                 if entry.origin == Origin::Deployment || unwound.is_some() {
-                    self.deployment_ended = Some(classified.clone());
+                    self.store.data_mut().deployment_ended = Some(classified.clone());
                 }
                 let faulted = unwound.or_else(|| {
                     (entry.origin == Origin::Deployment && interface == KERNEL)
-                        .then(|| key.to_owned())
+                        .then(|| path.unwrap_or_else(|| key.to_owned()))
                 });
-                if let Some(kernel) = faulted {
-                    self.take_down(KERNEL, &kernel);
+                // When called through `lease()`, the leased mount point itself is settled by
+                // `mount_table.expired(lease)` once the lease is released, avoiding a `NotWhole`
+                // unmount collision.
+                if let Some(kernel_path) = faulted
+                    && leased_point != Some((KERNEL, kernel_path.as_str()))
+                {
+                    self.take_down(KERNEL, &kernel_path);
                 }
                 Err(classified)
             }
