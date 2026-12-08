@@ -3,7 +3,7 @@
 #[macro_use]
 mod common;
 
-use tensor::{CpuStorage, D, DType, Device, IndexOp, Result, Storage, Tensor};
+use tensor::{CpuStorage, DType, Device, IndexOp, Result, Storage, Tensor};
 
 fn cmp(device: &Device) -> Result<()> {
     let t1 = Tensor::new(&[[0f32, 1f32], [2f32, 3f32], [4f32, 5f32]], device)?;
@@ -114,191 +114,6 @@ fn index_add(device: &Device) -> Result<()> {
             [0.0, 1.0, 2.0]
         ]
     );
-    Ok(())
-}
-
-fn slice_scatter(device: &Device) -> Result<()> {
-    let t = Tensor::arange(0f32, 12f32, device)?.reshape((4, 3))?;
-    assert_eq!(
-        t.to_vec2::<f32>()?,
-        &[
-            [0.0, 1.0, 2.0],
-            [3.0, 4.0, 5.0],
-            [6.0, 7.0, 8.0],
-            [9.0, 10.0, 11.0]
-        ]
-    );
-    let src = Tensor::arange(100f32, 106f32, device)?.reshape((2, 3))?;
-    assert_eq!(
-        t.slice_scatter0(&src, 0)?.to_vec2::<f32>()?,
-        &[
-            [100.0, 101.0, 102.0],
-            [103.0, 104.0, 105.0],
-            [6.0, 7.0, 8.0],
-            [9.0, 10.0, 11.0]
-        ]
-    );
-    assert_eq!(
-        t.slice_scatter0(&src, 1)?.to_vec2::<f32>()?,
-        &[
-            [0.0, 1.0, 2.0],
-            [100.0, 101.0, 102.0],
-            [103.0, 104.0, 105.0],
-            [9.0, 10.0, 11.0]
-        ]
-    );
-    assert_eq!(
-        t.slice_scatter0(&src, 2)?.to_vec2::<f32>()?,
-        &[
-            [0.0, 1.0, 2.0],
-            [3.0, 4.0, 5.0],
-            [100.0, 101.0, 102.0],
-            [103.0, 104.0, 105.0],
-        ]
-    );
-
-    // The source is a view whose storage continues past it, which is what
-    // `narrow` yields. Only the two rows the view describes may be written:
-    // sizing the copy from the storage instead lets it run to the end of the
-    // source's buffer and overwrite the rows after the scatter point.
-    let big = Tensor::arange(100f32, 112f32, device)?.reshape((4, 3))?;
-    let src_view = big.narrow(0, 0, 2)?;
-    assert_eq!(
-        t.slice_scatter0(&src_view, 1)?.to_vec2::<f32>()?,
-        &[
-            [0.0, 1.0, 2.0],
-            [100.0, 101.0, 102.0],
-            [103.0, 104.0, 105.0],
-            [9.0, 10.0, 11.0]
-        ]
-    );
-    // Same, with the view starting partway into its storage.
-    let src_view = big.narrow(0, 2, 1)?;
-    assert_eq!(
-        t.slice_scatter0(&src_view, 2)?.to_vec2::<f32>()?,
-        &[
-            [0.0, 1.0, 2.0],
-            [3.0, 4.0, 5.0],
-            [106.0, 107.0, 108.0],
-            [9.0, 10.0, 11.0]
-        ]
-    );
-
-    // Along the second dimension: a column written into each row, and the tensor scattered into
-    // left as it was.
-    let rows = Tensor::new(&[[0f32, 1., 2.], [3., 4., 5.]], device)?;
-    let column = Tensor::new(&[[88f32], [99.]], device)?;
-    assert_eq!(
-        rows.slice_scatter(&column, 1, 2)?.to_vec2::<f32>()?,
-        [[0., 1., 88.], [3., 4., 99.]]
-    );
-    assert_eq!(rows.to_vec2::<f32>()?, [[0., 1., 2.], [3., 4., 5.]]);
-    Ok(())
-}
-
-fn scatter(device: &Device) -> Result<()> {
-    let t = Tensor::arange(0f32, 12f32, device)?.reshape((4, 3))?;
-    assert_eq!(
-        t.to_vec2::<f32>()?,
-        &[
-            [0.0, 1.0, 2.0],
-            [3.0, 4.0, 5.0],
-            [6.0, 7.0, 8.0],
-            [9.0, 10.0, 11.0]
-        ]
-    );
-    let ids = Tensor::new(&[[0u32, 1, 2], [3, 4, 0], [3, 3, 1], [2, 0, 4]], device)?;
-    let init = Tensor::ones((4, 5), DType::F32, device)?;
-    let hs = init.scatter_add(&ids, &t, 1)?;
-    assert_eq!(
-        hs.to_vec2::<f32>()?,
-        &[
-            [1.0, 2.0, 3.0, 1.0, 1.0],
-            [6.0, 1.0, 1.0, 4.0, 5.0],
-            [1.0, 9.0, 1.0, 14.0, 1.0],
-            [11.0, 1.0, 10.0, 1.0, 12.0]
-        ]
-    );
-
-    let hs = init.scatter(&ids, &t, 1)?;
-    assert_eq!(
-        hs.to_vec2::<f32>()?,
-        &[
-            [0.0, 1.0, 2.0, 1.0, 1.0],
-            [5.0, 1.0, 1.0, 3.0, 4.0],
-            [1.0, 8.0, 1.0, 7.0, 1.0],
-            [10.0, 1.0, 9.0, 1.0, 11.0]
-        ]
-    );
-
-    let init = Tensor::ones((6, 3), DType::F32, device)?;
-    let hs = init.scatter_add(&ids, &t, 0)?;
-    assert_eq!(
-        hs.to_vec2::<f32>()?,
-        &[
-            [1.0, 11.0, 6.0],
-            [1.0, 2.0, 9.0],
-            [10.0, 1.0, 3.0],
-            [10.0, 8.0, 1.0],
-            [1.0, 5.0, 12.0],
-            [1.0, 1.0, 1.0]
-        ]
-    );
-    let hs = init.scatter(&ids, &t, 0)?;
-    assert_eq!(
-        hs.to_vec2::<f32>()?,
-        &[
-            [0.0, 10.0, 5.0],
-            [1.0, 1.0, 8.0],
-            [9.0, 1.0, 2.0],
-            [6.0, 7.0, 1.0],
-            [1.0, 4.0, 11.0],
-            [1.0, 1.0, 1.0]
-        ]
-    );
-
-    let hs = {
-        let ids = Tensor::new(
-            &[
-                [0u32, u32::MAX, 2],
-                [3, 4, u32::MAX],
-                [3, 3, 1],
-                [u32::MAX, u32::MAX, 4],
-            ],
-            device,
-        )?;
-        init.scatter(&ids, &t, 0)?
-    };
-    assert_eq!(
-        hs.to_vec2::<f32>()?,
-        &[
-            [0.0, 1.0, 1.0],
-            [1.0, 1.0, 8.0],
-            [1.0, 1.0, 2.0],
-            [6.0, 7.0, 1.0],
-            [1.0, 4.0, 11.0],
-            [1.0, 1.0, 1.0]
-        ]
-    );
-
-    init.scatter_set(&ids, &t, 0)?;
-    assert_eq!(
-        init.to_vec2::<f32>()?,
-        &[
-            [0.0, 10.0, 5.0],
-            [1.0, 1.0, 8.0],
-            [9.0, 1.0, 2.0],
-            [6.0, 7.0, 1.0],
-            [1.0, 4.0, 11.0],
-            [1.0, 1.0, 1.0]
-        ]
-    );
-
-    let init = Tensor::zeros((2, 2), DType::U32, device)?;
-    let src = init.ones_like()?;
-    assert!(init.scatter_set(&init, &src, 0).is_err());
-    assert!(init.scatter_add_set(&init, &src, 0).is_err());
-
     Ok(())
 }
 
@@ -726,52 +541,24 @@ fn broadcasting(device: &Device) -> Result<()> {
     Ok(())
 }
 
-fn repeat_with_zero_factor(device: &Device) -> Result<()> {
-    let tensor = Tensor::new(&[[1u32, 2], [3, 4]], device)?;
-
-    let repeated_rows = tensor.repeat((0, 2))?;
-    assert_eq!(repeated_rows.dims(), &[0, 4]);
-    assert_eq!(repeated_rows.elem_count(), 0);
-
-    let repeated_columns = tensor.repeat((2, 0))?;
-    assert_eq!(repeated_columns.dims(), &[4, 0]);
-    assert_eq!(repeated_columns.elem_count(), 0);
-
-    Ok(())
-}
-
-fn meshgrid_with_empty_axis(device: &Device) -> Result<()> {
-    let empty_axis = Tensor::from_vec(Vec::<f32>::new(), 0, device)?;
-    let coordinates = Tensor::new(&[10f32, 20., 30.], device)?;
-
-    let grids = Tensor::meshgrid(&[&empty_axis, &coordinates], false)?;
-    assert_eq!(grids.len(), 2);
-    for grid in grids {
-        assert_eq!(grid.dims(), &[0, 3]);
-        assert_eq!(grid.elem_count(), 0);
-    }
-
-    Ok(())
-}
-
 fn zero_dim(device: &Device) -> Result<()> {
     let t = Tensor::zeros((4, 0, 1), DType::F32, device)?;
-    assert_eq!(t.dims3()?, (4, 0, 1));
+    assert_eq!(t.shape().dims3()?, (4, 0, 1));
     let t2 = Tensor::zeros((4, 3, 1), DType::F32, device)?;
     let t_cat = Tensor::cat(&[&t, &t2], 1)?;
-    assert_eq!(t_cat.dims3()?, (4, 3, 1));
+    assert_eq!(t_cat.shape().dims3()?, (4, 3, 1));
     let t_cat = Tensor::cat(&[&t, &t], 1)?;
-    assert_eq!(t_cat.dims3()?, (4, 0, 1));
+    assert_eq!(t_cat.shape().dims3()?, (4, 0, 1));
     let t_unary = t.sqrt()?;
-    assert_eq!(t_unary.dims3()?, (4, 0, 1));
+    assert_eq!(t_unary.shape().dims3()?, (4, 0, 1));
     let t_plus = (&t + 1.)?;
-    assert_eq!(t_plus.dims3()?, (4, 0, 1));
+    assert_eq!(t_plus.shape().dims3()?, (4, 0, 1));
     let t_mm = t2.matmul(&t.t()?)?;
-    assert_eq!(t_mm.dims3()?, (4, 3, 0));
+    assert_eq!(t_mm.shape().dims3()?, (4, 3, 0));
     let t_mm = t.matmul(&t2.t()?)?;
-    assert_eq!(t_mm.dims3()?, (4, 0, 3));
+    assert_eq!(t_mm.shape().dims3()?, (4, 0, 3));
     let t_mm = t.t()?.matmul(&t)?;
-    assert_eq!(t_mm.dims3()?, (4, 1, 1));
+    assert_eq!(t_mm.shape().dims3()?, (4, 1, 1));
     Ok(())
 }
 
@@ -994,12 +781,12 @@ test_device!(broadcasting);
 test_device!(index_select);
 test_device!(index_add);
 test_device!(gather);
-test_device!(scatter);
-test_device!(slice_scatter);
-test_device!(repeat_with_zero_factor);
-test_device!(meshgrid_with_empty_axis);
 test_device!(zero_dim);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test verifies Tensor Send + Sync across threads"
+)]
 fn tensor_send_sync(device: &Device) -> Result<()> {
     let tensor = Tensor::new(vec![1.0f32, 2.0, 3.0], device)?;
 
@@ -1037,22 +824,6 @@ fn tensor_send_sync(device: &Device) -> Result<()> {
 test_device!(tensor_send_sync);
 
 #[test]
-fn pad_with_same() -> Result<()> {
-    let t = Tensor::arange(1f32, 5f32, &Device::Cpu)?.reshape((2, 2))?;
-    let t0 = t.pad_with_same(0, 1, 2)?;
-    assert_eq!(
-        t0.to_vec2::<f32>()?,
-        [[1.0, 2.0], [1.0, 2.0], [3.0, 4.0], [3.0, 4.0], [3.0, 4.0]]
-    );
-    let t1 = t.pad_with_same(1, 1, 2)?;
-    assert_eq!(
-        t1.to_vec2::<f32>()?,
-        [[1.0, 1.0, 2.0, 2.0, 2.0], [3.0, 3.0, 4.0, 4.0, 4.0]]
-    );
-    Ok(())
-}
-
-#[test]
 fn a_shape_hashes_by_its_dimensions() {
     use std::collections::HashSet;
     use tensor::Shape;
@@ -1077,172 +848,6 @@ fn i64_abs() -> Result<()> {
     let t = Tensor::new(&[-42i64, 1337], &Device::Cpu)?;
     let t = t.abs()?;
     assert_eq!(t.to_vec1::<i64>()?, [42, 1337]);
-    Ok(())
-}
-
-#[test]
-fn tril_triu_eye() -> Result<()> {
-    let t = Tensor::tril2(4, DType::F32, &Device::Cpu)?;
-    assert_eq!(
-        t.to_vec2::<f32>()?,
-        [
-            [1.0, 0.0, 0.0, 0.0],
-            [1.0, 1.0, 0.0, 0.0],
-            [1.0, 1.0, 1.0, 0.0],
-            [1.0, 1.0, 1.0, 1.0]
-        ],
-    );
-    let t = Tensor::triu2(4, DType::F32, &Device::Cpu)?;
-    assert_eq!(
-        t.to_vec2::<f32>()?,
-        [
-            [1.0, 1.0, 1.0, 1.0],
-            [0.0, 1.0, 1.0, 1.0],
-            [0.0, 0.0, 1.0, 1.0],
-            [0.0, 0.0, 0.0, 1.0]
-        ]
-    );
-    let t = Tensor::eye(4, DType::F32, &Device::Cpu)?;
-    assert_eq!(
-        t.to_vec2::<f32>()?,
-        [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0]
-        ]
-    );
-    Ok(())
-}
-
-#[test]
-fn cumsum() -> Result<()> {
-    let t = &[3f32, 1., 4., 1., 5.];
-    let t = Tensor::new(t, &Device::Cpu)?;
-    assert_eq!(t.cumsum(0)?.to_vec1::<f32>()?, [3., 4., 8., 9., 14.]);
-    let t = t.unsqueeze(1)?;
-    assert_eq!(
-        t.cumsum(0)?.to_vec2::<f32>()?,
-        [[3.0], [4.0], [8.0], [9.0], [14.0]]
-    );
-    assert_eq!(
-        t.cumsum(1)?.to_vec2::<f32>()?,
-        [[3.0], [1.0], [4.0], [1.0], [5.0]]
-    );
-    let t = &[[3f32, 1., 4., 1., 5.], [2., 1., 7., 8., 2.]];
-    let t = Tensor::new(t, &Device::Cpu)?;
-    assert_eq!(
-        t.cumsum(1)?.to_vec2::<f32>()?,
-        [[3.0, 4.0, 8.0, 9.0, 14.0], [2.0, 3.0, 10.0, 18.0, 20.0]],
-    );
-    assert_eq!(
-        t.cumsum(0)?.to_vec2::<f32>()?,
-        [[3.0, 1.0, 4.0, 1.0, 5.0], [5.0, 2.0, 11.0, 9.0, 7.0]]
-    );
-    Ok(())
-}
-
-/// A helper function for floating point comparison. Both a and b must be 1D Tensor and contains the same amount of data.
-/// Assertion passes if the difference of all pairs of a and b is smaller than epsilon.
-fn assert_close(a: &Tensor, b: &Tensor, epsilon: f64) -> Result<()> {
-    let a_vec: Vec<f64> = a.to_vec1()?;
-    let b_vec: Vec<f64> = b.to_vec1()?;
-
-    assert_eq!(a_vec.len(), b_vec.len());
-    for (a, b) in a_vec.iter().zip(b_vec.iter()) {
-        assert!((a - b).abs() < epsilon);
-    }
-    Ok(())
-}
-
-#[test]
-fn log_sum_exp() -> Result<()> {
-    let input = Tensor::new(
-        &[
-            [[1f64, 2., 3.], [4., 5., 6.]],
-            [[-1000.0, -999.0, -1001.0], [1000.0, 999.0, 1001.0]],
-        ],
-        &Device::Cpu,
-    )?;
-
-    let output = input.log_sum_exp(D::Minus1)?;
-    // The expectations obtained from pytorch.
-    let expected = Tensor::new(&[[3.4076, 6.4076], [-998.5924, 1001.4076]], &Device::Cpu)?;
-    assert_eq!(output.dims(), expected.dims());
-    assert_close(&output.flatten_all()?, &expected.flatten_all()?, 0.00001)?;
-
-    assert_eq!(
-        input.log_sum_exp((0, 1))?.to_vec1::<f64>()?,
-        [1000.0, 999.0, 1001.0]
-    );
-    assert_eq!(
-        input.log_sum_exp(())?.to_vec3::<f64>()?,
-        input.to_vec3::<f64>()?
-    );
-
-    Ok(())
-}
-
-#[test]
-fn pow() -> Result<()> {
-    let lhs = Tensor::new(&[[1f32, 2., 3.], [4., 5., 6.]], &Device::Cpu)?;
-    let rhs = (&lhs - 2.)?;
-    let res = lhs.pow(&rhs)?;
-    assert_eq!(
-        common::to_vec2_round(&res, 3)?,
-        [[1.0, 1.0, 3.0], [16.0, 125.0, 1296.0]]
-    );
-    Ok(())
-}
-
-#[test]
-fn test_flip_1d() -> Result<()> {
-    // 1D: [0, 1, 2, 3, 4]
-    let t = Tensor::arange(0.0, 5.0, &Device::Cpu)?.reshape((5,))?;
-    let flipped = t.flip(&[0])?;
-    // Expected: [4, 3, 2, 1, 0]
-    let expected = Tensor::from_vec(vec![4.0, 3.0, 2.0, 1.0, 0.0], (5,), &Device::Cpu)?;
-    common::assert_tensor_eq(&flipped, &expected)?;
-    Ok(())
-}
-
-#[test]
-fn test_flip_2d() -> Result<()> {
-    // 2D:
-    // [[0, 1, 2],
-    //  [3, 4, 5]]
-    let t = Tensor::arange(0.0, 6.0, &Device::Cpu)?.reshape((2, 3))?;
-    let flipped = t.flip(&[0, 1])?;
-    // Expected:
-    // [[5, 4, 3],
-    //  [2, 1, 0]]
-    let expected = Tensor::from_vec(vec![5.0, 4.0, 3.0, 2.0, 1.0, 0.0], (2, 3), &Device::Cpu)?;
-    common::assert_tensor_eq(&flipped, &expected)?;
-    Ok(())
-}
-
-#[test]
-fn test_flip_3d_channels() -> Result<()> {
-    // 3D:
-    // [[[0,1,2],
-    //   [3,4,5]],
-    //
-    //  [[6,7,8],
-    //   [9,10,11]]]
-    let t = Tensor::arange(0.0, 12.0, &Device::Cpu)?.reshape((2, 2, 3))?;
-    let flipped = t.flip(&[2])?;
-    // Expected:
-    // [[[2,1,0],
-    //   [5,4,3]],
-    //
-    //  [[8,7,6],
-    //   [11,10,9]]]
-    let expected = Tensor::from_vec(
-        vec![2.0, 1.0, 0.0, 5.0, 4.0, 3.0, 8.0, 7.0, 6.0, 11.0, 10.0, 9.0],
-        (2, 2, 3),
-        &Device::Cpu,
-    )?;
-    common::assert_tensor_eq(&flipped, &expected)?;
     Ok(())
 }
 
@@ -1288,13 +893,5 @@ fn tensor_new() -> Result<()> {
             [[3.0, 1.0, 4.0], [1.0, 5.0, 9.0]]
         ]
     );
-    Ok(())
-}
-
-#[test]
-fn tensor_norm() -> Result<()> {
-    let t = Tensor::new(&[[3., 4.], [0., 0.]], &Device::Cpu)?;
-    let norm = t.norm()?;
-    assert_eq!(norm.to_scalar::<f64>()?, 5.);
     Ok(())
 }

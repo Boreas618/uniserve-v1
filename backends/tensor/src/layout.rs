@@ -1,279 +1,9 @@
-//! Tensor shapes, strided layouts, strided iterators, and error types.
-#![allow(clippy::redundant_closure_call)]
+//! Tensor shapes, strided layouts, and strided iterators.
 
-use std::{convert::Infallible, fmt::Display};
-
-use crate::dtype::{DType, DeviceLocation};
-
-#[derive(Debug, Clone)]
-pub struct MatMulUnexpectedStriding {
-    pub lhs_l: Layout,
-    pub rhs_l: Layout,
-    pub bmnk: (usize, usize, usize, usize),
-    pub msg: &'static str,
-}
-
-impl std::fmt::Debug for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self}")
-    }
-}
-
-/// Main library error type.
-#[derive(thiserror::Error)]
-pub enum Error {
-    // === DType Errors ===
-    #[error("{msg}, expected: {expected:?}, got: {got:?}")]
-    UnexpectedDType {
-        msg: &'static str,
-        expected: DType,
-        got: DType,
-    },
-
-    #[error("dtype mismatch in {op}, lhs: {lhs:?}, rhs: {rhs:?}")]
-    DTypeMismatchBinaryOp {
-        lhs: DType,
-        rhs: DType,
-        op: &'static str,
-    },
-
-    #[error("unsupported dtype {0:?} for op {1}")]
-    UnsupportedDTypeForOp(DType, &'static str),
-
-    // === Dimension Index Errors ===
-    #[error("{op}: dimension index {dim} out of range for shape {shape:?}")]
-    DimOutOfRange {
-        shape: Shape,
-        dim: i32,
-        op: &'static str,
-    },
-
-    #[error("{op}: duplicate dim index {dims:?} for shape {shape:?}")]
-    DuplicateDimIndex {
-        shape: Shape,
-        dims: Vec<usize>,
-        op: &'static str,
-    },
-
-    // === Shape Errors ===
-    #[error("unexpected rank, expected: {expected}, got: {got} ({shape:?})")]
-    UnexpectedNumberOfDims {
-        expected: usize,
-        got: usize,
-        shape: Shape,
-    },
-
-    #[error(
-        "Shape mismatch, got buffer of size {buffer_size} which is compatible with shape {shape:?}"
-    )]
-    ShapeMismatch { buffer_size: usize, shape: Shape },
-
-    #[error("shape mismatch in {op}, lhs: {lhs:?}, rhs: {rhs:?}")]
-    ShapeMismatchBinaryOp {
-        lhs: Shape,
-        rhs: Shape,
-        op: &'static str,
-    },
-
-    #[error(
-        "shape mismatch in cat for dim {dim}, shape for arg 1: {first_shape:?} shape for arg {n}: {nth_shape:?}"
-    )]
-    ShapeMismatchCat {
-        dim: usize,
-        first_shape: Shape,
-        n: usize,
-        nth_shape: Shape,
-    },
-
-    #[error("{op} can only be performed on a single dimension")]
-    OnlySingleDimension { op: &'static str, dims: Vec<usize> },
-
-    #[error("empty tensor for {op}")]
-    EmptyTensor { op: &'static str },
-
-    // === Device Errors ===
-    #[error("device mismatch in {op}, lhs: {lhs:?}, rhs: {rhs:?}")]
-    DeviceMismatchBinaryOp {
-        lhs: DeviceLocation,
-        rhs: DeviceLocation,
-        op: &'static str,
-    },
-
-    // === Op Specific Errors ===
-    #[error("narrow invalid args {msg}: {shape:?}, dim: {dim}, start: {start}, len:{len}")]
-    NarrowInvalidArgs {
-        shape: Shape,
-        dim: usize,
-        start: usize,
-        len: usize,
-        msg: &'static str,
-    },
-
-    #[error(
-        "conv1d invalid args {msg}: inp: {inp_shape:?}, k: {k_shape:?}, pad: {padding}, stride: {stride}"
-    )]
-    Conv1dInvalidArgs {
-        inp_shape: Shape,
-        k_shape: Shape,
-        padding: usize,
-        stride: usize,
-        msg: &'static str,
-    },
-
-    #[error("{op} invalid index {index} with dim size {size}")]
-    InvalidIndex {
-        op: &'static str,
-        index: usize,
-        size: usize,
-    },
-
-    #[error("cannot broadcast {src_shape:?} to {dst_shape:?}")]
-    BroadcastIncompatibleShapes { src_shape: Shape, dst_shape: Shape },
-
-    // Box indirection to avoid large variant.
-    #[error("{0:?}")]
-    MatMulUnexpectedStriding(Box<MatMulUnexpectedStriding>),
-
-    #[error("{op} only supports contiguous tensors")]
-    RequiresContiguous { op: &'static str },
-
-    #[error("{op} expects at least one tensor")]
-    OpRequiresAtLeastOneTensor { op: &'static str },
-
-    #[error("{op} expects at least two tensors")]
-    OpRequiresAtLeastTwoTensors { op: &'static str },
-
-    /// The CPU executor refused a configuration or a second start
-    /// (`cpu_backend::CpuExecutor::install`).
-    #[error("CPU executor: {0}")]
-    CpuExecutor(String),
-
-    // === Wrapped Errors ===
-    /// An error of a device backend, kept as the backend's own error type.
-    #[error(transparent)]
-    Backend(Box<dyn std::error::Error + Send + Sync>),
-
-    /// I/O error.
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-
-    /// Arbitrary errors wrapping with context.
-    #[error("{wrapped:?}\n{context:?}")]
-    WrappedContext {
-        wrapped: Box<dyn std::error::Error + Send + Sync>,
-        context: String,
-    },
-
-    #[error("{context}\n{inner}")]
-    Context {
-        inner: Box<Self>,
-        context: Box<dyn std::fmt::Display + Send + Sync>,
-    },
-
-    #[error("{inner}\n{backtrace}")]
-    WithBacktrace {
-        inner: Box<Self>,
-        backtrace: Box<std::backtrace::Backtrace>,
-    },
-
-    /// User generated error message, typically created via `bail!`.
-    #[error("{0}")]
-    Msg(String),
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-impl Error {
-    pub fn msg(err: impl std::fmt::Display) -> Self {
-        Self::Msg(err.to_string()).bt()
-    }
-
-    pub fn bt(self) -> Self {
-        let backtrace = std::backtrace::Backtrace::capture();
-        match backtrace.status() {
-            std::backtrace::BacktraceStatus::Disabled
-            | std::backtrace::BacktraceStatus::Unsupported => self,
-            _ => Self::WithBacktrace {
-                inner: Box::new(self),
-                backtrace: Box::new(backtrace),
-            },
-        }
-    }
-
-    pub fn context(self, c: impl std::fmt::Display + Send + Sync + 'static) -> Self {
-        Self::Context {
-            inner: Box::new(self),
-            context: Box::new(c),
-        }
-    }
-}
-
-#[macro_export]
-macro_rules! bail {
-    ($msg:literal $(,)?) => {
-        return Err($crate::Error::Msg(format!($msg).into()).bt())
-    };
-    ($err:expr $(,)?) => {
-        return Err($crate::Error::Msg(format!($err).into()).bt())
-    };
-    ($fmt:expr, $($arg:tt)*) => {
-        return Err($crate::Error::Msg(format!($fmt, $($arg)*).into()).bt())
-    };
-}
-
-impl<T, E> crate::dtype::Sealed for std::result::Result<T, E> where E: std::error::Error {}
-impl<T> crate::dtype::Sealed for Option<T> {}
-
-/// Attach more context to an error.
-///
-/// Inspired by [`anyhow::Context`].
-#[allow(private_bounds)]
-pub trait Context<T, E>: crate::dtype::Sealed {
-    /// Wrap the error value with additional context.
-    fn context<C>(self, context: C) -> std::result::Result<T, Error>
-    where
-        C: Display + Send + Sync + 'static;
-}
-
-impl<T, E> Context<T, E> for std::result::Result<T, E>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    fn context<C>(self, context: C) -> std::result::Result<T, Error>
-    where
-        C: Display + Send + Sync + 'static,
-    {
-        // Not using map_err to save 2 useless frames off the captured backtrace
-        // in ext_context.
-        match self {
-            Ok(ok) => Ok(ok),
-            Err(error) => Err(Error::WrappedContext {
-                wrapped: Box::new(error),
-                context: context.to_string(),
-            }
-            .bt()),
-        }
-    }
-}
-
-impl<T> Context<T, Infallible> for Option<T> {
-    fn context<C>(self, context: C) -> std::result::Result<T, Error>
-    where
-        C: Display + Send + Sync + 'static,
-    {
-        // Not using ok_or_else to save 2 useless frames off the captured
-        // backtrace.
-        match self {
-            Some(ok) => Ok(ok),
-            None => Err(Error::msg(context).bt()),
-        }
-    }
-}
+use crate::error::{Error, Result};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Shape(Vec<usize>);
-
-pub const SCALAR: Shape = Shape(vec![]);
 
 impl std::fmt::Debug for Shape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -335,17 +65,17 @@ impl From<Vec<usize>> for Shape {
 }
 
 macro_rules! extract_dims {
-    ($fn_name:ident, $cnt:tt, $dims:expr, $out_type:ty) => {
-        pub fn $fn_name(dims: &[usize]) -> Result<$out_type> {
-            if dims.len() != $cnt {
+    ($fn_name:ident, $cnt:tt, |$d:ident| $body:expr, $out_type:ty) => {
+        pub(crate) fn $fn_name($d: &[usize]) -> Result<$out_type> {
+            if $d.len() != $cnt {
                 Err(Error::UnexpectedNumberOfDims {
                     expected: $cnt,
-                    got: dims.len(),
-                    shape: Shape::from(dims),
+                    got: $d.len(),
+                    shape: Shape::from($d),
                 }
                 .bt())
             } else {
-                Ok($dims(dims))
+                Ok($body)
             }
         }
 
@@ -372,10 +102,6 @@ impl Shape {
     /// The rank is the number of dimensions, 0 for a scalar value, 1 for a vector, etc.
     pub fn rank(&self) -> usize {
         self.0.len()
-    }
-
-    pub fn into_dims(self) -> Vec<usize> {
-        self.0
     }
 
     /// The dimensions as a slice of `usize`.
@@ -435,7 +161,7 @@ impl Shape {
 
     /// Check whether the two shapes are compatible for broadcast, and if it is the case return the
     /// broadcasted shape. This is to be used for binary pointwise ops.
-    pub fn broadcast_shape_binary_op(&self, rhs: &Self, op: &'static str) -> Result<Shape> {
+    pub(crate) fn broadcast_shape_binary_op(&self, rhs: &Self, op: &'static str) -> Result<Shape> {
         let lhs = self;
         let lhs_dims = lhs.dims();
         let rhs_dims = rhs.dims();
@@ -692,25 +418,20 @@ impl<D1: Dim, D2: Dim, D3: Dim, D4: Dim, D5: Dim, D6: Dim> Dims for (D1, D2, D3,
     }
 }
 
-extract_dims!(dims0, 0, |_: &[usize]| (), ());
-extract_dims!(dims1, 1, |d: &[usize]| d[0], usize);
-extract_dims!(dims2, 2, |d: &[usize]| (d[0], d[1]), (usize, usize));
-extract_dims!(
-    dims3,
-    3,
-    |d: &[usize]| (d[0], d[1], d[2]),
-    (usize, usize, usize)
-);
+extract_dims!(dims0, 0, |_d| (), ());
+extract_dims!(dims1, 1, |d| d[0], usize);
+extract_dims!(dims2, 2, |d| (d[0], d[1]), (usize, usize));
+extract_dims!(dims3, 3, |d| (d[0], d[1], d[2]), (usize, usize, usize));
 extract_dims!(
     dims4,
     4,
-    |d: &[usize]| (d[0], d[1], d[2], d[3]),
+    |d| (d[0], d[1], d[2], d[3]),
     (usize, usize, usize, usize)
 );
 extract_dims!(
     dims5,
     5,
-    |d: &[usize]| (d[0], d[1], d[2], d[3], d[4]),
+    |d| (d[0], d[1], d[2], d[3], d[4]),
     (usize, usize, usize, usize, usize)
 );
 
@@ -1009,7 +730,17 @@ impl Layout {
             }
             .bt())?
         }
-        if start + len > dims[dim] {
+        let end = start.checked_add(len).ok_or_else(|| {
+            Error::NarrowInvalidArgs {
+                shape: self.shape.clone(),
+                dim,
+                start,
+                len,
+                msg: "start + len overflow",
+            }
+            .bt()
+        })?;
+        if end > dims[dim] {
             Err(Error::NarrowInvalidArgs {
                 shape: self.shape.clone(),
                 dim,
@@ -1021,10 +752,30 @@ impl Layout {
         }
         let mut dims = dims.to_vec();
         dims[dim] = len;
+        let offset_delta = self.stride[dim].checked_mul(start).ok_or_else(|| {
+            Error::NarrowInvalidArgs {
+                shape: self.shape.clone(),
+                dim,
+                start,
+                len,
+                msg: "start_offset overflow",
+            }
+            .bt()
+        })?;
+        let start_offset = self.start_offset.checked_add(offset_delta).ok_or_else(|| {
+            Error::NarrowInvalidArgs {
+                shape: self.shape.clone(),
+                dim,
+                start,
+                len,
+                msg: "start_offset overflow",
+            }
+            .bt()
+        })?;
         Ok(Self {
             shape: Shape::from(dims),
             stride: self.stride.clone(),
-            start_offset: self.start_offset + self.stride[dim] * start,
+            start_offset,
         })
     }
 
@@ -1032,7 +783,7 @@ impl Layout {
         let rank = self.shape.rank();
         if rank <= dim1 || rank <= dim2 {
             Err(Error::UnexpectedNumberOfDims {
-                expected: usize::max(dim1, dim2),
+                expected: usize::max(dim1, dim2) + 1,
                 got: rank,
                 shape: self.shape().clone(),
             }
@@ -1234,7 +985,7 @@ impl Layout {
 /// An iterator over offset position for items of an N-dimensional arrays stored in a
 /// flat buffer using some potential strides.
 #[derive(Debug)]
-pub struct StridedIndex<'a> {
+pub(crate) struct StridedIndex<'a> {
     next_storage_index: Option<usize>,
     multi_index: Vec<usize>,
     dims: &'a [usize],
@@ -1309,7 +1060,7 @@ impl ExactSizeIterator for StridedIndex<'_> {
 }
 
 #[derive(Debug)]
-pub enum StridedBlocks<'a> {
+pub(crate) enum StridedBlocks<'a> {
     SingleBlock {
         start_offset: usize,
         len: usize,
@@ -1324,4 +1075,90 @@ pub enum StridedBlocks<'a> {
         block_start_index: StridedIndex<'a>,
         block_len: usize,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Device, IndexOp, Tensor};
+
+    #[test]
+    fn strided_blocks_classification() -> Result<()> {
+        let tensor = Tensor::arange(0u32, 24u32, &Device::Cpu)?.reshape((2, 3, 4))?;
+        match tensor.layout().strided_blocks() {
+            StridedBlocks::SingleBlock { start_offset, len } => {
+                assert_eq!(start_offset, 0);
+                assert_eq!(len, 24);
+            }
+            other => panic!("unexpected block structure {other:?}"),
+        }
+
+        let offset = Tensor::arange(0u32, 26u32, &Device::Cpu)?
+            .i(2..)?
+            .reshape((2, 3, 4))?;
+        match offset.layout().strided_blocks() {
+            StridedBlocks::SingleBlock { start_offset, len } => {
+                assert_eq!(start_offset, 2);
+                assert_eq!(len, 24);
+            }
+            other => panic!("unexpected block structure {other:?}"),
+        }
+
+        let row = tensor.i(1)?;
+        match row.layout().strided_blocks() {
+            StridedBlocks::SingleBlock { start_offset, len } => {
+                assert_eq!(start_offset, 12);
+                assert_eq!(len, 12);
+            }
+            other => panic!("unexpected block structure {other:?}"),
+        }
+
+        let uniform = tensor.i((.., 1))?;
+        match uniform.layout().strided_blocks() {
+            StridedBlocks::UniformBlocks {
+                start_offset,
+                block_len,
+                count,
+                src_stride,
+            } => {
+                assert_eq!(start_offset, 4);
+                assert_eq!(block_len, 4);
+                assert_eq!(count, 2);
+                assert_eq!(src_stride, 12);
+            }
+            other => panic!("unexpected block structure {other:?}"),
+        }
+
+        match tensor.t()?.layout().strided_blocks() {
+            StridedBlocks::MultipleBlocks {
+                block_start_index,
+                block_len,
+            } => {
+                assert_eq!(block_len, 1);
+                assert_eq!(
+                    block_start_index.collect::<Vec<_>>(),
+                    &[
+                        0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 12, 16, 20, 13, 17, 21, 14, 18, 22,
+                        15, 19, 23
+                    ]
+                );
+            }
+            other => panic!("unexpected block structure {other:?}"),
+        }
+
+        match tensor.transpose(0, 1)?.layout().strided_blocks() {
+            StridedBlocks::MultipleBlocks {
+                block_start_index,
+                block_len,
+            } => {
+                assert_eq!(block_len, 4);
+                assert_eq!(
+                    block_start_index.collect::<Vec<_>>(),
+                    &[0, 12, 4, 16, 8, 20]
+                );
+            }
+            other => panic!("unexpected block structure {other:?}"),
+        }
+        Ok(())
+    }
 }

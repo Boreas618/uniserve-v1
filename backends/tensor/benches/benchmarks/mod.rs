@@ -4,9 +4,8 @@
 pub(crate) mod operations;
 
 use std::hint::black_box;
-use std::time::Instant;
 
-use criterion::{Criterion, Throughput};
+use criterion::{BatchSize, Criterion, Throughput};
 use tensor::{DType, Device, DeviceLocation, Shape, Tensor};
 
 /// A run of a case, its operands already made.
@@ -57,16 +56,15 @@ pub(crate) fn measure(c: &mut Criterion, device: &Device, case: Case) {
     let mut group = c.benchmark_group(bench_name(device, &case.name));
     group.throughput(case.work);
     group.bench_function("iter", |b| {
-        b.iter_custom(|iters| {
-            let runs: Vec<Run> = (0..iters).map(|_| (case.prepare)()).collect();
-
-            let start = Instant::now();
-            for run in runs {
-                black_box(run());
-            }
-            device.synchronize().unwrap();
-            start.elapsed()
-        })
+        b.iter_batched(
+            || (case.prepare)(),
+            |run| {
+                let out = black_box(run());
+                device.synchronize().unwrap();
+                out
+            },
+            BatchSize::SmallInput,
+        )
     });
     group.finish();
 }
