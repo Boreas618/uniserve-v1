@@ -99,9 +99,13 @@ pub struct Liveness {
     reason: Mutex<Option<String>>,
     /// The scheduler node closed this peer's link in order.
     closed: AtomicBool,
-    /// This engine slot entered orderly shutdown (`Input::Terminate`), so peer disconnects are
-    /// expected retirement rather than a mid-serving peer crash.
-    shutting_down: AtomicBool,
+    /// A peer engine sent [`MainProcessResponse::Closing`] before disconnecting in order, and no
+    /// abrupt peer loss has been observed on this epoch.
+    peer_closed_in_order: AtomicBool,
+    /// This engine slot entered orderly shutdown (`StopEpoch` / `Input::Terminate`), shared with
+    /// [`crate::process::control::host`] so `EngineHost` flips it synchronously before queuing
+    /// `Input::Terminate` and eliminates the wakeup race with peer socket closes.
+    shutting_down: Arc<AtomicBool>,
     /// Called once, on the link thread that lost or closed its link, after the reason is
     /// recorded: it only signals the control thread.
     callback: Waker,
@@ -110,11 +114,18 @@ pub struct Liveness {
 impl Liveness {
     /// Liveness that calls `callback` when a link is first lost or closed.
     pub fn new(callback: Waker) -> Arc<Self> {
+        Self::with_shutdown(callback, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Liveness sharing a host-level `shutting_down` flag flipped synchronously when `EngineHost`
+    /// begins stopping this epoch slot (`StopEpoch` / host `SIGTERM`).
+    pub(crate) fn with_shutdown(callback: Waker, shutting_down: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             lost: AtomicBool::new(false),
             reason: Mutex::new(None),
             closed: AtomicBool::new(false),
-            shutting_down: AtomicBool::new(false),
+            peer_closed_in_order: AtomicBool::new(false),
+            shutting_down,
             callback,
         })
     }
@@ -124,6 +135,12 @@ impl Liveness {
     /// error.
     pub(crate) fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+    }
+
+    /// Whether this engine slot has already entered orderly shutdown (set either synchronously by
+    /// `EngineHost` on `StopEpoch` or by the control thread on `Input::Terminate`).
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     /// The first reason a link was lost, once one was.
@@ -140,11 +157,49 @@ impl Liveness {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Whether the peer disconnection recorded on the scheduler node came strictly from an
+    /// explicit [`MainProcessResponse::Closing`] orderly-close frame (never from an abrupt crash
+    /// or `SIGKILL`).
+    pub(crate) fn peer_closed_in_order(&self) -> bool {
+        self.peer_closed_in_order.load(Ordering::Acquire)
+    }
+
     /// Records that the scheduler node closed this peer's link in order, and calls the control
     /// thread's callback the first time.
     pub(super) fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             tracing::info!("the scheduler node closed this peer's link: the epoch ends");
+            (self.callback)();
+        }
+    }
+
+    /// Records that a peer closed its link after sending [`MainProcessResponse::Closing`] during
+    /// orderly shutdown (`Upstream::close`). Logs at `INFO` rather than `ERROR` on the reader
+    /// thread and still notifies the control thread so an unexpected lone peer `SIGTERM` during
+    /// active serving fails the epoch cleanly.
+    pub(super) fn peer_closing(&self, reason: String) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            tracing::info!(
+                %reason,
+                "a peer link closed in order while this engine was already shutting down"
+            );
+            return;
+        }
+        let first = {
+            let mut slot = lock(&self.reason);
+            let first = slot.is_none();
+            if first {
+                tracing::info!(
+                    %reason,
+                    "a peer engine process closed its link in order"
+                );
+                *slot = Some(reason);
+                self.peer_closed_in_order.store(true, Ordering::Release);
+            }
+            first
+        };
+        self.lost.store(true, Ordering::Release);
+        if first {
             (self.callback)();
         }
     }
@@ -163,10 +218,13 @@ impl Liveness {
             );
             return;
         }
+        // An abrupt peer loss always overrides any earlier orderly peer close so a real crash on
+        // another peer host is never classified as orderly retirement.
+        let was_orderly = self.peer_closed_in_order.swap(false, Ordering::AcqRel);
         let first = {
             let mut slot = lock(&self.reason);
             let first = slot.is_none();
-            if first {
+            if first || was_orderly {
                 tracing::error!(%reason, "a peer link of this engine process was lost");
                 *slot = Some(reason);
             }
@@ -623,6 +681,7 @@ fn remote_link(
     liveness: &Liveness,
     (closing, ending): (&AtomicBool, &Mutex<Instant>),
 ) {
+    let mut peer_closing = false;
     let failure = loop {
         let mut failed = None;
 
@@ -659,6 +718,16 @@ fn remote_link(
 
         loop {
             match channel.try_recv::<FromPeer>() {
+                Ok(Some(FromPeer {
+                    response: MainProcessResponse::Closing,
+                    ..
+                })) => {
+                    peer_closing = true;
+                    failed = Some(format!(
+                        "rank {rank}'s engine process closed its link in order"
+                    ));
+                    break;
+                }
                 Ok(Some(frame)) => settle(rank, pending, asked, reclaim, frame),
                 Ok(None) => break,
                 Err(error) => {
@@ -682,7 +751,11 @@ fn remote_link(
 
     // A close this side asked for is not a loss of the peer.
     if !closing.load(Ordering::Acquire) {
-        liveness.lose(failure);
+        if peer_closing {
+            liveness.peer_closing(failure);
+        } else {
+            liveness.lose(failure);
+        }
     }
 }
 
@@ -815,22 +888,36 @@ fn fault(error: Error) -> Arc<Fault> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
-    use super::Liveness;
+    use service::Connection;
+
+    use super::{Liveness, Remote};
+    use crate::executor::messages::{FromPeer, MainProcessResponse};
 
     #[test]
     fn begin_shutdown_suppresses_peer_loss_during_orderly_retirement() {
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
-        let liveness = Liveness::new(Arc::new(move || {
-            wakes_cb.fetch_add(1, Ordering::AcqRel);
-        }));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let liveness = Liveness::with_shutdown(
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+            Arc::clone(&shutting_down),
+        );
 
-        liveness.begin_shutdown();
+        // Flipping the host-shared shutdown flag synchronously (as `EngineHost::StopEpoch` does
+        // before queuing `Input::Terminate`) suppresses both abrupt and orderly peer disconnects.
+        shutting_down.store(true, Ordering::Release);
+        assert!(liveness.is_shutting_down());
         liveness.lose("rank 4's engine process: the peer closed the connection".to_owned());
+        liveness.peer_closing("rank 4's engine process closed its link in order".to_owned());
         assert_eq!(liveness.lost(), None);
+        assert!(!liveness.peer_closed_in_order());
         assert_eq!(wakes.load(Ordering::Acquire), 0);
     }
 
@@ -845,6 +932,81 @@ mod tests {
         liveness.lose("peer dropped".to_owned());
         liveness.lose("second drop".to_owned());
         assert_eq!(liveness.lost().as_deref(), Some("peer dropped"));
+        assert!(!liveness.peer_closed_in_order());
         assert_eq!(wakes.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn abrupt_loss_overrides_prior_orderly_peer_close() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let liveness = Liveness::new(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        liveness.peer_closing("rank 4 closed in order".to_owned());
+        assert!(liveness.peer_closed_in_order());
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        // A real crash on another peer host must never remain masked as orderly.
+        liveness.lose("rank 8 crashed abruptly".to_owned());
+        assert!(!liveness.peer_closed_in_order());
+        assert_eq!(liveness.lost().as_deref(), Some("rank 8 crashed abruptly"));
+    }
+
+    #[test]
+    fn remote_distinguishes_orderly_closing_frame_from_abrupt_eof() {
+        let wait_until = |cond: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for peer link");
+                std::thread::yield_now();
+            }
+        };
+
+        // 1. Orderly peer shutdown (`MainProcessResponse::Closing` followed by socket close):
+        //    marks `peer_closed_in_order()` and still wakes the scheduler node.
+        let (a, b) = UnixStream::pair().expect("unix stream pair");
+        let head = Connection::new(a).expect("head connection");
+        let mut peer = Connection::new(b).expect("peer connection");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let liveness = Liveness::new(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+        let remote = Remote::spawn(4, head, Arc::clone(&liveness)).expect("spawn remote");
+
+        peer.send(&FromPeer {
+            id: 0,
+            response: MainProcessResponse::Closing,
+        })
+        .expect("send Closing");
+        peer.flush().expect("flush Closing");
+        peer.shutdown();
+
+        wait_until(&|| liveness.lost().is_some());
+        assert!(liveness.peer_closed_in_order());
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        remote.close();
+
+        // 2. Abrupt peer disconnect (e.g. `SIGKILL` — no `Closing` frame):
+        //    `peer_closed_in_order()` stays false and `lost()` records the abrupt drop.
+        let (a, b) = UnixStream::pair().expect("unix stream pair");
+        let head = Connection::new(a).expect("head connection");
+        let peer = Connection::new(b).expect("peer connection");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let liveness = Liveness::new(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+        let remote = Remote::spawn(4, head, Arc::clone(&liveness)).expect("spawn remote");
+
+        peer.shutdown();
+        drop(peer);
+
+        wait_until(&|| liveness.lost().is_some());
+        assert!(!liveness.peer_closed_in_order());
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        remote.close();
     }
 }

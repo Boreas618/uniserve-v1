@@ -123,6 +123,7 @@ pub(super) fn run_slot(
     runtime: Arc<dyn platform::runtime::DeviceRuntime>,
     source_scope: ops::SourceScope,
     inbox: (Sender<Input>, Receiver<Input>),
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 ) -> host::SlotDone {
     let engine_id = launch.engine;
     let epoch = launch.epoch;
@@ -267,7 +268,7 @@ pub(super) fn run_slot(
                     .context("building the packages' device slices")
             })
             .context("starting the device slices' build")?;
-        let liveness = Liveness::new(lost);
+        let liveness = Liveness::with_shutdown(lost, Arc::clone(&shutting_down));
 
         start::start(launch, &storage, (schedule, slices), liveness)
     });
@@ -913,17 +914,35 @@ impl MainProcess {
                 self.ending.get_or_insert(Ok(()));
             }
             Input::LinkClosed(reason) => {
-                if self.terminated || self.ending.is_some() {
+                let liveness = self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.liveness.as_ref());
+                if self.terminated
+                    || self.ending.is_some()
+                    || liveness.is_some_and(|liveness| liveness.is_shutting_down())
+                {
                     tracing::info!(
                         %reason,
                         "a peer link closed after orderly shutdown began"
                     );
                     return;
                 }
-                let liveness = self
-                    .engine
-                    .as_ref()
-                    .and_then(|engine| engine.liveness.as_ref());
+                // Cross-host `StopEpoch` skew: the peer received `StopEpoch` first and sent
+                // `MainProcessResponse::Closing` while this scheduler epoch was already drained
+                // (`Parked`) with every request front closed, awaiting its own `StopEpoch`.
+                if liveness.is_some_and(|liveness| liveness.peer_closed_in_order())
+                    && self.lifecycle == Lifecycle::Parked
+                    && self.fronts.iter().all(Option::is_none)
+                {
+                    tracing::info!(
+                        %reason,
+                        "a peer engine closed its link in order while this parked epoch had no \
+                         open front"
+                    );
+                    self.ending.get_or_insert(Ok(()));
+                    return;
+                }
                 // The scheduler node's orderly end: this peer ends in order with it.
                 if liveness.is_some_and(|liveness| liveness.closed() && liveness.lost().is_none()) {
                     tracing::warn!("the scheduler node ended the epoch: this peer ends with it");
