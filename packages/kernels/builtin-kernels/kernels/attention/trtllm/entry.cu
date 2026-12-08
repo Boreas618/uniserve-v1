@@ -150,18 +150,89 @@ int64_t span(int64_t rows, int64_t heads, int64_t head_dim, int64_t row_stride,
   return (rows - 1) * row_stride + (heads - 1) * head_stride + head_dim;
 }
 
+// Minimum workspace bytes reserved at the front of the arena when prefill runs
+// the multi-CTA Generation kernels: keeps prefill's partial-O/stats scratch
+// past any decode call's counter slots (`[0, counter)`), so prefill never
+// overwrites a subsequent decode's self-resetting arrival counters.
+constexpr int64_t kPrefillSplitKvScratchOffsetMin = 64LL << 10;
+
+// Minimum split-KV scratch capacity required past the reserved counter zone
+// before prefill opts into Generation multi-CTA KV splitting.
+constexpr int64_t kPrefillSplitKvMinScratchBytes = 1LL << 20;
+
+// Maximum query extent (`max_q_len` and packed `tokens`) eligible for
+// multi-CTA split-KV prefill via trtllm-gen's VarSeq Generation kernels.
+constexpr int64_t kSmallQSplitKvMaxTokens = 512;
+
+// Minimum effective KV reach and KV-to-Q ratio for split-KV prefill to beat
+// the persistent single-CTA-per-KV Context kernel.
+constexpr int64_t kSmallQSplitKvMinKvLen = 4096;
+constexpr int64_t kSmallQSplitKvMinRatio = 8;
+
+// Predicts the base CTA count (`numCtasPerSeqQ * kv_heads * batch`) that
+// `TllmGenFmhaKernel::selectGqGenerationKernel` produces for a grouped GQA
+// Generation call, matching `fmhaKernels.cuh` (`tileSizeQ` in {8..128}).
+int64_t estimate_gen_base_ctas(const hlse_paged_attention_call* call) {
+  const int64_t gqa = call->q_heads / call->kv_heads;
+  const int64_t grouped = gqa * call->max_q_len;
+  int64_t tile_q = 128;
+  if (grouped <= 8) {
+    tile_q = 8;
+  } else if (grouped <= 16) {
+    tile_q = 16;
+  } else if (grouped <= 32) {
+    tile_q = 32;
+  } else if (grouped <= 64) {
+    tile_q = 64;
+  }
+  const int64_t tokens_per_cta = std::max<int64_t>(1, tile_q / gqa);
+  const int64_t ctas_q = (call->max_q_len + tokens_per_cta - 1) / tokens_per_cta;
+  return ctas_q * call->kv_heads * call->batch;
+}
+
 // A call checked and turned into the runner's parameters, over the call's own operands.
 struct Prepared {
   Data_type query_type{};
   Data_type key_value_type{};
   Data_type output_type{};
   TllmGenFmhaRunnerParams params{};
-  // The bytes of the decode's multi-CTA counter at the workspace's head; 0 for the prefill.
+  // The bytes of the multi-CTA counter at the workspace's head; 0 for Context prefill.
   int64_t counter = 0;
-  // Whether the call is a decode that FlashInfer's multi-wave KV split serves
+  // Byte offset of the split-KV scratch within the workspace (`>= counter`).
+  int64_t scratch_offset = 0;
+  // Whether `hlse_launch` clears `[0, counter)` before launching (true for split-KV prefill
+  // so counter widths never collide with decode's self-resetting counter prefix).
+  bool zero_counter = false;
+  // Whether the call is a Generation call that FlashInfer's multi-wave KV split serves
   // (`latch_multi_wave`).
   bool multi_wave = false;
+  // Whether a prefill call opted into Generation multi-CTA split-KV (enabling clean fallback
+  // to Context if a given `(dtype, head_dim, page, mask)` lacks a Generation cubin).
+  bool split_kv_prefill = false;
 };
+
+// Configures `prepared` for the standard single-CTA-per-KV Context prefill path.
+void configure_context_prefill(const hlse_paged_attention_call* call, char* arena, bool windowed,
+                               int32_t sm_count, Prepared* prepared) {
+  TllmGenFmhaRunnerParams& params = prepared->params;
+  params.mMultiProcessorCount = sm_count;
+  params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
+                     : call->causal != 0 ? TrtllmGenAttentionMaskType::Causal
+                                         : TrtllmGenAttentionMaskType::Dense;
+  params.mKernelType = FmhaKernelType::Context;
+  params.mTileScheduler = TileScheduler::Persistent;
+  params.mMultiCtasKvMode = false;
+  params.multiCtasKvCounterPtr = nullptr;
+  params.multiCtasKvScratchPtr = arena;
+  params.mMultiCtasKvScratchBytes = 0;
+  params.cumSeqLensQPtr = const_cast<int32_t*>(call->cum_seq_lens_q);
+  params.cumSeqLensKvPtr = nullptr;
+  prepared->counter = 0;
+  prepared->scratch_offset = 0;
+  prepared->zero_counter = false;
+  prepared->multi_wave = false;
+  prepared->split_kv_prefill = false;
+}
 
 // Sets FlashInfer's multi-wave KV split switch, once for the process. FlashInfer serves the
 // cluster-SMEM split (`CgaSmemReduction`, zero GMEM partial reduction) for unwindowed BF16-Q decode
@@ -251,8 +322,8 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* p
     return refuse_call("paged_attention could not read the device's multiprocessor count");
   }
 
-  // The workspace is the program's arena: the decode's multi-CTA counter first,
-  // then the split-KV scratch. The prefill needs the scratch alone.
+  // The workspace is the program's arena: the multi-CTA counter first (when
+  // multi-CTA KV split runs), then the split-KV scratch.
   auto* arena = static_cast<char*>(call->workspace);
   const bool decode = call->phase == HLSE_PHASE_DECODE;
   int64_t& counter = prepared->counter;
@@ -260,6 +331,7 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* p
     // Size the multi-CTA arrival counter for `tokens * q_heads` (always >= `batch * q_heads`),
     // covering both single-token decode and multi-token speculative verification.
     counter = counter_bytes(call->tokens, call->q_heads, sm_count);
+    prepared->scratch_offset = counter;
     if (reinterpret_cast<std::uintptr_t>(arena) % 16 != 0) {
       return refuse_call("the workspace must be 16-byte aligned");
     }
@@ -378,16 +450,83 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* p
     params.cumSeqLensQPtr = nullptr;
     params.cumSeqLensKvPtr = nullptr;
   } else {
-    params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
-                       : call->causal != 0 ? TrtllmGenAttentionMaskType::Causal
-                                           : TrtllmGenAttentionMaskType::Dense;
-    params.mKernelType = FmhaKernelType::Context;
-    params.mTileScheduler = TileScheduler::Persistent;
-    params.mMultiCtasKvMode = false;
-    params.multiCtasKvScratchPtr = arena;
-    params.mMultiCtasKvScratchBytes = 0;
-    params.cumSeqLensQPtr = const_cast<int32_t*>(call->cum_seq_lens_q);
-    params.cumSeqLensKvPtr = nullptr;
+    // Small-Q long-KV causal/windowed prefill (e.g., cache-hit suffix or chunked
+    // prefill interleaved with active decode): `FmhaKernelType::Context` has zero
+    // `MultiCtasKv` cubins in trtllm-gen, leaving a 131K KV scan serialized on a
+    // few CTAs. Route qualifying calls to the VarSeq `Generation` kernels with
+    // `cumSeqLensQPtr` (which handle variable `seqLenQ` and zero-length padded
+    // rows natively) so KV splits across SMs while bulk prefills stay on `Context`.
+    const bool short_window = windowed && call->window_left <= 1024;
+    const int64_t effective_max_kv =
+        windowed ? std::min<int64_t>(call->max_kv_len, call->window_left + 1) : call->max_kv_len;
+    const int64_t gqa = call->q_heads / call->kv_heads;
+    const bool multi_wave = !windowed && query_type != DATA_TYPE_E4M3 && call->head_dim >= 256 &&
+                            call->head_dim < 512;
+
+    bool small_q_split_kv = false;
+    int64_t split_kv_base_ctas = 0;
+    int64_t prefill_counter = 0;
+    int64_t prefill_scratch_offset = 0;
+    if ((call->causal != 0 || windowed) && !short_window && call->cum_seq_lens_q != nullptr &&
+        query_type == key_value_type && call->batch > 0 && call->tokens > 0 &&
+        call->max_q_len > 0 && call->tokens <= kSmallQSplitKvMaxTokens &&
+        call->max_q_len <= kSmallQSplitKvMaxTokens &&
+        effective_max_kv >= kSmallQSplitKvMinKvLen &&
+        effective_max_kv >= call->max_q_len * kSmallQSplitKvMinRatio &&
+        call->o_stride_tokens == call->q_heads * call->head_dim && gqa <= 128 &&
+        (reinterpret_cast<std::uintptr_t>(arena) % 16 == 0)) {
+      split_kv_base_ctas = estimate_gen_base_ctas(call);
+      const int64_t one_wave_splits =
+          split_kv_base_ctas > 0 ? static_cast<int64_t>(sm_count) / split_kv_base_ctas : 0;
+      const int64_t num_counters =
+          ((std::max<int64_t>(call->batch * call->q_heads, sm_count) + 7) / 8) * 8;
+      const bool multi_wave_splits =
+          multi_wave && split_kv_base_ctas > 0 && split_kv_base_ctas <= num_counters &&
+          (4 * static_cast<int64_t>(sm_count)) / split_kv_base_ctas >= 2;
+      if (one_wave_splits >= 2 || multi_wave_splits) {
+        prefill_counter = counter_bytes(
+            std::max<int64_t>(call->tokens, call->batch * call->max_q_len), call->q_heads,
+            sm_count);
+        prefill_scratch_offset =
+            std::max<int64_t>(prefill_counter, kPrefillSplitKvScratchOffsetMin);
+        if (call->workspace_bytes >= prefill_scratch_offset + kPrefillSplitKvMinScratchBytes) {
+          small_q_split_kv = true;
+        }
+      }
+    }
+
+    if (small_q_split_kv) {
+      prepared->counter = prefill_counter;
+      prepared->scratch_offset = prefill_scratch_offset;
+      prepared->zero_counter = true;
+      prepared->multi_wave = multi_wave;
+      prepared->split_kv_prefill = true;
+
+      if (multi_wave && split_kv_base_ctas > 0) {
+        const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / split_kv_base_ctas;
+        const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / split_kv_base_ctas;
+        if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
+            split_kv_base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
+            two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
+            effective_max_kv >= two_wave_splits * 256) {
+          params.mMultiProcessorCount = sm_count / 2;
+        }
+      }
+
+      params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
+                                  : TrtllmGenAttentionMaskType::Causal;
+      params.mKernelType = FmhaKernelType::Generation;
+      params.mTileScheduler = TileScheduler::Static;
+      params.mMultiCtasKvMode = true;
+      params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
+      params.multiCtasKvScratchPtr = arena + prefill_scratch_offset;
+      params.mMultiCtasKvScratchBytes =
+          multi_wave ? static_cast<size_t>(call->workspace_bytes - prefill_scratch_offset) : 0;
+      params.cumSeqLensQPtr = const_cast<int32_t*>(call->cum_seq_lens_q);
+      params.cumSeqLensKvPtr = nullptr;
+    } else {
+      configure_context_prefill(call, arena, windowed, sm_count, prepared);
+    }
   }
 
   return 0;
@@ -395,15 +534,17 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, Prepared* p
 
 // The call fields trtllm-gen's kernel selection reads, directly or through the parameters
 // `prepare` derives from them (mask, scheduler, multi-CTA mode, reported SM count, split-KV
-// scratch bytes): two calls of one configuration on one device select the same kernels. Strides,
-// the pool's page count and the operands' addresses enter only the kernel's arguments.
-using Configuration = std::array<int64_t, 15>;
+// scratch bytes, contiguous output layout): two calls of one configuration on one device select
+// the same kernels. Other strides, the pool's page count and the operands' addresses enter only
+// the kernel's arguments.
+using Configuration = std::array<int64_t, 16>;
 
 Configuration configuration_of(const hlse_paged_attention_call* call) {
+  const int64_t contiguous_out = call->o_stride_tokens == call->q_heads * call->head_dim ? 1 : 0;
   return {call->batch,     call->tokens,          call->max_q_len,       call->max_kv_len,
           call->page_size, call->q_heads,         call->kv_heads,        call->head_dim,
           call->window_left, call->causal,        call->workspace_bytes, call->dtype_query,
-          call->dtype_key_value, call->dtype_output, call->phase};
+          call->dtype_key_value, call->dtype_output, call->phase,        contiguous_out};
 }
 
 // The configurations a plan ran on each device.
@@ -448,18 +589,30 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
         "the call (hlse_plan) or run the operator once outside a capture first");
   }
 
-  if (prepared.multi_wave) {
-    latch_multi_wave();
-  }
-  const TllmGenFmhaRunnerParams& params = prepared.params;
-
   try {
     TllmGenFmhaRunner& runner = runner_of(query_type, key_value_type, output_type);
-    const auto [supported, reason] = runner.isSupportedWithInfo(params);
+    auto [supported, reason] = runner.isSupportedWithInfo(prepared.params);
+    if (!supported && prepared.split_kv_prefill) {
+      configure_context_prefill(call, static_cast<char*>(call->workspace), call->window_left >= 0,
+                                multiprocessor_count(), &prepared);
+      std::tie(supported, reason) = runner.isSupportedWithInfo(prepared.params);
+    }
     if (!supported) {
       return refuse_call(std::string("no trtllm-gen kernel for this call: ") + reason);
     }
-    runner.run(params);
+    if (prepared.multi_wave) {
+      latch_multi_wave();
+    }
+    if (prepared.zero_counter && prepared.counter > 0) {
+      const cudaError_t err = cudaMemsetAsync(prepared.params.multiCtasKvCounterPtr, 0,
+                                              static_cast<size_t>(prepared.counter),
+                                              prepared.params.stream);
+      if (err != cudaSuccess) {
+        return refuse_call(std::string("paged_attention could not clear multi-CTA counter: ") +
+                           cudaGetErrorString(err));
+      }
+    }
+    runner.run(prepared.params);
   } catch (const std::exception& failure) {
     return refuse_call(failure.what());
   }
@@ -504,7 +657,12 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
   TllmGenFmhaRunner* runner = nullptr;
   try {
     runner = &runner_of(prepared.query_type, prepared.key_value_type, prepared.output_type);
-    const auto [supported, reason] = runner->isSupportedWithInfo(prepared.params);
+    auto [supported, reason] = runner->isSupportedWithInfo(prepared.params);
+    if (!supported && prepared.split_kv_prefill) {
+      configure_context_prefill(call, static_cast<char*>(call->workspace), call->window_left >= 0,
+                                multiprocessor_count(), &prepared);
+      std::tie(supported, reason) = runner->isSupportedWithInfo(prepared.params);
+    }
     if (!supported) {
       return refuse_call(std::string("no trtllm-gen kernel for this call: ") + reason);
     }
@@ -590,11 +748,14 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
   params.kvPageIdxPtr = static_cast<int32_t*>(page_table);
   params.seqLensKvPtr = static_cast<int32_t*>(seq_lens);
   params.mNumPagesInMemPool = 1;
-  if (decode) {
+  if (prepared.counter > 0) {
     params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(workspace);
-    params.multiCtasKvScratchPtr = workspace + prepared.counter;
+    params.multiCtasKvScratchPtr = workspace + prepared.scratch_offset;
   } else {
+    params.multiCtasKvCounterPtr = nullptr;
     params.multiCtasKvScratchPtr = workspace;
+  }
+  if (!decode) {
     params.cumSeqLensQPtr = static_cast<int32_t*>(cum_seq_lens_q);
   }
 
