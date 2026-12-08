@@ -8,22 +8,22 @@
 //!
 //! Ordering invariants enforced here:
 //! 1. **Trial isolation**: while a trial generation is active (`trial_generation == Some(gen)`),
-//!    any [`PublishOp`] tagged with `gen` is refused before any GPU work is issued — trial blocks
-//!    stay in `MutableArena` and never cross into `ImmutableArena` before `generation::commit`.
+//!    cross-subregion publication into `ImmutableArena` (both via [`KvStorage::move_pages`] and
+//!    [`Publisher::publish`]) is refused before any GPU work is issued.
 //! 2. **Write-after-write hazard drain**: before overwriting any destination byte range in
 //!    `immut_rw`, every prior in-flight `Event<Pending>` lease overlapping that range is drained.
-//! 3. **Cross-stream ordering without host stalls**: `E_ready` is recorded on `compute_stream`
-//!    before `copy_stream` waits on `E_ready` and launches `SmCopier` (`pdl: false`), and
-//!    `E_published` is recorded on `copy_stream` before `compute_stream` waits on `E_published`.
+//! 3. **Single-stream ordering without unused streams**: publishes submit directly onto the
+//!    caller's stream (`SmCopier`, `pdl: false`) without allocating an idle dedicated copy stream.
 
 use std::collections::VecDeque;
 
-use platform::{CudaEvent, DeviceId, Event, EventFlags, Pending, SmCopier, SmCopyBatch, Stream};
+use platform::{DeviceId, Event, Pending, SmCopier, SmCopyBatch, Stream};
 use storage::runtime::Page;
 
 use super::PerPage;
 use super::arena::Arena;
 use super::layout::CacheLayout;
+use super::per_page::push_matching_moves;
 use crate::error::{Error, Result};
 
 /// Device descriptor ring size for the publisher's [`SmCopier`] (256 KiB = 10,922 `SmCopyDesc`
@@ -85,12 +85,9 @@ struct InFlightPublish {
 /// Device resources backing a live [`Publisher`].
 struct DevicePublisher {
     copier: SmCopier,
-    copy_stream: Stream,
-    e_ready: CudaEvent,
-    e_published: CudaEvent,
     /// In-flight publish batches in submission order. Each `Event<Pending>` retains the
     /// `Lease<ReadWrite>` (`immut_rw`), source `Lease` (`MutableArena`), and per-page metadata
-    /// leases until `copy_stream` completes.
+    /// leases until the compute stream completes.
     in_flight: VecDeque<InFlightPublish>,
 }
 
@@ -114,27 +111,26 @@ impl Publisher {
         }
     }
 
-    /// A device publisher on `device` owning a dedicated `copy_stream`, `E_ready`/`E_published`
-    /// events, and an [`SmCopier`] locked to `batched_sm_copy` (`pdl: false`), with its device
-    /// descriptor ring allocated from `device`'s ledger-accounted private VMM region.
+    /// A device publisher on `device` owning an [`SmCopier`] locked to `batched_sm_copy`
+    /// (`pdl: false`), with its device descriptor ring allocated from `device`'s ledger-accounted
+    /// private VMM region.
     pub(crate) fn new(device: DeviceId) -> Result<Self> {
         let ring = platform::private::allocate(device, PUBLISHER_RING_BYTES)?;
         let copier = SmCopier::with_device_ring(device, ring.lease())?;
-        let copy_stream = Stream::new(device)?;
-        let e_ready = CudaEvent::new(EventFlags::default());
-        let e_published = CudaEvent::new(EventFlags::default());
         Ok(Self {
             device: Some(DevicePublisher {
                 copier,
-                copy_stream,
-                e_ready,
-                e_published,
                 in_flight: VecDeque::new(),
             }),
             trial_generation: None,
             next_seq: 1,
             completed_seq: 0,
         })
+    }
+
+    /// Whether an uncommitted trial generation barrier is currently active.
+    pub(crate) fn is_trial_active(&self) -> bool {
+        self.trial_generation.is_some()
     }
 
     /// Marks `generation` as an uncommitted trial: any [`PublishOp`] tagged with `generation` is
@@ -208,24 +204,25 @@ impl Publisher {
         Ok(())
     }
 
+    /// Detaches all currently in-flight publish `Event<Pending>` handles without blocking so
+    /// callers (such as `SplitRelease::run`) can await completion outside `KvStorage`'s mutex.
+    pub(crate) fn take_in_flight(&mut self) -> Vec<Event<Pending>> {
+        let Some(dev) = &mut self.device else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(dev.in_flight.len());
+        while let Some(entry) = dev.in_flight.pop_front() {
+            self.completed_seq = self.completed_seq.max(entry.seq);
+            out.push(entry.pending);
+        }
+        out
+    }
+
     /// Non-blocking check: advances completed in-flight publish batches and returns whether zero
     /// publish operations remain in flight.
     pub(crate) fn is_drained(&mut self) -> Result<bool> {
         self.poll_published(u64::MAX)?;
         Ok(self.device.as_ref().is_none_or(|d| d.in_flight.is_empty()))
-    }
-
-    /// Drains every in-flight publish batch (e.g. before shrinking/migrating `ImmutableArena`).
-    pub(crate) fn drain(&mut self) -> Result<()> {
-        let Some(dev) = &mut self.device else {
-            return Ok(());
-        };
-        while let Some(entry) = dev.in_flight.pop_front() {
-            entry.pending.wait()?;
-            self.completed_seq = self.completed_seq.max(entry.seq);
-        }
-        dev.copier.reclaim_completed()?;
-        Ok(())
     }
 
     /// Publishes `ops` from `MutableArena` (`src`) into `ImmutableArena` (`dst`) via `immut_rw`
@@ -330,48 +327,19 @@ impl Publisher {
             let src_read = arena.range(src_off, bytes)?;
             batch.push(dst_write, src_read)?;
 
-            for meta in per_page {
-                let Some((_, appended)) = layout.appended().find(|(class, _)| *class == meta.class)
-                else {
-                    continue;
-                };
-                if appended.block_bytes() != bytes
-                    || !src_off.is_multiple_of(appended.align)
-                    || !dst_off.is_multiple_of(appended.align)
-                {
-                    continue;
-                }
-                if appended.bytes == appended.align && appended.layers > 0 {
-                    let src_idx = src_off / appended.align;
-                    let dst_idx = dst_off / appended.align;
-                    meta.push_sm_move_range(
-                        &mut batch,
-                        dst_idx,
-                        src_idx,
-                        u64::from(appended.layers),
-                    )?;
-                } else {
-                    for layer in 0..appended.layers {
-                        let layer_off = appended.layer_offset(layer);
-                        let src_idx = (src_off + layer_off) / appended.align;
-                        let dst_idx = (dst_off + layer_off) / appended.align;
-                        meta.push_sm_move(&mut batch, dst_idx, src_idx)?;
-                    }
-                }
-            }
+            push_matching_moves(
+                layout,
+                per_page,
+                None,
+                (src_off, dst_off, bytes),
+                |meta, target, source, count| {
+                    meta.push_sm_move_range(&mut batch, target, source, count)
+                },
+            )?;
         }
 
-        // Stream ordering: compute_stream -> E_ready -> copy_stream (SmCopier, pdl=false) ->
-        // E_published -> compute_stream. Zero host stall on the hot path.
-        dev.e_ready.record(compute_stream)?;
-        let issued = dev.copier.submit_ordered(
-            &batch,
-            &dev.copy_stream,
-            Some(&dev.e_ready),
-            Some(&dev.e_published),
-        )?;
-        compute_stream.wait_event(&dev.e_published)?;
-
+        // Stream-ordered directly on `compute_stream` (`SmCopier`, `pdl = false`).
+        let issued = dev.copier.submit(&batch, compute_stream)?;
         let pending = issued.record()?;
         dev.in_flight.push_back(InFlightPublish {
             seq,

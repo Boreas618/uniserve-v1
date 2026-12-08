@@ -155,6 +155,12 @@ pub trait ExclusiveStorage {
     /// hold.
     fn exclusive(&self, configs: &[ExclusiveConfig<'_>]) -> Result<Vec<(Arc<Storage>, bool)>>;
 
+    /// Whether this owner allocates process-local storage rather than Storage Server-retained
+    /// storage shared across epochs.
+    fn is_local(&self) -> bool {
+        false
+    }
+
     /// The key the Storage Server retains the storage of `config` under and the UUID of its
     /// GPU, which a copy between processes names it by; `None` for storage local to the
     /// process.
@@ -292,6 +298,10 @@ impl LocalStorage {
 }
 
 impl ExclusiveStorage for LocalStorage {
+    fn is_local(&self) -> bool {
+        true
+    }
+
     fn exclusive(&self, configs: &[ExclusiveConfig<'_>]) -> Result<Vec<(Arc<Storage>, bool)>> {
         configs
             .iter()
