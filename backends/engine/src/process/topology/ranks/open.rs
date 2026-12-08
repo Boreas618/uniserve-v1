@@ -651,8 +651,14 @@ pub(crate) fn bind(
                         .context("mapping the rank's parts of the host KV regions")?;
                     let mut placed: Vec<Place> = Vec::new();
                     for (name, _) in names.into_iter().flatten() {
-                        if !placed.iter().any(|(held, ..)| *held == name) {
-                            placed.push((name, host.clone(), part, Vec::new(), None));
+                        if !placed.iter().any(|held| held.region == name) {
+                            placed.push(Place {
+                                region: name,
+                                memory: host.clone(),
+                                part,
+                                runs: Vec::new(),
+                                layout: None,
+                            });
                         }
                     }
                     Ok(placed)
@@ -682,10 +688,17 @@ pub(crate) fn bind(
         };
         let mut stated = |stated: Place| -> Result<()> {
             if place {
-                let (region, memory, part, runs, layout) = &stated;
                 client
-                    .place(region, memory, *part, runs, layout.clone())
-                    .with_context(|| format!("placing the rank's units of region {region}"))?;
+                    .place(
+                        &stated.region,
+                        &stated.memory,
+                        stated.part,
+                        &stated.runs,
+                        stated.layout.clone(),
+                    )
+                    .with_context(|| {
+                        format!("placing the rank's units of region {}", stated.region)
+                    })?;
             }
             places.push(stated);
             Ok(())
@@ -721,7 +734,13 @@ pub(crate) fn bind(
                     cache.unit_layout_of(subregion),
                 )
             };
-            stated((region.clone(), group.memory.clone(), part, runs, pages))?;
+            stated(Place {
+                region: region.clone(),
+                memory: group.memory.clone(),
+                part,
+                runs,
+                layout: pages,
+            })?;
             service::lock(&text.cache).add_placement(
                 subregion,
                 Placement {
