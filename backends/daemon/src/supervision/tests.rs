@@ -1141,16 +1141,15 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
             .checkpoint(&mut fds)
             .map_err(|failure| failure.error)
             .unwrap();
-        let mut adopted =
-            MemberState::restore(
-                "member".to_owned(),
-                snap,
-                &mut fds,
-                None,
-                None,
-                VersionWindow::new(),
-            )
-            .unwrap();
+        let mut adopted = MemberState::restore(
+            "member".to_owned(),
+            snap,
+            &mut fds,
+            None,
+            None,
+            VersionWindow::new(),
+        )
+        .unwrap();
         adopted.reply_member_exec(id, true, String::new()).unwrap();
         let member = Daemon::resume_member_state(adopted).unwrap();
 

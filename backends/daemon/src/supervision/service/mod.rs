@@ -682,8 +682,7 @@ impl Joins {
                         }
                         _ => Ok(version),
                     }
-                },
-            );
+                });
             // A member that speaks leases runs its processes under one from its join on.
             let lease = agreed
                 .as_ref()
