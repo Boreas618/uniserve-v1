@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of the gated delta + routed experts layer modules' entry (`hlse_launch`
-// of `chain.cu` and `persistent.cu`).
+// The call structure of the gated delta + routed experts layer module's entry (`hlse_launch`
+// of `chain.cu`).
 //
-// The package launches the modules positionally (`src/gdn.rs`): the compile base packs the
-// launch's arguments into this structure by the signature the modules' `metadata.json` states
-// (`chain_build.py`, `persistent_build.py`), field after field in declaration order with C
-// alignment, and appends the error buffer.
+// The package launches the module positionally (`src/gdn.rs`): the compile base packs the
+// launch's arguments into this structure by the signature the module's `metadata.json` states
+// (`chain_build.py`), field after field in declaration order with C alignment, and appends the
+// error buffer. Unused pointer slots for partial launches (`part` 1, 2 or 3) are passed as null
+// (`0`).
 //
 // A step is `requests` requests of `span` consecutive tokens each (`tokens = requests * span`,
 // `span` 1 for a decode, 1 + drafts for a verification). A request's recurrent state is two fields

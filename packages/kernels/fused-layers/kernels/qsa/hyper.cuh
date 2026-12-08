@@ -11,9 +11,9 @@
 //   gate   = bf16(low · upᵀ)                                           4 × 2560 columns
 //   x      = bf16(mean over streams of sigmoid(gate) · normed)
 //
-// A four-token step runs both products in one cooperative kernel (`hc_down_up_four_kernel`); any
-// larger step runs the down product through cuBLASLt + `hc_low_kernel`, followed by the fused
-// persistent-weight `hc_up_mix_packed_multi_kernel` (no materialized `gates` buffer).
+// A four-token step runs combine/norm and both products in one cooperative kernel
+// (`hc_fused_four_kernel`); any larger step runs `combine_norm_vector_kernel`, split-K PDL
+// `hc_down_*` + `hc_low_reduce_kernel`, and persistent-weight `hc_up_mix_wsmem_kernel`.
 
 #pragma once
 
@@ -75,7 +75,7 @@ __global__ void combine_norm_vector_kernel(const bf16* hidden, const bf16* block
         *reinterpret_cast<uint2*>(next + (row * HC + part) * H + d) = rounded;
     }
     __shared__ float sums[Threads / 32];
-    float inv = rsqrtf(block_sum(sum, sums) / H + 1.e-6f);
+    float inv = rsqrtf(hlse::block_reduce_sum<Threads / 32>(sum, sums) / H + 1.e-6f);
     #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) {
         float2 w0 = unpack_bf16_pair(w[tile].x), w1 = unpack_bf16_pair(w[tile].y);
@@ -353,7 +353,7 @@ __global__ __launch_bounds__(128) void hc_down_tcgen05_splitk_kernel(
     constexpr int B_BYTES = BN * 64 * 2;
     constexpr int TMEM_COLS = BN < 32 ? 32 : BN;
 
-    using S = o_proj_fused::Shared<BM, BN, Stages>;
+    using S = Bf16TmaShared<BM, BN, Stages>;
     extern __shared__ __align__(1024) uint8_t smem_raw[];
     auto& sm = *reinterpret_cast<S*>(smem_raw);
     using Mma = typename S::Mma;
@@ -387,7 +387,7 @@ __global__ __launch_bounds__(128) void hc_down_tcgen05_splitk_kernel(
         #pragma unroll
         for (int s = 0; s < Stages; ++s) {
             set_barrier_transaction_bytes(sm.a_ready[s], A_BYTES);
-            o_proj_fused::tma_load_2d(sm.a[s].begin(), &w_map, sm.a_ready[s], k0 + s * 64, m0);
+            tma_load_2d(sm.a[s].begin(), &w_map, sm.a_ready[s], k0 + s * 64, m0);
         }
     }
 
@@ -397,7 +397,7 @@ __global__ __launch_bounds__(128) void hc_down_tcgen05_splitk_kernel(
         #pragma unroll
         for (int s = 0; s < Stages; ++s) {
             set_barrier_transaction_bytes(sm.b_ready[s], B_BYTES);
-            o_proj_fused::tma_load_2d(sm.b[s].begin(), &x_map, sm.b_ready[s], k0 + s * 64, n0);
+            tma_load_2d(sm.b[s].begin(), &x_map, sm.b_ready[s], k0 + s * 64, n0);
         }
     }
 
@@ -434,9 +434,9 @@ __global__ __launch_bounds__(128) void hc_down_tcgen05_splitk_kernel(
             const int eph = ((kt - Stages) / Stages) & 1;
             wait_barrier(sm.empty[slot], eph);
             set_barrier_transaction_bytes(sm.a_ready[slot], A_BYTES);
-            o_proj_fused::tma_load_2d(sm.a[slot].begin(), &w_map, sm.a_ready[slot], k0 + kt * 64, m0);
+            tma_load_2d(sm.a[slot].begin(), &w_map, sm.a_ready[slot], k0 + kt * 64, m0);
             set_barrier_transaction_bytes(sm.b_ready[slot], B_BYTES);
-            o_proj_fused::tma_load_2d(sm.b[slot].begin(), &x_map, sm.b_ready[slot], k0 + kt * 64, n0);
+            tma_load_2d(sm.b[slot].begin(), &x_map, sm.b_ready[slot], k0 + kt * 64, n0);
         }
     }
 
@@ -464,9 +464,8 @@ __global__ __launch_bounds__(128) void hc_down_tcgen05_splitk_kernel(
     asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
     __syncthreads();
     if (tid < 32) allocator.free(sm.tmem, TMEM_COLS);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
+    asm volatile("" ::: "memory");
+    hlse::pdl_trigger();
 #endif
 }
 
@@ -689,7 +688,7 @@ __global__ __launch_bounds__(128, 4) void hc_fused_four_kernel(
                 *reinterpret_cast<uint2*>(next + (row * HC + part) * H + d) = rounded;
             }
             __shared__ float nsums[4];
-            float inv = rsqrtf(block_sum(sum, nsums) / H + 1.e-6f);
+            float inv = rsqrtf(hlse::block_reduce_sum<4>(sum, nsums) / H + 1.e-6f);
             #pragma unroll
             for (int t = 0; t < NormTiles; ++t) {
                 float2 w0 = unpack_bf16_pair(nw[t].x), w1 = unpack_bf16_pair(nw[t].y);

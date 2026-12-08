@@ -13,28 +13,61 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 
+#include <hlse_device_ops.cuh>
+
 namespace tc {
 
-__device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ uint32_t smem_u32(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  return hlse::smem_u32(p);
+#else
+  (void)p;
+  return 0u;
+#endif
+}
 
 // ---------------- mbarrier ----------------
 __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(smem_u32(bar)), "r"(count));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  hlse::mbar_init(bar, count);
+#else
+  (void)bar;
+  (void)count;
+#endif
 }
 __device__ __forceinline__ void fence_mbar_init() { asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory"); }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(smem_u32(bar)), "r"(bytes) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  hlse::mbar_expect_tx(bar, bytes);
+#else
+  (void)bar;
+  (void)bytes;
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(smem_u32(bar)) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  hlse::mbar_arrive(bar);
+#else
+  (void)bar;
+#endif
 }
 __device__ __forceinline__ bool mbar_try_wait(uint64_t* bar, uint32_t parity) {
-  uint32_t ok;
-  asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}"
-               : "=r"(ok) : "r"(smem_u32(bar)), "r"(parity) : "memory");
-  return ok;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  return hlse::mbar_try_wait(bar, parity);
+#else
+  (void)bar;
+  (void)parity;
+  return true;
+#endif
 }
-__device__ __forceinline__ void mbar_wait(uint64_t* bar, uint32_t parity) { while (!mbar_try_wait(bar, parity)) {} }
+__device__ __forceinline__ void mbar_wait(uint64_t* bar, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  hlse::mbar_wait(bar, parity);
+#else
+  (void)bar;
+  (void)parity;
+#endif
+}
 
 // ---------------- bulk copies ----------------
 __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {

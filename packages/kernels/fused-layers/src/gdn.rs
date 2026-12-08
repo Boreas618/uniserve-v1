@@ -26,47 +26,127 @@ use layers::ops::{
     MATRICES, WINDOW,
 };
 
+use crate::{expect_contiguous, require_sm10x};
+
 /// The residual streams and their width, the stream gate's rank.
 const STREAMS: usize = 4;
 const HIDDEN: usize = 2560;
 const RANK: usize = 320;
+const DOWN_ROWS: usize = RANK + STREAMS;
 /// A head's width and the convolution's width.
 const HEAD: usize = 128;
 const WIDTH: usize = 4;
-/// The routed experts.
+/// The routed experts and active experts per token.
 const EXPERTS: usize = 512;
+const TOPK: usize = 10;
 /// The most tokens of a step and the most positions of a request in one.
 const TOKENS: usize = 256;
 const SPAN: usize = 4;
 
-/// The bytes of a rank shape's buffers: one layer's packed weights (`weights.cuh`'s `kW.total`),
-/// main-chain scratch (`common.cuh`'s `kL.total`) and snapshot handoff scratch (`common.cuh`'s
-/// `kS.total`), which the modules' static assertions state for each shape and their entries
-/// check.
-struct Layout {
-    weights: usize,
-    scratch: usize,
-    snap_scratch: usize,
+const fn round_up(value: usize, align: usize) -> usize {
+    value.div_ceil(align) * align
 }
 
-impl Layout {
-    /// The buffers of `shape` (one of [`DeltaShape::SUPPORTED`]).
-    fn of(shape: DeltaShape) -> Result<Self> {
-        let [weights, scratch, snap_scratch] = match shape.ranks {
-            4 => [454_136_064, 55_754_752, 16_912_384],
-            8 => [295_641_344, 55_156_736, 8_474_624],
-            ranks => {
-                return Err(Error::new(format!(
-                    "gated_delta_moe: no layout of the modules at {ranks} ranks"
-                )));
-            }
-        };
-        Ok(Self {
-            weights,
-            scratch,
-            snap_scratch,
-        })
+/// Bytes of a packed BF16 matrix (`weights.cuh`'s `packed_bytes`).
+const fn packed_bytes(rows: usize, k: usize, tile: usize) -> usize {
+    let mut groups = 0;
+    let mut m = 0;
+    while m * tile < rows {
+        let rem = rows - m * tile;
+        let span = if rem < tile { rem } else { tile };
+        groups += span.div_ceil(8);
+        m += 1;
     }
+    groups * 256 * (k / 16)
+}
+
+/// Packed weights byte size of one layer at `shape` (`weights.cuh`'s `kW.total`).
+const fn weight_bytes(shape: DeltaShape) -> usize {
+    let hc_hidden = STREAMS * HIDDEN;
+    let conv_dim = channels(shape);
+    let z_dim = values(shape);
+    let inproj_rows = conv_dim + z_dim + 2 * shape.value_heads;
+    let router_rows = EXPERTS + 2 * shape.columns + 1;
+    let nfull = shape.columns / 64;
+    let tail = shape.columns % 64;
+    let part_bytes = nfull * 4608 + if tail != 0 { 2560 } else { 0 };
+    let w13_e = 40 * part_bytes;
+    let w2_e = 20 * part_bytes;
+
+    let mut at = 0;
+    let mut i = 0;
+    while i < 2 {
+        at += round_up(packed_bytes(DOWN_ROWS, hc_hidden, 128), 256);
+        at += round_up(packed_bytes(DOWN_ROWS, hc_hidden, 128), 256);
+        at += round_up(packed_bytes(hc_hidden, RANK, 128), 256);
+        at += round_up(packed_bytes(hc_hidden, RANK, 160), 256);
+        at += round_up(hc_hidden * 4, 256);
+        i += 1;
+    }
+    at += round_up(packed_bytes(inproj_rows, HIDDEN, 128), 256);
+    at += round_up(packed_bytes(HIDDEN, z_dim, 128), 256);
+    at += round_up(packed_bytes(router_rows, HIDDEN, 128), 256);
+    at += round_up(router_rows * HIDDEN * 2, 256);
+    at += round_up(packed_bytes(HIDDEN, shape.columns, 128), 256);
+    at += round_up(HIDDEN * shape.columns * 2, 256);
+    at += round_up(conv_dim * WIDTH * 4, 256);
+    at += round_up(shape.value_heads * 4, 256);
+    at += round_up(shape.value_heads * 4, 256);
+    at += round_up(HEAD * 4, 256);
+    at += round_up(2 * 4, 256);
+    at += round_up(EXPERTS * 2 * 4, 256);
+    at += round_up(EXPERTS * 4, 256);
+    at += round_up(EXPERTS * w13_e, 256);
+    at += round_up(EXPERTS * w2_e, 256);
+    at
+}
+
+/// Main-chain scratch byte size at `shape` (`common.cuh`'s `kL.total`).
+const fn scratch_bytes(shape: DeltaShape) -> usize {
+    let router_rows = EXPERTS + 2 * shape.columns + 1;
+    let a_exp = 3264 + round_up(router_rows, 32);
+    let acc_stride = a_exp + HIDDEN;
+    let xq_row = HIDDEN / 2 + HIDDEN / 16;
+    let part_bytes = TOKENS * TOPK * HIDDEN * 4;
+
+    let mut at = 0;
+    at += round_up(TOKENS * STREAMS * HIDDEN * 2, 4096); // h1
+    at += round_up(TOKENS * STREAMS * HIDDEN * 2, 4096); // x1op
+    at += round_up(TOKENS * STREAMS * HIDDEN * 2, 4096); // x2op
+    at += round_up(TOKENS * 4 * 2, 4096); // inj1
+    at += round_up(TOKENS * RANK * 2, 4096); // lowop
+    at += round_up(TOKENS * HIDDEN * 2, 4096); // bin1op
+    at += round_up(TOKENS * HIDDEN * 2, 4096); // bin2op
+    at += round_up(TOKENS * values(shape) * 2, 4096); // oop
+    at += round_up(TOKENS * HIDDEN * 2, 4096); // attn
+    at += round_up(TOKENS * shape.columns * 2, 4096); // shop
+    at += round_up(TOKENS * 4, 4096); // gsh
+    at += round_up(EXPERTS * TOKENS * 4, 4096); // list_tok
+    at += round_up(EXPERTS * TOKENS * 4, 4096); // list_w
+    at += round_up(EXPERTS * TOKENS * 4, 4096); // list_slot
+    at += round_up(TOKENS * TOPK * 4, 4096); // sel
+    at += round_up(TOKENS * TOPK * 4, 4096); // selw
+    at += round_up(TOKENS * TOPK * 8, 4096); // sela
+    at += round_up(TOKENS * xq_row, 4096); // xq
+    at += round_up(EXPERTS * 4, 4096); // cnt
+    at += round_up(TOKENS * acc_stride * 4, 4096); // acc
+    at += round_up(part_bytes, 4096); // part
+    at
+}
+
+/// Snapshot handoff scratch byte size at `shape` (`common.cuh`'s `kS.total`).
+const fn snap_scratch_bytes(shape: DeltaShape) -> usize {
+    let inproj_rows = channels(shape) + values(shape) + 2 * shape.value_heads;
+    let inproj_stride = round_up(inproj_rows, 32);
+    let units = TOKENS * shape.value_heads;
+
+    let mut at = 0;
+    at += round_up(TOKENS * inproj_stride * 4, 4096); // inproj
+    at += round_up(units * 8 * 4, 4096); // dscal
+    at += round_up(units * HEAD * 16, 4096); // ddl
+    at += round_up(units * SPAN * HEAD * 4, 4096); // snk
+    at += round_up(64, 4096); // flags
+    at
 }
 
 /// The rank's convolution channels (query and key of its key heads, value of its value heads)
@@ -138,34 +218,6 @@ fn module_of(source: Source, shape: DeltaShape) -> Result<Module> {
     )
 }
 
-/// Refuses `tensor` unless it is `shape` of `dtype`, contiguous.
-fn expect(
-    operator: &str,
-    name: &str,
-    tensor: &Tensor,
-    shape: &[usize],
-    dtype: DType,
-) -> Result<()> {
-    let contiguous = {
-        let mut stride = 1;
-        let mut strides = vec![0; shape.len()];
-        for (axis, extent) in shape.iter().enumerate().rev() {
-            strides[axis] = stride;
-            stride *= extent;
-        }
-        tensor.strides() == strides
-    };
-    if tensor.shape() != shape || tensor.dtype() != dtype || !contiguous {
-        return Err(Error::new(format!(
-            "{operator}: {name} is {:?} {:?} at strides {:?}, contiguous {shape:?} {dtype:?} expected",
-            tensor.shape(),
-            tensor.dtype(),
-            tensor.strides()
-        )));
-    }
-    Ok(())
-}
-
 /// Refuses an output `tensor` unless it is `shape` of BF16. An output is a step temporary whose
 /// storage this launch makes (`Tensor::temporary`, contiguous by construction): before the launch
 /// it has no storage, so its extents and type are what can be checked, not its strides.
@@ -216,8 +268,7 @@ fn step(operator: &str, field: &Field, tokens: usize) -> Result<(usize, usize)> 
 /// The page-after-each-token column the chain reads and whether it reads it: the lent column in
 /// a verification, otherwise the pages column, which it then never reads.
 fn token_pages(field: &Field, tokens: usize) -> Result<(&Tensor, usize)> {
-    // Handle zero is the unbound tensor: the step keeps no state after each token.
-    if field.token_pages.handle() == 0 {
+    if !field.token_pages.is_bound() {
         return Ok((&field.pages, 0));
     }
     if field.token_pages.shape() != [tokens] || field.token_pages.dtype() != DType::I64 {
@@ -247,23 +298,19 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         // the weights' layout.
         let ranks = collective::symmetric_ranks(axis)?.ok_or_else(no_buffers)? as usize;
         let shape = shape_of(NAME, ranks)?;
-        let layout = Layout::of(shape)?;
+        let w_bytes = weight_bytes(shape);
+        let scr_bytes = scratch_bytes(shape);
+        let snap_bytes = snap_scratch_bytes(shape);
         let tokens = a.streams.len();
         let width = STREAMS * HIDDEN;
-        expect(NAME, "streams", a.streams, &[tokens, width], DType::Bf16)?;
-        expect(NAME, "output", a.output, &[tokens, HIDDEN], DType::Bf16)?;
-        expect(NAME, "logits", a.logits, &[tokens, STREAMS], DType::Bf16)?;
-        expect(NAME, "weights", a.weights, &[layout.weights], DType::U8)?;
+        expect_contiguous(NAME, "streams", a.streams, &[tokens, width], DType::Bf16)?;
+        expect_contiguous(NAME, "output", a.output, &[tokens, HIDDEN], DType::Bf16)?;
+        expect_contiguous(NAME, "logits", a.logits, &[tokens, STREAMS], DType::Bf16)?;
+        expect_contiguous(NAME, "weights", a.weights, &[w_bytes], DType::U8)?;
         expect_made(NAME, "streams_out", a.streams_out, &[tokens, width])?;
         expect_made(NAME, "output_out", a.output_out, &[tokens, HIDDEN])?;
         expect_made(NAME, "logits_out", a.logits_out, &[tokens, STREAMS])?;
-        let properties = compute::properties()?;
-        if properties.capability != (10, 0) {
-            return Err(Error::new(format!(
-                "{NAME}: the layer chain runs on compute capability 10.0, not {:?}",
-                properties.capability
-            )));
-        }
+        let properties = require_sm10x(NAME)?;
 
         // The buffer is reserved on every call, whatever its shape, so the profile run reserves
         // it before any capture.
@@ -312,11 +359,13 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         let (window_tokens, matrix_tokens) = (view(window_tokens)?, view(matrix_tokens)?);
 
         let program = module_of(CHAIN, shape)?;
-        let mut scratch = Tensor::temporary(&[layout.scratch], DType::U8);
-        let mut snap_scratch = Tensor::temporary(&[layout.snap_scratch], DType::U8);
+        let mut scratch = Tensor::temporary(&[scr_bytes], DType::U8);
+        let mut snap_scratch = Tensor::temporary(&[snap_bytes], DType::U8);
         let (region, local) = (buffer.unicast.len(), buffer.local.len());
         let sms = properties.multiprocessors as usize;
         let (rank, ranks) = (buffer.rank, buffer.ranks);
+        // Native C entries accept `0` as `nullptr` for unused pointer slots (`ops::kernel`).
+        let null = || Arg::from(0_usize);
 
         if span == 1 {
             // At span 1 `k_gdn` writes matrices in place and `k_snap` only writes the small conv
@@ -346,11 +395,11 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Write(a.streams_out),
                 Arg::Write(a.output_out),
                 Arg::Write(a.logits_out),
-                Arg::from(layout.weights),
-                Arg::from(layout.snap_scratch),
+                Arg::from(w_bytes),
+                Arg::from(snap_bytes),
                 Arg::from(region),
                 Arg::from(local),
-                Arg::from(layout.scratch),
+                Arg::from(scr_bytes),
                 Arg::from(rank),
                 Arg::from(ranks),
                 Arg::from(tokens),
@@ -365,9 +414,11 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
 
         // Verification (`span > 1`): `head` (part 1) computes up through `combine(1)` (writing
         // `streams_out` and `snap_scratch`, reading arenas only); `snap` (part 2) runs on the
-        // branch stream via `compute::start` writing `window`/`matrices` from `snap_scratch`;
-        // `tail` (part 3) runs the routed MoE block and second all-reduce on the main stream with
-        // completely disjoint tensor borrows (`scratch`, `buffer`, `output_out`, `logits_out`).
+        // branch stream via `compute::start` consuming `snap_scratch` (`Arg::Clobber`: reads
+        // handoff buffers and advances its 4-byte `kS.flags` claim counter) and writing
+        // `window`/`matrices`; `tail` (part 3) runs the routed MoE block and second all-reduce on
+        // the main stream with disjoint tensor borrows (`scratch`, `buffer`, `output_out`,
+        // `logits_out`). Unused pointer slots in each partial launch pass null (`0`).
         {
             let mut head_args = [
                 Arg::Read(a.streams),
@@ -392,13 +443,13 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Write(&mut buffer.local),
                 Arg::Write(&mut scratch),
                 Arg::Write(a.streams_out),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::from(layout.weights),
-                Arg::from(layout.snap_scratch),
+                null(),
+                null(),
+                Arg::from(w_bytes),
+                Arg::from(snap_bytes),
                 Arg::from(region),
                 Arg::from(local),
-                Arg::from(layout.scratch),
+                Arg::from(scr_bytes),
                 Arg::from(rank),
                 Arg::from(ranks),
                 Arg::from(tokens),
@@ -415,11 +466,11 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
             &program,
             Grid::linear(1),
             vec![
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Write(&mut snap_scratch),
+                null(),
+                null(),
+                null(),
+                null(),
+                Arg::Clobber(&mut snap_scratch),
                 Arg::Write(&mut window.arena),
                 Arg::Write(&mut matrices.arena),
                 Arg::Read(&window.pages),
@@ -431,16 +482,16 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
                 Arg::Read(&window.lengths),
                 Arg::Read(&window.queries),
                 Arg::Read(&window.checkpoints),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::from(layout.weights),
-                Arg::from(layout.snap_scratch),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                Arg::from(0_usize),
+                Arg::from(snap_bytes),
                 Arg::from(0_usize),
                 Arg::from(0_usize),
                 Arg::from(0_usize),
@@ -457,35 +508,35 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
 
         let tail_result = {
             let mut tail_args = [
+                null(),
+                null(),
+                null(),
                 Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
-                Arg::Read(a.weights),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
                 Arg::Write(&mut buffer.unicast),
                 Arg::Write(&mut buffer.multicast),
                 Arg::Write(&mut buffer.peers),
                 Arg::Write(&mut buffer.local),
-                Arg::Write(&mut scratch),
-                Arg::Read(a.weights),
+                Arg::Clobber(&mut scratch),
+                null(),
                 Arg::Write(a.output_out),
                 Arg::Write(a.logits_out),
-                Arg::from(layout.weights),
+                Arg::from(w_bytes),
                 Arg::from(0_usize),
                 Arg::from(region),
                 Arg::from(local),
-                Arg::from(layout.scratch),
+                Arg::from(scr_bytes),
                 Arg::from(rank),
                 Arg::from(ranks),
                 Arg::from(tokens),
@@ -511,7 +562,7 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
     fn launch(&self, a: GatedDeltaMoePackArgs<'_>) -> Result<()> {
         const NAME: &str = "gated_delta_moe_pack";
         let shape = shape_of(NAME, a.ranks)?;
-        let layout = Layout::of(shape)?;
+        let w_bytes = weight_bytes(shape);
         let (heads, columns) = (shape.value_heads, shape.columns);
         let width = STREAMS * HIDDEN;
         let in_rows = channels(shape) + values(shape) + 2 * heads;
@@ -566,17 +617,17 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
             ("gated_scale", a.gated_scale, vec![1], f32),
         ];
         for (name, tensor, shape, dtype) in &checks {
-            expect(NAME, name, tensor, shape, *dtype)?;
+            expect_contiguous(NAME, name, tensor, shape, *dtype)?;
         }
 
-        let mut packed = Tensor::new(&[layout.weights], DType::U8);
+        let mut packed = Tensor::new(&[w_bytes], DType::U8);
         let program = module_of(PACK, shape)?;
         let mut arguments: Vec<Arg<'_>> = checks
             .iter()
             .map(|(_, tensor, _, _)| Arg::Read(tensor))
             .collect();
         arguments.push(Arg::Write(&mut packed));
-        arguments.push(Arg::from(layout.weights));
+        arguments.push(Arg::from(w_bytes));
         compute::launch(&program, Grid::linear(1), &mut arguments)?;
         drop(arguments);
         *a.packed = packed;
@@ -587,4 +638,23 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
 pub(crate) fn register() {
     register::kernel::<GatedDeltaMoe>("", ChainLayer);
     register::kernel::<GatedDeltaMoePack>("", PackLayer);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_formulas_match_cuda_static_assertions() {
+        // Matches `weights.cuh` (`kW.total`) and `common.cuh` (`kL.total`, `kS.total`).
+        let tp4 = DeltaShape::of_ranks(4).expect("TP4 supported");
+        assert_eq!(weight_bytes(tp4), 454_136_064);
+        assert_eq!(scratch_bytes(tp4), 55_754_752);
+        assert_eq!(snap_scratch_bytes(tp4), 16_912_384);
+
+        let tp8 = DeltaShape::of_ranks(8).expect("TP8 supported");
+        assert_eq!(weight_bytes(tp8), 295_641_344);
+        assert_eq!(scratch_bytes(tp8), 55_156_736);
+        assert_eq!(snap_scratch_bytes(tp8), 8_474_624);
+    }
 }
