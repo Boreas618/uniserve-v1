@@ -685,16 +685,6 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* scores,
     }
 }
 
-// Blocks per row from the row width and active row chunk: keeps cluster count <= 128 on GB200
-// while ensuring `nv · 4096 · parts >= stride`.
-inline int plan_parts_for(int64_t stride, int chunk) {
-    if (stride <= 4096) return 1;
-    if (stride <= 20480) return 4;
-    if (stride <= 32768) return chunk <= 8 ? 8 : (chunk <= 32 ? 4 : 2);
-    if (stride <= 65536) return chunk <= 8 ? 16 : (chunk <= 16 ? 8 : 4);
-    return 16;
-}
-
 template<int NV, bool GROUP_ONLY>
 inline cudaError_t launch(cudaStream_t stream, const float* scores, const int* position,
     const uint8_t* live, int tokens, int* chosen, uint32_t* scratch, int64_t stride,
@@ -718,30 +708,26 @@ inline cudaError_t launch(cudaStream_t stream, const float* scores, const int* p
 }
 
 /// The radix selection of rows `row_offset ..< row_offset + chunk` of a step `stride` groups
-/// wide (more than 20480): `plan_parts_for` blocks a row, each `NV` vectors of four groups a
-/// thread, so that `NV · 4096 · parts >= stride`. `scratch` holds `chunk · row_words(parts)`
-/// words; the selectors refuse a width they do not cover.
+/// wide using the caller-planned cluster block count `parts` (2, 4, 8 or 16), picking the smallest
+/// `NV` in `{1, 2, 4}` vectors of four groups per thread so that `NV · 4096 · parts >= stride`.
+/// `scratch` holds `chunk · row_words(parts)` words; invalid `parts` or widths are refused.
 template<bool GROUP_ONLY>
 inline cudaError_t launch_select_range(cudaStream_t stream, const float* scores,
     const int* position, const uint8_t* live, int tokens, int* chosen, uint32_t* scratch,
-    int64_t stride, int row_offset, int chunk) {
-    const int parts = plan_parts_for(stride, chunk);
-    if (stride <= 32768) {
-        if (parts == 8)
-            return launch<1, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch, stride, row_offset, chunk, 8);
-        if (parts == 4)
-            return launch<2, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch, stride, row_offset, chunk, 4);
-        return launch<4, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch, stride, row_offset, chunk, 2);
-    }
-    if (stride <= 65536) {
-        if (parts == 16)
-            return launch<1, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch, stride, row_offset, chunk, 16);
-        if (parts == 8)
-            return launch<2, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch, stride, row_offset, chunk, 8);
-        return launch<4, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch, stride, row_offset, chunk, 4);
-    }
-    if (!GROUP_ONLY && stride <= int64_t(4) * kBins * parts)
-        return launch<4, false>(stream, scores, position, live, tokens, chosen, scratch, stride, row_offset, chunk, parts);
+    int64_t stride, int row_offset, int chunk, int parts) {
+    if (parts != 2 && parts != 4 && parts != 8 && parts != 16) return cudaErrorInvalidValue;
+    const int64_t capacity_1 = int64_t(1) * kBins * parts;
+    const int64_t capacity_2 = int64_t(2) * kBins * parts;
+    const int64_t capacity_4 = int64_t(4) * kBins * parts;
+    if (stride <= capacity_1)
+        return launch<1, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch,
+            stride, row_offset, chunk, parts);
+    if (stride <= capacity_2)
+        return launch<2, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch,
+            stride, row_offset, chunk, parts);
+    if (stride <= capacity_4)
+        return launch<4, GROUP_ONLY>(stream, scores, position, live, tokens, chosen, scratch,
+            stride, row_offset, chunk, parts);
     return cudaErrorInvalidValue;
 }
 

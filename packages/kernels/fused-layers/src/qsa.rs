@@ -10,15 +10,15 @@
 //! runtime's [`Gemm`] between the stages, and the cache write through the runtime's [`KvWrite`]:
 //!
 //! ```text
-//! HYPER_NORM [gemm HYPER_LOW gemm HYPER_MIX]           the attention block's hyper-connection
+//! HYPER_NORM [HYPER_LOW HYPER_MIX]                     the attention block's hyper-connection
 //! PROJECT | gemm   PREPARE   kv_write   ATTEND          the attention block
-//! OUTPUT | gemm REDUCE                                  its output projection, all-reduced
-//! HYPER_NORM [gemm HYPER_LOW gemm HYPER_MIX]           the MoE block's hyper-connection
-//! [gemm] EXPERTS [gemm] COMBINE                         the MoE block, all-reduced
+//! OUTPUT                                                its output projection, all-reduced
+//! HYPER_NORM [HYPER_LOW HYPER_MIX]                     the MoE block's hyper-connection
+//! [gemm] EXPERTS COMBINE                                the MoE block, all-reduced
 //! ```
 //!
 //! Both all-reduces run inside the module's kernels, as FlashInfer's one-shot Lamport exchange,
-//! through the operator's own symmetric buffer ([`BUFFER`]): three rotating buffers of a step's
+//! through the operator's own symmetric buffer (`BUFFER`): three rotating buffers of a step's
 //! largest exchange filled with the sentinel `0x8000_0000`, and the protocol's state words in the
 //! buffer's local memory, whose zeros are the protocol's initial state.
 
@@ -35,6 +35,8 @@ use layers::ops::{
     SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS, SparseLayer, SparseLayerArgs,
     SparseLayerAttention, SparseLayerAttentionArgs, SparseShape, VALUES,
 };
+
+use crate::{expect_contiguous, require_sm10x};
 
 /// The module: its build module, its translation units and every file they include.
 const SOURCE: Source = Source::Cuda {
@@ -70,7 +72,7 @@ const SOURCE: Source = Source::Cuda {
 /// The operator's symmetric buffer: its name, three Lamport buffers of the largest exchange (256
 /// rows of every rank's 2560 BF16 features: 5 MiB each at four ranks, 10 MiB at eight), and the
 /// 16 state words of the protocol.
-pub const BUFFER: &str = "fused-layers/qsa";
+const BUFFER: &str = "fused-layers/qsa";
 const STATE_BYTES: usize = 64;
 
 /// The bytes of the three Lamport buffers of an axis of `ranks` ranks.
@@ -126,8 +128,24 @@ const HISTOGRAM_COLUMNS: usize = 20480;
 const RADIX_WIDE_COLUMNS: usize = 65_536;
 const RADIX_COLUMNS: usize = 262_144;
 
-/// Cluster block count for the radix selector (`radix::plan_parts_for` in `select.cuh`).
-fn radix_parts(columns: usize, chunk: usize) -> usize {
+/// Top-k selection algorithms (`hlse_sparse_layer_select_mode`, `sparse_layer.h`).
+const SELECT_HISTOGRAM: usize = 1;
+const SELECT_RADIX: usize = 2;
+const SELECT_PARTITION: usize = 3;
+
+/// Split-K factor for multi-row hyper-connection down projection (`Stage::HyperLow`).
+const fn hc_k_splits(rows: usize) -> usize {
+    if rows <= 16 {
+        10
+    } else if rows > 64 && rows <= 128 {
+        20
+    } else {
+        16
+    }
+}
+
+/// Cluster block count for the radix selector (sole planner; CUDA validates and dispatches on it).
+const fn radix_parts(columns: usize, chunk: usize) -> usize {
     if columns <= 16_384 {
         4
     } else if columns <= 32_768 {
@@ -151,7 +169,7 @@ fn radix_parts(columns: usize, chunk: usize) -> usize {
     }
 }
 
-/// The module's stages (`hlse_sparse_layer_stage`, `sparse_layer.h`).
+/// The module's stages (`hlse_sparse_layer_stage`, `sparse_layer.h`), contiguous `1..=14`.
 #[derive(Clone, Copy)]
 enum Stage {
     PackFirst = 1,
@@ -159,15 +177,15 @@ enum Stage {
     PackDense = 3,
     PackStreamGates = 4,
     PackScales = 5,
-    HyperNorm = 10,
-    HyperLow = 11,
-    HyperMix = 12,
-    Project = 13,
-    Prepare = 14,
-    Attend = 15,
-    Output = 16,
-    Experts = 18,
-    Combine = 19,
+    HyperNorm = 6,
+    HyperLow = 7,
+    HyperMix = 8,
+    Project = 9,
+    Prepare = 10,
+    Attend = 11,
+    Output = 12,
+    Experts = 13,
+    Combine = 14,
 }
 
 /// The fields of `hlse_sparse_layer_call` in declaration order (`sparse_layer.h`); a launch
@@ -191,6 +209,7 @@ enum Field {
     HcLow,
     HcInjection,
     HcMixed,
+    HcKSplits,
     BlockInput,
     Projected,
     QkvTiles,
@@ -234,6 +253,10 @@ enum Field {
     TopWidth,
     Chosen,
     SelectScratch,
+    SelectMode,
+    ShardAttend,
+    RadixParts,
+    AttentionSplits,
     KvKeys,
     KvValues,
     KeyScales,
@@ -257,6 +280,7 @@ enum Field {
     Rank,
     Ranks,
     GateTiles,
+    FuseRouter,
     Logits,
     Counts,
     Active,
@@ -277,7 +301,6 @@ enum Field {
     ExpertPartials,
     Routed,
     SharedDown,
-    SharedProduct,
     Combined,
     PackSource,
     PackScales,
@@ -285,6 +308,7 @@ enum Field {
     PackOutputScales,
     PackTiles,
     PackStream,
+    PackScratch,
     PackInputScale,
     PackIntermediateScale,
     PackRows,
@@ -360,35 +384,6 @@ fn product(input: &Tensor, weight: &Tensor, dtype: DType) -> Result<Tensor> {
     let mut out = Tensor::temporary(&[input.len(), weight.len()], dtype);
     call::<Gemm>(GemmArgs::nxk(input, weight, &mut out))?;
     Ok(out)
-}
-
-/// A contiguous tensor of `shape` and `dtype`, or the refusal naming it.
-fn expect(
-    operator: &str,
-    name: &str,
-    tensor: &Tensor,
-    shape: &[usize],
-    dtype: DType,
-) -> Result<()> {
-    let contiguous = {
-        let mut stride = 1;
-        let mut strides = vec![0; shape.len()];
-        for (axis, extent) in shape.iter().enumerate().rev() {
-            strides[axis] = stride;
-            stride *= extent;
-        }
-        strides
-    };
-    if tensor.shape() != shape || tensor.dtype() != dtype || tensor.strides() != contiguous {
-        return Err(Error::new(format!(
-            "{operator}: the {name} are {:?} {:?} at strides {:?}, contiguous {shape:?} {dtype:?} \
-             expected",
-            tensor.shape(),
-            tensor.dtype(),
-            tensor.strides()
-        )));
-    }
-    Ok(())
 }
 
 /// The elements between two blocks of a field of an appended context, each block's entries
@@ -479,13 +474,7 @@ fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper
     // Run split-K `tcgen05` PDL `hc_down` + `hc_low_reduce` directly in the module for all
     // multi-row steps (`5..=256`), overlapping weight preload with `combine_norm_vector_kernel`
     // and eliminating all non-PDL cuBLASLt GEMM barriers.
-    let k_splits = if at.rows <= 16 {
-        10
-    } else if at.rows > 64 && at.rows <= 128 {
-        20
-    } else {
-        16
-    };
+    let k_splits = hc_k_splits(at.rows);
     let mut partial = Tensor::temporary(&[at.rows, k_splits * 336], DType::F32);
     Launch::new(Stage::HyperLow)
         .step(at.rows, at.tokens, at.multiprocessors)
@@ -494,6 +483,7 @@ fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper
         .write(Field::HcProduct, &mut partial)
         .write(Field::HcLow, &mut out.low)
         .write(Field::HcInjection, &mut out.injection)
+        .integer(Field::HcKSplits, k_splits)
         .run(module)?;
     drop(partial);
     Launch::new(Stage::HyperMix)
@@ -510,9 +500,9 @@ fn rows_of(tokens: usize) -> usize {
     tokens.max(FOUR)
 }
 
-/// The splits of a token's selection the attention runs in parallel (the module's rule,
-/// `attention_splits` in `sparse_layer.cu`): 33 for four rows, 8 up to 64 rows, and 4 beyond.
-fn splits_of(rows: usize) -> usize {
+/// The splits of a token's selection the attention runs in parallel (sole planner; CUDA validates
+/// and dispatches on `Field::AttentionSplits`): 33 for four rows, 8 up to 64 rows, and 4 beyond.
+const fn splits_of(rows: usize) -> usize {
     match rows {
         0..=4 => 33,
         5..=64 => 8,
@@ -521,7 +511,7 @@ fn splits_of(rows: usize) -> usize {
 }
 
 /// The shared inputs of the attention and hyper-connection stages of [`SparseLayer`] and
-/// [`SparseAttention`].
+/// [`SparseLayerAttention`].
 struct AttentionInputs<'a> {
     operator: &'static str,
     hidden: &'a Tensor,
@@ -563,7 +553,7 @@ struct AttentionInputs<'a> {
 }
 
 /// The state left by the attention and hyper-connection stages, consumed either directly by
-/// [`NativeSparseAttention`] or by [`NativeSparseLayer`]'s routed experts.
+/// `NativeSparseLayerAttention` or by `NativeSparseLayer`'s routed experts.
 struct AttentionDone {
     moe: Hyper,
     at: Extents,
@@ -574,7 +564,7 @@ struct AttentionDone {
 }
 
 /// Runs the attention hyper-connection, indexed sparse attention, output projection + all-reduce,
-/// and MoE hyper-connection shared by [`NativeSparseLayer`] and [`NativeSparseAttention`].
+/// and MoE hyper-connection shared by `NativeSparseLayer` and `NativeSparseLayerAttention`.
 #[expect(
     clippy::too_many_lines,
     reason = "the attention and hyper-connection stages of one step in their order"
@@ -582,13 +572,7 @@ struct AttentionDone {
 fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let name = a.operator;
 
-    let properties = compute::properties()?;
-    if properties.capability.0 != 10 {
-        return Err(Error::new(format!(
-            "{name}: the module is compiled for compute capability 10.0 (sm_100a), not {:?}",
-            properties.capability
-        )));
-    }
+    let properties = require_sm10x(name)?;
     let axis = Axis::of(a.axis as u32)
         .ok_or_else(|| Error::new(format!("{name}: unknown axis {}", a.axis)))?;
     let no_buffers = || {
@@ -636,7 +620,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     }
     let rows = rows_of(tokens);
     let width = SPARSE_STREAMS * SPARSE_HIDDEN;
-    expect(name, "streams", a.hidden, &[tokens, width], DType::Bf16)?;
+    expect_contiguous(name, "streams", a.hidden, &[tokens, width], DType::Bf16)?;
     let has_pending = a.block_output.is_bound();
     if has_pending != a.logits.is_bound() {
         return Err(Error::new(format!(
@@ -645,7 +629,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         )));
     }
     if has_pending {
-        expect(
+        expect_contiguous(
             name,
             "block output",
             a.block_output,
@@ -674,13 +658,13 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         ("leading tokens", a.leading, DType::I32),
         ("trailing tokens", a.trailing, DType::I32),
     ] {
-        expect(name, col_name, column, &[tokens], dtype)?;
+        expect_contiguous(name, col_name, column, &[tokens], dtype)?;
     }
     if a.slots.is_bound() {
-        expect(name, "slots", a.slots, &[tokens], DType::I64)?;
+        expect_contiguous(name, "slots", a.slots, &[tokens], DType::I64)?;
     }
     if a.ring_override.is_bound() {
-        expect(
+        expect_contiguous(
             name,
             "ring override",
             a.ring_override,
@@ -688,7 +672,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
             DType::U32,
         )?;
     }
-    expect(name, "inverse frequencies", a.inv_freq, &[32], DType::F32)?;
+    expect_contiguous(name, "inverse frequencies", a.inv_freq, &[32], DType::F32)?;
     let lanes = a.axes.max(1).next_power_of_two();
     if a.capacity == 0 || a.capacity > 8 || a.capacity * lanes > 32 || a.axes == 0 {
         return Err(Error::new(format!(
@@ -893,20 +877,25 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let keys = context::pages(a.kv_present, a.layer, KEYS)?;
     let values = context::pages(a.kv_present, a.layer, VALUES)?;
     let mut scores = Tensor::temporary(&[rows, columns], DType::F32);
-    // The module's rule for sharding the selection's rows over the axis's ranks (`attend` in
-    // `sparse_layer.cu`).
+    // Plan sharding, selection mode, radix parts, and attention splits once here and pass them
+    // explicitly to CUDA (`sparse_layer.cu` validates and dispatches without recomputing rules).
     let ranks = shape.ranks;
     let shard_attend = ((rows >= 8 * ranks && rows.is_multiple_of(4 * ranks))
         || (rows >= 2 * ranks && rows.is_multiple_of(ranks) && columns > HISTOGRAM_COLUMNS))
-        && columns <= RADIX_WIDE_COLUMNS;
-    let select_chunk = if shard_attend { rows / ranks } else { rows };
-    let radix = (columns > HISTOGRAM_COLUMNS
         && columns <= RADIX_WIDE_COLUMNS
-        && (shard_attend || rows <= 64))
-        || (rows <= FOUR && columns > HISTOGRAM_COLUMNS && columns <= RADIX_COLUMNS);
-    let partition = columns > HISTOGRAM_COLUMNS && !radix;
+        && at.multiprocessors >= rows / ranks;
+    let select_chunk = if shard_attend { rows / ranks } else { rows };
+    let select_mode = if columns <= HISTOGRAM_COLUMNS {
+        SELECT_HISTOGRAM
+    } else if (columns <= RADIX_WIDE_COLUMNS && (shard_attend || rows <= 64))
+        || (rows <= FOUR && columns <= RADIX_COLUMNS)
+    {
+        SELECT_RADIX
+    } else {
+        SELECT_PARTITION
+    };
     let top_width = columns.div_ceil(4096) * 512;
-    let (mut top_scores, mut top_indices) = match partition {
+    let (mut top_scores, mut top_indices) = match select_mode == SELECT_PARTITION {
         true => (
             Tensor::temporary(&[2, rows, top_width], DType::F32),
             Tensor::temporary(&[2, rows, top_width], DType::I32),
@@ -915,11 +904,12 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     };
     // The radix selector's exchange (`radix::row_words` in `select.cuh`): for each of a token's
     // `parts` blocks, two 4096-bin histograms (its passes alternate between them) and two counts.
-    let mut select_scratch = match radix {
-        true => {
-            let parts = radix_parts(columns, select_chunk);
-            Tensor::temporary(&[select_chunk * parts * (2 * 4096 + 2)], DType::U32)
-        }
+    let parts = match select_mode == SELECT_RADIX {
+        true => radix_parts(columns, select_chunk),
+        false => 0,
+    };
+    let mut select_scratch = match select_mode == SELECT_RADIX {
+        true => Tensor::temporary(&[select_chunk * parts * (2 * 4096 + 2)], DType::U32),
         false => Tensor::unbound(),
     };
     let mut chosen = Tensor::temporary(&[rows, SELECTION], DType::I32);
@@ -950,6 +940,10 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         .integer(Field::TopWidth, top_width)
         .write(Field::Chosen, &mut chosen)
         .bound_mut(Field::SelectScratch, &mut select_scratch)
+        .integer(Field::SelectMode, select_mode)
+        .integer(Field::ShardAttend, usize::from(shard_attend))
+        .integer(Field::RadixParts, parts)
+        .integer(Field::AttentionSplits, splits)
         .read(Field::KvKeys, &keys.blocks)
         .read(Field::KvValues, &values.blocks)
         .bound(Field::KeyScales, &keys.scales)
@@ -1061,7 +1055,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
 }
 
 /// The sparse layer's kernel.
-pub struct NativeSparseLayer;
+struct NativeSparseLayer;
 
 impl Kernel<SparseLayer> for NativeSparseLayer {
     #[expect(
@@ -1131,9 +1125,10 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         // Routing, the routed experts and the combine with the shared expert, all-reduced.
         let routes = rows * TOP;
         let groups = routes.min(EXPERTS);
-        let mut router = match rows {
-            FOUR | 32 => Tensor::temporary(&[rows, shape.gate_rows()], DType::F32),
-            _ => product(&moe.mixed, a.gate, DType::F32)?,
+        let fuse_router = matches!(rows, FOUR | 32);
+        let mut router = match fuse_router {
+            true => Tensor::temporary(&[rows, shape.gate_rows()], DType::F32),
+            false => product(&moe.mixed, a.gate, DType::F32)?,
         };
         let mut counts = Tensor::temporary(&[EXPERTS + 1], DType::I32);
         let mut active = Tensor::temporary(&[EXPERTS], DType::I32);
@@ -1157,6 +1152,7 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             .step(rows, tokens, at.multiprocessors)
             .read(Field::BlockInput, &moe.mixed)
             .read(Field::GateTiles, a.gate_tiles)
+            .integer(Field::FuseRouter, usize::from(fuse_router))
             .write(Field::Logits, &mut router)
             .write(Field::Counts, &mut counts)
             .write(Field::Active, &mut active)
@@ -1182,13 +1178,11 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
 
         // Fuse `shared_down` directly into `Stage::Combine` for all step sizes (`rows <= 256`),
         // avoiding the separate non-PDL `shared_down` GEMM and `[rows, 2560]` F32 buffer.
-        let shared = Tensor::unbound();
         let mut combined = Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16);
         Launch::new(Stage::Combine)
             .step(rows, tokens, at.multiprocessors)
             .read(Field::SharedMid, &shared_mid)
             .read(Field::SharedDown, a.shared_down)
-            .bound(Field::SharedProduct, &shared)
             .read(Field::Routed, &routed)
             .read(Field::RouteWeights, &route_weights)
             .read(Field::RouteScales, &route_scales)
@@ -1212,7 +1206,7 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
 }
 
 /// The attention and hyper-connection stages of [`SparseLayer`] without its NVFP4 routed experts.
-pub struct NativeSparseLayerAttention;
+struct NativeSparseLayerAttention;
 
 impl Kernel<SparseLayerAttention> for NativeSparseLayerAttention {
     fn launch(&self, a: SparseLayerAttentionArgs<'_>) -> Result<()> {
@@ -1263,7 +1257,7 @@ impl Kernel<SparseLayerAttention> for NativeSparseLayerAttention {
 }
 
 /// The four-row tiles of a dense weight.
-pub struct NativePackDenseTiles;
+struct NativePackDenseTiles;
 
 impl Kernel<PackDenseTiles> for NativePackDenseTiles {
     fn launch(&self, a: PackDenseTilesArgs<'_>) -> Result<()> {
@@ -1273,7 +1267,7 @@ impl Kernel<PackDenseTiles> for NativePackDenseTiles {
                 a.weight.shape()
             )));
         };
-        expect(
+        expect_contiguous(
             "pack_dense_tiles",
             "weight",
             a.weight,
@@ -1300,12 +1294,12 @@ impl Kernel<PackDenseTiles> for NativePackDenseTiles {
 }
 
 /// The four-row tiles of a hyper-connection's up projection.
-pub struct NativePackStreamGates;
+struct NativePackStreamGates;
 
 impl Kernel<PackStreamGates> for NativePackStreamGates {
     fn launch(&self, a: PackStreamGatesArgs<'_>) -> Result<()> {
         let shape = [SPARSE_STREAMS * SPARSE_HIDDEN, SPARSE_GATE_RANK];
-        expect(
+        expect_contiguous(
             "pack_stream_gates",
             "up projection",
             a.up,
@@ -1324,7 +1318,7 @@ impl Kernel<PackStreamGates> for NativePackStreamGates {
 }
 
 /// The routed experts' tiles and scales.
-pub struct NativePackExperts;
+struct NativePackExperts;
 
 impl Kernel<PackExperts> for NativePackExperts {
     fn launch(&self, a: PackExpertsArgs<'_>) -> Result<()> {
@@ -1336,14 +1330,14 @@ impl Kernel<PackExperts> for NativePackExperts {
         // steps. The repacks keep that padding zero.
         let padded = 64 * segments;
         let first_rows = 2 * padded;
-        expect(
+        expect_contiguous(
             NAME,
             "first products",
             a.first,
             &[EXPERTS, first_rows, SPARSE_HIDDEN / 2],
             DType::U8,
         )?;
-        expect(
+        expect_contiguous(
             NAME,
             "first scales",
             a.first_scales,
@@ -1354,36 +1348,36 @@ impl Kernel<PackExperts> for NativePackExperts {
             ],
             DType::Fp8,
         )?;
-        expect(
+        expect_contiguous(
             NAME,
             "second products",
             a.second,
             &[EXPERTS, SPARSE_HIDDEN, padded / 2],
             DType::U8,
         )?;
-        expect(
+        expect_contiguous(
             NAME,
             "second scales",
             a.second_scales,
             &[EXPERTS, SPARSE_HIDDEN, padded / 16],
             DType::Fp8,
         )?;
-        expect(
+        expect_contiguous(
             NAME,
             "first weight scales",
             a.first_global,
             &[2, EXPERTS],
             DType::F32,
         )?;
-        expect(
+        expect_contiguous(
             NAME,
             "second weight scales",
             a.second_global,
             &[EXPERTS],
             DType::F32,
         )?;
-        expect(NAME, "input scale", a.input_scale, &[1], DType::F32)?;
-        expect(
+        expect_contiguous(NAME, "input scale", a.input_scale, &[1], DType::F32)?;
+        expect_contiguous(
             NAME,
             "intermediate scale",
             a.intermediate_scale,
@@ -1392,10 +1386,16 @@ impl Kernel<PackExperts> for NativePackExperts {
         )?;
         let module = module_of(shape)?;
 
+        // Dedicated temporary scratch for repacked FP4 values + swizzled scales in both
+        // `PackSecond` and `PackFirst` so neither stage aliases the output `first_stream`.
+        let first_scratch =
+            EXPERTS * (2 * shape.columns * SPARSE_HIDDEN / 2 + first_rows * SPARSE_HIDDEN / 16);
+        let second_scratch = EXPERTS * (SPARSE_HIDDEN * padded / 2 + SPARSE_HIDDEN * padded / 16);
+        let mut pack_scratch = Tensor::temporary(&[first_scratch.max(second_scratch)], DType::U8);
+
         // The first products' tiles (`[512, segments, 10, 18432]`) and their streaming layout
-        // (`[512, segments, 184320]`), whose storage also holds both repacks before it is
-        // written; the second products' tiles, `[512, 20, 128 · padded · 9 / 16]` (128 rows of
-        // `padded` FP4 values and their E4M3 scales).
+        // (`[512, segments, 184320]`); the second products' tiles, `[512, 20, 128 · padded · 9 / 16]`
+        // (128 rows of `padded` FP4 values and their E4M3 scales).
         let mut first_tiles = Tensor::new(&[EXPERTS * segments * 10 * 18432], DType::U8);
         let mut first_stream = Tensor::new(&[EXPERTS * segments * 184_320], DType::U8);
         let mut second_tiles = Tensor::new(&[EXPERTS * 20 * (128 * padded * 9 / 16)], DType::U8);
@@ -1403,14 +1403,16 @@ impl Kernel<PackExperts> for NativePackExperts {
             .read(Field::PackSource, a.second)
             .read(Field::PackScales, a.second_scales)
             .write(Field::PackTiles, &mut second_tiles)
-            .write(Field::PackStream, &mut first_stream)
+            .write(Field::PackScratch, &mut pack_scratch)
             .run(&module)?;
         Launch::new(Stage::PackFirst)
             .read(Field::PackSource, a.first)
             .read(Field::PackScales, a.first_scales)
             .write(Field::PackTiles, &mut first_tiles)
             .write(Field::PackStream, &mut first_stream)
+            .write(Field::PackScratch, &mut pack_scratch)
             .run(&module)?;
+        drop(pack_scratch);
 
         let mut first_out = Tensor::new(&[EXPERTS + 2], DType::F32);
         let mut second_out = Tensor::new(&[EXPERTS], DType::F32);
@@ -1438,4 +1440,261 @@ pub(crate) fn register() {
     register::kernel::<PackDenseTiles>("", NativePackDenseTiles);
     register::kernel::<PackStreamGates>("", NativePackStreamGates);
     register::kernel::<PackExperts>("", NativePackExperts);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use hlse::abi::{self, Argument};
+    use hlse::base::test_objects::{self, Dispatcher};
+    use hlse::interface::{Interface, output};
+    use hlse::objects::{Device, Module, Tensor as TensorApi};
+
+    use super::*;
+
+    type RecordedLaunches = Arc<Mutex<Vec<([u64; 3], Vec<Argument>)>>>;
+
+    struct MockPackCompute {
+        next_handle: u32,
+        tensors: BTreeMap<u32, (Vec<u64>, DType)>,
+        launches: RecordedLaunches,
+    }
+
+    impl MockPackCompute {
+        fn new() -> (Self, RecordedLaunches) {
+            let launches = Arc::new(Mutex::new(Vec::new()));
+            let dispatcher = Self {
+                next_handle: 1,
+                tensors: BTreeMap::new(),
+                launches: Arc::clone(&launches),
+            };
+            (dispatcher, launches)
+        }
+
+        fn insert(&mut self, shape: Vec<u64>, dtype: DType) -> u32 {
+            let id = self.next_handle;
+            self.next_handle += 1;
+            self.tensors.insert(id, (shape, dtype));
+            id
+        }
+
+        fn strides_of(shape: &[u64]) -> Vec<u64> {
+            let mut strides = vec![0; shape.len()];
+            let mut stride = 1_u64;
+            for (axis, &extent) in shape.iter().enumerate().rev() {
+                strides[axis] = stride;
+                stride *= extent;
+            }
+            strides
+        }
+    }
+
+    impl Dispatcher for MockPackCompute {
+        fn call(
+            &mut self,
+            handle: u32,
+            interface: &str,
+            method: u32,
+            input: &[u8],
+        ) -> Result<Vec<u8>> {
+            let idx = method as usize;
+            match interface {
+                "Tensor" => match <dyn TensorApi as Interface>::METHODS.get(idx).copied() {
+                    Some("shape") => output(&self.tensors[&handle].0),
+                    Some("strides") => output(&Self::strides_of(&self.tensors[&handle].0)),
+                    Some("dtype") => output(&abi::dtype_code(self.tensors[&handle].1)),
+                    Some("release") => output(&()),
+                    other => Err(Error::new(format!("unexpected Tensor method {other:?}"))),
+                },
+                "Device" => match <dyn Device as Interface>::METHODS.get(idx).copied() {
+                    Some("tensor_new" | "tensor_temporary") => {
+                        let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;
+                        let dtype = abi::dtype_of(dtype_code)
+                            .ok_or_else(|| Error::new("invalid dtype code"))?;
+                        let id = self.insert(shape, dtype);
+                        output(&id)
+                    }
+                    Some("compile_module") => output(&100_u32),
+                    other => Err(Error::new(format!("unexpected Device method {other:?}"))),
+                },
+                "Module" => match <dyn Module as Interface>::METHODS.get(idx).copied() {
+                    Some("launch") => {
+                        let (grid, args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
+                        self.launches
+                            .lock()
+                            .map_err(|_| Error::new("mock launch log poisoned"))?
+                            .push((grid, args));
+                        output(&())
+                    }
+                    other => Err(Error::new(format!("unexpected Module method {other:?}"))),
+                },
+                other => Err(Error::new(format!("unexpected interface {other}"))),
+            }
+        }
+
+        fn startup(&mut self, interface: &str) -> Result<u32> {
+            match interface {
+                "Device" => Ok(u32::MAX),
+                other => Err(Error::new(format!("unexpected startup service {other}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn stage_enum_is_contiguous_and_field_count_matches_header() {
+        let stages = [
+            Stage::PackFirst,
+            Stage::PackSecond,
+            Stage::PackDense,
+            Stage::PackStreamGates,
+            Stage::PackScales,
+            Stage::HyperNorm,
+            Stage::HyperLow,
+            Stage::HyperMix,
+            Stage::Project,
+            Stage::Prepare,
+            Stage::Attend,
+            Stage::Output,
+            Stage::Experts,
+            Stage::Combine,
+        ];
+        for (index, stage) in stages.iter().enumerate() {
+            assert_eq!(*stage as usize, index + 1);
+        }
+        assert_eq!(FIELDS, 122);
+    }
+
+    #[test]
+    fn planners_return_supported_bounds() {
+        assert_eq!(hc_k_splits(8), 10);
+        assert_eq!(hc_k_splits(16), 10);
+        assert_eq!(hc_k_splits(32), 16);
+        assert_eq!(hc_k_splits(64), 16);
+        assert_eq!(hc_k_splits(96), 20);
+        assert_eq!(hc_k_splits(128), 20);
+        assert_eq!(hc_k_splits(256), 16);
+
+        assert_eq!(splits_of(4), 33);
+        assert_eq!(splits_of(64), 8);
+        assert_eq!(splits_of(128), 4);
+
+        for &(columns, chunk) in &[
+            (24_576, 4),
+            (32_768, 32),
+            (32_768, 64),
+            (65_536, 8),
+            (65_536, 16),
+            (65_536, 32),
+            (262_144, 4),
+        ] {
+            let parts = radix_parts(columns, chunk);
+            assert!(matches!(parts, 2 | 4 | 8 | 16));
+            assert!(columns <= 4 * 4096 * parts);
+        }
+    }
+
+    #[test]
+    fn pack_experts_uses_dedicated_scratch_and_never_aliases_first_stream() -> Result<()> {
+        let (dispatcher, launches) = MockPackCompute::new();
+        let (_, handles) = test_objects::scope(Box::new(dispatcher), || -> Result<_> {
+            let shape = SparseShape::of_ranks(4)
+                .ok_or_else(|| Error::new("TP4 sparse shape unavailable"))?;
+            let segments = expert_segments(shape);
+            let padded = 64 * segments;
+            let first_rows = 2 * padded;
+            let first = Tensor::new(&[EXPERTS, first_rows, SPARSE_HIDDEN / 2], DType::U8);
+            let first_scales = Tensor::new(
+                &[
+                    EXPERTS,
+                    first_rows,
+                    (SPARSE_HIDDEN / 16).next_multiple_of(4),
+                ],
+                DType::Fp8,
+            );
+            let second = Tensor::new(&[EXPERTS, SPARSE_HIDDEN, padded / 2], DType::U8);
+            let second_scales = Tensor::new(&[EXPERTS, SPARSE_HIDDEN, padded / 16], DType::Fp8);
+            let first_global = Tensor::new(&[2, EXPERTS], DType::F32);
+            let second_global = Tensor::new(&[EXPERTS], DType::F32);
+            let input_scale = Tensor::new(&[1], DType::F32);
+            let intermediate_scale = Tensor::new(&[1], DType::F32);
+            let mut first_tiles = Tensor::unbound();
+            let mut first_stream = Tensor::unbound();
+            let mut second_tiles = Tensor::unbound();
+            let mut first_out_scales = Tensor::unbound();
+            let mut second_out_scales = Tensor::unbound();
+
+            NativePackExperts.launch(PackExpertsArgs {
+                first: &first,
+                first_scales: &first_scales,
+                second: &second,
+                second_scales: &second_scales,
+                first_global: &first_global,
+                second_global: &second_global,
+                input_scale: &input_scale,
+                intermediate_scale: &intermediate_scale,
+                ranks: 4,
+                first_tiles: &mut first_tiles,
+                first_stream: &mut first_stream,
+                second_tiles: &mut second_tiles,
+                first_out_scales: &mut first_out_scales,
+                second_out_scales: &mut second_out_scales,
+            })?;
+            Ok((
+                first_tiles.handle(),
+                first_stream.handle(),
+                second_tiles.handle(),
+            ))
+        });
+
+        let (first_tiles, first_stream, second_tiles) = handles?;
+        let recorded = launches
+            .lock()
+            .map_err(|_| Error::new("mock launch log poisoned"))?;
+        assert_eq!(recorded.len(), 3);
+
+        // Launch 0 (PackSecond): writes second_tiles and dedicated pack_scratch; never touches
+        // first_stream (`Field::PackStream` is null 0).
+        let pack_second = &recorded[0].1;
+        assert_eq!(
+            pack_second[Field::Stage as usize],
+            Argument::Integer(Stage::PackSecond as i128)
+        );
+        assert_eq!(
+            pack_second[Field::PackTiles as usize],
+            Argument::Write(second_tiles)
+        );
+        assert_eq!(
+            pack_second[Field::PackStream as usize],
+            Argument::Integer(0)
+        );
+        let Argument::Write(scratch_handle) = pack_second[Field::PackScratch as usize] else {
+            return Err(Error::new("expected Write(pack_scratch) in PackSecond"));
+        };
+        assert_ne!(scratch_handle, first_stream);
+        assert_ne!(scratch_handle, first_tiles);
+        assert_ne!(scratch_handle, second_tiles);
+
+        // Launch 1 (PackFirst): uses the same dedicated pack_scratch and writes final output to
+        // first_stream without aliasing.
+        let pack_first = &recorded[1].1;
+        assert_eq!(
+            pack_first[Field::Stage as usize],
+            Argument::Integer(Stage::PackFirst as i128)
+        );
+        assert_eq!(
+            pack_first[Field::PackTiles as usize],
+            Argument::Write(first_tiles)
+        );
+        assert_eq!(
+            pack_first[Field::PackStream as usize],
+            Argument::Write(first_stream)
+        );
+        assert_eq!(
+            pack_first[Field::PackScratch as usize],
+            Argument::Write(scratch_handle)
+        );
+        Ok(())
+    }
 }

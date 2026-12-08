@@ -9,7 +9,7 @@
 //
 //   HYPER_NORM [HYPER_LOW, HYPER_MIX]          attention's hyper-connection
 //   [PROJECT] PREPARE (cache write) ATTEND     the attention block
-//   OUTPUT | REDUCE                            its output projection, all-reduced
+//   OUTPUT                                     its output projection, all-reduced
 //   HYPER_NORM [HYPER_LOW, HYPER_MIX]          the MoE block's hyper-connection
 //   EXPERTS COMBINE                            the MoE block, all-reduced
 //
@@ -32,10 +32,11 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
-#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+
+#include <hlse_device.h>
 
 #include "fp4.h"
 #include "sparse_layer.h"
@@ -59,11 +60,8 @@ namespace {
 using namespace qsa;
 using Call = hlse_sparse_layer_call;
 
-/// Selection widths the histogram and radix selectors serve: `HISTOGRAM_COLUMNS` for short
-/// contexts (<= 82K tokens), `RADIX_WIDE_COLUMNS` for long contexts up to 262K tokens (sharded
-/// across the `RANKS` ranks for `rows >= 8 · RANKS`, unsharded cluster radix for `rows <= 64`), and
-/// `RADIX_COLUMNS` for four-token steps up to 1M tokens.
-constexpr int64_t HISTOGRAM_COLUMNS = 20480, RADIX_WIDE_COLUMNS = 65536, RADIX_COLUMNS = 262144;
+/// Maximum column width served by the single-CTA histogram selector (`HLSE_SPARSE_SELECT_HISTOGRAM`).
+constexpr int64_t HISTOGRAM_COLUMNS = 20480;
 
 int refuse(Call* call, const char* format, ...) {
     va_list arguments;
@@ -126,8 +124,8 @@ struct Attributes {
 /// (`attributes_on_device`), and a forward stage launched after it sets and reads none
 /// (`chain.cu`'s `set_attributes` holds the same rule).
 cudaError_t set_attributes() {
-    constexpr int HC_DOWN_32 = int(sizeof(o_proj_fused::Shared<64, 32, 3>));
-    constexpr int HC_DOWN_64 = int(sizeof(o_proj_fused::Shared<64, 64, 3>));
+    constexpr int HC_DOWN_32 = int(sizeof(Bf16TmaShared<64, 32, 3>));
+    constexpr int HC_DOWN_64 = int(sizeof(Bf16TmaShared<64, 64, 3>));
     const Attributes kernels[] = {
         // The hyper-connection's split-K down products and its up mix (`hyper`).
         {(const void*)hc_down_tcgen05_splitk_kernel<32, 3, 16>, HC_DOWN_32, false},
@@ -149,13 +147,13 @@ cudaError_t set_attributes() {
         {(const void*)radix::select_kernel<4, true>, 0, true},
         // The output projection's all-reduced products (`collective`).
         {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<128, 64, 3>,
-            int(sizeof(o_proj_fused::Shared<128, 64, 3>)), false},
+            int(sizeof(Bf16TmaShared<128, 64, 3>)), false},
         {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 16, 3>,
-            int(sizeof(o_proj_fused::Shared<64, 16, 3>)), false},
+            int(sizeof(Bf16TmaShared<64, 16, 3>)), false},
         {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 32, 3>,
-            int(sizeof(o_proj_fused::Shared<64, 32, 3>)), false},
+            int(sizeof(Bf16TmaShared<64, 32, 3>)), false},
         {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 64, 3>,
-            int(sizeof(o_proj_fused::Shared<64, 64, 3>)), false},
+            int(sizeof(Bf16TmaShared<64, 64, 3>)), false},
     };
     for (const Attributes& attributes : kernels) {
         cudaFuncAttributes now{};
@@ -186,13 +184,12 @@ cudaError_t set_attributes() {
 /// set keeps them. The record is atomic per device: plan entries for different devices run on
 /// different threads at once.
 cudaError_t attributes_on_device() {
-    static std::atomic<bool> set[64]{};
+    static hlse::OncePerDevice done;
     int device = 0;
     if (cudaError_t status = cudaGetDevice(&device)) return status;
-    if (device < 0 || device >= 64) return cudaErrorInvalidDevice;
-    if (set[device].load(std::memory_order_acquire)) return cudaSuccess;
+    if (done.is_set(device)) return cudaSuccess;
     if (cudaError_t status = set_attributes()) return status;
-    set[device].store(true, std::memory_order_release);
+    done.mark_set(device);
     return cudaSuccess;
 }
 
@@ -201,14 +198,6 @@ template<typename T> T* as(void* pointer) { return static_cast<T*>(pointer); }
 /// The bytes of one of the three Lamport buffers of the symmetric buffer: a third of its region,
 /// rounded down to whole 32-byte packs so 256-bit `v4.b64` NVSwitch transfers stay aligned.
 uint64_t lamport_stride(const Call* call) { return uint64_t(call->region_bytes) / 3 / 32 * 32; }
-
-/// The splits of a token's selection the attention runs in parallel: 33 for a step of four rows
-/// (where the device would otherwise idle), 8 up to 64 rows, and 4 beyond (both BF16 and E4M3
-/// tensor-memory attention follow the same rule; the package's partial outputs are sized by it).
-int attention_splits(int64_t rows, bool /*encoded*/) {
-    if (rows <= 4) return 33;
-    return rows <= 64 ? 8 : 4;
-}
 
 /// A 2D map of one E4M3 field of the cache as `rows` rows of 256 bytes (consecutive rows 256
 /// bytes apart), read in boxes of one row's 128-byte half under the 128-byte swizzle: the layout
@@ -226,12 +215,11 @@ int pack(Call* call, cudaStream_t stream) {
     switch (call->stage) {
     case HLSE_SPARSE_PACK_FIRST: {
         // [512, 2 · ED, 1280] FP4 pairs and their linear scales (`EXPERT_ROWS` rows) repacked
-        // into the start of the stream layout's storage, tiled from there, then streamed.
+        // into dedicated `pack_scratch`, tiled into `pack_tiles`, then streamed into `pack_stream`.
+        if (call->pack_scratch == nullptr)
+            return refuse(call, "sparse_layer: PACK_FIRST requires dedicated pack_scratch");
         int n = 2 * ED, k = 2560, kp = 2560, np = EXPERT_ROWS;
-        static_assert(int64_t(EXPERTS) * (2 * ED * 2560 / 2 + EXPERT_ROWS * 2560 / 16)
-                <= int64_t(EXPERTS) * EXPERT_SEGMENTS * 10 * 18432,
-            "the repacked weights fit in the stream layout's storage");
-        auto* scratch = as<uint8_t>(call->pack_stream);
+        auto* scratch = as<uint8_t>(call->pack_scratch);
         uint8_t* values = scratch;
         uint8_t* scales = scratch + int64_t(EXPERTS) * n * kp / 2;
         int work = n * kp / 2 > np * kp / 16 ? n * kp / 2 : np * kp / 16;
@@ -246,10 +234,11 @@ int pack(Call* call, cudaStream_t stream) {
     }
     case HLSE_SPARSE_PACK_SECOND: {
         // [512, 2560, ED / 2] FP4 pairs, contraction `ED` padded to `DOWN_K` with zero codes and
-        // zero scales, repacked into the start of `pack_stream` (scratch the package lends, the
-        // first product's stream layout), then tiled.
+        // zero scales, repacked into dedicated `pack_scratch`, then tiled into `pack_tiles`.
+        if (call->pack_scratch == nullptr)
+            return refuse(call, "sparse_layer: PACK_SECOND requires dedicated pack_scratch");
         int n = 2560, k = ED, kp = DOWN_K, np = 2560;
-        auto* scratch = as<uint8_t>(call->pack_stream);
+        auto* scratch = as<uint8_t>(call->pack_scratch);
         uint8_t* values = scratch;
         uint8_t* scales = scratch + int64_t(EXPERTS) * n * kp / 2;
         int work = n * kp / 2 > np * kp / 16 ? n * kp / 2 : np * kp / 16;
@@ -303,8 +292,13 @@ int hyper(Call* call, cudaStream_t stream) {
                 int(call->hc_logits_stride), int(call->tokens)));
         }
         return 0;
-    case HLSE_SPARSE_HYPER_LOW:
-        if (call->hc_normed != nullptr && call->hc_down != nullptr && rows <= 16) {
+    case HLSE_SPARSE_HYPER_LOW: {
+        if (call->hc_normed == nullptr || call->hc_down == nullptr || call->hc_product == nullptr)
+            return refuse(call, "sparse_layer: hc_down requires normed input, down weights, and partials");
+        const int k_splits = int(call->hc_k_splits);
+        if (k_splits == 10) {
+            if (rows > 16)
+                return refuse(call, "sparse_layer: hc_k_splits=10 requires rows <= 16, got %d", rows);
             constexpr int K_SPLITS = 10;
             dim3 grid((HC_DOWN_ROWS + 15) / 16, K_SPLITS, 1);
             CHECKED(launch(hc_down_splitk_kernel<K_SPLITS, 16>, grid, dim3(256), 0, stream, false,
@@ -313,45 +307,48 @@ int hyper(Call* call, cudaStream_t stream) {
             CHECKED(launch(hc_low_reduce_kernel<K_SPLITS>, dim3(rows), dim3(160), 0, stream, false,
                 true, as<float>(call->hc_product), as<bf16>(call->hc_low),
                 as<bf16>(call->hc_injection), rows));
-        } else if (call->hc_normed != nullptr && call->hc_down != nullptr) {
-            constexpr int HC_K = HC * H;
-            const int bn = rows <= 32 ? 32 : 64;
-            const int k_splits = (rows > 64 && rows <= 128) ? 20 : 16;
-            CUtensorMap w_map{}, x_map{};
-            CUresult wr = o_proj_fused::encode_bf16_2d(&w_map, call->hc_down, HC_DOWN_ROWS, HC_K, 64, 64);
-            CUresult xr = o_proj_fused::encode_bf16_2d(&x_map, call->hc_normed, rows, HC_K, bn, 64);
-            if (wr != CUDA_SUCCESS || xr != CUDA_SUCCESS)
-                return refuse(call, "sparse_layer: hc_down tensor maps failed: %d, %d", int(wr), int(xr));
-            const dim3 grid(6, k_splits, (rows + bn - 1) / bn);
-            if (bn == 32) {
-                auto k = hc_down_tcgen05_splitk_kernel<32, 3, 16>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<64, 32, 3>);
-                CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
-                    as<float>(call->hc_product), rows));
-                CHECKED(launch(hc_low_reduce_kernel<16>, dim3(rows), dim3(160), 0, stream, false,
-                    true, as<float>(call->hc_product), as<bf16>(call->hc_low),
-                    as<bf16>(call->hc_injection), rows));
-            } else if (k_splits == 20) {
-                auto k = hc_down_tcgen05_splitk_kernel<64, 3, 20>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
-                CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
-                    as<float>(call->hc_product), rows));
-                CHECKED(launch(hc_low_reduce_kernel<20>, dim3(rows), dim3(160), 0, stream, false,
-                    true, as<float>(call->hc_product), as<bf16>(call->hc_low),
-                    as<bf16>(call->hc_injection), rows));
-            } else {
-                auto k = hc_down_tcgen05_splitk_kernel<64, 3, 16>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
-                CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
-                    as<float>(call->hc_product), rows));
-                CHECKED(launch(hc_low_reduce_kernel<16>, dim3(rows), dim3(160), 0, stream, false,
-                    true, as<float>(call->hc_product), as<bf16>(call->hc_low),
-                    as<bf16>(call->hc_injection), rows));
-            }
+            return 0;
+        }
+        if (k_splits != 16 && k_splits != 20)
+            return refuse(call, "sparse_layer: unsupported hc_k_splits %lld for %d rows",
+                static_cast<long long>(call->hc_k_splits), rows);
+        constexpr int HC_K = HC * H;
+        const int bn = rows <= 32 ? 32 : 64;
+        if (bn == 32 && k_splits != 16)
+            return refuse(call, "sparse_layer: hc_k_splits=%d unsupported for rows <= 32", k_splits);
+        CUtensorMap w_map{}, x_map{};
+        CUresult wr = encode_bf16_2d(&w_map, call->hc_down, HC_DOWN_ROWS, HC_K, 64, 64);
+        CUresult xr = encode_bf16_2d(&x_map, call->hc_normed, rows, HC_K, bn, 64);
+        if (wr != CUDA_SUCCESS || xr != CUDA_SUCCESS)
+            return refuse(call, "sparse_layer: hc_down tensor maps failed: %d, %d", int(wr), int(xr));
+        const dim3 grid(6, k_splits, (rows + bn - 1) / bn);
+        if (bn == 32) {
+            auto k = hc_down_tcgen05_splitk_kernel<32, 3, 16>;
+            constexpr int smem = sizeof(Bf16TmaShared<64, 32, 3>);
+            CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
+                as<float>(call->hc_product), rows));
+            CHECKED(launch(hc_low_reduce_kernel<16>, dim3(rows), dim3(160), 0, stream, false,
+                true, as<float>(call->hc_product), as<bf16>(call->hc_low),
+                as<bf16>(call->hc_injection), rows));
+        } else if (k_splits == 20) {
+            auto k = hc_down_tcgen05_splitk_kernel<64, 3, 20>;
+            constexpr int smem = sizeof(Bf16TmaShared<64, 64, 3>);
+            CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
+                as<float>(call->hc_product), rows));
+            CHECKED(launch(hc_low_reduce_kernel<20>, dim3(rows), dim3(160), 0, stream, false,
+                true, as<float>(call->hc_product), as<bf16>(call->hc_low),
+                as<bf16>(call->hc_injection), rows));
         } else {
-            return refuse(call, "sparse_layer: hc_down requires normed input and down weights");
+            auto k = hc_down_tcgen05_splitk_kernel<64, 3, 16>;
+            constexpr int smem = sizeof(Bf16TmaShared<64, 64, 3>);
+            CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
+                as<float>(call->hc_product), rows));
+            CHECKED(launch(hc_low_reduce_kernel<16>, dim3(rows), dim3(160), 0, stream, false,
+                true, as<float>(call->hc_product), as<bf16>(call->hc_low),
+                as<bf16>(call->hc_injection), rows));
         }
         return 0;
+    }
     case HLSE_SPARSE_HYPER_MIX: {
         int chunks = (rows + 31) / 32;
         int y_splits = chunks < 8 ? chunks : 8;
@@ -420,19 +417,19 @@ int attend(Call* call, cudaStream_t stream) {
     const int* position = as<int>(call->position);
     const uint8_t* live = as<uint8_t>(call->live);
 
-    // Row-sharded 128K indexing + selection over the `RANKS` ranks for `rows >= 8 · RANKS`
-    // (`rows % (4 · RANKS) == 0`; from `2 · RANKS` rows past the histogram's width): each rank
-    // scores and selects its own `rows / RANKS` rows, then multicasts the 512 int32 group indices
-    // per row through the layer's symmetric Lamport buffer to reconstruct bit-identical `chosen`.
+    // Validate the host-planned sharding and selection mode (`src/qsa.rs` is the sole planner).
     const uint64_t l_stride = lamport_stride(call);
-    const bool sharded = (((rows >= 8 * RANKS && (rows % (4 * RANKS)) == 0)
-        || (rows >= 2 * RANKS && (rows % RANKS) == 0 && columns > HISTOGRAM_COLUMNS))
-        && columns <= RADIX_WIDE_COLUMNS
-        && (columns <= HISTOGRAM_COLUMNS || call->select_scratch != nullptr)
-        && call->ranks == RANKS && call->rank >= 0 && call->rank < RANKS
-        && call->multicast != nullptr && call->unicast != nullptr && call->local != nullptr
-        && l_stride >= uint64_t(rows) * BLOCK_TOPK * sizeof(int)
-        && call->multiprocessors >= (rows / RANKS));
+    const bool sharded = call->shard_attend != 0;
+    if (sharded) {
+        if ((rows % RANKS) != 0
+            || call->ranks != RANKS || call->rank < 0 || call->rank >= RANKS
+            || call->multicast == nullptr || call->unicast == nullptr || call->local == nullptr
+            || l_stride < uint64_t(rows) * BLOCK_TOPK * sizeof(int)
+            || call->multiprocessors < (rows / RANKS))
+            return refuse(call, "sparse_layer: invalid sharded attend call (rows=%d ranks=%lld sm=%lld)",
+                rows, static_cast<long long>(call->ranks),
+                static_cast<long long>(call->multiprocessors));
+    }
     const int chunk = sharded ? (rows / RANKS) : rows;
     const int row_start = sharded ? (int(call->rank) * chunk) : 0;
     const int row_end = sharded ? (row_start + chunk) : rows;
@@ -475,33 +472,51 @@ int attend(Call* call, cudaStream_t stream) {
             stream, false, true, s));
     }
 
-    // The selection.
+    // The selection, dispatched directly from the host-planned `select_mode` / `radix_parts`.
     int* chosen = as<int>(call->chosen);
     const float* scores = as<float>(call->scores);
-    if (sharded && columns <= HISTOGRAM_COLUMNS) {
-        auto kernel = columns <= 4096 ? histogram_select_sharded_kernel<1>
-                                      : histogram_select_sharded_kernel<5>;
-        CHECKED(launch(kernel, dim3(chunk), dim3(1024), 0, stream, true, true, scores, position,
-            live, tokens, chosen, columns, as<uint8_t>(call->multicast),
-            as<uint8_t>(call->unicast), as<uint32_t>(call->local), l_stride, int(call->rank),
-            rows, chunk));
-    } else if (sharded) {
-        CHECKED(radix::launch_select_range<true>(stream, scores, position, live, tokens, chosen,
-            as<uint32_t>(call->select_scratch), columns, row_start, chunk));
-        CHECKED(launch(allgather_chosen_lamport_kernel, dim3(chunk), dim3(256), 0, stream, true,
-            true, position, live, tokens, chosen, as<uint8_t>(call->multicast),
-            as<uint8_t>(call->unicast), as<uint32_t>(call->local), l_stride, int(call->rank),
-            rows, chunk));
-    } else if (columns <= HISTOGRAM_COLUMNS) {
-        auto kernel = columns <= 4096 ? histogram_select_kernel<1> : histogram_select_kernel<5>;
-        CHECKED(launch(kernel, dim3(rows), dim3(1024), 0, stream, false, true, scores, position,
-            live, tokens, chosen, columns));
-    } else if (((columns <= RADIX_WIDE_COLUMNS && rows <= 64)
-                || (rows <= 4 && columns <= RADIX_COLUMNS))
-               && call->select_scratch != nullptr) {
-        CHECKED(radix::launch_select_range<false>(stream, scores, position, live, tokens, chosen,
-            as<uint32_t>(call->select_scratch), columns, 0, rows));
-    } else {
+    switch (call->select_mode) {
+    case HLSE_SPARSE_SELECT_HISTOGRAM: {
+        if (columns > HISTOGRAM_COLUMNS)
+            return refuse(call, "sparse_layer: histogram selection takes <= %lld columns, got %lld",
+                static_cast<long long>(HISTOGRAM_COLUMNS), static_cast<long long>(columns));
+        if (sharded) {
+            auto kernel = columns <= 4096 ? histogram_select_sharded_kernel<1>
+                                          : histogram_select_sharded_kernel<5>;
+            CHECKED(launch(kernel, dim3(chunk), dim3(1024), 0, stream, true, true, scores, position,
+                live, tokens, chosen, columns, as<uint8_t>(call->multicast),
+                as<uint8_t>(call->unicast), as<uint32_t>(call->local), l_stride, int(call->rank),
+                rows, chunk));
+        } else {
+            auto kernel = columns <= 4096 ? histogram_select_kernel<1> : histogram_select_kernel<5>;
+            CHECKED(launch(kernel, dim3(rows), dim3(1024), 0, stream, false, true, scores, position,
+                live, tokens, chosen, columns));
+        }
+        break;
+    }
+    case HLSE_SPARSE_SELECT_RADIX: {
+        const int parts = int(call->radix_parts);
+        if (call->select_scratch == nullptr || parts <= 0)
+            return refuse(call, "sparse_layer: radix selection requires select_scratch and radix_parts > 0");
+        if (sharded) {
+            CHECKED(radix::launch_select_range<true>(stream, scores, position, live, tokens, chosen,
+                as<uint32_t>(call->select_scratch), columns, row_start, chunk, parts));
+            CHECKED(launch(allgather_chosen_lamport_kernel, dim3(chunk), dim3(256), 0, stream, true,
+                true, position, live, tokens, chosen, as<uint8_t>(call->multicast),
+                as<uint8_t>(call->unicast), as<uint32_t>(call->local), l_stride, int(call->rank),
+                rows, chunk));
+        } else {
+            CHECKED(radix::launch_select_range<false>(stream, scores, position, live, tokens, chosen,
+                as<uint32_t>(call->select_scratch), columns, 0, rows, parts));
+        }
+        break;
+    }
+    case HLSE_SPARSE_SELECT_PARTITION: {
+        if (sharded)
+            return refuse(call, "sparse_layer: partition selection does not support sharded attend");
+        if (columns > 4096
+            && (call->top_scores == nullptr || call->top_indices == nullptr || call->top_width <= 0))
+            return refuse(call, "sparse_layer: partition selection requires top_scores/top_indices");
         // Partitions of 4096 groups reduced to their best 512 until one partition remains, the
         // levels alternating between the two halves of the selector's buffers.
         int64_t width = columns, top_width = call->top_width;
@@ -524,6 +539,11 @@ int attend(Call* call, cudaStream_t stream) {
         partition_top512_kernel<true><<<rows, 256, 0, stream>>>(level_scores, level_indices,
             nullptr, chosen, width, SELECTION, position, live, tokens);
         CHECKED(cudaGetLastError());
+        break;
+    }
+    default:
+        return refuse(call, "sparse_layer: unsupported select_mode %lld",
+            static_cast<long long>(call->select_mode));
     }
 
     // The attention over the selection and the merge of its splits.
@@ -543,7 +563,14 @@ int attend(Call* call, cudaStream_t stream) {
     a.partial = as<float>(call->partial);
     a.lse = as<float>(call->lse);
     bool encoded = call->kv_dtype == HLSE_DTYPE_F8E4M3;
-    a.splits = attention_splits(rows, encoded);
+    const int splits = int(call->attention_splits);
+    const bool valid_splits = encoded && rows > 4
+        ? (splits == 8 || splits == 4)
+        : (splits == 33 ? rows == 4 : (splits == 8 || splits == 4));
+    if (!valid_splits)
+        return refuse(call, "sparse_layer: unsupported attention_splits %lld for %d rows",
+            static_cast<long long>(call->attention_splits), rows);
+    a.splits = splits;
     if (encoded && rows > 4) {
         // The fields as maps of 256-byte rows: block `b`'s row `r` is row `b · stride / 256 + r`,
         // so a block's stride (bytes) must be whole rows; the maps span every block's page.
@@ -615,16 +642,22 @@ int experts(Call* call, cudaStream_t stream) {
     fp8* quantized_scales = as<fp8>(call->quantized_scales);
     const float* first_scales = as<float>(call->first_scales);
     const float* second_scales = as<float>(call->second_scales);
-    if (rows == 4) {
-        CHECKED(launch(gate_route_quantize_four_kernel, dim3(GATE_FOUR_BLOCKS), dim3(256), 0, stream,
-            true, true,
-            x, gate_tiles, logits, counts, route_rows, route_slots, route_weights, active,
-            slot_experts, slot_indices, shared_mid, quantized, quantized_scales, first_scales));
-    } else if (rows == 32) {
-        CHECKED(launch(gate_route_quantize_thirtytwo_kernel, dim3(GATE_TILES, 4), dim3(256), 0, stream,
-            true, true, x, gate_tiles, logits, counts, route_rows, route_slots, route_weights,
-            active, slot_experts, slot_indices, shared_mid, quantized, quantized_scales,
-            first_scales, second_scales, route_scales));
+    if (call->fuse_router != 0) {
+        if (gate_tiles == nullptr)
+            return refuse(call, "sparse_layer: fused router requires gate_tiles");
+        if (rows == 4) {
+            CHECKED(launch(gate_route_quantize_four_kernel, dim3(GATE_FOUR_BLOCKS), dim3(256), 0,
+                stream, true, true, x, gate_tiles, logits, counts, route_rows, route_slots,
+                route_weights, active, slot_experts, slot_indices, shared_mid, quantized,
+                quantized_scales, first_scales));
+        } else if (rows == 32) {
+            CHECKED(launch(gate_route_quantize_thirtytwo_kernel, dim3(GATE_TILES, 4), dim3(256), 0,
+                stream, true, true, x, gate_tiles, logits, counts, route_rows, route_slots,
+                route_weights, active, slot_experts, slot_indices, shared_mid, quantized,
+                quantized_scales, first_scales, second_scales, route_scales));
+        } else {
+            return refuse(call, "sparse_layer: fused router supports 4 or 32 rows, not %d", rows);
+        }
     } else {
         // The router's product is the runtime's GEMM, which the package ran before this stage.
         // Quantize `x` and clear `counts` in one PDL launch so `route_cutoff_kernel` and
@@ -639,6 +672,8 @@ int experts(Call* call, cudaStream_t stream) {
     const uint8_t* sfa = reinterpret_cast<const uint8_t*>(quantized_scales);
     float* routed = as<float>(call->routed);
     if (rows == 4) {
+        if (call->expert_partials == nullptr)
+            return refuse(call, "sparse_layer: four-row experts require expert_partials");
         CHECKED(qsa_first_split_partials(a, sfa, as<uint8_t>(call->first_stream), counts, active,
             first_scales, groups, route_rows, route_slots, rows, as<float>(call->expert_partials),
             stream));
@@ -666,7 +701,6 @@ int collective(Call* call, cudaStream_t stream) {
     auto* unicast = as<uint8_t>(call->unicast);
     auto* state = as<uint32_t>(call->local);
     int rank = int(call->rank);
-    int packs = rows * H / 8;
     switch (call->stage) {
     case HLSE_SPARSE_OUTPUT:
         if (rows == 4) {
@@ -678,40 +712,35 @@ int collective(Call* call, cudaStream_t stream) {
             const int bm = rows <= 128 ? 64 : 128;
             const int bn = rows <= 32 ? 16 : (rows <= 64 ? 32 : 64);
             CUtensorMap w_map{}, x_map{};
-            CUresult wr = o_proj_fused::encode_bf16_2d(&w_map, call->reduce_input, H, K_DIM, bm, 64);
-            CUresult xr = o_proj_fused::encode_bf16_2d(&x_map, call->attended, rows, K_DIM, bn, 64);
+            CUresult wr = encode_bf16_2d(&w_map, call->reduce_input, H, K_DIM, bm, 64);
+            CUresult xr = encode_bf16_2d(&x_map, call->attended, rows, K_DIM, bn, 64);
             if (wr != CUDA_SUCCESS || xr != CUDA_SUCCESS)
                 return refuse(call, "sparse_layer: o_proj tensor maps failed: %d, %d", int(wr), int(xr));
             const dim3 grid(H / bm, (rows + bn - 1) / bn);
             if (bm == 128) {
                 auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<128, 64, 3>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<128, 64, 3>);
+                constexpr int smem = sizeof(Bf16TmaShared<128, 64, 3>);
                 CHECKED(launch(k, grid, dim3(256), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             } else if (bn == 16) {
                 auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 16, 3>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<64, 16, 3>);
+                constexpr int smem = sizeof(Bf16TmaShared<64, 16, 3>);
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             } else if (bn == 32) {
                 auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 32, 3>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<64, 32, 3>);
+                constexpr int smem = sizeof(Bf16TmaShared<64, 32, 3>);
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             } else {
                 auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 64, 3>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
+                constexpr int smem = sizeof(Bf16TmaShared<64, 64, 3>);
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             }
         } else {
             return refuse(call, "the fused output projection takes 4..=256 rows, not %d", rows);
         }
-        return 0;
-    case HLSE_SPARSE_REDUCE:
-        CHECKED(launch(allreduce_packed_kernel, dim3((packs + 127) / 128), dim3(128), 0, stream,
-            true, true, as<uint4>(call->reduce_input), as<uint4>(call->reduce_output), multicast,
-            unicast, state, stride, rank, packs));
         return 0;
     case HLSE_SPARSE_COMBINE:
         if (rows == 4) {
@@ -774,7 +803,6 @@ int run(Call* call, cudaStream_t stream) {
     case HLSE_SPARSE_EXPERTS:
         return experts(call, stream);
     case HLSE_SPARSE_OUTPUT:
-    case HLSE_SPARSE_REDUCE:
     case HLSE_SPARSE_COMBINE:
         return collective(call, stream);
     default:
