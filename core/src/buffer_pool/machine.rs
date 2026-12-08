@@ -254,7 +254,7 @@ pub open spec fn spec_revokes(pre: Seq<Output>, post: Seq<Output>) -> bool {
 ///   order with any new ones after it, except that closing a session drops its own undelivered
 ///   completions (its queue pairs are gone); the same holds for the tasks to start and to stop,
 ///   the span events, and the allocators' questions, moves, freed places and refusals. A control
-///   input (`Admit`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegments`,
+///   input (`Admit`, `AttachHost`, `DetachHost`, `Tick`, `Hold`, `ReleaseHolds`, `GrantSegments`,
 ///   `WithdrawSegment`, `Borrow`, `GiveBack`, `ReleaseBorrows`, `Revoked`, `RetireRegion`) queues exactly one
 ///   control response, of its own kind, after those already queued; `BorrowerGone` queues one
 ///   revocation for each borrow of the closed connection, and nothing else; every other input

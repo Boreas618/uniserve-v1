@@ -66,8 +66,8 @@ REGISTRY_MODEL = ModelSpec(
             mutations=(
                 Mutation(
                     rel_path="core/src/handles/lending.rs",
-                    old="self.lend(interface, object, extent, access, term)",
-                    new="self.lend(interface, object, extent, access, Term::Mount)",
+                    old="self.lend_with_origin(interface, object, extent, access, term, Some(origin))",
+                    new="self.lend_with_origin(interface, object, extent, access, Term::Mount, Some(origin))",
                 ),
             ),
         ),
@@ -79,8 +79,16 @@ REGISTRY_MODEL = ModelSpec(
                     rel_path="core/src/handles/lending.rs",
                     old="""            if let Err(fault) = self.check(handle, interface, access) {
                 return Err(fault);
-            }""",
-                    new="""            let _ = (handle, interface, access);""",
+            }
+            let (origin, extent) = match self.entry(handle) {
+                Ok(e) => (e.origin, e.extent),
+                Err(_) => vstd::pervasive::unreached(),
+            };""",
+                    new="""            let _ = (handle, interface, access);
+            let (origin, extent) = match self.entry(handle) {
+                Ok(e) => (e.origin, e.extent),
+                Err(_) => (0, Extent { offset: 0, length: 0 }),
+            };""",
                 ),
             ),
         ),
@@ -117,8 +125,8 @@ REGISTRY_MODEL = ModelSpec(
             mutations=(
                 Mutation(
                     rel_path="core/src/handles/lending.rs",
-                    old="if other == handle && writes {",
-                    new="if false && other == handle && writes {",
+                    old="if aliases && writes {",
+                    new="if false && aliases && writes {",
                 ),
             ),
         ),
@@ -166,11 +174,11 @@ REGISTRY_MODEL = ModelSpec(
             mutations=(
                 Mutation(
                     rel_path="core/src/registry.rs",
-                    old="""        if self.kept.is_some() {
-            return false;
+                    old="""        if matches!(self.phase, BindingPhase::Trial { .. }) {
+            return Some(next);
         }""",
-                    new="""        if false && self.kept.is_some() {
-            return false;
+                    new="""        if false && matches!(self.phase, BindingPhase::Trial { .. }) {
+            return Some(next);
         }""",
                 ),
             ),
@@ -181,11 +189,11 @@ REGISTRY_MODEL = ModelSpec(
             mutations=(
                 Mutation(
                     rel_path="core/src/registry.rs",
-                    old="""            Some(mut kept) => {
+                    old="""            BindingPhase::Trial { mut kept } => {
                 core::mem::swap(&mut self.serving, &mut kept);
                 Some(kept)
             }""",
-                    new="""            Some(kept) => {
+                    new="""            BindingPhase::Trial { kept } => {
                 Some(kept)
             }""",
                 ),

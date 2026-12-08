@@ -83,7 +83,7 @@ impl Serving {
             Some(record) => record.generated.len(),
             None => 0,
         };
-        let inputs = copy_inputs(&self.contexts.reqs[slot].inputs);
+        let inputs = copy_vec(&self.contexts.reqs[slot].inputs);
         let asked = self.question();
         self.emit(Output::Next(Next {
             asked,
@@ -110,7 +110,9 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Nexted { asked, request, forward } = nexted;
+        let asked = nexted.asked;
+        let request = nexted.request;
+        let forward = nexted.forward;
         let slot = match self.slot_of(request) {
             Some(slot) => slot,
             None => {

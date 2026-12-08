@@ -267,99 +267,9 @@ impl DeviceStorage {
         Quota {
             limit: self.limit(deployment, location),
             storages: self.storage_bytes_of(deployment, location),
-            reservations: Self::worker_bytes_checked(&self.procs, &self.lost, Ghost(self.spec_view()), deployment, location, false),
+            reservations: self.worker_bytes_checked(None, None, Ghost(self.spec_view()), deployment, location, false),
             transfer: Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), location),
         }
-    }
-
-    /// Sums the storages and all-item reservations on `location` over the holder list `hs`.
-    fn device_holder_totals(
-        &self,
-        location: LocationId,
-        hs: &Vec<DeploymentId>,
-    ) -> (res: (Option<u64>, Option<u64>))
-        requires
-            self.wf_struct(),
-            self.spec_view().spec_inv(),
-            seq_unique(hs@),
-            forall|d: DeploymentId| !hs@.to_set().contains(d) ==> self.spec_view().device_part(d, location) == 0,
-        ensures
-            match res {
-                (Some(s), Some(r)) =>
-                    s as nat + r as nat + self.spec_view().ts_bytes(location) == self.spec_view().device_usage(location),
-                _ => self.spec_view().device_usage(location) > u64::MAX as nat,
-            },
-    {
-        let ghost sv = self.spec_view();
-        let ghost f = |d: DeploymentId| sv.device_part(d, location);
-        proof {
-            lemma_device_holders_sum(sv, hs@.to_set(), location, f);
-            assert(hs@.subrange(0, 0).to_set() =~= Set::<DeploymentId>::empty());
-            lemma_set_sum_empty(f);
-        }
-        let mut storages: Option<u64> = Some(0);
-        let mut reservations: Option<u64> = Some(0);
-        let ghost mut s_sum: nat = 0;
-        let ghost mut w_sum: nat = 0;
-        let mut i: usize = 0;
-        while i < hs.len()
-            invariant
-                self.wf_struct(),
-                sv == self.spec_view(),
-                sv.spec_inv(),
-                seq_unique(hs@),
-                0 <= i <= hs@.len(),
-                forall|d: DeploymentId| #[trigger] f(d) == sv.device_part(d, location),
-                set_sum(hs@.to_set(), f) + sv.ts_bytes(location) == sv.device_usage(location),
-                s_sum + w_sum == set_sum(hs@.subrange(0, i as int).to_set(), f),
-                match storages {
-                    Some(v) => v as nat == s_sum,
-                    None => s_sum > u64::MAX as nat,
-                },
-                match reservations {
-                    Some(v) => v as nat == w_sum,
-                    None => w_sum > u64::MAX as nat,
-                },
-            decreases hs@.len() - i,
-        {
-            let d = hs[i];
-            let ghost prev = hs@.subrange(0, i as int).to_set();
-            let ghost next = hs@.subrange(0, i + 1).to_set();
-            proof {
-                assert(hs@.contains(d)) by { assert(hs@[i as int] == d); };
-                assert(!prev.contains(d)) by {
-                    if prev.contains(d) {
-                        let m = choose|m: int| 0 <= m < i && hs@[m] == d;
-                        assert(hs@[m] == hs@[i as int]);
-                    }
-                };
-                assert(hs@.subrange(0, i + 1) =~= hs@.subrange(0, i as int).push(d));
-                assert(next =~= prev.insert(d));
-                lemma_set_sum_insert(prev, d, f);
-                assert(f(d) == sv.device_part(d, location));
-                assert(f(d) == sv.storage_bytes(d, location) + sv.worker_all_bytes(d, location));
-            }
-            let sb = self.storage_bytes_of(d, location);
-            storages = match storages {
-                Some(cur) => cur.checked_add(sb),
-                None => None,
-            };
-            let wb = Self::worker_bytes_checked(&self.procs, &self.lost, Ghost(sv), d, location, true);
-            reservations = match (reservations, wb) {
-                (Some(cur), Some(add)) => cur.checked_add(add),
-                _ => None,
-            };
-            proof {
-                s_sum = s_sum + sv.storage_bytes(d, location);
-                w_sum = w_sum + sv.worker_all_bytes(d, location);
-            }
-            i += 1;
-        }
-        proof {
-            assert(hs@.subrange(0, hs@.len() as int) =~= hs@);
-            assert(s_sum + w_sum + sv.ts_bytes(location) == sv.device_usage(location));
-        }
-        (storages, reservations)
     }
 
     /// What the ledger counts on `location` across every deployment and the Transfer Server, and
@@ -387,10 +297,14 @@ impl DeviceStorage {
             self.lemma_inv();
             self.lemma_abstract_state();
         }
+        let ghost sv = self.spec_view();
         let room = self.room_of(location);
-        let hs = self.device_holders(location, &self.procs, &self.lost, Ghost(self.spec_view()));
-        let (storages, reservations) = self.device_holder_totals(location, &hs);
-        let transfer = Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), location);
+        let storages = self.device_storage_bytes_checked(location, Ghost(sv));
+        let reservations = self.device_worker_bytes_checked(None, None, Ghost(sv), location);
+        let transfer = Self::ts_bytes_checked(&self.ts_reservations, Ghost(sv), location);
+        proof {
+            Self::lemma_device_usage_split(sv, location);
+        }
         Device { room, storages, reservations, transfer }
     }
 
@@ -421,7 +335,7 @@ impl DeviceStorage {
         &self.device_room
     }
 
-    /// The declared outside-quota reservation cap (`Item::Sanitizer`) for `(deployment, gpu)`,
+    /// The declared outside-quota reservation cap (`StorageTag::Sanitizer`) for `(deployment, gpu)`,
     /// if any.
     pub fn outside_limit(&self, deployment: DeploymentId, gpu: LocationId) -> (res: Option<u64>)
         requires
@@ -440,7 +354,7 @@ impl DeviceStorage {
         self.outside_limit_of(deployment, gpu)
     }
 
-    /// The total outside-quota reservations (`Item::Sanitizer`) currently accounted for
+    /// The total outside-quota reservations (`StorageTag::Sanitizer`) currently accounted for
     /// `(deployment, gpu)`, or `None` if the sum exceeds `u64::MAX`.
     pub fn outside_usage(&self, deployment: DeploymentId, gpu: LocationId) -> (res: Option<u64>)
         requires
@@ -455,9 +369,9 @@ impl DeviceStorage {
             self.lemma_inv();
             self.lemma_abstract_state();
         }
-        Self::worker_outside_bytes_checked(
-            &self.procs,
-            &self.lost,
+        self.worker_outside_bytes_checked(
+            None,
+            None,
             Ghost(self.spec_view()),
             deployment,
             gpu,
@@ -465,13 +379,14 @@ impl DeviceStorage {
     }
 
     /// The bytes of the storages each deployment owns at each location, for each pair that owns
-    /// any.
+    /// any positive bytes.
     pub fn storage_bytes(&self) -> (res: Vec<((DeploymentId, LocationId), u64)>)
         requires
             self.inv(),
         ensures
             forall|j: int| 0 <= j < res@.len() ==>
-                (#[trigger] res@[j]).1 as nat == self.abstract_state().storage_bytes(res@[j].0.0, res@[j].0.1),
+                (#[trigger] res@[j]).1 > 0
+                && res@[j].1 as nat == self.abstract_state().storage_bytes(res@[j].0.0, res@[j].0.1),
     {
         proof {
             self.lemma_inv();
@@ -487,13 +402,16 @@ impl DeviceStorage {
                 self.wf_struct(),
                 0 <= i <= self.bytes.keys_spec().len(),
                 forall|j: int| 0 <= j < out@.len() ==>
-                    (#[trigger] out@[j]).1 as nat == self.spec_view().storage_bytes(out@[j].0.0, out@[j].0.1),
+                    (#[trigger] out@[j]).1 > 0
+                    && out@[j].1 as nat == self.spec_view().storage_bytes(out@[j].0.0, out@[j].0.1),
             decreases self.bytes.keys_spec().len() - i,
         {
             let key = *self.bytes.key_at(i);
             let b = *self.bytes.val_at(i);
             proof {
                 self.bytes.lemma_map_view_at(i as int);
+                assert(self.bytes.map_view().contains_key(key));
+                assert(b > 0);
                 assert(count_of(self.bytes.map_view(), key) == b as nat);
                 assert(self.spec_view().storages_of(key.0, key.1) =~= owned(storages_view(self.storages), key.0, key.1));
                 assert(count_of(self.bytes.map_view(), (key.0, key.1)) == owned_bytes(storages_view(self.storages), key.0, key.1));

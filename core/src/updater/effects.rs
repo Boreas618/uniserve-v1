@@ -417,6 +417,7 @@ impl Revoke {
         self.epoch
     }
 
+    /// The ticket identifying this revocation effect.
     pub fn ticket(&self) -> Ticket {
         self.ticket
     }
@@ -430,7 +431,8 @@ impl Revoke {
         Done::of(self.ticket, effect, Outcome::Done, now_ns)
     }
 
-    /// The engine was not revoked, for `reason`: it is still awaited.
+    /// The engine was not revoked, for `reason`: its target epoch's storage stays held and the
+    /// rollback continues without reclaiming it.
     pub fn failed(self, reason: String, now_ns: u64) -> Input {
         let effect = Effect::Revoke {
             launch: self.launch,

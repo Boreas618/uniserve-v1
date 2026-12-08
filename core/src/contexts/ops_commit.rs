@@ -35,12 +35,18 @@ use crate::key::Key;
 use super::keys;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
-use super::ops_reserve::{split_emptied, unplaced_marks};
+#[cfg(verus_keep_ghost)]
+use super::ops_basic::spec_active_bounds;
+use super::ops_basic::vacant_request;
+use super::ops_reserve::{split_emptied, sum_step_bounds, unplaced_marks};
 use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_held_inv_frame, lemma_held_inv_same_reqs, lemma_id_index_frame,
-    lemma_snap_digest_extend, lemma_snap_slot_frame, lemma_snap_slot_same_reqs, lemma_tier_ever,
+    has_holder, lemma_block_digest_extend, lemma_digests_frame, lemma_digests_same_reqs,
+    lemma_div_floor, lemma_free_hint_frame, lemma_free_hint_same_reqs, lemma_group_tails_same,
+    lemma_group_unheld_insert_unnamed, lemma_group_unheld_same_named, lemma_held_inv_frame,
+    lemma_held_inv_same_reqs, lemma_id_index_frame, lemma_snap_digest_extend,
+    lemma_snap_slot_frame, lemma_snap_slot_same_reqs, lemma_tier_ever,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -189,6 +195,7 @@ pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, sna
     &&& q.rec@ == r2
     &&& q.inputs@ == p.inputs@
     &&& q.salt@ == p.salt@
+    &&& q.skip_reading_prefix_cache == p.skip_reading_prefix_cache
     &&& q.no_write == p.no_write
     &&& q.group == p.group
     &&& spec_chain_ok(q, b)
@@ -223,24 +230,6 @@ pub(crate) proof fn lemma_key_ext(x: Key, y: Key)
 {
     assert(x.0@ =~= y.0@);
     assert(x.0 == y.0);
-}
-
-/// `x / b` counts the whole blocks of `b` positions in `x`.
-pub(crate) proof fn lemma_div_floor(x: int, b: int)
-    requires
-        x >= 0,
-        b >= 1,
-    ensures
-        x / b >= 0,
-        (x / b) * b <= x,
-        x < (x / b) * b + b,
-{
-    lemma_fundamental_div_mod(x, b);
-    lemma_mod_pos_bound(x, b);
-    let q = x / b;
-    assert(q * b == b * q) by (nonlinear_arith);
-    assert(q >= 0) by (nonlinear_arith)
-        requires x == b * q + x % b, 0 <= x % b < b, b >= 1, x >= 0;
 }
 
 /// What the invariant states of the landing step of running request `r`.
@@ -381,50 +370,6 @@ pub(crate) proof fn lemma_commit_dev(pre: Contexts, r: int, q: Request)
     }
 }
 
-/// A block digest depends on the record's tokens through the block and the `after` past it.
-pub(crate) proof fn lemma_block_digest_prefix(
-    ver: nat,
-    c: nat,
-    by_content: bool,
-    after: nat,
-    salt: Seq<u8>,
-    s1: Seq<Token>,
-    s2: Seq<Token>,
-    x: Seq<Placeholder>,
-    k: int,
-    b: nat,
-)
-    requires
-        b >= 1,
-        k >= 0,
-        (k + 1) * (b as int) + (after as int) <= s1.len(),
-        s1.len() <= s2.len(),
-        s2.subrange(0, s1.len() as int) =~= s1,
-    ensures
-        spec_block_digest(ver, c, by_content, after, salt, s1, x, k, b) == spec_block_digest(ver, c, by_content, after, salt, s2, x, k, b),
-{
-    let bi = b as int;
-    let e = (k + 1) * bi;
-    assert(k * bi >= 0 && k * bi + bi == e) by (nonlinear_arith)
-        requires k >= 0, bi >= 1, e == (k + 1) * bi;
-    assert forall|i: int| 0 <= i < s1.len() implies s2[i] == s1[i] by {
-        assert(s2.subrange(0, s1.len() as int)[i] == s2[i]);
-    };
-    if by_content {
-        let kk = (k + 1) as nat;
-        assert(((kk - 1) * b) as int == k * bi && (kk * b) as int == e) by (nonlinear_arith)
-            requires kk as int == k + 1, bi == b as int, k >= 0, e == (k + 1) * bi;
-        assert(s1.subrange(k * bi, e) =~= s2.subrange(k * bi, e));
-        assert(spec_block_words(s1, x, kk, b) == spec_block_words(s2, x, kk, b));
-    } else {
-        assert(((k + 1) as nat * b) as int == e) by (nonlinear_arith)
-            requires k >= 0, e == (k + 1) * bi, bi == b as int;
-        assert(s1.subrange(0, e) =~= s2.subrange(0, e));
-        lemma_chain_prefix(salt, s1, s2, x, (k + 1) as nat, b);
-        assert(s1.subrange(e, e + after as int) =~= s2.subrange(e, e + after as int));
-    }
-}
-
 /// A cell of appended context `c` outside `commit_lo .. commit_hi` is no block the kept
 /// positions newly fill, and the commit leaves it as it is: a private block there lies within
 /// the committed positions (a duplicate an earlier commit kept, or a block a request that writes
@@ -491,6 +436,53 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
     }
 }
 
+/// A block `k` in the untouched middle of a sliding window (`k < n / b`, still within the
+/// window after advancing to `kept`) is neither passed by the window nor newly filled nor
+/// dropped: it stays unchanged and adds nothing to the catalogue.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_window_mid(pre: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+    requires
+        pre.state_wf(),
+        commit_landing(pre, r),
+        0 <= c < pre.decls@.len(),
+        pre.decls@[c].kind == Kind::Append,
+        0 <= k < pre.num_indices as int,
+        k < (pre.reqs@[r].n as int) / (pre.block_size as int),
+        pre.decls@[c].window == 0
+            || (pre.reqs@[r].steps@[0].committed_pos as int) < pre.decls@[c].window as int
+            || k >= ((pre.reqs@[r].steps@[0].committed_pos as int) - pre.decls@[c].window as int)
+                / (pre.block_size as int),
+    ensures
+        !commit_full(pre, pre.reqs@[r], c, k),
+        commit_cell(pre, pre.reqs@[r], snaps, c, k, pre.reqs@[r].tab@[c]@[k]),
+{
+    let p = pre.reqs@[r];
+    assert(pre.reqs@[r] == p);
+    lemma_landing(pre, r);
+    let b = pre.block_size as int;
+    let n = p.n as int;
+    let w = pre.decls@[c].window as int;
+    let kept = p.steps@[0].committed_pos as int;
+
+    lemma_div_floor(n, b);
+    assert((k + 1) * b <= n) by (nonlinear_arith)
+        requires b >= 1, k < n / b, (n / b) * b <= n;
+    assert(k * b < (k + 1) * b) by (nonlinear_arith)
+        requires b >= 1;
+    assert(n < kept && kept <= commit_reserved(pre, p, c));
+
+    if w > 0 && kept >= w {
+        let y = kept - w;
+        lemma_div_floor(y, b);
+        assert((k + 1) * b > y) by (nonlinear_arith)
+            requires b >= 1, k >= y / b, y < (y / b) * b + b;
+    }
+    assert(!commit_passed(pre, p, c, k));
+    assert(!commit_dropped(pre, p, c, k));
+    assert(!commit_full(pre, p, c, k));
+    assert(!commit_unheld(pre, p, c, k));
+}
+
 // ---------------------------------------------------------------------------
 // The commit
 // ---------------------------------------------------------------------------
@@ -502,6 +494,167 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
 pub(crate) open spec fn row_snap_slot_ok(row: Seq<Cell>, slot: Option<usize>, ni: int) -> bool {
     forall|k: int|
         0 <= k < ni && (#[trigger] row[k]) != Cell::Empty ==> slot == Some(k as usize)
+}
+
+/// Shared `held_inv` proof after `land` puts `map`, `held_map`, `unheld_map`, `g_holders`,
+/// and updated running request `r` back into `post`.
+#[verifier::spinoff_prover]
+proof fn lemma_land_held_inv(pre: Contexts, post: Contexts, r: int, g: int)
+    requires
+        pre.held_inv(),
+        0 <= r < pre.reqs@.len(),
+        0 <= g < pre.shared@.len(),
+        post.reqs@.len() == pre.reqs@.len(),
+        post.decls@ == pre.decls@,
+        post.num_indices == pre.num_indices,
+        post.shared@.len() == pre.shared@.len(),
+        post.held@.len() == pre.shared@.len(),
+        post.holders@.len() == pre.shared@.len(),
+        post.unheld_named@.len() == pre.shared@.len(),
+        pre.reqs@[r].state == RequestState::Running,
+        pre.reqs@[r].group as int == g,
+        post.reqs@[r].state == RequestState::Running,
+        post.reqs@[r].group as int == g,
+        forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==> (#[trigger] post.reqs@[rr]) == pre.reqs@[rr],
+        forall|gg: int| 0 <= gg < pre.shared@.len() && gg != g ==> {
+            &&& #[trigger] post.shared@[gg] == pre.shared@[gg]
+            &&& post.held@[gg] == pre.held@[gg]
+            &&& post.holders@[gg] == pre.holders@[gg]
+            &&& post.unheld_named@[gg] == pre.unheld_named@[gg]
+        },
+        Contexts::group_held_ok(
+            post.held@[g],
+            post.holders@[g],
+            post.reqs@.len() as int,
+            post.decls@.len() as int,
+            post.num_indices as int,
+        ),
+        Contexts::group_unheld_ok(
+            post.unheld_named@[g],
+            post.shared@[g].map_view(),
+            post.held@[g].map_view(),
+        ),
+        forall|d2: Key, cell: (int, int, int)| cell.0 != r && #[trigger] has_holder(post.holders@[g], d2, cell) ==>
+            has_holder(pre.holders@[g], d2, cell),
+        forall|d2: Key, cell: (int, int, int)| cell.0 != r && #[trigger] has_holder(pre.holders@[g], d2, cell) ==>
+            has_holder(post.holders@[g], d2, cell),
+        forall|d2: Key, cell: (int, int, int)|
+            #[trigger] has_holder(post.holders@[g], d2, cell) && cell.0 == r ==>
+            0 <= cell.1 < post.decls@.len()
+            && 0 <= cell.2 < post.num_indices as int
+            && post.reqs@[r].tab@[cell.1]@[cell.2] == Cell::Shared(d2),
+        forall|cc: int, kk: int| 0 <= cc < post.decls@.len() && 0 <= kk < post.num_indices as int ==>
+            match #[trigger] post.reqs@[r].tab@[cc]@[kk] {
+                Cell::Shared(d2) => has_holder(post.holders@[g], d2, (r, cc, kk)),
+                _ => true,
+            },
+    ensures
+        post.held_inv(),
+{
+    reveal(Contexts::held_inv);
+    assert forall|gg: int| 0 <= gg < post.shared@.len() implies {
+        &&& Contexts::group_held_ok(
+            #[trigger] post.held@[gg],
+            post.holders@[gg],
+            post.reqs@.len() as int,
+            post.decls@.len() as int,
+            post.num_indices as int,
+        )
+        &&& post.group_holders_match(gg, post.holders@[gg])
+    } by {
+        if gg == g {
+            assert(Contexts::group_held_ok(
+                pre.held@[gg],
+                pre.holders@[gg],
+                pre.reqs@.len() as int,
+                pre.decls@.len() as int,
+                pre.num_indices as int,
+            ));
+            assert(pre.group_holders_match(gg, pre.holders@[gg]));
+            assert forall|rr: int, cc: int, kk: int|
+                0 <= rr < post.reqs@.len()
+                && post.reqs@[rr].state == RequestState::Running
+                && post.reqs@[rr].group as int == gg
+                && 0 <= cc < post.decls@.len()
+                && 0 <= kk < post.num_indices as int implies
+                match #[trigger] post.reqs@[rr].tab@[cc]@[kk] {
+                    Cell::Shared(dx) => post.holders@[gg].dom().contains(dx) && post.holders@[gg][dx].contains((rr, cc, kk)),
+                    _ => true,
+                }
+            by {
+                if rr == r {
+                    if let Cell::Shared(dx) = post.reqs@[rr].tab@[cc]@[kk] {
+                        assert(has_holder(post.holders@[gg], dx, (rr, cc, kk)));
+                    }
+                } else {
+                    assert(post.reqs@[rr] == pre.reqs@[rr]);
+                    assert(pre.reqs@[rr].tab@[cc]@[kk] == post.reqs@[rr].tab@[cc]@[kk]);
+                    if let Cell::Shared(dx) = post.reqs@[rr].tab@[cc]@[kk] {
+                        assert(has_holder(pre.holders@[gg], dx, (rr, cc, kk)));
+                        assert(has_holder(post.holders@[gg], dx, (rr, cc, kk)));
+                    }
+                }
+            };
+            assert forall|dx: Key, cell: (int, int, int)|
+                post.holders@[gg].dom().contains(dx) && #[trigger] post.holders@[gg][dx].contains(cell) implies
+                post.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2)
+            by {
+                assert(has_holder(post.holders@[gg], dx, cell));
+                if cell.0 != r {
+                    assert(has_holder(pre.holders@[gg], dx, cell));
+                    assert(pre.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2));
+                    assert(post.reqs@[cell.0] == pre.reqs@[cell.0]);
+                }
+            };
+        } else {
+            assert(post.shared@[gg] == pre.shared@[gg]);
+            assert(Contexts::group_held_ok(
+                pre.held@[gg],
+                pre.holders@[gg],
+                pre.reqs@.len() as int,
+                pre.decls@.len() as int,
+                pre.num_indices as int,
+            ));
+            assert(pre.group_holders_match(gg, pre.holders@[gg]));
+            assert forall|rr: int, cc: int, kk: int|
+                0 <= rr < post.reqs@.len()
+                && post.reqs@[rr].state == RequestState::Running
+                && post.reqs@[rr].group as int == gg
+                && 0 <= cc < post.decls@.len()
+                && 0 <= kk < post.num_indices as int implies
+                match #[trigger] post.reqs@[rr].tab@[cc]@[kk] {
+                    Cell::Shared(dx) => post.holders@[gg].dom().contains(dx) && post.holders@[gg][dx].contains((rr, cc, kk)),
+                    _ => true,
+                }
+            by {
+                assert(rr != r);
+                assert(post.reqs@[rr] == pre.reqs@[rr]);
+                assert(pre.reqs@[rr].tab@[cc]@[kk] == post.reqs@[rr].tab@[cc]@[kk]);
+            };
+            assert forall|dx: Key, cell: (int, int, int)|
+                post.holders@[gg].dom().contains(dx) && #[trigger] post.holders@[gg][dx].contains(cell) implies
+                post.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2)
+            by {
+                assert(pre.holders@[gg].dom().contains(dx) && pre.holders@[gg][dx].contains(cell));
+                assert(pre.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2));
+                assert(cell.0 != r);
+                assert(post.reqs@[cell.0] == pre.reqs@[cell.0]);
+            };
+        }
+    };
+    assert forall|gg: int| 0 <= gg < post.shared@.len() implies Contexts::group_unheld_ok(
+        #[trigger] post.unheld_named@[gg],
+        post.shared@[gg].map_view(),
+        post.held@[gg].map_view(),
+    ) by {
+        if gg != g {
+            assert(Contexts::group_unheld_ok(
+                pre.unheld_named@[gg],
+                pre.shared@[gg].map_view(),
+                pre.held@[gg].map_view(),
+            ));
+        }
+    };
 }
 
 impl Contexts {
@@ -660,7 +813,6 @@ impl Contexts {
     /// crossed `boundary` (`commit_boundary`), `mask` flags the contexts that take a snapshot
     /// there, and `marks` holds each context's `unplaced_mark`.
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(80)]
     fn land(
         &mut self,
         r: usize,
@@ -682,6 +834,10 @@ impl Contexts {
             final(self).wf(),
             spec_commit(*old(self), *final(self), r, snaps@),
     {
+        hide(crate::collections::seqs_to_map);
+        hide(spec_chain);
+        hide(spec_chain_root);
+        hide(spec_final);
         let ghost pre = *self;
         let ghost p = self.reqs@[r as int];
         proof {
@@ -690,27 +846,10 @@ impl Contexts {
         let b = self.block_size;
         let ver = self.ver;
         let nc = self.decls.len();
-        let ni = self.num_indices;
+        let ghost ni = self.num_indices;
 
         // Take the request out of its slot; it goes back once it landed.
-        let mut req = Request {
-            state: RequestState::Free,
-            rec: Vec::new(),
-            inputs: Vec::new(),
-            salt: Ghost(Seq::empty()),
-            skip_reading_prefix_cache: false,
-            no_write: false,
-            n: 0,
-            group: 0,
-            chain: Vec::new(),
-            digests: None,
-            tab: Vec::new(),
-            snap_slot: Vec::new(),
-            live: Vec::new(),
-            steps: Vec::new(),
-            pval: Ghost(Seq::empty()),
-            lval: Ghost(Seq::empty()),
-        };
+        let mut req = vacant_request();
         self.reqs.set_and_swap(r, &mut req);
         proof {
             assert(req == p);
@@ -743,8 +882,11 @@ impl Contexts {
         keys::extend_chain(&mut req.chain, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), b);
 
         // The positions the steps still in flight reserve past the landing one.
-        let rest_bound = Self::sum_bounds(&req.steps, Ghost(pre.max_len as nat));
         let rest_len = req.steps.len();
+        let rest_bound = sum_step_bounds(&req.steps, rest_len, Ghost(pre.max_len as nat));
+        proof {
+            assert(req.steps@.subrange(0, rest_len as int) =~= req.steps@);
+        }
         let upper = n + landed.bound + rest_bound;
         let done = req.rec.len() >= self.max_len;
 
@@ -752,20 +894,55 @@ impl Contexts {
         // every cell is walked.
         let g = req.group;
         proof {
-            reveal(Contexts::held_inv);
-            assert(pre.held_inv());
+            assert(
+                self.held@.len() == self.shared@.len()
+                    && self.holders@.len() == self.shared@.len()
+                    && self.unheld_named@.len() == self.shared@.len()
+                    && Contexts::group_held_ok(
+                        pre.held@[g as int],
+                        pre.holders@[g as int],
+                        pre.reqs@.len() as int,
+                        nc as int,
+                        ni as int,
+                    )
+                    && pre.group_holders_match(g as int, pre.holders@[g as int])
+                    && Contexts::group_unheld_ok(
+                        pre.unheld_named@[g as int],
+                        pre.shared@[g as int].map_view(),
+                        pre.held@[g as int].map_view(),
+                    )
+            ) by {
+                reveal(Contexts::held_inv);
+                assert(pre.held_inv());
+                assert(pre.state_wf());
+                assert(0 <= (g as int) < pre.shared@.len());
+                assert(self.shared@ == pre.shared@);
+                assert(self.held@ == pre.held@);
+                assert(self.holders@ == pre.holders@);
+                assert(self.unheld_named@ == pre.unheld_named@);
+                assert(Contexts::group_held_ok(
+                    pre.held@[g as int],
+                    pre.holders@[g as int],
+                    pre.reqs@.len() as int,
+                    pre.decls@.len() as int,
+                    pre.num_indices as int,
+                ));
+                assert(Contexts::group_unheld_ok(
+                    pre.unheld_named@[g as int],
+                    pre.shared@[g as int].map_view(),
+                    pre.held@[g as int].map_view(),
+                ));
+            };
         }
         let mut map: DenseMap<Key, Shared> = DenseMap::new();
         self.shared.set_and_swap(g, &mut map);
-        let mut held_map: DenseMap<Key, usize> = DenseMap::new();
+        let mut held_map: DenseMap<Key, u128> = DenseMap::new();
         self.held.set_and_swap(g, &mut held_map);
-        let mut unheld_map: DenseMap<usize, usize> = DenseMap::new();
+        let mut unheld_map: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g, &mut unheld_map);
         let mut g_holders: Ghost<Map<Key, Set<(int, int, int)>>> = Ghost(self.holders@[g as int]);
         proof {
             lemma_map_at_start(pre, p, snaps@);
-            assert(Contexts::group_held_ok(held_map, g_holders@));
-            assert(pre.group_holders_match(g as int, g_holders@));
             assert forall|d2: Key, cell: (int, int, int)|
                 #[trigger] has_holder(g_holders@, d2, cell) && cell.0 == r as int implies
                 0 <= cell.1 < nc && 0 <= cell.2 < ni && req.tab@[cell.1]@[cell.2] == Cell::Shared(d2)
@@ -786,7 +963,6 @@ impl Contexts {
         let mut released: Vec<(usize, usize)> = Vec::new();
         let mut inserted: DenseMap<Key, ()> = DenseMap::new();
         proof {
-            reveal(commit_inserted);
             assert(p.snap_slot@.len() == nc && forall|cc: int|
                 0 <= cc < nc && pre.decls@[cc].kind == Kind::Overwrite
                 ==> row_snap_slot_ok(#[trigger] p.tab@[cc]@, p.snap_slot@[cc], ni as int)) by {
@@ -796,7 +972,9 @@ impl Contexts {
                 assert(pre.reqs@[r as int] == p);
             };
             assert(map.map_view() == pre.shared@[g as int].map_view());
-            assert(commit_inserted(pre, g as int, map.map_view(), inserted.dom_spec()));
+            assert(commit_inserted(pre, g as int, map.map_view(), inserted.dom_spec())) by {
+                reveal(commit_inserted);
+            };
         }
         let ghost mid = *self;
         let mut c: usize = 0;
@@ -834,6 +1012,7 @@ impl Contexts {
                 forall|cc: int| c <= cc < nc ==> (#[trigger] req.tab@[cc])@ == p.tab@[cc]@,
                 req.state == p.state,
                 req.n == p.n,
+                req.skip_reading_prefix_cache == p.skip_reading_prefix_cache,
                 req.no_write == p.no_write,
                 req.group == p.group,
                 req.steps@ == commit_rest(p),
@@ -847,8 +1026,8 @@ impl Contexts {
                 g == p.group,
                 map.wf(),
                 inserted.wf(),
-                Contexts::group_held_ok(held_map, g_holders@),
-                unheld_map.wf(),
+                Contexts::group_held_ok(held_map, g_holders@, pre.reqs@.len() as int, nc as int, ni as int),
+                Contexts::group_unheld_ok(unheld_map, map.map_view(), held_map.map_view()),
                 forall|d2: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(g_holders@, d2, cell) ==>
                     has_holder(pre.holders@[g as int], d2, cell),
                 forall|d2: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(pre.holders@[g as int], d2, cell) ==>
@@ -910,8 +1089,8 @@ impl Contexts {
                     &mut held_map,
                     &mut unheld_map,
                     &mut g_holders,
-                    &req.rec,
-                    &req.inputs,
+                    Ghost(req.rec@),
+                    Ghost(req.inputs@),
                     &req.chain,
                     ver,
                     b,
@@ -963,84 +1142,64 @@ impl Contexts {
         self.holders = Ghost(self.holders@.update(g as int, g_holders@));
 
         if done {
-            // Put `req` back while still `Running` so `held_inv()` holds for `release_cells(r)`.
+            // Put `req` back with its landed `n = kept` while still `Running` so `held_inv()` and
+            // `spec_active_bounds` hold for `release_cells(r)`.
+            req.n = kept;
             self.reqs.set_and_swap(r, &mut req);
             proof {
-                reveal(Contexts::held_inv);
-                assert forall|gg: int| 0 <= gg < self.shared@.len() implies {
-                    &&& Contexts::group_held_ok(#[trigger] self.held@[gg], self.holders@[gg])
-                    &&& self.group_holders_match(gg, self.holders@[gg])
-                } by {
-                    if gg == g as int {
-                        assert forall|rr: int, cc: int, kk: int|
-                            0 <= rr < self.reqs@.len()
-                            && self.reqs@[rr].state == RequestState::Running
-                            && self.reqs@[rr].group as int == gg
-                            && 0 <= cc < self.decls@.len()
-                            && 0 <= kk < self.num_indices as int implies
-                            match #[trigger] self.reqs@[rr].tab@[cc]@[kk] {
-                                Cell::Shared(dx) => self.holders@[gg].dom().contains(dx) && self.holders@[gg][dx].contains((rr, cc, kk)),
-                                _ => true,
+                lemma_land_held_inv(pre, *self, r as int, g as int);
+                assert(
+                    spec_upper(self.reqs@[r as int]) <= self.max_len as int
+                        && spec_active_bounds(
+                            self.decls@,
+                            self.reqs@[r as int].tab@,
+                            self.reqs@[r as int].snap_slot@,
+                            self.reqs@[r as int].n as int,
+                            spec_upper(self.reqs@[r as int]),
+                            self.reqs@[r as int].steps@.len() > 0,
+                            self.block_size as int,
+                            self.num_indices as int,
+                        )
+                ) by {
+                    reveal(row_snap_slot_ok);
+                    let qr = self.reqs@[r as int];
+                    assert(qr.n == kept && qr.steps@ == commit_rest(p));
+                    assert(spec_upper(qr) == kept as int + rest_bound as int);
+                    assert(spec_upper(qr) <= pre.max_len as int);
+                    assert forall|cc: int, kk: int|
+                        0 <= cc < nc && 0 <= kk < ni && (#[trigger] qr.tab@[cc]@[kk]) != Cell::Empty
+                    implies {
+                        let d = self.decls@[cc];
+                        if d.kind == Kind::Overwrite {
+                            qr.snap_slot@[cc] == Some(kk as usize)
+                        } else {
+                            let uc = spec_upper(qr) + if qr.steps@.len() > 0 { d.ahead as int } else { 0 };
+                            &&& kk * (b as int) < uc
+                            &&& (d.window == 0 || (kk + 1) * (b as int) + (d.window as int) > kept as int)
+                        }
+                    } by {
+                        let d = self.decls@[cc];
+                        if d.kind == Kind::Overwrite {
+                            assert(row_snap_slot_ok(qr.tab@[cc]@, qr.snap_slot@[cc], ni as int));
+                        } else {
+                            assert(commit_cell(pre, p, snaps@, cc, kk, qr.tab@[cc]@[kk]));
+                            assert(commit_reserved(pre, p, cc) == spec_upper(qr) + if qr.steps@.len() > 0 { d.ahead as int } else { 0 });
+                            match qr.tab@[cc]@[kk] {
+                                Cell::Empty => {},
+                                Cell::Own => {
+                                    assert(!commit_dropped(pre, p, cc, kk));
+                                    assert(!commit_passed(pre, p, cc, kk));
+                                    assert(kk * (b as int) < commit_reserved(pre, p, cc));
+                                },
+                                Cell::Shared(_) => {
+                                    assert(!commit_passed(pre, p, cc, kk));
+                                    assert((kk + 1) * (b as int) <= kept as int);
+                                    assert(kk * (b as int) < (kk + 1) * (b as int)) by (nonlinear_arith)
+                                        requires b >= 1;
+                                },
                             }
-                        by {
-                            if rr == r as int {
-                                if let Cell::Shared(dx) = self.reqs@[rr].tab@[cc]@[kk] {
-                                    assert(has_holder(self.holders@[gg], dx, (rr, cc, kk)));
-                                }
-                            } else {
-                                assert(self.reqs@[rr] == pre.reqs@[rr]);
-                                assert(pre.reqs@[rr].tab@[cc]@[kk] == self.reqs@[rr].tab@[cc]@[kk]);
-                                if let Cell::Shared(dx) = self.reqs@[rr].tab@[cc]@[kk] {
-                                    assert(has_holder(pre.holders@[gg], dx, (rr, cc, kk)));
-                                    assert(has_holder(self.holders@[gg], dx, (rr, cc, kk)));
-                                }
-                            }
-                        };
-                        assert forall|dx: Key, cell: (int, int, int)|
-                            self.holders@[gg].dom().contains(dx) && #[trigger] self.holders@[gg][dx].contains(cell) implies
-                            self.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2)
-                        by {
-                            assert(has_holder(self.holders@[gg], dx, cell));
-                            if cell.0 != r as int {
-                                assert(has_holder(pre.holders@[gg], dx, cell));
-                                assert(pre.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2));
-                                assert(self.reqs@[cell.0] == pre.reqs@[cell.0]);
-                            }
-                        };
-                    } else {
-                        assert(self.held@[gg] == pre.held@[gg]);
-                        assert(self.holders@[gg] == pre.holders@[gg]);
-                        assert(self.unheld_named@[gg] == pre.unheld_named@[gg]);
-                        assert forall|rr: int, cc: int, kk: int|
-                            0 <= rr < self.reqs@.len()
-                            && self.reqs@[rr].state == RequestState::Running
-                            && self.reqs@[rr].group as int == gg
-                            && 0 <= cc < self.decls@.len()
-                            && 0 <= kk < self.num_indices as int implies
-                            match #[trigger] self.reqs@[rr].tab@[cc]@[kk] {
-                                Cell::Shared(dx) => self.holders@[gg].dom().contains(dx) && self.holders@[gg][dx].contains((rr, cc, kk)),
-                                _ => true,
-                            }
-                        by {
-                            assert(rr != r as int);
-                            assert(self.reqs@[rr] == pre.reqs@[rr]);
-                            assert(pre.reqs@[rr].tab@[cc]@[kk] == self.reqs@[rr].tab@[cc]@[kk]);
-                        };
-                        assert forall|dx: Key, cell: (int, int, int)|
-                            self.holders@[gg].dom().contains(dx) && #[trigger] self.holders@[gg][dx].contains(cell) implies
-                            self.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2)
-                        by {
-                            assert(pre.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2));
-                            assert(cell.0 != r as int);
-                            assert(self.reqs@[cell.0] == pre.reqs@[cell.0]);
-                        };
-                    }
-                };
-                assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
-                    if gg != g as int {
-                        assert(self.unheld_named@[gg] == pre.unheld_named@[gg]);
-                        assert(pre.unheld_named@[gg].wf());
-                    }
+                        }
+                    };
                 };
             }
             let mut gone = self.release_cells(r);
@@ -1091,88 +1250,42 @@ impl Contexts {
                     assert(after_rel.reqs@[rr] == pre.reqs@[rr]);
                 };
                 lemma_snap_slot_frame(pre, *self);
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                    &&& rr < pre.reqs@.len()
+                    &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                    &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                    &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                    &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                    &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+                } by {
+                    if rr == r as int {
+                        assert(after_rel.reqs@[rr].digests == pre.reqs@[rr].digests);
+                        assert(pre.reqs@[rr].digests.is_none()) by {
+                            reveal(Contexts::digests_inv);
+                            assert(pre.reqs@[rr].state == RequestState::Running);
+                        };
+                    } else {
+                        assert(self.reqs@[rr] == after_rel.reqs@[rr]);
+                        assert(after_rel.reqs@[rr] == pre.reqs@[rr]);
+                    }
+                };
+                lemma_digests_frame(pre, *self);
+                assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                    self.reqs@[i].state != RequestState::Free
+                by {
+                    if i != r as int {
+                        assert(self.reqs@[i] == after_rel.reqs@[i]);
+                        assert(after_rel.reqs@[i] == pre.reqs@[i]);
+                    }
+                };
+                lemma_free_hint_frame(pre, *self);
             }
         } else {
             req.n = kept;
             req.pval = Ghost(commit_pval(pre, p, req.tab@));
             self.reqs.set_and_swap(r, &mut req);
             proof {
-                reveal(Contexts::held_inv);
-                assert forall|gg: int| 0 <= gg < self.shared@.len() implies {
-                    &&& Contexts::group_held_ok(#[trigger] self.held@[gg], self.holders@[gg])
-                    &&& self.group_holders_match(gg, self.holders@[gg])
-                } by {
-                    if gg == g as int {
-                        assert forall|rr: int, cc: int, kk: int|
-                            0 <= rr < self.reqs@.len()
-                            && self.reqs@[rr].state == RequestState::Running
-                            && self.reqs@[rr].group as int == gg
-                            && 0 <= cc < self.decls@.len()
-                            && 0 <= kk < self.num_indices as int implies
-                            match #[trigger] self.reqs@[rr].tab@[cc]@[kk] {
-                                Cell::Shared(dx) => self.holders@[gg].dom().contains(dx) && self.holders@[gg][dx].contains((rr, cc, kk)),
-                                _ => true,
-                            }
-                        by {
-                            if rr == r as int {
-                                if let Cell::Shared(dx) = self.reqs@[rr].tab@[cc]@[kk] {
-                                    assert(has_holder(self.holders@[gg], dx, (rr, cc, kk)));
-                                }
-                            } else {
-                                assert(self.reqs@[rr] == pre.reqs@[rr]);
-                                assert(pre.reqs@[rr].tab@[cc]@[kk] == self.reqs@[rr].tab@[cc]@[kk]);
-                                if let Cell::Shared(dx) = self.reqs@[rr].tab@[cc]@[kk] {
-                                    assert(has_holder(pre.holders@[gg], dx, (rr, cc, kk)));
-                                    assert(has_holder(self.holders@[gg], dx, (rr, cc, kk)));
-                                }
-                            }
-                        };
-                        assert forall|dx: Key, cell: (int, int, int)|
-                            self.holders@[gg].dom().contains(dx) && #[trigger] self.holders@[gg][dx].contains(cell) implies
-                            self.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2)
-                        by {
-                            assert(has_holder(self.holders@[gg], dx, cell));
-                            if cell.0 != r as int {
-                                assert(has_holder(pre.holders@[gg], dx, cell));
-                                assert(pre.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2));
-                                assert(self.reqs@[cell.0] == pre.reqs@[cell.0]);
-                            }
-                        };
-                    } else {
-                        assert(self.held@[gg] == pre.held@[gg]);
-                        assert(self.holders@[gg] == pre.holders@[gg]);
-                        assert(self.unheld_named@[gg] == pre.unheld_named@[gg]);
-                        assert forall|rr: int, cc: int, kk: int|
-                            0 <= rr < self.reqs@.len()
-                            && self.reqs@[rr].state == RequestState::Running
-                            && self.reqs@[rr].group as int == gg
-                            && 0 <= cc < self.decls@.len()
-                            && 0 <= kk < self.num_indices as int implies
-                            match #[trigger] self.reqs@[rr].tab@[cc]@[kk] {
-                                Cell::Shared(dx) => self.holders@[gg].dom().contains(dx) && self.holders@[gg][dx].contains((rr, cc, kk)),
-                                _ => true,
-                            }
-                        by {
-                            assert(rr != r as int);
-                            assert(self.reqs@[rr] == pre.reqs@[rr]);
-                            assert(pre.reqs@[rr].tab@[cc]@[kk] == self.reqs@[rr].tab@[cc]@[kk]);
-                        };
-                        assert forall|dx: Key, cell: (int, int, int)|
-                            self.holders@[gg].dom().contains(dx) && #[trigger] self.holders@[gg][dx].contains(cell) implies
-                            self.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2)
-                        by {
-                            assert(pre.cell_holds_shared(gg, dx, cell.0, cell.1, cell.2));
-                            assert(cell.0 != r as int);
-                            assert(self.reqs@[cell.0] == pre.reqs@[cell.0]);
-                        };
-                    }
-                };
-                assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
-                    if gg != g as int {
-                        assert(self.unheld_named@[gg] == pre.unheld_named@[gg]);
-                        assert(pre.unheld_named@[gg].wf());
-                    }
-                };
+                lemma_land_held_inv(pre, *self, r as int, g as int);
                 assert(self.snap_slot_inv()) by {
                     reveal(Contexts::snap_slot_inv);
                     reveal(row_snap_slot_ok);
@@ -1204,6 +1317,32 @@ impl Contexts {
                         }
                     };
                 };
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                    &&& rr < pre.reqs@.len()
+                    &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                    &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                    &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                    &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                    &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+                } by {
+                    if rr == r as int {
+                        assert(pre.reqs@[rr].digests.is_none()) by {
+                            reveal(Contexts::digests_inv);
+                            assert(pre.reqs@[rr].state == RequestState::Running);
+                        };
+                    } else {
+                        assert(self.reqs@[rr] == pre.reqs@[rr]);
+                    }
+                };
+                lemma_digests_frame(pre, *self);
+                assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                    self.reqs@[i].state != RequestState::Free
+                by {
+                    if i != r as int {
+                        assert(self.reqs@[i] == pre.reqs@[i]);
+                    }
+                };
+                lemma_free_hint_frame(pre, *self);
             }
         }
 
@@ -1271,53 +1410,60 @@ impl Contexts {
             lemma_id_index_frame(pre, post);
             lemma_held_inv_same_reqs(before_emit, post);
             lemma_snap_slot_same_reqs(before_emit, post);
+            lemma_digests_same_reqs(before_emit, post);
+            lemma_free_hint_same_reqs(before_emit, post);
+            Self::lemma_commit_tail_count(pre, post, r, snaps@);
         }
     }
 
-    /// The sum of the bounds of `steps` (`spec_sum_bounds`), at most `cap`.
-    fn sum_bounds(steps: &Vec<Step>, Ghost(cap): Ghost<nat>) -> (res: usize)
-        requires
-            spec_sum_bounds(steps@) <= cap,
-            cap <= usize::MAX,
-        ensures
-            res as int == spec_sum_bounds(steps@),
-    {
-        let mut sum: usize = 0;
-        let mut i: usize = 0;
-        while i < steps.len()
-            invariant
-                0 <= i <= steps@.len(),
-                spec_sum_bounds(steps@) <= cap,
-                cap <= usize::MAX,
-                sum as int == spec_sum_bounds(steps@.subrange(0, i as int)),
-            decreases steps@.len() - i,
-        {
-            proof {
-                lemma_sum_bounds_subrange_mono(steps@, i as int + 1, steps@.len() as int);
-                assert(steps@.subrange(0, steps@.len() as int) =~= steps@);
-                assert(steps@.subrange(0, i as int + 1).drop_last() =~= steps@.subrange(0, i as int));
-            }
-            sum = sum + steps[i].bound;
-            i = i + 1;
+    /// `Commit` never inserts a `KeyForm::Tail` block, so `tail_count_inv` is preserved.
+proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps: Seq<usize>)
+    requires
+        pre.tail_count_inv(),
+        spec_commit(pre, post, r, snaps),
+        post.tail_count@ == pre.tail_count@,
+    ensures
+        post.tail_count_inv(),
+{
+    reveal(spec_commit);
+    reveal(Contexts::tail_count_inv);
+    let g = pre.reqs@[r as int].group as int;
+    assert forall|gg: int| 0 <= gg < post.shared@.len() implies
+        #[trigger] post.tail_count@[gg] as nat == Contexts::group_tails_of(post.shared@[gg].map_view()).len()
+    by {
+        if gg != g {
+            assert(spec_group_same(pre, post, gg));
+            assert(post.shared@[gg].map_view() == pre.shared@[gg].map_view());
+            assert(post.tail_count@[gg] == pre.tail_count@[gg]);
+        } else {
+            assert forall|d: Key|
+                (#[trigger] pre.shared@[g].map_view().contains_key(d) && pre.shared@[g].map_view()[d].form == KeyForm::Tail)
+                    <==> (post.shared@[g].map_view().contains_key(d) && post.shared@[g].map_view()[d].form == KeyForm::Tail)
+            by {
+                if pre.has(g, d) {
+                    assert(post.has(g, d) && post.entry(g, d) == pre.entry(g, d));
+                } else if post.has(g, d) {
+                    assert(post.entry(g, d).form != KeyForm::Tail);
+                }
+            };
+            lemma_group_tails_same(pre.shared@[g].map_view(), post.shared@[g].map_view());
         }
-        proof {
-            assert(steps@.subrange(0, steps@.len() as int) =~= steps@);
-        }
-        sum
-    }
+    };
+}
 
-    /// Walks the cells of appended context `c` the landing can change (`commit_lo ..
-    /// commit_hi`): drops what the window passed or the steps in flight no longer reserve,
-    /// publishes (or maps) the private blocks the kept positions fill, and leaves the others.
+    /// Walks the cells of appended context `c` across the two active sub-ranges inside
+    /// `commit_lo .. commit_hi`: for a sliding window (`w > 0`), the front range sliding out of
+    /// the window (`lo .. slide_hi`) and the back advancing range (`adv .. hi`), skipping the
+    /// untouched window interior (`slide_hi .. adv`) in O(1); for an unbounded context (`w == 0`),
+    /// `lo == slide_hi == adv` so only `adv .. hi` runs.
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(60)]
     fn land_row(
         decl: &ContextDecl,
         c: usize,
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
-        held_map: &mut DenseMap<Key, usize>,
-        unheld_map: &mut DenseMap<usize, usize>,
+        held_map: &mut DenseMap<Key, u128>,
+        unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
         rec: &Vec<Token>,
         inputs: &Vec<Placeholder>,
@@ -1358,8 +1504,8 @@ impl Contexts {
             forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
             old(map).wf(),
             old(inserted).wf(),
-            Contexts::group_held_ok(*old(held_map), old(g_holders)@),
-            old(unheld_map).wf(),
+            Contexts::group_held_ok(*old(held_map), old(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*old(unheld_map), old(map).map_view(), old(held_map).map_view()),
             forall|d2: Key, cell: (int, int, int)|
                 #[trigger] has_holder(old(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
                 0 <= cell.2 < pre.num_indices as int && old(row)@[cell.2] == Cell::Shared(d2),
@@ -1373,8 +1519,8 @@ impl Contexts {
         ensures
             final(map).wf(),
             final(inserted).wf(),
-            Contexts::group_held_ok(*final(held_map), final(g_holders)@),
-            final(unheld_map).wf(),
+            Contexts::group_held_ok(*final(held_map), final(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*final(unheld_map), final(map).map_view(), final(held_map).map_view()),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
                 has_holder(old(g_holders)@, d2, cell),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
@@ -1393,22 +1539,17 @@ impl Contexts {
             forall|k: int| 0 <= k < pre.num_indices as int ==>
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
     {
-        // The walk passes the request's chain values and block keys on to `land_cell` and the
-        // catalogue lemmas as they are: their digest preimages, whose domain tags are byte
-        // literals the solver would expand byte by byte, play no part in this proof.
+        hide(crate::collections::seqs_to_map);
         hide(spec_chain);
         hide(spec_chain_root);
         hide(spec_final);
         let ghost p = pre.reqs@[r];
-        let ghost h0 = g_holders@;
         proof {
             lemma_landing(pre, r);
         }
         let w = decl.window;
         let ahead = decl.ahead;
 
-        // The cells the landing can change: from the committed positions less the window to
-        // the end of the old reservation (its `ahead` included, a step being in flight).
         let ghost bi = b as int;
         let ghost ni = pre.num_indices as int;
         proof {
@@ -1424,12 +1565,21 @@ impl Contexts {
                     x <= ni * bi + bi - 1;
         }
         let lo = (if n >= w { n - w } else { 0 }) / b;
+        let adv = n / b;
         let hi = (upper + ahead + b - 1) / b;
         let reserved = kept + rest_bound + if rest_len > 0 { ahead } else { 0 };
+        let slide_raw = if w > 0 && kept >= w { (kept - w) / b } else { lo };
+        let slide_hi = if slide_raw < adv { slide_raw } else { adv };
         proof {
             assert(reserved as int == commit_reserved(pre, p, c as int));
             assert(lo as int == commit_lo(pre, p, c as int));
             assert(hi as int == commit_hi(pre, p, c as int));
+            lemma_div_is_ordered(if n >= w { n - w } else { 0 }, n as int, bi);
+            lemma_div_is_ordered(n as int, upper as int + ahead as int + bi - 1, bi);
+            if w > 0 && kept >= w {
+                lemma_div_is_ordered(if n >= w { n - w } else { 0 }, (kept - w) as int, bi);
+            }
+            assert(lo <= slide_hi && slide_hi <= adv && adv <= hi && hi <= ni);
         }
 
         // The cells below `lo` add nothing to the catalogue.
@@ -1440,8 +1590,174 @@ impl Contexts {
             lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, 0, c as int, lo as int);
         }
 
-        let mut k: usize = lo;
-        while k < hi
+        // 1. Front sliding-out sub-range `[lo .. slide_hi)` (0–1 blocks per decode step).
+        Self::land_range(
+            decl, c, lo, slide_hi, row, map, held_map, unheld_map, g_holders, rec, inputs, chain,
+            ver, b, n, kept, no_write, reserved, published, released, inserted, Ghost(pre),
+            Ghost(r), Ghost(snaps),
+        );
+
+        // 2. Skip the untouched middle of the sliding window `[slide_hi .. adv)` in O(1).
+        proof {
+            assert forall|k2: int| slide_hi as int <= k2 < adv as int implies {
+                &&& !commit_full(pre, p, c as int, k2)
+                &&& commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
+            } by {
+                assert(row@[k2] == p.tab@[c as int]@[k2]);
+                lemma_commit_window_mid(pre, r, snaps, c as int, k2);
+            };
+            assert forall|c2: int, k2: int|
+                0 <= c2 < pre.decls@.len() && 0 <= k2 < ni
+                && !commit_before(c2, k2, c as int, slide_hi as int)
+                && commit_before(c2, k2, c as int, adv as int)
+                && #[trigger] commit_fresh(pre, p, c2, k2) implies
+                exists|y: Key| map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
+            by {
+                assert(c2 == c as int && slide_hi as int <= k2 < adv as int);
+                lemma_commit_window_mid(pre, r, snaps, c as int, k2);
+            };
+            lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, slide_hi as int, c as int, adv as int);
+        }
+
+        let ghost mid_row = row@;
+        // 3. Back advancing sub-range `[adv .. hi)` (1–step_blocks blocks).
+        Self::land_range(
+            decl, c, adv, hi, row, map, held_map, unheld_map, g_holders, rec, inputs, chain,
+            ver, b, n, kept, no_write, reserved, published, released, inserted, Ghost(pre),
+            Ghost(r), Ghost(snaps),
+        );
+
+        // The cells outside `[lo .. slide_hi) ∪ [adv .. hi)` stay unchanged and add nothing.
+        proof {
+            assert forall|k2: int| 0 <= k2 < ni implies commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2]) by {
+                if k2 < lo as int || k2 >= hi as int {
+                    assert(row@[k2] == p.tab@[c as int]@[k2]);
+                    lemma_commit_outside(pre, r, snaps, c as int, k2);
+                } else if k2 < slide_hi as int {
+                    assert(row@[k2] == mid_row[k2]);
+                } else if k2 < adv as int {
+                    assert(row@[k2] == mid_row[k2]);
+                }
+            };
+            assert forall|c2: int, k2: int|
+                0 <= c2 < pre.decls@.len() && 0 <= k2 < ni
+                && !commit_before(c2, k2, c as int, hi as int) && commit_before(c2, k2, c as int + 1, 0)
+                && #[trigger] commit_fresh(pre, p, c2, k2) implies
+                exists|y: Key| map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
+            by {
+                lemma_commit_outside(pre, r, snaps, c as int, k2);
+            };
+            lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, hi as int, c as int + 1, 0);
+        }
+    }
+
+    /// Walks `[start .. end)` of appended context `c` inside `commit_lo .. commit_hi`, calling
+    /// [`Self::land_cell`] on each cell and preserving every cell outside `[start .. end)`.
+    #[verifier::spinoff_prover]
+    fn land_range(
+        decl: &ContextDecl,
+        c: usize,
+        start: usize,
+        end: usize,
+        row: &mut Vec<Cell>,
+        map: &mut DenseMap<Key, Shared>,
+        held_map: &mut DenseMap<Key, u128>,
+        unheld_map: &mut DenseMap<(usize, usize), usize>,
+        g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
+        rec: &Vec<Token>,
+        inputs: &Vec<Placeholder>,
+        chain: &Vec<Key>,
+        ver: usize,
+        b: usize,
+        n: usize,
+        kept: usize,
+        no_write: bool,
+        reserved: usize,
+        published: &mut Vec<(usize, usize, BlockKey)>,
+        released: &mut Vec<(usize, usize)>,
+        inserted: &mut DenseMap<Key, ()>,
+        Ghost(pre): Ghost<Contexts>,
+        Ghost(r): Ghost<int>,
+        Ghost(snaps): Ghost<Seq<usize>>,
+    )
+        requires
+            pre.state_wf(),
+            commit_landing(pre, r),
+            0 <= c < pre.decls@.len(),
+            *decl == pre.decls@[c as int],
+            decl.kind == Kind::Append,
+            ver == pre.ver,
+            b == pre.block_size,
+            n == pre.reqs@[r].n,
+            kept == pre.reqs@[r].steps@[0].committed_pos,
+            no_write == pre.reqs@[r].no_write,
+            (kept as int) < rec@.len(),
+            reserved as int == commit_reserved(pre, pre.reqs@[r], c as int),
+            kept <= reserved,
+            commit_lo(pre, pre.reqs@[r], c as int) <= start,
+            start <= end,
+            end <= commit_hi(pre, pre.reqs@[r], c as int),
+            commit_hi(pre, pre.reqs@[r], c as int) <= pre.num_indices,
+            (pre.num_indices as int) * (b as int) <= usize::MAX,
+            decl.after <= 1,
+            decl.by_content ==> decl.after == 0,
+            rec@ == pre.reqs@[r].steps@[0].record@,
+            inputs@ == pre.reqs@[r].inputs@,
+            chain@.len() == (rec@.len() as int) / (b as int) + 1,
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
+            old(row)@.len() == pre.num_indices,
+            forall|k2: int| start as int <= k2 < end as int ==>
+                (#[trigger] old(row)@[k2]) == pre.reqs@[r].tab@[c as int]@[k2],
+            old(map).wf(),
+            old(inserted).wf(),
+            Contexts::group_held_ok(*old(held_map), old(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*old(unheld_map), old(map).map_view(), old(held_map).map_view()),
+            forall|d2: Key, cell: (int, int, int)|
+                #[trigger] has_holder(old(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
+                0 <= cell.2 < pre.num_indices as int && old(row)@[cell.2] == Cell::Shared(d2),
+            forall|kk: int| 0 <= kk < pre.num_indices as int ==>
+                match #[trigger] old(row)@[kk] {
+                    Cell::Shared(d2) => has_holder(old(g_holders)@, d2, (r, c as int, kk)),
+                    _ => true,
+                },
+            commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, start as int),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted).dom_spec()),
+        ensures
+            final(row)@.len() == old(row)@.len(),
+            forall|k2: int| 0 <= k2 < pre.num_indices as int ==> if start as int <= k2 < end as int {
+                commit_cell(pre, pre.reqs@[r], snaps, c as int, k2, #[trigger] final(row)@[k2])
+            } else {
+                final(row)@[k2] == old(row)@[k2]
+            },
+            final(map).wf(),
+            final(inserted).wf(),
+            Contexts::group_held_ok(*final(held_map), final(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*final(unheld_map), final(map).map_view(), final(held_map).map_view()),
+            forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
+                has_holder(old(g_holders)@, d2, cell),
+            forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
+                has_holder(final(g_holders)@, d2, cell),
+            forall|d2: Key, cell: (int, int, int)|
+                #[trigger] has_holder(final(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
+                0 <= cell.2 < pre.num_indices as int && final(row)@[cell.2] == Cell::Shared(d2),
+            forall|kk: int| 0 <= kk < pre.num_indices as int ==>
+                match #[trigger] final(row)@[kk] {
+                    Cell::Shared(d2) => has_holder(final(g_holders)@, d2, (r, c as int, kk)),
+                    _ => true,
+                },
+            commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, end as int),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
+    {
+        hide(crate::collections::seqs_to_map);
+        hide(spec_chain);
+        hide(spec_chain_root);
+        hide(spec_final);
+        let ghost p = pre.reqs@[r];
+        let ghost h0 = g_holders@;
+        let ghost row0 = row@;
+        let ghost ni = pre.num_indices as int;
+        let mut k: usize = start;
+        while k < end
             invariant
                 pre.state_wf(),
                 commit_landing(pre, r),
@@ -1449,10 +1765,8 @@ impl Contexts {
                 0 <= c < pre.decls@.len(),
                 *decl == pre.decls@[c as int],
                 decl.kind == Kind::Append,
-                w == decl.window,
                 ver == pre.ver,
                 b == pre.block_size,
-                bi == b as int,
                 ni == pre.num_indices as int,
                 kept == p.steps@[0].committed_pos,
                 n == p.n,
@@ -1460,12 +1774,11 @@ impl Contexts {
                 (kept as int) < rec@.len(),
                 reserved as int == commit_reserved(pre, p, c as int),
                 kept <= reserved,
-                lo as int == commit_lo(pre, p, c as int),
-                hi as int == commit_hi(pre, p, c as int),
-                hi as int <= ni,
-                lo <= k,
-                k <= hi || k == lo,
-                (ni as int) * bi <= usize::MAX,
+                commit_lo(pre, p, c as int) <= start,
+                start <= k <= end,
+                end <= commit_hi(pre, p, c as int),
+                commit_hi(pre, p, c as int) <= ni,
+                (ni as int) * (b as int) <= usize::MAX,
                 decl.after <= 1,
                 decl.by_content ==> decl.after == 0,
                 rec@ == p.steps@[0].record@,
@@ -1473,14 +1786,16 @@ impl Contexts {
                 chain@.len() == (rec@.len() as int) / (b as int) + 1,
                 forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(p.salt@, rec@, inputs@, j as nat, b as nat),
                 row@.len() == ni,
-                forall|k2: int| 0 <= k2 < ni ==> if lo as int <= k2 < k as int {
+                row0.len() == ni,
+                forall|k2: int| start as int <= k2 < end as int ==> row0[k2] == p.tab@[c as int]@[k2],
+                forall|k2: int| 0 <= k2 < ni ==> if start as int <= k2 < k as int {
                     commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
                 } else {
-                    row@[k2] == p.tab@[c as int]@[k2]
+                    row@[k2] == row0[k2]
                 },
                 map.wf(),
-                Contexts::group_held_ok(*held_map, g_holders@),
-                unheld_map.wf(),
+                Contexts::group_held_ok(*held_map, g_holders@, pre.reqs@.len() as int, pre.decls@.len() as int, ni),
+                Contexts::group_unheld_ok(*unheld_map, map.map_view(), held_map.map_view()),
                 forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(g_holders@, d2, cell) ==>
                     has_holder(h0, d2, cell),
                 forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(h0, d2, cell) ==>
@@ -1496,38 +1811,13 @@ impl Contexts {
                 commit_map_at(pre, p, snaps, map.map_view(), c as int, k as int),
                 inserted.wf(),
                 commit_inserted(pre, p.group as int, map.map_view(), inserted.dom_spec()),
-            decreases hi - k,
+            decreases end - k,
         {
             Self::land_cell(
                 decl, c, k, row, map, held_map, unheld_map, g_holders, rec, inputs, chain, ver, b, n,
                 kept, no_write, reserved, published, released, inserted, Ghost(pre), Ghost(r), Ghost(snaps),
             );
-            proof {
-                assert forall|k2: int| 0 <= k2 < ni implies if lo as int <= k2 < k as int + 1 {
-                    commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
-                } else {
-                    row@[k2] == p.tab@[c as int]@[k2]
-                } by {};
-            }
             k = k + 1;
-        }
-
-        // The cells past the walk (at or past `hi`) add nothing either.
-        proof {
-            assert forall|k2: int| 0 <= k2 < ni implies commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2]) by {
-                if !(lo as int <= k2 < k as int) {
-                    lemma_commit_outside(pre, r, snaps, c as int, k2);
-                }
-            };
-            assert forall|c2: int, k2: int|
-                0 <= c2 < pre.decls@.len() && 0 <= k2 < ni
-                && !commit_before(c2, k2, c as int, k as int) && commit_before(c2, k2, c as int + 1, 0)
-                && #[trigger] commit_fresh(pre, p, c2, k2) implies
-                exists|y: Key| map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
-            by {
-                lemma_commit_outside(pre, r, snaps, c as int, k2);
-            };
-            lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, k as int, c as int + 1, 0);
         }
     }
 
@@ -1543,8 +1833,8 @@ impl Contexts {
         k: usize,
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
-        held_map: &mut DenseMap<Key, usize>,
-        unheld_map: &mut DenseMap<usize, usize>,
+        held_map: &mut DenseMap<Key, u128>,
+        unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
         rec: &Vec<Token>,
         inputs: &Vec<Placeholder>,
@@ -1589,8 +1879,8 @@ impl Contexts {
             old(row)@[k as int] == pre.reqs@[r].tab@[c as int]@[k as int],
             old(map).wf(),
             old(inserted).wf(),
-            Contexts::group_held_ok(*old(held_map), old(g_holders)@),
-            old(unheld_map).wf(),
+            Contexts::group_held_ok(*old(held_map), old(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*old(unheld_map), old(map).map_view(), old(held_map).map_view()),
             forall|d2: Key, cell: (int, int, int)|
                 #[trigger] has_holder(old(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
                 0 <= cell.2 < pre.num_indices as int && old(row)@[cell.2] == Cell::Shared(d2),
@@ -1607,8 +1897,8 @@ impl Contexts {
             commit_cell(pre, pre.reqs@[r], snaps, c as int, k as int, final(row)@[k as int]),
             final(map).wf(),
             final(inserted).wf(),
-            Contexts::group_held_ok(*final(held_map), final(g_holders)@),
-            final(unheld_map).wf(),
+            Contexts::group_held_ok(*final(held_map), final(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*final(unheld_map), final(map).map_view(), final(held_map).map_view()),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
                 has_holder(old(g_holders)@, d2, cell),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
@@ -1624,6 +1914,8 @@ impl Contexts {
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, k as int + 1),
             commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
     {
+        hide(crate::collections::seqs_to_map);
+        hide(spec_chain);
         let ghost p = pre.reqs@[r];
         let ghost bi = b as int;
         let ghost ni = pre.num_indices as int;
@@ -1667,9 +1959,25 @@ impl Contexts {
                         decl, c, k, map, rec, inputs, chain, ver, b, published, inserted,
                         Ghost(pre), Ghost(r), Ghost(snaps),
                     );
+                    proof {
+                        lemma_group_unheld_same_named(
+                            *unheld_map,
+                            m0,
+                            map.map_view(),
+                            held_map.map_view(),
+                        );
+                    }
                     row.set(k, filled);
                     if let Cell::Shared(d) = filled {
-                        inc_held_cell(held_map, unheld_map, map, g_holders, d, Ghost((r, c as int, k as int)));
+                        inc_held_cell(
+                            held_map,
+                            unheld_map,
+                            map,
+                            g_holders,
+                            d,
+                            Ghost((r, c as int, k as int)),
+                            Ghost((pre.reqs@.len() as int, pre.decls@.len() as int, ni)),
+                        );
                     }
                 } else {
                     // Still reserved and not filled, filled by an earlier commit (a
@@ -1685,7 +1993,15 @@ impl Contexts {
                 if passed {
                     // Out of the window: the request no longer holds the shared block.
                     row.set(k, Cell::Empty);
-                    dec_held_cell(held_map, unheld_map, map, g_holders, d, Ghost((r, c as int, k as int)));
+                    dec_held_cell(
+                        held_map,
+                        unheld_map,
+                        map,
+                        g_holders,
+                        d,
+                        Ghost((r, c as int, k as int)),
+                        Ghost((pre.reqs@.len() as int, pre.decls@.len() as int, ni)),
+                    );
                     released.push((c, k));
                 }
                 proof {
@@ -1748,6 +2064,8 @@ impl Contexts {
         ensures
             final(map).wf(),
             final(inserted).wf(),
+            forall|x: Key| #[trigger] Contexts::named_at(final(map).map_view(), x)
+                == Contexts::named_at(old(map).map_view(), x),
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, k as int + 1),
             commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
             commit_cell(pre, pre.reqs@[r], snaps, c as int, k as int, cell),
@@ -1818,7 +2136,9 @@ impl Contexts {
             let _ = map.insert(d, entry);
             let _ = inserted.insert(d, ());
             proof {
-                assert(inserted.dom_spec() =~= ins0.insert(d));
+                assert(inserted.dom_spec() =~= ins0.insert(d)) by {
+                    reveal(crate::collections::seqs_to_map);
+                };
                 lemma_inserted_push(pre, p.group as int, m0, ins0, d, entry);
             }
             published.push((c, k, block_key));
@@ -1839,11 +2159,11 @@ impl Contexts {
         prev_snap: Option<usize>,
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
-        held_map: &mut DenseMap<Key, usize>,
-        unheld_map: &mut DenseMap<usize, usize>,
+        held_map: &mut DenseMap<Key, u128>,
+        unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
-        rec: &Vec<Token>,
-        inputs: &Vec<Placeholder>,
+        Ghost(rec): Ghost<Seq<Token>>,
+        Ghost(inputs): Ghost<Seq<Placeholder>>,
         chain: &Vec<Key>,
         ver: usize,
         b: usize,
@@ -1865,14 +2185,14 @@ impl Contexts {
             boundary as int == commit_boundary(pre, pre.reqs@[r]),
             old(row)@ == pre.reqs@[r].tab@[c as int]@,
             row_snap_slot_ok(old(row)@, prev_snap, pre.num_indices as int),
-            rec@ == pre.reqs@[r].steps@[0].record@,
-            inputs@ == pre.reqs@[r].inputs@,
-            chain@.len() == (rec@.len() as int) / (b as int) + 1,
-            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
+            rec == pre.reqs@[r].steps@[0].record@,
+            inputs == pre.reqs@[r].inputs@,
+            chain@.len() == (rec.len() as int) / (b as int) + 1,
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec, inputs, j as nat, b as nat),
             old(map).wf(),
             old(inserted).wf(),
-            Contexts::group_held_ok(*old(held_map), old(g_holders)@),
-            old(unheld_map).wf(),
+            Contexts::group_held_ok(*old(held_map), old(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*old(unheld_map), old(map).map_view(), old(held_map).map_view()),
             forall|d2: Key, cell: (int, int, int)|
                 #[trigger] has_holder(old(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
                 0 <= cell.2 < pre.num_indices as int && old(row)@[cell.2] == Cell::Shared(d2),
@@ -1886,8 +2206,8 @@ impl Contexts {
         ensures
             final(map).wf(),
             final(inserted).wf(),
-            Contexts::group_held_ok(*final(held_map), final(g_holders)@),
-            final(unheld_map).wf(),
+            Contexts::group_held_ok(*final(held_map), final(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*final(unheld_map), final(map).map_view(), final(held_map).map_view()),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
                 has_holder(old(g_holders)@, d2, cell),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
@@ -1907,6 +2227,8 @@ impl Contexts {
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
             row_snap_slot_ok(final(row)@, Some(new_snap), pre.num_indices as int),
     {
+        hide(crate::collections::seqs_to_map);
+        hide(spec_chain);
         let ghost p = pre.reqs@[r];
         let ghost h0 = g_holders@;
         proof {
@@ -1934,9 +2256,14 @@ impl Contexts {
             assert(((idx + 1) as int) * bi == boundary as int);
         }
 
-        let d = keys::snap_digest(ver, c, Ghost(pre.reqs@[r].salt@), rec.as_slice(), inputs.as_slice(), chain, boundary, b);
+        let d = keys::snap_digest(ver, c, Ghost(pre.reqs@[r].salt@), Ghost(rec), Ghost(inputs), chain, boundary, b);
         let ghost m0 = map.map_view();
-        let ghost tokens = rec@.subrange(0, boundary as int);
+        let ghost tokens = rec.subrange(0, boundary as int);
+        proof {
+            assert(m0.contains_key(d) == map.dom_spec().contains(d)) by {
+                reveal(crate::collections::seqs_to_map);
+            };
+        }
         if map.contains_key(&d) {
             // The group holds the snapshot's key: the cell names the group's block, and the
             // request's own checkpoint there goes to the pool under the key all the same, which
@@ -1954,7 +2281,7 @@ impl Contexts {
                 form: KeyForm::Snapshot,
                 id: None,
                 tokens: Ghost(tokens),
-                val: Ghost(live_val_seq(b as nat, state_at(ver as nat, c as nat, rec@, boundary as int))),
+                val: Ghost(live_val_seq(b as nat, state_at(ver as nat, c as nat, rec, boundary as int))),
             };
             proof {
                 lemma_map_at_absent(pre, p, snaps, m0, c as int, 0, d);
@@ -1966,8 +2293,18 @@ impl Contexts {
             let _ = map.insert(d, entry);
             let _ = inserted.insert(d, ());
             proof {
-                assert(inserted.dom_spec() =~= ins0.insert(d));
+                assert(inserted.dom_spec() =~= ins0.insert(d)) by {
+                    reveal(crate::collections::seqs_to_map);
+                };
                 lemma_inserted_push(pre, p.group as int, m0, ins0, d, entry);
+                lemma_group_unheld_insert_unnamed(
+                    *unheld_map,
+                    m0,
+                    map.map_view(),
+                    held_map.map_view(),
+                    d,
+                    entry,
+                );
             }
             let snap_key = BlockKey { ver, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
             published.push((c, idx, snap_key));
@@ -1982,7 +2319,15 @@ impl Contexts {
                 if !matches!(cell, Cell::Empty) {
                     row.set(prev, Cell::Empty);
                     if let Cell::Shared(old_d) = cell {
-                        dec_held_cell(held_map, unheld_map, map, g_holders, old_d, Ghost((r, c as int, prev as int)));
+                        dec_held_cell(
+                            held_map,
+                            unheld_map,
+                            map,
+                            g_holders,
+                            old_d,
+                            Ghost((r, c as int, prev as int)),
+                            Ghost((pre.reqs@.len() as int, pre.decls@.len() as int, ni)),
+                        );
                     }
                     released.push((c, prev));
                 }
@@ -1996,7 +2341,15 @@ impl Contexts {
             };
         }
         if let Cell::Shared(old_d) = row[idx] {
-            dec_held_cell(held_map, unheld_map, map, g_holders, old_d, Ghost((r, c as int, idx as int)));
+            dec_held_cell(
+                held_map,
+                unheld_map,
+                map,
+                g_holders,
+                old_d,
+                Ghost((r, c as int, idx as int)),
+                Ghost((pre.reqs@.len() as int, pre.decls@.len() as int, ni)),
+            );
         }
         proof {
             assert forall|d2: Key| !#[trigger] has_holder(g_holders@, d2, (r, c as int, idx as int)) by {
@@ -2006,7 +2359,15 @@ impl Contexts {
             };
         }
         row.set(idx, Cell::Shared(d));
-        inc_held_cell(held_map, unheld_map, map, g_holders, d, Ghost((r, c as int, idx as int)));
+        inc_held_cell(
+            held_map,
+            unheld_map,
+            map,
+            g_holders,
+            d,
+            Ghost((r, c as int, idx as int)),
+            Ghost((pre.reqs@.len() as int, pre.decls@.len() as int, ni)),
+        );
         proof {
             assert forall|k: int| 0 <= k < ni implies commit_cell(pre, p, snaps, c as int, k, #[trigger] row@[k]) by {
                 if k == idx as int {

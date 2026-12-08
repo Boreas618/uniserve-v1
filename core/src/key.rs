@@ -633,6 +633,9 @@ fn leading_u64(digest: &[u8; 32]) -> (res: u64)
 }
 
 /// Computes the tenant/adapter isolation key for a request's page chain.
+///
+/// Truncates SHA-256 to 64 bits (32-bit birthday collision bound: ~6.5e4 distinct active
+/// `(salt, adapter)` identities have collision probability ~1e-10).
 pub fn isolation(salt: Option<&str>, adapter: Option<&str>) -> (res: Option<u64>)
     ensures
         (salt.is_none() && adapter.is_none()) <==> res.is_none(),
@@ -837,6 +840,8 @@ pub fn encoder_page(content: &[u8; 32], page: u32) -> (res: Key)
 }
 
 /// Verified core of [`latent_seed`]: hashes already-sorted distinct identities.
+///
+/// Truncates SHA-256 to 64 bits (32-bit birthday collision bound across distinct identity sets).
 fn latent_seed_sorted(distinct: &[&str]) -> (res: Option<u64>)
     ensures
         distinct@.len() == 0 <==> res.is_none(),

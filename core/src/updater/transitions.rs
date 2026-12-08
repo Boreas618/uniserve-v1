@@ -32,7 +32,7 @@ verus! {
 // Concrete `Updater` specification view, concrete invariant, and implementation
 // =============================================================================
 
-impl Phases {
+impl Updater {
     /// Abstract view of the current continuation.
     pub closed spec fn spec_continuation(&self) -> SpecContinuation {
         match &self.continuation {
@@ -183,14 +183,76 @@ impl Phases {
         }
     }
 
-    /// Structural and behavioral invariant of the concrete [`Updater`].
-    pub closed spec fn wf(&self) -> bool {
+    /// The outputs the updater gave that the backend has not taken, oldest first.
+    pub closed spec fn spec_outputs(&self) -> Seq<Output> {
+        self.outputs.view()
+    }
+
+    /// The identities of the effects whose end the updater awaits.
+    pub closed spec fn spec_asked(&self) -> Seq<Ticket> {
+        self.asked@
+    }
+
+    /// The responses taken that answered nothing the updater asked for.
+    pub closed spec fn spec_refused(&self) -> u64 {
+        self.refused
+    }
+
+    /// Core structural invariant independent of whether a terminal update still awaits its
+    /// continuation (`wf`, `finish_if_ended`, `claim_ready_wf`, `abandon_ready`, and
+    /// `reply_{source_copied,spawned}` all share this).
+    pub(super) open spec fn wf_core(&self) -> bool {
         &&& self.queue_wf()
         &&& records_wf(self.records@)
         &&& unavail_wf(self.unavailable@)
         &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
         &&& self.trial_observing ==> self.active.is_some()
         &&& self.active.is_none() ==> self.continuation.is_none()
+        &&& match &self.active {
+            None => true,
+            Some(u) => {
+                &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
+                &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
+                &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
+                &&& (self.trial_observing ==> (
+                    u.stage == Stage::Trial
+                    || (u.stage == Stage::Switching && u.back)
+                    || u.stage.spec_ended()
+                ))
+                &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
+                &&& (u.stage == Stage::Preparing ==> forall|k: int|
+                    0 <= k < u.acknowledged@.len()
+                        ==> u.nodes@[u.acknowledged@[k] as int].generation.is_some())
+                &&& match &u.form {
+                    ActiveForm::Generation => true,
+                    ActiveForm::Epoch(t) => {
+                        &&& t.targets@.len() <= t.plan.launches@.len()
+                        &&& idx_set_wf(t.parked@, t.targets@.len())
+                        &&& idx_set_wf(t.serving@, t.targets@.len())
+                        &&& idx_set_wf(t.target_left@, t.targets@.len())
+                        &&& idx_set_wf(t.drained@, u.nodes@.len())
+                        &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
+                        &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
+                        &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
+                        &&& records_dom(self.records@).contains(t.plan.epoch)
+                        &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
+                    }
+                    ActiveForm::Recovery(r) => {
+                        // A recovery commits or is abandoned once its replicas' starts ended: it has no
+                        // switch, trial or rollback, and its epoch stays recorded.
+                        &&& !u.back
+                        &&& (u.stage == Stage::Preparing || u.stage == Stage::Committed || u.stage == Stage::Abandoned)
+                        &&& !self.trial_observing
+                        &&& u.nodes@.len() == 0
+                        &&& records_dom(self.records@).contains(r.epoch)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Continuation shape and compatibility with the active update's form and stage.
+    pub(super) open spec fn continuation_wf(&self) -> bool {
         &&& match &self.continuation {
             None => true,
             Some(Continuation::CopySources { hosts, next_index, .. }) => *next_index <= hosts@.len(),
@@ -206,85 +268,71 @@ impl Phases {
         }
         &&& match &self.active {
             None => true,
-            Some(u) => {
-                &&& (!u.stage.spec_ended() || self.continuation.is_some())
-                &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
-                &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
-                &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
-                &&& (self.trial_observing ==> (
-                    u.stage == Stage::Trial
-                    || (u.stage == Stage::Switching && u.back)
-                    || u.stage.spec_ended()
-                ))
-                &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
-                &&& match &u.form {
-                    ActiveForm::Generation => match &self.continuation {
-                        None => true,
-                        Some(Continuation::CopySources { .. }) =>
-                            !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
-                        Some(Continuation::Programs { .. }) => u.program.is_some() && (
-                            u.stage == Stage::Preparing
-                            || u.stage == Stage::Switching
-                            || u.stage == Stage::Abandoned
-                        ),
-                        _ => false,
-                    },
-                    ActiveForm::Epoch(t) => {
-                        &&& t.targets@.len() <= t.plan.launches@.len()
-                        &&& idx_set_wf(t.parked@, t.targets@.len())
-                        &&& idx_set_wf(t.serving@, t.targets@.len())
-                        &&& idx_set_wf(t.target_left@, t.targets@.len())
-                        &&& idx_set_wf(t.drained@, u.nodes@.len())
-                        &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
-                        &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
-                        &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
-                        &&& records_dom(self.records@).contains(t.plan.epoch)
-                        &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
-                        &&& match &self.continuation {
-                            None => true,
-                            Some(Continuation::HoldSanitizers { pending, .. }) => {
-                                &&& !u.back
-                                &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
-                                &&& t.targets@.len() == 0
-                                &&& forall|k: int| 0 <= k < pending@.len() ==> pending@[k].1 < u.nodes@.len()
-                            }
-                            Some(Continuation::SpawnTargets { next_index, launches, .. }) => {
-                                &&& !u.back
-                                &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
-                                &&& *next_index == t.targets@.len()
-                                &&& launches@.len() == t.plan.launches@.len()
-                            }
-                            Some(Continuation::ClaimSeq { finish, .. }) => match finish {
-                                ClaimFinish::Prepare { .. } =>
-                                    !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
-                                ClaimFinish::Abandon { .. } => !u.back && u.stage == Stage::Abandoned,
-                                ClaimFinish::Commit { .. } => !u.back && u.stage == Stage::Committed,
-                                ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
-                            },
-                            Some(Continuation::CopySources { .. }) => false,
-                            Some(Continuation::Programs { .. }) => false,
-                            Some(Continuation::Restarts { .. }) => false,
-                            Some(Continuation::Publications { .. }) => false,
-                        }
-                    }
-                    ActiveForm::Recovery(r) => {
-                        // A recovery commits or is abandoned once its replicas' starts ended: it has no
-                        // switch, trial or rollback, and its epoch stays recorded.
+            Some(u) => match &u.form {
+                ActiveForm::Generation => match &self.continuation {
+                    None => true,
+                    Some(Continuation::CopySources { .. }) =>
+                        !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                    Some(Continuation::Programs { .. }) => u.program.is_some() && (
+                        u.stage == Stage::Preparing
+                        || u.stage == Stage::Switching
+                        || u.stage == Stage::Abandoned
+                    ),
+                    _ => false,
+                },
+                ActiveForm::Epoch(t) => match &self.continuation {
+                    None => true,
+                    Some(Continuation::HoldSanitizers { pending, .. }) => {
                         &&& !u.back
-                        &&& (u.stage == Stage::Preparing || u.stage == Stage::Committed || u.stage == Stage::Abandoned)
-                        &&& !self.trial_observing
-                        &&& u.nodes@.len() == 0
-                        &&& records_dom(self.records@).contains(r.epoch)
-                        &&& match &self.continuation {
-                            None => true,
-                            Some(Continuation::Restarts { .. }) => u.stage == Stage::Preparing,
-                            Some(Continuation::Publications { .. }) => u.stage == Stage::Committed,
-                            _ => false,
-                        }
+                        &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
+                        &&& t.targets@.len() == 0
+                        &&& t.plan.launches@.len() > 0
+                        &&& forall|k: int| 0 <= k < pending@.len() ==> pending@[k].1 < u.nodes@.len()
                     }
-                }
-            }
+                    Some(Continuation::SpawnTargets { next_index, launches, .. }) => {
+                        &&& !u.back
+                        &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
+                        &&& *next_index == t.targets@.len()
+                        &&& launches@.len() == t.plan.launches@.len()
+                    }
+                    Some(Continuation::ClaimSeq { finish, .. }) => match finish {
+                        ClaimFinish::Prepare { .. } =>
+                            !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                        ClaimFinish::Abandon { .. } => !u.back && u.stage == Stage::Abandoned,
+                        ClaimFinish::Commit { .. } => !u.back && u.stage == Stage::Committed,
+                        ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
+                    },
+                    Some(Continuation::CopySources { .. }) => false,
+                    Some(Continuation::Programs { .. }) => false,
+                    Some(Continuation::Restarts { .. }) => false,
+                    Some(Continuation::Publications { .. }) => false,
+                },
+                ActiveForm::Recovery(_) => match &self.continuation {
+                    None => true,
+                    Some(Continuation::Restarts { .. }) => u.stage == Stage::Preparing,
+                    Some(Continuation::Publications { .. }) => u.stage == Stage::Committed,
+                    _ => false,
+                },
+            },
         }
+    }
+
+    /// Structural and behavioral invariant of the concrete [`Updater`].
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.wf_core()
+        &&& self.continuation_wf()
+        &&& match &self.active {
+            None => true,
+            Some(u) => !u.stage.spec_ended() || self.continuation.is_some(),
+        }
+    }
+
+    /// Postcondition frame shared by every internal transition of a single `take` step:
+    /// preserves `wf`, keeps the step's output prefix intact, and leaves `refused` unchanged.
+    pub(super) open spec fn step_wf(pre: Self, post: Self) -> bool {
+        &&& post.wf()
+        &&& post.ghost_step_prefix == pre.ghost_step_prefix
+        &&& post.refused == pre.refused
     }
 
     proof fn lemma_wf_implies_spec_inv(&self)
@@ -327,20 +375,24 @@ impl Phases {
         }
     }
 
-    /// Every output the phase machine gave this input is one whose end it awaits, when it awaits
-    /// any: what [`Updater`]'s `spec_step` states of the outputs it appends.
+    /// Output queue invariant: `ghost_step_prefix` is a prefix of `outputs`, and every output
+    /// appended after it during the current `take` step satisfies `spec_asked_for(_, self.asked@)`.
     pub closed spec fn queue_wf(&self) -> bool {
         &&& self.outputs.wf()
-        &&& forall|i: int| 0 <= i < self.outputs.view().len()
-            ==> spec_asked_for(#[trigger] self.outputs.view()[i], self.asked@)
+        &&& self.ghost_step_prefix@.len() <= self.outputs.view().len()
+        &&& self.outputs.view().subrange(0, self.ghost_step_prefix@.len() as int)
+            == self.ghost_step_prefix@
+        &&& forall|i: int|
+            self.ghost_step_prefix@.len() <= i < self.outputs.view().len()
+                ==> spec_asked_for(#[trigger] self.outputs.view()[i], self.asked@)
     }
 
-    /// Creates an idle phase machine with no recorded epochs or active update.
-    fn new() -> (res: Self)
+    /// Creates an idle updater with no recorded epochs or active update.
+    pub fn new() -> (res: Self)
         ensures
             res.wf(),
             res.spec_view() == spec_updater_init(),
-            res.outputs.view().len() == 0,
+            res.spec_outputs().len() == 0,
     {
         let res = Self {
             records: Vec::new(),
@@ -355,15 +407,45 @@ impl Phases {
             // Identity 0 is the one a command's undelivery carries, which nothing awaits.
             next_ticket: 1,
             retention: None,
+            refused: 0,
+            ghost_step_prefix: Ghost(Seq::empty()),
         };
         proof {
             assert(records_dom(res.records@) =~= Set::empty());
             assert(records_map(res.records@) =~= Map::empty());
             assert(unavail_set(res.unavailable@) =~= Set::empty());
             assert(res.retire@.to_set() =~= Set::empty());
+            assert(res.outputs.view().subrange(0, 0) =~= Seq::<Output>::empty());
             assert(res.spec_view() == spec_updater_init());
         }
         res
+    }
+
+    /// The responses taken that answered nothing the updater asked for: a recorded trace replayed
+    /// out of order, or a response to an effect whose end was taken already.
+    pub fn refusals(&self) -> u64 {
+        self.refused
+    }
+
+    /// Abstract predicate for [`Self::is_quiescent`]: no active update, continuation, retention,
+    /// or awaited effect tickets.
+    pub closed spec fn spec_quiescent(&self) -> bool {
+        self.active.is_none()
+            && self.continuation.is_none()
+            && self.retention.is_none()
+            && self.asked@.len() == 0
+    }
+
+    /// Whether the updater has no active update, no pending continuation, no retention in flight,
+    /// and no awaited effect tickets (`Handover.tla::Quiescent`). Zero-allocation O(1) check.
+    pub fn is_quiescent(&self) -> (res: bool)
+        ensures
+            res == self.spec_quiescent(),
+    {
+        self.active.is_none()
+            && self.continuation.is_none()
+            && self.retention.is_none()
+            && self.asked.is_empty()
     }
 
     /// Takes the epochs `records` and the unavailable marks `marks` the deployment carries over:
@@ -374,7 +456,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_adopt(old(self).spec_view(), final(self).spec_view()),
     {
         let ghost pre = self.spec_view();
@@ -382,7 +464,7 @@ impl Phases {
         while i < records.len()
             invariant
                 0 <= i <= records@.len(),
-                self.wf(),
+                Self::step_wf(*old(self), *self),
                 self.active == old(self).active,
                 self.continuation == old(self).continuation,
                 self.trial_observing == old(self).trial_observing,
@@ -415,7 +497,7 @@ impl Phases {
         while m < marks.len()
             invariant
                 0 <= m <= marks@.len(),
-                self.wf(),
+                Self::step_wf(*old(self), *self),
                 self.active == old(self).active,
                 self.continuation == old(self).continuation,
                 self.trial_observing == old(self).trial_observing,
@@ -447,6 +529,8 @@ impl Phases {
             final(self).retire == old(self).retire,
             final(self).ended == old(self).ended,
             final(self).outputs == old(self).outputs,
+            final(self).ghost_step_prefix == old(self).ghost_step_prefix,
+            final(self).refused == old(self).refused,
     {
         let ticket = self.next_ticket;
         self.next_ticket = sat_add(ticket, 1);
@@ -454,7 +538,8 @@ impl Phases {
         self.asked.push(ticket);
         proof {
             assert(self.asked@[before.len() as int] == ticket);
-            assert forall|i: int| 0 <= i < self.outputs.view().len()
+            assert forall|i: int|
+                self.ghost_step_prefix@.len() <= i < self.outputs.view().len()
                 implies spec_asked_for(#[trigger] self.outputs.view()[i], self.asked@) by {
                 assert(spec_asked_for(self.outputs.view()[i], before));
                 if let Some(t) = spec_ticket(self.outputs.view()[i]) {
@@ -493,14 +578,15 @@ impl Phases {
     }
 
     /// Takes `ticket`'s effect as answered: nothing awaits it anymore. The input being taken has
-    /// given no output yet, so no output of it is left unawaited.
+    /// given no output yet (`outputs.len() == ghost_step_prefix.len()`), so no output of this
+    /// step is left unawaited.
     fn forget(&mut self, ticket: Ticket)
         requires
             old(self).wf(),
-            old(self).outputs.view().len() == 0,
+            old(self).outputs.view().len() == old(self).ghost_step_prefix@.len(),
         ensures
-            final(self).wf(),
-            final(self).outputs.view().len() == 0,
+            Self::step_wf(*old(self), *final(self)),
+            final(self).outputs.view().len() == final(self).ghost_step_prefix@.len(),
             final(self).spec_view() == old(self).spec_view(),
             final(self).records == old(self).records,
             final(self).active == old(self).active,
@@ -533,7 +619,7 @@ impl Phases {
             }
         }
         proof {
-            assert(self.outputs.view().len() == 0);
+            assert(self.outputs.view().len() == self.ghost_step_prefix@.len());
         }
     }
 
@@ -770,11 +856,12 @@ impl Phases {
         }
     }
 
-    /// Structural invariant check verified by the shared [`crate::harness`] after every step.
+    /// Structural invariant check verified by the shared [`crate::harness`] and replay tests.
     ///
     /// # Errors
     ///
     /// Describes the first invariant violation found.
+    #[cfg(any(test, feature = "verification", verus_keep_ghost))]
     pub fn check(&self) -> (res: Result<(), String>)
         requires
             self.wf(),
@@ -783,6 +870,57 @@ impl Phases {
     {
         if self.trial_observing && self.active.is_none() {
             return Err("trial_observing is armed with no active update".to_owned());
+        }
+        if self.active.is_none() && self.continuation.is_some() {
+            return Err("continuation present with no active update".to_owned());
+        }
+        if self.records.len() > 1 {
+            let last = self.records.len() - 1;
+            let mut r: usize = 0;
+            while r < last
+                invariant
+                    last == self.records@.len() - 1,
+                    r <= last,
+                    records_wf(self.records@),
+                decreases last - r,
+            {
+                if self.records[r].0 >= self.records[r + 1].0 {
+                    return Err("epoch records are not strictly sorted".to_owned());
+                }
+                r = r + 1;
+            }
+        }
+        if let Some(cont) = &self.continuation {
+            match cont {
+                Continuation::CopySources { hosts, next_index, .. } if *next_index > hosts.len() => {
+                    return Err("CopySources cursor out of range".to_owned());
+                }
+                Continuation::HoldSanitizers { pending } if pending.is_empty() => {
+                    return Err("HoldSanitizers continuation is empty".to_owned());
+                }
+                Continuation::SpawnTargets { next_index, launches, .. } if *next_index >= launches.len() => {
+                    return Err("SpawnTargets cursor out of range".to_owned());
+                }
+                Continuation::ClaimSeq { steps, cursor, ticket, awaiting, .. } => match ticket {
+                    Some(_) if *cursor >= steps.len() => {
+                        return Err("ClaimSeq cursor out of range".to_owned());
+                    }
+                    None if awaiting.is_empty() => {
+                        return Err("ClaimSeq awaiting stops is empty".to_owned());
+                    }
+                    _ => {}
+                },
+                Continuation::Programs { pending } if pending.is_empty() => {
+                    return Err("Programs continuation is empty".to_owned());
+                }
+                Continuation::Restarts { pending } if pending.is_empty() => {
+                    return Err("Restarts continuation is empty".to_owned());
+                }
+                Continuation::Publications { pending } if pending.is_empty() => {
+                    return Err("Publications continuation is empty".to_owned());
+                }
+                _ => {}
+            }
         }
         if let Some(u) = &self.active {
             if u.stage.ended() && self.continuation.is_none() {
@@ -850,6 +988,18 @@ impl Phases {
                     k = k + 1;
                 }
                 k = 0;
+                while k < t.previous_exited.len()
+                    invariant
+                        0 <= k <= t.previous_exited@.len(),
+                        idx_set_wf(t.previous_exited@, u.nodes@.len()),
+                    decreases t.previous_exited@.len() - k,
+                {
+                    if t.previous_exited[k] >= u.nodes.len() {
+                        return Err("previous_exited index out of range".to_owned());
+                    }
+                    k = k + 1;
+                }
+                k = 0;
                 while k < t.relaunch_due.len()
                     invariant
                         0 <= k <= t.relaunch_due@.len(),
@@ -858,6 +1008,18 @@ impl Phases {
                 {
                     if t.relaunch_due[k] >= u.nodes.len() {
                         return Err("relaunch_due index out of range".to_owned());
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < t.held_sanitizers.len()
+                    invariant
+                        0 <= k <= t.held_sanitizers@.len(),
+                        idx_set_wf(t.held_sanitizers@, u.nodes@.len()),
+                    decreases t.held_sanitizers@.len() - k,
+                {
+                    if t.held_sanitizers[k] >= u.nodes.len() {
+                        return Err("held_sanitizers index out of range".to_owned());
                     }
                     k = k + 1;
                 }
@@ -885,11 +1047,15 @@ impl Phases {
             final(self).ended == old(self).ended,
             final(self).asked == old(self).asked,
             final(self).next_ticket == old(self).next_ticket,
+            final(self).ghost_step_prefix == old(self).ghost_step_prefix,
+            final(self).refused == old(self).refused,
     {
         let ghost before = self.outputs.view();
+        let ghost pfx = self.ghost_step_prefix@;
         self.outputs.push_back(output);
         proof {
-            assert forall|i: int| 0 <= i < self.outputs.view().len()
+            assert(self.outputs.view().subrange(0, pfx.len() as int) =~= pfx);
+            assert forall|i: int| pfx.len() <= i < self.outputs.view().len()
                 implies spec_asked_for(#[trigger] self.outputs.view()[i], self.asked@) by {
                 if i < before.len() {
                     assert(self.outputs.view()[i] == before[i]);
@@ -897,6 +1063,180 @@ impl Phases {
                     assert(self.outputs.view()[i] == output);
                 }
             };
+        }
+    }
+
+    /// Marks every recorded epoch in `epochs` as switched to `target_modules` (retaining its
+    /// previous modules and moving `Serving` to `Trial`) and emits [`Output::EpochSwitched`].
+    fn record_epochs_switched(&mut self, epochs: &[u64], target_modules: &String)
+        requires
+            old(self).wf(),
+        ensures
+            Self::step_wf(*old(self), *final(self)),
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+    {
+        let mut i: usize = 0;
+        while i < epochs.len()
+            invariant
+                0 <= i <= epochs@.len(),
+                Self::step_wf(*old(self), *self),
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+            decreases epochs@.len() - i,
+        {
+            let epoch = epochs[i];
+            if let Some(ridx) = records_find(&self.records, epoch) {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                let before = rec.modules;
+                rec.modules = clone_string(target_modules);
+                rec.previous = Some(before);
+                if epoch_status_eq(rec.status, EpochStatus::Serving) {
+                    rec.status = EpochStatus::Trial;
+                }
+                records_insert(&mut self.records, epoch, rec);
+            }
+            self.emit(Output::EpochSwitched { epoch });
+            i = i + 1;
+        }
+    }
+
+    /// Commits every recorded epoch in `epochs` (clearing `previous` and restoring `Serving`)
+    /// and emits [`Output::EpochCommitted`].
+    fn record_epochs_committed(&mut self, epochs: &[u64])
+        requires
+            old(self).wf(),
+        ensures
+            Self::step_wf(*old(self), *final(self)),
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+    {
+        let mut i: usize = 0;
+        while i < epochs.len()
+            invariant
+                0 <= i <= epochs@.len(),
+                Self::step_wf(*old(self), *self),
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+            decreases epochs@.len() - i,
+        {
+            let epoch = epochs[i];
+            if let Some(ridx) = records_find(&self.records, epoch) {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                rec.previous = None;
+                rec.status = EpochStatus::Serving;
+                records_insert(&mut self.records, epoch, rec);
+            }
+            self.emit(Output::EpochCommitted { epoch });
+            i = i + 1;
+        }
+    }
+
+    /// Restores every recorded epoch in `epochs` back to its `previous` modules and `Serving`
+    /// status, and emits [`Output::EpochRolledBack`].
+    fn record_epochs_rolled_back(&mut self, epochs: &[u64])
+        requires
+            old(self).wf(),
+        ensures
+            Self::step_wf(*old(self), *final(self)),
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+    {
+        let mut i: usize = 0;
+        while i < epochs.len()
+            invariant
+                0 <= i <= epochs@.len(),
+                Self::step_wf(*old(self), *self),
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+            decreases epochs@.len() - i,
+        {
+            let epoch = epochs[i];
+            if let Some(ridx) = records_find(&self.records, epoch) {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                if let Some(prev) = rec.previous.take() {
+                    rec.modules = prev;
+                }
+                rec.status = EpochStatus::Serving;
+                records_insert(&mut self.records, epoch, rec);
+            }
+            self.emit(Output::EpochRolledBack { epoch });
+            i = i + 1;
+        }
+    }
+
+    /// Emits each prepared `EngineCommand::Drain` tuple `(host, launch, epoch, shrink, lend, complete)`.
+    fn emit_drain_commands(&mut self, drain_cmds: &[(String, u64, u64, bool, bool, bool)])
+        requires
+            old(self).queue_wf(),
+        ensures
+            final(self).queue_wf(),
+            final(self).records == old(self).records,
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+            final(self).asked == old(self).asked,
+            final(self).next_ticket == old(self).next_ticket,
+            final(self).ghost_step_prefix == old(self).ghost_step_prefix,
+            final(self).refused == old(self).refused,
+    {
+        let mut di: usize = 0;
+        while di < drain_cmds.len()
+            invariant
+                0 <= di <= drain_cmds@.len(),
+                self.queue_wf(),
+                self.records == old(self).records,
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+                self.asked == old(self).asked,
+                self.next_ticket == old(self).next_ticket,
+                self.ghost_step_prefix == old(self).ghost_step_prefix,
+                self.refused == old(self).refused,
+            decreases drain_cmds@.len() - di,
+        {
+            let (ref host, launch, epoch, shrink, lend, complete) = drain_cmds[di];
+            self.emit(Output::Command(Command {
+                host: clone_string(host),
+                launch,
+                command: EngineCommand::Drain {
+                    epoch,
+                    shrink,
+                    lend,
+                    complete,
+                },
+            }));
+            di = di + 1;
         }
     }
 
@@ -915,107 +1255,10 @@ impl Phases {
 
     fn finish_if_ended(&mut self, now_ns: u64)
         requires
-            old(self).queue_wf(),
-            records_wf(old(self).records@),
-            unavail_wf(old(self).unavailable@),
-            forall|i: int| 0 <= i < old(self).ended@.len() ==> (#[trigger] old(self).ended@[i]).1.spec_ended(),
-            old(self).trial_observing ==> old(self).active.is_some(),
-            old(self).active.is_none() ==> old(self).continuation.is_none(),
-            match &old(self).continuation {
-                None => true,
-                Some(Continuation::CopySources { hosts, next_index, .. }) => *next_index <= hosts@.len(),
-                Some(Continuation::HoldSanitizers { pending, .. }) => pending@.len() > 0,
-                Some(Continuation::SpawnTargets { next_index, launches, .. }) => *next_index < launches@.len(),
-                Some(Continuation::ClaimSeq { steps, cursor, ticket, awaiting, .. }) => match ticket {
-                Some(_) => *cursor < steps@.len(),
-                None => awaiting@.len() > 0,
-            },
-                Some(Continuation::Programs { pending }) => pending@.len() > 0,
-                Some(Continuation::Restarts { pending }) => pending@.len() > 0,
-                Some(Continuation::Publications { pending }) => pending@.len() > 0,
-            },
-            match &old(self).active {
-                None => true,
-                Some(u) => {
-                    &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
-                    &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
-                    &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
-                    &&& (old(self).trial_observing ==> (
-                        u.stage == Stage::Trial
-                        || (u.stage == Stage::Switching && u.back)
-                        || u.stage.spec_ended()
-                    ))
-                    &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
-                    &&& match &u.form {
-                        ActiveForm::Generation => match &old(self).continuation {
-                            None => true,
-                            Some(Continuation::CopySources { .. }) =>
-                                !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
-                            Some(Continuation::Programs { .. }) => u.program.is_some() && (
-                                u.stage == Stage::Preparing
-                                || u.stage == Stage::Switching
-                                || u.stage == Stage::Abandoned
-                            ),
-                            _ => false,
-                        },
-                        ActiveForm::Epoch(t) => {
-                            &&& t.targets@.len() <= t.plan.launches@.len()
-                            &&& idx_set_wf(t.parked@, t.targets@.len())
-                            &&& idx_set_wf(t.serving@, t.targets@.len())
-                            &&& idx_set_wf(t.target_left@, t.targets@.len())
-                            &&& idx_set_wf(t.drained@, u.nodes@.len())
-                            &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
-                            &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
-                            &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
-                            &&& records_dom(old(self).records@).contains(t.plan.epoch)
-                            &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
-                            &&& match &old(self).continuation {
-                                None => true,
-                                Some(Continuation::HoldSanitizers { pending, .. }) => {
-                                    &&& !u.back
-                                    &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
-                                    &&& t.targets@.len() == 0
-                                    &&& forall|k: int| 0 <= k < pending@.len() ==> pending@[k].1 < u.nodes@.len()
-                                }
-                                Some(Continuation::SpawnTargets { next_index, launches, .. }) => {
-                                    &&& !u.back
-                                    &&& (u.stage == Stage::Preparing || u.stage == Stage::Abandoned)
-                                    &&& *next_index == t.targets@.len()
-                                    &&& launches@.len() == t.plan.launches@.len()
-                                }
-                                Some(Continuation::ClaimSeq { finish, .. }) => match finish {
-                                    ClaimFinish::Prepare { .. } =>
-                                        !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
-                                    ClaimFinish::Abandon { .. } => !u.back && u.stage == Stage::Abandoned,
-                                    ClaimFinish::Commit { .. } => !u.back && u.stage == Stage::Committed,
-                                    ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
-                                },
-                                Some(Continuation::CopySources { .. }) => false,
-                                Some(Continuation::Programs { .. }) => false,
-                                Some(Continuation::Restarts { .. }) => false,
-                                Some(Continuation::Publications { .. }) => false,
-                            }
-                        }
-                        ActiveForm::Recovery(r) => {
-                            // A recovery commits or is abandoned once its replicas' starts ended: it has no
-                            // switch, trial or rollback, and its epoch stays recorded.
-                            &&& !u.back
-                            &&& (u.stage == Stage::Preparing || u.stage == Stage::Committed || u.stage == Stage::Abandoned)
-                            &&& !old(self).trial_observing
-                            &&& u.nodes@.len() == 0
-                            &&& records_dom(old(self).records@).contains(r.epoch)
-                            &&& match &old(self).continuation {
-                                None => true,
-                                Some(Continuation::Restarts { .. }) => u.stage == Stage::Preparing,
-                                Some(Continuation::Publications { .. }) => u.stage == Stage::Committed,
-                                _ => false,
-                            }
-                        }
-                    }
-                }
-            },
+            old(self).wf_core(),
+            old(self).continuation_wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).records == old(self).records,
             match &old(self).active {
                 Some(u) if old(self).continuation.is_none() && u.stage.spec_ended() => {
@@ -1242,6 +1485,8 @@ impl Phases {
             final(self).unavailable == old(self).unavailable,
             final(self).retire == old(self).retire,
             final(self).ended == old(self).ended,
+            final(self).ghost_step_prefix == old(self).ghost_step_prefix,
+            final(self).refused == old(self).refused,
     {
         let mut heads: Vec<u64> = Vec::new();
         let mut i: usize = 0;
@@ -1274,6 +1519,8 @@ impl Phases {
                 self.unavailable == old(self).unavailable,
                 self.retire == old(self).retire,
                 self.ended == old(self).ended,
+                self.ghost_step_prefix == old(self).ghost_step_prefix,
+                self.refused == old(self).refused,
             decreases heads@.len() - hi,
         {
             let head = heads[hi];
@@ -1289,6 +1536,8 @@ impl Phases {
                     self.unavailable == old(self).unavailable,
                     self.retire == old(self).retire,
                     self.ended == old(self).ended,
+                    self.ghost_step_prefix == old(self).ghost_step_prefix,
+                    self.refused == old(self).refused,
                 decreases engines@.len() - ej,
             {
                 if engines[ej].launch == head {
@@ -1394,130 +1643,6 @@ pub closed spec fn spec_answers(done: Done, asked: Seq<Ticket>) -> bool {
     match done.effect {
         Effect::Command { .. } => true,
         _ => asked.contains(done.ticket),
-    }
-}
-
-impl Updater {
-    /// Projection of the updater onto its TLA+ abstract view [`SpecUpdater`].
-    pub closed spec fn spec_view(&self) -> SpecUpdater {
-        self.phases.spec_view()
-    }
-
-    /// The outputs the updater gave that the backend has not taken, oldest first.
-    pub closed spec fn spec_outputs(&self) -> Seq<Output> {
-        self.outputs.view()
-    }
-
-    /// The identities of the effects whose end the updater awaits.
-    pub closed spec fn spec_asked(&self) -> Seq<Ticket> {
-        self.phases.asked@
-    }
-
-    /// The responses taken that answered nothing the updater asked for.
-    pub closed spec fn spec_refused(&self) -> u64 {
-        self.refused
-    }
-
-    /// Structural invariant: the phase machine's, and no output held back between two inputs.
-    pub closed spec fn wf(&self) -> bool {
-        &&& self.phases.wf()
-        &&& self.phases.outputs.view().len() == 0
-        &&& self.outputs.wf()
-    }
-
-    /// Creates an idle updater with no recorded epochs or active update.
-    pub fn new() -> (res: Self)
-        ensures
-            res.wf(),
-            res.spec_view() == spec_updater_init(),
-            res.spec_outputs().len() == 0,
-    {
-        Self {
-            phases: Phases::new(),
-            outputs: FifoQueue::new(),
-            refused: 0,
-        }
-    }
-
-    /// The responses taken that answered nothing the updater asked for: a recorded trace replayed
-    /// out of order, or a response to an effect whose end was taken already.
-    pub fn refusals(&self) -> u64 {
-        self.refused
-    }
-
-    /// Whether an update is currently in flight.
-    pub fn is_active(&self) -> (res: bool)
-        ensures
-            res == self.spec_view().active.is_some(),
-    {
-        self.phases.is_active()
-    }
-
-    /// Active `(number, stage)` when an update is in flight.
-    pub fn in_flight(&self) -> Option<(u64, Stage)> {
-        self.phases.in_flight()
-    }
-
-    /// Whether trial threshold observation is currently armed.
-    pub fn trial_observing(&self) -> bool {
-        self.phases.trial_observing()
-    }
-
-    /// Stage of update `number` (in-flight or recently ended).
-    pub fn stage_of(&self, number: u64) -> Option<Stage> {
-        self.phases.stage_of(number)
-    }
-
-    /// Every completed update as `(number, stage)`, oldest first.
-    pub fn ended_updates(&self) -> &[(u64, Stage)] {
-        self.phases.ended_updates()
-    }
-
-    /// Monotonic deadline (`now_ns`) at which update `number`'s trial ends and auto-commits.
-    pub fn trial_ends_ns(&self, number: u64) -> Option<u64> {
-        self.phases.trial_ends_ns(number)
-    }
-
-    /// Whether a commit call would currently be accepted (`Preparing`, forward `Switching`, or `Trial`).
-    pub fn can_commit(&self) -> bool {
-        self.phases.can_commit()
-    }
-
-    /// Monotonic time (`now_ns`) when the active update entered `Switching`, if it stands on `Trial`.
-    pub fn trial_switch_began_ns(&self) -> Option<u64> {
-        self.phases.trial_switch_began_ns()
-    }
-
-    /// Epochs queued for retirement by the next epoch update.
-    pub fn retiring(&self) -> &[u64] {
-        self.phases.retiring()
-    }
-
-    /// Unavailable mark for `digest`, if any.
-    pub fn unavailable(&self, digest: &str) -> Option<&UnavailableMark> {
-        self.phases.unavailable(digest)
-    }
-
-    /// Structural invariant check verified by the shared [`crate::harness`] after every step.
-    ///
-    /// # Errors
-    ///
-    /// Describes the first invariant violation found.
-    pub fn check(&self) -> (res: Result<(), String>)
-        requires
-            self.wf(),
-        ensures
-            res is Ok,
-    {
-        self.phases.check()
-    }
-
-    /// Snapshot of the currently active update for reports and diagnostics.
-    pub fn snapshot(&self) -> Option<UpdateSnapshot>
-        requires
-            self.wf(),
-    {
-        self.phases.snapshot()
     }
 }
 
@@ -1668,75 +1793,69 @@ impl Machine for Updater {
 
     fn take(&mut self, input: Input) {
         let answered = match &input {
-            Input::Done { done, .. } => self.phases.awaits(done),
+            Input::Done { done, .. } => self.awaits(done),
             _ => true,
         };
         if !answered {
             // A response to nothing the updater asked for: counted, and nothing else changes.
             self.refused = sat_add(self.refused, 1);
             proof {
-                self.phases.lemma_wf_implies_spec_inv();
-                lemma_same_or_settled_refl(self.phases.spec_view());
+                self.lemma_wf_implies_spec_inv();
+                lemma_same_or_settled_refl(self.spec_view());
                 let outputs = self.outputs.view();
                 assert(outputs.subrange(0, outputs.len() as int) =~= outputs);
             }
             return;
         }
         let ghost before = self.outputs.view();
-        self.phases.step(input);
-        let ghost view = self.phases.spec_view();
-        let ghost emitted = self.phases.outputs.view();
-        let count = self.phases.outputs.len();
-        let mut moved: usize = 0;
-        while moved < count
-            invariant
-                count == emitted.len(),
-                self.phases.wf(),
-                self.outputs.wf(),
-                self.phases.spec_view() == view,
-                moved <= emitted.len(),
-                self.phases.outputs.view() =~= emitted.subrange(moved as int, emitted.len() as int),
-                self.outputs.view() =~= before + emitted.subrange(0, moved as int),
-                forall|k: int| 0 <= k < emitted.len()
-                    ==> spec_asked_for(#[trigger] emitted[k], self.phases.asked@),
-                self.refused == old(self).refused,
-            decreases emitted.len() - moved,
-        {
-            let ghost queue = self.phases.outputs.view();
-            proof {
-                assert(queue.len() > 0);
-                assert(queue[0] == emitted[moved as int]);
-            }
-            // The queue holds `emitted[moved..]`, so the pop always takes `emitted[moved]`.
-            let popped = self.phases.outputs.pop_front();
-            proof { assert(popped.is_some()); }
-            if let Some(output) = popped {
-                self.outputs.push_back(output);
-                moved = moved + 1;
-                proof {
-                    let rest = self.phases.outputs.view();
-                    assert(rest =~= emitted.subrange(moved as int, emitted.len() as int));
-                    assert forall|i: int| 0 <= i < rest.len()
-                        implies spec_asked_for(#[trigger] rest[i], self.phases.asked@) by {
-                        assert(rest[i] == emitted[moved + i]);
-                    };
-                    assert(self.outputs.view() =~= before + emitted.subrange(0, moved as int));
-                }
-            }
-        }
+        self.ghost_step_prefix = Ghost(before);
         proof {
-            assert(moved == emitted.len());
-            assert(self.outputs.view() =~= before + emitted);
-            assert(self.outputs.view().subrange(0, before.len() as int) =~= before);
-            assert forall|k: int| before.len() <= k < self.outputs.view().len()
-                implies spec_asked_for(#[trigger] self.outputs.view()[k], self.phases.asked@) by {
-                assert(self.outputs.view()[k] == emitted[k - before.len()]);
-            };
+            assert(before.subrange(0, before.len() as int) =~= before);
         }
+        self.step(input);
     }
 
     fn next(&mut self) -> Option<Output> {
-        self.outputs.pop_front()
+        let ghost old_out = self.outputs.view();
+        let ghost old_pfx = self.ghost_step_prefix@;
+        let popped = self.outputs.pop_front();
+        self.ghost_step_prefix = Ghost(
+            if popped.is_some() && old_pfx.len() > 0 {
+                old_pfx.subrange(1, old_pfx.len() as int)
+            } else {
+                old_pfx
+            }
+        );
+        proof {
+            let new_out = self.outputs.view();
+            let new_pfx = self.ghost_step_prefix@;
+            if popped.is_some() {
+                assert(new_out =~= old_out.subrange(1, old_out.len() as int));
+                if old_pfx.len() > 0 {
+                    assert(new_pfx =~= old_pfx.subrange(1, old_pfx.len() as int));
+                    assert(new_out.subrange(0, new_pfx.len() as int) =~= new_pfx);
+                    assert forall|i: int| new_pfx.len() <= i < new_out.len()
+                        implies spec_asked_for(#[trigger] new_out[i], self.asked@) by {
+                        assert(new_out[i] == old_out[i + 1]);
+                    };
+                } else {
+                    assert(new_pfx =~= Seq::<Output>::empty());
+                    assert(new_out.subrange(0, 0) =~= new_pfx);
+                    assert forall|i: int| 0 <= i < new_out.len()
+                        implies spec_asked_for(#[trigger] new_out[i], self.asked@) by {
+                        assert(new_out[i] == old_out[i + 1]);
+                    };
+                }
+            } else {
+                assert(old_out.len() == 0);
+                assert(old_pfx.len() == 0);
+                assert(new_out =~= Seq::<Output>::empty());
+                assert(new_pfx =~= Seq::<Output>::empty());
+                assert(new_out.subrange(0, 0) =~= new_pfx);
+            }
+            assert(self.queue_wf());
+        }
+        popped
     }
 }
 

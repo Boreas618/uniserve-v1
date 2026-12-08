@@ -113,55 +113,41 @@ impl<I> Registry<I> {
         };
     }
 
-    #[verifier::rlimit(40)]
-    pub(super) proof fn lemma_unregister_remove_path(
-        pre: &Registry<I>,
-        post: &Registry<I>,
-        ii: int,
+    /// Pure sequence-to-map bridge for removing path index `pi` from a single interface's path list,
+    /// kept outside `Registry::wf` scope so `lemma_unregister_remove_path` verifies at default rlimit.
+    pub(super) proof fn lemma_remove_path_map(
+        old_ps: Seq<PathEntry<I>>,
+        new_ps: Seq<PathEntry<I>>,
+        old_t: Map<SpecPath, Seq<I>>,
+        new_t: Map<SpecPath, Seq<I>>,
         pi: int,
+        best_b: SpecPath,
     )
         requires
-            pre.wf(),
-            0 <= ii < pre.table@.len(),
-            0 <= pi < pre.table@[ii].paths@.len(),
-            pre.table@[ii].paths@.len() > 1,
-            pre.table@[ii].paths@[pi].stack@.len() == 1,
-            post.sealed == pre.sealed,
-            post.table@.len() == pre.table@.len(),
-            forall|k: int| 0 <= k < pre.table@.len() && k != ii ==> post.table@[k] == pre.table@[k],
-            post.table@[ii].interface == pre.table@[ii].interface,
-            post.table@[ii].paths@ == pre.table@[ii].paths@.remove(pi),
+            0 <= pi < old_ps.len(),
+            old_ps.len() > 1,
+            new_ps == old_ps.remove(pi),
+            old_ps[pi].path_bytes() =~= best_b,
+            forall|i: int, j: int|
+                0 <= i < old_ps.len() && 0 <= j < old_ps.len() && i != j ==>
+                    !(old_ps[i].path_bytes() =~= old_ps[j].path_bytes()),
+            forall|p: SpecPath| #[trigger] old_t.dom().contains(p) <==>
+                exists|j: int| 0 <= j < old_ps.len() && old_ps[j].path_bytes() =~= p,
+            forall|j: int| 0 <= j < old_ps.len() ==> {
+                let p = (#[trigger] old_ps[j]).path_bytes();
+                &&& old_t.dom().contains(p)
+                &&& old_t[p] == old_ps[j].stack@
+            },
+            forall|p: SpecPath| #[trigger] new_t.dom().contains(p) <==>
+                exists|j: int| 0 <= j < new_ps.len() && new_ps[j].path_bytes() =~= p,
+            forall|j: int| 0 <= j < new_ps.len() ==> {
+                let p = (#[trigger] new_ps[j]).path_bytes();
+                &&& new_t.dom().contains(p)
+                &&& new_t[p] == new_ps[j].stack@
+            },
         ensures
-            post.wf(),
-            ({
-                let iface_b = pre.table@[ii].iface_bytes();
-                let best_b = pre.table@[ii].paths@[pi].path_bytes();
-                let old_t = pre.view_interface(iface_b);
-                &&& post.view_interface(iface_b) =~= old_t.remove(best_b)
-                &&& forall|other: SpecPath| !(other =~= iface_b) ==>
-                    post.view_interface(other) =~= pre.view_interface(other)
-            }),
+            new_t =~= old_t.remove(best_b),
     {
-        // `post.wf()` comes from `lemma_unregister_remove_path_wf` and the interface tables from
-        // `lemma_view_interface_at`, so `wf` and `paths_wf` stay hidden except to take the
-        // edited path list's `paths_wf`. Unfolded in the whole query, the quadratic order
-        // quantifiers of the interface table and of every path list instantiate against every
-        // table term of the query.
-        hide(Registry::wf);
-        hide(Registry::paths_wf);
-        Self::lemma_unregister_remove_path_wf(pre, post, ii, pi);
-        let old_ps = pre.table@[ii].paths@;
-        let new_ps = post.table@[ii].paths@;
-        pre.lemma_view_interface_at(ii);
-        post.lemma_view_interface_at(ii);
-        let iface_b = pre.table@[ii].iface_bytes();
-        let best_b = old_ps[pi].path_bytes();
-        let old_t = pre.view_interface(iface_b);
-        let new_t = post.view_interface(iface_b);
-        assert(Self::paths_wf(old_ps)) by {
-            reveal(Registry::wf);
-        };
-        Self::lemma_paths_distinct(old_ps);
         assert(!new_t.dom().contains(best_b)) by {
             if new_t.dom().contains(best_b) {
                 let k = choose|k: int| 0 <= k < new_ps.len() && new_ps[k].path_bytes() =~= best_b;
@@ -194,6 +180,57 @@ impl<I> Registry<I> {
             assert(old_t[p] == old_ps[ok].stack@);
         };
         assert(new_t =~= old_t.remove(best_b));
+    }
+
+    pub(super) proof fn lemma_unregister_remove_path(
+        pre: &Registry<I>,
+        post: &Registry<I>,
+        ii: int,
+        pi: int,
+    )
+        requires
+            pre.wf(),
+            0 <= ii < pre.table@.len(),
+            0 <= pi < pre.table@[ii].paths@.len(),
+            pre.table@[ii].paths@.len() > 1,
+            pre.table@[ii].paths@[pi].stack@.len() == 1,
+            post.sealed == pre.sealed,
+            post.table@.len() == pre.table@.len(),
+            forall|k: int| 0 <= k < pre.table@.len() && k != ii ==> post.table@[k] == pre.table@[k],
+            post.table@[ii].interface == pre.table@[ii].interface,
+            post.table@[ii].paths@ == pre.table@[ii].paths@.remove(pi),
+        ensures
+            post.wf(),
+            ({
+                let iface_b = pre.table@[ii].iface_bytes();
+                let best_b = pre.table@[ii].paths@[pi].path_bytes();
+                let old_t = pre.view_interface(iface_b);
+                &&& post.view_interface(iface_b) =~= old_t.remove(best_b)
+                &&& forall|other: SpecPath| !(other =~= iface_b) ==>
+                    post.view_interface(other) =~= pre.view_interface(other)
+            }),
+    {
+        hide(Registry::wf);
+        hide(Registry::paths_wf);
+        Self::lemma_unregister_remove_path_wf(pre, post, ii, pi);
+        let old_ps = pre.table@[ii].paths@;
+        let new_ps = post.table@[ii].paths@;
+        pre.lemma_view_interface_at(ii);
+        post.lemma_view_interface_at(ii);
+        let iface_b = pre.table@[ii].iface_bytes();
+        let best_b = old_ps[pi].path_bytes();
+        assert(Self::paths_wf(old_ps)) by {
+            reveal(Registry::wf);
+        };
+        Self::lemma_paths_distinct(old_ps);
+        Self::lemma_remove_path_map(
+            old_ps,
+            new_ps,
+            pre.view_interface(iface_b),
+            post.view_interface(iface_b),
+            pi,
+            best_b,
+        );
         Self::lemma_other_ifaces_same_slot(pre, post, ii);
     }
 

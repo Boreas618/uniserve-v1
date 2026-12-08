@@ -103,3 +103,97 @@ fn active_entries_and_interfaces_iterate_in_sorted_order() {
     let entries: Vec<(&str, &i32)> = registry.all("Kernel").collect();
     assert_eq!(entries, vec![("a", &4), ("b", &2)]);
 }
+
+#[test]
+fn resolve_with_path_and_prefix_unregister_follow_most_specific_covering_path() {
+    let mut registry = Registry::new();
+    for (iface, path, imp) in [
+        ("Zeta", "a/b/c", 1),
+        ("Alpha", "m/n", 2),
+        ("Kernel", "attn", 3),
+        ("Kernel", "attn/prefill", 4),
+        ("Kernel", "attn/prefill/fa3", 5),
+        ("Kernel", "mlp", 6),
+    ] {
+        assert!(registry.register(iface, path, imp).is_ok());
+    }
+
+    assert_eq!(
+        registry.resolve_with_path("Kernel", "attn/prefill/fa3/batch"),
+        Some(("attn/prefill/fa3", &5))
+    );
+    assert_eq!(
+        registry.resolve_with_path("Kernel", "attn/prefill/other"),
+        Some(("attn/prefill", &4))
+    );
+    assert_eq!(registry.resolve_with_path("Kernel", "attn2/prefill"), None);
+    assert_eq!(registry.resolve_with_path("Missing", "attn"), None);
+
+    // Unregistering a child key removes the most specific covering prefix (`attn/prefill/fa3`).
+    assert_eq!(
+        registry.unregister("Kernel", "attn/prefill/fa3/batch"),
+        Some(5)
+    );
+    assert_eq!(
+        registry.resolve_with_path("Kernel", "attn/prefill/fa3/batch"),
+        Some(("attn/prefill", &4))
+    );
+
+    // Removing the only path of an interface removes the interface from sorted iteration.
+    assert_eq!(registry.unregister("Alpha", "m/n"), Some(2));
+    let ifaces: Vec<&str> = registry.interfaces().collect();
+    assert_eq!(ifaces, vec!["Kernel", "Zeta"]);
+}
+
+#[test]
+fn binding_lifecycle_refuses_prepare_while_on_trial() {
+    let mut binding = Binding::new("v1");
+    assert_eq!(binding.serving(), &"v1");
+    assert_eq!(binding.prepared(), None);
+    assert_eq!(binding.kept(), None);
+    assert!(!binding.on_trial());
+    assert!(!binding.switch());
+    assert_eq!(binding.commit(), None);
+    assert_eq!(binding.rollback(), None);
+
+    // Prepare, replace prepared candidate, then abort preparation via rollback.
+    assert_eq!(binding.prepare("v2"), None);
+    assert_eq!(binding.prepared(), Some(&"v2"));
+    assert_eq!(binding.prepare("v3"), Some("v2"));
+    assert_eq!(binding.prepared(), Some(&"v3"));
+    assert_eq!(binding.rollback(), Some("v3"));
+    assert_eq!(binding.prepared(), None);
+    assert_eq!(binding.serving(), &"v1");
+
+    // Prepare -> switch enters trial; prepare while on trial is refused and returns `Some(next)`.
+    assert_eq!(binding.prepare("v4"), None);
+    assert!(binding.switch());
+    assert!(binding.on_trial());
+    assert_eq!(binding.serving(), &"v4");
+    assert_eq!(binding.kept(), Some(&"v1"));
+    assert_eq!(binding.prepared(), None);
+
+    assert_eq!(binding.prepare("v5"), Some("v5"));
+    assert!(binding.on_trial());
+    assert_eq!(binding.serving(), &"v4");
+    assert_eq!(binding.kept(), Some(&"v1"));
+    assert_eq!(binding.prepared(), None);
+    assert!(!binding.switch());
+
+    // Rollback restores kept side and leaves binding cleanly idle.
+    assert_eq!(binding.rollback(), Some("v4"));
+    assert!(!binding.on_trial());
+    assert_eq!(binding.serving(), &"v1");
+    assert_eq!(binding.kept(), None);
+    assert_eq!(binding.prepared(), None);
+
+    // Prepare -> switch -> commit releases kept side and returns to idle.
+    assert_eq!(binding.prepare("v6"), None);
+    assert!(binding.switch());
+    assert_eq!(binding.prepare("v7"), Some("v7"));
+    assert_eq!(binding.commit(), Some("v1"));
+    assert!(!binding.on_trial());
+    assert_eq!(binding.serving(), &"v6");
+    assert_eq!(binding.kept(), None);
+    assert_eq!(binding.prepared(), None);
+}

@@ -48,7 +48,8 @@ impl Serving {
     }
 
     /// Preempts the running request in `slot`, which has no step in flight, no reservation of
-    /// the pending answer and no row on the device: `Contexts` preempts it (its cells are
+    /// the pending answer, no row on the device and no copy of its positions between hosts (the
+    /// pool reads those cells until the copy ends): `Contexts` preempts it (its cells are
     /// released, [`Release`]) and it waits there with its record; `Requests` unmounts its record,
     /// which reaches no position; the scheduler drops it, and an open question about it is
     /// answered by nothing. Nothing of any other slot changes.
@@ -61,6 +62,7 @@ impl Serving {
             !old(self).entries@[slot as int].unwrap().reserved,
             old(self).entries@[slot as int].unwrap().rows == 0,
             old(self).entries@[slot as int].unwrap().ended is None,
+            old(self).entries@[slot as int].unwrap().handoff is None,
             old(self).contexts.reqs@[slot as int].state == RequestState::Running,
             old(self).contexts.reqs@[slot as int].steps@.len() == 0,
         ensures
@@ -76,6 +78,9 @@ impl Serving {
             !final(self).entries@[slot as int].unwrap().reserved,
             final(self).entries@[slot as int].unwrap().rows == 0,
             final(self).entries@[slot as int].unwrap().ended is None,
+            final(self).entries@[slot as int].unwrap().handoff is None,
+            final(self).entries@[slot as int].unwrap().unanswered
+                == old(self).entries@[slot as int].unwrap().unanswered,
             final(self).contexts.reqs@[slot as int].state == RequestState::Waiting,
             final(self).contexts.reqs@[slot as int].steps@.len() == 0,
             final(self).pending == old(self).pending,
@@ -137,11 +142,7 @@ impl Serving {
         }
 
         // The model is asked again once the request resumes.
-        e.question = None;
-        e.asked_at = (usize::MAX, usize::MAX);
-        e.shortage_wait = false;
-        e.deferred_pending = 0;
-        e.import_submitted = false;
+        e.restart();
         let ghost before = *self;
         self.put_entry(slot, Some(e));
         proof {
@@ -281,7 +282,6 @@ impl Serving {
                     }
                 };
             }
-            let ghost before = *self;
             self.put_entry(slot, Some(e));
             self.refuse();
             proof {
@@ -407,7 +407,12 @@ impl Serving {
 
     /// Wakes shortage-parked requests (on `group`, or across all groups when `None`), restoring
     /// saved scheduler demand so ready requests re-enter decision candidates
-    /// (`ShortWaitExclusionAndWake`).
+    /// (`ShortWaitExclusionAndWake`). Only a request a decision may pick again is given demand or
+    /// asked: one a lending drain holds ([`Serving::hold`]) or whose withdrawn reservation the
+    /// pool has not answered ([`Unanswered`]) stays out of every decision, its park and saved
+    /// demand dropped (the model is asked again once it may step). A request with a reservation
+    /// of its own in the pending answer or set aside stays parked with its saved demand until a later wake, once the
+    /// pool answered that reservation.
     pub(super) fn wake_shortage(&mut self, group: Option<GroupId>)
         requires
             old(self).spec_inv(),
@@ -418,9 +423,26 @@ impl Serving {
                 0 <= s < final(self).entries@.len()
                     && (#[trigger] final(self).entries@[s]) is Some
                     && final(self).entries@[s].unwrap().ended is None
+                    && (!final(self).entries@[s].unwrap().reserved || final(self).entries@[s].unwrap().handoff is Some)
                     && (group is None || group == Some(final(self).entries@[s].unwrap().group))
                 ==> !final(self).entries@[s].unwrap().shortage_wait,
     {
+        if self.shortage_waiting == 0 {
+            proof {
+                reveal(spec_counts_inv);
+                assert forall|s: int|
+                    0 <= s < self.entries@.len()
+                        && (#[trigger] self.entries@[s]) is Some
+                        && self.entries@[s].unwrap().ended is None
+                        && (!self.entries@[s].unwrap().reserved || self.entries@[s].unwrap().handoff is Some)
+                        && (group is None || group == Some(self.entries@[s].unwrap().group))
+                    implies !self.entries@[s].unwrap().shortage_wait
+                by {
+                    crate::collections::lemma_seq_sum_at(self.entries@, s, spec_shortage_fn());
+                };
+            }
+            return;
+        }
         let n = self.entries.len();
         let mut slot: usize = 0;
         while slot < n
@@ -432,6 +454,7 @@ impl Serving {
                     0 <= s < slot
                         && (#[trigger] self.entries@[s]) is Some
                         && self.entries@[s].unwrap().ended is None
+                        && (!self.entries@[s].unwrap().reserved || self.entries@[s].unwrap().handoff is Some)
                         && (group is None || group == Some(self.entries@[s].unwrap().group))
                     ==> !self.entries@[s].unwrap().shortage_wait,
             decreases n - slot,
@@ -442,23 +465,26 @@ impl Serving {
                         None => true,
                         Some(g) => e.group == g,
                     };
-                    e.ended.is_none() && e.shortage_wait && in_group
+                    // A reservation of its own waits for the pool's answer (an import's is the
+                    // step another host computed, which waking only resubmits).
+                    let answering = e.reserved && e.handoff.is_none();
+                    e.ended.is_none() && e.shortage_wait && !answering && in_group
                 },
                 None => false,
             };
             if wake {
                 let ghost before = *self;
-                let (id, saved, has_handoff) = match self.take_entry(slot) {
+                let (id, saved, steps) = match self.take_entry(slot) {
                     Some(mut e) => {
                         let id = e.id;
                         let saved = e.deferred_pending;
-                        let has_handoff = e.handoff.is_some();
+                        let steps = e.handoff.is_none() && !e.lend_due && e.unanswered.is_none();
                         e.shortage_wait = false;
                         e.deferred_pending = 0;
                         self.put_entry(slot, Some(e));
-                        (id, saved, has_handoff)
+                        (id, saved, steps)
                     },
-                    None => (0, 0, true),
+                    None => (0, 0, false),
                 };
                 proof {
                     lemma_same_marks(before, *self, Set::empty());
@@ -467,7 +493,7 @@ impl Serving {
                     RequestState::Running => true,
                     _ => false,
                 };
-                if !has_handoff && runs {
+                if steps && runs {
                     if saved > 0 {
                         self.demand(id, saved);
                     } else {
@@ -496,77 +522,79 @@ impl Serving {
     /// Breaks a mutual shortage-wait stall: when nothing is returning, no running request is
     /// unparked and ready, and at least one parked request holding committed positions shares its
     /// group with another live request, wakes all shortage-parked requests so relief can preempt a
-    /// holder instead of sleeping indefinitely.
+    /// holder instead of sleeping indefinitely. One pass over the slots counts each group's live
+    /// requests (up to two: the holder and one more) and collects the groups of the parked
+    /// holders, so the whole check is linear in the slots.
     pub fn resolve_shortage_stall(&mut self, returning: bool) -> (woke: bool)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
-        if returning {
+        if returning || self.shortage_waiting == 0 {
             return false;
         }
+        let mut live: DenseMap<GroupId, usize> = DenseMap::new();
+        let mut holders: Vec<GroupId> = Vec::new();
         let n = self.entries.len();
         let mut i: usize = 0;
-        let mut any_parked = false;
-        let mut stall_holder = false;
         while i < n
             invariant
                 self.spec_inv(),
                 i <= n,
                 self.entries@.len() == n,
+                live.wf(),
             decreases n - i,
         {
             if let Some(e) = &self.entries[i] {
-                let runs = i < self.contexts.reqs.len() && match self.contexts.reqs[i].state {
-                    RequestState::Running => true,
-                    _ => false,
-                };
-                if e.ended.is_none() && e.handoff.is_none() && runs {
-                    if !e.shortage_wait {
-                        let ready = match self.scheduler.pending(e.id) {
-                            Some(p) => p > 0,
-                            None => false,
-                        };
-                        if ready {
-                            return false;
-                        }
-                    } else {
-                        any_parked = true;
-                        if self.contexts.reqs[i].n > 0 {
-                            let target_group = e.group;
-                            let mut peers: usize = 0;
-                            let mut j: usize = 0;
-                            while j < n
-                                invariant
-                                    j <= n,
-                                    self.entries@.len() == n,
-                                decreases n - j,
-                            {
-                                if let Some(other) = &self.entries[j] {
-                                    if other.ended.is_none() && other.group == target_group {
-                                        if peers < 2 {
-                                            peers += 1;
-                                        }
-                                    }
-                                }
-                                j += 1;
+                if e.ended.is_none() {
+                    let count = match live.get(&e.group) {
+                        Some(count) => *count,
+                        None => 0,
+                    };
+                    if count < 2 {
+                        let _ = live.insert(e.group, count + 1);
+                    }
+                    let runs = i < self.contexts.reqs.len() && match self.contexts.reqs[i].state {
+                        RequestState::Running => true,
+                        _ => false,
+                    };
+                    if e.handoff.is_none() && runs {
+                        if !e.shortage_wait {
+                            let ready = match self.scheduler.pending(e.id) {
+                                Some(p) => p > 0,
+                                None => false,
+                            };
+                            if ready {
+                                return false;
                             }
-                            if peers > 1 {
-                                stall_holder = true;
-                            }
+                        } else if self.contexts.reqs[i].n > 0 {
+                            holders.push(e.group);
                         }
                     }
                 }
             }
             i += 1;
         }
-        if any_parked && stall_holder {
-            self.wake_shortage(None);
-            true
-        } else {
-            false
+        let mut k: usize = 0;
+        while k < holders.len()
+            invariant
+                self.spec_inv(),
+                k <= holders@.len(),
+                live.wf(),
+            decreases holders@.len() - k,
+        {
+            let shared = match live.get(&holders[k]) {
+                Some(count) => *count > 1,
+                None => false,
+            };
+            if shared {
+                self.wake_shortage(None);
+                return true;
+            }
+            k += 1;
         }
+        false
     }
 }
 

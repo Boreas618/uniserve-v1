@@ -131,14 +131,13 @@ impl Loan {
             Vec<Pick<'s, (ObjectId, Access)>>,
         )>,
     {
-        let views = self.items.clone();
         let picks = Brand::new(|brand| {
-            let answer = choose(brand.lease(views.clone()));
+            let answer = choose(brand.lease(self.items.clone()));
             let mut picks = Vec::new();
             for (target, assigned) in answer {
-                let target = views[brand.integer(target)].0;
+                let target = self.items[brand.integer(target)].0;
                 for candidate in assigned {
-                    picks.push((views[brand.integer(candidate)].0, target));
+                    picks.push((self.items[brand.integer(candidate)].0, target));
                 }
             }
             picks

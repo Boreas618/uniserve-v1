@@ -33,22 +33,18 @@
 //!   tokens.
 //! - C12 (`released`): a request holds private positions only through its reservation, and none
 //!   once it is not running.
+//! - C13 (`filled`): private positions past `DevN(r)` remain blank until the device writes them.
+//! - C14 (`windowed`): every appended shared block a running request maps lies within the
+//!   context's sliding window.
+//! - C15 (`salt_isolated`): every shared block a running request holds, an appended block or a
+//!   snapshot of an overwritten context, is named by the digest of the request's own key for it,
+//!   chained from its isolation key: requests of different salts share no block.
 //! - C16 (`tier_inv`): a block the host tier holds holds what its key names, and a prefix or
 //!   snapshot key there names a committed prefix; a tier block counts in a group only once the
 //!   pool loaded it there (`Input::Load`), and admission looks prefixes up in the group alone.
 //!   The tier gains a block by this layer's `Store` or `Demote`, or by the pool stating that its
 //!   tier holds one another scheduler stored (`Input::TierLearned`), which counts as the
 //!   layer's own once loaded.
-//! - C15 (`salt_isolated`): every shared block a running request holds, an appended block or a
-//!   snapshot of an overwritten context, is named by the digest of the request's own key for it,
-//!   chained from its isolation key: requests of different salts share no block.
-
-#![allow(
-    clippy::implicit_saturating_sub,
-    clippy::question_mark,
-    clippy::vec_init_then_push
-)]
-#![cfg_attr(not(verus_keep_ghost), allow(unused_variables))]
 
 mod keys;
 mod machine;

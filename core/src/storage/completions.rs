@@ -5,9 +5,366 @@ use super::*;
 
 verus! {
 
+pub(super) fn push_blocks(out: &mut Vec<u8>, blocks: &[Vec<Page>])
+    requires
+        blocks@.len() <= u32::MAX,
+        forall|i: int| 0 <= i < blocks@.len() ==> (#[trigger] blocks@[i])@.len() <= u32::MAX,
+    ensures
+        final(out)@ =~= old(out)@ + spec_u32_to_le_bytes(blocks@.len() as u32)
+            + spec_blocks_body(blocks@),
+{
+    let ghost base = out@ + spec_u32_to_le_bytes(blocks@.len() as u32);
+    push_len_u32(out, blocks.len());
+    let mut i: usize = 0;
+    while i < blocks.len()
+        invariant
+            i <= blocks@.len(),
+            forall|k: int| 0 <= k < blocks@.len() ==> (#[trigger] blocks@[k])@.len() <= u32::MAX,
+            out@ =~= base + spec_blocks_body(blocks@.subrange(0, i as int)),
+        decreases blocks@.len() - i,
+    {
+        let ghost prev = blocks@.subrange(0, i as int);
+        let ghost next = blocks@.subrange(0, (i + 1) as int);
+        push_pages(out, blocks[i].as_slice());
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == blocks@[i as int]);
+            assert(spec_blocks_body(next)
+                =~= spec_blocks_body(prev) + spec_encode_pages(blocks@[i as int]@));
+            assert((base + spec_blocks_body(prev)) + spec_encode_pages(blocks@[i as int]@)
+                =~= base + spec_blocks_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+    }
+}
+
+pub(super) fn push_u64s(out: &mut Vec<u8>, parts: &[u64])
+    requires
+        parts@.len() <= u32::MAX,
+    ensures
+        final(out)@ =~= old(out)@ + spec_u32_to_le_bytes(parts@.len() as u32)
+            + spec_u64s_body(parts@),
+{
+    let ghost base = out@ + spec_u32_to_le_bytes(parts@.len() as u32);
+    push_len_u32(out, parts.len());
+    let mut i: usize = 0;
+    while i < parts.len()
+        invariant
+            i <= parts@.len(),
+            out@ =~= base + spec_u64s_body(parts@.subrange(0, i as int)),
+        decreases parts@.len() - i,
+    {
+        let ghost prev = parts@.subrange(0, i as int);
+        let ghost next = parts@.subrange(0, (i + 1) as int);
+        push_u64_le(out, parts[i]);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == parts@[i as int]);
+            assert(spec_u64s_body(next)
+                =~= spec_u64s_body(prev) + spec_u64_to_le_bytes(parts@[i as int]));
+            assert((base + spec_u64s_body(prev)) + spec_u64_to_le_bytes(parts@[i as int])
+                =~= base + spec_u64s_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(parts@.subrange(0, parts@.len() as int) =~= parts@);
+    }
+}
+
+pub(super) fn push_listing_entries(out: &mut Vec<u8>, keys: &[(Key, u8, u16, u8, Groups, Groups)])
+    requires
+        keys@.len() <= u32::MAX,
+    ensures
+        final(out)@ =~= old(out)@ + spec_u32_to_le_bytes(keys@.len() as u32)
+            + spec_listing_body(keys@),
+{
+    let ghost base = out@ + spec_u32_to_le_bytes(keys@.len() as u32);
+    push_len_u32(out, keys.len());
+    let mut i: usize = 0;
+    while i < keys.len()
+        invariant
+            i <= keys@.len(),
+            out@ =~= base + spec_listing_body(keys@.subrange(0, i as int)),
+        decreases keys@.len() - i,
+    {
+        let ghost prev = keys@.subrange(0, i as int);
+        let ghost next = keys@.subrange(0, (i + 1) as int);
+        let (key, class, tokens, tiers, groups, hosts) = keys[i];
+        push_slice(out, &key.0);
+        out.push(class);
+        push_u16_le(out, tokens);
+        out.push(tiers);
+        push_u64_le(out, groups);
+        push_u64_le(out, hosts);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == keys@[i as int]);
+            assert(spec_listing_body(next)
+                =~= spec_listing_body(prev) + spec_encode_listing_entry(keys@[i as int]));
+            assert((base + spec_listing_body(prev)) + spec_encode_listing_entry(keys@[i as int])
+                =~= base + spec_listing_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(keys@.subrange(0, keys@.len() as int) =~= keys@);
+    }
+}
+
+pub(super) fn push_owner_runs(out: &mut Vec<u8>, runs: &[(u32, OwnerId, u8, u32, u32)])
+    requires
+        runs@.len() <= u32::MAX,
+    ensures
+        final(out)@ =~= old(out)@ + spec_u32_to_le_bytes(runs@.len() as u32)
+            + spec_owner_runs_body(runs@),
+{
+    let ghost base = out@ + spec_u32_to_le_bytes(runs@.len() as u32);
+    push_len_u32(out, runs.len());
+    let mut i: usize = 0;
+    while i < runs.len()
+        invariant
+            i <= runs@.len(),
+            out@ =~= base + spec_owner_runs_body(runs@.subrange(0, i as int)),
+        decreases runs@.len() - i,
+    {
+        let ghost prev = runs@.subrange(0, i as int);
+        let ghost next = runs@.subrange(0, (i + 1) as int);
+        let (session, owner, class, at, count) = runs[i];
+        push_u32_le(out, session);
+        push_u64_le(out, owner.0);
+        out.push(class);
+        push_u32_le(out, at);
+        push_u32_le(out, count);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == runs@[i as int]);
+            assert(spec_owner_runs_body(next)
+                =~= spec_owner_runs_body(prev) + spec_encode_owner_run(runs@[i as int]));
+            assert((base + spec_owner_runs_body(prev)) + spec_encode_owner_run(runs@[i as int])
+                =~= base + spec_owner_runs_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(runs@.subrange(0, runs@.len() as int) =~= runs@);
+    }
+}
+
+pub(super) fn read_owner_runs(
+    reader: &mut Reader<'_>,
+) -> (res: Result<Vec<(u32, OwnerId, u8, u32, u32)>, WireError>)
+    requires
+        old(reader).wf(),
+    ensures
+        final(reader).wf(),
+        final(reader).buf == old(reader).buf,
+        match res {
+            Ok(rs) => {
+                &&& rs@.len() <= u32::MAX
+                &&& old(reader).rem() =~= spec_u32_to_le_bytes(rs@.len() as u32)
+                    + spec_owner_runs_body(rs@) + final(reader).rem()
+            }
+            Err(_) => true,
+        },
+{
+    let count = reader.length(21)?;
+    let ghost after_len = reader.rem();
+    let mut runs: Vec<(u32, OwnerId, u8, u32, u32)> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count
+        invariant
+            i <= count,
+            count <= u32::MAX,
+            reader.wf(),
+            reader.buf == old(reader).buf,
+            runs@.len() == i,
+            after_len =~= spec_owner_runs_body(runs@) + reader.rem(),
+        decreases count - i,
+    {
+        let session = reader.word()?;
+        let owner = OwnerId(reader.long()?);
+        let class = reader.byte()?;
+        let at = reader.word()?;
+        let held = reader.word()?;
+        let run = (session, owner, class, at, held);
+        let ghost prev = runs@;
+        runs.push(run);
+        proof {
+            assert(runs@.drop_last() =~= prev);
+            assert(runs@.last() == run);
+            assert(spec_owner_runs_body(runs@)
+                =~= spec_owner_runs_body(prev) + spec_encode_owner_run(run));
+            assert(after_len =~= spec_owner_runs_body(runs@) + reader.rem());
+        }
+        i += 1;
+    }
+    proof {
+        assert(old(reader).rem() =~= spec_u32_to_le_bytes(runs@.len() as u32)
+            + spec_owner_runs_body(runs@) + reader.rem());
+    }
+    Ok(runs)
+}
+
+pub(super) fn read_blocks(reader: &mut Reader<'_>) -> (res: Result<Vec<Vec<Page>>, WireError>)
+    requires
+        old(reader).wf(),
+    ensures
+        final(reader).wf(),
+        final(reader).buf == old(reader).buf,
+        match res {
+            Ok(bs) => {
+                &&& bs@.len() <= u32::MAX
+                &&& forall|k: int| 0 <= k < bs@.len() ==> (#[trigger] bs@[k])@.len() <= u32::MAX
+                &&& old(reader).rem() =~= spec_u32_to_le_bytes(bs@.len() as u32)
+                    + spec_blocks_body(bs@) + final(reader).rem()
+            }
+            Err(_) => true,
+        },
+{
+    let count = reader.length(4)?;
+    let ghost after_len = reader.rem();
+    let mut blocks: Vec<Vec<Page>> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count
+        invariant
+            i <= count,
+            count <= u32::MAX,
+            reader.wf(),
+            reader.buf == old(reader).buf,
+            blocks@.len() == i,
+            forall|k: int| 0 <= k < blocks@.len() ==> (#[trigger] blocks@[k])@.len() <= u32::MAX,
+            after_len =~= spec_blocks_body(blocks@) + reader.rem(),
+        decreases count - i,
+    {
+        let pages = reader.pages()?;
+        let ghost prev = blocks@;
+        blocks.push(pages);
+        proof {
+            assert(blocks@.drop_last() =~= prev);
+            assert(blocks@.last() == pages);
+            assert(spec_blocks_body(blocks@) =~= spec_blocks_body(prev) + spec_encode_pages(pages@));
+            assert(after_len =~= spec_blocks_body(blocks@) + reader.rem());
+        }
+        i += 1;
+    }
+    proof {
+        assert(old(reader).rem() =~= spec_u32_to_le_bytes(blocks@.len() as u32)
+            + spec_blocks_body(blocks@) + reader.rem());
+    }
+    Ok(blocks)
+}
+
+pub(super) fn read_u64s(reader: &mut Reader<'_>) -> (res: Result<Vec<u64>, WireError>)
+    requires
+        old(reader).wf(),
+    ensures
+        final(reader).wf(),
+        final(reader).buf == old(reader).buf,
+        match res {
+            Ok(ps) => {
+                &&& ps@.len() <= u32::MAX
+                &&& old(reader).rem() =~= spec_u32_to_le_bytes(ps@.len() as u32)
+                    + spec_u64s_body(ps@) + final(reader).rem()
+            }
+            Err(_) => true,
+        },
+{
+    let count = reader.length(8)?;
+    let ghost after_len = reader.rem();
+    let mut parts: Vec<u64> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count
+        invariant
+            i <= count,
+            count <= u32::MAX,
+            reader.wf(),
+            reader.buf == old(reader).buf,
+            parts@.len() == i,
+            after_len =~= spec_u64s_body(parts@) + reader.rem(),
+        decreases count - i,
+    {
+        let p = reader.long()?;
+        let ghost prev = parts@;
+        parts.push(p);
+        proof {
+            assert(parts@.drop_last() =~= prev);
+            assert(parts@.last() == p);
+            assert(spec_u64s_body(parts@) =~= spec_u64s_body(prev) + spec_u64_to_le_bytes(p));
+            assert(after_len =~= spec_u64s_body(parts@) + reader.rem());
+        }
+        i += 1;
+    }
+    proof {
+        assert(old(reader).rem() =~= spec_u32_to_le_bytes(parts@.len() as u32)
+            + spec_u64s_body(parts@) + reader.rem());
+    }
+    Ok(parts)
+}
+
+pub(super) fn read_listing_entries(
+    reader: &mut Reader<'_>,
+) -> (res: Result<Vec<(Key, u8, u16, u8, Groups, Groups)>, WireError>)
+    requires
+        old(reader).wf(),
+    ensures
+        final(reader).wf(),
+        final(reader).buf == old(reader).buf,
+        match res {
+            Ok(ks) => {
+                &&& ks@.len() <= u32::MAX
+                &&& old(reader).rem() =~= spec_u32_to_le_bytes(ks@.len() as u32)
+                    + spec_listing_body(ks@) + final(reader).rem()
+            }
+            Err(_) => true,
+        },
+{
+    let count = reader.length(52)?;
+    let ghost after_len = reader.rem();
+    let mut keys: Vec<(Key, u8, u16, u8, Groups, Groups)> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count
+        invariant
+            i <= count,
+            count <= u32::MAX,
+            reader.wf(),
+            reader.buf == old(reader).buf,
+            keys@.len() == i,
+            after_len =~= spec_listing_body(keys@) + reader.rem(),
+        decreases count - i,
+    {
+        let k = reader.key()?;
+        let class = reader.byte()?;
+        let tokens = reader.short()?;
+        let tiers = reader.byte()?;
+        let groups = reader.long()?;
+        let hosts = reader.long()?;
+        let entry = (k, class, tokens, tiers, groups, hosts);
+        let ghost prev = keys@;
+        keys.push(entry);
+        proof {
+            assert(keys@.drop_last() =~= prev);
+            assert(keys@.last() == entry);
+            assert(spec_listing_body(keys@)
+                =~= spec_listing_body(prev) + spec_encode_listing_entry(entry));
+            assert(after_len =~= spec_listing_body(keys@) + reader.rem());
+        }
+        i += 1;
+    }
+    proof {
+        assert(old(reader).rem() =~= spec_u32_to_le_bytes(keys@.len() as u32)
+            + spec_listing_body(keys@) + reader.rem());
+    }
+    Ok(keys)
+}
+
 impl Completion {
     pub(super) fn encode_part_a(&self, id: RequestId, record: &mut Vec<u8>)
         requires
+            spec_completion_wire_valid(*self),
             matches!(
                 *self,
                 Self::Done
@@ -50,6 +407,7 @@ impl Completion {
 
     pub(super) fn encode_copy(&self, id: RequestId, record: &mut Vec<u8>)
         requires
+            spec_completion_wire_valid(*self),
             matches!(*self, Self::Copy {.. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
@@ -73,7 +431,7 @@ impl Completion {
                 lemma_seq_append(base, hdr, b0);
             }
             let ghost b1 = b0 + seq![group.0];
-            record.push(group.0);
+            push_group(record, *group);
             proof {
                 assert(record@ == (base + (hdr + b0)) + seq![group.0]);
                 lemma_seq_append(base, hdr + b0, seq![group.0]);
@@ -140,6 +498,7 @@ impl Completion {
 
     pub(super) fn encode_part_b(&self, id: RequestId, record: &mut Vec<u8>)
         requires
+            spec_completion_wire_valid(*self),
             matches!(
                 *self,
                 Self::Copy {.. }
@@ -189,6 +548,7 @@ impl Completion {
 
     pub(super) fn encode_part_c(&self, id: RequestId, record: &mut Vec<u8>)
         requires
+            spec_completion_wire_valid(*self),
             matches!(
                 *self,
                 Self::Failed
@@ -233,6 +593,7 @@ impl Completion {
     /// Appends the record of a pre-v20 `Upcall` (tag 22, `arena: None`).
     pub(super) fn encode_upcall_plain(&self, id: RequestId, record: &mut Vec<u8>)
         requires
+            spec_completion_wire_valid(*self),
             matches!(*self, Self::Upcall { arena: None, .. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
@@ -256,6 +617,7 @@ impl Completion {
     /// Appends the record of a v20+ `Upcall` carrying an arena tag (tag 32, `arena: Some(a)`).
     pub(super) fn encode_upcall_arena(&self, id: RequestId, record: &mut Vec<u8>)
         requires
+            spec_completion_wire_valid(*self),
             matches!(*self, Self::Upcall { arena: Some(_), .. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
@@ -279,6 +641,7 @@ impl Completion {
 
     pub(super) fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
         requires
+            spec_completion_wire_valid(*self),
             matches!(
                 *self,
                 Self::Place {.. } | Self::Move {.. } | Self::Freed {.. } | Self::Shortage {.. }
@@ -329,6 +692,8 @@ impl Completion {
 
     /// Appends the wire record of this completion of request `id` to `record`.
     pub fn encode(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            spec_completion_wire_valid(*self),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
     {
@@ -376,6 +741,7 @@ impl Completion {
     /// Appends the record of a `Fixed`: its places, then whether they are fixed.
     pub(super) fn encode_fixed(&self, id: RequestId, record: &mut Vec<u8>)
         requires
+            spec_completion_wire_valid(*self),
             matches!(*self, Self::Fixed {.. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
@@ -405,8 +771,9 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
@@ -483,14 +850,15 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![8u8] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![8u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
         let ghost b0 = seq![8u8];
         let ghost r0 = reader.rem();
-        let group = GroupId(reader.byte()?);
+        let group = reader.group()?;
         let ghost r1 = reader.rem();
         let ghost b1 = b0 + seq![group.0];
         proof {
@@ -559,8 +927,9 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
@@ -591,8 +960,9 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
@@ -617,7 +987,7 @@ impl Completion {
         }
     }
 
-    pub(super) fn decode_ask(
+    pub(super) fn decode_upcall(
         Ghost(id): Ghost<RequestId>,
         reader: &mut Reader<'_>,
     ) -> (res: Result<Self, WireError>)
@@ -627,8 +997,9 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![22u8] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![22u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
@@ -667,7 +1038,7 @@ impl Completion {
     }
 
     /// Decodes an arena-tagged `Upcall` (variant 32, introduced in [`ARENA_UPCALL_SINCE`]).
-    pub(super) fn decode_ask_arena(
+    pub(super) fn decode_upcall_arena(
         Ghost(id): Ghost<RequestId>,
         reader: &mut Reader<'_>,
     ) -> (res: Result<Self, WireError>)
@@ -677,8 +1048,9 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![32u8] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![32u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
@@ -732,8 +1104,9 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![23u8] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![23u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
@@ -775,8 +1148,9 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![24u8] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![24u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
@@ -833,13 +1207,14 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
         match tag {
-            22 => Self::decode_ask(Ghost(id), reader),
+            22 => Self::decode_upcall(Ghost(id), reader),
             23 => Self::decode_place(Ghost(id), reader),
             24 => Self::decode_move(Ghost(id), reader),
             25 => Ok(Self::Freed {
@@ -866,8 +1241,9 @@ impl Completion {
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
-                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![30u8] + old(reader).rem()
-                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![30u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
                 Err(_) => true,
             },
     {
@@ -901,7 +1277,8 @@ impl Completion {
     pub fn decode(record: &[u8]) -> (res: Result<(RequestId, Self), WireError>)
         ensures
             match res {
-                Ok((id, comp)) => record@ =~= spec_encode_completion(id, comp),
+                Ok((id, comp)) => spec_completion_wire_valid(comp)
+                    && record@ =~= spec_encode_completion(id, comp),
                 Err(_) => true,
             },
     {
@@ -939,7 +1316,7 @@ impl Completion {
             }
             Self::Taken { blocks }
         } else if tag == 32 {
-            Self::decode_ask_arena(Ghost(id), &mut reader)?
+            Self::decode_upcall_arena(Ghost(id), &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "completion variant ",

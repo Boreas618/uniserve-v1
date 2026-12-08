@@ -201,3 +201,132 @@ fn arena_records_round_trip() {
     retired_comp.push(29);
     assert!(Completion::decode(&retired_comp).is_err());
 }
+
+#[test]
+fn wire_codec_validates_group_id_store_tier_and_transport_symmetrically() {
+    // Max valid GroupId (63) and offload tiers (Host, Remote) round-trip cleanly.
+    for tier in [Medium::Host, Medium::Remote] {
+        let req = Request::Store {
+            group: GroupId(GROUPS - 1),
+            keys: vec![Key([9; 32])],
+            tier,
+        };
+        let mut buf = Vec::new();
+        req.encode(RequestId(100), &mut buf);
+        assert_eq!(Request::decode(&buf).unwrap(), (RequestId(100), req));
+    }
+
+    // Raw Store wire record with tier byte 0 (Device) or group byte >= GROUPS is rejected.
+    let mut bad_tier = Vec::new();
+    Request::Store {
+        group: GroupId(0),
+        keys: vec![],
+        tier: Medium::Host,
+    }
+    .encode(RequestId(101), &mut bad_tier);
+    let last = bad_tier.len() - 1;
+    bad_tier[last] = 0;
+    assert!(Request::decode(&bad_tier).is_err());
+
+    let mut bad_group_attach = Vec::new();
+    Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(0),
+    }
+    .encode(RequestId(102), &mut bad_group_attach);
+    let last = bad_group_attach.len() - 1;
+    bad_group_attach[last] = GROUPS;
+    assert!(Request::decode(&bad_group_attach).is_err());
+
+    let mut bad_group_stamp = Vec::new();
+    Request::Detach {
+        owner: OwnerId(1),
+        after: vec![(GroupId(0), 7)],
+    }
+    .encode(RequestId(103), &mut bad_group_stamp);
+    // Layout: id(8) + tag(1) + owner(8) + len(4) + group(1) + seq(8)
+    bad_group_stamp[8 + 1 + 8 + 4] = 255;
+    assert!(Request::decode(&bad_group_stamp).is_err());
+
+    let mut bad_group_copy = Vec::new();
+    Completion::Copy {
+        group: GroupId(0),
+        keys: vec![],
+        from: vec![],
+        to: vec![],
+        encodings: None,
+        parts: vec![],
+    }
+    .encode(RequestId(104), &mut bad_group_copy);
+    // Layout: id(8) + tag(1) + group(1) + ...
+    bad_group_copy[9] = GROUPS;
+    assert!(Completion::decode(&bad_group_copy).is_err());
+
+    // Raw Import wire record with transport code > MAX_TRANSPORT_CODE is rejected.
+    let mut bad_transport = Vec::new();
+    Request::Import {
+        owner: OwnerId(1),
+        tables: vec![],
+        lender: Lender {
+            endpoint: None,
+            session: 1,
+            owner: OwnerId(2),
+        },
+        push: false,
+        transport: TransportCode(0),
+        trace: 0,
+    }
+    .encode(RequestId(105), &mut bad_transport);
+    let transport_idx = bad_transport.len() - 9;
+    bad_transport[transport_idx] = MAX_TRANSPORT_CODE + 1;
+    assert!(Request::decode(&bad_transport).is_err());
+
+    // Unknown request tag reports the current 16..=20 version window.
+    let mut bad_tag = Vec::new();
+    bad_tag.extend_from_slice(&1u64.to_le_bytes());
+    bad_tag.push(200);
+    let err = Request::decode(&bad_tag).unwrap_err();
+    assert!(err.0.contains("16 to 20"), "unexpected error: {}", err.0);
+}
+
+#[test]
+#[should_panic(expected = "store tier must be Host or Remote")]
+fn store_encode_rejects_device_tier_fail_closed() {
+    let mut buf = Vec::new();
+    Request::Store {
+        group: GroupId(0),
+        keys: vec![],
+        tier: Medium::Device,
+    }
+    .encode(RequestId(1), &mut buf);
+}
+
+#[test]
+#[should_panic(expected = "group id exceeds GROUPS")]
+fn attach_encode_rejects_out_of_range_group_fail_closed() {
+    let mut buf = Vec::new();
+    Request::Attach {
+        owner: OwnerId(1),
+        group: GroupId(GROUPS),
+    }
+    .encode(RequestId(1), &mut buf);
+}
+
+#[test]
+#[should_panic(expected = "transport code out of range")]
+fn import_encode_rejects_out_of_range_transport_fail_closed() {
+    let mut buf = Vec::new();
+    Request::Import {
+        owner: OwnerId(1),
+        tables: vec![],
+        lender: Lender {
+            endpoint: None,
+            session: 1,
+            owner: OwnerId(2),
+        },
+        push: false,
+        transport: TransportCode(MAX_TRANSPORT_CODE + 1),
+        trace: 0,
+    }
+    .encode(RequestId(1), &mut buf);
+}

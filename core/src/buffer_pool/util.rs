@@ -7,9 +7,7 @@ use core::cmp::Ordering;
 use vstd::prelude::*;
 
 use crate::key::Key;
-use crate::storage::{
-    BlockState, Class, GroupId, Groups, Lender, Medium, Segment, Segments, Stamps, VERSIONS,
-};
+use crate::storage::{BlockState, Class, GroupId, Groups, Lender, Medium, Segment, VERSIONS};
 
 verus! {
 
@@ -185,18 +183,6 @@ pub(crate) fn key_eq(a: &Key, b: &Key) -> (res: bool)
     }
 }
 
-/// Tests whether `a < b` lexicographically.
-#[allow(dead_code)]
-pub(crate) fn key_lt(a: &Key, b: &Key) -> (res: bool)
-    ensures
-        res <==> key_lt_spec(*a, *b),
-{
-    match key_cmp(a, b) {
-        Ordering::Less => true,
-        Ordering::Equal | Ordering::Greater => false,
-    }
-}
-
 /// Tests equality of two 32-byte arrays.
 pub(crate) fn bytes32_eq(a: &[u8; 32], b: &[u8; 32]) -> (res: bool)
     ensures
@@ -310,33 +296,8 @@ pub(crate) fn clone_class(c: &Class) -> (res: Class)
         tensors: c.tensors,
         encoding: c.encoding,
         context: c.context,
-        pages: clone_shapes(&c.pages),
+        pages: crate::collections::copy_vec(&c.pages),
     }
-}
-
-/// A copy of a class's page shapes.
-pub(crate) fn clone_shapes(pages: &Vec<(u64, u64)>) -> (res: Vec<(u64, u64)>)
-    ensures
-        res@ == pages@,
-{
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(pages.len());
-    let mut i: usize = 0;
-    while i < pages.len()
-        invariant
-            0 <= i <= pages@.len(),
-            out@ == pages@.subrange(0, i as int),
-        decreases pages@.len() - i,
-    {
-        out.push(pages[i]);
-        proof {
-            assert(out@ =~= pages@.subrange(0, i as int + 1));
-        }
-        i = i + 1;
-    }
-    proof {
-        assert(pages@.subrange(0, pages@.len() as int) =~= pages@);
-    }
-    out
 }
 
 /// Clones a `Lender` without invoking external `Clone`.
@@ -355,88 +316,6 @@ pub(crate) fn clone_lender(l: &Lender) -> (res: Lender)
         session: l.session,
         owner: l.owner,
     }
-}
-
-/// Clones a `Vec<u8>`.
-pub(crate) fn clone_vec_u8(src: &Vec<u8>) -> (res: Vec<u8>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<u8> = Vec::with_capacity(src.len());
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i as int,
-            forall|j: int| 0 <= j < i as int ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    out
-}
-
-/// Clones a `Vec<Vec<u8>>`.
-#[allow(dead_code)]
-pub(crate) fn clone_vec_vec_u8(src: &Vec<Vec<u8>>) -> (res: Vec<Vec<u8>>)
-    ensures
-        res@.len() == src@.len(),
-        forall|j: int| 0 <= j < src@.len() ==> res@[j]@ =~= src@[j]@,
-{
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(src.len());
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i as int,
-            forall|j: int| 0 <= j < i as int ==> out@[j]@ =~= src@[j]@,
-        decreases src@.len() - i,
-    {
-        out.push(clone_vec_u8(&src[i]));
-        i = i + 1;
-    }
-    out
-}
-
-/// Clones `Stamps` (`Vec<(GroupId, u64)>`).
-pub(crate) fn clone_stamps(src: &Stamps) -> (res: Stamps)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Stamps = Vec::with_capacity(src.len());
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i as int,
-            forall|j: int| 0 <= j < i as int ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    out
-}
-
-/// Clones `Segments` (`Vec<(Segment, u32, u32)>`).
-pub(crate) fn clone_segments(src: &Segments) -> (res: Segments)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Segments = Vec::with_capacity(src.len());
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i as int,
-            forall|j: int| 0 <= j < i as int ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    out
 }
 
 /// Appends decimal digits of `value` to `out`.
@@ -1338,192 +1217,6 @@ pub(crate) fn versions_agree(oldest: u32, newest: Option<u32>) -> (res: Result<u
     Err(msg)
 }
 
-/// Amortized O(1) FIFO queue with `&self` read access (for serialization and snapshots).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Queue<T> {
-    slots: Vec<Option<T>>,
-    head: usize,
-}
-
-impl<T> Queue<T> {
-    /// Structural invariant: slots before `head` are `None`; slots at or after `head` are `Some`.
-    pub(crate) closed spec fn wf(&self) -> bool {
-        &&& self.head <= self.slots@.len()
-        &&& forall|i: int| 0 <= i < self.head ==> self.slots@[i].is_none()
-        &&& forall|i: int| self.head <= i < self.slots@.len() ==> self.slots@[i].is_some()
-    }
-
-    /// Logical sequence of queued elements in FIFO order.
-    pub(crate) closed spec fn view(&self) -> Seq<T> {
-        if self.head <= self.slots@.len() {
-            Seq::new(
-                (self.slots@.len() - self.head) as nat,
-                |i: int| self.slots@[self.head as int + i].unwrap(),
-            )
-        } else {
-            Seq::empty()
-        }
-    }
-
-    /// Creates an empty queue.
-    pub(crate) fn new() -> (res: Self)
-        ensures
-            res.wf(),
-            res.view() =~= Seq::empty(),
-    {
-        Self {
-            slots: Vec::new(),
-            head: 0,
-        }
-    }
-
-    /// Number of queued elements.
-    #[allow(dead_code)]
-    pub(crate) fn len(&self) -> (res: usize)
-        requires
-            self.wf(),
-        ensures
-            res as nat == self.view().len(),
-    {
-        self.slots.len() - self.head
-    }
-
-    /// Whether the queue is empty.
-    pub(crate) fn is_empty(&self) -> (res: bool)
-        requires
-            self.wf(),
-        ensures
-            res <==> self.view().len() == 0,
-    {
-        self.head == self.slots.len()
-    }
-
-    /// Borrows the active tail slice of `Option<T>` slots (every element is `Some` when `wf`).
-    pub(crate) fn active_slice(&self) -> (res: &[Option<T>])
-        requires
-            self.wf(),
-        ensures
-            res@.len() == self.view().len(),
-            forall|i: int| 0 <= i < res@.len() ==> (#[trigger] res@[i]).is_some()
-                && res@[i].unwrap() == self.view()[i],
-    {
-        let full = self.slots.as_slice();
-        vstd::slice::slice_subrange(full, self.head, full.len())
-    }
-
-    /// Pushes `value` onto the back in O(1).
-    pub(crate) fn push_back(&mut self, value: T)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).view() =~= old(self).view().push(value),
-    {
-        self.slots.push(Some(value));
-        proof {
-            let old_v = old(self).view();
-            let new_v = final(self).view();
-            assert(new_v.len() == old_v.len() + 1);
-            assert forall|i: int| 0 <= i < new_v.len() implies new_v[i] == old_v.push(value)[i] by {
-                if i < old_v.len() {
-                    assert(final(self).slots@[final(self).head as int + i]
-                        == old(self).slots@[old(self).head as int + i]);
-                } else {
-                    assert(final(self).slots@[final(self).head as int + i] == Some(value));
-                }
-            };
-        }
-    }
-
-    /// Pops the oldest element from the front in amortized O(1).
-    pub(crate) fn pop_front(&mut self) -> (res: Option<T>)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            old(self).view().len() == 0 ==> res.is_none() && final(self).view() =~= Seq::empty(),
-            old(self).view().len() > 0 ==> res == Some(old(self).view()[0])
-                && final(self).view() =~= old(self).view().subrange(1, old(self).view().len() as int),
-    {
-        if self.head == self.slots.len() {
-            self.slots.clear();
-            self.head = 0;
-            return None;
-        }
-        let idx = self.head;
-        let taken = self.slots[idx].take();
-        self.head = idx + 1;
-        let ghost post_seq = old(self).view().subrange(1, old(self).view().len() as int);
-        proof {
-            assert(taken == Some(old(self).view()[0]));
-            assert(self.wf());
-            assert(self.view() =~= post_seq);
-        }
-        if self.head == self.slots.len() {
-            self.slots.clear();
-            self.head = 0;
-            proof {
-                assert(self.wf());
-                assert(self.view() =~= post_seq);
-            }
-        } else if self.head >= 64 && self.head >= self.slots.len() - self.head {
-            let remaining = self.slots.len() - self.head;
-            let mut compacted: Vec<Option<T>> = Vec::with_capacity(remaining);
-            let mut i = self.head;
-            let ghost n = self.slots@.len();
-            while i < self.slots.len()
-                invariant
-                    self.head <= i <= n,
-                    self.slots@.len() == n,
-                    compacted@.len() == i - self.head,
-                    post_seq.len() == n - self.head,
-                    forall|j: int| i <= j < n ==> (#[trigger] self.slots@[j]).is_some()
-                        && self.slots@[j].unwrap() == post_seq[j - self.head],
-                    forall|k: int| 0 <= k < compacted@.len() ==> (#[trigger] compacted@[k]).is_some()
-                        && compacted@[k].unwrap() == post_seq[k],
-                decreases n - i,
-            {
-                let ghost elem = self.slots@[i as int];
-                let v = self.slots[i].take();
-                compacted.push(v);
-                proof {
-                    assert(v == elem);
-                    assert(v.is_some() && v.unwrap() == post_seq[i - self.head]);
-                    assert forall|k: int| 0 <= k < compacted@.len() implies
-                        (#[trigger] compacted@[k]).is_some() && compacted@[k].unwrap() == post_seq[k]
-                    by {
-                        if k == compacted@.len() - 1 {
-                            assert(compacted@[k] == v);
-                        }
-                    };
-                }
-                i = i + 1;
-            }
-            self.slots = compacted;
-            self.head = 0;
-            proof {
-                assert forall|k: int| 0 <= k < self.slots@.len() implies (#[trigger] self.slots@[k]).is_some() by {};
-                assert(self.wf());
-                assert(self.view() =~= post_seq);
-            }
-        }
-        taken
-    }
-
-    /// Clears the queue.
-    #[allow(dead_code)]
-    pub(crate) fn clear(&mut self)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).view() =~= Seq::empty(),
-    {
-        self.slots.clear();
-        self.head = 0;
-    }
-}
-
 /// Lexicographic comparison on UTF-8 byte slices.
 pub(crate) fn bytes_cmp(a: &[u8], b: &[u8]) -> Ordering {
     let min_len = if a.len() < b.len() { a.len() } else { b.len() };
@@ -1685,102 +1378,6 @@ pub(crate) fn contains_u8(slice: &[u8], value: u8) -> bool {
         i = i + 1;
     }
     false
-}
-
-/// Clones a `Vec<usize>`.
-pub(crate) fn clone_vec_usize(src: &Vec<usize>) -> (res: Vec<usize>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<usize> = Vec::with_capacity(src.len());
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i as int,
-            forall|j: int| 0 <= j < i as int ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    out
-}
-
-/// Bottom-up O(N log N) merge sort on `Vec<Key>` in ascending key order.
-#[allow(dead_code)]
-pub(crate) fn sort_keys_vec(items: &mut Vec<Key>) {
-    let n = items.len();
-    if n <= 1 {
-        return;
-    }
-    let mut width: usize = 1;
-    while width < n
-        invariant
-            items@.len() == n,
-            width >= 1,
-        decreases if n > width { n - width } else { 0 },
-    {
-        let mut out: Vec<Key> = Vec::with_capacity(n);
-        let mut left: usize = 0;
-        while left < n
-            invariant
-                items@.len() == n,
-                out@.len() == left,
-                0 <= left <= n,
-                width >= 1,
-            decreases n - left,
-        {
-            let mid = if width < n - left { left + width } else { n };
-            let right = if width < n - mid { mid + width } else { n };
-            let mut a = left;
-            let mut b = mid;
-            while a < mid && b < right
-                invariant
-                    items@.len() == n,
-                    left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
-                decreases (mid - a) + (right - b),
-            {
-                match key_cmp(&items[a], &items[b]) {
-                    Ordering::Greater => {
-                        out.push(items[b]);
-                        b = b + 1;
-                    }
-                    Ordering::Less | Ordering::Equal => {
-                        out.push(items[a]);
-                        a = a + 1;
-                    }
-                }
-            }
-            while a < mid
-                invariant
-                    items@.len() == n,
-                    left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
-                decreases mid - a,
-            {
-                out.push(items[a]);
-                a = a + 1;
-            }
-            while b < right
-                invariant
-                    items@.len() == n,
-                    left <= a <= mid <= b <= right <= n,
-                    out@.len() == left + (a - left) + (b - mid),
-                decreases right - b,
-            {
-                out.push(items[b]);
-                b = b + 1;
-            }
-            left = right;
-        }
-        *items = out;
-        if width > n - width {
-            break;
-        }
-        width = width + width;
-    }
 }
 
 /// Bottom-up O(N log N) merge sort on `Vec<(u32, u32)>` lexicographically.

@@ -175,33 +175,33 @@
 //! assert_eq!(updater.refusals(), 0);
 //! ```
 //!
-//! Fully verified in place with Verus without trusted axioms or unverified escapes:
+//! Verified in place with Verus without trusted axioms or unverified escapes:
 //! - Internal state uses `Vec`-backed sorted sets/maps and `crate::collections::FifoQueue<Output>`.
-//! - `Machine::take` preserves `Updater::inv()` and is a step of `spec_step`: one step of the 1-to-1
-//!   TLA+ transition system on the abstract view, the output sequence only extended by the step's
-//!   outputs, every effect among them awaited, and a response to nothing awaited refused with no
-//!   other change.
-//! - The TLA+ specification (`spec_init`, `spec_next`, `spec_inv`) proves inductive preservation
-//!   and all safety properties in `tools/verification/convergence/README.md`:
-//!   - C1 (`CurrentConverged`, `CurrentCommitted`, `ServesCurrent`),
-//!   - C2 (`OneGeneration`, `HeldGraphs`, `NoNewAfterRollback`, `ReleasedAfterCommit`),
-//!   - C3 (`Faithful`, `Holding`),
-//!   - E1–E4 (`RoleOnly`, `SwitchMovesNoBlock`, `KeptEpoch`, `OneAtATime`).
+//! - `Machine::take` preserves `Updater::inv()` and refines `spec_step` / `spec_next` on the
+//!   abstract `SpecUpdater` view, extends the output queue only by the step's outputs with every
+//!   emitted effect ticket recorded in `asked`, and refuses unawaited `Done` responses with no
+//!   other state change.
+//! - The standalone `spec` module models the abstract TLA+ transition system (`spec_init`,
+//!   `spec_next`, `spec_inv`) and proves inductive preservation of its abstract properties;
+//!   end-to-end distributed C1–C3, E1–E4, and storage-reclamation proofs over engines, hosts, and
+//!   storage live in the TLA+/TLAPS models under `tools/verification/convergence/`.
 
 mod effects;
 mod helpers;
 pub mod sanitizer;
+#[cfg(verus_keep_ghost)]
 mod spec;
 #[cfg(test)]
 mod tests;
 mod transitions;
 mod types;
 
-// The helpers' public items are specification items, erased outside Verus.
+// The helpers', spec's, and transitions' public items are specification items, erased outside Verus.
 #[cfg(any(test, feature = "verification"))]
 pub use effects::replayed;
 #[cfg(verus_keep_ghost)]
 pub use helpers::*;
+#[cfg(verus_keep_ghost)]
 pub use spec::*;
 #[cfg(verus_keep_ghost)]
 pub use transitions::*;

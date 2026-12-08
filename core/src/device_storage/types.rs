@@ -225,7 +225,6 @@ pub struct StorageImage {
     pub owner: DeploymentId,
     pub state: StorageState,
     pub origin: Option<LocationId>,
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub derivation: Option<Derivation>,
 }
 
@@ -245,10 +244,9 @@ pub struct Image {
     pub weights_only: Vec<(DeploymentId, EpochId)>,
     pub ts_reservations: Vec<((LocationId, ItemId), u64)>,
     pub gpu_locations: Vec<LocationId>,
-    /// The room of each calibrated GPU; absent from images taken before GPUs were calibrated.
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    /// The room of each calibrated GPU.
     pub device_room: Vec<(LocationId, u64)>,
-    /// Per-deployment, per-GPU caps on outside-quota reservations (`Item::Sanitizer`).
+    /// Per-deployment, per-GPU caps on outside-quota reservations (`StorageTag::Sanitizer`).
     pub outside_limits: Vec<((DeploymentId, LocationId), u64)>,
     pub locations: Vec<LocationId>,
     pub sessions: Vec<(SessionId, (HeadId, bool))>,
@@ -442,7 +440,7 @@ pub enum Input {
         gpu: LocationId,
         bytes: u64,
     },
-    /// Set deployment `deployment`'s outside-quota reservation limit (`Item::Sanitizer`) on GPU
+    /// Set deployment `deployment`'s outside-quota reservation limit (`StorageTag::Sanitizer`) on GPU
     /// `gpu` to `bytes` (`0` clears the cap; a positive cap is accepted while current outside
     /// reservations for `(deployment, gpu)` fit).
     SetOutsideLimit {
@@ -973,8 +971,9 @@ pub struct DeviceStorage {
     pub(crate) procs: Vec<(ProcId, ProcState)>,
     pub(crate) tensors: DenseMap<(TensorKey, LocationId), TensorRecord>,
     pub(crate) storages: DenseMap<StorageId, StorageRecord>,
-    /// The tensors each retainer retains, by access (0 read-only, 1 exclusive).
-    pub(crate) retained: DenseMap<(Retainer, u8), DenseMap<(TensorKey, LocationId), ()>>,
+    /// The tensors each `(deployment, epoch)` retains, grouped by `(scope, access)` (`0` read-only,
+    /// `1` exclusive), so epoch/scope retention updates and move planning avoid scanning other epochs.
+    pub(crate) retained: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<(TensorKey, LocationId), ()>>>,
     /// The tensors each process is the writer, a standby or a past writer of.
     pub(crate) refs: DenseMap<ProcId, DenseMap<(TensorKey, LocationId), ()>>,
     /// The bytes of the storages each deployment owns at each location.
@@ -989,7 +988,7 @@ pub struct DeviceStorage {
     /// The bytes each calibrated GPU holds for what the ledger counts on it
     /// ([`Input::Calibrate`]): the room the Storage Server found free there at its start.
     pub(crate) device_room: Vec<(LocationId, u64)>,
-    /// Per-deployment, per-GPU caps on outside-quota reservations (`Item::Sanitizer`), set by
+    /// Per-deployment, per-GPU caps on outside-quota reservations (`StorageTag::Sanitizer`), set by
     /// [`Input::SetOutsideLimit`]. Absent means uncapped (still subject to calibrated GPU room).
     pub(crate) outside_limits: DenseMap<(DeploymentId, LocationId), u64>,
     /// Every location a storage was asked for at (and every GPU): the copies of a key lie at

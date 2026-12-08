@@ -114,26 +114,6 @@ pub(super) proof fn lemma_fault_links(faulting: Serving, mid: Contexts, post: Se
     };
 }
 
-/// Whether `slots` holds `slot`.
-pub(super) fn holds(slots: &Vec<usize>, slot: usize) -> (res: bool)
-    ensures
-        res == exists|j: int| 0 <= j < slots@.len() && slots@[j] == slot,
-{
-    let mut j: usize = 0;
-    while j < slots.len()
-        invariant
-            j <= slots@.len(),
-            forall|k: int| 0 <= k < j ==> slots@[k] != slot,
-        decreases slots@.len() - j,
-    {
-        if slots[j] == slot {
-            return true;
-        }
-        j += 1;
-    }
-    false
-}
-
 impl Serving {
     // -----------------------------------------------------------------------
     // A lost batch
@@ -231,10 +211,12 @@ impl Serving {
         (slots, ran)
     }
 
-    /// Whether every request the scheduler runs on `group` holds a slot of `slots`.
+    /// Whether every request the scheduler runs on `group` holds a slot of `slots` (strictly
+    /// ascending, as [`Self::faulted_slots`] builds it), checked in one linear merge (`O(E + S)`).
     pub(super) fn scheduled_within(&self, group: GroupId, slots: &Vec<usize>) -> (res: bool)
         requires
             self.spec_inv(),
+            forall|i: int, j: int| 0 <= i < j < slots@.len() ==> slots@[i] < slots@[j],
         ensures
             res ==> forall|x: RequestId| #[trigger] self.scheduler.spec_requests_map().dom().contains(x)
                 && self.scheduler.spec_requests_map()[x].1 == Some(group)
@@ -242,25 +224,42 @@ impl Serving {
     {
         let n = self.entries.len();
         let mut slot: usize = 0;
+        let mut cursor: usize = 0;
         while slot < n
             invariant
                 self.spec_inv(),
                 n == self.entries@.len(),
                 slot <= n,
+                cursor <= slots@.len(),
+                forall|i: int, j: int| 0 <= i < j < slots@.len() ==> slots@[i] < slots@[j],
+                forall|j: int| 0 <= j < cursor ==> slots@[j] < slot,
                 forall|s: int| 0 <= s < slot && (#[trigger] self.entries@[s]) is Some
                     && self.scheduler.spec_requests_map().dom().contains(self.entries@[s].unwrap().id)
                     && self.scheduler.spec_requests_map()[self.entries@[s].unwrap().id].1 == Some(group)
                     ==> exists|j: int| 0 <= j < slots@.len() && slots@[j] as int == s,
             decreases n - slot,
         {
+            while cursor < slots.len() && slots[cursor] < slot
+                invariant
+                    cursor <= slots@.len(),
+                    forall|j: int| 0 <= j < cursor ==> slots@[j] < slot,
+                decreases slots@.len() - cursor,
+            {
+                cursor += 1;
+            }
             match &self.entries[slot] {
                 Some(e) => {
                     let on = match self.scheduler.scheduled_group(e.id) {
                         Some(Some(g)) => g == group,
                         _ => false,
                     };
-                    if on && !holds(slots, slot) {
-                        return false;
+                    if on {
+                        if cursor >= slots.len() || slots[cursor] != slot {
+                            return false;
+                        }
+                        proof {
+                            assert(slots@[cursor as int] as int == slot as int);
+                        }
                     }
                 },
                 None => {},
@@ -366,14 +365,9 @@ impl Serving {
         }
     }
 
-    /// Aligns `Requests`, the scheduler and what `Serving` keeps of the request in `slot`, which
-    /// a fault of its group hit, with `Contexts`: `Requests` drops its steps and mounts its record
-    /// again at the positions it committed (and, when `Contexts` left it waiting, preempts it),
-    /// the scheduler drops it, the pending answer forgets its reservation, and none of its rows
-    /// is on the device. The model is asked again once it runs.
     /// Drops a faulted slot's in-flight steps in `Requests`, mounts its record again at the
     /// committed positions, and preempts it when `Contexts` left it waiting.
-    fn recover_slot_requests(&mut self, slot: usize, request: RequestId, waits: bool)
+    fn recover_slot_requests(&mut self, Ghost(slot): Ghost<usize>, request: RequestId, waits: bool)
         requires
             old(self).wf(),
             slot < old(self).entries@.len(),
@@ -401,7 +395,6 @@ impl Serving {
             final(self).requests.records_spec()[request].generated@
                 == old(self).requests.records_spec()[request].generated@,
     {
-        let _ = slot;
         let ghost planned = *self;
         self.requests.take(ReqInput::Lose { request });
         self.drain_requests(End::Failed);
@@ -425,6 +418,11 @@ impl Serving {
         }
     }
 
+    /// Aligns `Requests`, the scheduler and what `Serving` keeps of the request in `slot`, which
+    /// a fault of its group hit, with `Contexts`: `Requests` drops its steps and mounts its record
+    /// again at the positions it committed (and, when `Contexts` left it waiting, preempts it),
+    /// the scheduler drops it, the pending answer forgets its reservation, and none of its rows
+    /// is on the device. The model is asked again once it runs.
     #[verifier::spinoff_prover]
     pub(super) fn recover_slot(&mut self, slot: usize, Ghost(faulted): Ghost<ISet<int>>)
         requires
@@ -472,7 +470,7 @@ impl Serving {
             RequestState::Waiting => true,
             _ => false,
         };
-        self.recover_slot_requests(slot, request, waits);
+        self.recover_slot_requests(Ghost(slot), request, waits);
         let ghost recorded = *self;
 
         // The scheduler: the request leaves it, and every batch in flight.
@@ -502,8 +500,9 @@ impl Serving {
         };
         e.reserved = false;
         e.rows = 0;
-        e.question = None;
-        e.asked_at = (usize::MAX, usize::MAX);
+        // The request computes from its committed positions: it is asked again, and a shortage
+        // park would keep that question from being asked once the scheduler dropped it.
+        e.restart();
         // A copy into the group's pages from another host is lost with the group (E3: the loss
         // is reported once nothing of the group runs): the request computes its positions here,
         // and the copy's late answer is refused.
@@ -596,7 +595,7 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Lost { launch } = lost;
+        let launch = lost.launch;
         let group = launch.group();
         let step = launch.step();
         if !self.scheduler.finishes_oldest(step, group) {
@@ -787,7 +786,7 @@ impl Serving {
                 }
             }
             let idle = slot < self.entries.len() && slot < self.contexts.reqs.len() && match &self.entries[slot] {
-                Some(e) => !e.reserved && e.rows == 0 && e.ended.is_none(),
+                Some(e) => !e.reserved && e.rows == 0 && e.ended.is_none() && e.handoff.is_none(),
                 None => false,
             } && match self.contexts.reqs[slot].state {
                 RequestState::Running => true,

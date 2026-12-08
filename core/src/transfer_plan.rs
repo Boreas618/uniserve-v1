@@ -15,9 +15,6 @@
 //!
 //! Verified in place with Verus (zero `assume`, `admit`, `external_body`, or `unsafe`).
 
-// Verus does not support `?` propagation or `if let ... && ...` chains inside `verus!`.
-#![allow(clippy::question_mark, clippy::collapsible_if)]
-
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::{lemma_mod_multiples_vanish, lemma_small_mod};
 use vstd::prelude::*;
@@ -629,6 +626,7 @@ pub fn check_writes_disjoint(
     // Step 2: sweep in `order`, verifying bounds, sorted `(space, offset)` order, and active-set
     // disjointness within each space.
     let mut active: Vec<(Strided, u64)> = Vec::new();
+    let mut next_active: Vec<(Strided, u64)> = Vec::new();
     let mut step: usize = 0;
     while step < n
         invariant
@@ -709,7 +707,7 @@ pub fn check_writes_disjoint(
         };
 
         if same_space {
-            let mut next_active: Vec<(Strided, u64)> = Vec::new();
+            next_active.clear();
             let active_len = active.len();
             let mut a: usize = 0;
             while a < active_len
@@ -800,7 +798,7 @@ pub fn check_writes_disjoint(
             let ghost old_active = active@;
             let ghost prev_next = next_active@;
             next_active.push((w.region, end));
-            active = next_active;
+            core::mem::swap(&mut active, &mut next_active);
             proof {
                 let prev_w = writes@[order@[(step as int) - 1] as int];
                 assert forall|q: int|

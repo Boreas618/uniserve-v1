@@ -885,9 +885,7 @@ pub enum GenState {
 /// One job/batch item in a world's ordered stream (`Convergence.tla`).
 pub ghost enum StreamJob {
     Batch { bucket: nat },
-    Policy { generation: nat },
     Bucket { bucket: nat, generation: nat },
-    Whole { generation: nat },
     Rollback { generation: nat, kept: nat },
     Release { generation: nat },
 }
@@ -933,7 +931,6 @@ pub ghost struct SpecReq {
     pub host: nat,
     pub page: nat,
     pub keep: bool,
-    pub was: nat,
 }
 
 /// Combined TLA+ state of `Updater.tla`, `Convergence.tla`, and `Revisions.tla`.

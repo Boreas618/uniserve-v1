@@ -42,11 +42,10 @@ pub enum HarnessError {
 
 /// Breadth-first state-space exploration of a [`Machine`] up to `max_depth` steps.
 ///
-/// Works for any machine, including machines whose internal representation uses `Rc` and cannot
-/// simply `Clone`: `snapshot` captures a canonical state representation `S` (used for dedup and
-/// transition emission) and `rebuild` materializes a fresh machine at any visited state (for
-/// cloneable machines this is just `Clone::clone`; for `Rc`-backed machines such as `BufferPool`,
-/// this can serialize/restore an image or replay the shortest path from the initial state).
+/// Works for any machine, including non-`Clone` machines: `capture` records a canonical state
+/// snapshot `S` (used for deduplication and transition reporting) and `rebuild` materializes a
+/// fresh machine at any visited state (for `Clone` machines this can clone from `S`; otherwise it
+/// can restore a snapshot or replay the shortest path from the initial state).
 ///
 /// `check` validates invariants on the machine after every step; returning `Err(detail)` halts
 /// exploration immediately with [`HarnessError::Invariant`].
@@ -92,9 +91,15 @@ where
         }
         let base_machine = rebuild(&pre, &path);
         let inputs = alphabet(&base_machine);
+        let mut base_machine = Some(base_machine);
+        let last_idx = inputs.len().saturating_sub(1);
 
-        for input in inputs {
-            let mut next_machine = rebuild(&pre, &path);
+        for (idx, input) in inputs.into_iter().enumerate() {
+            let mut next_machine = if idx == last_idx {
+                base_machine.take().unwrap_or_else(|| rebuild(&pre, &path))
+            } else {
+                rebuild(&pre, &path)
+            };
             next_machine.take(input.clone());
             let outputs = drain(&mut next_machine);
             transitions += 1;

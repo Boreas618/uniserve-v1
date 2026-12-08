@@ -68,10 +68,10 @@
 //! use hlse_core::decision::Brand;
 //!
 //! Brand::new(|outer| {
-//!     let (pick, _) = outer.lend(vec![7_u64]).split().remove(0);
+//!     let (pick, _) = outer.lease(vec![7_u64]).split().remove(0);
 //!     Brand::new(|inner| {
-//!         let _ = inner.lend(vec![7_u64]);
-//!         inner.index(pick)
+//!         let _ = inner.lease(vec![7_u64]);
+//!         inner.integer(pick)
 //!     })
 //! });
 //! ```
@@ -177,6 +177,8 @@
 use core::fmt;
 use core::marker::PhantomData;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 
@@ -245,38 +247,27 @@ impl<'s> Brand<'s> {
                 &&& res@[i].1 == views@[i]
             },
     {
-        // `pop` takes the last view first; the views are first reversed so that they are lent,
-        // and numbered, in their order.
         let ghost lent = views@;
-        let mut views = views;
-        let mut reversed: Vec<T> = Vec::with_capacity(views.len());
-        while views.len() > 0
-            invariant
-                views@.len() + reversed@.len() == lent.len(),
-                views@ == lent.subrange(0, views@.len() as int),
-                forall|k: int| 0 <= k < reversed@.len() ==>
-                    #[trigger] reversed@[k] == lent[lent.len() - 1 - k],
-            decreases views@.len(),
-        {
-            if let Some(view) = views.pop() {
-                reversed.push(view);
-            }
+        let total = views.len();
+        let mut lent_views: Vec<(usize, T)> = Vec::with_capacity(total);
+        let mut iter = views.into_iter();
+        proof {
+            assert(lent.subrange(0, lent.len() as int) =~= lent);
         }
-
-        let mut lent_views: Vec<(usize, T)> = Vec::with_capacity(reversed.len());
-        while reversed.len() > 0
+        while lent_views.len() < total
             invariant
-                reversed@.len() + lent_views@.len() == lent.len(),
-                forall|k: int| 0 <= k < reversed@.len() ==>
-                    #[trigger] reversed@[k] == lent[lent.len() - 1 - k],
+                iter.obeys_prophetic_iter_laws(),
+                total == lent.len(),
+                lent_views@.len() <= lent.len(),
+                iter.remaining() =~= lent.subrange(lent_views@.len() as int, lent.len() as int),
                 forall|i: int| 0 <= i < lent_views@.len() ==> {
                     &&& (#[trigger] lent_views@[i]).0 as int == i
                     &&& lent_views@[i].1 == lent[i]
                 },
-            decreases reversed@.len(),
+            decreases total - lent_views@.len(),
         {
-            let index = lent_views.len();
-            if let Some(view) = reversed.pop() {
+            if let Some(view) = iter.next() {
+                let index = lent_views.len();
                 lent_views.push((index, view));
             }
         }
@@ -328,34 +319,25 @@ impl<'s, T> Candidates<'s, T> {
     {
         let ghost lent = self@;
         let brand = self.brand;
-        let mut views = self.views;
-        let mut reversed: Vec<(usize, T)> = Vec::with_capacity(views.len());
-        while views.len() > 0
-            invariant
-                views@.len() + reversed@.len() == lent.len(),
-                views@ == lent.subrange(0, views@.len() as int),
-                forall|k: int| 0 <= k < reversed@.len() ==>
-                    #[trigger] reversed@[k] == lent[lent.len() - 1 - k],
-            decreases views@.len(),
-        {
-            if let Some(view) = views.pop() {
-                reversed.push(view);
-            }
+        let total = self.views.len();
+        let mut picks: Vec<(Pick<'s, T>, T)> = Vec::with_capacity(total);
+        let mut iter = self.views.into_iter();
+        proof {
+            assert(lent.subrange(0, lent.len() as int) =~= lent);
         }
-
-        let mut picks: Vec<(Pick<'s, T>, T)> = Vec::with_capacity(reversed.len());
-        while reversed.len() > 0
+        while picks.len() < total
             invariant
-                reversed@.len() + picks@.len() == lent.len(),
-                forall|k: int| 0 <= k < reversed@.len() ==>
-                    #[trigger] reversed@[k] == lent[lent.len() - 1 - k],
+                iter.obeys_prophetic_iter_laws(),
+                total == lent.len(),
+                picks@.len() <= lent.len(),
+                iter.remaining() =~= lent.subrange(picks@.len() as int, lent.len() as int),
                 forall|i: int| 0 <= i < picks@.len() ==> {
                     &&& (#[trigger] picks@[i]).0.spec_index() == lent[i].0
                     &&& picks@[i].1 == lent[i].1
                 },
-            decreases reversed@.len(),
+            decreases total - picks@.len(),
         {
-            if let Some((index, view)) = reversed.pop() {
+            if let Some((index, view)) = iter.next() {
                 picks.push((Pick { index, brand: brand.copy(), of: PhantomData }, view));
             }
         }

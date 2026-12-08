@@ -70,7 +70,7 @@ pub fn combine_hash(a: u64, b: u64) -> (res: u64)
     res
 }
 
-/// Pure hash for 32-byte digests (reads the first 16 bytes as two little-endian `u64` words).
+/// Pure hash for 32-byte digests (folds all 32 bytes as four little-endian `u64` words).
 #[verifier::opaque]
 pub open spec fn spec_hash_bytes32(b: Seq<u8>) -> u64 {
     let w0 = (b[0] as u64)
@@ -89,10 +89,26 @@ pub open spec fn spec_hash_bytes32(b: Seq<u8>) -> u64 {
         | ((b[13] as u64) << 40u64)
         | ((b[14] as u64) << 48u64)
         | ((b[15] as u64) << 56u64);
-    spec_combine_hash(w0, w1)
+    let w2 = (b[16] as u64)
+        | ((b[17] as u64) << 8u64)
+        | ((b[18] as u64) << 16u64)
+        | ((b[19] as u64) << 24u64)
+        | ((b[20] as u64) << 32u64)
+        | ((b[21] as u64) << 40u64)
+        | ((b[22] as u64) << 48u64)
+        | ((b[23] as u64) << 56u64);
+    let w3 = (b[24] as u64)
+        | ((b[25] as u64) << 8u64)
+        | ((b[26] as u64) << 16u64)
+        | ((b[27] as u64) << 24u64)
+        | ((b[28] as u64) << 32u64)
+        | ((b[29] as u64) << 40u64)
+        | ((b[30] as u64) << 48u64)
+        | ((b[31] as u64) << 56u64);
+    spec_combine_hash(spec_combine_hash(w0, w1), spec_combine_hash(w2, w3))
 }
 
-/// Hashes a 32-byte key/digest in O(1).
+/// Hashes all 32 bytes of a key/digest in O(1).
 pub fn hash_bytes32(b: &[u8; 32]) -> (res: u64)
     ensures
         res == spec_hash_bytes32(b@),
@@ -113,7 +129,25 @@ pub fn hash_bytes32(b: &[u8; 32]) -> (res: u64)
         | ((b[13] as u64) << 40u64)
         | ((b[14] as u64) << 48u64)
         | ((b[15] as u64) << 56u64);
-    let res = combine_hash(w0, w1);
+    let w2 = (b[16] as u64)
+        | ((b[17] as u64) << 8u64)
+        | ((b[18] as u64) << 16u64)
+        | ((b[19] as u64) << 24u64)
+        | ((b[20] as u64) << 32u64)
+        | ((b[21] as u64) << 40u64)
+        | ((b[22] as u64) << 48u64)
+        | ((b[23] as u64) << 56u64);
+    let w3 = (b[24] as u64)
+        | ((b[25] as u64) << 8u64)
+        | ((b[26] as u64) << 16u64)
+        | ((b[27] as u64) << 24u64)
+        | ((b[28] as u64) << 32u64)
+        | ((b[29] as u64) << 40u64)
+        | ((b[30] as u64) << 48u64)
+        | ((b[31] as u64) << 56u64);
+    let h01 = combine_hash(w0, w1);
+    let h23 = combine_hash(w2, w3);
+    let res = combine_hash(h01, h23);
     proof {
         reveal(spec_hash_bytes32);
     }
@@ -457,7 +491,7 @@ pub open spec fn seqs_to_map<K, V>(keys: Seq<K>, vals: Seq<V>) -> Map<K, V> {
 /// - O(1) expected `find`, `get`, `contains_key`, `insert`, `remove`, `remove_at`.
 /// - O(1) in-place value mutation via [`Self::swap_val`] / [`Self::set_val`] without touching keys.
 /// - Zero O(N) shifting on insert or remove (`swap_remove` on the dense arrays).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DenseMap<K, V> {
     keys: Vec<K>,
     vals: Vec<V>,
@@ -1629,20 +1663,31 @@ impl<K: TableKey, V> DenseMap<K, V> {
             if idx == last {
                 let k = self.keys.swap_remove(idx);
                 let v = self.vals.swap_remove(idx);
-                self.slots.set(rem_pos, Slot::Tombstone);
-                self.tombstones = self.tombstones + 1;
-                proof {
-                    assert(self.keys@ =~= old_keys.drop_last());
-                    Self::lemma_remove_last_slots_wf(
-                        old_keys,
-                        self.keys@,
-                        old_slots,
-                        self.slots@,
-                        old_tombs,
-                        rem_pos,
-                    );
-                    assert(self.wf());
-                    self.lemma_map_view_after_swap_remove(old_keys, old_vals, idx as int);
+                if self.keys.len() == 0 {
+                    // Release slot table storage once the map drains to empty.
+                    self.slots.clear();
+                    self.tombstones = 0;
+                    proof {
+                        assert(self.keys@ =~= old_keys.drop_last());
+                        assert(self.wf());
+                        self.lemma_map_view_after_swap_remove(old_keys, old_vals, idx as int);
+                    }
+                } else {
+                    self.slots.set(rem_pos, Slot::Tombstone);
+                    self.tombstones = self.tombstones + 1;
+                    proof {
+                        assert(self.keys@ =~= old_keys.drop_last());
+                        Self::lemma_remove_last_slots_wf(
+                            old_keys,
+                            self.keys@,
+                            old_slots,
+                            self.slots@,
+                            old_tombs,
+                            rem_pos,
+                        );
+                        assert(self.wf());
+                        self.lemma_map_view_after_swap_remove(old_keys, old_vals, idx as int);
+                    }
                 }
                 (k, v)
             } else {
@@ -1738,7 +1783,126 @@ impl<K: TableKey, V> DenseMap<K, V> {
     }
 }
 
+/// Replaces `v[idx]` with `replacement` and returns the prior element in O(1).
+///
+/// Shared across `core` modules that need Verus-verified in-place vector element swaps
+/// without duplicating `vec_replace` locally.
+pub(crate) fn vec_replace<T>(v: &mut Vec<T>, idx: usize, replacement: T) -> (old_val: T)
+    requires
+        idx < old(v)@.len(),
+    ensures
+        old_val == old(v)@[idx as int],
+        final(v)@ == old(v)@.update(idx as int, replacement),
+{
+    let mut val = replacement;
+    v.set_and_swap(idx, &mut val);
+    val
+}
+
+/// Copies a `Vec<T>` of `Copy` elements while preserving its exact sequence view.
+pub(crate) fn copy_vec<T: Copy>(src: &Vec<T>) -> (dst: Vec<T>)
+    ensures
+        dst@ == src@,
+{
+    let mut dst: Vec<T> = Vec::with_capacity(src.len());
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            i <= src@.len(),
+            dst@ == src@.subrange(0, i as int),
+        decreases src@.len() - i,
+    {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    proof {
+        assert(dst@ =~= src@);
+    }
+    dst
+}
+
+/// Checks in expected O(N) time via [`DenseMap`] whether all elements of `items` are distinct.
+pub(crate) fn items_unique<T: TableKey + Copy>(items: &Vec<T>) -> (ok: bool)
+    ensures
+        ok <==> (forall|i: int, j: int|
+            0 <= i < items@.len() && 0 <= j < items@.len() && i != j ==> items@[i] != items@[j]),
+{
+    let mut seen: DenseMap<T, ()> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < items.len()
+        invariant
+            i <= items@.len(),
+            seen.wf(),
+            forall|k: T|
+                seen.dom_spec().contains(k) <==> (exists|j: int| 0 <= j < i && items@[j] == k),
+            forall|a: int, b: int| 0 <= a < i && 0 <= b < i && a != b ==> items@[a] != items@[b],
+        decreases items@.len() - i,
+    {
+        let item = items[i];
+        if seen.contains_key(&item) {
+            proof {
+                let j = choose|j: int| 0 <= j < i && items@[j] == item;
+                assert(0 <= j < items@.len() && 0 <= (i as int) < items@.len() && j != i as int);
+                assert(items@[j] == items@[i as int]);
+            }
+            return false;
+        }
+        let ghost pre_seen = seen;
+        seen.insert(item, ());
+        proof {
+            assert forall|k: T|
+                seen.dom_spec().contains(k) <==> (exists|j: int| 0 <= j < i + 1 && items@[j] == k)
+            by {
+                if seen.dom_spec().contains(k) {
+                    if k == item {
+                        assert(items@[i as int] == k);
+                    } else {
+                        assert(pre_seen.dom_spec().contains(k));
+                        let j = choose|j: int| 0 <= j < i && items@[j] == k;
+                        assert(0 <= j < i + 1 && items@[j] == k);
+                    }
+                }
+                if exists|j: int| 0 <= j < i + 1 && items@[j] == k {
+                    let j = choose|j: int| 0 <= j < i + 1 && items@[j] == k;
+                    if j == i as int {
+                        assert(k == item);
+                    } else {
+                        assert(pre_seen.dom_spec().contains(k));
+                    }
+                }
+            };
+            assert forall|a: int, b: int|
+                0 <= a < i + 1 && 0 <= b < i + 1 && a != b implies items@[a] != items@[b]
+            by {
+                if a == i as int {
+                    assert(!pre_seen.dom_spec().contains(item));
+                } else if b == i as int {
+                    assert(!pre_seen.dom_spec().contains(item));
+                }
+            };
+        }
+        i = i + 1;
+    }
+    true
+}
+
 } // verus!
+
+impl<K: TableKey, V: PartialEq> PartialEq for DenseMap<K, V> {
+    /// Extensional equality: two maps are equal iff they contain the exact same key-value pairs,
+    /// independent of dense insertion order, hash table capacity, or tombstones.
+    fn eq(&self, other: &Self) -> bool {
+        if self.keys.len() != other.keys.len() {
+            return false;
+        }
+        self.keys
+            .iter()
+            .zip(self.vals.iter())
+            .all(|(k, v)| other.get(k) == Some(v))
+    }
+}
+
+impl<K: TableKey, V: Eq> Eq for DenseMap<K, V> {}
 
 impl<K, V> DenseMap<K, V> {
     /// Iterates over all stored `(&K, &V)` pairs in dense array order.
@@ -1813,5 +1977,44 @@ mod tests {
                 assert_eq!(m.get(&i), None);
             }
         }
+    }
+
+    #[test]
+    fn dense_map_and_fifo_extensional_equality_and_empty_reset() {
+        let mut a: DenseMap<u64, u64> = DenseMap::new();
+        a.insert(1, 10);
+        a.insert(2, 20);
+        a.insert(3, 30);
+        a.remove(&2);
+
+        let mut b: DenseMap<u64, u64> = DenseMap::new();
+        b.insert(3, 30);
+        b.insert(1, 10);
+        assert_eq!(a, b);
+
+        // Draining down to empty resets the hash slot table.
+        a.remove(&1);
+        a.remove(&3);
+        assert!(a.is_empty());
+        assert_eq!(a, DenseMap::new());
+        assert!(a.slots.is_empty());
+        assert_eq!(a.tombstones, 0);
+
+        // hash_bytes32 mixes bytes 16..32, not only 0..16.
+        let mut x = [0u8; 32];
+        let mut y = [0u8; 32];
+        y[24] = 1;
+        assert_ne!(hash_bytes32(&x), hash_bytes32(&y));
+        x[31] = 7;
+        assert_ne!(hash_bytes32(&x), hash_bytes32(&y));
+
+        // FifoQueue extensional equality ignores internal head offset.
+        let mut q1: FifoQueue<u64> = FifoQueue::new();
+        q1.push_back(1);
+        q1.push_back(2);
+        assert_eq!(q1.pop_front(), Some(1));
+        let mut q2: FifoQueue<u64> = FifoQueue::new();
+        q2.push_back(2);
+        assert_eq!(q1, q2);
     }
 }

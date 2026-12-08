@@ -387,8 +387,8 @@ impl DeviceStorage {
             final(self).procs@ == old(self).procs@,
             final(self).deployments@ == old(self).deployments@,
     {
-        if !set_u32_contains(&self.locations, l) {
-            set_u32_insert(&mut self.locations, l);
+        if !vec_set_contains(&self.locations, l) {
+            vec_set_insert(&mut self.locations, l);
             proof {
                 assert forall|m: LocationId| #[trigger] old(self).locations@.contains(m) implies self.locations@.contains(m) by {
                     assert(old(self).locations@.to_set().contains(m));
@@ -777,7 +777,7 @@ impl DeviceStorage {
                 wrote,
                 offset: t.offset,
                 len: t.len,
-                meta: clone_bytes(&t.meta),
+                meta: copy_vec(&t.meta),
             };
             proof {
                 assert(rec.retainers@ =~= seq![ret]);
@@ -793,7 +793,6 @@ impl DeviceStorage {
             }
             // The copies of a key are looked for at every location a tensor lies at.
             self.ensure_location(x.1);
-            let ghost mid = *self;
             self.insert_tensor(x, rec);
             proof {
                 assert(self.spec_view() =~~= DeviceStorageSpec {
@@ -818,7 +817,7 @@ impl DeviceStorage {
                 assert(removed.tensors =~= cur.tensors.remove(x));
                 assert(removed == (DeviceStorageSpec { tensors: removed.tensors, ..cur }));
             }
-            set_ret_insert(&mut rec.retainers, ret);
+            vec_set_insert(&mut rec.retainers, ret);
             let mut vacated: Option<StorageId> = None;
             if !seen_by {
                 vacated = Some(rec.storage);
@@ -826,7 +825,7 @@ impl DeviceStorage {
                 rec.storage = t.storage;
                 rec.offset = t.offset;
                 rec.len = t.len;
-                rec.meta = clone_bytes(&t.meta);
+                rec.meta = copy_vec(&t.meta);
             }
             proof {
                 assert(rec.spec_view() =~~= put_tensor_value(pre, p, x, put_spec(*t)));

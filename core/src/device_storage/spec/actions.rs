@@ -7,7 +7,6 @@ use super::*;
 verus! {
 
 broadcast use {
-    group_btree_axioms,
     vstd::laws_cmp::group_laws_cmp,
     vstd::set_lib::group_set_lib_default,
     vstd::seq_lib::group_seq_properties,
@@ -804,7 +803,6 @@ pub open spec fn spec_put(
 ) -> bool {
     &&& pre.is_connected(proc_id)
     &&& pre.is_held(proc_id)
-    &&& puts.dom().finite()
     &&& forall|s: StorageId| #[trigger] named.contains(s) ==> spec_put_names(pre, proc_id, s)
     &&& forall|id: (TensorKey, LocationId)| #[trigger] puts.contains_key(id) ==>
         spec_put_fits(pre, proc_id, id, puts[id])
@@ -1126,7 +1124,6 @@ pub open spec fn spec_reserve(
 ) -> bool {
     &&& pre.is_connected(proc_id)
     &&& pre.is_current(proc_id)
-    &&& items.dom().finite()
     &&& {
         let st = pre.procs[proc_id];
         let d = st.identity.deployment;
@@ -1184,29 +1181,26 @@ pub open spec fn spec_ts_reserve(
     gpu: LocationId,
     items: Map<ItemId, nat>,
 ) -> bool {
-    &&& items.dom().finite()
-    &&& {
-        let res1 = apply_slot_updates(pre.ts.res, gpu, items);
-        &&& post.ts.res == res1
-        &&& (!res1.dom().is_empty() ==> post.ts.conn)
-        &&& (post.ts.alive ==> post.ts.up)
-        &&& (!post.ts.alive ==> forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==> !pre.tasks[t].inflight)
-        &&& post.heads == pre.heads
-        &&& post.deployments == pre.deployments
-        &&& post.procs == pre.procs
-        &&& post.tensors == pre.tensors
-        &&& post.storages == pre.storages
-        &&& post.limits == pre.limits
-        &&& post.lost == pre.lost
-        &&& post.weights_only == pre.weights_only
-        &&& post.tasks == pre.tasks
-        &&& post.gpu_locations == pre.gpu_locations
-        &&& post.device_room == pre.device_room
-        &&& post.outside_limits == pre.outside_limits
-        &&& post.sessions == pre.sessions
-        &&& forall|d: DeploymentId| post.fits(d, gpu)
-        &&& post.device_fits(gpu)
-    }
+    let res1 = apply_slot_updates(pre.ts.res, gpu, items);
+    &&& post.ts.res == res1
+    &&& (!res1.dom().is_empty() ==> post.ts.conn)
+    &&& (post.ts.alive ==> post.ts.up)
+    &&& (!post.ts.alive ==> forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==> !pre.tasks[t].inflight)
+    &&& post.heads == pre.heads
+    &&& post.deployments == pre.deployments
+    &&& post.procs == pre.procs
+    &&& post.tensors == pre.tensors
+    &&& post.storages == pre.storages
+    &&& post.limits == pre.limits
+    &&& post.lost == pre.lost
+    &&& post.weights_only == pre.weights_only
+    &&& post.tasks == pre.tasks
+    &&& post.gpu_locations == pre.gpu_locations
+    &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
+    &&& post.sessions == pre.sessions
+    &&& forall|d: DeploymentId| post.fits(d, gpu)
+    &&& post.device_fits(gpu)
 }
 
 /// `TsClose` / `Handover` reservation reset (`TransferServerReset`): clears Transfer Server
@@ -1343,7 +1337,6 @@ pub open spec fn spec_allocate_batch(
     let d = pre.procs[proc_id].identity.deployment;
     &&& pre.is_connected(proc_id)
     &&& pre.is_held(proc_id)
-    &&& batch.dom().finite()
     &&& !batch.dom().is_empty()
     &&& forall|s: StorageId| #[trigger] batch.contains_key(s) ==> !pre.storages.contains_key(s)
     &&& post.storages == pre.storages.union_prefer_right(
@@ -1373,7 +1366,6 @@ pub open spec fn spec_allocated_batch(
     post: DeviceStorageSpec,
     batch: Map<StorageId, nat>,
 ) -> bool {
-    &&& batch.dom().finite()
     &&& !batch.dom().is_empty()
     &&& exists|p: ProcId, d: DeploymentId, loc: LocationId| {
         &&& pre.is_connected(p)
@@ -1407,7 +1399,6 @@ pub open spec fn spec_unallocate_batch(
     post: DeviceStorageSpec,
     storages: Set<StorageId>,
 ) -> bool {
-    &&& storages.finite()
     &&& !storages.is_empty()
     &&& forall|s: StorageId| #[trigger] storages.contains(s) ==> {
         &&& pre.storages.contains_key(s)
@@ -1588,7 +1579,6 @@ pub open spec fn spec_move_begin(
     targets: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>,
 ) -> bool {
     &&& pre.is_head(head)
-    &&& targets.dom().finite()
     &&& {
         let d = pre.heads[head].0;
         &&& forall|t: StorageId| #[trigger] targets.contains_key(t) ==> {

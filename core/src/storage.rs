@@ -351,7 +351,7 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks: 16 through 19
+/// The versions of the buffer-pool runtime interface this build speaks: 16 through 20
 /// (17 adds [`Completion::Fixed`] via [`FIXED_SINCE`]; 18 adds `Request::Take` /
 /// `Completion::Taken`; 19 adds temporary switch host attach/detach; 20 adds arena-tagged
 /// [`Completion::Upcall`] via [`ARENA_UPCALL_SINCE`]).
@@ -516,6 +516,9 @@ impl GroupId {
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(transparent))]
 pub struct TransportCode(pub u8);
+
+/// Highest valid wire [`TransportCode`] value (inclusive: `0` and `1`).
+pub(super) const MAX_TRANSPORT_CODE: u8 = 1;
 
 /// Where a copy of a block lies in the buffer pool's memory hierarchy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

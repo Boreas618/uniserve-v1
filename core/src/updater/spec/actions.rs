@@ -441,10 +441,6 @@ pub open spec fn spec_env_run_rank(pre: SpecState, post: SpecState, r: nat) -> b
             &&& post.released == pre.released.insert(r, pre.released[r].insert(generation))
             &&& post.ran == pre.ran && post.misrun == pre.misrun && post.graph == pre.graph
         }
-        _ => {
-            &&& post.ran == pre.ran && post.misrun == pre.misrun
-            &&& post.graph == pre.graph && post.released == pre.released
-        }
     }
     &&& post.eng_life == pre.eng_life && post.eng_gst == pre.eng_gst
     &&& post.eng_gen == pre.eng_gen && post.eng_next == pre.eng_next
@@ -498,7 +494,6 @@ pub open spec fn spec_env_arrive_with(
         host: h,
         page: k,
         keep,
-        was: pre.reqs[q].epoch,
     })
     &&& post.eng_life == pre.eng_life && post.eng_gst == pre.eng_gst
     &&& post.eng_gen == pre.eng_gen && post.eng_next == pre.eng_next

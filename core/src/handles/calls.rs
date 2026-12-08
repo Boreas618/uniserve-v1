@@ -430,6 +430,30 @@ impl<T> Handles<T> {
         Ok((placeholder, info))
     }
 
+    /// Whether [`Handles::inherit`] can accept an object back into `handle`: the handle names
+    /// a currently reborrowed entry and a loan generation remains available.
+    pub fn can_inherit(&self, handle: Handle) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            res <==> (
+                self.view_map().dom().contains(handle)
+                && self.view_map()[handle].reborrowed
+                && self.spec_next() < u64::MAX
+            ),
+    {
+        if self.next == u64::MAX {
+            return false;
+        }
+        match self.index_of(handle) {
+            Some(idx) => match &self.slots[idx] {
+                Some(entry) => entry.reborrowed,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
     /// Gives back to the entry `handle` names the object [`Handles::reborrow`] reborrowed, once the
     /// callee's call returned it: the handle reaches it again, as a loan of a new generation, and
     /// the placeholder is returned.

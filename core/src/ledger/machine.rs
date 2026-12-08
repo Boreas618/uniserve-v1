@@ -1062,7 +1062,22 @@ impl Ledger {
     {
         let ghost pre = self.model();
         let g = self.next;
-        self.loans.insert(g, Lending { holder, term, resources: Vec::new(), mount: None });
+        self.loans.insert(
+            g,
+            Lending {
+                holder,
+                term,
+                resources: Vec::with_capacity(items.len()),
+                mount: None,
+            },
+        );
+        let loan_idx = match self.loans.find(&g) {
+            Some(idx) => idx,
+            None => {
+                proof { assert(false); }
+                return;
+            },
+        };
         self.next = g + 1;
         let ghost m1 = open(pre, holder, term);
         proof {
@@ -1083,6 +1098,8 @@ impl Ledger {
                 m1 == open(pre, holder, term),
                 0 <= i <= items.len(),
                 can_lend(pre, share, items@),
+                loan_idx < self.loans.keys_spec().len(),
+                self.loans.keys_spec()[loan_idx as int] == g,
                 self.model() == lend_items(m1, g, share, items@.take(i as int)),
                 self.model().resources.dom() == pre.resources.dom(),
                 self.model().loans.contains_key(g),
@@ -1129,17 +1146,14 @@ impl Ledger {
                 (g, r),
                 Fragment { resource: r, access: a, element, term, holder, generation: g },
             );
-            let mut lending = match self.loans.remove(&g) {
-                Some(l) => l,
-                None => {
-                    return ;
-                },
-            };
+            // Update `self.loans[g]` in place via `swap_val` to avoid tombstone churn.
+            let mut lending = Lending { holder, term, resources: Vec::new(), mount: None };
+            self.loans.swap_val(loan_idx, &mut lending);
             lending.resources.push(r);
             if is_mount_point(rec.kind) {
                 lending.mount = Some(r);
             }
-            self.loans.insert(g, lending);
+            self.loans.swap_val(loan_idx, &mut lending);
             i = i + 1;
             proof {
                 assert(self.model().resources.dom() =~= pre.resources.dom());
@@ -1562,17 +1576,26 @@ impl Ledger {
             lemma_end_all(m0, g, fault, pm);
             assert(loan_valid(m0, g));
         }
-        let mount = match self.loans.get(&g) {
-            Some(l) => l.mount,
+        let loan_idx = match self.loans.find(&g) {
+            Some(idx) => idx,
             None => {
                 return ;
             },
         };
+        let (holder, term, mount) = {
+            let l = self.loans.val_at(loan_idx);
+            (l.holder, l.term, l.mount)
+        };
+        proof {
+            self.loans.lemma_map_view_at(loan_idx as int);
+        }
         while self.loan_len(g) > 0
             invariant
                 self.wf(),
                 inv(self.model()),
                 self.model().loans.contains_key(g),
+                loan_idx < self.loans.keys_spec().len(),
+                self.loans.keys_spec()[loan_idx as int] == g,
                 end_all(self.model(), g, fault, pm) == end_all(m0, g, fault, pm),
                 self.spec_outputs() == old(self).spec_outputs(),
                 picks.wf(),
@@ -1585,15 +1608,13 @@ impl Ledger {
                 assert(loan_valid(prev, g));
                 assert(prev.fragments.contains_key((g, prev.loans[g].resources.last())));
             }
-            let mut lending = match self.loans.remove(&g) {
-                Some(l) => l,
-                None => {
-                    return ;
-                },
-            };
+            // Update `self.loans[g]` in place via `swap_val` to avoid tombstone churn.
+            let mut lending = Lending { holder, term, resources: Vec::new(), mount: None };
+            self.loans.swap_val(loan_idx, &mut lending);
             let r = match lending.resources.pop() {
                 Some(r) => r,
                 None => {
+                    self.loans.swap_val(loan_idx, &mut lending);
                     return ;
                 },
             };
@@ -1604,7 +1625,7 @@ impl Ledger {
             if mount_returns {
                 lending.mount = None;
             }
-            self.loans.insert(g, lending);
+            self.loans.swap_val(loan_idx, &mut lending);
             let f = match self.fragments.remove(&(g, r)) {
                 Some(f) => f,
                 None => {

@@ -28,7 +28,7 @@
 //! | Outputs | Every `Place` names live pages of its block; every `Deallocate` names free bytes; a question is the one open | `emitted_one` |
 //! | Refusals | An offset that breaks I1 is refused and counted, and changes no range: the allocator's mistake costs room, never a page | `spec_counts`, `kept_one` |
 //! | Unasked | An answer to no open question, or the end of no move in flight, changes nothing but the refusal count | `unasked`, `ignored` |
-//! | Fixity | No move starts for a fixed block, one a queue pair other than the lessee, or [`UNSTATED`], names; names change only as `Step`, `Pin`, `Lease` and `Close` state, and no close removes `UNSTATED`'s; every `Fixed` states the fixity of live pages | `fixed`, `fixes`, `survives_close`, `migrating`, `spec_frame`, `emitted_one`, `fixity_stated` |
+//! | Fixity | No move starts for a fixed block, one a queue pair other than the lessee names; names change only as `Step`, `Pin`, `Lease` and `Close` state; every `Fixed` states the fixity of live pages | `fixed`, `fixes`, `survives_close`, `migrating`, `spec_frame`, `emitted_one`, `fixity_stated` |
 //!
 //! The invariant also keeps every retired range's retirement and every moving range's move in
 //! the ledger, so that no range is held for ever. The same rules are modelled in TLA+ as the arena
@@ -210,10 +210,7 @@
 //! allocator ([`Output::Fixed`]) rather than learned from refusals: a fixed page it never proposes
 //! to move costs no refused move. A move it proposed before it was told is dropped without a
 //! refusal ([`Arenas::migrated`]), and its destination returns to the allocator as a refused
-//! move's does. A ledger restored from an image of format 13, which kept fixed blocks without
-//! their namers, names each of them for [`UNSTATED`], whose name fixes it whoever holds the lease
-//! and outlives every close, and states every page's fixity to the lessee's allocator once
-//! ([`Arenas::restate_fixity`]).
+//! move's does.
 //!
 //! Its outputs: [`Output::Place`] becomes the pool's placement completion for the block's owner
 //! table; [`Output::Repointed`] repoints the pool's record of the block's pages; [`Output::Fixed`]
@@ -228,6 +225,7 @@ use crate::collections::{DenseMap, FifoQueue};
 use crate::machine::Machine;
 use crate::storage::{GroupId, Medium, OwnerId};
 
+use super::util::vec_reverse;
 use super::{BlockId, ClientId, QueueId};
 
 mod extents;
@@ -1211,14 +1209,13 @@ pub enum Input {
     /// Like [`Input::Pin`], naming `block` for `queue` while probing only the caller-known
     /// `pages` of `block` in O(pages.len() * log N) to state fixity.
     PinPages { queue: QueueId, block: BlockId, pages: Vec<Page> },
-    /// Removes `queue`'s name from `block` (no-op for [`UNSTATED`]): when no other queue pair
+    /// Removes `queue`'s name from `block`: when no other queue pair
     /// outside the lessee still names `block`, any live non-moving page among `pages` is stated
     /// movable again in O(pages.len() * log N).
     Unpin { queue: QueueId, block: BlockId, pages: Vec<Page> },
     /// The session of `client` closed: the tables of its queue pairs are gone, and they name no
     /// block any more. A block no other queue pair than the lessee names is movable again; when
-    /// `client` is the lessee's, a later lease adds no name for it. The names of [`UNSTATED`]
-    /// stay.
+    /// `client` is the lessee's, a later lease adds no name for it.
     Close { client: ClientId },
     /// The arena numbered `arena` takes `bytes` from now on: its quota changed. It grows freely
     /// and shrinks only once no range it holds reaches past its new end; otherwise it keeps its
@@ -1434,14 +1431,6 @@ impl ExternalEnded {
 }
 
 impl Deallocate {
-    /// The places that are free again.
-    pub fn into_pages(self) -> (pages: Vec<Page>)
-        ensures
-            pages@ == self.spec_pages(),
-    {
-        self.pages
-    }
-
     /// The places that are free again and the foreign previous mover to notify, if any.
     pub fn into_parts(self) -> (parts: (Vec<Page>, Option<QueueId>))
         ensures
@@ -1480,7 +1469,7 @@ impl Unpublished {
 
 impl Refused {
     /// The number of values refused.
-    pub fn counted(&self) -> (count: u64)
+    pub fn count(&self) -> (count: u64)
         ensures
             count == self.spec_count(),
     {
@@ -1592,13 +1581,6 @@ impl ArenaState {
         self.index
     }
 
-    pub fn medium(&self) -> (medium: Medium)
-        ensures
-            medium == self.view().medium,
-    {
-        self.medium
-    }
-
     /// The arena's bytes.
     pub fn bytes(&self) -> (bytes: u64)
         ensures
@@ -1657,33 +1639,21 @@ pub open spec fn named(v: ArenasView, b: BlockId, q: QueueId) -> bool {
     names_has(v.names, b, q)
 }
 
-/// The sentinel namer of blocks whose namer was not stated individually; its name fixes a block
-/// whoever holds the lease and survives every session close.
-/// That format kept a block's fixity without the queue pairs that name it: a previous lessee's
-/// tables, a pin's or another session's step may name it, and the image cannot tell which, nor
-/// whether that session is still open. So the restored ledger names each such block for this
-/// queue pair, whose name fixes the block whoever holds the lease ([`fixes`]) and survives every
-/// close ([`survives_close`]): the block stays fixed for the ledger's life, as it did under the
-/// build that wrote the image. Client 0 is no session's (the Storage Server numbers its clients
-/// from 1), so no session's queue pair shares it; one that did would only keep its blocks fixed.
-pub const UNSTATED: QueueId = (0, 0xffff);
-
 /// Synthetic pin namer held on a block in its epoch-private mutable ledger while a cross-ledger
 /// publish copy into the shared immutable ledger is pending or in flight, preventing compaction
 /// from relocating the source page mid-copy. Released via [`Input::Unpin`] once publish ends.
 pub const PUBLISH_PIN: QueueId = (0, 0xfffe);
 
 /// The name of queue pair `q` fixes a block while `lessee` holds the lease: `q` is not the
-/// lessee, whose workers alone repoint tables at a move's end, or `q` is [`UNSTATED`], which
-/// stands for queue pairs the image did not state.
+/// lessee, whose workers alone repoint tables at a move's end.
 pub open spec fn fixes(q: QueueId, lessee: QueueId) -> bool {
-    q != lessee || q == UNSTATED
+    q != lessee
 }
 
 /// The name of queue pair `q` stays when the session of `client` closes: `q` is not one of its
-/// queue pairs, or `q` is [`UNSTATED`], whose sessions the image did not state.
+/// queue pairs.
 pub open spec fn survives_close(q: QueueId, client: ClientId) -> bool {
-    q.0 != client || q == UNSTATED
+    q.0 != client
 }
 
 /// Block `b` is fixed under the names `names` and the lessee `lessee`: a queue pair whose name
@@ -2020,12 +1990,12 @@ pub open spec fn pin_named(pre: ArenasView, post: ArenasView, queue: QueueId, bl
         && queue != pre.lessee)
 }
 
-/// The names after an unpin of `block` by queue pair `queue`: `queue`'s name on `block` is gone
-/// (except for [`UNSTATED`], which cannot be unpinned), and every other name is kept.
+/// The names after an unpin of `block` by queue pair `queue`: `queue`'s name on `block` is gone,
+/// and every other name is kept.
 #[verifier::opaque]
 pub open spec fn unpin_named(pre: ArenasView, post: ArenasView, queue: QueueId, block: BlockId) -> bool {
     forall|b: BlockId, q: QueueId|
-        #[trigger] named(post, b, q) <==> (named(pre, b, q) && !(b == block && q == queue && queue != UNSTATED))
+        #[trigger] named(post, b, q) <==> (named(pre, b, q) && !(b == block && q == queue))
 }
 
 /// The names after a lease passes from `pre.lessee`: every name is kept, and while the previous
@@ -7686,7 +7656,7 @@ fn fixed_in(names: &DenseMap<BlockId, Vec<QueueId>>, lessee: QueueId, b: BlockId
                 decreases queues@.len() - i,
             {
                 let q = queues[i];
-                if q.0 != lessee.0 || q.1 != lessee.1 || (q.0 == UNSTATED.0 && q.1 == UNSTATED.1) {
+                if q.0 != lessee.0 || q.1 != lessee.1 {
                     proof {
                         assert(queues@[i as int] == q);
                         assert(queues@.contains(q));
@@ -7776,7 +7746,7 @@ fn name_block(names: &mut DenseMap<BlockId, Vec<QueueId>>, block: BlockId, queue
     }
 }
 
-/// Removes `queue`'s name on `block` from `names`, except for [`UNSTATED`] which cannot be removed.
+/// Removes `queue`'s name on `block` from `names`.
 fn unname_block(names: &mut DenseMap<BlockId, Vec<QueueId>>, block: BlockId, queue: QueueId)
     requires
         old(names).wf(),
@@ -7786,14 +7756,8 @@ fn unname_block(names: &mut DenseMap<BlockId, Vec<QueueId>>, block: BlockId, que
             old(names).map_view(),
             b,
             q,
-        ) && !(b == block && q == queue && queue != UNSTATED)),
+        ) && !(b == block && q == queue)),
 {
-    if queue.0 == UNSTATED.0 && queue.1 == UNSTATED.1 {
-        proof {
-            assert(queue == UNSTATED);
-        }
-        return;
-    }
     let ghost m0 = names.map_view();
     let queues = match names.remove(&block) {
         Some(queues) => queues,
@@ -7861,7 +7825,7 @@ fn unname_block(names: &mut DenseMap<BlockId, Vec<QueueId>>, block: BlockId, que
     proof {
         let m = names.map_view();
         assert forall|b: BlockId, q: QueueId| #[trigger] names_has(m, b, q) <==> (names_has(m0, b, q) && !(b == block
-            && q == queue && queue != UNSTATED)) by {
+            && q == queue)) by {
             if b != block {
                 assert(m.dom().contains(b) == m0.dom().contains(b));
                 if m0.dom().contains(b) {
@@ -7907,10 +7871,10 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
                 0 <= x < names.keys_spec().len() && 0 <= y < names.keys_spec().len() && x != y ==> names.keys_spec()[x]
                     != names.keys_spec()[y],
             forall|b: BlockId, q: QueueId| #[trigger] names_has(kept.map_view(), b, q) ==> names_has(names.map_view(), b, q)
-                && (q.0 != client || q == UNSTATED),
+                && q.0 != client,
             forall|j: int, q: QueueId|
                 #![trigger names.vals_spec()[j]@.contains(q)]
-                0 <= j < i && names.vals_spec()[j]@.contains(q) && (q.0 != client || q == UNSTATED) ==> names_has(
+                0 <= j < i && names.vals_spec()[j]@.contains(q) && q.0 != client ==> names_has(
                     kept.map_view(),
                     names.keys_spec()[j],
                     q,
@@ -7929,20 +7893,17 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
         while k < queues.len()
             invariant
                 0 <= k <= queues@.len(),
-                forall|q: QueueId| left@.contains(q) <==> (exists|j: int| 0 <= j < k && queues@[j] == q) && (q.0 != client || q == UNSTATED),
+                forall|q: QueueId| left@.contains(q) <==> (exists|j: int| 0 <= j < k && queues@[j] == q) && q.0 != client,
             decreases queues@.len() - k,
         {
             let q = queues[k];
             let ghost before = left@;
-            let keep = q.0 != client || (q.0 == UNSTATED.0 && q.1 == UNSTATED.1);
-            proof {
-                assert(keep == (q.0 != client || q == UNSTATED));
-            }
+            let keep = q.0 != client;
             if keep {
                 left.push(q);
             }
             proof {
-                assert forall|x: QueueId| left@.contains(x) <==> (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && (x.0 != client || x == UNSTATED) by {
+                assert forall|x: QueueId| left@.contains(x) <==> (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && x.0 != client by {
                     if left@.contains(x) && !before.contains(x) {
                         let j = choose|j: int| 0 <= j < left@.len() && left@[j] == x;
                         assert(j == before.len());
@@ -7952,7 +7913,7 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
                         let j = choose|j: int| 0 <= j < before.len() && before[j] == x;
                         assert(left@[j] == x);
                     }
-                    if (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && (x.0 != client || x == UNSTATED) {
+                    if (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && x.0 != client {
                         let j = choose|j: int| 0 <= j < k + 1 && queues@[j] == x;
                         if j == k {
                             assert(left@[left@.len() - 1] == x);
@@ -7967,14 +7928,14 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
             k = k + 1;
         }
         proof {
-            assert forall|q: QueueId| left@.contains(q) <==> (queues@.contains(q) && (q.0 != client || q == UNSTATED)) by {
+            assert forall|q: QueueId| left@.contains(q) <==> (queues@.contains(q) && q.0 != client) by {
                 if queues@.contains(q) {
                     let j = choose|j: int| 0 <= j < queues@.len() && queues@[j] == q;
                 }
             };
             assert(names.map_view()[b] == *queues);
             assert(names.map_view().dom().contains(b));
-            assert forall|q: QueueId| left@.contains(q) implies names_has(names.map_view(), b, q) && (q.0 != client || q == UNSTATED) by {};
+            assert forall|q: QueueId| left@.contains(q) implies names_has(names.map_view(), b, q) && q.0 != client by {};
         }
         if left.len() > 0 {
             let ghost before = kept.map_view();
@@ -7985,7 +7946,7 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
                 assert(m == before.insert(b, m[b]));
                 assert(m[b]@ == listed);
                 assert forall|c: BlockId, q: QueueId| #[trigger] names_has(m, c, q) implies names_has(names.map_view(), c, q)
-                    && (q.0 != client || q == UNSTATED) by {
+                    && q.0 != client by {
                     if c != b {
                         assert(names_has(before, c, q));
                     }
@@ -7999,8 +7960,8 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
             }
         } else {
             proof {
-                assert forall|q: QueueId| !(queues@.contains(q) && (q.0 != client || q == UNSTATED)) by {
-                    if queues@.contains(q) && (q.0 != client || q == UNSTATED) {
+                assert forall|q: QueueId| !(queues@.contains(q) && q.0 != client) by {
+                    if queues@.contains(q) && q.0 != client {
                         assert(left@.contains(q));
                     }
                 };
@@ -8009,7 +7970,7 @@ fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (
         i = i + 1;
     }
     proof {
-        assert forall|b: BlockId, q: QueueId| names_has(names.map_view(), b, q) && (q.0 != client || q == UNSTATED) implies #[trigger] names_has(
+        assert forall|b: BlockId, q: QueueId| names_has(names.map_view(), b, q) && q.0 != client implies #[trigger] names_has(
             kept.map_view(),
             b,
             q,
@@ -9221,6 +9182,7 @@ impl Arenas {
         let mut rest: Vec<Retirement> = Vec::new();
         core::mem::swap(&mut self.retirements, &mut rest);
         let ghost records = rest@;
+        vec_reverse(&mut rest);
         while rest.len() > 0
             invariant
                 records == pre.retirements,
@@ -9233,7 +9195,8 @@ impl Arenas {
                 self.pending_publishes.wf(),
                 self.view() == (ArenasView { retirements: self.view().retirements, ..pre }),
                 rest@.len() <= records.len(),
-                rest@ == records.subrange(records.len() - rest@.len(), records.len() as int),
+                forall|j: int|
+                    0 <= j < rest@.len() ==> (#[trigger] rest@[j]) == records[records.len() - 1 - j],
                 forall|x: Retirement| #[trigger] self.retirements@.contains(x) <==> records.subrange(
                     0,
                     records.len() - rest@.len(),
@@ -9246,38 +9209,38 @@ impl Arenas {
         {
             let ghost consumed = records.len() - rest@.len();
             let ghost kept = self.retirements@;
-            let r = rest.remove(0);
-            proof {
-                assert(r == records[consumed]);
-                assert(records.subrange(0, consumed + 1) =~= records.subrange(0, consumed).push(r));
-                assert(rest@ =~= records.subrange(records.len() - rest@.len(), records.len() as int));
-            }
-            if !contains_id(due, r.id) {
+            if let Some(r) = rest.pop() {
                 proof {
-                    assert forall|m: int| 0 <= m < kept.len() implies (#[trigger] kept[m]).id != r.id by {
-                        assert(kept.contains(kept[m]));
-                        let j = choose|j: int| 0 <= j < consumed && records.subrange(0, consumed)[j] == kept[m];
-                        assert(records.subrange(0, consumed)[j] == records[j]);
-                    };
+                    assert(r == records[consumed]);
+                    assert(records.subrange(0, consumed + 1) =~= records.subrange(0, consumed).push(r));
                 }
-                self.retirements.push(r);
-                proof {
-                    assert forall|x: Retirement| #[trigger] self.retirements@.contains(x) <==> records.subrange(
-                        0,
-                        consumed + 1,
-                    ).contains(x) && !due@.contains(x.id) by {
-                        vstd::seq_lib::lemma_seq_contains_after_push(kept, records[consumed], x);
-                        vstd::seq_lib::lemma_seq_contains_after_push(records.subrange(0, consumed), records[consumed], x);
-                    };
-                }
-            } else {
-                proof {
-                    assert forall|x: Retirement| #[trigger] self.retirements@.contains(x) <==> records.subrange(
-                        0,
-                        consumed + 1,
-                    ).contains(x) && !due@.contains(x.id) by {
-                        vstd::seq_lib::lemma_seq_contains_after_push(records.subrange(0, consumed), records[consumed], x);
-                    };
+                if !contains_id(due, r.id) {
+                    proof {
+                        assert forall|m: int| 0 <= m < kept.len() implies (#[trigger] kept[m]).id != r.id by {
+                            assert(kept.contains(kept[m]));
+                            let j = choose|j: int| 0 <= j < consumed && records.subrange(0, consumed)[j] == kept[m];
+                            assert(records.subrange(0, consumed)[j] == records[j]);
+                        };
+                    }
+                    self.retirements.push(r);
+                    proof {
+                        assert forall|x: Retirement| #[trigger] self.retirements@.contains(x) <==> records.subrange(
+                            0,
+                            consumed + 1,
+                        ).contains(x) && !due@.contains(x.id) by {
+                            vstd::seq_lib::lemma_seq_contains_after_push(kept, records[consumed], x);
+                            vstd::seq_lib::lemma_seq_contains_after_push(records.subrange(0, consumed), records[consumed], x);
+                        };
+                    }
+                } else {
+                    proof {
+                        assert forall|x: Retirement| #[trigger] self.retirements@.contains(x) <==> records.subrange(
+                            0,
+                            consumed + 1,
+                        ).contains(x) && !due@.contains(x.id) by {
+                            vstd::seq_lib::lemma_seq_contains_after_push(records.subrange(0, consumed), records[consumed], x);
+                        };
+                    }
                 }
             }
         }
@@ -9635,6 +9598,7 @@ impl Arenas {
         if due.len() > 0 {
             let mut mover_groups = self.collect_due_mover_pages(&due);
             let ghost mg = mover_groups@;
+            vec_reverse(&mut mover_groups);
             let freed = self.compact_all(&due);
             let ghost sc = self.view();
             self.drop_retirements(&due);
@@ -9642,7 +9606,8 @@ impl Arenas {
             while mover_groups.len() > 0
                 invariant
                     mover_groups@.len() <= mg.len(),
-                    mover_groups@ == mg.subrange((mg.len() - mover_groups@.len()) as int, mg.len() as int),
+                    forall|j: int|
+                        0 <= j < mover_groups@.len() ==> (#[trigger] mover_groups@[j]) == mg[mg.len() - 1 - j],
                     self.outputs.wf(),
                     self.pending.wf(),
                     self.pending_publishes.wf(),
@@ -9668,25 +9633,26 @@ impl Arenas {
                 decreases mover_groups@.len(),
             {
                 let ghost mi = (mg.len() - mover_groups@.len()) as int;
-                let (m, mpages) = mover_groups.remove(0);
-                let ghost pre_out = self.view().outputs;
-                self.outputs.push_back(Output::Deallocate(Deallocate {
-                    owner: self.lessee,
-                    mover: Some(m),
-                    pages: mpages,
-                }));
-                proof {
-                    assert(mover_groups@ =~= mg.subrange(mi + 1, mg.len() as int));
-                    assert forall|g: int| 0 <= g < mi + 1 implies match #[trigger] self.view().outputs[sr.outputs.len() + g] {
-                        Output::Deallocate(d) => d.spec_mover() == Some(mg[g].0) && d.spec_pages() == mg[g].1@,
-                        _ => false,
-                    } by {
-                        if g < mi {
-                            assert(self.view().outputs[sr.outputs.len() + g] == pre_out[sr.outputs.len() + g]);
-                        } else {
-                            assert(self.view().outputs[sr.outputs.len() + g] == self.view().outputs.last());
-                        }
-                    };
+                if let Some((m, mpages)) = mover_groups.pop() {
+                    let ghost pre_out = self.view().outputs;
+                    self.outputs.push_back(Output::Deallocate(Deallocate {
+                        owner: self.lessee,
+                        mover: Some(m),
+                        pages: mpages,
+                    }));
+                    proof {
+                        assert(m == mg[mi].0 && mpages == mg[mi].1);
+                        assert forall|g: int| 0 <= g < mi + 1 implies match #[trigger] self.view().outputs[sr.outputs.len() + g] {
+                            Output::Deallocate(d) => d.spec_mover() == Some(mg[g].0) && d.spec_pages() == mg[g].1@,
+                            _ => false,
+                        } by {
+                            if g < mi {
+                                assert(self.view().outputs[sr.outputs.len() + g] == pre_out[sr.outputs.len() + g]);
+                            } else {
+                                assert(self.view().outputs[sr.outputs.len() + g] == self.view().outputs.last());
+                            }
+                        };
+                    }
                 }
             }
             let ghost sm = self.view();
@@ -9764,6 +9730,99 @@ impl Arenas {
         }
         proof {
             lemma_advance_done(pre, s0, s1, s2, self.view(), client, group, completed, due@);
+        }
+    }
+
+    /// Flushes any retirements whose readers are already reached by `self.completed` without
+    /// modifying `completed` or opening a step-end `Migrate` question, returning freed pages to
+    /// their allocators and resuming any settled shortage episode (`S9-006`).
+    pub(crate) fn flush_retired(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).view().owner == old(self).view().owner,
+            final(self).view().lessee == old(self).view().lessee,
+            final(self).view().arenas.len() == old(self).view().arenas.len(),
+    {
+        if self.retirements.len() == 0 {
+            return;
+        }
+        let ghost pre = self.view();
+        let due = self.due_retirements();
+        if due.len() == 0 {
+            return;
+        }
+        let mut mover_groups = self.collect_due_mover_pages(&due);
+        vec_reverse(&mut mover_groups);
+        let freed = self.compact_all(&due);
+        let ghost sc = self.view();
+        self.drop_retirements(&due);
+        let ghost sr = self.view();
+        while mover_groups.len() > 0
+            invariant
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                self.names.wf(),
+                self.view() == (ArenasView { outputs: self.view().outputs, ..sr }),
+                super::seq_extends(sr.outputs, self.view().outputs),
+            decreases mover_groups@.len(),
+        {
+            if let Some((m, mpages)) = mover_groups.pop() {
+                self.outputs.push_back(Output::Deallocate(Deallocate {
+                    owner: self.lessee,
+                    mover: Some(m),
+                    pages: mpages,
+                }));
+            }
+        }
+        if freed.len() > 0 {
+            self.outputs.push_back(Output::Deallocate(Deallocate {
+                owner: self.lessee,
+                mover: None,
+                pages: freed,
+            }));
+        }
+        let ghost s1 = self.view();
+        self.check_waiting();
+        proof {
+            let post = self.view();
+            assert(s1.arenas == sc.arenas);
+            assert(advanced_arenas(pre, sc, due@));
+            assert(advanced_arenas(pre, s1, due@)) by {
+                assert forall|b: int| 0 <= b < pre.arenas.len() implies compacted_arena(pre, s1, b, due@) by {
+                    assert(compacted_arena(pre, sc, b, due@));
+                    assert(s1.arenas[b] == sc.arenas[b]);
+                };
+            };
+            assert(advanced_records(pre, s1, due@));
+            assert(post.arenas == s1.arenas);
+            assert(post.retirements == s1.retirements);
+            assert(post.flights == pre.flights);
+            assert(post.owner == pre.owner);
+            assert(post.lessee == pre.lessee);
+            lemma_advance_wf(pre, s1, post, due@);
+            lemma_advance_moves(pre, s1, post, due@);
+            assert(spec_ids_wf(post)) by {
+                assert forall|i: int| 0 <= i < post.retirements.len() implies (#[trigger] post.retirements[i]).id < post.next_id by {
+                    assert(post.retirements.contains(post.retirements[i]));
+                    let k = choose|k: int| 0 <= k < pre.retirements.len() && pre.retirements[k] == post.retirements[i];
+                    assert(pre.retirements[k].id < pre.next_id);
+                };
+                assert forall|j: int| 0 <= j < post.flights.len() implies (#[trigger] post.flights[j]).id < post.next_id by {
+                    assert(pre.flights[j].id < pre.next_id);
+                };
+                assert forall|i: int, j: int|
+                    #![trigger post.retirements[i], post.flights[j]]
+                    0 <= i < post.retirements.len() && 0 <= j < post.flights.len()
+                    implies post.retirements[i].id != post.flights[j].id
+                by {
+                    assert(post.retirements.contains(post.retirements[i]));
+                    let k = choose|k: int| 0 <= k < pre.retirements.len() && pre.retirements[k] == post.retirements[i];
+                    assert(pre.retirements[k].id != pre.flights[j].id);
+                };
+            };
         }
     }
 
@@ -10914,6 +10973,7 @@ impl Arenas {
         // pages undone, the offsets refused.
         let mut rest = placed;
         let ghost all = rest@;
+        vec_reverse(&mut rest);
         let mut fixed_pages: Vec<Page> = Vec::new();
         while rest.len() > 0
             invariant
@@ -10926,7 +10986,8 @@ impl Arenas {
                 super::seq_extends(m.outputs, self.view().outputs),
                 placed_staged(pre, temp@, all),
                 rest@.len() <= all.len(),
-                rest@ == all.subrange(all.len() - rest@.len(), all.len() as int),
+                forall|j: int|
+                    0 <= j < rest@.len() ==> (#[trigger] rest@[j]) == all[all.len() - 1 - j],
                 forall|k: int| m.outputs.len() <= k < self.view().outputs.len() ==> match #[trigger] self.view().outputs[k] {
                     Output::Place(pl) => forall|j: int| 0 <= j < pl.spec_pages().len() ==> staged_page(pre, temp@, #[trigger] pl.spec_pages()[j], pl.spec_block()),
                     _ => false,
@@ -10935,10 +10996,12 @@ impl Arenas {
             decreases rest@.len(),
         {
             let ghost q = all.len() - rest@.len();
-            let pl = rest.remove(0);
+            let pl = match rest.pop() {
+                Some(pl) => pl,
+                None => break,
+            };
             proof {
                 assert(pl == all[q]);
-                assert(rest@ =~= all.subrange(all.len() - rest@.len(), all.len() as int));
             }
             // A placed block another queue pair names is fixed from its first page.
             if self.is_fixed(pl.block) {
@@ -12199,7 +12262,7 @@ impl Arenas {
         }
     }
 
-    /// `Unpin`: removes `queue`'s name from `block` (no-op for [`UNSTATED`]); if `block` was fixed
+    /// `Unpin`: removes `queue`'s name from `block`; if `block` was fixed
     /// and is no longer fixed, probes `pages` in O(pages.len() * log N) and states every live
     /// non-moving page among them movable again.
     fn unpin(&mut self, queue: QueueId, block: BlockId, pages: Vec<Page>)
@@ -12329,31 +12392,6 @@ impl Arenas {
         }
     }
 
-    /// States the fixity of every live page to the lessee's allocator, the fixed pages first and
-    /// then the movable ones, as a lease does; nothing else changes.
-    pub fn restate_fixity(&mut self)
-        requires
-            old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).view() == (ArenasView { outputs: final(self).view().outputs, ..old(self).view() }),
-            fixity_stated(old(self).view(), final(self).view(), old(self).view()),
-    {
-        let ghost pre = self.view();
-        let live = self.live_pages();
-        let (mut fixed_pages, movable) = self.fixity_of(&live);
-        let non_live = self.non_live_pages();
-        Self::append_fixed_pages(&mut fixed_pages, &non_live, Ghost(pre));
-        self.state_fixity(fixed_pages, true, Ghost(pre));
-        let ghost s1 = self.view();
-        self.state_fixity(movable, false, Ghost(pre));
-        proof {
-            let post = self.view();
-            lemma_fixity_chain(pre, s1, post, pre);
-            lemma_inv_kept(pre, post);
-        }
-    }
-
     /// Whether a page of `block` is in a move that the workers of a queue pair other than
     /// `queue` carry out: their tables alone are repointed at its end, so `queue`'s tables may
     /// not name the page meanwhile.
@@ -12377,6 +12415,14 @@ impl Arenas {
             j = j + 1;
         }
         false
+    }
+
+    /// Whether this ledger currently holds any pending retirements.
+    pub(crate) fn has_retirements(&self) -> (yes: bool)
+        ensures
+            yes <==> self.view().retirements.len() > 0,
+    {
+        self.retirements.len() > 0
     }
 
     /// The index of this ledger's first arena, if it has any: identifies the ledger's arena set
@@ -12764,7 +12810,6 @@ pub struct LedgerSnapshot {
     pub flights: Vec<Flight>,
     pub question: Question,
     pub pending: Vec<Vec<Demand>>,
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub pending_publishes: Vec<Vec<Demand>>,
     pub fresh: bool,
     pub next_id: u64,
@@ -13559,20 +13604,23 @@ impl Arenas {
 
 impl Arenas {
     /// The ledger as an image states it ([`Arenas::restore`]); `None` while outputs wait to be
-    /// taken, which an image does not keep.
-    pub fn stated(&self) -> Option<LedgerSnapshot> {
+    /// taken, which an image does not keep. `tag` identifies the ledger on its owning queue pair
+    /// (`0` = shared/default, `1` = epoch-private dual mutable).
+    pub fn stated(&self, tag: u8) -> Option<LedgerSnapshot> {
         if !self.outputs.is_empty() {
             return None;
         }
+        let mut names: Vec<(BlockId, QueueId)> = self
+            .names
+            .iter()
+            .flat_map(|(block, queues)| queues.iter().map(move |queue| (*block, *queue)))
+            .collect();
+        names.sort_unstable();
         Some(LedgerSnapshot {
             owner: self.owner,
-            tag: 0,
+            tag,
             lessee: self.lessee,
-            names: self
-                .names
-                .iter()
-                .flat_map(|(block, queues)| queues.iter().map(move |queue| (*block, *queue)))
-                .collect(),
+            names,
             lessee_open: self.lessee_open,
             late: self.late.clone(),
             late_retired: self.late_retired.clone(),
@@ -13923,13 +13971,6 @@ impl Unpublished {
     /// The publish relocation demands that found no room.
     pub fn demands(&self) -> &[Demand] {
         &self.demands
-    }
-}
-
-impl Refused {
-    /// The values refused in the step.
-    pub fn count(&self) -> u64 {
-        self.count
     }
 }
 
