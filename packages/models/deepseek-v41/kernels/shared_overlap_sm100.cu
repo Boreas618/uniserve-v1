@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
+#include "device_state.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
 
@@ -97,38 +98,6 @@ namespace {
 #define SHARED_PDL_WAIT()
 #define SHARED_PDL_RELEASE()
 #endif
-
-// `attribute` of `device`, read once per device into `cache` (the plan entry reads it before any
-// capture of a launch); `0` when it cannot be read.
-int cached_attribute(std::atomic<int> (&cache)[64], cudaDeviceAttr attribute, int device) {
-  const bool cacheable = device >= 0 && device < 64;
-  int value = cacheable ? cache[device].load(std::memory_order_relaxed) : 0;
-  if (value > 0) {
-    return value;
-  }
-  if (cudaDeviceGetAttribute(&value, attribute, device) != cudaSuccess || value <= 0) {
-    return 0;
-  }
-  if (cacheable) {
-    cache[device].store(value, std::memory_order_relaxed);
-  }
-  return value;
-}
-
-// The shared memory one CTA of `device` may opt in to, which the streamed shared expert of
-// `rows <= kStreamRows` fills (`launch_shared_stream`); `0` when it cannot be read, which the
-// launch refuses.
-int device_smem_optin(int device) {
-  static std::atomic<int> cache[64]{};
-  return cached_attribute(cache, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-}
-
-// The multiprocessors of `device`, which bound the few-SM `tcgen05` grids; `0` when they cannot
-// be read, which the launch refuses.
-int device_sms(int device) {
-  static std::atomic<int> cache[64]{};
-  return cached_attribute(cache, cudaDevAttrMultiProcessorCount, device);
-}
 
 int32_t fail(char* error, size_t bytes, const char* message) {
   std::snprintf(error, bytes, "%s", message);
@@ -2338,60 +2307,42 @@ extern "C" __global__ void __launch_bounds__(128, 1) shared_down_f32_stream_sm10
 // The plan entry configures them before any capture of a launch; a launch no plan preceded
 // configures them itself, possibly while a capture is open, under `cudaStreamCaptureModeRelaxed`.
 cudaError_t ensure_max_shared_carveout(int device) {
-  static std::atomic<uint32_t> configured_mask{0u};
-  static std::mutex carveout_mu;
-  const bool trackable = (device >= 0 && device < 32);
-  const uint32_t bit = trackable ? (1u << static_cast<unsigned>(device)) : 0u;
-  if (trackable && (configured_mask.load(std::memory_order_acquire) & bit) != 0u) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> lock(carveout_mu);
-  if (trackable && (configured_mask.load(std::memory_order_relaxed) & bit) != 0u) {
-    return cudaSuccess;
-  }
-  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  const void* const kernels[7] = {
-      reinterpret_cast<const void*>(shared_up_swiglu_quant_m16_sm100),
-      reinterpret_cast<const void*>(shared_down_f32_m16_sm100),
-      reinterpret_cast<const void*>(shared_down_f32_m32_sm100),
-      reinterpret_cast<const void*>(shared_up_swiglu_quant_tcgen05_m64_sm100),
-      reinterpret_cast<const void*>(shared_down_f32_tcgen05_m64_sm100),
-      reinterpret_cast<const void*>(shared_up_swiglu_quant_stream_sm100),
-      reinterpret_cast<const void*>(shared_down_f32_stream_sm100),
-  };
-  // The streamed kernels size their dynamic shared memory up to the device's opt-in limit.
-  const int optin = device_smem_optin(device);
-  cudaError_t err = (optin > 0) ? cudaSuccess : cudaErrorInvalidValue;
-  for (int i = 0; err == cudaSuccess && i < 7; ++i) {
-    err = cudaFuncSetAttribute(
-        kernels[i],
-        cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared);
-    if (err != cudaSuccess) {
-      break;
+  static hlse_device::DeviceOnce once;
+  return once.run_on(device, [device]() -> cudaError_t {
+    const void* const kernels[7] = {
+        reinterpret_cast<const void*>(shared_up_swiglu_quant_m16_sm100),
+        reinterpret_cast<const void*>(shared_down_f32_m16_sm100),
+        reinterpret_cast<const void*>(shared_down_f32_m32_sm100),
+        reinterpret_cast<const void*>(shared_up_swiglu_quant_tcgen05_m64_sm100),
+        reinterpret_cast<const void*>(shared_down_f32_tcgen05_m64_sm100),
+        reinterpret_cast<const void*>(shared_up_swiglu_quant_stream_sm100),
+        reinterpret_cast<const void*>(shared_down_f32_stream_sm100),
+    };
+    // The streamed kernels size their dynamic shared memory up to the device's opt-in limit.
+    const int optin = hlse_device::smem_optin(device);
+    if (optin <= 0) {
+      return cudaErrorInvalidValue;
     }
-    if (i >= 3) {
-      err = cudaFuncSetAttribute(
+    for (int i = 0; i < 7; ++i) {
+      cudaError_t err = cudaFuncSetAttribute(
           kernels[i],
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          i >= 5 ? optin : static_cast<int>(kTcgen05SmemBytes));
+          cudaFuncAttributePreferredSharedMemoryCarveout,
+          cudaSharedmemCarveoutMaxShared);
       if (err != cudaSuccess) {
-        break;
+        return err;
+      }
+      if (i >= 3) {
+        err = cudaFuncSetAttribute(
+            kernels[i],
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            i >= 5 ? optin : static_cast<int>(kTcgen05SmemBytes));
+        if (err != cudaSuccess) {
+          return err;
+        }
       }
     }
-  }
-  if (swapped) {
-    cudaStreamCaptureMode restore_mode = prev_mode;
-    (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
-  }
-  if (err != cudaSuccess) {
-    return err;
-  }
-  if (trackable) {
-    configured_mask.fetch_or(bit, std::memory_order_release);
-  }
-  return cudaSuccess;
+    return cudaSuccess;
+  });
 }
 
 // Choose the smallest `gy` in `1 .. min(n_m, max(1, cta_budget / gx))` that achieves the minimum
@@ -2608,7 +2559,7 @@ extern "C" int32_t hlse_launch(hlse_shared_overlap_call* call, void* raw_stream)
   // phase 0 or 3.
   cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(call->error, sizeof(call->error), "shared_overlap_sm100 cannot read CUDA device");
   }
 
@@ -2636,12 +2587,12 @@ extern "C" int32_t hlse_launch(hlse_shared_overlap_call* call, void* raw_stream)
     if (carve_err != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(carve_err));
     }
-    const int sms = device_sms(device);
+    const int sms = hlse_device::sm_count(device);
     if (sms <= 0) {
       return fail(call->error, sizeof(call->error),
                   "shared_overlap_sm100 cannot read the device's multiprocessor count");
     }
-    const int optin = device_smem_optin(device);
+    const int optin = hlse_device::smem_optin(device);
     if (optin <= 0) {
       return fail(call->error, sizeof(call->error),
                   "shared_overlap_sm100 cannot read the device's opt-in shared memory");
@@ -2694,7 +2645,7 @@ extern "C" int32_t hlse_launch(hlse_shared_overlap_call* call, void* raw_stream)
     if (carve_err != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(carve_err));
     }
-    const int sms = device_sms(device);
+    const int sms = hlse_device::sm_count(device);
     if (sms <= 0) {
       return fail(call->error, sizeof(call->error),
                   "shared_overlap_sm100 cannot read the device's multiprocessor count");
@@ -2729,7 +2680,7 @@ extern "C" int32_t hlse_plan(
     return 0;
   }
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(reported->error, sizeof(reported->error),
                 "shared_overlap_sm100 cannot read CUDA device");
   }
@@ -2737,7 +2688,7 @@ extern "C" int32_t hlse_plan(
   if (carve_err != cudaSuccess) {
     return fail(reported->error, sizeof(reported->error), cudaGetErrorString(carve_err));
   }
-  if (device_sms(device) <= 0 || device_smem_optin(device) <= 0) {
+  if (hlse_device::sm_count(device) <= 0 || hlse_device::smem_optin(device) <= 0) {
     return fail(reported->error, sizeof(reported->error),
                 "shared_overlap_sm100 cannot read the device's multiprocessor count or opt-in "
                 "shared memory");

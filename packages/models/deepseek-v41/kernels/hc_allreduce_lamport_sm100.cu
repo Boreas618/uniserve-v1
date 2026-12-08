@@ -56,6 +56,7 @@
 #include <exception>
 #include <mutex>
 
+#include "device_state.cuh"
 #include "lamport_rings.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
@@ -122,9 +123,7 @@ static_assert(sizeof(hlse_dsv41_lamport_call) == 728,
 
 namespace {
 
-constexpr int64_t kMiB = 1024LL * 1024LL;
-
-// The Lamport ring buffer's layout, shared with BlockLinear's `op=6` producer.
+// The Lamport ring and two-shot buffer layouts, shared with BlockLinear's `op=6` producer.
 using lamport_rings::kArgmaxLamportOffset;
 using lamport_rings::kArgmaxLocalOffset;
 using lamport_rings::kArgmaxSlotBytes;
@@ -135,16 +134,12 @@ using lamport_rings::kDataSlotBytes;
 using lamport_rings::kNegZero2;
 using lamport_rings::kRingsBytes;
 using lamport_rings::kRingsLocalBytes;
-
-// Two-shot buffer: the window, then the barrier flag on a 128-byte line of its own.
-constexpr size_t kTwoShotOffset = 0u;
-constexpr int64_t kTwoShotBytes = 24 * kMiB;
-constexpr size_t kTwoShotFlagOffset = kTwoShotOffset + static_cast<size_t>(kTwoShotBytes);
-// The bytes of every rank's memory the two-shot buffer takes (`LAMPORT_TWO_SHOT_BYTES`).
-constexpr size_t kTwoShotRegionBytes = kTwoShotFlagOffset + 128u;
-constexpr size_t kTwoShotLocalOffset = 0u;
-// The bytes of the rank's own memory the two-shot buffer takes (`LAMPORT_TWO_SHOT_LOCAL_BYTES`).
-constexpr size_t kTwoShotLocalBytes = 256u;
+using lamport_rings::kTwoShotBytes;
+using lamport_rings::kTwoShotFlagOffset;
+using lamport_rings::kTwoShotLocalBytes;
+using lamport_rings::kTwoShotLocalOffset;
+using lamport_rings::kTwoShotOffset;
+using lamport_rings::kTwoShotRegionBytes;
 
 // Max CTAs for fused two-shot (clamped by `sms`, e.g. all 148 SMs on GB200, bounded by
 // `kArrivalStride = 256` for 1-wave barrier/ring arrivals).
@@ -178,69 +173,11 @@ bool is_aligned_32(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u;
 }
 
-// The current device's multiprocessor count, read once per device; `0` when the device or its
-// attribute cannot be read, which the launch refuses: the grids below are sized to keep every
-// CTA co-resident, which only the device's own count guarantees.
-int cached_sm_count() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
-    return 0;
-  }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached > 0) {
-    return cached;
-  }
-  int sms = 0;
-  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
-      sms > 0) {
-    counts[device].store(sms, std::memory_order_relaxed);
-    return sms;
-  }
-  return 0;
-}
+int cached_sm_count() { return hlse_device::current_sm_count(); }
 
-// Match `cudaSharedmemCarveoutMaxShared` (`228 KiB` SMEM / `28 KiB` L1D on `sm_100a`) across
-// surrounding `tcgen05` / cuBLASLt / `RouterOverlap` / `SharedOverlap` kernels so PDL entry from
-// `wo_b`/`ExpertDown` and early `PREEXIT` into `wq_kv`/`RouterOverlap` never trigger a hardware
-// SMEM/L1 carveout drain. Lock-free once-init per `(device, Fn)` instantiation, which the plan
-// entry reaches for the instances the call selects before any capture of a launch; a launch
-// without a plan before it sets them here with the thread's capture mode relaxed
-// (`cudaStreamCaptureModeRelaxed`). When `non_portable_cluster` is true, also opts the kernel into
-// cluster sizes > 8 (e.g. `ClusterY = 10` on `sm_100a`) and returns whether that succeeded.
 template <auto Fn>
 bool ensure_kernel_attrs(bool non_portable_cluster = false) {
-  static std::atomic<uint8_t> ready[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
-    return false;
-  }
-  const uint8_t state = ready[device].load(std::memory_order_acquire);
-  if (state != 0) {
-    return state == 2;
-  }
-  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
-  const void* fn_ptr = reinterpret_cast<const void*>(Fn);
-  const cudaError_t e1 = cudaFuncSetAttribute(
-      fn_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-  if (e1 != cudaSuccess) {
-    (void)cudaGetLastError();
-  }
-  bool np_ok = true;
-  if (non_portable_cluster) {
-    const cudaError_t e2 = cudaFuncSetAttribute(
-        fn_ptr, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
-    if (e2 != cudaSuccess) {
-      (void)cudaGetLastError();
-      np_ok = false;
-    }
-  }
-  if (swapped) {
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
-  }
-  ready[device].store(np_ok ? 2 : 1, std::memory_order_release);
-  return np_ok;
+  return hlse_device::ensure_carveout_and_cluster<Fn>(non_portable_cluster);
 }
 
 // Prevent `ptxas` from sinking a static pre-`ACQBULK` weight load (e.g. `gamma_ptr`) past

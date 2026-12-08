@@ -424,11 +424,9 @@ impl Experts {
                 hidden,
                 experts,
                 top,
-                self.held.start,
-                held,
+                self.held.clone(),
                 x,
-                &self.gate,
-                &self.bias,
+                (&self.gate, &self.bias),
             )?;
 
         let overlap_route_align = !overlap_router
@@ -449,12 +447,9 @@ impl Experts {
                 hidden,
                 shared_inter,
                 top,
-                x_codes,
-                x_scales,
-                su_w,
-                su_s,
-                sd_w,
-                sd_s,
+                (x_codes, x_scales),
+                (su_w, su_s),
+                (sd_w, sd_s),
             )?,
             None => false,
         };

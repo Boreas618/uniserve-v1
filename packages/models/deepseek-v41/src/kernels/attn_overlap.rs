@@ -25,6 +25,7 @@ const ATTN_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("attn_overlap_sm100_build.py", "attn_overlap_sm100_build.py"),
         hlse::kernel_file!("attn_overlap_sm100.cu", "attn_overlap_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
         hlse::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "attn_overlap_sm100_build",

@@ -66,6 +66,15 @@ struct DraftAttention {
     eps: f32,
 }
 
+/// Per-step borrowed draft-cache geometry shared across the 3 DSpark layers.
+struct DraftStep<'a> {
+    block_pos: &'a Tensor,
+    anchor_pos: &'a Tensor,
+    tables: &'a Tensor,
+    plane: &'a Tensor,
+    rope: &'a Rope,
+}
+
 impl DraftAttention {
     fn new(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, stage: usize) -> Result<Self> {
         let split = mesh.tensor;
@@ -139,23 +148,25 @@ impl DraftAttention {
 
     /// Non-causal block attention over pre-quantized `(x_codes, x_scales)` for the
     /// `rows * DRAFT_TOKENS` draft tokens over the sliding window plus the block's own keys,
-    /// returning this TP rank's pre-allreduce BF16 output. Invokes `before_out` right before
-    /// `wo_b` (after `wo_a`) to preserve the `wo_b` -> Lamport PDL dependency edge.
-    #[allow(clippy::too_many_arguments)]
+    /// returning this TP rank's pre-allreduce output as [`Partial`]. Invokes `before_out` right
+    /// before `wo_b` (after `wo_a`) to preserve the `wo_b` -> Lamport PDL dependency edge.
     fn forward_quantized_local<F>(
         &self,
-        x_codes: &Tensor,
-        x_scales: &Tensor,
-        block_pos: &Tensor,
-        anchor_pos: &Tensor,
-        draft_tables: &Tensor,
-        draft_plane: &Tensor,
-        rope: &Rope,
+        x: (&Tensor, &Tensor),
+        step: &DraftStep<'_>,
         before_out: F,
-    ) -> Result<(Tensor, bool)>
+    ) -> Result<Partial>
     where
         F: FnOnce() -> Result<()>,
     {
+        let (x_codes, x_scales) = x;
+        let (block_pos, anchor_pos, draft_tables, draft_plane, rope) = (
+            step.block_pos,
+            step.anchor_pos,
+            step.tables,
+            step.plane,
+            step.rope,
+        );
         let tokens = x_codes.len();
         let (heads, dim) = (self.heads, self.head_dim);
         let rotation = rope.of(false);
@@ -263,16 +274,21 @@ impl DraftAttention {
                     .forward_quantized_to_mxfp8(&att_codes, &att_scales, self.groups)?;
             drop((att_codes, att_scales));
             before_out()?;
-            return self
-                .wo_b
-                .local_quantized_publish(Axis::Tensor, &grp_codes, &grp_scales);
+            let (out, published) =
+                self.wo_b
+                    .local_quantized_publish(Axis::Tensor, &grp_codes, &grp_scales)?;
+            return Ok(if published {
+                Partial::Published(out)
+            } else {
+                Partial::Rows(out)
+            });
         }
         let grouped =
             self.wo_a
                 .forward_quantized(&att_codes, &att_scales, self.groups, DType::Bf16)?;
         drop((att_codes, att_scales));
         before_out()?;
-        Ok((self.wo_b.local(&grouped, 1, DType::Bf16)?, false))
+        Ok(Partial::Rows(self.wo_b.local(&grouped, 1, DType::Bf16)?))
     }
 }
 
@@ -316,20 +332,15 @@ impl DraftBlock {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         h: Tensor,
-        pre: Option<Spread>,
-        pre_input: Option<NormQuant>,
+        pre: (Option<Spread>, Option<NormQuant>),
         tail: DraftTail<'_>,
         streams: &Streams,
-        block_pos: &Tensor,
-        anchor_pos: &Tensor,
-        draft_tables: &Tensor,
-        draft_plane: &Tensor,
-        rope: &Rope,
+        step: &DraftStep<'_>,
     ) -> Result<DraftOut> {
+        let (pre_spread, pre_input) = pre;
         let sm100 = hlse::compute::properties()?.capability >= (10, 0);
         let swizzle_wq_kv =
             sm100 && h.len() > 16 && h.width().is_multiple_of(32) && self.attn.wq_kv.is_fp8();
@@ -339,34 +350,38 @@ impl DraftBlock {
             Some(inp) => inp,
             None => streams.read_norm_quant_opts(
                 &h,
-                pre.as_ref(),
+                pre_spread.as_ref(),
                 &self.attn_norm,
                 sm100,
                 swizzle_wq_kv,
             )?,
         };
-        drop((pre, x));
-        let (f, published) = self.attn.forward_quantized_local(
-            &x_codes,
-            &x_scales,
-            block_pos,
-            anchor_pos,
-            draft_tables,
-            draft_plane,
-            rope,
-            move || attn_started.map_or(Ok(()), Started::wait),
-        )?;
+        drop((pre_spread, x));
+        let f = self
+            .attn
+            .forward_quantized_local((&x_codes, &x_scales), step, move || {
+                attn_started.map_or(Ok(()), Started::wait)
+            })?;
         drop((x_codes, x_scales));
-        let (h, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
-            Partial::Rows(f),
-            &h,
-            &attn_spread,
-            &self.ffn_norm,
-            self.attn.reduces(),
-            false,
-            false,
-            published,
-        )?;
+        let (h, x, x_codes, x_scales) = if self.attn.reduces() {
+            streams.all_reduce_write_and_read_norm_quant(
+                f,
+                &h,
+                &attn_spread,
+                &self.ffn_norm,
+                false,
+                false,
+            )?
+        } else {
+            streams.write_and_read_norm_quant_opts(
+                &f.into_rows()?,
+                &h,
+                &attn_spread,
+                &self.ffn_norm,
+                false,
+                false,
+            )?
+        };
         drop(attn_spread);
 
         let mut ffn_spread = streams.spread(&self.ffn_connection, &h)?;
@@ -379,16 +394,25 @@ impl DraftBlock {
         drop((x, x_codes, x_scales));
         match tail {
             DraftTail::NextNormQuant(next_norm) => {
-                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant(
-                    f,
-                    &h,
-                    &ffn_spread,
-                    next_norm,
-                    self.ffn.reduces(),
-                    sm100,
-                    swizzle_wq_kv,
-                    false,
-                )?;
+                let (h_next, nx, nc, ns) = if self.ffn.reduces() {
+                    streams.all_reduce_write_and_read_norm_quant(
+                        f,
+                        &h,
+                        &ffn_spread,
+                        next_norm,
+                        sm100,
+                        swizzle_wq_kv,
+                    )?
+                } else {
+                    streams.write_and_read_norm_quant_opts(
+                        &f.into_rows()?,
+                        &h,
+                        &ffn_spread,
+                        next_norm,
+                        sm100,
+                        swizzle_wq_kv,
+                    )?
+                };
                 Ok(DraftOut::Streams(Box::new((
                     h_next,
                     ffn_spread,
@@ -748,21 +772,19 @@ impl Dspark {
     /// Runs DSpark inside `DeepseekV41::forward`: prepares next token ids and last-standing
     /// indices, writes context KV for all 3 stages, evaluates all 3 DSpark layers once on
     /// `[anchor, noise, noise]`, runs the 3-step Markov chain, and returns `Proposal`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn propose(
         &self,
-        ids: &Tensor,
-        positions: &Tensor,
-        offsets: &Tensor,
-        chosen_or_committed: &Tensor,
-        commit: Option<&Tensor>,
+        batch: (&Tensor, &Tensor, &Tensor),
+        committed: (&Tensor, Option<&Tensor>),
         main_x: &Tensor,
         drafter: &mut Context,
-        target_embed: &Embedding,
-        target_head: &Head,
-        streams: &Streams,
-        rope: &Rope,
+        target: (&Embedding, &Head),
+        shared: (&Streams, &Rope),
     ) -> Result<Proposal> {
+        let (ids, positions, offsets) = batch;
+        let (chosen_or_committed, commit) = committed;
+        let (target_embed, target_head) = target;
+        let (streams, rope) = shared;
         let tokens = ids.len();
         let rows = offsets.len().saturating_sub(1);
         let vocab = target_head.vocabulary();
@@ -878,6 +900,13 @@ impl Dspark {
 
         // 4. Forward through the 3 DSpark blocks once, fusing adjacent post+reduce+norm+quant
         //    and collapsing the final block directly into normalized hidden states.
+        let draft_step = DraftStep {
+            block_pos: &block_pos,
+            anchor_pos: &anchor_pos,
+            tables: &draft_tables,
+            plane: &draft_plane,
+            rope,
+        };
         let mut pre = None;
         let mut pre_input = None;
         let mut final_normalized = None;
@@ -889,18 +918,7 @@ impl Dspark {
             let cur_h = h
                 .take()
                 .ok_or_else(|| Error::new("missing draft block input streams"))?;
-            match block.forward(
-                cur_h,
-                pre,
-                pre_input,
-                tail,
-                streams,
-                &block_pos,
-                &anchor_pos,
-                &draft_tables,
-                &draft_plane,
-                rope,
-            )? {
+            match block.forward(cur_h, (pre, pre_input), tail, streams, &draft_step)? {
                 DraftOut::Streams(streams) => {
                     let (next, spread, next_input) = *streams;
                     h = Some(next);

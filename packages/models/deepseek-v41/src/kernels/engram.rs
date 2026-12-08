@@ -7,7 +7,10 @@ use hlse::mesh::Axis;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
-use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
+use super::{
+    ENGRAM_CONTROL_STRIDE_BYTES, ENGRAM_MAX_LAYERS, ENGRAM_SHARDED_MAX_ROWS, HC_ROPE_QUANT_SM100,
+    Param, is_sm100, launch, request_lanes, warps,
+};
 
 /// Blackwell `sm_100a` native CUDA side-stream Engram lookup, zero-TMEM TP-sharded WKV quarter
 /// with NVSwitch tagged mailbox publish, and fused PDL mailbox-collect + signed-sqrt gate.
@@ -15,6 +18,7 @@ const ENGRAM_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("engram_overlap_build.py", "engram_overlap_build.py"),
         hlse::kernel_file!("engram_overlap_sm100.cu", "engram_overlap_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
         hlse::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
     ],
     module: "engram_overlap_build",
@@ -23,27 +27,6 @@ const ENGRAM_OVERLAP_SM100: Source = Source::Cuda {
 /// Dedicated zero-filled symmetric buffer holding the 2-stage tagged Engram WKV mailbox and
 /// per-layer device epoch counters.
 const ENGRAM_MAILBOX: &str = "deepseek-v41/engram_mailbox";
-
-/// Maximum Engram layers supported in one combined multi-layer lookup / mailbox reservation.
-pub const ENGRAM_MAX_LAYERS: usize = 4;
-
-/// Maximum batch tokens for side-stream WKV prefetch overlap (`<= 8` avoids overlapping HBM-heavy
-/// WKV quarters against compute/HBM-saturated MoE at larger batch sizes).
-pub const ENGRAM_PREFETCH_MAX_ROWS: usize = 8;
-
-/// Maximum batch tokens using fused `tcgen05` `quant + wkv_quarter + multimem_publish` (`op = 1`).
-pub const ENGRAM_FUSED_WKV_MAX_ROWS: usize = 64;
-
-/// Maximum batch tokens served by the TP-sharded symmetric Engram mailbox (`2 * 2 * 64 * 25600 * 4`
-/// = `25 MiB` for 2 Engram layers). Larger batches (prefill) run inline `engram.forward`.
-pub const ENGRAM_SHARDED_MAX_ROWS: usize = 64;
-
-/// Layers ahead of a late Engram layer (e.g. layer 14 -> layer 10) to fork its side-stream WKV
-/// quarter projection and NVSwitch mailbox publish.
-pub const ENGRAM_LATE_LEAD: usize = 4;
-
-/// Control state stride per Engram layer in `mailbox.local` (`MailboxControl`, 64 B aligned).
-const ENGRAM_CONTROL_STRIDE_BYTES: usize = 64;
 
 /// Reserves the symmetric Engram mailbox on `axis` when Blackwell `sm_100+` symmetric memory over
 /// `2`, `4`, or `8` tensor-parallel ranks is available.
@@ -317,7 +300,6 @@ pub fn launch_engram_publish_bf16(
 /// ranks on the host before it and waits for it after, and a meta or planning forward, which
 /// meets no other rank, issues it nothing. The epoch it advances therefore moves only in
 /// forwards every rank runs.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_engram_collect_gate(
     h: &Tensor,
     q_weight: &Tensor,
