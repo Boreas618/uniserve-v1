@@ -293,7 +293,8 @@ impl<A: Access> Lease<A> {
     }
 
     /// Whether `other` shares the same backing owner.
-    pub fn same_owner<B: Access>(&self, other: &Lease<B>) -> bool {
+    #[cfg(test)]
+    pub(crate) fn same_owner<B: Access>(&self, other: &Lease<B>) -> bool {
         self.id() == other.id()
     }
 
@@ -505,25 +506,31 @@ impl sealed::EventState for Completed {
     fn on_drop(&mut self, _leases: Vec<HeldLease>) {}
 }
 
-/// Typestate stream synchronization handle tracking asynchronous device work and its leased
-/// storage across [`Recording`] → [`Pending`] → [`Completed`].
-pub struct Event<S: EventState, T = ()> {
+/// RAII inner state that invokes `EventState::on_drop` when dropped, allowing [`Event`] itself
+/// to store its payload `T` directly (without `Option<T>` or `unreachable!()` panics).
+struct EventInner<S: EventState> {
     state: S,
     leases: Vec<HeldLease>,
-    value: Option<T>,
 }
 
-impl<S: EventState, T> Drop for Event<S, T> {
+impl<S: EventState> Drop for EventInner<S> {
     fn drop(&mut self) {
         self.state.on_drop(std::mem::take(&mut self.leases));
     }
+}
+
+/// Typestate stream synchronization handle tracking asynchronous device work and its leased
+/// storage across [`Recording`] → [`Pending`] → [`Completed`].
+pub struct Event<S: EventState, T = ()> {
+    inner: EventInner<S>,
+    value: T,
 }
 
 impl<T> fmt::Debug for Event<Recording, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Event<Recording>")
-            .field("leases", &self.leases.len())
+            .field("leases", &self.inner.leases.len())
             .finish_non_exhaustive()
     }
 }
@@ -532,8 +539,8 @@ impl<T> fmt::Debug for Event<Pending, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Event<Pending>")
-            .field("leases", &self.leases.len())
-            .field("points", &self.state.points.len())
+            .field("leases", &self.inner.leases.len())
+            .field("points", &self.inner.state.points.len())
             .finish_non_exhaustive()
     }
 }
@@ -547,28 +554,58 @@ impl<T: fmt::Debug> fmt::Debug for Event<Completed, T> {
     }
 }
 
+/// Shared non-blocking poll helper for `Event<Pending>`: removes passed points, clears `leases`
+/// when all points have completed, and quarantines leases + remaining points on a device fault.
+fn poll_pending_points(points: &mut Vec<Point>, leases: &mut Vec<HeldLease>) -> Result<bool> {
+    if points.is_empty() {
+        return Ok(true);
+    }
+    let mut unpassed = Vec::new();
+    let mut iter = std::mem::take(points).into_iter();
+    while let Some(point) = iter.next() {
+        match point.poll() {
+            Ok(Ok(_observed)) => {}
+            Ok(Err(point)) => unpassed.push(point),
+            Err(error) => {
+                unpassed.extend(iter);
+                let held = (std::mem::take(leases), unpassed);
+                crate::reclaim::quarantine(held);
+                return Err(error);
+            }
+        }
+    }
+    if unpassed.is_empty() {
+        leases.clear();
+        return Ok(true);
+    }
+    *points = unpassed;
+    Ok(false)
+}
+
 impl Event<Recording> {
     /// Starts recording device work issued on `stream`, holding no lease yet.
     #[must_use = "dropped with leases, recording work defers release behind a stream point"]
     pub fn recording(stream: &Stream) -> Self {
         Self {
-            state: Recording {
-                stream: stream.clone(),
+            inner: EventInner {
+                state: Recording {
+                    stream: stream.clone(),
+                },
+                leases: Vec::new(),
             },
-            leases: Vec::new(),
-            value: Some(()),
+            value: (),
         }
     }
 
     /// Holds `lease` (either kernel-facing [`ReadOnly`] or base-private [`ReadWrite`]) until the
     /// recorded work is observed complete.
     pub fn hold<A: Access>(&mut self, lease: Lease<A>) {
-        self.leases.push(lease.into_held());
+        self.inner.leases.push(lease.into_held());
     }
 
     /// Holds an already type-erased lease handle (for crate-internal batched copies).
     pub(crate) fn hold_erased(&mut self, held: HeldLease) {
-        self.leases.push(held);
+        self.inner.leases.push(held);
     }
 
     /// Takes over the leases of `other`, work issued on the same stream: both return behind one
@@ -579,18 +616,18 @@ impl Event<Recording> {
     /// [`Error::InvalidArgument`] when `other` was issued on another stream, whose work a point
     /// on this one does not cover; `other` then returns its leases behind its own point.
     pub fn join(&mut self, mut other: Self) -> Result<()> {
-        if other.state.stream.raw() != self.state.stream.raw() {
+        if other.inner.state.stream.raw() != self.inner.state.stream.raw() {
             return Err(Error::invalid(
                 "recorded work joins only work issued on the same stream",
             ));
         }
-        self.leases.append(&mut other.leases);
+        self.inner.leases.append(&mut other.inner.leases);
         Ok(())
     }
 
     /// The stream this work is recorded on.
     pub fn stream(&self) -> &Stream {
-        &self.state.stream
+        &self.inner.state.stream
     }
 
     /// Records a blocking point on the stream behind this work, transitioning to [`Pending`].
@@ -609,19 +646,22 @@ impl Event<Recording> {
     /// # Errors
     ///
     /// As [`Event::record`].
-    pub fn record_with<T>(mut self, value: T) -> Result<Event<Pending, T>> {
-        let point = Point::record_blocking(&self.state.stream)?;
-        let leases = std::mem::take(&mut self.leases);
+    pub(crate) fn record_with<T>(mut self, value: T) -> Result<Event<Pending, T>> {
+        let point = Point::record_blocking(&self.inner.state.stream)?;
+        let leases = std::mem::take(&mut self.inner.leases);
         Ok(Event {
-            state: Pending {
-                points: vec![point],
+            inner: EventInner {
+                state: Pending {
+                    points: vec![point],
+                },
+                leases,
             },
-            leases,
-            value: Some(value),
+            value,
         })
     }
 
-    /// Blocks until the device ran the work, returns its leases, and transitions to [`Completed`].
+    /// Blocks until the device ran the work (using a blocking sync event consistent with
+    /// [`Self::record`]), returns its leases, and transitions to [`Completed`].
     ///
     /// # Errors
     ///
@@ -629,8 +669,8 @@ impl Event<Recording> {
     /// work's end is unknowable then, so its leases are quarantined for the process's life
     /// ([`crate::reclaim::quarantine`]) instead of returned.
     pub fn wait(mut self) -> Result<Event<Completed>> {
-        let leases = std::mem::take(&mut self.leases);
-        let waited = Point::record(&self.state.stream)
+        let leases = std::mem::take(&mut self.inner.leases);
+        let waited = Point::record_blocking(&self.inner.state.stream)
             .and_then(Point::wait)
             .map(drop);
         if let Err(error) = waited {
@@ -639,9 +679,11 @@ impl Event<Recording> {
         }
         drop(leases);
         Ok(Event {
-            state: Completed(()),
-            leases: Vec::new(),
-            value: Some(()),
+            inner: EventInner {
+                state: Completed(()),
+                leases: Vec::new(),
+            },
+            value: (),
         })
     }
 }
@@ -661,29 +703,7 @@ impl Event<Pending> {
     /// A device fault reported for the work. Held leases and remaining points are quarantined and
     /// later calls answer `Ok(true)`.
     pub fn is_complete(&mut self) -> Result<bool> {
-        if self.state.points.is_empty() {
-            return Ok(true);
-        }
-        let mut unpassed = Vec::new();
-        let mut points = std::mem::take(&mut self.state.points).into_iter();
-        while let Some(point) = points.next() {
-            match point.poll() {
-                Ok(Ok(_observed)) => {}
-                Ok(Err(point)) => unpassed.push(point),
-                Err(error) => {
-                    unpassed.extend(points);
-                    let held = (std::mem::take(&mut self.leases), unpassed);
-                    crate::reclaim::quarantine(held);
-                    return Err(error);
-                }
-            }
-        }
-        if unpassed.is_empty() {
-            self.leases.clear();
-            return Ok(true);
-        }
-        self.state.points = unpassed;
-        Ok(false)
+        poll_pending_points(&mut self.inner.state.points, &mut self.inner.leases)
     }
 }
 
@@ -693,30 +713,33 @@ impl<T> Event<Pending, T> {
     #[must_use = "unfinished pending work parks its leases until the device passes its points"]
     pub fn pending(value: T, leases: Vec<Lease>, points: Vec<Point>) -> Self {
         Self {
-            state: Pending { points },
-            leases: leases.into_iter().map(Lease::into_held).collect(),
-            value: Some(value),
+            inner: EventInner {
+                state: Pending { points },
+                leases: leases.into_iter().map(Lease::into_held).collect(),
+            },
+            value,
         }
     }
 
     /// Mutable access to the host payload before the work completes.
     pub fn value_mut(&mut self) -> &mut T {
-        self.value
-            .as_mut()
-            .unwrap_or_else(|| unreachable!("pending event value is taken only on completion"))
+        &mut self.value
     }
 
     /// A wait handle for a single recorded point elsewhere (for example on a lander thread);
     /// `None` once observed or when the event tracks zero or multiple points.
     pub fn watch(&self) -> Option<crate::Watch> {
-        (self.state.points.len() == 1).then(|| self.state.points[0].watch())
+        (self.inner.state.points.len() == 1).then(|| self.inner.state.points[0].watch())
     }
 
     /// Absorbs the leases and points of `other`: `self` completes only once the device has passed
     /// every point of both.
     pub fn join<U>(&mut self, mut other: Event<Pending, U>) {
-        self.leases.append(&mut other.leases);
-        self.state.points.append(&mut other.state.points);
+        self.inner.leases.append(&mut other.inner.leases);
+        self.inner
+            .state
+            .points
+            .append(&mut other.inner.state.points);
     }
 
     /// Blocks until the device passed every point, returns all leases, and transitions to
@@ -727,10 +750,13 @@ impl<T> Event<Pending, T> {
     /// A device fault reported for any point. Held leases and remaining points are quarantined
     /// for the process's life ([`crate::reclaim::quarantine`]).
     pub fn wait(mut self) -> Result<Event<Completed, T>> {
-        let mut points = std::mem::take(&mut self.state.points).into_iter();
+        let mut points = std::mem::take(&mut self.inner.state.points).into_iter();
         while let Some(point) = points.next() {
             if let Err(error) = point.wait() {
-                let held = (std::mem::take(&mut self.leases), points.collect::<Vec<_>>());
+                let held = (
+                    std::mem::take(&mut self.inner.leases),
+                    points.collect::<Vec<_>>(),
+                );
                 crate::reclaim::quarantine(held);
                 return Err(error);
             }
@@ -745,37 +771,21 @@ impl<T> Event<Pending, T> {
     ///
     /// A device fault, as [`Event::wait`].
     pub fn poll(mut self) -> Result<std::result::Result<Event<Completed, T>, Self>> {
-        let mut unpassed = Vec::new();
-        let mut points = std::mem::take(&mut self.state.points).into_iter();
-        while let Some(point) = points.next() {
-            match point.poll() {
-                Ok(Ok(_observed)) => {}
-                Ok(Err(point)) => unpassed.push(point),
-                Err(error) => {
-                    unpassed.extend(points);
-                    let held = (std::mem::take(&mut self.leases), unpassed);
-                    crate::reclaim::quarantine(held);
-                    return Err(error);
-                }
-            }
-        }
-        if unpassed.is_empty() {
+        if poll_pending_points(&mut self.inner.state.points, &mut self.inner.leases)? {
             return Ok(Ok(self.complete()));
         }
-        self.state.points = unpassed;
         Ok(Err(self))
     }
 
-    fn complete(mut self) -> Event<Completed, T> {
-        drop(std::mem::take(&mut self.leases));
-        let value = self
-            .value
-            .take()
-            .unwrap_or_else(|| unreachable!("pending event completes once"));
+    fn complete(self) -> Event<Completed, T> {
+        let Self { mut inner, value } = self;
+        inner.leases.clear();
         Event {
-            state: Completed(()),
-            leases: Vec::new(),
-            value: Some(value),
+            inner: EventInner {
+                state: Completed(()),
+                leases: Vec::new(),
+            },
+            value,
         }
     }
 }
@@ -783,45 +793,28 @@ impl<T> Event<Pending, T> {
 impl<T> Event<Completed, T> {
     /// Borrows the observed completion payload.
     pub fn value(&self) -> &T {
-        self.value
-            .as_ref()
-            .unwrap_or_else(|| unreachable!("completed event holds its payload until consumed"))
+        &self.value
     }
 
     /// Consumes the completion and returns its payload.
-    pub fn into_value(mut self) -> T {
+    pub fn into_value(self) -> T {
         self.value
-            .take()
-            .unwrap_or_else(|| unreachable!("completed event holds its payload until consumed"))
     }
 
     /// Transforms the observed completion's payload while preserving completion proof.
-    pub fn map<U>(mut self, f: impl FnOnce(T) -> U) -> Event<Completed, U> {
-        let value = self
-            .value
-            .take()
-            .unwrap_or_else(|| unreachable!("completed event holds its payload until consumed"));
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Event<Completed, U> {
+        let Self { inner, value } = self;
         Event {
-            state: Completed(()),
-            leases: Vec::new(),
-            value: Some(f(value)),
+            inner,
+            value: f(value),
         }
     }
 
     /// Joins two observed completions into one carrying both payloads.
-    pub fn join<U>(mut self, mut other: Event<Completed, U>) -> Event<Completed, (T, U)> {
-        let first = self
-            .value
-            .take()
-            .unwrap_or_else(|| unreachable!("completed event holds its payload until consumed"));
-        let second = other
-            .value
-            .take()
-            .unwrap_or_else(|| unreachable!("completed event holds its payload until consumed"));
+    pub fn join<U>(self, other: Event<Completed, U>) -> Event<Completed, (T, U)> {
         Event {
-            state: Completed(()),
-            leases: Vec::new(),
-            value: Some((first, second)),
+            inner: self.inner,
+            value: (self.value, other.value),
         }
     }
 }
@@ -829,16 +822,15 @@ impl<T> Event<Completed, T> {
 impl<A, B> Event<Completed, (A, B)> {
     /// Splits a paired completion, keeping the completion proof on the first value and extracting
     /// the second value.
-    pub fn split(mut self) -> (Event<Completed, A>, B) {
-        let (first, second) = self
-            .value
-            .take()
-            .unwrap_or_else(|| unreachable!("completed event holds its payload until consumed"));
+    pub fn split(self) -> (Event<Completed, A>, B) {
+        let Self {
+            inner,
+            value: (first, second),
+        } = self;
         (
             Event {
-                state: Completed(()),
-                leases: Vec::new(),
-                value: Some(first),
+                inner,
+                value: first,
             },
             second,
         )
@@ -1011,16 +1003,6 @@ impl Lender {
         let range = DeviceRange::new(DevicePtr::from_address(pointer as u64), bytes);
         // SAFETY: forwarded from the caller, whose release asks `idle` first.
         unsafe { Lease::new(Arc::clone(&self.0), range) }
-    }
-
-    /// A lease of `range`, page-locked host memory, which this lender's owner lends.
-    ///
-    /// # Safety
-    ///
-    /// As [`Lender::lease`], and the range is page-locked for as long ([`Lease::page_locked`]).
-    pub unsafe fn lease_page_locked(&self, range: DeviceRange) -> Lease {
-        // SAFETY: forwarded from the caller, whose release asks `idle` first.
-        unsafe { Lease::page_locked(Arc::clone(&self.0), range) }
     }
 
     /// Whether no lease of this lender is held, once every lease dropped so far was returned: a

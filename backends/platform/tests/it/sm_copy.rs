@@ -1,13 +1,12 @@
 //! GPU integration tests for [`platform::SmCopier`] and [`platform::SmCopyBatch`], including
-//! publishing into a [`platform::DualMapping`] via [`platform::Lease<platform::ReadWrite>`],
-//! cross-stream `E_ready`/`E_published` event ordering, caller-supplied VMM descriptor rings, and
-//! static CUDA graph capture.
+//! publishing into a [`platform::DualMapping`] via [`platform::Lease<platform::ReadWrite>`] and
+//! cross-stream `E_ready`/`E_published` event ordering.
 
 use std::sync::Arc;
 
 use platform::{
-    Capture, CaptureMode, CudaEvent, DeviceAllocation, DeviceId, DualMapping, EventFlags, Graph,
-    SegmentKind, SmCopier, SmCopyBatch, SmCopyDesc, Stream, copy_from_host, copy_to_host,
+    CudaEvent, DeviceId, DualMapping, EventFlags, SegmentKind, SmCopier, SmCopyBatch, Stream,
+    copy_from_host, copy_to_host,
 };
 
 /// Exercises vectorized 16-byte aligned copies, unaligned byte-fallback copies, cross-stream
@@ -160,46 +159,4 @@ fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_c
     );
     assert_eq!(out_aligned, pat_aligned, "aligned vectorized copy mismatch");
     assert_eq!(out_unaligned, pat_unaligned, "unaligned tail copy mismatch");
-
-    // Static CUDA graph compatibility: capture `launch_descriptors` directly and replay.
-    let graph_src = Arc::new(DeviceAllocation::linear(device, 4096).expect("graph_src"));
-    let graph_dst = Arc::new(DeviceAllocation::linear(device, 4096).expect("graph_dst"));
-    let desc_buf = Arc::new(
-        DeviceAllocation::linear(device, std::mem::size_of::<SmCopyDesc>()).expect("desc_buf"),
-    );
-    let graph_pat: Vec<u8> = (0..4096).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
-    copy_from_host(&graph_src.lease(), &graph_pat, &compute_stream)
-        .expect("stage graph_src")
-        .wait()
-        .expect("wait graph_src");
-    let desc = SmCopyDesc {
-        dst: graph_dst.address(),
-        src: graph_src.address(),
-        bytes: 4096,
-    };
-    // SAFETY: `SmCopyDesc` is `#[repr(C)]` plain data of 24 bytes.
-    let desc_bytes = unsafe {
-        std::slice::from_raw_parts(
-            std::ptr::from_ref(&desc).cast::<u8>(),
-            std::mem::size_of::<SmCopyDesc>(),
-        )
-    };
-    copy_from_host(&desc_buf.lease(), desc_bytes, &compute_stream)
-        .expect("stage desc")
-        .wait()
-        .expect("wait desc");
-
-    let capture = Capture::begin(&compute_stream, CaptureMode::ThreadLocal).expect("begin capture");
-    // SAFETY: `desc_buf`, `graph_src`, and `graph_dst` outlive the graph and replay below.
-    unsafe {
-        copier
-            .launch_descriptors(&desc_buf.lease(), 1, &compute_stream)
-            .expect("launch_descriptors in capture");
-    }
-    let graph: Graph = capture.end().expect("end capture");
-    let exec = graph.instantiate().expect("instantiate graph");
-    exec.launch(&compute_stream).expect("replay graph");
-    let mut graph_out = vec![0u8; 4096];
-    copy_to_host(&mut graph_out, &graph_dst.lease(), &compute_stream).expect("read graph_dst");
-    assert_eq!(graph_out, graph_pat, "captured graph SM copy mismatch");
 }

@@ -357,14 +357,6 @@ driver_table! {
         memset_d8_async = "cuMemsetD8Async": fn(dst: u64, val: u8, count: usize, stream: Handle);
         memset_d16_async = "cuMemsetD16Async": fn(dst: u64, val: u16, count: usize, stream: Handle);
         memset_d32_async = "cuMemsetD32Async": fn(dst: u64, val: u32, count: usize, stream: Handle);
-        memset_d2d8_async = "cuMemsetD2D8Async": fn(
-            dst: u64,
-            pitch: usize,
-            val: u8,
-            width: usize,
-            height: usize,
-            stream: Handle,
-        );
         memset_d2d32_async = "cuMemsetD2D32Async": fn(
             dst: u64,
             pitch: usize,

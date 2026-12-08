@@ -475,7 +475,9 @@ impl VirtualRange {
         if !reservations.is_empty() {
             reclaim::quarantine(reservations);
         }
-        let _ = self.region.take();
+        if let Some(region) = self.region.take() {
+            reclaim::quarantine(region);
+        }
     }
 
     /// Reserves `bytes` of addresses, aligned to `alignment`, and takes them as one region of
@@ -521,6 +523,20 @@ impl VirtualRange {
     pub(crate) fn defer_segment(&mut self, address: u64, bytes: usize, handle: u64) {
         self.mapped.push((address, bytes));
         self.handles.push(handle);
+    }
+
+    /// Changes the access protection of every mapped segment in this range under `quiet`,
+    /// authorizing the rebind through this range's [`Region`] in the permission map first.
+    pub(crate) fn rebind_access(
+        &self,
+        quiet: &Quiet,
+        devices: &[DeviceId],
+        protection: Protection,
+    ) -> Result<()> {
+        let region = self.region.as_ref().ok_or_else(|| {
+            Error::invalid("a range that reserves no addresses has nothing to protect")
+        })?;
+        region.rebind(quiet, || self.grant(devices, protection))
     }
 
     /// Replaces every mapped segment in this range with new references retained from `source`

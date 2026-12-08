@@ -416,6 +416,20 @@ mod tests {
             assert!(refused.parse::<DeviceUuid>().is_err(), "{refused} parsed");
         }
     }
+
+    #[test]
+    fn an_offset_past_the_end_of_the_address_space_is_refused() {
+        let end = DevicePtr::from_address(u64::MAX - 4);
+        assert_eq!(end.offset(4).unwrap().address(), u64::MAX);
+        assert!(end.offset(8).is_err());
+    }
+
+    #[test]
+    fn a_device_range_keeps_its_address_and_its_byte_count_apart() {
+        let range = DeviceRange::new(DevicePtr::from_address(0x1000), 24);
+        assert_eq!(range.ptr().address(), 0x1000);
+        assert_eq!(range.bytes(), 24);
+    }
 }
 
 /// A device address passed to a kernel, a collective or a library call.
