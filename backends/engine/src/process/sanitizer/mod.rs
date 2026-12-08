@@ -325,7 +325,7 @@ enum Role {
 /// Start parameters relayed by the scheduler node to peer engines for multi-host sanitizer
 /// members.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MemberStart {
+pub(crate) struct MemberStart {
     pub instance: u64,
     pub link: String,
     pub rendezvous: String,

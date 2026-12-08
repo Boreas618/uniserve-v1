@@ -1253,16 +1253,16 @@ impl WeightBinding {
         first
     }
 
-    /// Executes a peer data-plane operation owned by this binding and returns its named-field
-    /// MessagePack encoding (`service::msgpack::encode`), or returns `Err(operation)` when the
-    /// operation belongs to another subsystem.
+    /// Executes a peer data-plane operation owned by this binding and returns its typed
+    /// [`OperatedReply`], or returns `Err(operation)` when the operation belongs to another
+    /// subsystem.
     pub(crate) fn run_data_operation(
         &self,
         operation: DataOperation,
-    ) -> anyhow::Result<std::result::Result<Vec<u8>, DataOperation>> {
+    ) -> anyhow::Result<std::result::Result<OperatedReply, DataOperation>> {
         use DataOperation as Op;
 
-        let encoded = match operation {
+        let reply = match operation {
             Op::ReleaseSegments {
                 groups,
                 region,
@@ -1279,54 +1279,54 @@ impl WeightBinding {
                     .into_iter()
                     .flat_map(|(_, devices)| devices)
                     .collect();
-                service::msgpack::encode(&devices)
+                OperatedReply::Devices(devices)
             }
             Op::CreateSegments { groups, region, to } => {
-                service::msgpack::encode(&self.create_segments(&groups, region, to)?)
+                OperatedReply::Tables(self.create_segments(&groups, region, to)?)
             }
             Op::ImportSegments { groups, region, to } => {
-                service::msgpack::encode(&self.import_segments(&groups, region, to)?)
+                OperatedReply::Tables(self.import_segments(&groups, region, to)?)
             }
             Op::SegmentTables { groups, region } => {
-                service::msgpack::encode(&self.segment_tables(&groups, region)?)
+                OperatedReply::Tables(self.segment_tables(&groups, region)?)
             }
-            Op::Places { groups } => service::msgpack::encode(&self.places_here(groups.as_deref())),
+            Op::Places { groups } => OperatedReply::Places(self.places_here(groups.as_deref())),
             Op::FittingSegments { groups, region } => {
-                service::msgpack::encode(&self.fitting_here(&groups, region)?)
+                OperatedReply::Reach(self.fitting_here(&groups, region)?)
             }
             Op::DeviceRooms { groups, region } => {
-                service::msgpack::encode(&self.device_rooms(&groups, region)?)
+                OperatedReply::DeviceRooms(self.device_rooms(&groups, region)?)
             }
             Op::DualPoolUnits { groups, region } => {
-                service::msgpack::encode(&self.dual_pool_units(&groups, region)?)
+                OperatedReply::DualPool(self.dual_pool_units(&groups, region)?)
             }
             Op::PremapDualBuffers { groups, region } => {
-                service::msgpack::encode(&self.premap_dual_buffers(&groups, region)?)
+                OperatedReply::DualPool(self.premap_dual_buffers(&groups, region)?)
             }
             Op::MapFreeSegments {
                 groups,
                 region,
                 count,
-            } => service::msgpack::encode(&self.map_free_segments(&groups, region, count)?),
+            } => OperatedReply::DualPool(self.map_free_segments(&groups, region, count)?),
             Op::MigrateDualSegments {
                 groups,
                 target_region,
                 count,
-            } => service::msgpack::encode(&self.migrate_dual_segments(
+            } => OperatedReply::DualPool(self.migrate_dual_segments(
                 &groups,
                 target_region,
                 count,
             )?),
             Op::DualReclaimInfo { groups, region } => {
-                service::msgpack::encode(&self.dual_reclaim_info(&groups, region)?)
+                OperatedReply::DualReclaim(self.dual_reclaim_info(&groups, region)?)
             }
             Op::ParkDualSegments {
                 groups,
                 region,
                 count,
-            } => service::msgpack::encode(&self.park_dual_segments(&groups, region, count)?),
+            } => OperatedReply::DualPool(self.park_dual_segments(&groups, region, count)?),
             Op::RehomeDualSegments { groups, region } => {
-                service::msgpack::encode(&self.rehome_dual_segments(&groups, region)?)
+                OperatedReply::DualPool(self.rehome_dual_segments(&groups, region)?)
             }
             Op::SetDualRwDemand {
                 groups,
@@ -1334,45 +1334,58 @@ impl WeightBinding {
                 demand_segments,
             } => {
                 self.set_dual_rw_demand(&groups, region, demand_segments)?;
-                service::msgpack::encode(&())
+                OperatedReply::Unit
             }
             Op::LoweredLimits { fractions } => {
-                service::msgpack::encode(&self.lowered_here(&fractions)?)
+                OperatedReply::LoweredLimits(self.lowered_here(&fractions)?)
             }
             Op::SetFractions { fractions } => {
-                service::msgpack::encode(&self.set_fractions_here(&fractions)?)
+                self.set_fractions_here(&fractions)?;
+                OperatedReply::Unit
             }
-            Op::Sleep => service::msgpack::encode(&self.sleep()?),
-            Op::SuspendGraphs => service::msgpack::encode(&self.suspend_graphs()?),
-            Op::RestoreGraphs => service::msgpack::encode(&self.restore_graphs()?),
-            Op::ReserveServing => service::msgpack::encode(&self.reserve_serving()?),
+            Op::Sleep => OperatedReply::Tables(self.sleep()?),
+            Op::SuspendGraphs => {
+                self.suspend_graphs()?;
+                OperatedReply::Unit
+            }
+            Op::RestoreGraphs => {
+                self.restore_graphs()?;
+                OperatedReply::Unit
+            }
+            Op::ReserveServing => {
+                self.reserve_serving()?;
+                OperatedReply::Unit
+            }
             Op::SettleProcess => {
                 self.settle_process()?;
-                service::msgpack::encode(&())
+                OperatedReply::Unit
             }
             Op::WarmUpCold => {
                 self.start_local_warm_up_cold();
-                service::msgpack::encode(&())
+                OperatedReply::Unit
             }
             Op::ServingIdle { idle } => {
                 self.set_serving_idle_local(idle);
-                service::msgpack::encode(&())
+                OperatedReply::Unit
             }
-            Op::InstantiateGraphs => service::msgpack::encode(&self.instantiate_graphs()?),
-            Op::CommitExperts { order } => service::msgpack::encode(&self.commit_experts(&order)?),
+            Op::InstantiateGraphs => {
+                self.instantiate_graphs()?;
+                OperatedReply::Unit
+            }
+            Op::CommitExperts { order } => {
+                OperatedReply::WeightsUpdated(self.commit_experts(&order)?)
+            }
             Op::ServingOrder => {
                 let wire: Vec<(u8, bool, Vec<String>)> = self
                     .served_here()
                     .into_iter()
                     .map(|(group, encodes, keys)| (group.0, encodes, keys))
                     .collect();
-                service::msgpack::encode(&wire)
+                OperatedReply::ServingOrder(wire)
             }
             other => return Ok(Err(other)),
         };
-        encoded
-            .map(Ok)
-            .map_err(|error| anyhow::anyhow!("encoding the operation's value: {error}"))
+        Ok(Ok(reply))
     }
 }
 

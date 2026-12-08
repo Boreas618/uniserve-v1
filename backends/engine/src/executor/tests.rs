@@ -574,7 +574,7 @@ fn a_peer_passes_a_video_encode_its_ranks_do_not_serve_and_refuses_host_work_it_
 #[test]
 fn a_remote_peer_returns_stamps_while_a_batch_still_runs() {
     use super::peers::{Liveness, Remote, accept, register};
-    use super::upstream::{Operate, Upstream};
+    use super::upstream::Upstream;
     use service::{Endpoint, Listener};
 
     let held: HeldWakers = Arc::default();
@@ -593,8 +593,7 @@ fn a_remote_peer_returns_stamps_while_a_batch_still_runs() {
     let peer_route_bg = Arc::clone(&peer_route);
     let peer_handle = std::thread::spawn(move || {
         let channel = register(&peer_addr, 1, 9, LONG).expect("peer registers");
-        let operate: Operate = Box::new(|_| Ok(Vec::new()));
-        Upstream::serve(channel, peer_route_bg, peer_liveness, operate).expect("peer serves")
+        Upstream::serve_jobs(channel, peer_route_bg, peer_liveness).expect("peer serves")
     });
     let (_, channel) = accept(&listener, 1, 9, LONG)
         .expect("accept peer")

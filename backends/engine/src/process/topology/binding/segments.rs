@@ -217,14 +217,21 @@ impl WeightBinding {
             OperatedReply::Places(places) => Ok(places),
             other => Err(other),
         })?;
-        for (endpoint, (region, memory, part, runs, layout)) in replies.into_iter().flatten() {
-            head.place_remote(&region, &memory, part, (&endpoint, layout), &runs)
-                .map_err(|error| {
-                    Error::Invariant(format!(
-                        "stating where a peer's rank keeps its units of region {region}: \
-                         {error:#}"
-                    ))
-                })?;
+        for (endpoint, place) in replies.into_iter().flatten() {
+            head.place_remote(
+                &place.region,
+                &place.memory,
+                place.part,
+                (&endpoint, place.layout),
+                &place.runs,
+            )
+            .map_err(|error| {
+                Error::Invariant(format!(
+                    "stating where a peer's rank keeps its units of region {}: \
+                     {error:#}",
+                    place.region
+                ))
+            })?;
         }
         Ok(())
     }
@@ -249,13 +256,13 @@ impl WeightBinding {
                     .filter_map(|&(subregion, ref placement)| {
                         let endpoint = placement.remote.clone()?;
                         let runs = unit_runs(cache.plane_runs_of(subregion));
-                        let place = (
-                            placement.region.clone(),
-                            placement.memory.clone(),
-                            placement.part,
+                        let place = Place {
+                            region: placement.region.clone(),
+                            memory: placement.memory.clone(),
+                            part: placement.part,
                             runs,
-                            cache.unit_layout_of(subregion),
-                        );
+                            layout: cache.unit_layout_of(subregion),
+                        };
                         Some((endpoint, place))
                     })
                     .collect()

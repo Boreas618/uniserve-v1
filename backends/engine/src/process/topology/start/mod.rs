@@ -962,8 +962,14 @@ pub(crate) fn start(
         for (region, segments) in theirs {
             agree(&mut created, region, segments)?;
         }
-        for (region, memory, part, runs, layout) in places {
-            head.place_remote(&region, &memory, part, (&endpoint, layout), &runs)?;
+        for place in places {
+            head.place_remote(
+                &place.region,
+                &place.memory,
+                place.part,
+                (&endpoint, place.layout),
+                &place.runs,
+            )?;
         }
         stated_by_peers.extend(capacities);
     }
