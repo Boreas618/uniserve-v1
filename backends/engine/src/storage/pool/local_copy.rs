@@ -10,7 +10,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use platform::DeviceId;
 use platform::runtime::CopyOp;
@@ -273,13 +273,6 @@ impl Drop for BufferRegistration {
     fn drop(&mut self) {
         self.registry.unregister(self.key, self.gpu, self.token);
     }
-}
-
-/// Returns the process-wide [`DeviceBufferRegistry`] shared by all co-resident `EpochSlot`s
-/// inside this `hlse engine` host.
-pub(crate) fn host_buffers() -> &'static Arc<DeviceBufferRegistry> {
-    static HOST_BUFFERS: OnceLock<Arc<DeviceBufferRegistry>> = OnceLock::new();
-    HOST_BUFFERS.get_or_init(|| Arc::new(DeviceBufferRegistry::new()))
 }
 
 #[cfg(test)]

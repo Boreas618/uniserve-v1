@@ -121,19 +121,14 @@ pub fn run(launch: EngineArgs) -> Result<()> {
 pub(super) fn run_slot(
     launch: EngineArgs,
     preconnected: (Option<Connection>, Option<Connection>),
-    runtime: Arc<dyn platform::runtime::DeviceRuntime>,
-    source_scope: ops::SourceScope,
+    mut slot_ctx: host::SlotContext,
     inbox: (Sender<Input>, Receiver<Input>),
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 ) -> host::SlotDone {
     let engine_id = launch.engine;
     let epoch = launch.epoch;
-    let _base_ctx = host::SlotContext {
-        source_scope: Some(source_scope.clone()),
-        egress: None,
-        runtime: Some(Arc::clone(&runtime)),
-    }
-    .enter();
+    slot_ctx.egress = None;
+    let _base_ctx = slot_ctx.enter();
 
     let (req_conn, proc_conn) = preconnected;
     let mut requests = match req_conn {
@@ -232,13 +227,9 @@ pub(super) fn run_slot(
                 };
             }
         };
-    // Bind this slot's outbound egress relay alongside its isolated source scope and runtime.
-    let _slot_ctx = host::SlotContext {
-        source_scope: Some(source_scope),
-        egress: Some(Arc::clone(&main.egress_relay)),
-        runtime: Some(runtime),
-    }
-    .enter();
+    // Bind this slot's outbound egress relay alongside its isolated source scope and host context.
+    slot_ctx.egress = Some(Arc::clone(&main.egress_relay));
+    let _slot_ctx = slot_ctx.enter();
     main.storage = Some(storage.clone());
     let lost = main.link_closed();
     let start: Start = Box::new(move |launch| {

@@ -156,7 +156,15 @@ fn a_meta_rank_creates_its_region_s_segments_once_the_session_is_open_and_a_succ
     client.grant(region, segments).unwrap();
     client.grant(ro_region, ro_segments).unwrap();
 
-    bind(&mut ranks, &open, &opened, super::Placing::Here).unwrap();
+    let host_parts = crate::storage::pool::host_pages::HostParts::default();
+    bind(
+        &mut ranks,
+        &open,
+        &opened,
+        super::Placing::Here,
+        &host_parts,
+    )
+    .unwrap();
     let (workers, spawned) = spawn(
         &mut ranks,
         (&open, &opened),

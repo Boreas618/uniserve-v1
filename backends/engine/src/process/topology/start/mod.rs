@@ -934,8 +934,9 @@ pub(crate) fn start(
     // A region another epoch created segments of is that epoch's, which this one maps: the
     // engine shares the serving epoch's regions rather than holding its own.
     let shares_regions = shares_regions(&open, &opened, launch.epoch);
+    let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
     let mut created = open_ranks(&mut ranks, &open, &opened)?;
-    bind(&mut ranks, &open, &opened, Placing::Here)?;
+    bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
 
     // Range markers and the tracing mode of a graph's launch attach to what a graph captures and
     // instantiates, so they precede the warm-up's captures, whose executables are current at the
@@ -983,7 +984,14 @@ pub(crate) fn start(
     // a relaunch's quota holds past the memory its lost predecessor left, here and on every
     // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
     // before it responded.
-    let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
+    let binding = weight_binding(
+        launch,
+        &model_runner,
+        &ranks,
+        &workers,
+        remotes.clone(),
+        host_parts,
+    )?;
     // Join any overlapped epoch-update sanitizer BEFORE `epoch::settle_warm` so:
     // 1. Orderly userspace teardown (`workers = 0`, `Item::Sanitizer = 0`) finishes before
     //    `settle_warm` instantiates graphs and grows KV segments (zero `MeasuredWindow` or
@@ -1228,11 +1236,18 @@ fn start_peer(
     )?;
     hosts.open_hosts(&open)?;
 
+    let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
     let created = open_ranks(&mut ranks, &open, &opened)?;
     // The scheduler node states where the ranks keep their units at its own host's buffer pool,
     // naming this host's Storage Server.
     let endpoint = storage.tcp.clone().unwrap_or_default();
-    let places = bind(&mut ranks, &open, &opened, Placing::Head(&endpoint))?;
+    let places = bind(
+        &mut ranks,
+        &open,
+        &opened,
+        Placing::Head(&endpoint),
+        &host_parts,
+    )?;
 
     // What attaches to the graphs precedes the workers and the warm-up, as on the scheduler node.
     if launch.engine_config.device.device != DeviceKind::Meta {
@@ -1264,7 +1279,14 @@ fn start_peer(
 
     let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
     served(&mut capacities, (&ranks, &workers), &open)?;
-    let binding = weight_binding(launch, model_runner, &ranks, &workers, Vec::new())?;
+    let binding = weight_binding(
+        launch,
+        model_runner,
+        &ranks,
+        &workers,
+        Vec::new(),
+        host_parts,
+    )?;
     // The first rank this peer holds orders its member among the sandbox's others.
     let first_rank = ranks
         .iter()
@@ -1444,6 +1466,7 @@ fn weight_binding(
     ranks: &[LoadedRank],
     workers: &[Arc<Worker>],
     remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
+    host_parts: Arc<crate::storage::pool::host_pages::HostParts>,
 ) -> Result<Arc<WeightBinding>> {
     let mut served = Vec::with_capacity(ranks.len());
     for (rank, worker) in ranks.iter().zip(workers) {
@@ -1454,7 +1477,9 @@ fn weight_binding(
 
     let target = LoadTarget::of(&launch.engine_config, model_runner.experts());
     Ok(Arc::new(
-        WeightBinding::new(served, target, remotes).defer_cold_warmup(launch.predecessor.is_some()),
+        WeightBinding::new(served, target, remotes)
+            .with_host_parts(host_parts)
+            .defer_cold_warmup(launch.predecessor.is_some()),
     ))
 }
 
