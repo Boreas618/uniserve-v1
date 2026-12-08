@@ -1243,11 +1243,11 @@ mod tests {
         }
         impl<T: ?Sized> NotSend for T {}
         struct CheckSend<T>(std::marker::PhantomData<T>);
-        #[allow(dead_code)]
         impl<T: Send> CheckSend<T> {
             const IS_SEND: bool = true;
         }
         const {
+            assert!(CheckSend::<u8>::IS_SEND);
             assert!(!CheckSend::<super::BackgroundGuard>::IS_SEND);
             assert!(!CheckSend::<super::CaptureGuard>::IS_SEND);
             assert!(!CheckSend::<super::PlanGuard>::IS_SEND);

@@ -1477,6 +1477,9 @@ impl MainProcess {
         self.kept = None;
         self.kept_options = None;
         self.kept_numerics = None;
+        if let Some(markers) = crate::profiling::markers::Markers::installed() {
+            markers.retire_before(generation);
+        }
         // Every generation made from now on keys its packages' kernels by the committed sources.
         if let Some(sources) = self.trial_sources.take() {
             crate::modules::kernels::set_slot_sources(sources);

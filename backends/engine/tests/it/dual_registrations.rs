@@ -77,8 +77,7 @@ fn device_interface_exposes_both_cuda_and_meta_backends() {
     // Meta device allocates shape-only tensors with zero device memory and supports view ops.
     let meta_ctx = ops::Context::meta(None);
     let _guard = meta_ctx.enter();
-    // SAFETY: meta device tensors hold shape/dtype metadata only and never dereference backing storage.
-    let weight = unsafe { Tensor::empty((64, 128), DType::BF16, &meta) }.expect("meta allocation");
+    let weight = Tensor::empty((64, 128), DType::BF16, &meta).expect("meta allocation");
     assert_eq!(weight.dims(), &[64, 128]);
     assert_eq!(weight.dtype(), DType::BF16);
     assert_eq!(format!("{:?}", weight.device()), format!("{meta:?}"));

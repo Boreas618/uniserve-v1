@@ -436,7 +436,6 @@ impl Markers {
     /// Retires all placed point entries strictly superseded by `active_floor` (keeping the
     /// effective entry for `active_floor` itself) and recomputes `recording` so step-marker
     /// launches stop once no active generation attaches to device functions.
-    #[allow(dead_code)] // Wired from process/updates epoch retirement in Wave 2.
     pub(crate) fn retire_before(&self, active_floor: u64) {
         let mut placed = lock(&self.points);
         let keep_floor = placed
@@ -450,15 +449,6 @@ impl Markers {
         }
         let recording = placed.values().any(|points| !points.is_empty());
         self.recording.store(recording, Ordering::Release);
-    }
-
-    /// Releases the step cell assigned to a destroyed stream on `device` so subsequent streams
-    /// can reuse the slot instead of exhausting [`CELLS`].
-    #[allow(dead_code)] // Wired from runner/worker stream teardown in Wave 2.
-    pub(crate) fn unregister_stream(&self, device: DeviceId, stream: usize) {
-        if let Ok(markers) = self.device(device) {
-            markers.unregister_stream(stream);
-        }
     }
 
     /// The device functions generation `generation`'s graphs carry stamps for; the latest
@@ -822,11 +812,6 @@ impl DeviceMarkers {
         let cell = next_cell(&cells);
         cells.insert(stream, cell);
         cell
-    }
-
-    /// Releases a stream's step cell assignment when the stream is destroyed.
-    fn unregister_stream(&self, stream: usize) {
-        lock(&self.stream_cells).remove(&stream);
     }
 
     /// Runs `run` between step `step`'s begin and end markers on `stream`, recording the launched
