@@ -3,6 +3,8 @@
 //! `move_group` changes a request's group at a step boundary, copying to the new group every
 //! shared block the request holds that the group does not know.
 
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
 use crate::collections::DenseMap;
@@ -842,6 +844,9 @@ impl Contexts {
             assert forall|x: Key| !move_scanned(p, ni as int, 0, 0, x) by {};
             lemma_below(0, n as int, b as int);
             assert((n as int) < (ni as int) * (b as int));
+            assert(p.snap_slot@.len() == nc) by {
+                reveal(Contexts::snap_slot_inv);
+            };
         }
 
         let mut c: usize = 0;
@@ -856,6 +861,7 @@ impl Contexts {
                 g1 != g2,
                 p.state == RequestState::Running,
                 nc == pre.decls@.len(),
+                p.snap_slot@.len() == nc,
                 ni == pre.num_indices,
                 b == pre.block_size,
                 b >= 1,
@@ -896,17 +902,165 @@ impl Contexts {
                 move_copied(pre, *self, r as int, g2 as int, c as int, 0),
             decreases nc - c,
         {
-            // An appended context holds shared blocks only among its committed positions; an
-            // overwritten one holds its boundary snapshots at any index.
+            // An appended context holds shared blocks only within its window among its committed
+            // positions (`lo .. n / b`); an overwritten one holds at most one snapshot at
+            // `snap_slot[c]` (O(1) via `snap_slot_inv`).
             let append = matches!(self.decls[c].kind, Kind::Append);
-            let lim = if append { n / b } else { ni };
+            if !append {
+                if let Some(k) = self.reqs[r].snap_slot[c] {
+                    if k < ni {
+                        let ghost before = *self;
+                        if let Cell::Shared(d) = self.reqs[r].tab[c][k] {
+                            proof {
+                                assert(pre.has(g1 as int, d));
+                                assert(before.shared@[g1 as int] == pre.shared@[g1 as int]);
+                            }
+                            if !self.shared[g2].contains_key(&d) {
+                                if let Some(e) = self.shared[g1].get(&d) {
+                                    let f = Shared {
+                                        ver: e.ver,
+                                        ctx: e.ctx,
+                                        form: e.form,
+                                        id: None,
+                                        tokens: e.tokens,
+                                        val: e.val,
+                                    };
+                                    let ghost copy = f;
+                                    proof {
+                                        assert(move_copy(pre.entry(g1 as int, d), copy));
+                                        assert(!before.has(g2 as int, d));
+                                        assert(!pre.has(g2 as int, d));
+                                    }
+                                    self.shared[g2].insert(d, f);
+                                    copied.push(d);
+                                    proof {
+                                        lemma_group_unheld_insert_unnamed(
+                                            unheld_g2,
+                                            before.shared@[g2 as int].map_view(),
+                                            self.shared@[g2 as int].map_view(),
+                                            held_g2.map_view(),
+                                            d,
+                                            copy,
+                                        );
+                                        assert forall|x: Key| #[trigger] self.has(g2 as int, x)
+                                            <==> (before.has(g2 as int, x) || x == d) by {};
+                                        assert forall|x: Key| x != d implies #[trigger] self.entry(g2 as int, x)
+                                            == before.entry(g2 as int, x) by {};
+                                        assert(self.entry(g2 as int, d) == copy);
+                                        assert forall|g: int| 0 <= g < pre.shared@.len() && g != g2 as int implies
+                                            #[trigger] self.shared@[g] == pre.shared@[g] by {
+                                            assert(self.shared@[g] == before.shared@[g]);
+                                        };
+                                    }
+                                }
+                            }
+                            dec_held_cell(
+                                &mut held_g1,
+                                &mut unheld_g1,
+                                &self.shared[g1],
+                                &mut holders_g1,
+                                d,
+                                Ghost((r as int, c as int, k as int)),
+                                Ghost((pre.reqs@.len() as int, nc as int, ni as int)),
+                            );
+                            inc_held_cell(
+                                &mut held_g2,
+                                &mut unheld_g2,
+                                &self.shared[g2],
+                                &mut holders_g2,
+                                d,
+                                Ghost((r as int, c as int, k as int)),
+                                Ghost((pre.reqs@.len() as int, nc as int, ni as int)),
+                            );
+                        }
+                    }
+                }
+                proof {
+                    let slot = p.snap_slot@[c as int];
+                    assert forall|k2: int| 0 <= k2 < ni as int && Some(k2 as usize) != slot implies
+                        #[trigger] p.tab@[c as int]@[k2] == Cell::Empty
+                    by {
+                        reveal(Contexts::snap_slot_inv);
+                        assert(pre.snap_slot_inv());
+                        assert(pre.reqs@[r as int] == p);
+                    };
+                    assert forall|x: Key| move_scanned(p, ni as int, c as int + 1, 0, x)
+                        <==> (move_scanned(p, ni as int, c as int, 0, x)
+                            || match slot {
+                                Some(ks) => (ks as int) < ni as int && p.tab@[c as int]@[ks as int] == Cell::Shared(x),
+                                None => false,
+                            })
+                    by {
+                        if move_scanned(p, ni as int, c as int + 1, 0, x) {
+                            let (cc, kk) = choose|cc: int, kk: int|
+                                0 <= cc < p.tab@.len() && 0 <= kk < ni as int
+                                && (cc < c as int + 1)
+                                && p.tab@[cc]@[kk] == Cell::Shared(x);
+                            if cc == c as int {
+                                assert(p.tab@[c as int]@[kk] != Cell::Empty);
+                                assert(slot == Some(kk as usize));
+                            }
+                        } else if move_scanned(p, ni as int, c as int, 0, x) {
+                            let (cc, kk) = choose|cc: int, kk: int|
+                                0 <= cc < p.tab@.len() && 0 <= kk < ni as int
+                                && (cc < c as int)
+                                && p.tab@[cc]@[kk] == Cell::Shared(x);
+                            assert(cc < c as int + 1);
+                        } else if let Some(ks) = slot {
+                            if (ks as int) < ni as int && p.tab@[c as int]@[ks as int] == Cell::Shared(x) {
+                                assert(0 <= c as int && (c as int) < p.tab@.len() && 0 <= (ks as int) && (ks as int) < ni as int);
+                            }
+                        }
+                    };
+                }
+                c = c + 1;
+                continue;
+            }
+            let w = self.decls[c].window;
+            let lim = n / b;
+            let lo_raw = if w == 0 || w >= n { 0 } else { (n - w) / b };
+            let lo = if lo_raw < lim { lo_raw } else { lim };
             proof {
                 // `n < ni * b`, so block `n / b` is one of the indices.
                 lemma_below(ni as int, n as int, b as int);
                 assert(p.tab@[c as int]@.len() == ni as int);
+                assert forall|k2: int| 0 <= k2 < lo as int implies
+                    !(#[trigger] p.tab@[c as int]@[k2] is Shared)
+                by {
+                    if let Cell::Shared(_) = p.tab@[c as int]@[k2] {
+                        assert(w > 0 && n >= w);
+                        lemma_fundamental_div_mod((n - w) as int, b as int);
+                        lemma_mod_pos_bound((n - w) as int, b as int);
+                        assert((k2 + 1) * (b as int) <= (n - w) as int) by (nonlinear_arith)
+                            requires
+                                b >= 1,
+                                0 <= k2 < ((n - w) as int) / (b as int),
+                                (n - w) as int == (b as int) * (((n - w) as int) / (b as int)) + ((n - w) as int) % (b as int),
+                                ((n - w) as int) % (b as int) >= 0;
+                    }
+                };
+                assert forall|x: Key| move_scanned(p, ni as int, c as int, 0, x)
+                    <==> move_scanned(p, ni as int, c as int, lo as int, x)
+                by {
+                    if move_scanned(p, ni as int, c as int, lo as int, x) {
+                        let (cc, kk) = choose|cc: int, kk: int|
+                            0 <= cc < p.tab@.len() && 0 <= kk < ni as int
+                            && (cc < c as int || (cc == c as int && kk < lo as int))
+                            && p.tab@[cc]@[kk] == Cell::Shared(x);
+                        if cc == c as int {
+                            assert(!(p.tab@[c as int]@[kk] is Shared));
+                        }
+                    } else if move_scanned(p, ni as int, c as int, 0, x) {
+                        let (cc, kk) = choose|cc: int, kk: int|
+                            0 <= cc < p.tab@.len() && 0 <= kk < ni as int
+                            && cc < c as int
+                            && p.tab@[cc]@[kk] == Cell::Shared(x);
+                        assert(cc < c as int || (cc == c as int && kk < lo as int));
+                    }
+                };
             }
 
-            let mut k: usize = 0;
+            let mut k: usize = lo;
             while k < lim
                 invariant
                     pre.wf(),
@@ -923,8 +1077,11 @@ impl Contexts {
                     b >= 1,
                     n == p.n,
                     0 <= c < nc,
-                    0 <= k <= lim,
+                    self.decls@[c as int].kind == Kind::Append,
+                    0 <= lo <= k <= lim,
+                    lim == n / b,
                     lim <= ni,
+                    forall|k2: int| 0 <= k2 < lo as int ==> !(#[trigger] p.tab@[c as int]@[k2] is Shared),
                     p.tab@[c as int]@.len() == ni as int,
                     self.held@ == mid_held,
                     self.holders@ == pre.holders@,

@@ -14,6 +14,9 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use super::keys::spec_block_digest;
 #[cfg(verus_keep_ghost)]
+use super::ops_basic::lemma_wf_active_bounds;
+use super::ops_reserve::upper_through;
+#[cfg(verus_keep_ghost)]
 use super::safety::{
     has_holder, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
     lemma_snap_slot_frame, spec_snaps_kept,
@@ -890,11 +893,6 @@ impl Contexts {
             spec_fault(*old(self), *final(self), group) || spec_stutter(*old(self), *final(self)),
             spec_fault_enabled(*old(self), group) ==> spec_fault(*old(self), *final(self), group),
     {
-        if !self.fault_any_lost(group) {
-            self.emit(Output::Rejected { reason: "no step in flight on the group" });
-            return;
-        }
-
         let overwritten = self.fault_overwritten();
         let ghost pre = *self;
         let nr = self.reqs.len();
@@ -912,6 +910,11 @@ impl Contexts {
                 overwritten == pre.has_overwritten_spec(),
                 forall|rr: int| 0 <= rr < r ==> fault_req(pre, pre.reqs@[rr], #[trigger] self.reqs@[rr], group),
                 forall|rr: int| r <= rr < nr ==> #[trigger] self.reqs@[rr] == pre.reqs@[rr],
+                (reset@.len() == 0 && kept@.len() == 0) <==>
+                    forall|rr: int| 0 <= rr < r ==> !fault_hit(#[trigger] pre.reqs@[rr], group),
+                (reset@.len() == 0 && kept@.len() == 0) ==> *self == pre,
+                (reset@.len() > 0 || kept@.len() > 0) ==>
+                    exists|rr: int| 0 <= rr < r && fault_hit(#[trigger] pre.reqs@[rr], group),
             decreases nr - r,
         {
             let lost = matches!(self.reqs[r].state, RequestState::Running) && self.reqs[r].steps.len() > 0
@@ -932,6 +935,11 @@ impl Contexts {
             r = r + 1;
         }
 
+        if reset.is_empty() && kept.is_empty() {
+            self.emit(Output::Rejected { reason: "fault: no step in flight on the group" });
+            return;
+        }
+
         proof {
             assert forall|g: int| 0 <= g < pre.shared@.len() implies #[trigger] spec_group_same(pre, *self, g) by {};
             assert(fault_post(pre, *self, group));
@@ -944,30 +952,6 @@ impl Contexts {
         proof {
             lemma_fault_stutter(pre, mid, *self, group);
         }
-    }
-
-    /// Whether some running request has steps in flight on `group`.
-    fn fault_any_lost(&self, group: usize) -> (res: bool)
-        ensures
-            res <==> exists|r: int| 0 <= r < self.reqs@.len() && fault_hit(#[trigger] self.reqs@[r], group),
-    {
-        let nr = self.reqs.len();
-        let mut r: usize = 0;
-        while r < nr
-            invariant
-                0 <= r <= nr,
-                nr == self.reqs@.len(),
-                forall|rr: int| 0 <= rr < r ==> !fault_hit(#[trigger] self.reqs@[rr], group),
-            decreases nr - r,
-        {
-            if matches!(self.reqs[r].state, RequestState::Running) && self.reqs[r].steps.len() > 0
-                && self.reqs[r].group == group
-            {
-                return true;
-            }
-            r = r + 1;
-        }
-        false
     }
 
     /// Whether some declared context is overwritten in place (`Overwritten # {}`).
@@ -992,42 +976,6 @@ impl Contexts {
         false
     }
 
-    /// `Upper(r)`: request `r`'s committed positions and the bound of every step in flight.
-    fn fault_upper(&self, r: usize) -> (upper: usize)
-        requires
-            (r as int) < self.reqs@.len(),
-            spec_upper(self.reqs@[r as int]) <= usize::MAX as int,
-        ensures
-            upper as int == spec_upper(self.reqs@[r as int]),
-    {
-        let ghost steps = self.reqs@[r as int].steps@;
-        let ns = self.reqs[r].steps.len();
-        let mut upper = self.reqs[r].n;
-        let mut j: usize = 0;
-        while j < ns
-            invariant
-                (r as int) < self.reqs@.len(),
-                steps == self.reqs@[r as int].steps@,
-                ns == steps.len(),
-                0 <= j <= ns,
-                upper as int == self.reqs@[r as int].n as int + spec_sum_bounds(steps.subrange(0, j as int)) as int,
-                spec_upper(self.reqs@[r as int]) <= usize::MAX as int,
-            decreases ns - j,
-        {
-            proof {
-                lemma_sum_bounds_subrange_mono(steps, j as int + 1, ns as int);
-                assert(steps.subrange(0, j as int + 1).drop_last() =~= steps.subrange(0, j as int));
-                assert(steps.subrange(0, ns as int) =~= steps);
-            }
-            upper = upper + self.reqs[r].steps[j].bound;
-            j = j + 1;
-        }
-        proof {
-            assert(steps.subrange(0, ns as int) =~= steps);
-        }
-        upper
-    }
-
     /// Restarts lost request `r`: it waits with its record and releases every cell, each added
     /// to `released` as `(r, context, index)`.
     fn fault_reset_request(
@@ -1037,16 +985,20 @@ impl Contexts {
         Ghost(pre): Ghost<Contexts>,
     )
         requires
-            pre.state_wf(),
+            pre.wf(),
             fault_frame(pre, *old(self)),
             (r as int) < pre.reqs@.len(),
             old(self).reqs@[r as int] == pre.reqs@[r as int],
+            pre.reqs@[r as int].state == RequestState::Running,
         ensures
             fault_frame(pre, *final(self)),
             forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r as int ==>
                 #[trigger] final(self).reqs@[rr] == old(self).reqs@[rr],
             fault_reset_req(pre, pre.reqs@[r as int], final(self).reqs@[r as int]),
     {
+        proof {
+            lemma_wf_active_bounds(pre, r as int);
+        }
         let cells = self.release_cells(r);
         let ghost after_rel = *self;
         self.reqs[r].state = RequestState::Waiting;
@@ -1141,7 +1093,10 @@ impl Contexts {
 
         // The lost steps reserved each appended context through `Upper(r)` and its `ahead`:
         // the request holds no private block from there on.
-        let upper = self.fault_upper(r);
+        let upper = upper_through(&self.reqs[r], self.reqs[r].steps.len());
+        proof {
+            assert(p.steps@.subrange(0, p.steps@.len() as int) =~= p.steps@);
+        }
         let ghost before_steps = *self;
         self.reqs[r].steps.clear();
         proof {

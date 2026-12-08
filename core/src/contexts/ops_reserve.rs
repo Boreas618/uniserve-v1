@@ -1277,7 +1277,7 @@ pub(crate) proof fn lemma_withdraw_preserves(pre: Contexts, post: Contexts, r: u
 
 /// `req`'s committed positions and the bound of its first `count` steps (`Upper(r)` when `count`
 /// is every step).
-fn upper_through(req: &Request, count: usize) -> (upper: usize)
+pub(super) fn upper_through(req: &Request, count: usize) -> (upper: usize)
     requires
         count <= req.steps@.len(),
         spec_upper(*req) <= usize::MAX as int,
