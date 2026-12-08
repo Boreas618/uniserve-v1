@@ -18,20 +18,39 @@ use std::sync::Mutex;
 
 use service::lock;
 
-/// The directory the records are written to now.
-static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Active kernel-recording state. `node_trace_active` is tracked separately from `directory`
+/// so a failed restore to whole-graph tracing on `set(None)` is retried on the next `set(None)`
+/// call instead of being short-circuited.
+struct State {
+    directory: Option<PathBuf>,
+    node_trace_active: bool,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self {
+            directory: None,
+            node_trace_active: false,
+        }
+    }
+}
+
+/// The directory the records are written to now and whether CUPTI is currently in per-node mode.
+static DIRECTORY: Mutex<State> = Mutex::new(State::new());
 
 /// Write the kernels' records to `kernel-records-<pid>.jsonl` in `directory` from now on, or with
-/// `None` stop; a value equal to the current one changes nothing. Called by the start once the
-/// counters run and by each change of the step values. Does nothing in a process CUPTI did not
-/// subscribe. A file that cannot be created, or a refusal of CUPTI's mode change, is logged and
-/// leaves the process serving as it was.
+/// `None` stop; a value equal to the current one changes nothing unless a previous stop failed
+/// to restore whole-graph tracing. Called by the start once the counters run and by each change
+/// of the step values. Does nothing in a process CUPTI did not subscribe. A file that cannot be
+/// created, or a refusal of CUPTI's mode change, is logged and leaves the process serving as it
+/// was without corrupting the recorded directory state.
 pub(crate) fn set(directory: Option<&Path>) {
     if !platform::cupti::subscriber::subscribed() {
         return;
     }
-    let mut current = lock(&DIRECTORY);
-    if current.as_deref() == directory {
+    let mut state = lock(&DIRECTORY);
+    if state.directory.as_deref() == directory && (directory.is_some() || !state.node_trace_active)
+    {
         return;
     }
 
@@ -47,27 +66,67 @@ pub(crate) fn set(directory: Option<&Path>) {
                     return;
                 }
             };
-            // The mode changes before the executables are declared stale, so every executable
-            // instantiated after the renewal is one for node records.
-            if let Err(error) = platform::cupti::activity::hold_graph_trace(false) {
-                tracing::warn!(%error, "graph launches stay recorded whole; no kernel is recorded");
-                return;
+
+            // Switch to per-node tracing only if we are not already in it, and roll back if
+            // attaching the new output file fails so CUPTI is never left in high-overhead mode.
+            let switched_to_node = if !state.node_trace_active {
+                if let Err(error) = platform::cupti::activity::hold_graph_trace(false) {
+                    tracing::warn!(%error, "graph launches stay recorded whole; no kernel is recorded");
+                    return;
+                }
+                true
+            } else {
+                false
+            };
+
+            match platform::cupti::activity::record_kernels(Some(file)) {
+                Ok(previous) => {
+                    report(Ok(previous));
+                    // The mode changed before the executables are declared stale, so every
+                    // executable instantiated after the renewal is one for node records.
+                    super::set_graph_trace(false);
+                    state.directory = Some(directory.to_path_buf());
+                    state.node_trace_active = true;
+                    tracing::info!(path = %path.display(), "kernel records are written");
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "kernel record file could not be attached; keeping previous state"
+                    );
+                    if switched_to_node {
+                        if let Err(restore_error) =
+                            platform::cupti::activity::hold_graph_trace(true)
+                        {
+                            tracing::warn!(
+                                %restore_error,
+                                "failed to restore whole-graph tracing after record_kernels error"
+                            );
+                            state.node_trace_active = true;
+                        }
+                    }
+                }
             }
-            super::set_graph_trace(false);
-            report(platform::cupti::activity::record_kernels(Some(file)));
-            tracing::info!(path = %path.display(), "kernel records are written");
         }
         None => {
-            report(platform::cupti::activity::record_kernels(None));
-            match platform::cupti::activity::hold_graph_trace(true) {
-                Ok(()) => super::set_graph_trace(true),
-                Err(error) => {
-                    tracing::warn!(%error, "graph launches stay recorded node by node");
+            if state.directory.is_some() {
+                report(platform::cupti::activity::record_kernels(None));
+                state.directory = None;
+            }
+            if state.node_trace_active {
+                match platform::cupti::activity::hold_graph_trace(true) {
+                    Ok(()) => {
+                        super::set_graph_trace(true);
+                        state.node_trace_active = false;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "graph launches stay recorded node by node");
+                    }
                 }
             }
         }
     }
-    *current = directory.map(Path::to_path_buf);
 }
 
 /// Log what the file closed now took.
