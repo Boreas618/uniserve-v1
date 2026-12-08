@@ -82,12 +82,6 @@ pub const IDLE_GRACE: Duration = Duration::from_secs(180);
 /// which no exposure hands another host.
 pub const RDMA_IDLE_GRACE: Duration = Duration::from_secs(180);
 
-/// Closed-loop pacing bounds inserted between serialized cross-GPU `PrimaryContext::retain` calls
-/// so retaining contexts on multiple GPUs concurrently does not lock the CUDA driver across all
-/// GPUs at once and stall a live co-resident serving engine.
-const RETAIN_PACE_MIN: Duration = Duration::from_millis(5);
-const RETAIN_PACE_MAX: Duration = Duration::from_millis(25);
-
 /// A value made once, or why it could not be made.
 type Once<T> = OnceLock<Result<T, String>>;
 
@@ -219,7 +213,7 @@ impl Contexts {
         rdma_idle_grace: Duration,
     ) -> std::io::Result<Self> {
         let reservations = Arc::new(reservations);
-        let retain_gate = Arc::new(Mutex::new(Instant::now()));
+        let retain_gate = Arc::new(Mutex::new(()));
         let (releases, released) = mpsc::channel::<Vec<Hold>>();
         // The thread ends when the contexts, and with them the queue's sender, drop.
         let release_thread = std::thread::Builder::new()
@@ -455,10 +449,9 @@ pub(super) struct Slot {
     reservations: Arc<Reservations>,
     reaper: Arc<(Mutex<Reaper>, Condvar)>,
     /// Process-local mutex serializing `PrimaryContext::retain` + initial entry across GPUs and
-    /// holding the earliest instant the next GPU may enter `retain`, so multi-GPU startup does not
-    /// lock the NVIDIA RM driver across all GPUs simultaneously while adding zero sleep after the
-    /// final GPU finishes.
-    retain_gate: Arc<Mutex<Instant>>,
+    /// Serializes cross-GPU primary-context creation and measurement so multi-GPU transfer
+    /// session startups do not concurrently hammer the NVIDIA RM driver across all GPUs at once.
+    retain_gate: Arc<Mutex<()>>,
     /// Grace period before tearing down an idle local GPU session.
     idle_grace: Duration,
     /// Grace period before tearing down an idle GPU session holding RDMA registrations.
@@ -541,11 +534,7 @@ impl Slot {
             // session startups do not concurrently hammer the CUDA driver lock and stall a live
             // co-resident serving engine. Released before any OOM reclaim RPC to prevent blocking
             // other GPUs while waiting on Storage Server reclaim.
-            let mut next_retain_allowed = ::service::lock(&self.retain_gate);
-            if let Some(wait) = next_retain_allowed.checked_duration_since(Instant::now()) {
-                std::thread::yield_now();
-                std::thread::sleep(wait);
-            }
+            let retain_guard = ::service::lock(&self.retain_gate);
             let (win_tx, win_rx) = mpsc::sync_channel(1);
             self.reservations.send(Reservation::WindowBegin {
                 gpu: self.gpu.uuid,
@@ -562,7 +551,6 @@ impl Slot {
                 })?;
 
             let _ = platform::reclaim::flush();
-            let driver_started = Instant::now();
             match PrimaryContext::retain(self.gpu.device) {
                 Ok(context) => {
                     // Enter the context once to ensure driver initialization completes before
@@ -589,7 +577,6 @@ impl Slot {
                             driver_context_bytes(nvml_bytes, created_bytes, private_bytes),
                         )
                     };
-                    let driver_elapsed = driver_started.elapsed();
                     let (end_tx, end_rx) = mpsc::sync_channel(1);
                     self.reservations.send(Reservation::WindowEnd {
                         gpu: self.gpu.uuid,
@@ -599,12 +586,7 @@ impl Slot {
                         response: Some(end_tx),
                     })?;
                     let _ = end_rx.recv();
-                    // Pace the next GPU's `PrimaryContext::retain` outside the measurement window
-                    // so live co-resident decode steps always get driver-lock breathing room,
-                    // without delaying the returning thread itself.
-                    let pace = (driver_elapsed / 4).clamp(RETAIN_PACE_MIN, RETAIN_PACE_MAX);
-                    *next_retain_allowed = Instant::now() + pace;
-                    drop(next_retain_allowed);
+                    drop(retain_guard);
                     tracing::info!(
                         gpu = %self.name(),
                         nvml_bytes,
@@ -627,7 +609,7 @@ impl Slot {
                 Err(error) => {
                     let _ = platform::reclaim::flush();
                     self.end_window_with(0);
-                    drop(next_retain_allowed);
+                    drop(retain_guard);
                     let is_oom = matches!(error, platform::Error::Driver { code: 2, .. });
                     if is_oom && attempt < MAX_OOM_ATTEMPTS {
                         flush_idle_on_pressure(&self.reaper);
