@@ -564,9 +564,10 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
     let again = PeerMapping::import_retained(DEVICE, &descriptor, bytes, &[], Protection::ReadOnly)
         .unwrap();
 
-    // Write access is granted in place, at the same address.
+    // Write access is granted in place, at the same address, under a quiet observation.
     let address = retained.address();
-    retained.protect(Protection::ReadWrite).unwrap();
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    retained.protect(&quiet, Protection::ReadWrite).unwrap();
     assert_eq!(retained.address(), address);
     // SAFETY: the write lies inside the now read-write mapping.
     unsafe {
@@ -581,7 +582,8 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
     let bytes = read(&host);
     assert!(bytes[..16].iter().all(|byte| *byte == 9));
     assert_eq!(&bytes[16..], &pattern[16..]);
-    retained.protect(Protection::ReadOnly).unwrap();
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    retained.protect(&quiet, Protection::ReadOnly).unwrap();
 }
 
 #[test]
@@ -927,10 +929,10 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
     let pitch = 2 * granularity;
     // SAFETY: each row lies inside a mapped segment.
     let spanning = unsafe {
-        platform::fill_rows_u8(
+        platform::fill_rows_u32(
             &at(&segmented, 0, pitch + granularity / 2),
             pitch,
-            granularity / 2,
+            (granularity / 2) / 4,
             2,
             7,
             &stream,
@@ -941,10 +943,10 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
         .map(|column| {
             // SAFETY: the row lies inside column `column`'s mapped segment.
             unsafe {
-                platform::fill_rows_u8(
+                platform::fill_rows_u32(
                     &at(&segmented, column * pitch, granularity / 2),
                     pitch,
-                    granularity / 2,
+                    (granularity / 2) / 4,
                     1,
                     7,
                     &stream,

@@ -467,33 +467,6 @@ fn fill_rows(
     Ok(recording)
 }
 
-/// Fills `height` rows of `width` bytes with `value`, `pitch` bytes apart, from the first byte
-/// `to` lends (`cuMemsetD2D8Async`).
-///
-/// # Errors
-///
-/// As `fill_rows_u32`.
-pub fn fill_rows_u8(
-    to: &Lease,
-    pitch: usize,
-    width: usize,
-    height: usize,
-    value: u8,
-    stream: &Stream,
-) -> Result<Event<Recording>> {
-    let (address, handle) = (to.address(), stream.handle());
-    let rows = Rows {
-        pitch,
-        width,
-        height,
-    };
-    fill_rows(to, rows, 1, stream, "cuMemsetD2D8Async", |driver| {
-        // SAFETY: the rows lie inside the lease, which the returned work holds until the device
-        // passed the fill.
-        unsafe { driver.memset_d2d8_async(address, pitch, value, width, height, handle) }
-    })
-}
-
 /// Fills `height` rows of `width` 32-bit words with `value`, `pitch` bytes apart, from the first
 /// byte `to` lends (`cuMemsetD2D32Async`).
 ///

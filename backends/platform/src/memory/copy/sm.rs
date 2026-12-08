@@ -24,8 +24,8 @@ use std::sync::atomic::{Ordering, fence};
 use super::{require_batch_stream, require_same_length, trace_copy_raw};
 use crate::memory::lease::{Access, CopyDst, Event, Lease, Memory, Pending, Recording};
 use crate::{
-    CudaEvent, Device, DeviceAllocation, DeviceId, Error, Function, LaunchConfig, Library,
-    PinnedBuffer, Result, Stream,
+    CudaEvent, Device, DeviceId, Error, Function, LaunchConfig, Library, PinnedBuffer, Result,
+    Stream,
 };
 
 /// Embedded PTX implementing `batched_sm_copy`.
@@ -166,6 +166,7 @@ const BYTES_PER_CTA_PASS: u64 = (THREADS_PER_BLOCK as u64) * 16;
 
 /// Computes the launch configuration and `blocks_per_desc` for `count` descriptors targeting
 /// `target_ctas` total thread blocks, with `pdl` unconditionally disabled.
+#[cfg(test)]
 pub(crate) fn sm_copy_launch_config(count: u32, target_ctas: u32) -> Result<(LaunchConfig, u32)> {
     sm_copy_launch_config_capped(count, target_ctas, None)
 }
@@ -232,46 +233,27 @@ pub struct SmCopier {
     kernel: Function,
     target_ctas: u32,
     host_ring: Arc<PinnedBuffer>,
-    /// Retained for callers constructing [`SmCopier::with_device_ring`] (lifetime/capacity
-    /// contract); dynamic launches read descriptors zero-copy from `host_ring.device_address()`.
-    _device_ring: Lease,
     head: usize,
     held: VecDeque<(usize, usize, Event<Pending>)>,
 }
 
 impl SmCopier {
-    /// Creates a copier on `device` with [`DEFAULT_SM_COPY_RING_BYTES`] of descriptor staging.
+    /// Creates a copier on `device` with [`DEFAULT_SM_COPY_RING_BYTES`] of device-mapped pinned
+    /// host descriptor staging (zero GPU VRAM allocated for descriptors).
     ///
     /// # Errors
     ///
     /// Fails if the driver cannot query device attributes, load [`BATCHED_SM_COPY_PTX`], or
-    /// allocate the staging rings.
+    /// allocate the pinned host staging ring.
     pub fn new(device: DeviceId) -> Result<Self> {
-        Self::with_ring_bytes(device, DEFAULT_SM_COPY_RING_BYTES)
+        Self::with_host_ring(device, DEFAULT_SM_COPY_RING_BYTES)
     }
 
-    /// Creates a copier on `device` with a `ring_bytes` descriptor staging ring.
+    /// Creates a copier on `device` sized to `device_ring`'s byte capacity using a zero-copy
+    /// device-mapped pinned host ring without retaining `device_ring`.
     ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidArgument`] if `ring_bytes` cannot hold at least one [`SmCopyDesc`], or any
-    /// CUDA driver error during kernel load or buffer allocation.
-    pub fn with_ring_bytes(device: DeviceId, ring_bytes: usize) -> Result<Self> {
-        if ring_bytes < std::mem::size_of::<SmCopyDesc>() {
-            return Err(Error::invalid(format!(
-                "an SM copy staging ring needs at least {} bytes, got {ring_bytes}",
-                std::mem::size_of::<SmCopyDesc>()
-            )));
-        }
-        let allocation = Arc::new(DeviceAllocation::linear(device, ring_bytes)?);
-        Self::with_device_ring(device, allocation.lease())
-    }
-
-    /// Creates a copier on `device` using a caller-supplied device descriptor ring [`Lease`].
-    ///
-    /// Avoids allocating standalone `DeviceAllocation::linear` (`cuMemAlloc_v2`) device memory so
-    /// callers backed by VMM / ledger-accounted private regions (such as the engine or Transfer
-    /// Server) keep every device byte inside their accounted storage.
+    /// Kept for Wave-1 `engine` callers (scheduled for Wave-2 removal once callers use
+    /// [`Self::new`]).
     ///
     /// # Errors
     ///
@@ -282,6 +264,17 @@ impl SmCopier {
         validate_device_ring(&device_ring)?;
         let ring_bytes = usize::try_from(device_ring.bytes())
             .map_err(|_| Error::invalid("SM copy device ring exceeds usize"))?;
+        drop(device_ring);
+        Self::with_host_ring(device, ring_bytes)
+    }
+
+    fn with_host_ring(device: DeviceId, ring_bytes: usize) -> Result<Self> {
+        if ring_bytes < std::mem::size_of::<SmCopyDesc>() {
+            return Err(Error::invalid(format!(
+                "an SM copy staging ring needs at least {} bytes, got {ring_bytes}",
+                std::mem::size_of::<SmCopyDesc>()
+            )));
+        }
         let handle = Device::new(device)?;
         let library = Library::load(&handle, BATCHED_SM_COPY_PTX)?;
         let kernel = library.kernel(KERNEL_NAME)?;
@@ -292,7 +285,6 @@ impl SmCopier {
             kernel,
             target_ctas,
             host_ring,
-            _device_ring: device_ring,
             head: 0,
             held: VecDeque::new(),
         })
@@ -376,8 +368,7 @@ impl SmCopier {
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] when `stream` belongs to another device or is the legacy NULL
-    /// stream, [`Error::Capturing`] on a capturing stream (use [`Self::record_descriptors`] inside
-    /// a capture), or any driver error.
+    /// stream, [`Error::Capturing`] on a capturing stream, or any driver error.
     pub fn submit_ordered(
         &mut self,
         batch: &SmCopyBatch,
@@ -476,9 +467,19 @@ impl SmCopier {
             // PDL overlap can occur.
             unsafe { self.kernel.launch_ex(stream, &config, &mut params) }?;
 
-            let staging_done = staging_issued.record()?;
-            self.held
-                .push_back((start, start + desc_bytes, staging_done));
+            match staging_issued.record() {
+                Ok(staging_done) => {
+                    self.held
+                        .push_back((start, start + desc_bytes, staging_done));
+                }
+                Err(error) => {
+                    // The kernel launch already succeeded and may still be reading `[start,
+                    // start + desc_bytes)` from `host_ring`. Synchronize `stream` before
+                    // returning so later ring writes cannot overwrite live descriptors.
+                    let _ = stream.synchronize();
+                    return Err(error);
+                }
+            }
             remaining_descs -= chunk_len;
         }
 
@@ -491,59 +492,6 @@ impl SmCopier {
     /// Convenience wrapper over [`Self::submit_ordered`] with no explicit cross-stream events.
     pub fn submit(&mut self, batch: &SmCopyBatch, stream: &Stream) -> Result<Event<Recording>> {
         self.submit_ordered(batch, stream, None, None)
-    }
-
-    /// Launches `batched_sm_copy` directly over a pre-populated device descriptor buffer on
-    /// `stream` (eager or capturing, enabling 100% static CUDA graph capture).
-    ///
-    /// # Safety
-    ///
-    /// Every `(dst, src, bytes)` entry in `descriptors[0..count]` must point to valid non-overlapping
-    /// device memory that remains mapped for every execution (including every graph replay) of
-    /// `stream`, and `descriptors` itself must remain alive for the same lifetime.
-    pub unsafe fn launch_descriptors(
-        &self,
-        descriptors: &Lease,
-        count: u32,
-        stream: &Stream,
-    ) -> Result<()> {
-        if count == 0 {
-            return Ok(());
-        }
-        if stream.device() != self.device {
-            return Err(Error::invalid(format!(
-                "SM copier belongs to {} but stream belongs to {}",
-                self.device,
-                stream.device()
-            )));
-        }
-        if descriptors.memory() != Memory::Device {
-            return Err(Error::invalid(
-                "batched SM copy descriptors must reside in device memory",
-            ));
-        }
-        let needed = u64::from(count)
-            .checked_mul(std::mem::size_of::<SmCopyDesc>() as u64)
-            .ok_or_else(|| Error::invalid("SM copy descriptor byte size overflows u64"))?;
-        if descriptors.bytes() < needed || !descriptors.address().is_multiple_of(8) {
-            return Err(Error::invalid(format!(
-                "SM copy descriptor buffer of {} bytes at {:#x} cannot hold {count} aligned \
-                 descriptors ({needed} bytes)",
-                descriptors.bytes(),
-                descriptors.address()
-            )));
-        }
-
-        let (config, mut blocks_per_desc) = sm_copy_launch_config(count, self.target_ctas)?;
-        let mut descs_ptr = descriptors.address();
-        let mut n = count;
-        let mut params: [*mut c_void; 3] = [
-            std::ptr::from_mut(&mut descs_ptr).cast(),
-            std::ptr::from_mut(&mut n).cast(),
-            std::ptr::from_mut(&mut blocks_per_desc).cast(),
-        ];
-        // SAFETY: forwarded from caller; `config.pdl` is unconditionally false.
-        unsafe { self.kernel.launch_ex(stream, &config, &mut params) }
     }
 }
 

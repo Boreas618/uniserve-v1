@@ -82,14 +82,13 @@ pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, Pi
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
     CopyBatch, CopyRecorder, DEFAULT_SM_COPY_RING_BYTES, Pitched, PitchedBatch, SmCopier,
-    SmCopyBatch, SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u8, fill_rows_u32,
-    fill_u8, fill_u32,
+    SmCopyBatch, SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u32, fill_u8, fill_u32,
 };
 pub use memory::lease::{
     Access, Completed, Drained, Event, EventState, Keeper, Lease, Lender, Memory, Pending,
     ReadOnly, ReadWrite, Recording, WeakLease,
 };
-pub use memory::pool::{Budget, PoolKind, VirtualPool};
+pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{
     DualMapping, GuardPage, HandleType, PhysicalAllocation, Protection, ReleasedSegments,

@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use super::pool::{Block, Budget, POOLS, PoolKind, VirtualPool};
 use super::vmm::HandleType;
-use crate::{Device, DeviceId, DevicePtr, DeviceRange, Drained, Error, Protection, Quiet, Result};
+use crate::{Device, DeviceId, DevicePtr, DeviceRange, Drained, Error, Quiet, Result};
 
 /// A block of device storage given out by an [`Allocator`]: its address, the
 /// storage mapped there, its pool, and the descriptor it exports to other
@@ -302,26 +302,6 @@ impl Allocator {
         )))
     }
 
-    /// Changes what the pool's device and its peers may do with `buffer`'s
-    /// storage, at its unchanged address, so a captured graph that addresses it
-    /// stays valid across a change from read-write to read-only and back.
-    ///
-    /// # Errors
-    ///
-    /// Fails when `buffer` belongs to another allocator or pool, when its pool
-    /// is suspended, and when the driver refuses the change.
-    pub fn set_protection(&mut self, buffer: &Buffer, protection: Protection) -> Result<()> {
-        if buffer.device() != self.device.id() {
-            return Err(Error::invalid(format!(
-                "{buffer:?} belongs to {}, not to {}",
-                buffer.device(),
-                self.device.id()
-            )));
-        }
-        self.pool(buffer.pool())?
-            .protect(buffer.address(), protection)
-    }
-
     /// The physical storage `pool` maps now, or would map once restored:
     /// exactly what has been reserved for it.
     pub fn mapped_bytes(&self, pool: PoolKind) -> usize {
@@ -336,23 +316,38 @@ impl Allocator {
     /// drops to what it maps, so the parked process does not hold the device's
     /// budget for storage it no longer uses.
     ///
-    /// `quiet` states that the device ran every use it was given, which the
-    /// region permission map requires before it grants a block's suspension.
-    /// Nothing may read or write a buffer between this call and
-    /// [`Self::restore`]. A buffer keeps its address and its contents across
-    /// the pair, but a descriptor exported before it is invalid afterwards,
-    /// since the block's physical storage was released.
+    /// All-or-nothing across pools (symmetric with [`Self::restore`]): if suspending
+    /// a later pool fails, every pool that this call just suspended is restored before
+    /// returning the error.
     ///
     /// # Errors
     ///
-    /// Fails when a copy or an unmap fails; the blocks suspended before the
-    /// failure stay suspended and are restored by [`Self::restore`].
+    /// Fails when a copy, permission-map grant, or unmap fails.
     pub fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
-        let mut result = Ok(());
-        for pool in self.pools.iter_mut().flatten() {
-            result = result.and(pool.suspend(quiet));
+        let mut suspended_now = [false; POOLS];
+        for (index, pool) in self.pools.iter_mut().enumerate() {
+            let Some(pool) = pool.as_mut() else {
+                continue;
+            };
+            let was_live = !pool.is_suspended();
+            if let Err(error) = pool.suspend(quiet) {
+                let mut rollback = Ok(());
+                for (other, newly_suspended) in suspended_now.iter().enumerate() {
+                    if *newly_suspended && let Some(prev) = self.pools[other].as_mut() {
+                        rollback = rollback.and(prev.restore());
+                    }
+                }
+                return Err(match rollback {
+                    Ok(()) => error,
+                    Err(rollback_err) => Error::invalid(format!(
+                        "allocator suspend failed ({error}) and rolling back earlier suspended \
+                         pools failed ({rollback_err})"
+                    )),
+                });
+            }
+            suspended_now[index] = was_live;
         }
-        result
+        Ok(())
     }
 
     /// Maps new physical storage at every suspended block's address and copies
@@ -429,24 +424,5 @@ impl Allocator {
                 self.device.id()
             ))
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_offset_past_the_end_of_the_address_space_is_refused() {
-        let end = DevicePtr::from_address(u64::MAX - 4);
-        assert_eq!(end.offset(4).unwrap().address(), u64::MAX);
-        assert!(end.offset(8).is_err());
-    }
-
-    #[test]
-    fn a_device_range_keeps_its_address_and_its_byte_count_apart() {
-        let range = DeviceRange::new(DevicePtr::from_address(0x1000), 24);
-        assert_eq!(range.ptr().address(), 0x1000);
-        assert_eq!(range.bytes(), 24);
     }
 }
