@@ -1148,18 +1148,6 @@ impl BufferPool {
         self.number_memory(memory, reserved)
     }
 
-    /// Opens a synthetic session directly for small-configuration verification setup.
-    pub fn open_for_verification(
-        &mut self,
-        client: ClientId,
-        epoch: u64,
-        trial: bool,
-        classes: (Vec<crate::storage::Class>, u8),
-        groups: Vec<(GroupId, super::Group)>,
-    ) {
-        self.open(client, epoch, trial, classes, groups);
-    }
-
     /// Runs `settle` directly (used by forged-transition verification).
     pub fn settle_for_verification(&mut self) {
         self.settle();

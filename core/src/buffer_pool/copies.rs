@@ -303,38 +303,6 @@ impl BufferPool {
                 0 <= i <= copies@.len(),
             decreases copies@.len() - i,
         {
-            let mut r: usize = 0;
-            while r < copies[i].reads.len()
-                invariant
-                    self.inv(),
-                    self.ghost_held@ == old(self).ghost_held@,
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
-                    super::keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    self.groups == old(self).groups,
-                    self.owners == old(self).owners,
-                    self.cache == old(self).cache,
-                    self.copies == old(self).copies,
-                    self.sessions == old(self).sessions,
-                    self.imports == old(self).imports,
-                    self.imported_sources == old(self).imported_sources,
-                    self.blocks@.len() == old(self).blocks@.len(),
-                    forall|b: int| 0 <= b < self.blocks@.len() ==> {
-                        &&& self.blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                        &&& (old(self).blocks@[b].is_some() ==> {
-                            &&& self.blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                            &&& self.blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                            &&& self.blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
-                        })
-                    },
-                    i < copies@.len(),
-                    0 <= r <= copies@[i as int].reads@.len(),
-                decreases copies@[i as int].reads@.len() - r,
-            {
-                r = r + 1;
-            }
             if self.live(client, &copies[i]) {
                 self.own_block(copies[i].write);
             }
@@ -836,6 +804,7 @@ impl BufferPool {
             return Err(Cause::Key);
         }
         let from = self.block_stated(source);
+        let asked_from = crate::collections::copy_vec(&from);
         let mut stated_keys: Vec<Key> = Vec::new();
         stated_keys.push(key);
         let completion = Completion::Copy {
@@ -850,7 +819,7 @@ impl BufferPool {
         // The clone is a new page set of the class, each page copying the cached block's page at
         // its index: the copy is stated once its group's allocator placed it.
         let mut asked: Vec<Option<Vec<Page>>> = Vec::new();
-        asked.push(Some(self.block_stated(source)));
+        asked.push(Some(asked_from));
         let (blocks, effects) = match self.alloc_pages(
             queue,
             id,
@@ -861,10 +830,6 @@ impl BufferPool {
             Some(asked) => asked,
             None => return Err(Cause::Class),
         };
-        if blocks.len() == 0 {
-            self.apply(effects);
-            return Err(Cause::Size);
-        }
         let write = blocks[0];
         let target = Target::Owner {
             owner,
@@ -1194,7 +1159,6 @@ impl BufferPool {
         }
 
         let mut sources: Vec<(Key, BlockId, Option<BlockId>)> = Vec::new();
-        let mut skip: Vec<BlockId> = Vec::new();
         let mut encoded: Option<(Encoding, Option<Encoding>)> = None;
         let mut ki: usize = 0;
         while ki < keys.len()
@@ -1388,10 +1352,6 @@ impl BufferPool {
                 None => {
                     encoded = Some((written, converted));
                 }
-            }
-            skip.push(host_id);
-            if let Some(fill_id) = fills {
-                skip.push(fill_id);
             }
             sources.push((key, host_id, fills));
             ki = ki + 1;
@@ -2407,15 +2367,18 @@ impl BufferPool {
 
         // One request stores blocks of one class, host region and size.
         let mut filtered: Vec<(Key, BlockId, Option<BlockId>, Memories)> = Vec::new();
-        let mut skip: Vec<BlockId> = Vec::new();
         let mut new_count: u32 = 0;
         let mut fi: usize = 0;
         let ghost mut filtered_src: Seq<int> = Seq::empty();
+        let ghost f_is_new: spec_fn((Key, BlockId, Option<BlockId>, Memories)) -> nat =
+            |x: (Key, BlockId, Option<BlockId>, Memories)| if x.2.is_none() { 1nat } else { 0nat };
         while fi < sources.len()
             invariant
                 self.sessions == old(self).sessions,
                 self.imports == old(self).imports,
                 0 <= fi <= sources@.len(),
+                f_is_new == (|x: (Key, BlockId, Option<BlockId>, Memories)| if x.2.is_none() { 1nat } else { 0nat }),
+                new_count as nat == seq_sum(filtered@, f_is_new),
                 filtered_src.len() == filtered@.len(),
                 forall|s: int| 0 <= s < sources@.len() ==> {
                     &&& ((#[trigger] sources@[s]).1 as int) < old(self).blocks@.len()
@@ -2442,14 +2405,18 @@ impl BufferPool {
         {
             let (key, dev_id, other_reg, units, fill_host, write_parts, of_class) = sources[fi];
             if other_reg == region && units == size && of_class == class {
-                skip.push(dev_id);
-                if let Some(hid) = fill_host {
-                    skip.push(hid);
-                } else {
-                    new_count = sat_add_u32(new_count, 1);
+                if fill_host.is_none() {
+                    if new_count == u32::MAX {
+                        break;
+                    }
+                    new_count = new_count + 1;
                 }
-                filtered.push((key, dev_id, fill_host, write_parts));
+                let ghost pre_f = filtered@;
+                let item = (key, dev_id, fill_host, write_parts);
+                filtered.push(item);
                 proof {
+                    assert(f_is_new(item) == (if fill_host.is_none() { 1nat } else { 0nat }));
+                    lemma_seq_sum_push(pre_f, item, f_is_new);
                     filtered_src = filtered_src.push(fi as int);
                 }
             }
@@ -2523,6 +2490,9 @@ impl BufferPool {
                     ==> self.blocks@[b].is_some(),
                 0 <= idx <= filtered@.len(),
                 copies@.len() == idx,
+                f_is_new == (|x: (Key, BlockId, Option<BlockId>, Memories)| if x.2.is_none() { 1nat } else { 0nat }),
+                blocks@.len() == seq_sum(filtered@, f_is_new),
+                bi as nat == seq_sum(filtered@.subrange(0, idx as int), f_is_new),
                 0 <= bi <= blocks@.len(),
                 filtered_src.len() == filtered@.len(),
                 forall|s: int| 0 <= s < sources@.len() ==> {
@@ -2585,8 +2555,16 @@ impl BufferPool {
                     (hid, true)
                 }
                 None => {
-                    if bi >= blocks.len() {
-                        break;
+                    proof {
+                        let pre_sub = filtered@.subrange(0, idx as int);
+                        let suf = filtered@.subrange(idx as int, filtered@.len() as int);
+                        assert(filtered@ =~= pre_sub + suf);
+                        lemma_seq_sum_concat(pre_sub, suf, f_is_new);
+                        crate::collections::lemma_seq_sum_at(suf, 0, f_is_new);
+                        assert(suf[0] == filtered@[idx as int]);
+                        assert(suf[0].2.is_none());
+                        assert(f_is_new(suf[0]) == 1nat);
+                        assert(bi < blocks@.len());
                     }
                     let bid = blocks[bi];
                     bi = bi + 1;
@@ -2632,6 +2610,10 @@ impl BufferPool {
             let ghost pushed_cp = cp;
             copies.push(cp);
             proof {
+                assert(filtered@.subrange(0, idx as int).push(filtered@[idx as int])
+                    =~= filtered@.subrange(0, idx + 1));
+                assert(f_is_new(filtered@[idx as int]) == (if fill_host.is_none() { 1nat } else { 0nat }));
+                lemma_seq_sum_push(filtered@.subrange(0, idx as int), filtered@[idx as int], f_is_new);
                 assert(pushed_cp.reads@ =~= Seq::empty().push(dev_id));
                 if fill_host.is_none() {
                     assert(blocks@.subrange(0, pre_bi as int).push(write_id)
@@ -2667,117 +2649,9 @@ impl BufferPool {
             }
             idx = idx + 1;
         }
-        while bi < blocks.len()
-            invariant
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.inv(),
-                self.ghost_commit@ == old(self).ghost_commit@,
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.copies == old(self).copies,
-                0 <= bi <= blocks@.len(),
-                forall|bid: BlockId| #[trigger] held_at(old(self).ghost_priv@, bid) <= held_at(old(self).ghost_held@, bid),
-                forall|bid: BlockId| #[trigger] held_at(old(self).ghost_commit@, bid) <= held_at(old(self).ghost_held@, bid),
-                forall|bid: BlockId| #[trigger] held_at(after_obt, bid)
-                    == held_at(old(self).ghost_held@, bid) + bid_seq_count(blocks@, bid),
-                forall|bid: BlockId| #[trigger] held_at(after_obt_gp, bid)
-                    == held_at(old(self).ghost_priv@, bid) + bid_seq_count(blocks@, bid),
-                forall|bid: BlockId| #[trigger] held_at(self.ghost_held@, bid)
-                    + bid_seq_count(blocks@.subrange(0, bi as int), bid)
-                    == held_at(after_obt, bid) + copy_list_refs(copies@, bid),
-                forall|bid: BlockId| #[trigger] held_at(self.ghost_priv@, bid)
-                    + bid_seq_count(blocks@.subrange(0, bi as int), bid)
-                    == held_at(after_obt_gp, bid) + copy_list_priv_write_refs(copies@, bid),
-                forall|c: int|
-                    #![trigger copies@[c]]
-                    0 <= c < copies@.len() && copies@[c].fill ==>
-                        seq_sum(self.cache.vals_spec(), f_entry_host_refs(copies@[c].write)) == 1,
-                forall|c: int|
-                    #![trigger copies@[c]]
-                    0 <= c < copies@.len() ==> copies@[c].reads@.len() == 1
-                        && seq_sum(self.cache.vals_spec(), f_entry_device_refs(copies@[c].reads@[0])) == 1,
-                forall|c: int| 0 <= c < copies@.len() ==> (#[trigger] copies@[c]).deadline.is_none(),
-            decreases blocks@.len() - bi,
-        {
-            proof {
-                let bb = blocks@[bi as int];
-                assert(blocks@ =~= blocks@.subrange(0, bi as int) + blocks@.subrange(bi as int, blocks@.len() as int));
-                lemma_seq_sum_concat(
-                    blocks@.subrange(0, bi as int),
-                    blocks@.subrange(bi as int, blocks@.len() as int),
-                    f_bid_count(bb),
-                );
-                lemma_bid_seq_count_suffix_step(blocks@, bi as int);
-                assert(held_at(self.ghost_held@, bb) >= 1);
-                assert(held_at(self.ghost_priv@, bb) >= 1);
-                let pre_gp = self.ghost_priv@;
-                self.ghost_priv = Ghost(held_dec(pre_gp, bb, 1));
-                lemma_roles_ok_drop_ghost_priv(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    pre_gp,
-                    self.ghost_commit@,
-                    bb,
-                );
-                lemma_seq_sum_le(copies@, f_copy_priv_write_refs(bb), f_copy_refs(bb));
-                assert(held_at(self.ghost_priv@, bb) < held_at(self.ghost_held@, bb));
-                assert(held_at(self.ghost_commit@, bb) < held_at(self.ghost_held@, bb));
-            }
-            self.reclaim(blocks[bi]);
-            proof {
-                assert(blocks@.subrange(0, bi + 1).drop_last() =~= blocks@.subrange(0, bi as int));
-                assert(blocks@.subrange(0, bi + 1).last() == blocks@[bi as int]);
-                assert forall|bid: BlockId| #[trigger] held_at(self.ghost_held@, bid)
-                    + bid_seq_count(blocks@.subrange(0, bi + 1), bid)
-                    == held_at(after_obt, bid) + copy_list_refs(copies@, bid)
-                    && held_at(self.ghost_priv@, bid)
-                        + bid_seq_count(blocks@.subrange(0, bi + 1), bid)
-                        == held_at(after_obt_gp, bid) + copy_list_priv_write_refs(copies@, bid)
-                by {
-                    lemma_seq_sum_push(blocks@.subrange(0, bi as int), blocks@[bi as int], f_bid_count(bid));
-                };
-                assert forall|c: int|
-                    #![trigger copies@[c]]
-                    0 <= c < copies@.len() && copies@[c].fill implies
-                        seq_sum(self.cache.vals_spec(), f_entry_host_refs(copies@[c].write)) == 1
-                by {
-                    lemma_seq_sum_at(copies@, c, f_copy_refs(copies@[c].write));
-                    assert(blocks@ =~= blocks@.subrange(0, bi + 1) + blocks@.subrange(bi + 1, blocks@.len() as int));
-                    lemma_seq_sum_concat(
-                        blocks@.subrange(0, bi + 1),
-                        blocks@.subrange(bi + 1, blocks@.len() as int),
-                        f_bid_count(copies@[c].write),
-                    );
-                    assert(held_at(self.ghost_held@, copies@[c].write) >= 1);
-                };
-                // Each copy holds the block it reads, so the reclaim leaves its cache entry.
-                assert forall|c: int|
-                    #![trigger copies@[c]]
-                    0 <= c < copies@.len() implies copies@[c].reads@.len() == 1
-                        && seq_sum(self.cache.vals_spec(), f_entry_device_refs(copies@[c].reads@[0])) == 1
-                by {
-                    let r = copies@[c].reads@[0];
-                    lemma_seq_sum_at(copies@[c].reads@, 0, f_bid_count(r));
-                    lemma_seq_sum_at(copies@, c, f_copy_refs(r));
-                    assert(blocks@ =~= blocks@.subrange(0, bi + 1) + blocks@.subrange(bi + 1, blocks@.len() as int));
-                    lemma_seq_sum_concat(
-                        blocks@.subrange(0, bi + 1),
-                        blocks@.subrange(bi + 1, blocks@.len() as int),
-                        f_bid_count(r),
-                    );
-                    assert(held_at(self.ghost_held@, r) >= 1);
-                };
-            }
-            bi = bi + 1;
-        }
         proof {
+            assert(filtered@.subrange(0, filtered@.len() as int) =~= filtered@);
+            assert(bi == blocks@.len());
             assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
             assert forall|b: BlockId|
                 (held_at(self.ghost_priv@, b) - copy_list_priv_write_refs(copies@, b)) + copy_list_refs(copies@, b)

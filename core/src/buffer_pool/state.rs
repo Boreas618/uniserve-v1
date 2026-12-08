@@ -5139,7 +5139,7 @@ impl BufferPool {
             zb = zb + 1;
         }
 
-        let mut words: Vec<(u32, u32, u32)> = Vec::with_capacity(n_regions);
+        let mut words: Vec<u32> = Vec::with_capacity(n_regions);
         let mut wr: usize = 0;
         while wr < n_regions
             invariant
@@ -5149,7 +5149,7 @@ impl BufferPool {
                 words@.len() == wr,
             decreases n_regions - wr,
         {
-            words.push((self.regions[wr].free_scanned(), 0, 0));
+            words.push(self.regions[wr].free_scanned());
             wr = wr + 1;
         }
 
@@ -5622,7 +5622,7 @@ impl BufferPool {
     fn check_counts(
         &self,
         blocks: &[(BlockId, BlockState, u32)],
-        words: &[(u32, u32, u32)],
+        words: &[u32],
     ) -> Result<(), String>
         requires
             self.inv(),
@@ -5661,7 +5661,7 @@ impl BufferPool {
             decreases self.regions@.len() - rid,
         {
             let region = &self.regions[rid];
-            let (free, _, _) = words[rid];
+            let free = words[rid];
             if region.free_units() != free {
                 let mut msg = "region ".to_owned();
                 push_u64(&mut msg, rid as u64);

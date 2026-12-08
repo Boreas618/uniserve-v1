@@ -18,9 +18,9 @@ use super::region::Region;
 #[cfg(verus_keep_ghost)]
 use super::region::{lemma_full_outside_covers_span, runs_wf};
 use super::util::{
-    checked_add_u32, clone_class, clone_segments, contains_u8, div_ceil_u64, insert_range,
-    medium_eq, memory_desc_eq, push_u64, remove_range, sat_add_u32, sat_sub_u32, sat_sub_usize,
-    segment_eq, sort_task_keys, str_eq, versions_agree,
+    checked_add_u32, clone_class, contains_u8, div_ceil_u64, insert_range, medium_eq,
+    memory_desc_eq, push_u64, remove_range, sat_add_u32, sat_sub_u32, sat_sub_usize, segment_eq,
+    sort_task_keys, str_eq, versions_agree,
 };
 use super::{
     BlockId, BufferPool, Class, ClientId, Group, LEDGER_MUTABLE, LEDGER_SHARED,
@@ -1558,7 +1558,7 @@ impl BufferPool {
     {
         match self.numbering(region) {
             Some((space, _, _)) if (space as usize) < self.segments.len() => {
-                clone_segments(&self.segments[space as usize])
+                crate::collections::copy_vec(&self.segments[space as usize])
             }
             _ => Vec::new(),
         }
@@ -1878,6 +1878,16 @@ impl BufferPool {
                     };
                 }
             }
+        }
+        let ghost pre_sync = self.regions@;
+        super::sync_immutable_partners(&mut self.regions, &self.groups);
+        proof {
+            super::lemma_regions_partner_only_preserves(
+                pre_sync,
+                self.regions@,
+                self.blocks@,
+                self.groups.vals_spec(),
+            );
         }
         id
     }
@@ -3915,21 +3925,41 @@ impl BufferPool {
             ci = ci + 1;
         }
 
-        let mut ids: Vec<u8> = Vec::new();
+        let mut ids: Vec<u8> = Vec::with_capacity(open.groups.len());
         let mut gi: usize = 0;
         while gi < open.groups.len()
             invariant
                 0 <= gi <= open.groups@.len(),
             decreases open.groups@.len() - gi,
         {
-            let group = &open.groups[gi];
-            if contains_u8(ids.as_slice(), group.id.0) {
-                let mut msg = "group ".to_owned();
-                push_u64(&mut msg, group.id.0 as u64);
-                msg.push_str(" is stated twice");
-                return Err(msg);
+            ids.push(open.groups[gi].id.0);
+            gi = gi + 1;
+        }
+        if !crate::collections::items_unique(&ids) {
+            let mut seen_ids: Vec<u8> = Vec::with_capacity(ids.len());
+            let mut dj: usize = 0;
+            while dj < ids.len()
+                invariant
+                    0 <= dj <= ids@.len(),
+                decreases ids@.len() - dj,
+            {
+                if contains_u8(seen_ids.as_slice(), ids[dj]) {
+                    let mut msg = "group ".to_owned();
+                    push_u64(&mut msg, ids[dj] as u64);
+                    msg.push_str(" is stated twice");
+                    return Err(msg);
+                }
+                seen_ids.push(ids[dj]);
+                dj = dj + 1;
             }
-            ids.push(group.id.0);
+        }
+        gi = 0;
+        while gi < open.groups.len()
+            invariant
+                0 <= gi <= open.groups@.len(),
+            decreases open.groups@.len() - gi,
+        {
+            let group = &open.groups[gi];
             if group.id.0 >= GROUPS {
                 let mut msg = "group ".to_owned();
                 push_u64(&mut msg, group.id.0 as u64);
