@@ -135,6 +135,10 @@ struct HostAuthority {
     group: GroupId,
     /// Mapped region numbers -> one rank's part bytes per unit.
     regions: BTreeMap<u8, u64>,
+    /// Region numbers that back a hardware read-only `ImmutableArena` (`kv_ro`) in dual-arena
+    /// mode. Any page residing in or moved into one of these regions is permanently read-only
+    /// (`writable = false`, `reset = false`) for every slot that references it.
+    immutable_regions: BTreeSet<u8>,
     /// Per host region number, the rank's host part bit in `Completion::Copy::parts`.
     parts: HashMap<u8, Option<u32>>,
     /// Pages per block of each class (0 for unit-based classes).
@@ -162,6 +166,7 @@ impl Default for HostAuthority {
         Self {
             group: GroupId(0),
             regions: BTreeMap::new(),
+            immutable_regions: BTreeSet::new(),
             parts: HashMap::new(),
             shapes: Vec::new(),
             slots: HashMap::new(),
@@ -470,6 +475,14 @@ impl<B: PageTableStorage> PageTable<B> {
         self
     }
 
+    /// Declares which mapped region numbers are hardware read-only `ImmutableArena` (`kv_ro`)
+    /// regions in dual-arena mode so [`Self::map`] and [`Self::moved`] preserve the read-only
+    /// invariant across multi-slot imports and `kv_rw -> kv_ro` publication moves.
+    pub(crate) fn with_immutable_regions(mut self, regions: &[u8]) -> Self {
+        self.host.immutable_regions = regions.iter().copied().collect();
+        self
+    }
+
     /// Registers dynamically attached temporary switch-time host regions and their per-rank copy
     /// part bits so [`Self::map`] admits both device->host `Store` and host->device `Load` copies
     /// over those regions.
@@ -618,11 +631,15 @@ impl<B: PageTableStorage> PageTable<B> {
 
     /// Records whether `moved` was carried out (`ok`): repoints every entry, queued copy, pending
     /// destination, and `carried` translation when `ok`, marking repointed entries dirty without
-    /// altering their reset/imported state.
+    /// altering their reset/imported state — except when `moved.to` resides in a hardware
+    /// read-only `ImmutableArena` (`kv_ro`), in which case every repointed entry becomes read-only
+    /// (`writable = false`, `reset = false`) so multi-slot imports sharing a block published via
+    /// `kv_rw -> kv_ro` never emit a writable entry targeting `ImmutableArena`.
     pub(crate) fn moved(&mut self, moved: &PageMove, ok: bool) {
         if !ok {
             return;
         }
+        let published_ro = self.is_immutable_page(&moved.to);
 
         for to in self.host.carried.values_mut() {
             if *to == moved.page {
@@ -645,8 +662,17 @@ impl<B: PageTableStorage> PageTable<B> {
             }
         }
         for (_, _, entries) in self.host.destinations.values_mut() {
-            for (_, _, pages, _) in entries {
-                pages.iter_mut().for_each(repoint);
+            for (_, _, pages, writable) in entries {
+                let mut repointed = false;
+                for page in pages.iter_mut() {
+                    if *page == moved.page {
+                        *page = moved.to;
+                        repointed = true;
+                    }
+                }
+                if repointed && published_ro {
+                    *writable = false;
+                }
             }
         }
 
@@ -660,8 +686,14 @@ impl<B: PageTableStorage> PageTable<B> {
 
         for key in &positions {
             if let Some(entry) = self.host.entries.get_mut(key) {
+                let mut repointed = false;
                 for page in entry.pages.iter_mut().filter(|page| **page == moved.page) {
                     *page = moved.to;
+                    repointed = true;
+                }
+                if repointed && published_ro {
+                    entry.writable = false;
+                    entry.reset = false;
                 }
                 self.host.dirty.insert(*key);
             }
@@ -827,7 +859,11 @@ impl<B: PageTableStorage> PageTable<B> {
                     rest = after;
                     let reached = self.reached(block)?;
                     if !reached.is_empty() {
-                        entries.push((class, position, reached, true));
+                        // Pages already residing in (or carried into) a hardware read-only
+                        // `ImmutableArena` (`kv_ro`) enter read-only; uncommitted private blocks
+                        // in `MutableArena` (`kv_rw`) remain writable.
+                        let writable = !reached.iter().any(|page| self.is_immutable_page(page));
+                        entries.push((class, position, reached, writable));
                     }
                 }
 
@@ -1087,6 +1123,10 @@ impl<B: PageTableStorage> PageTable<B> {
 
     fn reaches(&self, page: &Page) -> bool {
         region(page).is_some_and(|region| self.host.regions.contains_key(&region))
+    }
+
+    fn is_immutable_page(&self, page: &Page) -> bool {
+        region(page).is_some_and(|region| self.host.immutable_regions.contains(&region))
     }
 
     fn reached(&self, block: &[Page]) -> Result<Vec<Page>> {

@@ -1627,3 +1627,189 @@ fn table_ring_bounded_history_catches_up_lagged_slot_on_gpu() {
     .unwrap();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
+    const ARENA_RW: u8 = 0;
+    const ARENA_RO: u8 = 2;
+
+    let mut tables = PageTable::new(GROUP, &[(ARENA_RW, 2 << 20), (ARENA_RO, 2 << 20)], &[1])
+        .with_immutable_regions(&[ARENA_RO]);
+
+    attach(&mut tables, 1, 1);
+    attach(&mut tables, 2, 2);
+
+    let shared_rw = arena_page(ARENA_RW, 4096, 4096);
+    let private_rw = arena_page(ARENA_RW, 8192, 4096);
+    let import_req = |owner: u64, count: u32| Request::Import {
+        owner: OwnerId(owner),
+        tables: vec![(KV, 0, count)],
+        lender: ::storage::runtime::Lender {
+            endpoint: None,
+            session: 99,
+            owner: OwnerId(owner),
+        },
+        push: false,
+        transport: ::storage::runtime::TransportCode(0),
+        trace: 0,
+    };
+
+    // Both precopy owners mount the same deduplicated `imported_sources` block at pos 0 in
+    // `ARENA_RW`, while slot 1 also holds an uncommitted private tail block at pos 1.
+    tables
+        .map(
+            1,
+            RequestId(1),
+            Some(&import_req(1, 2)),
+            &Completion::Imported {
+                pages: vec![shared_rw, private_rw],
+            },
+        )
+        .unwrap();
+    tables
+        .map(
+            2,
+            RequestId(2),
+            Some(&import_req(2, 1)),
+            &Completion::Imported {
+                pages: vec![shared_rw],
+            },
+        )
+        .unwrap();
+    assert!(tables.writable(1, KV, 0));
+    assert!(tables.writable(1, KV, 1));
+    assert!(tables.writable(2, KV, 0));
+
+    // Publication moves the shared block from `ARENA_RW` into hardware read-only `ARENA_RO`
+    // (as triggered by `prefix_seed`'s unstamped `Commit` -> `publish_block_if_dual`).
+    let ro_page = arena_page(ARENA_RO, 0, 4096);
+    tables
+        .map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Move {
+                id: 7,
+                page: shared_rw,
+                to: Location::Page(ro_page),
+                after: vec![],
+            },
+        )
+        .unwrap();
+    let moves = tables.start_moves(u64::MAX);
+    assert_eq!(moves.len(), 1);
+    tables.moved(&moves[0], true);
+
+    for slot in [1, 2] {
+        assert_eq!(tables.pages(slot, KV, 0), [ro_page]);
+        assert!(
+            !tables.writable(slot, KV, 0),
+            "slot {slot} pos 0 moved to ImmutableArena must become read-only"
+        );
+    }
+    // Private uncommitted tail block in `ARENA_RW` stays writable.
+    assert_eq!(tables.pages(1, KV, 1), [private_rw]);
+    assert!(tables.writable(1, KV, 1));
+
+    let updates = written(&mut tables);
+    for slot in [1, 2] {
+        let entry = updates
+            .iter()
+            .find(|u| u.slot == slot && u.class == KV && u.position == 0)
+            .expect("moved slot entry must be dirty");
+        assert_eq!(entry.pages, vec![ro_page]);
+        assert!(!entry.writable && !entry.reset);
+    }
+    let tail = updates
+        .iter()
+        .find(|u| u.slot == 1 && u.class == KV && u.position == 1)
+        .expect("private tail entry must be dirty");
+    assert!(tail.writable);
+}
+
+#[test]
+fn dual_arena_import_naming_immutable_or_carried_ro_page_enters_read_only() {
+    const ARENA_RW: u8 = 0;
+    const ARENA_RO: u8 = 2;
+
+    let mut tables = PageTable::new(GROUP, &[(ARENA_RW, 2 << 20), (ARENA_RO, 2 << 20)], &[1])
+        .with_immutable_regions(&[ARENA_RO]);
+
+    attach(&mut tables, 1, 1);
+    attach(&mut tables, 2, 2);
+
+    let old_rw = arena_page(ARENA_RW, 4096, 4096);
+    let ro_direct = arena_page(ARENA_RO, 0, 4096);
+    let ro_carried = arena_page(ARENA_RO, 4096, 4096);
+    let tail_rw = arena_page(ARENA_RW, 8192, 4096);
+
+    // Carry a move `old_rw -> ro_carried` so `self.host.carried` translates stale `old_rw`
+    // completions arriving before `Freed`.
+    tables
+        .map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Move {
+                id: 9,
+                page: old_rw,
+                to: Location::Page(ro_carried),
+                after: vec![],
+            },
+        )
+        .unwrap();
+    let moves = tables.start_moves(u64::MAX);
+    tables.moved(&moves[0], true);
+
+    let import = |owner: u64, count: u32| Request::Import {
+        owner: OwnerId(owner),
+        tables: vec![(KV, 0, count)],
+        lender: ::storage::runtime::Lender {
+            endpoint: None,
+            session: 99,
+            owner: OwnerId(owner),
+        },
+        push: false,
+        transport: ::storage::runtime::TransportCode(0),
+        trace: 0,
+    };
+
+    // Slot 1 receives one direct `ARENA_RO` page (pos 0) and one `ARENA_RW` tail page (pos 1).
+    tables
+        .map(
+            1,
+            RequestId(10),
+            Some(&import(1, 2)),
+            &Completion::Imported {
+                pages: vec![ro_direct, tail_rw],
+            },
+        )
+        .unwrap();
+    assert_eq!(tables.pages(1, KV, 0), [ro_direct]);
+    assert!(!tables.writable(1, KV, 0));
+    assert_eq!(tables.pages(1, KV, 1), [tail_rw]);
+    assert!(tables.writable(1, KV, 1));
+
+    // Slot 2 receives `old_rw` which `carried` redirects to `ro_carried`; it must also enter
+    // read-only.
+    tables
+        .map(
+            2,
+            RequestId(11),
+            Some(&import(2, 1)),
+            &Completion::Imported {
+                pages: vec![old_rw],
+            },
+        )
+        .unwrap();
+    assert_eq!(tables.pages(2, KV, 0), [ro_carried]);
+    assert!(!tables.writable(2, KV, 0));
+
+    let updates = written(&mut tables);
+    assert!(
+        updates
+            .iter()
+            .filter(|u| u.position == 0)
+            .all(|u| !u.writable && !u.reset)
+    );
+}

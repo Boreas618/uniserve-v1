@@ -2764,6 +2764,163 @@ mod tests {
         assert_eq!(res.published, 1);
     }
 
+    /// End-to-end dual-arena `PageTable -> KvStorage::sync_host` regression test covering the
+    /// Stage 3 `precopy + prefix_seed` flow (`WriteProtection::Always`): multi-slot imports moved
+    /// from `MutableArena` into `ImmutableArena` and direct `ImmutableArena` imports synchronize
+    /// read-only without error, while `sync_entries` continues to refuse any forged writable entry
+    /// targeting `ImmutableArena`.
+    #[test]
+    fn dual_arena_sync_host_accepts_imported_blocks_moved_to_immutable_and_direct_ro_imports() {
+        use proto::config::WriteProtection;
+        use storage::runtime::{
+            Completion, GroupId, Lender, Location, OwnerId, Request, RequestId, TransportCode,
+        };
+
+        const ARENA_RW: u8 = 0;
+        const ARENA_RO: u8 = 2;
+
+        let kv_field = |name: &str| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 256],
+        };
+        let kv = ContextLayout::appended_planes(
+            "kv",
+            (0, 0),
+            1,
+            vec![kv_field("keys"), kv_field("values")],
+        );
+        let layout = std::sync::Arc::new(super::CacheLayout::new(&[kv], 64, DType::BF16).unwrap());
+        let unit = super::layout::MAX_ALIGN;
+        let units = 4;
+        let config = super::KvCacheConfig {
+            layout: std::sync::Arc::clone(&layout),
+            units,
+            unit_bytes: unit,
+            slots: 3,
+            width: 4,
+            segments: None,
+            workspace_bytes: 1 << 20,
+            step: StepCounts { pages: 4 },
+            queue_depth: 2,
+            write_protection: WriteProtection::Always,
+        };
+        let mut cache = KvStorage::meta(config).unwrap();
+        cache
+            .set_regions(super::CacheRegions {
+                arena: ARENA_RW,
+                arena_ro: Some(ARENA_RO),
+                host: vec![None],
+            })
+            .unwrap();
+
+        let app = layout.appended().next().unwrap().1;
+        let kv_bytes = app.block_bytes();
+        let kv_align = app.align;
+        let rw_page = Page {
+            arena: u32::from(ARENA_RW),
+            offset: kv_align,
+            bytes: kv_bytes,
+        };
+        let ro_page = Page {
+            arena: u32::from(ARENA_RO),
+            offset: 0,
+            bytes: kv_bytes,
+        };
+
+        let mut host =
+            super::PageTable::new(GroupId(0), &[(ARENA_RW, unit), (ARENA_RO, unit)], &[1])
+                .with_immutable_regions(&[ARENA_RO]);
+
+        for slot in 1..=3 {
+            host.map(
+                slot,
+                RequestId(u64::from(slot)),
+                Some(&Request::Attach {
+                    owner: OwnerId(u64::from(slot)),
+                    group: GroupId(0),
+                }),
+                &Completion::Attached { slot },
+            )
+            .unwrap();
+        }
+
+        let import = |owner: u64| Request::Import {
+            owner: OwnerId(owner),
+            tables: vec![(0, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: 42,
+                owner: OwnerId(owner),
+            },
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        };
+
+        // Slots 1 and 2 import the same deduplicated block in `ARENA_RW`, then a dual-arena
+        // publication move relocates it to `ARENA_RO` (offset 0).
+        for slot in 1..=2 {
+            host.map(
+                slot,
+                RequestId(10 + u64::from(slot)),
+                Some(&import(u64::from(slot))),
+                &Completion::Imported {
+                    pages: vec![rw_page],
+                },
+            )
+            .unwrap();
+        }
+        host.map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Move {
+                id: 1,
+                page: rw_page,
+                to: Location::Page(ro_page),
+                after: vec![],
+            },
+        )
+        .unwrap();
+        let moves = host.start_moves(u64::MAX);
+        host.moved(&moves[0], true);
+
+        // Slot 3 imports directly against `ARENA_RO`.
+        host.map(
+            3,
+            RequestId(13),
+            Some(&import(3)),
+            &Completion::Imported {
+                pages: vec![ro_page],
+            },
+        )
+        .unwrap();
+
+        // Synchronizing the host authority into dual-arena `KvStorage` succeeds cleanly.
+        cache.sync_tables(&host, None).unwrap();
+        host.mark_written();
+
+        // The hardware read-only guard in `sync_entries` remains strictly enforced.
+        let forged = [ro_page];
+        let refused = cache.sync_entries(
+            [PendingEntry {
+                slot: 1,
+                class: 0,
+                position: 0,
+                pages: &forged,
+                reset: false,
+                imported: false,
+                writable: true,
+            }],
+            None,
+        );
+        assert!(
+            refused.is_err(),
+            "hardware read-only guard must still refuse writable entries targeting ImmutableArena"
+        );
+    }
+
     /// Hybrid full-attention + gated-delta layout used by the Layer 3 GPU tests.
     fn hybrid_gpu_layout() -> std::sync::Arc<super::CacheLayout> {
         let kv_field = |name: &str| StateField {
