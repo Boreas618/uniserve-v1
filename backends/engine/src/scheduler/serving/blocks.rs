@@ -713,7 +713,6 @@ impl Scheduler {
             .serving
             .contexts()
             .tier_blocks()
-            .into_iter()
             .map(|(digest, _)| digest)
             .collect();
         let mut evict_tier = Vec::new();

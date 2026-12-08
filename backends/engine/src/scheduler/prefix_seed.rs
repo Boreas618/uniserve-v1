@@ -375,14 +375,12 @@ impl Scheduler {
                 .serving
                 .contexts()
                 .shared_blocks(home)
-                .into_iter()
                 .map(|(k, _)| k)
                 .collect();
             let tier_set: HashSet<hlse_core::key::Key> = self
                 .serving
                 .contexts()
                 .tier_blocks()
-                .into_iter()
                 .map(|(k, _)| k)
                 .collect();
 
@@ -2307,7 +2305,6 @@ mod tests {
             .serving
             .contexts()
             .shared_blocks(0)
-            .into_iter()
             .map(|(k, s)| (k, s.form))
             .collect();
         assert_eq!(learned.len(), 7);
@@ -2755,7 +2752,6 @@ mod tests {
             .serving
             .contexts()
             .shared_blocks(0)
-            .into_iter()
             .map(|(k, s)| (k, s.form))
             .collect();
         assert_eq!(learned.get(&target_snap_k2), Some(&KeyForm::Snapshot));

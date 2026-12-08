@@ -297,14 +297,12 @@ impl Scheduler {
             .serving
             .contexts()
             .tier_blocks()
-            .into_iter()
             .map(|(digest, _)| digest)
             .collect();
         let gone: Vec<(usize, hlse_core::key::Key)> = self
             .serving
             .contexts()
             .shared_blocks(group)
-            .into_iter()
             .filter_map(|(digest, shared)| shared.id.map(|id| (id, digest)))
             .filter(|(_, digest)| {
                 let key = Key(digest.0);
@@ -1186,7 +1184,6 @@ impl Scheduler {
         let contexts = self.serving.contexts();
         let resident: HashSet<hlse_core::key::Key> = contexts
             .shared_blocks(home)
-            .into_iter()
             .filter_map(|(digest, shared)| shared.id.map(|_| digest))
             .collect();
         let mut seen = HashSet::new();
@@ -1692,7 +1689,6 @@ impl Scheduler {
             .serving
             .contexts()
             .tier_blocks()
-            .into_iter()
             .filter(|(_, shared)| {
                 self.contexts.get(shared.ctx).is_some_and(|class| {
                     !self.hosted.contains(class) && !self.switch_hosted.contains(class)
@@ -2116,7 +2112,6 @@ mod tests {
             .serving
             .contexts()
             .tier_blocks()
-            .into_iter()
             .find(|(digest, _)| digest.0 == key_snapshot.0)
             .expect("overwritten host block learned in tier_blocks");
         assert_eq!(
@@ -2390,7 +2385,6 @@ mod tests {
             .serving
             .contexts()
             .shared_blocks(0)
-            .into_iter()
             .filter_map(|(digest, shared)| shared.id.map(|_| Key(digest.0)))
             .collect();
         assert!(

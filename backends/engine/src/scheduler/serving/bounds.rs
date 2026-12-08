@@ -334,11 +334,8 @@ impl Scheduler {
     /// non-yielding bound.
     fn held_hosted_keys_on_arena(&self, arena: u32) -> HashSet<Key> {
         let contexts = self.serving.contexts();
-        let tier: HashSet<hlse_core::key::Key> = contexts
-            .tier_blocks()
-            .into_iter()
-            .map(|(digest, _)| digest)
-            .collect();
+        let tier: HashSet<hlse_core::key::Key> =
+            contexts.tier_blocks().map(|(digest, _)| digest).collect();
         let mut keys = HashSet::new();
         for (group_idx, group) in self.groups.iter().enumerate() {
             for (digest, shared) in contexts.shared_blocks(group_idx) {
@@ -590,11 +587,8 @@ impl Scheduler {
         };
         let tracked = self.bounds[pos].held_at_start.clone();
         let contexts = self.serving.contexts();
-        let tier: HashSet<hlse_core::key::Key> = contexts
-            .tier_blocks()
-            .into_iter()
-            .map(|(digest, _)| digest)
-            .collect();
+        let tier: HashSet<hlse_core::key::Key> =
+            contexts.tier_blocks().map(|(digest, _)| digest).collect();
 
         // Aggregate per-key residency and total holders across all groups so a block pinned by a
         // second group is not treated as unheld.
