@@ -5,6 +5,7 @@ use crate::executor::messages::{
 use crate::executor::peers::{Liveness, accept, register};
 use crate::storage::pool::info::{CacheSegment, SegmentReach};
 use std::thread::JoinHandle;
+use storage::StorageTag;
 
 use testkit::LONG;
 
@@ -391,4 +392,32 @@ fn settle_process_all_propagates_to_remote_peers() {
             [DataOperation::SettleProcess]
         ]
     );
+}
+
+/// Host-part unregistration is only permitted after the worker
+/// explicitly confirms `Status::Success`. Submission failures, worker faults, and cancellations
+/// must all return `Err` so the binding retains `HostPart` mappings instead of triggering
+/// premature `cuMemHostUnregister` while GPU DMA could still be in flight.
+#[test]
+fn verify_host_detach_rejects_failed_cancelled_and_submit_errors() {
+    use crate::worker::completion::Fault;
+
+    let fault: Arc<Fault> = Arc::new(std::io::Error::other("dma fault"));
+    assert!(segments::verify_host_detach::<()>(Ok(Status::Success(()))).is_ok());
+    assert!(segments::verify_host_detach::<()>(Ok(Status::Cancelled)).is_err());
+    assert!(segments::verify_host_detach::<()>(Ok(Status::Failed(fault))).is_err());
+    assert!(segments::verify_host_detach::<()>(Err(Error::State("worker closed"))).is_err());
+}
+
+#[test]
+fn mesh_agree_on_enforces_cross_host_equality() {
+    assert_eq!(
+        mesh::agree_on("test", Some((1, 2)), vec![None, Some((1, 2))]).unwrap(),
+        Some((1, 2))
+    );
+    assert_eq!(
+        mesh::agree_on("test", None, vec![Some(7_u32), Some(7)]).unwrap(),
+        Some(7)
+    );
+    assert!(mesh::agree_on("test", Some(7_u32), vec![Some(8)]).is_err());
 }
