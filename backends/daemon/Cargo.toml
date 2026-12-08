@@ -22,7 +22,6 @@ builder.workspace = true
 futures.workspace = true
 humantime.workspace = true
 libc.workspace = true
-platform.workspace = true
 prost.workspace = true
 proto.workspace = true
 # The kernel's random source draws a deployment's peer secret (`supervision::claims`).

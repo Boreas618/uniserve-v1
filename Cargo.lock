@@ -1017,7 +1017,6 @@ dependencies = [
  "hlse-core",
  "humantime",
  "libc",
- "platform",
  "prost",
  "proto",
  "rustix",
