@@ -115,10 +115,12 @@ mod native {
 
         // Embed the FFmpeg library directories into the run path of `hlse-media` and this
         // crate's own FFmpeg tests so they run without external `LD_LIBRARY_PATH`, unless the
-        // build names the run path of an installation instead.
+        // build names a non-empty installation run path instead.
         match std::env::var(RUN_PATH_VARIABLE) {
-            Ok(run_path) => println!("cargo::rustc-link-arg=-Wl,-rpath,{run_path}"),
-            Err(_) => {
+            Ok(run_path) if !run_path.is_empty() => {
+                println!("cargo::rustc-link-arg=-Wl,-rpath,{run_path}");
+            }
+            _ => {
                 for path in &installation.link_paths {
                     println!("cargo::rustc-link-arg=-Wl,-rpath,{}", path.display());
                 }
@@ -267,9 +269,8 @@ mod vendored {
     }
 
     impl Recipe {
-        /// The recipe built with `compiler`, whose FFmpeg libraries read [`RUN_PATH`] from the
-        /// response file `run_path`.
-        fn new(compiler: PathBuf, run_path: &Path) -> Self {
+        /// The recipe built with `compiler`.
+        fn new(compiler: PathBuf) -> Self {
             let arguments =
                 |list: &[&str]| list.iter().map(|argument| (*argument).to_owned()).collect();
             Self {
@@ -291,10 +292,7 @@ mod vendored {
                     // Only the external libraries named here are linked, whatever the host has.
                     "--disable-autodetect",
                     "--enable-zlib",
-                ])
-                .into_iter()
-                .chain([format!("--extra-ldsoflags=-Wl,@{}", run_path.display())])
-                .collect(),
+                ]),
             }
         }
 
@@ -345,7 +343,7 @@ mod vendored {
 
         let compiler = cc::Build::new().get_compiler().path().to_owned();
         let run_path = out.join("run-path.rsp");
-        let recipe = Recipe::new(compiler, &run_path);
+        let recipe = Recipe::new(compiler);
         let digest = recipe.digest(&sources);
         let prefix = out.join(format!("ffmpeg-{}", &digest[..16]));
         if fs::read_to_string(prefix.join(RECORD)).is_ok_and(|record| record == digest) {
@@ -401,6 +399,7 @@ mod vendored {
                 .arg(&prefix_argument)
                 .arg(format!("--cc={}", recipe.compiler.display()))
                 .args(&recipe.ffmpeg)
+                .arg(format!("--extra-ldsoflags=-Wl,@{}", run_path.display()))
                 .env("PKG_CONFIG_PATH", prefix.join("lib").join("pkgconfig"))
                 .env_remove("PKG_CONFIG_LIBDIR"),
             "configuring FFmpeg",

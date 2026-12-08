@@ -6,18 +6,19 @@
 //! `snapshots/<commit>/<path>` (relative symbolic links into `blobs/`).
 //!
 //! A snapshot is complete only when every file the Hub lists for it is present with the size the
-//! listing states, and, when the Hub states one, with the LFS SHA-256 it states. Completeness is
-//! recorded per scope (a commit, or one folder of it) in `listings/<commit>[/<folder>].json`
-//! beside the layout above: the record holds the scope's listing and is rewritten, atomically
-//! and last, with `complete` set once every file was fetched and checked. A download that ends
-//! early leaves its record incomplete, and the next online resolution lists the commit again and
-//! fetches only the files still missing, resuming a partial blob where it stopped.
+//! listing states and with the cryptographic digest the listing states (LFS SHA-256 for LFS
+//! objects, Git blob SHA-1 for non-LFS files). Completeness is recorded per scope (a commit, or
+//! one folder of it) in `listings/<commit>[/<folder>].json` beside the layout above: the record
+//! holds the scope's listing and is rewritten, atomically and last, with `complete` set once every
+//! file was fetched and checked. A download that ends early leaves its record incomplete, and the
+//! next online resolution lists the commit again and fetches only the files still missing,
+//! resuming a partial blob where it stopped.
 //!
 //! A snapshot without any record was placed by another Hub client; it counts as complete only
-//! once an online resolution checks it against the Hub's listing. Without the network
-//! (`HF_HUB_OFFLINE`, or a cache-only lookup) the operator's cache is what can be read: a
-//! recorded snapshot is read when its record is complete and its files are present, an unrecorded
-//! one as the operator placed it.
+//! once an online resolution checks its files' sizes and digests against the Hub's listing.
+//! Without the network (`HF_HUB_OFFLINE`, or a cache-only lookup) the operator's cache is what can
+//! be read: a recorded snapshot is read when its record is complete and its files are present, an
+//! unrecorded one as the operator placed it.
 //!
 //! Every name the Hub supplies becomes a path only once checked: the commit must be a commit id,
 //! each listed file name a relative path of plain segments (no `..`, `.`, empty segment, absolute
@@ -28,9 +29,9 @@
 use std::fmt;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use hf_hub::{Cache, Repo, RepoType};
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,9 @@ use crate::error::{Error, Result};
 
 /// The Hub's endpoint when `HF_ENDPOINT` names none.
 const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
+
+/// Default git revision when an asset omits `@<revision>`.
+const DEFAULT_REVISION: &str = "main";
 
 /// The connect and idle timeout of every Hub request when `HF_HUB_DOWNLOAD_TIMEOUT` states none:
 /// the Hugging Face clients' default.
@@ -56,6 +60,51 @@ const LOCK_SILENCE: Duration = Duration::from_secs(120);
 
 /// How often a wait for another process's download looks at it again.
 const LOCK_POLL: Duration = Duration::from_millis(200);
+
+/// Maximum attempts for transient HTTP 429/5xx or connection errors (initial try + 2 retries).
+const MAX_HTTP_ATTEMPTS: usize = 3;
+
+/// Base backoff between transient HTTP retries.
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
+
+/// Buffer threshold before flushing downloaded bytes to the blocking I/O pool, keeping Tokio's
+/// single-threaded reactor free for heartbeats without excessive per-chunk task overhead.
+const WRITE_FLUSH_BYTES: usize = 1 << 20;
+
+/// Process-wide sequence number for unique temporary file and symlink names.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Minimal standard Hugging Face Hub cache directory layout (`models--<owner>--<name>`).
+#[derive(Debug, Clone)]
+struct CacheDir(PathBuf);
+
+impl CacheDir {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn repo_dir(&self, repository: &str) -> PathBuf {
+        self.0
+            .join(format!("models--{}", repository.replace('/', "--")))
+    }
+
+    fn snapshot_dir(&self, repository: &str, commit: &str) -> PathBuf {
+        self.repo_dir(repository).join("snapshots").join(commit)
+    }
+
+    /// Reads the saved Hub token from `$HF_TOKEN_PATH` or `<cache_parent>/token`, matching the
+    /// standard Hugging Face cache convention.
+    fn token(&self) -> Option<String> {
+        let path = std::env::var("HF_TOKEN_PATH")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.0.parent().map(|parent| parent.join("token")))?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+}
 
 /// A checkpoint in a Hugging Face model repository at one revision (`<owner>/<name>@<rev>[/<dir>]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +141,7 @@ impl HubAsset {
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] when `text` does not match the pinned format.
-    pub fn parse_pin(text: &str) -> Result<Self> {
+    pub(crate) fn parse_pin(text: &str) -> Result<Self> {
         let pinned = text.strip_prefix("hf://").ok_or_else(|| {
             Error::invalid(format!("{text:?} is not hf://<owner>/<name>@<revision>"))
         })?;
@@ -115,8 +164,8 @@ impl HubAsset {
     }
 
     /// The asset locked at `commit`, the commit its revision resolved to:
-    /// `hf://<owner>/<name>@<commit>[/<folder>]`, which [`HubAsset::parse_pin`] reads back and
-    /// which names the same snapshot whatever its revision names later.
+    /// `hf://<owner>/<name>@<commit>[/<folder>]`, which resolves to the same snapshot whatever
+    /// its revision names later.
     pub fn locked(&self, commit: &str) -> String {
         format!("hf://{}", self.at_commit(commit))
     }
@@ -128,8 +177,11 @@ impl HubAsset {
                  and optional /<folder>"
             ))
         };
+        let plain = |segment: &str| {
+            !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('\0')
+        };
         let named = |part: &str| {
-            !part.is_empty()
+            plain(part)
                 && part
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
@@ -143,10 +195,6 @@ impl HubAsset {
             Some((name, revision)) => (name, Some(revision)),
             None => (name, None),
         };
-        // A revision names `refs/<revision>` in the cache, so it is one plain path segment.
-        let plain = |segment: &str| {
-            !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('\0')
-        };
         let folder = |folder: &str| folder.split('/').all(plain);
         if !named(owner)
             || !named(name)
@@ -158,25 +206,10 @@ impl HubAsset {
         }
         let repository = format!("{owner}/{name}");
         Ok(Self {
-            revision: match revision {
-                Some(revision) => revision.to_owned(),
-                None => Repo::model(repository.clone()).revision().to_owned(),
-            },
+            revision: revision.unwrap_or(DEFAULT_REVISION).to_owned(),
             repository,
             subfolder: subfolder.map(str::to_owned),
         })
-    }
-
-    fn repo(&self) -> Repo {
-        self.at(&self.revision)
-    }
-
-    fn at(&self, revision: &str) -> Repo {
-        Repo::with_revision(
-            self.repository.clone(),
-            RepoType::Model,
-            revision.to_owned(),
-        )
     }
 
     fn at_commit(&self, commit: &str) -> String {
@@ -195,12 +228,17 @@ impl HubAsset {
     }
 
     /// The repository's folder in `cache` (`models--<owner>--<name>`).
-    fn folder(&self, cache: &Cache) -> PathBuf {
-        cache.path().join(self.repo().folder_name())
+    fn folder(&self, cache: &CacheDir) -> PathBuf {
+        cache.repo_dir(&self.repository)
+    }
+
+    /// The snapshot root directory in `cache` at `commit`.
+    fn snapshot_root(&self, cache: &CacheDir, commit: &str) -> PathBuf {
+        cache.snapshot_dir(&self.repository, commit)
     }
 
     /// Where the completeness record of this asset's scope at `commit` lives in `cache`.
-    fn record_path(&self, cache: &Cache, commit: &str) -> PathBuf {
+    fn record_path(&self, cache: &CacheDir, commit: &str) -> PathBuf {
         let listings = self.folder(cache).join("listings");
         match &self.subfolder {
             Some(subfolder) => listings.join(commit).join(format!("{subfolder}.json")),
@@ -325,13 +363,6 @@ impl HubSettings {
             listing_timeout: seconds("HF_HUB_ETAG_TIMEOUT", DEFAULT_LISTING_TIMEOUT)?,
         })
     }
-
-    /// Candidate cache directories in lookup order: primary [`Self::cache`] first, then each entry
-    /// in [`Self::fallback_caches`].
-    pub fn cache_dirs(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(self.cache.as_path())
-            .chain(self.fallback_caches.iter().map(PathBuf::as_path))
-    }
 }
 
 /// Hugging Face Hub client paired with its local cache directories.
@@ -339,13 +370,14 @@ pub struct Hub {
     client: reqwest::Client,
     endpoint: Url,
     token: Option<String>,
-    cache: Cache,
-    fallback_caches: Vec<Cache>,
+    cache: CacheDir,
+    fallback_caches: Vec<CacheDir>,
     offline: bool,
     listing_timeout: Duration,
 }
 
 /// A snapshot directory with the commit it is of and the files of it that were resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     directory: PathBuf,
     commit: String,
@@ -381,6 +413,20 @@ struct Listed {
     sha256: Option<String>,
     /// The blob its content is stored as in `blobs/`: the LFS SHA-256, else the git blob id.
     blob: String,
+}
+
+impl Listed {
+    fn expected_digest(&self) -> &str {
+        self.sha256.as_deref().unwrap_or(&self.blob)
+    }
+
+    fn digest_kind(&self) -> &'static str {
+        if self.sha256.is_some() {
+            "SHA-256"
+        } else {
+            "Git blob SHA-1"
+        }
+    }
 }
 
 /// What this crate recorded of one scope (a commit, or one folder of it): its files as the Hub
@@ -433,11 +479,11 @@ impl Hub {
     /// Returns [`Error::Invalid`] when the endpoint is not a URL or the HTTP client cannot be
     /// built.
     pub fn new(settings: HubSettings) -> Result<Self> {
-        let cache = Cache::new(settings.cache);
+        let cache = CacheDir::new(settings.cache);
         let fallback_caches = settings
             .fallback_caches
             .into_iter()
-            .map(Cache::new)
+            .map(CacheDir::new)
             .collect();
         let endpoint = settings.endpoint.as_deref().unwrap_or(DEFAULT_ENDPOINT);
         let endpoint = Url::parse(endpoint).map_err(|error| {
@@ -482,12 +528,7 @@ impl Hub {
         Self::new(HubSettings::from_env()?)
     }
 
-    /// Whether `HF_HUB_OFFLINE` forbids remote Hub network requests.
-    pub fn is_offline(&self) -> bool {
-        self.offline
-    }
-
-    fn caches(&self) -> impl Iterator<Item = &Cache> {
+    fn caches(&self) -> impl Iterator<Item = &CacheDir> {
         std::iter::once(&self.cache).chain(self.fallback_caches.iter())
     }
 
@@ -524,11 +565,7 @@ impl Hub {
             return Ok(snapshot);
         }
         let expected = if is_commit(&asset.revision) {
-            asset.within(
-                self.cache
-                    .repo(asset.at(&asset.revision))
-                    .pointer_path(&asset.revision),
-            )
+            asset.within(asset.snapshot_root(&self.cache, &asset.revision))
         } else {
             asset.folder(&self.cache).join("refs").join(&asset.revision)
         };
@@ -542,33 +579,47 @@ impl Hub {
     /// to the asset's folder; every file of it when `None`), fetching what the cache lacks.
     ///
     /// A snapshot recorded complete is returned without contacting the Hub. Otherwise the Hub's
-    /// listing of the revision is read; a cache already holding every wanted file at its listed
-    /// size is returned (and, in the primary cache, recorded complete), and else the missing files
-    /// are fetched into the primary cache, each checked against its listed size and SHA-256 before
-    /// it enters the snapshot. The revision's `refs` entry and the scope's complete record are
-    /// written only once the whole scope is present.
+    /// listing of the revision is read; a cache already holding every wanted file with matching
+    /// size and cryptographic digest is returned (and, in the primary cache, recorded complete),
+    /// and else the missing files are fetched into the primary cache, each checked against its
+    /// listed size and digest before it enters the snapshot. The revision's `refs` entry and the
+    /// scope's complete record are written only once the whole scope is present.
     ///
     /// # Errors
     ///
     /// [`Error::NotCached`] when offline without a cached snapshot; [`Error::Remote`] when the Hub
     /// fails, a request times out, the listing names an unsafe path or a non-commit, or a fetched
-    /// file differs from its listing; [`Error::Invalid`] when `selection` names a file the
-    /// listing does not hold; [`Error::Io`] when the cache cannot be written.
+    /// file differs from its listing; [`Error::Invalid`] when `selection` names an unsafe path or
+    /// a file the listing does not hold; [`Error::Io`] when the cache cannot be written.
     pub async fn snapshot(
         &self,
         asset: &HubAsset,
         selection: Option<&[String]>,
     ) -> Result<Snapshot> {
+        if let Some(selection) = selection {
+            for name in selection {
+                if !plain_path(name) {
+                    return Err(Error::invalid(format!(
+                        "selection names {name:?}, which is not a relative path of plain segments"
+                    )));
+                }
+            }
+        }
         if self.offline {
             let snapshot = self.cached_snapshot(asset)?;
-            if let Some(missing) = selection
-                .unwrap_or_default()
-                .iter()
-                .find(|name| !snapshot.directory.join(name).is_file())
-            {
-                return Err(Error::NotCached {
-                    asset: asset.to_string(),
-                    path: snapshot.directory.join(missing),
+            if let Some(selection) = selection {
+                if let Some(missing) = selection
+                    .iter()
+                    .find(|name| !snapshot.directory.join(name).is_file())
+                {
+                    return Err(Error::NotCached {
+                        asset: asset.to_string(),
+                        path: snapshot.directory.join(missing),
+                    });
+                }
+                return Ok(Snapshot {
+                    files: selection.to_vec(),
+                    ..snapshot
                 });
             }
             return Ok(snapshot);
@@ -584,34 +635,48 @@ impl Hub {
         let whole = selection.is_none();
         let files = relative(asset, &wanted);
 
-        // A cache that already holds every wanted file at its listed size holds the snapshot.
+        // A cache that already holds every wanted file at its listed size AND verified digest
+        // holds the snapshot (preventing unverified third-party/corrupt files from being promoted
+        // to `complete: true`).
         for (index, cache) in self.caches().enumerate() {
-            let root = cache.repo(asset.at(&commit)).pointer_path(&commit);
+            let root = asset.snapshot_root(cache, &commit);
             if wanted
                 .iter()
                 .all(|file| sized(&root.join(&file.path), file.size))
             {
-                if index == 0 && whole {
-                    self.finish(asset, &commit, scope)?;
+                let mut all_valid = true;
+                for file in &wanted {
+                    if !verify_file_digest(root.join(&file.path), file.clone()).await? {
+                        all_valid = false;
+                        break;
+                    }
                 }
-                return Ok(Snapshot {
-                    directory: asset.within(root),
-                    commit,
-                    files,
-                });
+                if all_valid {
+                    if index == 0 && whole {
+                        self.finish(asset, &commit, scope)?;
+                    }
+                    return Ok(Snapshot {
+                        directory: asset.within(root),
+                        commit,
+                        files,
+                    });
+                }
             }
         }
 
-        // The record says the scope is being fetched before any of its files changes, so a fetch
-        // that ends early is never read as another client's complete snapshot.
+        // Record the scope as incomplete before modifying any file so an interrupted fetch is
+        // never read as another client's complete snapshot — but never clobber an already-complete
+        // record during a partial `selection` fetch.
         let record_path = asset.record_path(&self.cache, &commit);
-        write_atomically(
-            &record_path,
-            &record_bytes(&Record {
-                complete: false,
-                files: scope.clone(),
-            })?,
-        )?;
+        if whole || !record_is_complete(&record_path) {
+            write_atomically(
+                &record_path,
+                &record_bytes(&Record {
+                    complete: false,
+                    files: scope.clone(),
+                })?,
+            )?;
+        }
         for file in &wanted {
             self.place(asset, &commit, file).await?;
         }
@@ -619,7 +684,7 @@ impl Hub {
             self.finish(asset, &commit, scope)?;
         }
         Ok(Snapshot {
-            directory: asset.within(self.cache.repo(asset.at(&commit)).pointer_path(&commit)),
+            directory: asset.within(asset.snapshot_root(&self.cache, &commit)),
             commit,
             files,
         })
@@ -668,9 +733,10 @@ impl Hub {
         url.query_pairs_mut().append_pair("blobs", "true");
 
         let response = self
-            .authorized(self.client.get(url))
-            .timeout(self.listing_timeout)
-            .send()
+            .send_with_retry(|| {
+                self.authorized(self.client.get(url.clone()))
+                    .timeout(self.listing_timeout)
+            })
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|error| remote(format!("listing the revision: {}", error.as_report())))?;
@@ -716,24 +782,27 @@ impl Hub {
     }
 
     /// Makes `file` of `asset` at `commit` present in the primary cache's snapshot: a link to its
-    /// blob, which is fetched first when the cache does not hold it at its listed size.
+    /// blob, which is fetched first when the cache does not hold a verified copy of it.
     async fn place(&self, asset: &HubAsset, commit: &str, file: &Listed) -> Result<()> {
-        let repo = self.cache.repo(asset.at(commit));
-        let pointer = repo.pointer_path(commit).join(&file.path);
-        if sized(&pointer, file.size) {
+        let pointer = asset.snapshot_root(&self.cache, commit).join(&file.path);
+        if sized(&pointer, file.size) && verify_file_digest(pointer.clone(), file.clone()).await? {
             return Ok(());
         }
         let blobs = asset.folder(&self.cache).join("blobs");
         let blob = blobs.join(&file.blob);
-        if !sized(&blob, file.size) {
+        let blob_valid =
+            sized(&blob, file.size) && verify_file_digest(blob.clone(), file.clone()).await?;
+        if !blob_valid {
             self.download(asset, commit, file, &blobs).await?;
         }
         link(&pointer, file)
     }
 
     /// Downloads `file` into `blobs/<blob>`, resuming the partial `<blob>.incomplete` a previous
-    /// attempt left, and renames it into place only once its size and LFS SHA-256 match the
-    /// listing. A lock file serializes the download among processes sharing the cache.
+    /// attempt left, and renames it into place only once its size and digest match the listing. A
+    /// lock file serializes the download among processes sharing the cache. All blocking disk I/O
+    /// and hashing runs on Tokio's blocking pool so the single-threaded reactor continues serving
+    /// heartbeats without stalls.
     async fn download(
         &self,
         asset: &HubAsset,
@@ -756,28 +825,70 @@ impl Hub {
             .await
             .map_err(remote)?;
         // Another process may have finished the blob while this one waited for its lock.
-        if sized(&blob, file.size) {
+        if sized(&blob, file.size) && verify_file_digest(blob.clone(), file.clone()).await? {
             return Ok(());
         }
 
-        let mut target = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&partial)
-            .map_err(io(&partial))?;
-        let mut have = target.metadata().map_err(io(&partial))?.len();
-        if have > file.size {
-            target.set_len(0).map_err(io(&partial))?;
-            have = 0;
-        }
-        let mut hasher = file.sha256.as_ref().map(|_| Sha256::new());
-        if let Some(hasher) = hasher.as_mut()
-            && have > 0
-        {
-            hash_prefix(&mut target, have, hasher).map_err(io(&partial))?;
-        }
+        // Open `partial`, handle oversized or already-complete partial files without blocking the
+        // async runtime, and compute the prefix hash when resuming.
+        let file_meta = file.clone();
+        let partial_path = partial.clone();
+        let blob_path = blob.clone();
+        let prepared = tokio::task::spawn_blocking(move || -> std::io::Result<PreparedPartial> {
+            let mut target = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&partial_path)?;
+            let mut have = target.metadata()?.len();
+            if have > file_meta.size {
+                target.set_len(0)?;
+                have = 0;
+            }
+            let mut hasher = FileHasher::for_file(&file_meta);
+            if have > 0 {
+                hash_prefix(&mut target, have, &mut hasher)?;
+            }
+            // If a previous crash happened after writing the last byte but before `rename`,
+            // `have == file.size`: verify and promote directly instead of sending an invalid
+            // `Range: bytes=<size>-` (HTTP 416).
+            if have == file_meta.size && file_meta.size > 0 {
+                let digest = hasher.finalize_hex();
+                if digest == file_meta.expected_digest() {
+                    target.sync_all()?;
+                    drop(target);
+                    std::fs::rename(&partial_path, &blob_path)?;
+                    return Ok(PreparedPartial::Promoted);
+                }
+                // Corrupt full-size partial file: discard and re-download from byte 0.
+                target.set_len(0)?;
+                target.seek(SeekFrom::Start(0))?;
+                return Ok(PreparedPartial::Resume {
+                    target,
+                    have: 0,
+                    hasher: FileHasher::for_file(&file_meta),
+                });
+            }
+            target.seek(SeekFrom::Start(have))?;
+            Ok(PreparedPartial::Resume {
+                target,
+                have,
+                hasher,
+            })
+        })
+        .await
+        .map_err(|error| remote(format!("preparing partial file: {error}")))?
+        .map_err(io(&partial))?;
+
+        let (mut target, mut have, mut hasher) = match prepared {
+            PreparedPartial::Promoted => return Ok(()),
+            PreparedPartial::Resume {
+                target,
+                have,
+                hasher,
+            } => (target, have, hasher),
+        };
 
         let mut url = self.endpoint.clone();
         url.path_segments_mut()
@@ -786,14 +897,40 @@ impl Hub {
             .extend(asset.repository.split('/'))
             .extend(["resolve", commit])
             .extend(file.path.split('/'));
-        let mut request = self.authorized(self.client.get(url));
-        if have > 0 {
-            request = request.header(RANGE, format!("bytes={have}-"));
-        }
-        let mut response = request
-            .send()
+
+        let mut response = self
+            .send_with_retry(|| {
+                let request = self.authorized(self.client.get(url.clone()));
+                if have > 0 {
+                    request.header(RANGE, format!("bytes={have}-"))
+                } else {
+                    request
+                }
+            })
             .await
-            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| remote(error.as_report().to_string()))?;
+
+        // Defensive recovery if a server still answers 416 Range Not Satisfiable: truncate and
+        // retry once from byte 0 without `Range`.
+        if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
+            target = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+                target.set_len(0)?;
+                target.seek(SeekFrom::Start(0))?;
+                Ok(target)
+            })
+            .await
+            .map_err(|error| remote(format!("truncating partial file: {error}")))?
+            .map_err(io(&partial))?;
+            have = 0;
+            hasher = FileHasher::for_file(file);
+            response = self
+                .send_with_retry(|| self.authorized(self.client.get(url.clone())))
+                .await
+                .map_err(|error| remote(error.as_report().to_string()))?;
+        }
+
+        let mut response = response
+            .error_for_status()
             .map_err(|error| remote(error.as_report().to_string()))?;
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {
@@ -813,31 +950,60 @@ impl Hub {
             // A server that ignores the range sends the whole file again.
             StatusCode::OK => {
                 if have > 0 {
-                    target.set_len(0).map_err(io(&partial))?;
+                    target =
+                        tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+                            target.set_len(0)?;
+                            target.seek(SeekFrom::Start(0))?;
+                            Ok(target)
+                        })
+                        .await
+                        .map_err(|error| remote(format!("resetting partial file: {error}")))?
+                        .map_err(io(&partial))?;
                     have = 0;
-                    hasher = file.sha256.as_ref().map(|_| Sha256::new());
+                    hasher = FileHasher::for_file(file);
                 }
             }
             other => return Err(remote(format!("the Hub answered {other}"))),
         }
-        target.seek(SeekFrom::Start(have)).map_err(io(&partial))?;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| remote(error.as_report().to_string()))?
-        {
-            let after = have.saturating_add(chunk.len() as u64);
-            if after > file.size {
-                return Err(remote(format!(
-                    "the Hub sent more than the listed {} bytes",
-                    file.size
-                )));
+
+        let mut pending = Vec::with_capacity(WRITE_FLUSH_BYTES);
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let after = have.saturating_add(chunk.len() as u64);
+                    if after > file.size {
+                        return Err(remote(format!(
+                            "the Hub sent more than the listed {} bytes",
+                            file.size
+                        )));
+                    }
+                    pending.extend_from_slice(&chunk);
+                    have = after;
+                    if pending.len() >= WRITE_FLUSH_BYTES {
+                        let batch =
+                            std::mem::replace(&mut pending, Vec::with_capacity(WRITE_FLUSH_BYTES));
+                        (target, hasher) = flush_batch(target, hasher, batch)
+                            .await
+                            .map_err(|error| remote(format!("writing partial file: {error}")))?
+                            .map_err(io(&partial))?;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    // Persist any already-received bytes before returning the transport error so
+                    // the next attempt resumes from where the stream actually ended.
+                    if !pending.is_empty() {
+                        let _ = flush_batch(target, hasher, pending).await;
+                    }
+                    return Err(remote(error.as_report().to_string()));
+                }
             }
-            target.write_all(&chunk).map_err(io(&partial))?;
-            if let Some(hasher) = hasher.as_mut() {
-                hasher.update(&chunk);
-            }
-            have = after;
+        }
+        if !pending.is_empty() {
+            (target, hasher) = flush_batch(target, hasher, pending)
+                .await
+                .map_err(|error| remote(format!("writing partial file: {error}")))?
+                .map_err(io(&partial))?;
         }
         if have != file.size {
             return Err(remote(format!(
@@ -845,20 +1011,71 @@ impl Hub {
                 file.size
             )));
         }
-        if let (Some(hasher), Some(expected)) = (hasher, &file.sha256) {
-            let digest = hex(&hasher.finalize());
-            if &digest != expected {
+
+        let expected = file.expected_digest().to_owned();
+        let digest_kind = file.digest_kind();
+        let partial_path = partial.clone();
+        let blob_path = blob.clone();
+        let mismatch = tokio::task::spawn_blocking(move || -> std::io::Result<Option<String>> {
+            let digest = hasher.finalize_hex();
+            if digest != expected {
                 // The bytes are wrong as a whole, so nothing of them is resumed.
                 drop(target);
-                std::fs::remove_file(&partial).map_err(io(&partial))?;
-                return Err(remote(format!(
-                    "the content's SHA-256 is {digest}, the listing states {expected}"
-                )));
+                let _ = std::fs::remove_file(&partial_path);
+                return Ok(Some(digest));
+            }
+            target.sync_all()?;
+            drop(target);
+            std::fs::rename(&partial_path, &blob_path)?;
+            Ok(None)
+        })
+        .await
+        .map_err(|error| remote(format!("finalizing blob: {error}")))?
+        .map_err(io(&blob))?;
+
+        if let Some(digest) = mismatch {
+            return Err(remote(format!(
+                "the content's {digest_kind} is {digest}, the listing states {}",
+                file.expected_digest()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Executes an HTTP request with bounded exponential backoff on transient failures (`429`,
+    /// `5xx`, or non-timeout connection errors). Timeouts fail immediately without multiplying
+    /// the configured timeout budget.
+    async fn send_with_retry(
+        &self,
+        mut build: impl FnMut() -> reqwest::RequestBuilder,
+    ) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match build().send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    let retryable =
+                        status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+                    if retryable && attempt < MAX_HTTP_ATTEMPTS {
+                        let delay = RETRY_BASE_DELAY * (1u32 << (attempt - 1));
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Ok(response);
+                }
+                Err(error) => {
+                    let retryable =
+                        !error.is_timeout() && (error.is_connect() || error.is_request());
+                    if retryable && attempt < MAX_HTTP_ATTEMPTS {
+                        let delay = RETRY_BASE_DELAY * (1u32 << (attempt - 1));
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
             }
         }
-        target.sync_all().map_err(io(&partial))?;
-        drop(target);
-        std::fs::rename(&partial, &blob).map_err(io(&blob))
     }
 
     fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -869,8 +1086,68 @@ impl Hub {
     }
 }
 
+enum PreparedPartial {
+    Promoted,
+    Resume {
+        target: std::fs::File,
+        have: u64,
+        hasher: FileHasher,
+    },
+}
+
+/// Writes `batch` to `target` and updates `hasher` on Tokio's blocking pool.
+async fn flush_batch(
+    mut target: std::fs::File,
+    mut hasher: FileHasher,
+    batch: Vec<u8>,
+) -> std::result::Result<std::io::Result<(std::fs::File, FileHasher)>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        target.write_all(&batch)?;
+        hasher.update(&batch);
+        Ok((target, hasher))
+    })
+    .await
+}
+
+/// Verifies that `path` exists as a regular file of `file.size` bytes whose digest matches
+/// `file.expected_digest()` (LFS SHA-256 or Git blob SHA-1), running on the blocking pool.
+async fn verify_file_digest(path: PathBuf, file: Listed) -> Result<bool> {
+    let error_path = path.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+        let mut opened = match std::fs::File::open(&path) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let meta = opened.metadata()?;
+        if !meta.is_file() || meta.len() != file.size {
+            return Ok(false);
+        }
+        let mut hasher = FileHasher::for_file(&file);
+        hash_prefix(&mut opened, file.size, &mut hasher)?;
+        Ok(hasher.finalize_hex() == file.expected_digest())
+    })
+    .await
+    .map_err(|error| Error::Io {
+        path: error_path.clone(),
+        source: std::io::Error::other(format!("verifying cached file: {error}")),
+    })?
+    .map_err(|source| Error::Io {
+        path: error_path,
+        source,
+    })
+}
+
+/// Whether `record_path` already holds a complete listing record.
+fn record_is_complete(record_path: &Path) -> bool {
+    std::fs::read(record_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+        .is_some_and(|record| record.complete)
+}
+
 /// What `cache` holds of `asset` at the commit its revision names.
-fn lookup(cache: &Cache, asset: &HubAsset) -> Result<Cached> {
+fn lookup(cache: &CacheDir, asset: &HubAsset) -> Result<Cached> {
     let commit = if is_commit(&asset.revision) {
         asset.revision.clone()
     } else {
@@ -890,7 +1167,7 @@ fn lookup(cache: &Cache, asset: &HubAsset) -> Result<Cached> {
             }
         }
     };
-    let root = cache.repo(asset.at(&commit)).pointer_path(&commit);
+    let root = asset.snapshot_root(cache, &commit);
     let directory = asset.within(root.clone());
     let record_path = asset.record_path(cache, &commit);
     let record = match std::fs::read(&record_path) {
@@ -1030,7 +1307,8 @@ fn sized(path: &Path, size: u64) -> bool {
 }
 
 /// Points `pointer` at `file`'s blob with the relative link every Hub client writes
-/// (`snapshots/<commit>/<path>` to `blobs/<blob>`), replacing what was there.
+/// (`snapshots/<commit>/<path>` to `blobs/<blob>`), atomically replacing any existing link via a
+/// sibling temporary symlink + `rename(2)`.
 fn link(pointer: &Path, file: &Listed) -> Result<()> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
@@ -1039,21 +1317,35 @@ fn link(pointer: &Path, file: &Listed) -> Result<()> {
     let parent = pointer
         .parent()
         .ok_or_else(|| Error::invalid(format!("{} has no directory", pointer.display())))?;
+    let name = pointer
+        .file_name()
+        .ok_or_else(|| Error::invalid(format!("{} names no file", pointer.display())))?;
     std::fs::create_dir_all(parent).map_err(io(parent))?;
-    // A dangling or stale link from an earlier attempt gives way to the checked blob.
-    if std::fs::symlink_metadata(pointer).is_ok() {
-        std::fs::remove_file(pointer).map_err(io(pointer))?;
-    }
+
     // From `snapshots/<commit>/<dirs...>` up to the repository folder: one step per segment of
     // the file's path (its directories and the commit's), plus `snapshots`.
     let depth = file.path.split('/').count() + 1;
     let target = format!("{}blobs/{}", "../".repeat(depth), file.blob);
-    std::os::unix::fs::symlink(target, pointer).map_err(io(pointer))
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = name.to_os_string();
+    temp_name.push(format!(".{}.{seq}.link.tmp", std::process::id()));
+    let temp = parent.join(temp_name);
+    std::os::unix::fs::symlink(&target, &temp).map_err(io(&temp))?;
+    if let Err(source) = std::fs::rename(&temp, pointer) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(Error::Io {
+            path: pointer.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
 }
 
 /// Takes the lock serializing `partial`'s download among processes, waiting while another
 /// holder's partial file keeps changing and giving up once it stays unchanged for
-/// [`LOCK_SILENCE`].
+/// [`LOCK_SILENCE`]. Lock files are intentionally left in place to preserve `flock(2)` inode
+/// identity across concurrent contenders.
 async fn lock_blob(path: &Path, partial: &Path) -> std::result::Result<std::fs::File, String> {
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -1089,8 +1381,163 @@ async fn lock_blob(path: &Path, partial: &Path) -> std::result::Result<std::fs::
     }
 }
 
+/// Incremental digest state for either an LFS file (SHA-256) or a Git blob (`sha1("blob <n>\0" + data)`).
+enum FileHasher {
+    Sha256(Sha256),
+    GitBlobSha1(Sha1),
+}
+
+impl FileHasher {
+    fn for_file(file: &Listed) -> Self {
+        if file.sha256.is_some() {
+            Self::Sha256(Sha256::new())
+        } else {
+            Self::GitBlobSha1(Sha1::git_blob(file.size))
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha256(hasher) => hasher.update(bytes),
+            Self::GitBlobSha1(hasher) => hasher.update(bytes),
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        match self {
+            Self::Sha256(hasher) => hex(&hasher.finalize()),
+            Self::GitBlobSha1(hasher) => hex(&hasher.finalize()),
+        }
+    }
+}
+
+/// Minimal RFC 3174 SHA-1 implementation used strictly for Git blob integrity checks against
+/// Hugging Face Hub `blobId` digests (non-LFS files).
+#[derive(Clone)]
+struct Sha1 {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xefcd_ab89,
+                0x98ba_dcfe,
+                0x1032_5476,
+                0xc3d2_e1f0,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    /// Initializes a SHA-1 hasher pre-seeded with the Git blob header `"blob <size>\0"`.
+    fn git_blob(size: u64) -> Self {
+        let mut hasher = Self::new();
+        hasher.update(format!("blob {size}\0").as_bytes());
+        hasher
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buf[..input.len()].copy_from_slice(input);
+            self.buf_len = input.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = self.state;
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+    }
+}
+
 /// Feeds the first `length` bytes of `file` to `hasher`.
-fn hash_prefix(file: &mut std::fs::File, length: u64, hasher: &mut Sha256) -> std::io::Result<()> {
+fn hash_prefix(
+    file: &mut std::fs::File,
+    length: u64,
+    hasher: &mut FileHasher,
+) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
     let mut prefix = file.take(length);
     let mut buffer = vec![0u8; 1 << 20];
@@ -1116,7 +1563,7 @@ fn record_bytes(record: &Record) -> Result<Vec<u8>> {
 }
 
 /// Writes `bytes` to `path` so a reader sees either the previous content or all of the new one:
-/// a synced temporary file beside it, renamed over it.
+/// a unique synced temporary file beside it, renamed over it, followed by parent directory sync.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
@@ -1129,14 +1576,36 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| Error::invalid(format!("{} names no file", path.display())))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut temporary = name.to_os_string();
-    temporary.push(format!(".{}.tmp", std::process::id()));
+    temporary.push(format!(".{}.{seq}.tmp", std::process::id()));
     let temporary = parent.join(temporary);
-    let mut file = std::fs::File::create(&temporary).map_err(io(&temporary))?;
-    file.write_all(bytes).map_err(io(&temporary))?;
-    file.sync_all().map_err(io(&temporary))?;
-    drop(file);
-    std::fs::rename(&temporary, path).map_err(io(path))
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(source) = write_res {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::Io {
+            path: temporary,
+            source,
+        });
+    }
+    if let Err(source) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    // Best-effort parent directory fsync so the rename entry survives power loss; ignore filesystems
+    // that disallow syncing directory descriptors.
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1157,6 +1626,29 @@ fn is_commit(revision: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha1_matches_rfc3174_and_git_blob_vectors() {
+        let mut abc = Sha1::new();
+        abc.update(b"abc");
+        assert_eq!(
+            hex(&abc.finalize()),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+
+        let empty_blob = Sha1::git_blob(0);
+        assert_eq!(
+            hex(&empty_blob.finalize()),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+
+        let mut hello = Sha1::git_blob(6);
+        hello.update(b"hello\n");
+        assert_eq!(
+            hex(&hello.finalize()),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+    }
 
     #[test]
     fn hub_settings_follow_standard_env_precedence() {
@@ -1235,12 +1727,51 @@ mod tests {
             "org/model@",
             "org/model@..",
             "org/model@.",
+            "../model",
+            "./model",
+            "org/..",
+            "org/.",
         ] {
             assert!(HubAsset::parse(refused).is_err(), "{refused}");
         }
         for refused in ["/srv/checkpoint", "./base", "org/base", "hf://org/base"] {
             assert!(HubAsset::parse_pin(refused).is_err(), "{refused}");
         }
+    }
+
+    #[tokio::test]
+    async fn offline_snapshot_validates_and_filters_selection() {
+        let cache = tempfile::tempdir().unwrap();
+        let sha = "bcf40ca6f457ed66f8badf13514943e390205fca";
+        let snap = cache
+            .path()
+            .join("models--org--model")
+            .join("snapshots")
+            .join(sha);
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("config.json"), b"{}").unwrap();
+        std::fs::write(snap.join("extra.txt"), b"x").unwrap();
+
+        let hub = Hub::new(HubSettings {
+            cache: cache.path().to_path_buf(),
+            fallback_caches: Vec::new(),
+            endpoint: None,
+            token: None,
+            offline: true,
+            timeout: DEFAULT_TIMEOUT,
+            listing_timeout: DEFAULT_LISTING_TIMEOUT,
+        })
+        .unwrap();
+        let asset = HubAsset::parse(&format!("org/model@{sha}")).unwrap();
+
+        // Path traversal in selection must be rejected even offline.
+        let escaped = vec!["../outside.txt".to_owned()];
+        assert!(hub.snapshot(&asset, Some(&escaped)).await.is_err());
+
+        // Valid selection returns only the requested files.
+        let sel = vec!["config.json".to_owned()];
+        let found = hub.snapshot(&asset, Some(&sel)).await.unwrap();
+        assert_eq!(found.files(), &["config.json"]);
     }
 
     #[test]

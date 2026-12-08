@@ -185,13 +185,26 @@ fn pass(
     }
 }
 
-/// Runs `work` over every row of `out`, shared over the host's threads.
+/// Minimum RGB24 output bytes before spawning worker threads (65,536 pixels * 3 bytes).
+/// Small images run inline to avoid OS thread spawn overhead and oversubscription under
+/// concurrent worker load.
+const PARALLEL_BYTES_THRESHOLD: usize = 65_536 * 3;
+
+/// Runs `work` over every row of `out`, sharing large images across host threads.
 ///
 /// A reference image is enlarged on a request's critical path, and a row of a pass reads the source
 /// and writes its own bytes alone, so the rows run side by side and change no byte.
 fn over_rows(out: &mut [u8], row_bytes: usize, work: impl Fn(usize, &mut [u8]) + Sync) {
     let rows = out.len() / row_bytes.max(1);
-    let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(16));
+    if rows <= 1 || out.len() < PARALLEL_BYTES_THRESHOLD {
+        for (row, bytes) in out.chunks_exact_mut(row_bytes).enumerate() {
+            work(row, bytes);
+        }
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get().min(16))
+        .min(rows);
     let run = rows.div_ceil(workers).max(1);
     let work = &work;
     std::thread::scope(|scope| {

@@ -148,6 +148,11 @@ impl Module {
             .filter(|(index, _)| **index >= layout.imported)
             .filter_map(|(index, name)| Some((*index, *ids.get(name.as_str())?)))
             .collect();
+        // Short-circuit when none of the requested functions exist in this module, avoiding an
+        // unnecessary re-encode and Cranelift recompile.
+        if chosen.is_empty() {
+            return Ok(self.clone());
+        }
 
         let mut rewriter = Rewriter {
             imported: layout.imported,
@@ -247,12 +252,44 @@ impl Reencode for Rewriter<'_> {
         Ok(())
     }
 
+    fn parse_custom_section(
+        &mut self,
+        module: &mut wasm_encoder::Module,
+        section: wasmparser::CustomSectionReader<'_>,
+    ) -> std::result::Result<(), reencode::Error<Self::Error>> {
+        if let wasmparser::KnownCustom::Name(names) = section.as_known() {
+            let mut remapped = wasm_encoder::NameSection::new();
+            for subsection in names {
+                match subsection {
+                    Ok(Name::Module { name, .. }) => remapped.module(name),
+                    Ok(Name::Function(map)) => {
+                        let mut funcs = wasm_encoder::NameMap::new();
+                        for naming in map.into_iter().flatten() {
+                            let new_index = self.function_index(naming.index)?;
+                            funcs.append(new_index, naming.name);
+                        }
+                        remapped.functions(&funcs);
+                    }
+                    _ => {}
+                }
+            }
+            module.section(&remapped);
+            return Ok(());
+        }
+        reencode::utils::parse_custom_section(self, module, section)
+    }
+
     fn parse_code_section(
         &mut self,
         code: &mut CodeSection,
         section: wasmparser::CodeSectionReader<'_>,
     ) -> std::result::Result<(), reencode::Error<Self::Error>> {
-        let chosen: Vec<(u32, u32)> = self.chosen.iter().map(|(a, b)| (*a, *b)).collect();
+        let chosen_index: BTreeMap<u32, (usize, u32)> = self
+            .chosen
+            .iter()
+            .enumerate()
+            .map(|(k, (&orig_idx, &probe_id))| (orig_idx, (k, probe_id)))
+            .collect();
 
         for (position, body) in section.into_iter().enumerate() {
             let body = body?;
@@ -263,13 +300,13 @@ impl Reencode for Rewriter<'_> {
                 function.instruction(&self.parse_instruction(&mut reader)?);
             }
 
-            let Some(k) = chosen.iter().position(|(chosen, _)| *chosen == index) else {
+            let Some(&(k, probe_id)) = chosen_index.get(&index) else {
                 code.function(&function);
                 continue;
             };
 
             // The function keeps its index with a body that brackets the moved one.
-            let id = chosen[k].1 as i32;
+            let id = probe_id as i32;
             let (params, _) = self.layout.types[self.layout.defined[position] as usize];
             let mut wrapper = wasm_encoder::Function::new([]);
             wrapper.instruction(&Instruction::I32Const(id));

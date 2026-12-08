@@ -1,7 +1,7 @@
 //! Weight loader and module-scoped [`VarBuilder`].
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use tensor::{DType, Shape, Tensor};
@@ -339,6 +339,7 @@ impl WeightLoader for CheckpointLoader<'_> {
         pinned: Option<DType>,
         nonzero: bool,
     ) -> Result<(Tensor, WeightKey)> {
+        self.check_policy(self.checkpoint)?;
         let names = source_names(source);
         if let WeightSource::Parts { shape: fused, .. } | WeightSource::Blocks { shape: fused, .. } =
             source
@@ -375,7 +376,7 @@ impl WeightLoader for CheckpointLoader<'_> {
         // the length of the payload slice a device load copies from. The runs, the bounds and
         // the key take time in the runs, not in the rows they read: a store that holds the key
         // (a meta load, a weight retained already) visits no row.
-        let runs = runs_in(source, &names, &|name| checkpoint.tensor(name))?;
+        let runs = runs_in(source, &names, &located)?;
         let key = WeightKey {
             files,
             dtype,
@@ -467,6 +468,7 @@ impl WeightLoader for CheckpointLoader<'_> {
         g: &str,
         pinned: Option<DType>,
     ) -> Result<(Tensor, WeightKey)> {
+        self.check_policy(self.checkpoint)?;
         let value = self.checkpoint.locate(v)?;
         let gain = self.checkpoint.locate(g)?;
         if value.shape.rank() == 0 {
@@ -537,7 +539,19 @@ impl WeightLoader for CheckpointLoader<'_> {
             for (channel, gain) in gains.iter().enumerate() {
                 let rows = &values[channel * per_channel..][..per_channel];
                 let sum = rows.iter().map(|value| value * value).sum::<f32>();
+                if !sum.is_finite() || sum == 0.0 {
+                    return Err(Error::weight(
+                        name,
+                        format!("channel {channel} has zero or non-finite L2 norm ({sum})"),
+                    ));
+                }
                 let scale = gain / sum.sqrt();
+                if !scale.is_finite() {
+                    return Err(Error::weight(
+                        name,
+                        format!("channel {channel} weight-norm scale is non-finite ({scale})"),
+                    ));
+                }
                 normalized.extend(rows.iter().map(|value| value * scale));
             }
             Ok(Cow::Owned(from_f32(dtype, &normalized, name)?))
@@ -775,34 +789,35 @@ fn held(key: &WeightKey, shape: &Shape, tensor: Tensor) -> Result<Tensor> {
 
 /// The checkpoint tensors `source` reads, each once, in the order it first names them.
 pub(crate) fn source_names(source: &WeightSource) -> Vec<String> {
+    let dedup = |iter: &mut dyn Iterator<Item = &String>, hint: usize| -> Vec<String> {
+        let mut met = HashSet::with_capacity(hint);
+        let mut names = Vec::with_capacity(hint);
+        for name in iter {
+            if met.insert(name.as_str()) {
+                names.push(name.clone());
+            }
+        }
+        names
+    };
     match source {
         WeightSource::Region { tensor, .. } | WeightSource::Strided { tensor, .. } => {
             vec![tensor.clone()]
         }
-        WeightSource::Parts { parts, .. } => parts.clone(),
+        WeightSource::Parts { parts, .. } => dedup(&mut parts.iter(), parts.len()),
         WeightSource::Blocks { parts, .. } => {
-            // A stacked weight's blocks name up to one tensor an expert, so the names met are
-            // kept in a set rather than searched for in the list.
-            let mut met = HashSet::with_capacity(parts.len());
-            let mut names: Vec<String> = Vec::new();
-            for (name, _) in parts {
-                if met.insert(name.as_str()) {
-                    names.push(name.clone());
-                }
-            }
-            names
+            dedup(&mut parts.iter().map(|(name, _)| name), parts.len())
         }
     }
 }
 
-/// The runs of bytes `source` names, in its logical order, over the tensors `locate` finds: the
-/// checkpoint's own, or the decoded matrices a weight-only NVFP4 read gathers from.
+/// The runs of bytes `source` names, in its logical order, over `located` (aligned 1-to-1 with
+/// `names`).
 ///
 /// Every bound is checked against the length each location states.
 fn runs_in<'l>(
     source: &WeightSource,
     names: &[String],
-    locate: &dyn Fn(&str) -> Option<&'l TensorLocation>,
+    located: &[&'l TensorLocation],
 ) -> Result<Vec<Run<'l>>> {
     let element_of = |name: &str, location: &TensorLocation| {
         ops::abi::bytes(location.dtype).ok_or_else(|| {
@@ -819,22 +834,33 @@ fn runs_in<'l>(
             start,
             shape,
         } => {
-            let location = locate(tensor).ok_or_else(|| Error::MissingTensor(tensor.clone()))?;
+            let location = located
+                .first()
+                .copied()
+                .ok_or_else(|| Error::MissingTensor(tensor.clone()))?;
             let length = stored_bytes(location);
             let element = element_of(tensor, location)?;
 
-            let begin = usize::try_from(start * element).map_err(|_| {
+            let end_elem = start
+                .checked_add(numel(shape))
+                .ok_or_else(|| Error::weight(tensor, "the region's last element overflows u64"))?;
+            let begin_bytes = start.checked_mul(element).ok_or_else(|| {
+                Error::weight(tensor, "the region's first element byte offset overflows")
+            })?;
+            let end_bytes = end_elem.checked_mul(element).ok_or_else(|| {
+                Error::weight(tensor, "the region's last element byte offset overflows")
+            })?;
+            let begin = usize::try_from(begin_bytes).map_err(|_| {
                 Error::weight(tensor, "the region's first element is past usize::MAX")
             })?;
-            let end = usize::try_from((start + numel(shape)) * element).map_err(|_| {
+            let end = usize::try_from(end_bytes).map_err(|_| {
                 Error::weight(tensor, "the region's last element is past usize::MAX")
             })?;
-            if end as u64 > length {
+            if end_bytes > length {
                 return Err(Error::weight(
                     tensor,
                     format!(
-                        "elements {start}..{} of {:?} reach past the tensor's {length}",
-                        start + numel(shape),
+                        "elements {start}..{end_elem} of {:?} reach past the tensor's {length}",
                         location.shape.dims(),
                     ),
                 ));
@@ -849,7 +875,10 @@ fn runs_in<'l>(
             shape,
             row_stride,
         } => {
-            let location = locate(tensor).ok_or_else(|| Error::MissingTensor(tensor.clone()))?;
+            let location = located
+                .first()
+                .copied()
+                .ok_or_else(|| Error::MissingTensor(tensor.clone()))?;
             let element = element_of(tensor, location)?;
             if shape.rank() == 0 {
                 return Err(Error::weight(
@@ -875,9 +904,14 @@ fn runs_in<'l>(
         }
 
         WeightSource::Blocks { parts, .. } => {
+            let by_name: HashMap<&str, &'l TensorLocation> = names
+                .iter()
+                .map(String::as_str)
+                .zip(located.iter().copied())
+                .collect();
             let mut runs = Vec::with_capacity(parts.len());
             for (name, block) in parts {
-                runs.extend(block_run(locate, name, block)?);
+                runs.extend(block_run(&by_name, name, block)?);
             }
             fused(runs, names)
         }
@@ -887,19 +921,32 @@ fn runs_in<'l>(
             block: Some(block),
             ..
         } => {
+            let by_name: HashMap<&str, &'l TensorLocation> = names
+                .iter()
+                .map(String::as_str)
+                .zip(located.iter().copied())
+                .collect();
             let mut runs = Vec::with_capacity(parts.len());
             for name in parts {
-                runs.extend(block_run(locate, name, block)?);
+                runs.extend(block_run(&by_name, name, block)?);
             }
             fused(runs, names)
         }
 
         WeightSource::Parts { parts, .. } => {
+            let by_name: HashMap<&str, &'l TensorLocation> = names
+                .iter()
+                .map(String::as_str)
+                .zip(located.iter().copied())
+                .collect();
             let mut runs = Vec::with_capacity(parts.len());
             let mut part_shape: Option<&Shape> = None;
 
             for name in parts {
-                let location = locate(name).ok_or_else(|| Error::MissingTensor(name.clone()))?;
+                let location = by_name
+                    .get(name.as_str())
+                    .copied()
+                    .ok_or_else(|| Error::MissingTensor(name.clone()))?;
                 if location.shape.rank() == 0 {
                     return Err(Error::weight(name, "a scalar cannot be fused"));
                 }
@@ -948,11 +995,14 @@ fn fused<'l>(runs: Vec<Run<'l>>, names: &[String]) -> Result<Vec<Run<'l>>> {
 /// The run of `block`'s rows in the checkpoint tensor `name`, checked against its length; `None`
 /// for a block of no row.
 fn block_run<'a>(
-    locate: &dyn Fn(&str) -> Option<&'a TensorLocation>,
+    by_name: &HashMap<&str, &'a TensorLocation>,
     name: &str,
     block: &PartBlock,
 ) -> Result<Option<Run<'a>>> {
-    let location = locate(name).ok_or_else(|| Error::MissingTensor(name.to_owned()))?;
+    let location = by_name
+        .get(name)
+        .copied()
+        .ok_or_else(|| Error::MissingTensor(name.to_owned()))?;
     let element = ops::abi::bytes(location.dtype).ok_or_else(|| {
         Error::weight(
             name,
@@ -993,14 +1043,27 @@ fn row_run<'a>(
     if rows == 0 {
         return Ok(None);
     }
-    let (rows, columns, row_stride) = match row_stride == columns {
-        true => (1, rows * columns, rows * columns),
-        false => (rows, columns, row_stride),
+    let (rows, columns, row_stride) = if row_stride == columns {
+        let total = rows
+            .checked_mul(columns)
+            .ok_or_else(|| Error::weight(name, "row element count overflows u64"))?;
+        (1, total, total)
+    } else {
+        (rows, columns, row_stride)
     };
 
     let length = stored_bytes(location);
-    let first = start * element;
-    let end = (start + (rows - 1) * row_stride + columns) * element;
+    let first = start
+        .checked_mul(element)
+        .ok_or_else(|| Error::weight(name, "row start byte offset overflows u64"))?;
+    let span_elems = (rows - 1)
+        .checked_mul(row_stride)
+        .and_then(|v| v.checked_add(columns))
+        .and_then(|v| start.checked_add(v))
+        .ok_or_else(|| Error::weight(name, "row end element offset overflows u64"))?;
+    let end = span_elems
+        .checked_mul(element)
+        .ok_or_else(|| Error::weight(name, "row end byte offset overflows u64"))?;
     if end > length {
         return Err(Error::weight(
             name,
@@ -1010,15 +1073,21 @@ fn row_run<'a>(
             ),
         ));
     }
+    let len_bytes = columns
+        .checked_mul(element)
+        .ok_or_else(|| Error::weight(name, "row length in bytes overflows u64"))?;
+    let stride_bytes = row_stride
+        .checked_mul(element)
+        .ok_or_else(|| Error::weight(name, "row stride in bytes overflows u64"))?;
     let bytes = |value: u64| {
         usize::try_from(value).map_err(|_| Error::weight(name, "a row is past usize::MAX"))
     };
     Ok(Some(Run {
         location,
         start: bytes(first)?,
-        len: bytes(columns * element)?,
+        len: bytes(len_bytes)?,
         rows: bytes(rows)?,
-        stride: bytes(row_stride * element)?,
+        stride: bytes(stride_bytes)?,
     }))
 }
 
@@ -1113,11 +1182,19 @@ impl<'l> VarBuilder<'l> {
     pub fn get_rows(&self, shape: impl Into<Shape>, name: &str, first: usize) -> Result<Tensor> {
         let shape = shape.into();
         let tensor = self.name(name);
-        let row: u64 = shape.dims().iter().skip(1).map(|dim| *dim as u64).product();
+        let row = shape
+            .dims()
+            .iter()
+            .skip(1)
+            .try_fold(1_u64, |acc, &dim| acc.checked_mul(dim as u64))
+            .ok_or_else(|| Error::weight(&tensor, "row extent overflows u64"))?;
+        let start = (first as u64)
+            .checked_mul(row)
+            .ok_or_else(|| Error::weight(&tensor, "starting row element offset overflows u64"))?;
 
         let source = WeightSource::Region {
             tensor: tensor.clone(),
-            start: first as u64 * row,
+            start,
             shape: shape.clone(),
         };
         self.load(&tensor, &source, Layout::ROW_MAJOR, &shape, false)
@@ -1294,6 +1371,121 @@ mod tests {
         let text = computed.to_string();
         let tail = text.split("|computed:weights::Linear:").nth(1).unwrap();
         assert_eq!(tail.len(), 64, "a SHA-256 digest in hexadecimal");
+    }
+
+    #[test]
+    fn weight_key_eq_and_hash_ignore_stored_dtype() {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+        let shard = tempfile::NamedTempFile::new().unwrap();
+        let file = FileIdentity::of(shard.path()).unwrap();
+        let key_bf16 = WeightKey {
+            files: vec![file.clone()],
+            dtype: DType::F32,
+            stored: DType::BF16,
+            layout: Layout::ROW_MAJOR,
+            tensors: vec!["w".to_owned()],
+            shape: Shape::from((2, 2)),
+            regions: vec![Region::whole("w", &[2, 2])],
+            provenance: None,
+        };
+        let key_f32 = WeightKey {
+            stored: DType::F32,
+            ..key_bf16.clone()
+        };
+        assert_eq!(key_bf16, key_f32);
+        let hash = |k: &WeightKey| {
+            let mut h = DefaultHasher::new();
+            k.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&key_bf16), hash(&key_f32));
+        assert_eq!(key_bf16.to_string(), key_f32.to_string());
+    }
+
+    #[test]
+    fn source_names_deduplicates_parts_preserving_order() {
+        let source = WeightSource::Parts {
+            parts: vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+            shape: Shape::from((5, 2)),
+            block: None,
+        };
+        assert_eq!(source_names(&source), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn zero_norm_weight_norm_and_policy_violation_are_rejected() {
+        use safetensors::Dtype as FormatDtype;
+        use safetensors::tensor::TensorView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zeros = [0u8; 16];
+        let gain = 1.0_f32.to_le_bytes();
+        let views = [
+            (
+                "v",
+                TensorView::new(FormatDtype::F32, vec![1, 4], &zeros).unwrap(),
+            ),
+            (
+                "g",
+                TensorView::new(FormatDtype::F32, vec![1], &gain).unwrap(),
+            ),
+            (
+                "q",
+                TensorView::new(FormatDtype::F8_E4M3, vec![4], &[0u8; 4]).unwrap(),
+            ),
+        ];
+        let bytes = safetensors::serialize(views, None).unwrap();
+        std::fs::write(dir.path().join("model.safetensors"), bytes).unwrap();
+
+        let cp = Checkpoint::open(dir.path()).unwrap();
+        let meta = crate::MetaWeights::new();
+
+        // Policy check enforced even when CheckpointLoader::new is called directly.
+        let bad_policy = CheckpointLoader::new(&cp, &meta, Some(DType::BF16));
+        let err = bad_policy
+            .weight_norm_with_key("w", "v", "g", None)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Policy { .. }),
+            "expected Policy, got {err}"
+        );
+
+        // Zero L2 norm is refused rather than producing NaN.
+        let dir2 = tempfile::tempdir().unwrap();
+        let views2 = [
+            (
+                "v",
+                TensorView::new(FormatDtype::F32, vec![1, 4], &zeros).unwrap(),
+            ),
+            (
+                "g",
+                TensorView::new(FormatDtype::F32, vec![1], &gain).unwrap(),
+            ),
+        ];
+        std::fs::write(
+            dir2.path().join("model.safetensors"),
+            safetensors::serialize(views2, None).unwrap(),
+        )
+        .unwrap();
+        struct HostStore;
+        impl RetainedWeights for HostStore {
+            fn retained(&self, _: &WeightKey, _: &Shape) -> Result<Option<Tensor>> {
+                Ok(None)
+            }
+            fn publish(&self, key: &WeightKey, shape: &Shape, _: &[u8]) -> Result<Tensor> {
+                Ok(ops::meta_tensor(shape.clone(), key.dtype)?)
+            }
+            fn writable(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor> {
+                Ok(ops::meta_tensor(shape.clone(), key.dtype)?)
+            }
+        }
+        let cp2 = Checkpoint::open(dir2.path()).unwrap();
+        let loader = CheckpointLoader::new(&cp2, &HostStore, None);
+        let err = loader
+            .weight_norm_with_key("w", "v", "g", None)
+            .unwrap_err();
+        assert!(err.to_string().contains("zero or non-finite"), "{err}");
     }
 
     /// The run of `rows` rows of `len` elements of `tensor` of `extents`, the first from element

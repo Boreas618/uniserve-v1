@@ -9,22 +9,18 @@ mod store;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant as Clock;
 
 use hlse::abi;
 use hlse_core::Registry as CoreRegistry;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use sha2::Digest as _;
 use wasmtime::{Linker, Store};
 
-pub use self::imports::PROBE;
+pub(crate) use self::imports::PROBE;
 pub(crate) use self::imports::shared_linker;
-use self::store::exchange_respond;
 pub use self::store::{Budget, Entry, Origin, Span, replenish_budget, take_crossings};
 pub(crate) use self::store::{
-    KERNEL, ModuleExports, StoreState, arm_budget, classify_trap, exchange, new_store, observe,
-    respond,
+    KERNEL, ModuleExports, StoreState, arm_budget, classify_trap, exchange_respond, new_store,
+    observe,
 };
 use crate::objects::Objects;
 use crate::{Error, Result};
@@ -47,8 +43,9 @@ pub struct Module {
     /// module compiled in memory alone ([`Module::new`]).
     pub(crate) compiled: Option<Arc<Path>>,
     /// Cached sealed registration table declared by `main`, shared across all clones so metadata
-    /// probes (`serves`, `kernels`) instantiate a module at most once per process.
-    registrations: Arc<OnceLock<Result<CoreRegistry<()>>>>,
+    /// probes (`serves`, `kernels`) instantiate a module at most once per process. Only successful
+    /// evaluations are cached so a transient or tight-budget failure is never permanently poisoned.
+    registrations: Arc<OnceLock<CoreRegistry<()>>>,
     /// The `kernels` directories of the path packages a build made the module from, each by its
     /// package's name ([`Module::kernel_directories`]); none for a module compiled from bytes.
     pub(crate) kernels: Arc<[(String, PathBuf)]>,
@@ -72,10 +69,11 @@ impl Module {
     /// [`Error::Load`] for invalid bytes, any import outside `"hlse"`, or another SDK's ABI.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         checked(bytes)?;
+        let bytes_digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
         let module = crate::compiling(|| wasmtime::Module::new(crate::engine()?, bytes))
             .map_err(|error| Error::Load(format!("the bytes do not compile: {error}")))?;
 
-        Ok(Self::from_compiled(module, bytes, None))
+        Ok(Self::from_compiled(module, bytes, bytes_digest, None))
     }
 
     /// The module `bytes` as [`Module::new`] checks and compiles it, its machine code kept in the
@@ -102,7 +100,8 @@ impl Module {
     pub fn cached(bytes: &[u8], cache: &Path) -> Result<Self> {
         checked(bytes)?;
         let engine = crate::engine()?;
-        let name = compiled_name(engine, bytes);
+        let bytes_digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        let name = compiled_name(engine, &bytes_digest);
         let path = cache.join(COMPILED).join(&name);
         let context = format!("wasmtime code {name}");
 
@@ -155,15 +154,25 @@ impl Module {
             }
         };
 
-        Ok(Self::from_compiled(module, bytes, Some(Arc::from(cache))))
+        Ok(Self::from_compiled(
+            module,
+            bytes,
+            bytes_digest,
+            Some(Arc::from(cache)),
+        ))
     }
 
     /// The module `module`, compiled from `bytes` that [`checked`] accepted.
-    fn from_compiled(module: wasmtime::Module, bytes: &[u8], compiled: Option<Arc<Path>>) -> Self {
+    fn from_compiled(
+        module: wasmtime::Module,
+        bytes: &[u8],
+        bytes_digest: [u8; 32],
+        compiled: Option<Arc<Path>>,
+    ) -> Self {
         Self {
             module,
             bytes: bytes.into(),
-            bytes_digest: sha2::Sha256::digest(bytes).into(),
+            bytes_digest,
             compiled,
             registrations: Arc::new(OnceLock::new()),
             kernels: Arc::from(Vec::new()),
@@ -247,38 +256,64 @@ impl Module {
     ///
     /// [`Error::Load`] if instantiation or `main` fails.
     pub fn registrations(&self, budget: Budget) -> Result<&CoreRegistry<()>> {
-        let result = self.registrations.get_or_init(|| {
-            // Reading the registrations runs `main` alone: it is lent the services of every
-            // host, and what it writes or reads of the deployment's series is none.
-            let objects = Objects::new(
-                Arc::new(crate::Unread),
-                Arc::new(crate::Discard),
-                Arc::new(crate::Unreachable),
-            );
-            let linker = shared_linker()?;
-            let mut store = new_store(objects, budget)?;
-            self.run_main(&mut store, linker, Origin::Deployment, budget)?;
-            let mut keys = CoreRegistry::new();
-            let table = &store.data().table;
-            for interface in table.interfaces() {
-                for (key, _) in table.all(interface) {
-                    let _ = keys.register(interface, key, ());
-                }
+        if let Some(cached) = self.registrations.get() {
+            return Ok(cached);
+        }
+        // Reading the registrations runs `main` alone: it is lent the services of every host, and
+        // what it writes or reads of the deployment's series is none. Failures are intentionally
+        // not cached so a later call with a larger budget can succeed.
+        let objects = Objects::new(
+            Arc::new(crate::Unread),
+            Arc::new(crate::Discard),
+            Arc::new(crate::Unreachable),
+        );
+        let linker = shared_linker()?;
+        let mut store = new_store(objects, budget)?;
+        self.run_main(&mut store, linker, Origin::Deployment, budget)?;
+        let mut keys = CoreRegistry::new();
+        let table = &store.data().table;
+        for interface in table.interfaces() {
+            for (key, _) in table.all(interface) {
+                let _ = keys.register(interface, key, ());
             }
-            keys.seal();
-            Ok(keys)
-        });
-        result.as_ref().map_err(Clone::clone)
+        }
+        keys.seal();
+        Ok(self.registrations.get_or_init(|| keys))
     }
 
     /// Instantiates this compiled module against `linker` in `store` and runs its `main` under
-    /// `origin` and `budget`, recording its exports in `store`.
+    /// `origin` and `budget`, recording its exports in `store` and renewing its handle table.
     pub(crate) fn run_main(
         &self,
         store: &mut Store<StoreState>,
         linker: &Linker<StoreState>,
         origin: Origin,
         budget: Budget,
+    ) -> Result<ModuleExports> {
+        self.run_main_inner(store, linker, origin, budget, true)
+    }
+
+    /// Instantiates this compiled module into `store` with a freshly allocated handle table
+    /// without exiting the previous slot (used during transactional store rebuilds).
+    pub(crate) fn run_main_fresh(
+        &self,
+        store: &mut Store<StoreState>,
+        linker: &Linker<StoreState>,
+        origin: Origin,
+        budget: Budget,
+    ) -> Result<(ModuleExports, usize)> {
+        let exports = self.run_main_inner(store, linker, origin, budget, false)?;
+        let slot = store.data().instance(origin);
+        Ok((exports, slot))
+    }
+
+    fn run_main_inner(
+        &self,
+        store: &mut Store<StoreState>,
+        linker: &Linker<StoreState>,
+        origin: Origin,
+        budget: Budget,
+        exit_previous: bool,
     ) -> Result<ModuleExports> {
         arm_budget(store, budget)?;
         let instance = linker
@@ -291,7 +326,11 @@ impl Module {
             Origin::Builtin => store.data_mut().builtins_exports = shared,
             Origin::Deployment => store.data_mut().deployment_exports = shared,
         }
-        store.data_mut().renew(origin)?;
+        if exit_previous {
+            store.data_mut().renew(origin)?;
+        } else {
+            store.data_mut().allocate_instance(origin)?;
+        }
         store.data_mut().activate(origin);
         store.data_mut().fault = None;
         store.data_mut().panic = None;
@@ -310,142 +349,44 @@ impl Module {
     }
 }
 
-/// A standalone single-module instance (convenience wrapper used by tests and module inspection).
-pub struct Instance {
-    store: Store<StoreState>,
-    exports: ModuleExports,
-    budget: Budget,
-    ended: Option<Error>,
-}
-
-impl Instance {
-    /// Instantiates `module` with `objects`, runs its `main`, and seals its registration table.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Load`] if compilation, linking, or `main` fails.
-    pub fn new(module: &Module, objects: Objects, budget: Budget) -> Result<Self> {
-        let linker = shared_linker()?;
-        let mut store = new_store(objects, budget)?;
-        let exports = module.run_main(&mut store, linker, Origin::Deployment, budget)?;
-        store.data_mut().table.seal();
-
-        Ok(Self {
-            store,
-            exports,
-            budget,
-            ended: None,
-        })
-    }
-
-    /// The sealed registration table populated by `main`.
-    pub fn table(&self) -> &CoreRegistry<Entry> {
-        &self.store.data().table
-    }
-
-    /// The instance's base objects and handle table.
-    pub fn objects(&self) -> &Objects {
-        &self.store.data().objects
-    }
-
-    /// Mutable access to the instance's base objects and handle table.
-    pub fn objects_mut(&mut self) -> &mut Objects {
-        &mut self.store.data_mut().objects
-    }
-
-    /// Hands every span closed by calls into this instance to `observer`.
-    pub fn observe(&mut self, observer: impl FnMut(&Span) + Send + 'static) {
-        self.store.data_mut().observer = Some(Box::new(observer));
-    }
-
-    /// Why this instance ended, if it did.
-    pub fn ended(&self) -> Option<String> {
-        self.ended.as_ref().map(ToString::to_string)
-    }
-
-    /// Invokes method `method` of the implementation of `interface` covering `key` on `input`.
-    pub fn invoke(
-        &mut self,
-        interface: &str,
-        key: &str,
-        method: u32,
-        input: &[u8],
-    ) -> Result<Vec<u8>> {
-        if let Some(ended) = &self.ended {
-            return Err(ended.clone());
-        }
-        let observed = self.store.data().observer.is_some();
-        let (path, entry) = self
-            .store
-            .data()
-            .table
-            .resolve_with_path(interface, key)
-            .map(|(path, entry)| (observed.then(|| path.to_owned()), *entry))
-            .ok_or_else(|| Error::Unresolved {
-                interface: interface.to_owned(),
-                key: key.to_owned(),
-            })?;
-
-        arm_budget(&mut self.store, self.budget)?;
-        self.store.data_mut().activate(entry.origin);
-        self.store.data_mut().fault = None;
-        self.store.data_mut().panic = None;
-
-        let start = observed.then(Clock::now);
-        let result = exchange_respond(&mut self.store, &self.exports, entry, method, input);
-        if let Some(start) = start {
-            let span = Span {
-                interface: interface.to_owned(),
-                key: path.unwrap_or_default(),
-                method,
-                module: true,
-                start,
-                end: Clock::now(),
-            };
-            observe(self.store.data_mut(), &span);
-        }
-
-        match result {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let classified = classify_trap(self.store.data_mut(), &error);
-                self.ended = Some(classified.clone());
-                Err(classified)
-            }
-        }
-    }
-
-    /// [`Self::invoke`] encoding `arguments` and decoding `R`.
-    pub fn call<A: Serialize, R: DeserializeOwned>(
-        &mut self,
-        interface: &str,
-        key: &str,
-        method: u32,
-        arguments: &A,
-    ) -> Result<R> {
-        let input = abi::encode(arguments).map_err(|error| Error::Call(error.to_string()))?;
-        let output = self.invoke(interface, key, method, &input)?;
-
-        abi::decode(&output).map_err(|error| {
-            let reason = format!("{interface}::{method} at `{key}` responded {error}");
-            let ended = Error::Ended(reason);
-            self.ended = Some(ended.clone());
-            ended
-        })
-    }
-}
-
-/// Checks the module `bytes` before anything compiles, reads or keeps code of them: they speak
-/// the encodings of this base's SDK (a module speaks those of the SDK it was built against, and
-/// only one of this base's SDK reads and writes what this base does), and they import only from
-/// `"hlse"`, as the bytes themselves state it.
+/// Checks the module `bytes` in a single `wasmparser` pass before anything compiles, reads or
+/// keeps code of them: they speak the encodings of this base's SDK and import only from `"hlse"`.
 ///
 /// # Errors
 ///
 /// [`Error::Load`] for bytes that do not parse, another SDK's ABI identity, or an import
 /// outside `"hlse"`.
 fn checked(bytes: &[u8]) -> Result<()> {
-    let built = identity(bytes)?;
+    let malformed = |error: wasmparser::BinaryReaderError| {
+        Error::Load(format!("the module does not parse: {error}"))
+    };
+    let mut built: Option<String> = None;
+
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        match payload.map_err(malformed)? {
+            wasmparser::Payload::CustomSection(section)
+                if built.is_none() && section.name() == abi::IDENTITY_SECTION =>
+            {
+                built = Some(String::from_utf8_lossy(section.data()).into_owned());
+            }
+            wasmparser::Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import.map_err(malformed)?;
+                    if import.module != abi::IMPORTS {
+                        return Err(Error::Load(format!(
+                            "the module imports `{}::{}`, which is forbidden (only `{}` imports \
+                             are allowed)",
+                            import.module,
+                            import.name,
+                            abi::IMPORTS
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     if built.as_deref() != Some(abi::IDENTITY) {
         return Err(Error::Load(format!(
             "the module was built against the SDK of ABI identity {}, and this base speaks \
@@ -454,62 +395,36 @@ fn checked(bytes: &[u8]) -> Result<()> {
             abi::IDENTITY
         )));
     }
-
-    let malformed = |error: wasmparser::BinaryReaderError| {
-        Error::Load(format!("the module does not parse: {error}"))
-    };
-    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-        let wasmparser::Payload::ImportSection(section) = payload.map_err(malformed)? else {
-            continue;
-        };
-        for import in section.into_imports() {
-            let import = import.map_err(malformed)?;
-            if import.module != abi::IMPORTS {
-                return Err(Error::Load(format!(
-                    "the module imports `{}::{}`, which is forbidden (only `{}` imports are \
-                     allowed)",
-                    import.module,
-                    import.name,
-                    abi::IMPORTS
-                )));
-            }
-        }
-    }
     Ok(())
 }
 
-/// The ABI identity of the SDK `bytes` was built against: its custom section
-/// [`abi::IDENTITY_SECTION`] as text, `None` for a module that holds none.
-///
-/// # Errors
-///
-/// [`Error::Load`] for bytes that do not parse as a module.
-fn identity(bytes: &[u8]) -> Result<Option<String>> {
-    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-        let payload =
-            payload.map_err(|error| Error::Load(format!("the module does not parse: {error}")))?;
-        if let wasmparser::Payload::CustomSection(section) = payload
-            && section.name() == abi::IDENTITY_SECTION
-        {
-            return Ok(Some(String::from_utf8_lossy(section.data()).into_owned()));
-        }
+/// Deterministic `std::hash::Hasher` adapter backed by SHA-256 so engine compatibility hashes
+/// remain stable across Rust compiler releases (unlike `std::hash::DefaultHasher`).
+struct Sha256Hasher(sha2::Sha256);
+
+impl std::hash::Hasher for Sha256Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
     }
-    Ok(None)
+
+    fn finish(&self) -> u64 {
+        let digest = self.0.clone().finalize();
+        u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ])
+    }
 }
 
-/// The file name of the compiled code of `bytes` under `engine`: the digest of the bytes and the
-/// engine's compatibility hash, which changes with wasmtime's version and its configuration.
-fn compiled_name(engine: &wasmtime::Engine, bytes: &[u8]) -> String {
+/// The file name of the compiled code of `bytes` under `engine`: the precomputed SHA-256 digest of
+/// the module bytes and a deterministic SHA-256 hash of the engine's compatibility hash.
+fn compiled_name(engine: &wasmtime::Engine, bytes_digest: &[u8; 32]) -> String {
     use std::hash::{Hash as _, Hasher as _};
 
-    let mut digest = hlse_core::sha256::Sha256::new();
-    digest.update(bytes);
-    let digest: String = digest
-        .finalize()
+    let digest: String = bytes_digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let mut compatibility = std::hash::DefaultHasher::new();
+    let mut compatibility = Sha256Hasher(sha2::Sha256::new());
     engine
         .precompile_compatibility_hash()
         .hash(&mut compatibility);
@@ -636,8 +551,8 @@ mod tests {
         assert!(first.resolve("Schedule", "schedule").is_some());
         assert!(first.resolve("Runner", "runner").is_some());
 
-        let instance = Instance::new(
-            builtins,
+        let linker = shared_linker().expect("linker");
+        let mut store = new_store(
             crate::Objects::new(
                 Arc::new(crate::Unread),
                 Arc::new(crate::Discard),
@@ -645,13 +560,16 @@ mod tests {
             ),
             Budget::MODEL,
         )
-        .expect("builtins instantiate");
+        .expect("store");
+        let exports = builtins
+            .run_main(&mut store, linker, Origin::Builtin, Budget::MODEL)
+            .expect("builtins instantiate");
         assert!(
-            instance.exports.invoke_fast.is_some(),
+            exports.invoke_fast.is_some(),
             "hlse-builtins must export hlse_invoke_fast"
         );
         assert!(
-            instance.exports.launch.is_some(),
+            exports.launch.is_some(),
             "hlse-builtins must export hlse_launch"
         );
     }

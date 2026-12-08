@@ -25,17 +25,15 @@ pub use build::{BUILD_TIMEOUT, built_kernel_directories, clean_root, tree_builti
 pub use egress::{Egress, Unreachable};
 pub use hlse::abi::{Argument, Level};
 pub use hlse_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
-pub use instance::{
-    Budget, Entry, Instance, Module, Origin, PROBE, Span, replenish_budget, take_crossings,
-};
+pub use instance::{Budget, Entry, Module, Origin, Span, replenish_budget, take_crossings};
 pub use mount_table::{Lease, MountTable};
 pub use objects::{
     HostObject, Koid, ObjectEntry, Objects, Tracer, check_operator_arguments, decode_borrowed,
     koid, module_extra_borrows, ok_reply, reply, sanitizer, tensor_extra_borrows,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use probes::close_probe;
-pub use probes::{Closed, Observer, Probes, Record, Runtime, interface_functions, kernel_function};
+pub use probes::{
+    Closed, Observer, Probes, Record, Runtime, close_probe, interface_functions, kernel_function,
+};
 pub use registry::Registry;
 pub use stats::{Discard, Kind, Sample, Series, Sink, Unread};
 
@@ -43,7 +41,7 @@ impl Objects {
     /// The object table every host builds on: the services every module instance is lent
     /// whatever interface it implements — the `Metrics` service (clock, structured log,
     /// metrics written to `sink`, and time series read from `series`) and the `Io` service
-    /// carried by `egress` ([`crate::egress`]). A host adds the services of its interface to it
+    /// carried by `egress` ([`Egress`]). A host adds the services of its interface to it
     /// ([`Self::register_service`]).
     pub fn new(series: Arc<dyn Series>, sink: Arc<dyn Sink>, egress: Arc<dyn Egress>) -> Self {
         let mut objects = Self::with_metrics(stats::MetricsBackend::new(series, sink));
@@ -53,17 +51,11 @@ impl Objects {
 }
 
 /// Wall-clock period of one wasmtime epoch tick, in milliseconds.
-pub const EPOCH_TICK_MS: u64 = 10;
+pub(crate) const EPOCH_TICK_MS: u64 = 10;
 
 /// Monotonic tick counter incremented right before `wasmtime::Engine::increment_epoch` so
 /// per-crossing wasm-only time accounting reads one atomic instead of calling `Instant::now()`.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-
-/// Current engine epoch tick (relaxed atomic load; used on every boundary hook).
-#[inline]
-pub(crate) fn current_epoch() -> u64 {
-    EPOCH.load(Ordering::Relaxed)
-}
 
 /// Current engine epoch tick with Acquire ordering, pairing with the ticker's Release increment.
 #[inline]
@@ -117,9 +109,9 @@ impl std::error::Error for Error {}
 /// The result of a call through the registry.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The threads a module's functions compile on ([`compiling`]): enough to compile a large module
-/// in parallel, few enough to leave most of the host's cores alone.
-const COMPILING_THREADS: usize = 16;
+/// Maximum threads a module's functions compile on ([`compiling`]): bounded by host
+/// parallelism and capped at 16 to leave cores free for serving.
+const MAX_COMPILING_THREADS: usize = 16;
 
 /// Runs `work`, a compilation of a module, on a pool of threads of the lowest CPU priority
 /// (`nice` 19): wasmtime compiles a module's functions in parallel on the rayon pool it runs in,
@@ -129,8 +121,12 @@ const COMPILING_THREADS: usize = 16;
 pub fn compiling<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, MAX_COMPILING_THREADS);
         rayon::ThreadPoolBuilder::new()
-            .num_threads(COMPILING_THREADS)
+            .num_threads(threads)
             .thread_name(|index| format!("hlse-compile-{index}"))
             .start_handler(|_| {
                 // `None` names the calling thread, whose nice value Linux keeps apart from its
@@ -150,11 +146,12 @@ pub fn compiling<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 /// The process's one wasmtime engine, with fuel metering and epoch interruption enabled.
 ///
 /// Spawns one daemon ticker thread (`hlse-epoch`) incrementing the engine's epoch every
-/// [`EPOCH_TICK_MS`] milliseconds so runaway calls trap within their wall-clock deadline.
+/// 10 ms so runaway calls trap within their wall-clock deadline.
 ///
 /// # Errors
 ///
-/// [`Error::Load`] when wasmtime has no engine for this host.
+/// [`Error::Load`] when wasmtime has no engine for this host or the epoch ticker thread cannot
+/// start.
 pub fn engine() -> Result<&'static wasmtime::Engine> {
     static ENGINE: OnceLock<std::result::Result<wasmtime::Engine, String>> = OnceLock::new();
 
@@ -168,7 +165,7 @@ pub fn engine() -> Result<&'static wasmtime::Engine> {
         let engine = wasmtime::Engine::new(&config)
             .map_err(|error| format!("this host has no engine for package modules: {error}"))?;
         let ticker = engine.clone();
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("hlse-epoch".to_owned())
             .spawn(move || {
                 loop {
@@ -176,7 +173,8 @@ pub fn engine() -> Result<&'static wasmtime::Engine> {
                     EPOCH.fetch_add(1, Ordering::Release);
                     ticker.increment_epoch();
                 }
-            });
+            })
+            .map_err(|error| format!("starting the wasmtime epoch ticker thread: {error}"))?;
         Ok(engine)
     });
     engine.as_ref().map_err(|error| Error::Load(error.clone()))

@@ -45,6 +45,25 @@ use tensor::{DType, Shape};
 use crate::error::{Error, Result};
 use crate::reads::{self, Piece, Shard};
 
+/// Validates that `relative` is a safe checkpoint-relative path with no empty segments,
+/// parent/current-directory traversal (`.`, `..`), NUL bytes, backslashes, or leading root.
+pub(crate) fn validate_relative_path(context: &Path, relative: &str) -> Result<()> {
+    let invalid = relative.is_empty()
+        || relative.contains('\0')
+        || relative.contains('\\')
+        || Path::new(relative).is_absolute()
+        || relative
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..");
+    if invalid {
+        return Err(Error::Checkpoint {
+            path: context.to_path_buf(),
+            problem: format!("path `{relative}` is not a safe checkpoint-relative path"),
+        });
+    }
+    Ok(())
+}
+
 /// The bytes of a shard before its header's JSON body: the body's length, as a `u64`.
 const HEADER_PREFIX: u64 = 8;
 
@@ -127,6 +146,7 @@ impl Source {
     ///
     /// When the file exists and cannot be read or is not JSON.
     pub fn sidecar(&self, relative: &str) -> Result<Option<serde_json::Value>> {
+        validate_relative_path(self.directory(), relative)?;
         let path = self.directory().join(relative);
         if !path.is_file() {
             return Ok(None);
@@ -174,7 +194,7 @@ impl Source {
 
 /// What a deployment names of one model's files, each where its caller resolved it: the
 /// checkpoint, the base release the checkpoint continues, and the adapter fused into it. A model
-/// family composes them into one [`Checkpoint`] by what the checkpoint's manifests declare.
+/// family composes them into one [`crate::Checkpoint`] by what the checkpoint's manifests declare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sources {
     /// The checkpoint the deployment serves.
@@ -241,6 +261,9 @@ impl std::fmt::Display for FileIdentity {
 pub struct CheckpointFile {
     path: PathBuf,
     identity: FileIdentity,
+    /// Filesystem stat identity (`dev:ino:mtime:ctime`) captured when the shard was opened,
+    /// used by [`Checkpoint::is_current`] for both local and snapshot checkpoints.
+    opened_stat: FileIdentity,
     /// Bytes of the file before the tensor payload.
     header: u64,
     /// The header's `__metadata__` block: the exporter's free-form statements about the file.
@@ -258,6 +281,11 @@ impl CheckpointFile {
     /// The shard's path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the underlying file on disk still matches the stat captured at open time.
+    pub(crate) fn is_current(&self) -> bool {
+        FileIdentity::of(&self.path).ok().as_ref() == Some(&self.opened_stat)
     }
 
     /// The header's `__metadata__` block, empty when the exporter wrote none.
@@ -278,6 +306,7 @@ impl CheckpointFile {
         Ok(Self {
             path: self.path.clone(),
             identity: self.identity.clone(),
+            opened_stat: self.opened_stat.clone(),
             header: self.header,
             metadata: self.metadata.clone(),
             file,
@@ -288,7 +317,7 @@ impl CheckpointFile {
 /// Where one tensor lives: which shard, which element type and extents, and which bytes.
 #[derive(Clone, Debug)]
 pub struct TensorLocation {
-    /// Index into [`Checkpoint::files`].
+    /// Index into [`crate::Checkpoint::files`].
     pub file: usize,
     /// The tensor's name in the checkpoint.
     pub tensor: String,
@@ -441,7 +470,11 @@ impl Shards {
                     path: path.clone(),
                     source,
                 })?;
-                let identity = source.identity(path)?;
+                let opened_stat = FileIdentity::of(path)?;
+                let identity = match source {
+                    Source::Local(_) => opened_stat.clone(),
+                    Source::Snapshot(_) => source.identity(path)?,
+                };
                 let (length, stated) =
                     SafeTensors::read_metadata(&map).map_err(|problem| Error::Checkpoint {
                         path: path.clone(),
@@ -462,6 +495,7 @@ impl Shards {
                     CheckpointFile {
                         path: path.clone(),
                         identity,
+                        opened_stat,
                         header,
                         metadata,
                         file,
@@ -546,12 +580,19 @@ impl Shards {
         first
     }
 
-    pub(crate) fn place(&mut self, location: TensorLocation) {
-        if !self.dtypes.contains(&location.dtype) {
-            self.dtypes.push(location.dtype);
+    /// Inserts a batch of tensor locations and re-sorts the tensor index once.
+    pub(crate) fn place_all(&mut self, locations: impl IntoIterator<Item = TensorLocation>) {
+        let mut added = false;
+        for location in locations {
+            if !self.dtypes.contains(&location.dtype) {
+                self.dtypes.push(location.dtype);
+            }
+            self.tensors.insert(location.tensor.clone(), location);
+            added = true;
         }
-        self.tensors
-            .insert_sorted(location.tensor.clone(), location);
+        if added {
+            self.tensors.sort_unstable_keys();
+        }
     }
 
     /// Every element type the shard set's tensors hold, each once.
@@ -641,6 +682,7 @@ fn shards_from_index(index: &Path) -> Result<Vec<PathBuf>> {
     let mut seen = std::collections::BTreeSet::new();
     let mut paths = Vec::new();
     for shard in parsed.weight_map.into_values() {
+        validate_relative_path(index, &shard)?;
         if seen.insert(shard.clone()) {
             paths.push(root.join(shard));
         }
