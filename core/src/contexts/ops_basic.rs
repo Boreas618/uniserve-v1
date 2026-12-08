@@ -11,7 +11,7 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
 use super::keys::{Chained, chain_of};
-use super::ops_reserve::{split_emptied, unplaced_marks};
+use super::ops_reserve::{split_emptied, unplaced_marks, upper_through};
 #[cfg(verus_keep_ghost)]
 use super::safety::*;
 use super::safety::{cells_fit_exec, dec_held_cell, inc_unheld_named};
@@ -92,11 +92,106 @@ fn empty_row(indices: usize) -> (row: Vec<Cell>)
 }
 
 
-/// Empties every cell of `tab`, whose rows hold `indices` cells each, in place, releasing each
-/// `Cell::Shared` reference from `held` / `unheld_named`, and returns every `(row, index)` cell
-/// that was not empty.
+/// Active-cell bounds of a running request's table: every non-empty cell of an overwritten
+/// context lies at `snap_slot[c]`, and every non-empty cell of an appended context lies within
+/// its sliding window and reservation.
+pub(crate) open spec fn spec_active_bounds(
+    decls: Seq<ContextDecl>,
+    tab: Seq<Vec<Cell>>,
+    snap_slot: Seq<Option<usize>>,
+    n: int,
+    upper: int,
+    has_steps: bool,
+    b: int,
+    indices: int,
+) -> bool {
+    &&& snap_slot.len() == decls.len()
+    &&& tab.len() == decls.len()
+    &&& forall|c: int, k: int|
+        0 <= c < decls.len() && 0 <= k < indices && (#[trigger] tab[c]@[k]) != Cell::Empty ==> {
+            let d = decls[c];
+            if d.kind == Kind::Overwrite {
+                snap_slot[c] == Some(k as usize)
+            } else {
+                let uc = upper + if has_steps { d.ahead as int } else { 0 };
+                &&& k * b < uc
+                &&& (d.window == 0 || (k + 1) * b + (d.window as int) > n)
+            }
+        }
+}
+
+/// Every well-formed running request satisfies [`spec_active_bounds`].
+pub(super) proof fn lemma_wf_active_bounds(s: Contexts, r: int)
+    requires
+        s.state_wf(),
+        s.snap_slot_inv(),
+        0 <= r < s.reqs@.len(),
+        s.reqs@[r].state == RequestState::Running,
+    ensures
+        spec_upper(s.reqs@[r]) <= s.max_len as int,
+        spec_active_bounds(
+            s.decls@,
+            s.reqs@[r].tab@,
+            s.reqs@[r].snap_slot@,
+            s.reqs@[r].n as int,
+            spec_upper(s.reqs@[r]),
+            s.reqs@[r].steps@.len() > 0,
+            s.block_size as int,
+            s.num_indices as int,
+        ),
+{
+    reveal(Contexts::snap_slot_inv);
+    let req = s.reqs@[r];
+    let b = s.block_size as int;
+    assert(s.reqs@[r] == req);
+    assert(s.req_inv());
+    assert(spec_upper(req) <= s.max_len as int);
+    assert forall|c: int, k: int|
+        0 <= c < s.decls@.len() && 0 <= k < s.num_indices as int && (#[trigger] req.tab@[c]@[k]) != Cell::Empty
+    implies {
+        let d = s.decls@[c];
+        if d.kind == Kind::Overwrite {
+            req.snap_slot@[c] == Some(k as usize)
+        } else {
+            let uc = spec_upper(req) + if req.steps@.len() > 0 { d.ahead as int } else { 0 };
+            &&& k * b < uc
+            &&& (d.window == 0 || (k + 1) * b + (d.window as int) > req.n as int)
+        }
+    } by {
+        let d = s.decls@[c];
+        if d.kind == Kind::Overwrite {
+            assert(req.snap_slot@[c] == Some(k as usize));
+        } else {
+            match req.tab@[c]@[k] {
+                Cell::Empty => {},
+                Cell::Own => {
+                    assert(k * b < spec_upper_c(req, d.ahead as nat));
+                    assert(spec_filled_cell(s, req, c, k));
+                },
+                Cell::Shared(_) => {
+                    assert((k + 1) * b <= req.n as int);
+                    assert(k * b < (k + 1) * b) by (nonlinear_arith)
+                        requires b >= 1;
+                    assert(req.n as int <= spec_upper(req));
+                    assert(d.window == 0 || (k + 1) * b + (d.window as int) > req.n as int);
+                },
+            }
+        }
+    };
+}
+
+/// Empties every cell of `tab` in place over only the active cells of each context (`snap_slot[c]`
+/// in O(1) for `Kind::Overwrite`, and the active window/reservation range `[lo .. hi)` for
+/// `Kind::Append`), releasing each `Cell::Shared` reference from `held` / `unheld_named`, clearing
+/// `snap_slot`, and returning every `(row, index)` cell that was not empty.
 fn clear_cells(
+    decls: &Vec<ContextDecl>,
     tab: &mut Vec<Vec<Cell>>,
+    snap_slot: &mut Vec<Option<usize>>,
+    n: usize,
+    upper: usize,
+    has_steps: bool,
+    b: usize,
     indices: usize,
     held: &mut DenseMap<Key, usize>,
     unheld_named: &mut DenseMap<(usize, usize), usize>,
@@ -106,7 +201,13 @@ fn clear_cells(
     Ghost(reqs_len): Ghost<int>,
 ) -> (released: Vec<(usize, usize)>)
     requires
-        forall|c: int| 0 <= c < old(tab)@.len() ==> (#[trigger] old(tab)@[c])@.len() == indices,
+        b >= 1,
+        old(tab)@.len() == decls@.len(),
+        old(snap_slot)@.len() == decls@.len(),
+        forall|c: int| 0 <= c < decls@.len() ==> (#[trigger] old(tab)@[c])@.len() == indices,
+        forall|c: int| 0 <= c < decls@.len() && (#[trigger] decls@[c]).kind == Kind::Append ==>
+            (upper as int) + (if has_steps { decls@[c].ahead as int } else { 0 }) + (b as int) <= usize::MAX as int,
+        spec_active_bounds(decls@, old(tab)@, old(snap_slot)@, n as int, upper as int, has_steps, b as int, indices as int),
         Contexts::group_held_ok(*old(held), old(holders)@, reqs_len, old(tab)@.len() as int, indices as int),
         Contexts::group_unheld_ok(*old(unheld_named), shared.map_view(), old(held).map_view()),
         shared.wf(),
@@ -120,9 +221,11 @@ fn clear_cells(
             0 <= cell.1 < old(tab)@.len() && 0 <= cell.2 < indices && old(tab)@[cell.1]@[cell.2] == Cell::Shared(d),
     ensures
         final(tab)@.len() == old(tab)@.len(),
+        final(snap_slot)@.len() == old(snap_slot)@.len(),
         forall|c: int| 0 <= c < final(tab)@.len() ==> (#[trigger] final(tab)@[c])@.len() == indices,
         forall|c: int, k: int| 0 <= c < final(tab)@.len() && 0 <= k < indices ==>
             (#[trigger] final(tab)@[c]@[k]) == Cell::Empty,
+        forall|c: int| 0 <= c < final(snap_slot)@.len() ==> (#[trigger] final(snap_slot)@[c]).is_none(),
         Contexts::group_held_ok(*final(held), final(holders)@, reqs_len, old(tab)@.len() as int, indices as int),
         Contexts::group_unheld_ok(*final(unheld_named), shared.map_view(), final(held).map_view()),
         forall|d: Key, cell: (int, int, int)| #[trigger] has_holder(final(holders)@, d, cell) ==>
@@ -137,14 +240,22 @@ fn clear_cells(
     while c < rows
         invariant
             c <= rows,
+            b >= 1,
             rows == old(tab)@.len(),
+            rows == decls@.len(),
             tab@.len() == rows,
+            snap_slot@.len() == rows,
             shared.wf(),
+            forall|cc: int| 0 <= cc < rows && (#[trigger] decls@[cc]).kind == Kind::Append ==>
+                (upper as int) + (if has_steps { decls@[cc].ahead as int } else { 0 }) + (b as int) <= usize::MAX as int,
+            spec_active_bounds(decls@, old(tab)@, old(snap_slot)@, n as int, upper as int, has_steps, b as int, indices as int),
             Contexts::group_held_ok(*held, holders@, reqs_len, rows as int, indices as int),
             Contexts::group_unheld_ok(*unheld_named, shared.map_view(), held.map_view()),
             forall|cc: int| 0 <= cc < rows ==> (#[trigger] tab@[cc])@.len() == indices,
             forall|cc: int, k: int| 0 <= cc < c && 0 <= k < indices ==> (#[trigger] tab@[cc]@[k]) == Cell::Empty,
             forall|cc: int, k: int| c <= cc < rows && 0 <= k < indices ==> (#[trigger] tab@[cc]@[k]) == old(tab)@[cc]@[k],
+            forall|cc: int| 0 <= cc < c ==> (#[trigger] snap_slot@[cc]).is_none(),
+            forall|cc: int| c <= cc < rows ==> (#[trigger] snap_slot@[cc]) == old(snap_slot)@[cc],
             forall|d: Key, cell: (int, int, int)| cell.0 != req_idx && #[trigger] has_holder(holders@, d, cell) ==>
                 has_holder(orig_h, d, cell),
             forall|d: Key, cell: (int, int, int)| cell.0 != req_idx && #[trigger] has_holder(orig_h, d, cell) ==>
@@ -163,62 +274,147 @@ fn clear_cells(
         let mut row: Vec<Cell> = Vec::new();
         tab.set_and_swap(c, &mut row);
         let ghost orig_row = row@;
-        let mut k: usize = 0;
-        while k < indices
-            invariant
-                k <= indices,
-                (c as int) < rows,
-                rows == old(tab)@.len(),
-                tab@.len() == rows,
-                row@.len() == indices,
-                orig_row.len() == indices,
-                shared.wf(),
-                Contexts::group_held_ok(*held, holders@, reqs_len, rows as int, indices as int),
-                Contexts::group_unheld_ok(*unheld_named, shared.map_view(), held.map_view()),
-                forall|j: int| 0 <= j < k ==> row@[j] == Cell::Empty,
-                forall|j: int| k <= j < indices ==> row@[j] == orig_row[j],
-                forall|cc: int| 0 <= cc < rows && cc != c as int ==> (#[trigger] tab@[cc])@.len() == indices,
-                forall|cc: int, j: int| 0 <= cc < c && 0 <= j < indices ==> (#[trigger] tab@[cc]@[j]) == Cell::Empty,
-                forall|cc: int, j: int| c < cc < rows && 0 <= j < indices ==> (#[trigger] tab@[cc]@[j]) == old(tab)@[cc]@[j],
-                forall|d: Key, cell: (int, int, int)| cell.0 != req_idx && #[trigger] has_holder(holders@, d, cell) ==>
-                    has_holder(orig_h, d, cell),
-                forall|d: Key, cell: (int, int, int)| cell.0 != req_idx && #[trigger] has_holder(orig_h, d, cell) ==>
-                    has_holder(holders@, d, cell),
-                forall|d: Key, cell: (int, int, int)|
-                    #[trigger] has_holder(holders@, d, cell) && cell.0 == req_idx ==>
-                    (c as int <= cell.1 < rows && 0 <= cell.2 < indices
-                        && (cell.1 == c as int ==> k as int <= cell.2 && row@[cell.2] == Cell::Shared(d))
-                        && (cell.1 > c as int ==> tab@[cell.1]@[cell.2] == Cell::Shared(d))),
-                forall|j: int| k <= j < indices ==>
-                    match #[trigger] row@[j] {
-                        Cell::Shared(d) => has_holder(holders@, d, (req_idx, c as int, j)),
-                        _ => true,
-                    },
-                forall|cc: int, j: int| c < cc < rows && 0 <= j < indices ==>
-                    match #[trigger] tab@[cc]@[j] {
-                        Cell::Shared(d) => has_holder(holders@, d, (req_idx, cc, j)),
-                        _ => true,
-                    },
-            decreases indices - k,
-        {
-            let cell = row[k];
-            if !matches!(cell, Cell::Empty) {
-                if let Cell::Shared(d) = cell {
-                    dec_held_cell(
-                        held,
-                        unheld_named,
-                        shared,
-                        holders,
-                        d,
-                        Ghost((req_idx, c as int, k as int)),
-                        Ghost((reqs_len, rows as int, indices as int)),
-                    );
+        if matches!(decls[c].kind, Kind::Overwrite) {
+            if let Some(k) = snap_slot[c] {
+                if k < indices {
+                    let cell = row[k];
+                    if !matches!(cell, Cell::Empty) {
+                        if let Cell::Shared(d) = cell {
+                            dec_held_cell(
+                                held,
+                                unheld_named,
+                                shared,
+                                holders,
+                                d,
+                                Ghost((req_idx, c as int, k as int)),
+                                Ghost((reqs_len, rows as int, indices as int)),
+                            );
+                        }
+                        released.push((c, k));
+                        row.set(k, Cell::Empty);
+                    }
                 }
-                released.push((c, k));
-                row.set(k, Cell::Empty);
             }
-            k = k + 1;
+            proof {
+                assert forall|j: int| 0 <= j < indices implies #[trigger] row@[j] == Cell::Empty by {
+                    if orig_row[j] != Cell::Empty {
+                        assert(old(tab)@[c as int]@[j] == orig_row[j]);
+                        assert(old(snap_slot)@[c as int] == Some(j as usize));
+                        assert(snap_slot@[c as int] == Some(j as usize));
+                    }
+                };
+            }
+        } else {
+            let w = decls[c].window;
+            let lo_raw = if w == 0 || n < w { 0 } else { (n - w) / b };
+            let lo = if lo_raw < indices { lo_raw } else { indices };
+            let uc = upper + if has_steps { decls[c].ahead } else { 0 };
+            let hi_raw = if uc == 0 { 0 } else { (uc + b - 1) / b };
+            let hi = if hi_raw < indices { hi_raw } else { indices };
+            proof {
+                let bi = b as int;
+                assert forall|j: int| 0 <= j < lo as int implies #[trigger] orig_row[j] == Cell::Empty by {
+                    if orig_row[j] != Cell::Empty {
+                        assert(old(tab)@[c as int]@[j] == orig_row[j]);
+                        assert(w > 0 && n >= w);
+                        lemma_fundamental_div_mod((n - w) as int, bi);
+                        lemma_mod_pos_bound((n - w) as int, bi);
+                        assert((j + 1) * bi <= (n - w) as int) by (nonlinear_arith)
+                            requires
+                                bi >= 1,
+                                0 <= j < ((n - w) as int) / bi,
+                                ((n - w) as int) == bi * (((n - w) as int) / bi) + ((n - w) as int) % bi,
+                                ((n - w) as int) % bi >= 0;
+                    }
+                };
+                assert forall|j: int| hi as int <= j < indices as int implies #[trigger] orig_row[j] == Cell::Empty by {
+                    if orig_row[j] != Cell::Empty {
+                        assert(old(tab)@[c as int]@[j] == orig_row[j]);
+                        assert(j * bi < uc as int);
+                        if uc > 0 {
+                            lemma_fundamental_div_mod((uc as int) + bi - 1, bi);
+                            lemma_mod_pos_bound((uc as int) + bi - 1, bi);
+                            assert(j * bi >= uc as int) by (nonlinear_arith)
+                                requires
+                                    bi >= 1,
+                                    j >= ((uc as int) + bi - 1) / bi,
+                                    (uc as int) + bi - 1 == bi * (((uc as int) + bi - 1) / bi) + ((uc as int) + bi - 1) % bi,
+                                    0 <= ((uc as int) + bi - 1) % bi < bi;
+                        }
+                    }
+                };
+            }
+            let mut k: usize = lo;
+            while k < hi
+                invariant
+                    lo <= k,
+                    k <= hi || k == lo,
+                    lo <= indices,
+                    hi <= indices,
+                    (c as int) < rows,
+                    rows == old(tab)@.len(),
+                    tab@.len() == rows,
+                    row@.len() == indices,
+                    orig_row.len() == indices,
+                    shared.wf(),
+                    Contexts::group_held_ok(*held, holders@, reqs_len, rows as int, indices as int),
+                    Contexts::group_unheld_ok(*unheld_named, shared.map_view(), held.map_view()),
+                    forall|j: int| 0 <= j < lo as int ==> orig_row[j] == Cell::Empty,
+                    forall|j: int| hi as int <= j < indices as int ==> orig_row[j] == Cell::Empty,
+                    forall|j: int| 0 <= j < k ==> row@[j] == Cell::Empty,
+                    forall|j: int| k <= j < indices ==> row@[j] == orig_row[j],
+                    forall|cc: int| 0 <= cc < rows && cc != c as int ==> (#[trigger] tab@[cc])@.len() == indices,
+                    forall|cc: int, j: int| 0 <= cc < c && 0 <= j < indices ==> (#[trigger] tab@[cc]@[j]) == Cell::Empty,
+                    forall|cc: int, j: int| c < cc < rows && 0 <= j < indices ==> (#[trigger] tab@[cc]@[j]) == old(tab)@[cc]@[j],
+                    forall|d: Key, cell: (int, int, int)| cell.0 != req_idx && #[trigger] has_holder(holders@, d, cell) ==>
+                        has_holder(orig_h, d, cell),
+                    forall|d: Key, cell: (int, int, int)| cell.0 != req_idx && #[trigger] has_holder(orig_h, d, cell) ==>
+                        has_holder(holders@, d, cell),
+                    forall|d: Key, cell: (int, int, int)|
+                        #[trigger] has_holder(holders@, d, cell) && cell.0 == req_idx ==>
+                        (c as int <= cell.1 < rows && 0 <= cell.2 < indices
+                            && (cell.1 == c as int ==> k as int <= cell.2 && row@[cell.2] == Cell::Shared(d))
+                            && (cell.1 > c as int ==> tab@[cell.1]@[cell.2] == Cell::Shared(d))),
+                    forall|j: int| k <= j < indices ==>
+                        match #[trigger] row@[j] {
+                            Cell::Shared(d) => has_holder(holders@, d, (req_idx, c as int, j)),
+                            _ => true,
+                        },
+                    forall|cc: int, j: int| c < cc < rows && 0 <= j < indices ==>
+                        match #[trigger] tab@[cc]@[j] {
+                            Cell::Shared(d) => has_holder(holders@, d, (req_idx, cc, j)),
+                            _ => true,
+                        },
+                decreases hi - k,
+            {
+                let cell = row[k];
+                if !matches!(cell, Cell::Empty) {
+                    if let Cell::Shared(d) = cell {
+                        dec_held_cell(
+                            held,
+                            unheld_named,
+                            shared,
+                            holders,
+                            d,
+                            Ghost((req_idx, c as int, k as int)),
+                            Ghost((reqs_len, rows as int, indices as int)),
+                        );
+                    }
+                    released.push((c, k));
+                    row.set(k, Cell::Empty);
+                }
+                k = k + 1;
+            }
+            proof {
+                assert forall|j: int| 0 <= j < indices implies #[trigger] row@[j] == Cell::Empty by {
+                    if j >= k as int {
+                        assert(j >= hi as int);
+                        assert(row@[j] == orig_row[j]);
+                    }
+                };
+            }
         }
+        snap_slot.set(c, None);
         tab.set_and_swap(c, &mut row);
         c = c + 1;
     }
@@ -759,10 +955,23 @@ impl Contexts {
         requires
             (r as int) < old(self).reqs@.len(),
             old(self).held_inv(),
+            old(self).block_size >= 1,
+            (old(self).max_len as int) + (old(self).max_ahead as int) + (old(self).block_size as int) <= usize::MAX as int,
+            forall|c: int| 0 <= c < old(self).decls@.len() ==> old(self).decl_ok(#[trigger] old(self).decls@[c]),
             (old(self).reqs@[r as int].group as int) < old(self).shared@.len(),
             old(self).shared@[old(self).reqs@[r as int].group as int].wf(),
-            old(self).reqs@[r as int].state != RequestState::Running ==>
-                spec_cells_released(old(self).reqs@[r as int], old(self).block_size as nat),
+            old(self).reqs@[r as int].state == RequestState::Running,
+            spec_upper(old(self).reqs@[r as int]) <= old(self).max_len as int,
+            spec_active_bounds(
+                old(self).decls@,
+                old(self).reqs@[r as int].tab@,
+                old(self).reqs@[r as int].snap_slot@,
+                old(self).reqs@[r as int].n as int,
+                spec_upper(old(self).reqs@[r as int]),
+                old(self).reqs@[r as int].steps@.len() > 0,
+                old(self).block_size as int,
+                old(self).num_indices as int,
+            ),
             spec_req_shape(
                 old(self).reqs@[r as int],
                 old(self).decls@.len() as int,
@@ -804,12 +1013,17 @@ impl Contexts {
         let ghost nc = self.decls@.len();
         let ghost ni = self.num_indices as nat;
         let indices = self.num_indices;
+        let block_size = self.block_size;
 
         // Take the request out of its slot so its tables change in place.
         let mut req = vacant_request();
         self.reqs.set_and_swap(r, &mut req);
         let g = req.group;
+        let upper = upper_through(&req, req.steps.len());
+        let has_steps = req.steps.len() > 0;
         proof {
+            assert(req.steps@.subrange(0, req.steps@.len() as int) =~= req.steps@);
+            assert(upper as int == spec_upper(req));
             reveal(Contexts::held_inv);
             assert(pre.held_inv());
             assert(Contexts::group_held_ok(
@@ -840,11 +1054,7 @@ impl Contexts {
                     _ => true,
                 }
             by {
-                if req.state != RequestState::Running {
-                    assert(req.tab@[c]@[k] == Cell::Empty);
-                } else {
-                    assert(pre.reqs@[r as int].tab@[c]@[k] == req.tab@[c]@[k]);
-                }
+                assert(pre.reqs@[r as int].tab@[c]@[k] == req.tab@[c]@[k]);
             };
             assert forall|d: Key, cell: (int, int, int)|
                 #[trigger] has_holder(g_holders@, d, cell) && cell.0 == r as int implies
@@ -855,7 +1065,13 @@ impl Contexts {
         }
 
         let released = clear_cells(
+            &self.decls,
             &mut req.tab,
+            &mut req.snap_slot,
+            req.n,
+            upper,
+            has_steps,
+            block_size,
             indices,
             &mut held_map,
             &mut unheld_map,
@@ -1757,6 +1973,9 @@ impl Contexts {
                 self.unheld_named.set_and_swap(g, &mut unheld_map);
                 let mut g_holders: Ghost<Map<Key, Set<(int, int, int)>>> = Ghost(self.holders@[g as int]);
                 proof {
+                    lemma_wf_active_bounds(pre, r as int);
+                    assert(pre.reqs@[r as int].steps@.len() == 0);
+                    assert(spec_upper(pre.reqs@[r as int]) == req.n as int);
                     assert forall|c: int, k: int| 0 <= c < req.tab@.len() && 0 <= k < indices implies
                         match #[trigger] req.tab@[c]@[k] {
                             Cell::Shared(d) => has_holder(g_holders@, d, (r as int, c, k)),
@@ -1774,7 +1993,13 @@ impl Contexts {
                     };
                 }
                 let _ = clear_cells(
+                    &self.decls,
                     &mut req.tab,
+                    &mut req.snap_slot,
+                    req.n,
+                    req.n,
+                    false,
+                    self.block_size,
                     indices,
                     &mut held_map,
                     &mut unheld_map,
@@ -1968,7 +2193,14 @@ impl Contexts {
 
         // Only a running request holds cells: a waiting one's tables are empty (`req_inv`), so
         // its discard releases nothing and skips the walk over every cell.
-        let emptied = if running { self.release_cells(request) } else { Vec::new() };
+        let emptied = if running {
+            proof {
+                lemma_wf_active_bounds(*self, request as int);
+            }
+            self.release_cells(request)
+        } else {
+            Vec::new()
+        };
         let ghost after_release = *self;
         proof {
             if !running {
@@ -2069,6 +2301,9 @@ impl Contexts {
             return;
         }
 
+        proof {
+            lemma_wf_active_bounds(*self, request as int);
+        }
         let released = self.release_cells(request);
         let ghost after_release = *self;
 

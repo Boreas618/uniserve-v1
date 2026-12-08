@@ -306,7 +306,14 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_basic.rs",
-                old="""        let emptied = if running { self.release_cells(request) } else { Vec::new() };
+                old="""        let emptied = if running {
+            proof {
+                lemma_wf_active_bounds(*self, request as int);
+            }
+            self.release_cells(request)
+        } else {
+            Vec::new()
+        };
         let ghost after_release = *self;""",
                 new="""        let emptied: Vec<(usize, usize)> = Vec::new();
         let ghost after_release = *self;""",

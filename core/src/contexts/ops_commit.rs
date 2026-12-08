@@ -35,6 +35,8 @@ use crate::key::Key;
 use super::keys;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
+#[cfg(verus_keep_ghost)]
+use super::ops_basic::spec_active_bounds;
 use super::ops_reserve::{split_emptied, unplaced_marks};
 use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
@@ -1211,10 +1213,65 @@ impl Contexts {
         self.holders = Ghost(self.holders@.update(g as int, g_holders@));
 
         if done {
-            // Put `req` back while still `Running` so `held_inv()` holds for `release_cells(r)`.
+            // Put `req` back with its landed `n = kept` while still `Running` so `held_inv()` and
+            // `spec_active_bounds` hold for `release_cells(r)`.
+            req.n = kept;
             self.reqs.set_and_swap(r, &mut req);
             proof {
                 lemma_land_held_inv(pre, *self, r as int, g as int);
+                assert(
+                    spec_upper(self.reqs@[r as int]) <= self.max_len as int
+                        && spec_active_bounds(
+                            self.decls@,
+                            self.reqs@[r as int].tab@,
+                            self.reqs@[r as int].snap_slot@,
+                            self.reqs@[r as int].n as int,
+                            spec_upper(self.reqs@[r as int]),
+                            self.reqs@[r as int].steps@.len() > 0,
+                            self.block_size as int,
+                            self.num_indices as int,
+                        )
+                ) by {
+                    reveal(row_snap_slot_ok);
+                    let qr = self.reqs@[r as int];
+                    assert(qr.n == kept && qr.steps@ == commit_rest(p));
+                    assert(spec_upper(qr) == kept as int + rest_bound as int);
+                    assert(spec_upper(qr) <= pre.max_len as int);
+                    assert forall|cc: int, kk: int|
+                        0 <= cc < nc && 0 <= kk < ni && (#[trigger] qr.tab@[cc]@[kk]) != Cell::Empty
+                    implies {
+                        let d = self.decls@[cc];
+                        if d.kind == Kind::Overwrite {
+                            qr.snap_slot@[cc] == Some(kk as usize)
+                        } else {
+                            let uc = spec_upper(qr) + if qr.steps@.len() > 0 { d.ahead as int } else { 0 };
+                            &&& kk * (b as int) < uc
+                            &&& (d.window == 0 || (kk + 1) * (b as int) + (d.window as int) > kept as int)
+                        }
+                    } by {
+                        let d = self.decls@[cc];
+                        if d.kind == Kind::Overwrite {
+                            assert(row_snap_slot_ok(qr.tab@[cc]@, qr.snap_slot@[cc], ni as int));
+                        } else {
+                            assert(commit_cell(pre, p, snaps@, cc, kk, qr.tab@[cc]@[kk]));
+                            assert(commit_reserved(pre, p, cc) == spec_upper(qr) + if qr.steps@.len() > 0 { d.ahead as int } else { 0 });
+                            match qr.tab@[cc]@[kk] {
+                                Cell::Empty => {},
+                                Cell::Own => {
+                                    assert(!commit_dropped(pre, p, cc, kk));
+                                    assert(!commit_passed(pre, p, cc, kk));
+                                    assert(kk * (b as int) < commit_reserved(pre, p, cc));
+                                },
+                                Cell::Shared(_) => {
+                                    assert(!commit_passed(pre, p, cc, kk));
+                                    assert((kk + 1) * (b as int) <= kept as int);
+                                    assert(kk * (b as int) < (kk + 1) * (b as int)) by (nonlinear_arith)
+                                        requires b >= 1;
+                                },
+                            }
+                        }
+                    };
+                };
             }
             let mut gone = self.release_cells(r);
             released.append(&mut gone);
