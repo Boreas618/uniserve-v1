@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 from hlse_testing.devices import check_cuda as _checked
-from hlse_testing.kernels import u32
+from hlse_testing.kernels import i64, u32
 
 torch = pytest.importorskip("torch")
 
@@ -132,11 +132,6 @@ def kernel(tmp_path_factory):
 def as_int(tensor: torch.Tensor) -> list[int]:
     """The values of an integer device tensor."""
     return [int(value) for value in tensor.to(torch.int64).cpu()]
-
-
-def i64(values: list[int]) -> torch.Tensor:
-    """An I64 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int64).cuda()
 
 
 def launch(

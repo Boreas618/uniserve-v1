@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from hlse_testing.kernels import cuda_driver as _driver
 
 torch = pytest.importorskip("torch")
 F = pytest.importorskip("torch.nn.functional")
@@ -844,16 +845,6 @@ def _build(build: str, directory: Path):
     library.hlse_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     library.hlse_launch.restype = ctypes.c_int32
     return library
-
-
-_cu = None
-
-
-def _driver():
-    global _cu
-    if _cu is None:
-        _cu = ctypes.CDLL("libcuda.so.1")
-    return _cu
 
 
 def _check(result, what):

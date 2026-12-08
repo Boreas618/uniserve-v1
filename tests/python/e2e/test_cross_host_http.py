@@ -32,9 +32,11 @@ the user there by the runtime directory it serves under.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import httpx
 import pytest
-from hlse_testing import admin, chat
+from hlse_testing import admin, chat, retire
 from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.deployments import Deployments, Follower, two_hosts
 from hlse_testing.packages import merged
@@ -59,9 +61,9 @@ COUNT = chat.body(
     **chat.NO_THINKING,
 )
 
-#: The command line of a main process, which the second host's daemon starts
-#: as the ``engine`` command of its own image.
-ENGINE_COMMAND = "engine --launch"
+#: Standalone helper script executed on the peer host to locate and signal
+#: processes scoped to ``follower.runtime`` via ``/proc/<pid>/environ``.
+RETIRE_SCRIPT = Path(retire.__file__).resolve()
 
 #: How long the standby epoch over both hosts takes to park, in seconds
 #: (scaled): it starts as the deployment's engines did, but maps the weights
@@ -75,26 +77,14 @@ KILL_GAP_S = 1800.0
 
 
 def _kill_serving_peer(host: RemoteHost, follower: Follower) -> None:
-    """Kill the second host's serving main process: the oldest main process
-    the deployment's daemon there started, since the standby beside it
-    started after it served.
-
-    The leader's admin API lists its own node's processes alone, so the
-    process is named by its command line on the second host, among the
-    children of the daemon that serves the package under `follower`'s
-    runtime directory: other processes of the user there are not the case's.
+    """Kill the second host's serving main process strictly scoped to
+    `follower.runtime` via ``/proc/<pid>/environ`` (never ``pgrep``/``pkill``).
     """  # noqa: D205
-    daemon = host.run(
-        "pgrep", "--oldest", "--full", f"serve {follower.runtime}/"
-    ).split()[0]
     host.run(
-        "pkill",
-        "-KILL",
-        "--oldest",
-        "--parent",
-        daemon,
-        "--full",
-        ENGINE_COMMAND,
+        "python3",
+        str(RETIRE_SCRIPT),
+        "--kill-oldest-engine",
+        str(follower.runtime),
     )
 
 

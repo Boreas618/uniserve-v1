@@ -119,3 +119,42 @@ def test_another_deployments_claim_is_not_waited_for(
     finally:
         other.kill()
         other.wait()
+
+
+def test_kill_oldest_engine_targets_only_matching_runtime(
+    tmp_path: Path,
+) -> None:
+    """`kill_oldest_engine` kills strictly the oldest ``engine --launch``
+    process under its own ``XDG_RUNTIME_DIR`` and leaves sibling runtimes
+    untouched.
+    """  # noqa: D205
+    rt_a = str(tmp_path / "runtime-a")
+    rt_b = str(tmp_path / "runtime-b")
+    env_a = {**os.environ, "XDG_RUNTIME_DIR": rt_a}
+    env_b = {**os.environ, "XDG_RUNTIME_DIR": rt_b}
+    cmd = [
+        sys.executable,
+        "-c",
+        "import time; time.sleep(600)",
+        "engine",
+        "--launch",
+    ]
+    first_a = subprocess.Popen(cmd, env=env_a)
+    time.sleep(0.05)
+    second_a = subprocess.Popen(cmd, env=env_a)
+    other_b = subprocess.Popen(cmd, env=env_b)
+    try:
+        assert retire.engine_processes(rt_a) == [first_a.pid, second_a.pid]
+        assert retire.engine_processes(rt_b) == [other_b.pid]
+
+        killed = retire.kill_oldest_engine(rt_a)
+        assert killed == first_a.pid
+        first_a.wait(timeout=5)
+        assert first_a.returncode == -9
+        assert second_a.poll() is None
+        assert other_b.poll() is None
+    finally:
+        for proc in (first_a, second_a, other_b):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()

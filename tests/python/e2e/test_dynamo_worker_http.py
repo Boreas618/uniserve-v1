@@ -133,91 +133,9 @@ fn main() {
 }
 """
 
-#: Publishes planner decisions through Dynamo's virtual connector, as
-#: Dynamo's planner does, and waits for each to be acknowledged: argv is the
-#: namespace, the decode workers of each decision (comma-separated) and the
-#: seconds each may take. Prints one JSON line a decision. The decisions'
-#: keys are held by the connector's runtime, so it runs until the last is
-#: acknowledged or its wait ends.
-PLANNER = """
-import asyncio, json, sys, time
-from dynamo._core import DistributedRuntime, VirtualConnectorCoordinator
-
-async def main(namespace, decodes, wait_s):
-    runtime = DistributedRuntime(
-        asyncio.get_running_loop(), "etcd", "tcp", event_plane="zmq"
-    )
-    try:
-        planner = VirtualConnectorCoordinator(runtime, namespace, 1, wait_s, 5)
-        await planner.async_init()
-        for decode in decodes:
-            await planner.update_scaling_decision(None, decode)
-            decision = planner.read_state()
-            ended = time.monotonic() + wait_s
-            acknowledged = await planner.is_scaling_ready()
-            while not acknowledged and time.monotonic() < ended:
-                await asyncio.sleep(1)
-                acknowledged = await planner.is_scaling_ready()
-            print(json.dumps({
-                "decision_id": decision.decision_id,
-                "num_decode_workers": decision.num_decode_workers,
-                "acknowledged": acknowledged,
-            }), flush=True)
-    finally:
-        runtime.shutdown()
-
-asyncio.run(main(
-    sys.argv[1], [int(n) for n in sys.argv[2].split(",")], int(sys.argv[3])
-))
-"""
-
-#: Routes one token request through Dynamo's KV router and waits for the
-#: router to score a worker by the request's blocks: argv is the namespace,
-#: the block size, the model's name, the request's tokens (comma-separated)
-#: and the seconds the scoring may take. Prints the router's overlap scores
-#: before and after the request as one JSON line.
-ROUTER = """
-import asyncio, json, sys, time
-from dynamo._core import DistributedRuntime, KvRouter, KvRouterConfig
-
-async def main(namespace, block_size, model, tokens, wait_s, joined_s):
-    runtime = DistributedRuntime(
-        asyncio.get_running_loop(), "etcd", "tcp", event_plane="zmq"
-    )
-    try:
-        endpoint = runtime.endpoint(f"{namespace}.backend.generate")
-        router = KvRouter(endpoint, block_size, KvRouterConfig())
-        before = await router.get_overlap_scores(tokens)
-        # The router's subscriber is admitted at the worker's next flush, at
-        # most a report period (1 s) after it dials; ZMQ delivers a
-        # subscriber only what is published after it joined.
-        await asyncio.sleep(joined_s)
-        stream = await router.generate(
-            tokens,
-            model,
-            stop_conditions={"max_tokens": 2},
-            sampling_options={"temperature": 0.0},
-        )
-        async for _ in stream:
-            pass
-        ended = time.monotonic() + wait_s
-        after = await router.get_overlap_scores(tokens)
-        while (
-            not any(w["device_blocks"] for w in after["workers"])
-            and time.monotonic() < ended
-        ):
-            await asyncio.sleep(0.5)
-            after = await router.get_overlap_scores(tokens)
-        print(json.dumps({"before": before, "after": after}), flush=True)
-    finally:
-        runtime.shutdown()
-
-asyncio.run(main(
-    sys.argv[1], int(sys.argv[2]), sys.argv[3],
-    [int(t) for t in sys.argv[4].split(",")], float(sys.argv[5]),
-    float(sys.argv[6]),
-))
-"""
+#: Helper script run in Dynamo's Python environment for planner and KV router
+#: checks (extracted to a standalone module so ``ruff`` checks it directly).
+DYNAMO_HELPERS = Path(__file__).with_name("_dynamo_helpers.py")
 
 #: The full KV pages of the token request the event-plane case routes, and
 #: the request's tokens: those pages and a partial one.
@@ -452,8 +370,8 @@ def plan(
     wait_s: float,
 ) -> list[dict[str, Any]]:
     """Each decision of `decodes` decode workers as Dynamo's planner
-    publishes it (:data:`PLANNER`), and whether it was acknowledged within
-    `wait_s` seconds.
+    publishes it (:mod:`_dynamo_helpers`), and whether it was acknowledged
+    within `wait_s` seconds.
     """  # noqa: D205
     environment = {
         "PATH": os.environ["PATH"],
@@ -464,8 +382,8 @@ def plan(
     ran = subprocess.run(
         [
             str(dynamo_python),
-            "-c",
-            PLANNER,
+            str(DYNAMO_HELPERS),
+            "planner",
             namespace,
             ",".join(str(decode) for decode in decodes),
             str(round(wait_s)),
@@ -868,8 +786,8 @@ def test_dynamos_kv_router_scores_the_worker_by_its_kv_events(
         ran = subprocess.run(
             [
                 str(dynamo_python),
-                "-c",
-                ROUTER,
+                str(DYNAMO_HELPERS),
+                "router",
                 namespace,
                 str(BLOCK_SIZE),
                 NAME,

@@ -348,7 +348,15 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
             first = kernel_counts(metrics(server))
             assert first, "no kernel was timed"
             assert any(kernel.startswith("kernel::") for kernel in first), first
-            time.sleep(3)
+            server.wait_until(
+                lambda: any(
+                    kernel_counts(metrics(server)).get(kernel, 0)
+                    > first[kernel]
+                    for kernel in first
+                ),
+                15.0,
+                "kernel counts did not grow while traffic ran",
+            )
             second = kernel_counts(metrics(server))
             grown = [
                 kernel
