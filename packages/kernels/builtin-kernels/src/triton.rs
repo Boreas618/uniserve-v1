@@ -358,8 +358,12 @@ pub(crate) fn fill(out: &mut Tensor, value: f32) -> Result<()> {
 }
 
 /// Whether the current device meets compute capability `(major, minor)`.
-pub(crate) fn capability_at_least(major: u32, minor: u32) -> Result<bool> {
-    Ok(compute::properties()?.capability >= (major, minor))
+///
+/// Returns `false` when the host serves no GPU and therefore reports no device properties (for
+/// example, meta-device unit tests), so optional SM90+/SM100 fast paths fall back to portable
+/// kernels instead of failing on `CUDA_ERROR_NO_DEVICE`.
+pub(crate) fn capability_at_least(major: u32, minor: u32) -> bool {
+    compute::properties().is_ok_and(|properties| properties.capability >= (major, minor))
 }
 
 /// Streaming multiprocessor count of the current device, clamped to at least 1.

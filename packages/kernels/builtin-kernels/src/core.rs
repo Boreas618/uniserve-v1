@@ -26,7 +26,7 @@ use crate::triton::{
 
 /// Whether the device executes the multimem instructions of a multicast all-reduce: compute
 /// capability 9.0 (Hopper) and later. Otherwise a reduction takes the communicator's path.
-pub(crate) fn multicast_capable() -> Result<bool> {
+pub(crate) fn multicast_capable() -> bool {
     capability_at_least(9, 0)
 }
 
@@ -60,7 +60,7 @@ impl Buffer {
 
     /// Reserves this buffer on `axis` only when the device is multicast-capable (`SM >= 9.0`).
     pub(crate) fn reserve_if_multicast(&self, axis: Axis) -> Result<Option<collective::Symmetric>> {
-        if multicast_capable()? {
+        if multicast_capable() {
             self.reserve(axis)
         } else {
             Ok(None)
@@ -82,7 +82,7 @@ impl Buffer {
         axis: Axis,
         fill: collective::Fill,
     ) -> Result<Option<collective::Symmetric>> {
-        if multicast_capable()? {
+        if multicast_capable() {
             self.reserve_with(axis, fill)
         } else {
             Ok(None)
@@ -432,7 +432,7 @@ fn launch_act_and_mul(
         && gate.strides() == [width, 1]
         && out.strides() == [width, 1]
         && elements.is_multiple_of(8)
-        && capability_at_least(9, 0)?
+        && capability_at_least(9, 0)
     {
         let program = compute::module(
             ACT_CUDA_SOURCE,
@@ -458,7 +458,7 @@ fn launch_act_and_mul(
         && gate.strides()[1] == 1
         && value.strides()[1] == 1
         && out.strides() == [width, 1]
-        && capability_at_least(9, 0)?
+        && capability_at_least(9, 0)
     {
         let program = compute::module(
             ACT_CUDA_SOURCE,
@@ -558,7 +558,7 @@ impl Kernel<Cat> for BuiltinCat {
             && row_major(&right_shape, &a.right.strides())
             && row_major(&out_shape, &a.out.strides());
 
-        if fast_eligible && capability_at_least(9, 0)? {
+        if fast_eligible && capability_at_least(9, 0) {
             let total_vecs = total_bytes / 16;
             let tiles_per_row = total_vecs.div_ceil(256).max(1);
             let program = compute::module(
@@ -639,7 +639,7 @@ impl Kernel<Embedding> for BuiltinEmbedding {
             && row_major(&a.ids.shape(), &a.ids.strides())
             && row_major(&table_shape, &a.table.strides())
             && row_major(&a.out.shape(), &a.out.strides())
-            && capability_at_least(9, 0)?
+            && capability_at_least(9, 0)
         {
             let tiles_per_row = (row_bytes / 16).div_ceil(256).max(1);
             let program =
@@ -871,7 +871,7 @@ impl Kernel<IndexSelect> for BuiltinIndexSelect {
             && row_major(&a.indices.shape(), &a.indices.strides())
             && row_major(&a.x.shape(), &a.x.strides())
             && row_major(&a.out.shape(), &a.out.strides())
-            && capability_at_least(9, 0)?
+            && capability_at_least(9, 0)
         {
             let tiles_per_row = (row_bytes / 16).div_ceil(256).max(1);
             let program =
@@ -937,7 +937,7 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
             && row_major(&shape, &a.x.strides())
             && row_major(&a.weight.shape(), &a.weight.strides())
             && row_major(&a.out.shape(), &a.out.strides())
-            && capability_at_least(9, 0)?
+            && capability_at_least(9, 0)
         {
             let program = compute::module(
                 RMS_NORM_CUDA_SOURCE,
@@ -1076,7 +1076,7 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
                 || (contig_row(a.shared)
                     && a.shared_weight.dtype() == DType::F32
                     && a.shared_weight.strides() == [1]));
-        if fast_cuda && capability_at_least(9, 0)? {
+        if fast_cuda && capability_at_least(9, 0) {
             // For `4097..=8192`, `w32` (1024 threads, 1 CTA/SM) stays 100% register-resident in
             // one wave up to one CTA per SM; above that `w16c2` (512 threads, <=64 regs,
             // 2 CTAs/SM) halves wave count and beats both `w32` and Triton.
@@ -1870,7 +1870,7 @@ impl Kernel<Rotary> for BuiltinRotary {
             && row_major(&a.inv_freq.shape(), &a.inv_freq.strides())
             && row_major(&a.cos.shape(), &a.cos.strides())
             && row_major(&a.sin.shape(), &a.sin.strides())
-            && capability_at_least(9, 0)?
+            && capability_at_least(9, 0)
         {
             let program = compute::module(ROTARY_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
             return compute::launch(

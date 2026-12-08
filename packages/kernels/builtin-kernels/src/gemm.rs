@@ -165,7 +165,7 @@ pub(crate) fn launch_gemm(
         && n <= 8192
         && in_stride.is_multiple_of(8)
         && w_stride.is_multiple_of(8)
-        && compute::properties()?.capability >= (10, 0)
+        && crate::triton::capability_at_least(10, 0)
     {
         let weight_elems = n.saturating_mul(k);
         // Narrow small-batch projections (`n <= 1024`, `<= 8 MiB` weights, `m <= 4`) use the

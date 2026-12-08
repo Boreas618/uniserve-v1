@@ -988,7 +988,7 @@ impl Kernel<Index> for IndexTriton {
             if count == 0 || destination.numel() == 0 {
                 return Ok(());
             }
-            if absent_fits && crate::triton::capability_at_least(9, 0)? {
+            if absent_fits && crate::triton::capability_at_least(9, 0) {
                 if axis == 0
                     && destination.dims.len() == 1
                     && (src_rows <= 1 || source.strides[0] == 1)
