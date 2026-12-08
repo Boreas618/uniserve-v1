@@ -825,6 +825,7 @@ impl MainProcess {
                             &head,
                             &binding,
                             &switch_host,
+                            false,
                         )
                     {
                         tracing::warn!(

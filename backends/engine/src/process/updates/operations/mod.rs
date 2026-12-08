@@ -36,7 +36,8 @@ use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
 use proto::config::Tuning;
 
-use super::epoch::{self, PeerModules, ask, at_boundary, resume, stopped};
+use super::epoch::{self, ask, at_boundary, resume, stopped};
+use super::generation::PeerModules;
 use crate::process::sanitizer::SanitizerMember;
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::{Bounded, Message};
@@ -319,7 +320,7 @@ pub(crate) fn shrink_for_limits(
             })?;
             match bounded.first() {
                 Some(Bounded::Reached(reached_units)) => {
-                    reclaim::bounded_mapped_segments(&table, reserved, *reached_units)
+                    epoch::bounded_mapped_segments(&table, reserved, *reached_units)
                 }
                 None => u32::try_from(first).unwrap_or(u32::MAX),
                 Some(Bounded::Held {
@@ -511,11 +512,12 @@ pub(crate) fn operator(
     (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
     (peer_modules, sanitizer, hosts): (Arc<PeerModules>, Arc<SanitizerMember>, StorageClient),
     tuning: Arc<ArcSwap<Tuning>>,
+    module_wait: Duration,
 ) -> Operate {
     Box::new(move |operation| {
         operate(
             (&binding, &workers),
-            (&peer_modules, &sanitizer, &hosts, &*tuning),
+            (&peer_modules, &sanitizer, &hosts, &*tuning, module_wait),
             operation,
         )
         .map_err(|error| format!("{error:#}"))
@@ -530,11 +532,12 @@ pub(crate) fn operator(
 /// What the operation fails with.
 fn operate(
     (binding, workers): (&Arc<WeightBinding>, &[Arc<Worker>]),
-    (peer_modules, sanitizer, hosts, tuning): (
+    (peer_modules, sanitizer, hosts, tuning, module_wait): (
         &Arc<PeerModules>,
         &SanitizerMember,
         &StorageClient,
         &ArcSwap<Tuning>,
+        Duration,
     ),
     operation: DataOperation,
 ) -> Result<Vec<u8>> {
@@ -546,8 +549,7 @@ fn operate(
     };
     let reply = match operation {
         Operation::AwaitModules { generation } => {
-            let bound = tuning.load().sanitizer.timeout;
-            encoded(&peer_modules.await_staged(generation, bound)?)
+            encoded(&peer_modules.await_staged(generation, module_wait)?)
         }
         Operation::LoadModules { generation } => encoded(&peer_modules.run_load(generation)?),
         Operation::Reclaim => encoded(&super::generation::reclaim_local(workers, binding)?),

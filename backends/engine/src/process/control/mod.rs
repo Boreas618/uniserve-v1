@@ -1017,9 +1017,8 @@ impl MainProcess {
         }
     }
 
-    /// Scheduler `scheduler` holds no request (`idle`) or holds one again: forwards idle state to
-    /// the colocated sanitizer (`sanitizer::Sanitizer::serving_idle`) and syncs background unplanned
-    /// cold bucket planning ([`Self::sync_cold_capture_idle`]).
+    /// Scheduler `scheduler` holds no request (`idle`) or holds one again: syncs background
+    /// unplanned cold bucket planning ([`Self::sync_cold_capture_idle`]).
     fn scheduler_idle(&mut self, scheduler: usize, idle: bool) {
         if let Some(thread) = self
             .engine
@@ -1027,9 +1026,6 @@ impl MainProcess {
             .and_then(|engine| engine.schedulers.get_mut(scheduler))
         {
             thread.idle = idle;
-        }
-        if let Some(sanitizer) = &self.sanitizer {
-            sanitizer.serving_idle(self.serving_idle());
         }
         self.sync_cold_capture_idle();
     }
@@ -1176,6 +1172,7 @@ impl MainProcess {
                 head,
                 &engine.binding,
                 &self.switch_host,
+                true,
             );
         }
         // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
@@ -1211,6 +1208,11 @@ impl MainProcess {
             self.lose_requests();
         }
         self.metrics();
+        // Signal any in-flight trial bucket switcher before closing ranks so it wakes once workers
+        // stop, then join its thread cleanly below after `engine.close` finishes.
+        if let Some(switching) = self.switching.as_ref() {
+            switching.stop();
+        }
         // Every scheduler ends the requests it holds as aborted and stops, and their events are
         // written before the engine states that it stopped.
         let closed = self.engine.take().map_or(Ok(()), |engine| {
@@ -1220,6 +1222,9 @@ impl MainProcess {
                 }
             })
         });
+        if let Some(switching) = self.switching.take() {
+            let _ = switching.finish();
+        }
         self.announce(false);
         for connection in self.fronts.iter().flatten() {
             connection.shutdown();

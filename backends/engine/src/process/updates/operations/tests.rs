@@ -946,7 +946,7 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
         Vec::new(),
     ));
     let peer_hosts_for_op = peer_hosts.clone();
-    let peer_modules = Arc::new(crate::process::updates::epoch::PeerModules::default());
+    let peer_modules = Arc::new(crate::process::updates::generation::PeerModules::default());
     let peer_storage = crate::storage::client::StorageLaunch {
         socket: peer_server.socket.to_string_lossy().into_owned(),
         deployment: DEPLOYMENT.to_owned(),
@@ -969,6 +969,7 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
         (Arc::clone(&peer_binding), Vec::new()),
         (peer_modules, peer_sanitizer, peer_hosts_for_op),
         peer_tuning,
+        Duration::from_secs(30),
     );
 
     let peer_thread = std::thread::spawn(move || {

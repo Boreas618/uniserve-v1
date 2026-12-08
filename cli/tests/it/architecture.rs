@@ -342,31 +342,18 @@ fn three_layer_architecture_dependency_boundaries_hold() {
     );
 
     // 5. Layer 3 (`packages/*`): never depends on native runtime/device backends or cli.
-    let forbidden_for_packages: BTreeSet<&str> = [
-        "hlse-cli",
-        "daemon",
-        "engine",
-        "registry",
-        "storage-server",
-        "platform",
-        "tensor",
-        "ops",
-        "weights",
-        "builder",
-        "media",
-        "download",
-    ]
-    .into_iter()
-    .map(|name| graph.member(name).package.id.as_str())
-    .collect();
     for package in graph.members_under("packages/") {
         for dep in graph.normal_deps(&package.package.id) {
+            let Some(member) = graph.members.get(dep) else {
+                continue;
+            };
             assert!(
-                !forbidden_for_packages.contains(dep),
-                "WebAssembly package `{}` ({}) must not depend on native crate `{}`",
+                !member.dir.starts_with("backends/") && member.dir != "cli",
+                "WebAssembly package `{}` ({}) must not depend on native crate `{}` ({})",
                 package.package.name,
                 package.dir,
-                graph.package(dep).name
+                member.package.name,
+                member.dir
             );
         }
     }

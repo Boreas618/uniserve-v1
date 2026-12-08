@@ -3,7 +3,7 @@
 //! Runs `hlse-builtins` (including the built-in `trial` controller) layered under any
 //! deployment-supplied package through the single wasm32 [`registry::Registry`]. The daemon
 //! drives controllers over [`proto::request::wire::TuneControllers`], and the engine also
-//! invokes `ControllerHost` directly once the resident shadow sandbox passed a generation's
+//! invokes `ControllerHost` directly once the on-demand sanitizer passed a generation's
 //! probe steps during preparation, so both phases of an update are judged by the same
 //! `Controller` package interface.
 
@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use hlse::controller::{Event, TargetLost, Trial};
-use hlse::objects::Scheduler;
+use hlse::objects::{Metrics, Scheduler};
+use hlse::observation::{EventRow, Instrument, StatRow};
 use hlse::options::Options;
 use hlse::time::Duration;
 use registry::{Access, Budget, Module, Objects, Registry};
@@ -90,6 +91,12 @@ pub(crate) struct ControllerContext {
     pub(crate) series: BTreeMap<String, SeriesReadings>,
     /// The lifecycle events the call lends (`controller::events()`), oldest first.
     pub(crate) events: Vec<Event>,
+    /// Optional raw JSON array of [`StatRow`] observations lent to controllers reading
+    /// `hlse::base::observation_stats` (for example `telemetry::OtlpExporter`).
+    pub(crate) stats_json: Vec<u8>,
+    /// Optional raw JSON array of [`EventRow`] observations lent to controllers reading
+    /// `hlse::base::observation_events`.
+    pub(crate) events_json: Vec<u8>,
 }
 
 /// What a controller's call lends it, which the host replaces before each call.
@@ -114,6 +121,119 @@ impl Scheduler for SharedState {
 
     fn events(&self) -> Vec<Event> {
         self.ctx.load().events.clone()
+    }
+}
+
+impl Metrics for SharedState {
+    fn stats_snapshot(&self, names: &[String]) -> hlse::Result<Vec<u8>> {
+        let ctx = self.ctx.load();
+        if !ctx.stats_json.is_empty() {
+            if names.is_empty() {
+                return Ok(ctx.stats_json.clone());
+            }
+            let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&ctx.stats_json) else {
+                return Ok(b"[]".to_vec());
+            };
+            let kept: Vec<serde_json::Value> = rows
+                .into_iter()
+                .filter(|row| {
+                    row.get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|name| names.iter().any(|wanted| wanted == name))
+                })
+                .collect();
+            return Ok(serde_json::to_vec(&kept).unwrap_or_else(|_| b"[]".to_vec()));
+        }
+        if ctx.series.is_empty() {
+            return Ok(b"[]".to_vec());
+        }
+        let now = i64::try_from(ctx.now_ns).unwrap_or(i64::MAX);
+        let rows: Vec<StatRow> = ctx
+            .series
+            .iter()
+            .filter(|(name, _)| names.is_empty() || names.iter().any(|wanted| wanted == *name))
+            .map(|(name, reading)| StatRow {
+                time: now,
+                end_ns: now,
+                name: name.clone(),
+                instrument: Instrument::Gauge,
+                labels: BTreeMap::new(),
+                value: reading.sum,
+                histogram: None,
+                revision: 0,
+            })
+            .collect();
+        Ok(serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec()))
+    }
+
+    fn events_snapshot(
+        &self,
+        kinds: &[String],
+        after_id: u64,
+        limit: u32,
+    ) -> hlse::Result<Vec<u8>> {
+        let ctx = self.ctx.load();
+        if !ctx.events_json.is_empty() {
+            if kinds.is_empty() && after_id == 0 && limit == 0 {
+                return Ok(ctx.events_json.clone());
+            }
+            let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&ctx.events_json)
+            else {
+                return Ok(b"[]".to_vec());
+            };
+            let mut kept: Vec<serde_json::Value> = rows
+                .into_iter()
+                .filter(|row| {
+                    let id_ok = row
+                        .get("id")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|id| id > after_id);
+                    let kind_ok = kinds.is_empty()
+                        || row
+                            .get("kind")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|kind| kinds.iter().any(|wanted| wanted == kind));
+                    id_ok && kind_ok
+                })
+                .collect();
+            if limit > 0 {
+                kept.truncate(limit as usize);
+            }
+            return Ok(serde_json::to_vec(&kept).unwrap_or_else(|_| b"[]".to_vec()));
+        }
+        if ctx.events.is_empty() {
+            return Ok(b"[]".to_vec());
+        }
+        let mut rows: Vec<EventRow> = ctx
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, event)| {
+                let id = (idx as u64).saturating_add(1);
+                if id <= after_id {
+                    return None;
+                }
+                if !kinds.is_empty() && !kinds.iter().any(|wanted| wanted == &event.kind) {
+                    return None;
+                }
+                let mut labels = event.labels.clone();
+                labels
+                    .entry("source".to_owned())
+                    .or_insert_with(|| event.source.clone());
+                Some(EventRow {
+                    id,
+                    time: i64::try_from(event.at.as_nanos()).unwrap_or(i64::MAX),
+                    kind: event.kind.clone(),
+                    labels,
+                    fields: BTreeMap::new(),
+                    revision: 0,
+                })
+            })
+            .collect();
+        if limit > 0 {
+            rows.truncate(limit as usize);
+        }
+        Ok(serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec()))
     }
 }
 
@@ -232,6 +352,7 @@ pub(in crate::process) fn objects(shared: &SharedState) -> Objects {
         crate::stats::egress(),
     );
     objects.register_service::<dyn Scheduler>(Box::new(shared.clone()), Access::Read);
+    objects.set_observation(Box::new(shared.clone()));
     objects
 }
 
@@ -435,17 +556,15 @@ mod tests {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), SeriesReadings::from_samples(&[*value])))
                 .collect(),
-            events: Vec::new(),
+            ..ControllerContext::default()
         }
     }
 
     /// The context of a periodic call at `now_ns`: no update is being judged.
     fn periodic(now_ns: u64) -> ControllerContext {
         ControllerContext {
-            trial: None,
             now_ns,
-            series: BTreeMap::new(),
-            events: Vec::new(),
+            ..ControllerContext::default()
         }
     }
 
@@ -643,5 +762,55 @@ mod tests {
             }),
             "{tuned:?}"
         );
+    }
+
+    /// `ControllerHost` wires `Objects::set_observation` so controllers (such as
+    /// `telemetry::OtlpExporter`) read observation stats and events through the `Metrics` service
+    /// instead of failing with "this host serves no observation tables".
+    #[test]
+    fn controller_objects_serve_observation_stats_and_events() {
+        const METRICS: &str = <dyn Metrics as hlse::interface::Interface>::NAME;
+
+        let mut ctx = periodic(5_000_000_000);
+        ctx.events = vec![
+            engine_event(1_000, 0, "starting"),
+            engine_event(2_000, 0, "serving"),
+        ];
+        ctx.series.insert(
+            "hlse_requests_total".to_owned(),
+            SeriesReadings::from_samples(&[42.0]),
+        );
+        let shared = SharedState::new(ctx);
+        let mut table = objects(&shared);
+        let inst = table.instantiate().expect("controller instance opens");
+        table.enter(inst);
+        let metrics = table.startup(METRICS).expect("Metrics service lent");
+
+        // Method 10 = `Metrics::stats_snapshot`, method 13 = `Metrics::events_snapshot`.
+        let stats_input = hlse::abi::encode(&(Vec::<String>::new(),)).unwrap();
+        let stats_reply = table
+            .dispatch_object(metrics, METRICS, 10, &stats_input)
+            .expect("stats_snapshot dispatch ok")
+            .expect("stats_snapshot succeeds");
+        let stats_raw: Vec<u8> = hlse::abi::decode::<Result<Vec<u8>, String>>(&stats_reply)
+            .unwrap()
+            .expect("stats_snapshot returns JSON");
+        let stats: Vec<StatRow> = serde_json::from_slice(&stats_raw).unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].name, "hlse_requests_total");
+        assert_eq!(stats[0].value, 42.0);
+
+        let events_input = hlse::abi::encode(&(vec!["serving".to_owned()], 1u64, 10u32)).unwrap();
+        let events_reply = table
+            .dispatch_object(metrics, METRICS, 13, &events_input)
+            .expect("events_snapshot dispatch ok")
+            .expect("events_snapshot succeeds");
+        let events_raw: Vec<u8> = hlse::abi::decode::<Result<Vec<u8>, String>>(&events_reply)
+            .unwrap()
+            .expect("events_snapshot returns JSON");
+        let events: Vec<EventRow> = serde_json::from_slice(&events_raw).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, 2);
+        assert_eq!(events[0].kind, "serving");
     }
 }

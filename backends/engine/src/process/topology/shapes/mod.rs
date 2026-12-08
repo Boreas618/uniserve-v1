@@ -4,14 +4,14 @@
 //! they bound a step to, the schedulers' limits and the generation limits every request is
 //! checked against.
 //!
-//! Every rank of a deployment captures one set of buckets (`crate::process::ranks::rank::graph_buckets`), so
+//! Every rank of a deployment captures one set of buckets (`crate::process::topology::ranks::graph_buckets`), so
 //! what a group's workers capture under other options follows from the options alone, on the
 //! scheduler node as on every peer: a group that serves token phases states the buckets'
 //! shapes, with a speculating generation's verifications, and the token phases they serve, beside
 //! the shapes of whatever else it serves (its vision encodings), and a group of no token phase
 //! states what it stated. A
 //! generation of other options switches every scheduler to its bounds and a rollback back to
-//! the serving ones (`crate::process::generation`); the control thread's copy follows each.
+//! the serving ones (`crate::process::updates::generation`); the control thread's copy follows each.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -156,13 +156,12 @@ impl Bounds {
         );
         limits.features = self.limits.features;
 
-        let mut speculating = config.clone();
-        speculating.speculative.num_draft_tokens = options.drafts;
         let mut scheduling = SchedulerConfig::of(
-            &speculating,
+            config,
             self.scheduling.config.max_batch.get(),
             step_budget(config, &ceilings),
         );
+        scheduling.draft_tokens = options.drafts as usize;
         if scheduling.storage.is_none() {
             scheduling.storage = self.scheduling.config.storage.clone();
         }

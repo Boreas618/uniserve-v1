@@ -241,12 +241,13 @@ pub(crate) enum Backing<'a> {
     /// each rank forms its communicators, profiles, resolves its kernels and opens its model as
     /// a serving rank does, but maps the weights the serving epoch retains read-only
     /// (`WeightStore::new_readonly`), holds no share of the GPU's quota and divides nothing:
-    /// its cache is the `PoisonPool` units the replayed steps take
-    /// ([`super::open_sanitizer_ranks`]). Each rank profiles its buckets as probe steps
-    /// (`step::ModelRunner::shadow_forward`), whose logits projection the generation resolves too.
+    /// its cache is the `PoisonPool` units the replayed steps take. Each rank profiles its
+    /// buckets as probe steps (`step::ModelRunner::shadow_forward`), whose logits projection the
+    /// generation resolves too.
     Sanitizer {
         storage: &'a crate::storage::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
+        engine_id: u64,
     },
     /// Nothing outside this process: each rank's model is loaded from the shard headers alone
     /// ([`weights::MetaWeights`]), its runner and owners hold no device, its tensor group
@@ -456,7 +457,7 @@ impl LoadedRank {
     }
 
     /// The rank's one device.
-    pub(super) fn device(&self) -> Result<DeviceId> {
+    pub(crate) fn device(&self) -> Result<DeviceId> {
         self.model_runner
             .device()
             .context("this rank serves no device")
@@ -1084,12 +1085,14 @@ fn load_rank(
         // A sanitizer rank reads what the serving epoch retains and books all its device storage
         // under `StorageTag::Sanitizer` (outside the deployment quota, bounded by outside cap and
         // whole-GPU room).
-        Backing::Sanitizer { storage, .. } => {
+        Backing::Sanitizer {
+            storage, engine_id, ..
+        } => {
             let client = StorageClient::connect_rank(
                 storage,
                 model_runner.group(),
                 model_runner.rank(),
-                super::SANITIZER_ENGINE_ID,
+                engine_id,
             )
             .context("connecting the sanitizer rank to the Storage Server")?;
             let private = client
@@ -1346,7 +1349,7 @@ fn load_rank(
             instances = profilers,
             "the rank's step runner was profiled"
         );
-        let mut keys = keys(&profiled)?;
+        let mut keys = keys(&profiled);
         keys.extend(meta.open_keys().iter().cloned());
         let graphs = crate::runner::Forward::graphs(&profiled);
         let serving = Peaks {
@@ -2429,7 +2432,7 @@ fn meta_owners(
     layout: &Arc<CacheLayout>,
 ) -> Result<(StepConfig, Arc<Mutex<KvStorage>>)> {
     let least = fewest_units(layout, META_UNIT);
-    let config = model_runner.causal_config(model)?;
+    let config = model_runner.step_config(model)?;
     let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
     let cache = KvStorage::meta(model_runner.cache_config(
         Arc::clone(layout),

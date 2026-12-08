@@ -261,7 +261,7 @@ pub(super) fn decode_published(bytes: &[u8]) -> Result<Published> {
 }
 
 /// Published cross-epoch `GoldenRef` reference payload stored in host RAM on the Storage Server.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct Published {
     pub(crate) identity: Identity,
     /// Exact real `ReplayBatch` captured from `ReplayBuffer` on which `outputs` and `calibration`
@@ -283,6 +283,7 @@ pub(crate) struct Publisher {
     rank: u32,
     client: Option<Arc<StorageClient>>,
     latest: Option<Key>,
+    last_published_seq: u128,
 }
 
 impl Publisher {
@@ -292,6 +293,7 @@ impl Publisher {
             rank,
             client: None,
             latest: None,
+            last_published_seq: 0,
         }
     }
 
@@ -307,7 +309,7 @@ impl Publisher {
             &self.storage,
             BASELINE_GROUP,
             self.rank,
-            crate::process::topology::ranks::SANITIZER_ENGINE_ID,
+            super::SANITIZER_ENGINE_ID,
         )
         .context("connecting the sanitizer's baseline scope to the Storage Server")?;
         self.client = Some(Arc::clone(&client));
@@ -347,12 +349,15 @@ impl Publisher {
         std::fs::File::from(descriptor)
             .write_all_at(&bytes, 0)
             .context("writing the sanitizer reference to its host storage")?;
-        let published_ns = SystemTime::now()
+        // Ensure strictly monotonic publication ordering even if wall-clock NTP steps backwards.
+        let wall_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
+        let published_seq = wall_ns.max(self.last_published_seq.saturating_add(1));
+        self.last_published_seq = published_seq;
         let record = TensorRecord {
             key,
-            name: format!("{}{published_ns}", name_prefix(self.storage.epoch)),
+            name: format!("{}{published_seq}", name_prefix(self.storage.epoch)),
             storage: 0,
             offset: 0,
             bytes: length,
