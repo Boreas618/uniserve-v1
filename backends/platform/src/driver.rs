@@ -368,6 +368,7 @@ pub(crate) fn reserve_addresses(driver: &Driver, bytes: usize, alignment: usize)
         Some(hint + span)
     });
     let mut address = 0;
+    let _gate = crate::driver_gate::enter_driver_op();
     driver.check(
         // SAFETY: the driver writes the base of a new range to the local
         // `address`.

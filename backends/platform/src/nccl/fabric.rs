@@ -30,8 +30,9 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::multicast::{
     CU_MULTICAST_GRANULARITY_MINIMUM, CuMulticastObjectProp, Fill, MulticastApi, NOMINAL_BYTES,
@@ -69,10 +70,18 @@ fn process_tag() -> u64 {
     })
 }
 
+/// Maximum granules coalesced into one `cuMemUnmap` call under `driver_gate` (16 × 2 MiB = 32 MiB),
+/// bounding each driver-gate hold while cutting TLB shootdowns by 16× vs per-granule unmaps.
+const UNMAP_CHUNK_GRANULES: usize = 16;
+
+/// Number of `cuMemRelease` calls batched per `driver_gate` entry during fabric arena teardown.
+const RELEASE_BATCH_HANDLES: usize = 16;
+
 /// Export a 64-byte `CUmemFabricHandle` for `handle` (either a multicast object or a physical
 /// allocation created with `CU_MEM_HANDLE_TYPE_FABRIC`).
 fn export_fabric(driver: &Driver, handle: u64) -> Result<[u8; FABRIC_HANDLE_BYTES]> {
     let mut bytes = [0_u8; FABRIC_HANDLE_BYTES];
+    let _gate = crate::driver_gate::enter_driver_op();
     driver.check(
         // SAFETY: `CU_MEM_HANDLE_TYPE_FABRIC` writes a 64-byte `CUmemFabricHandle` into `bytes`.
         unsafe {
@@ -94,6 +103,7 @@ fn import_fabric(
     bytes: &[u8; FABRIC_HANDLE_BYTES],
 ) -> Result<OwnedAllocationHandle> {
     let mut raw = 0_u64;
+    let _gate = crate::driver_gate::enter_driver_op();
     driver.check(
         // SAFETY: `bytes` holds a valid 64-byte `CUmemFabricHandle` live for the call.
         unsafe {
@@ -109,12 +119,40 @@ fn import_fabric(
     Ok(unsafe { OwnedAllocationHandle::from_raw(raw) })
 }
 
+/// Splits `granules` contiguous `gran`-byte mappings starting at `base` into coalesced
+/// `(addr, bytes)` chunks of at most `max_chunk_granules` granules each.
+fn unmap_chunk_runs(
+    base: u64,
+    granules: usize,
+    gran: usize,
+    max_chunk_granules: usize,
+) -> Vec<(u64, usize)> {
+    if granules == 0 || gran == 0 {
+        return Vec::new();
+    }
+    let step = max_chunk_granules.max(1);
+    let mut runs = Vec::with_capacity(granules.div_ceil(step));
+    let mut done = 0usize;
+    while done < granules {
+        let count = (granules - done).min(step);
+        runs.push((base + (done * gran) as u64, count * gran));
+        done += count;
+    }
+    runs
+}
+
 /// Synchronous NCCL `all_gather` of host byte slices (`send.len()` per rank -> `size * send.len()`).
+///
+/// When `launch_align` is `Some((key, local_count))`, all `local_count` local ranks rendezvous
+/// after completing private buffer allocation and H2D copy, enter
+/// [`crate::driver_gate::enter_collective_submit`] together across the non-blocking NCCL enqueue,
+/// and exit before waiting for remote hosts in `copy_to_host`.
 fn nccl_all_gather(
     comm: &Communicator,
     stream: &Stream,
     send: &[u8],
     recv: &mut [u8],
+    launch_align: Option<(LocalGatherKey, usize)>,
 ) -> Result<()> {
     let device = comm.device();
     let d_send = private::allocate(device, send.len())?;
@@ -122,37 +160,78 @@ fn nccl_all_gather(
     let send_lease = d_send.lease();
     let recv_lease = d_recv.lease();
     let issued = copy_from_host(&send_lease, send, stream)?;
-    comm.all_gather(
-        stream,
-        &send_lease,
-        &recv_lease,
-        send.len(),
-        DataType::Uint8,
-    )?;
+    {
+        let _permit = match launch_align {
+            Some((key, local_count)) => Some(acquire_collective_launch_permit(
+                key,
+                local_count,
+                RENDEZVOUS_TIMEOUT,
+            )?),
+            None => None,
+        };
+        comm.all_gather(
+            stream,
+            &send_lease,
+            &recv_lease,
+            send.len(),
+            DataType::Uint8,
+        )?;
+    }
     copy_to_host(recv, &recv_lease, stream)?;
     drop(issued);
     Ok(())
 }
 
 /// Synchronous NCCL `broadcast` of a host byte slice from `root` to every rank.
-fn nccl_broadcast(comm: &Communicator, stream: &Stream, buf: &mut [u8], root: i32) -> Result<()> {
+fn nccl_broadcast(
+    comm: &Communicator,
+    stream: &Stream,
+    buf: &mut [u8],
+    root: i32,
+    launch_align: Option<(LocalGatherKey, usize)>,
+) -> Result<()> {
     let device = comm.device();
     let d_buf = private::allocate(device, buf.len())?;
     let lease = d_buf.lease();
     let issued = copy_from_host(&lease, buf, stream)?;
-    comm.broadcast(stream, &lease, &lease, buf.len(), DataType::Uint8, root)?;
+    {
+        let _permit = match launch_align {
+            Some((key, local_count)) => Some(acquire_collective_launch_permit(
+                key,
+                local_count,
+                RENDEZVOUS_TIMEOUT,
+            )?),
+            None => None,
+        };
+        comm.broadcast(stream, &lease, &lease, buf.len(), DataType::Uint8, root)?;
+    }
     copy_to_host(buf, &lease, stream)?;
     drop(issued);
     Ok(())
 }
 
 /// Synchronous NCCL `all_reduce(Min)` over one `u64` flag for all-or-nothing cross-host consensus.
-fn nccl_all_reduce_min(comm: &Communicator, stream: &Stream, value: u64) -> Result<u64> {
+fn nccl_all_reduce_min(
+    comm: &Communicator,
+    stream: &Stream,
+    value: u64,
+    launch_align: Option<(LocalGatherKey, usize)>,
+) -> Result<u64> {
     let device = comm.device();
     let d_buf = private::allocate(device, size_of::<u64>())?;
     let lease = d_buf.lease();
     let issued = copy_from_host(&lease, &value.to_ne_bytes(), stream)?;
-    comm.all_reduce(stream, &lease, &lease, 1, DataType::Uint64, ReduceOp::Min)?;
+    {
+        let _permit = match launch_align {
+            Some((key, local_count)) => Some(acquire_collective_launch_permit(
+                key,
+                local_count,
+                RENDEZVOUS_TIMEOUT,
+            )?),
+            None => None,
+        };
+        comm.all_reduce(stream, &lease, &lease, 1, DataType::Uint64, ReduceOp::Min)?;
+    }
     let mut out = [0_u8; size_of::<u64>()];
     copy_to_host(&mut out, &lease, stream)?;
     drop(issued);
@@ -387,6 +466,7 @@ impl FabricTeam {
         let unmap_all = |addrs: &[u64]| {
             let _ = in_context(first_ctx, |driver| {
                 for &addr in addrs {
+                    let _gate = crate::driver_gate::enter_driver_op();
                     // SAFETY: every address in `addrs` was mapped for `gran` bytes above.
                     let _ = unsafe { (driver.mem_unmap)(addr, gran) };
                 }
@@ -520,28 +600,43 @@ impl Drop for FabricTeam {
             let mut result = Ok(());
             let first_ctx = local_slices.first().map(|s| s.context.raw());
 
-            // 1. Unmap every granule and free every carved buffer's contiguous `peers` range.
+            // 1. Unmap every carved buffer's contiguous `peers` range in bounded chunks under
+            // `driver_gate` and free its virtual address reservation.
             for carved in buffers.into_values().flatten() {
                 if reclaim::discarding() {
                     return result;
                 }
+                let total_granules = ranks * carved.granules;
+                let runs =
+                    unmap_chunk_runs(carved.team, total_granules, gran, UNMAP_CHUNK_GRANULES);
+                let run_count = runs.len();
                 let step = |driver: &'static Driver| {
                     let mut local = Ok(());
-                    for r in 0..ranks {
-                        for j in 0..carved.granules {
-                            let addr = carved.team + (r * carved.bytes + j * gran) as u64;
-                            // SAFETY: `addr` was mapped for `gran` bytes in `carve`.
-                            local = local.and(
-                                driver
-                                    .check(unsafe { (driver.mem_unmap)(addr, gran) }, "cuMemUnmap"),
-                            );
+                    for (idx, (addr, bytes)) in runs.into_iter().enumerate() {
+                        {
+                            let _background = crate::driver_gate::enter_background();
+                            let _gate = crate::driver_gate::enter_driver_op();
+                            // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside
+                            // `carved.team` mapped in `carve`.
+                            local =
+                                local.and(driver.check(
+                                    unsafe { (driver.mem_unmap)(addr, bytes) },
+                                    "cuMemUnmap",
+                                ));
+                        }
+                        if idx + 1 < run_count {
+                            std::thread::yield_now();
                         }
                     }
-                    // SAFETY: all slices of `carved.team` were unmapped above.
-                    local.and(driver.check(
-                        unsafe { (driver.mem_address_free)(carved.team, ranks * carved.bytes) },
-                        "cuMemAddressFree",
-                    ))
+                    {
+                        let _gate = crate::driver_gate::enter_driver_op();
+                        // SAFETY: all slices of `carved.team` were unmapped above.
+                        local = local.and(driver.check(
+                            unsafe { (driver.mem_address_free)(carved.team, ranks * carved.bytes) },
+                            "cuMemAddressFree",
+                        ));
+                    }
+                    local
                 };
                 result = result.and(match first_ctx {
                     Some(ctx) => in_context(ctx, step),
@@ -555,42 +650,69 @@ impl Drop for FabricTeam {
                     return result;
                 }
                 let step = in_context(slice.context.raw(), |driver| {
+                    let _background = crate::driver_gate::enter_background();
                     let mut local = Ok(());
                     if slice.mc_base != 0 {
-                        // SAFETY: `mc_base` was mapped over `arena_bytes`.
+                        {
+                            let _gate = crate::driver_gate::enter_driver_op();
+                            // SAFETY: `mc_base` was mapped over `arena_bytes`.
+                            local = local.and(driver.check(
+                                unsafe { (driver.mem_unmap)(slice.mc_base, arena_bytes) },
+                                "cuMemUnmap",
+                            ));
+                        }
+                        {
+                            let _gate = crate::driver_gate::enter_driver_op();
+                            // SAFETY: `mc_base` was reserved for `arena_bytes`.
+                            local = local.and(driver.check(
+                                unsafe { (driver.mem_address_free)(slice.mc_base, arena_bytes) },
+                                "cuMemAddressFree",
+                            ));
+                        }
+                    }
+                    {
+                        let _gate = crate::driver_gate::enter_driver_op();
+                        // SAFETY: this device bound its granules covering `[0, arena_bytes)` onto `mc_handle`.
                         local = local.and(driver.check(
-                            unsafe { (driver.mem_unmap)(slice.mc_base, arena_bytes) },
-                            "cuMemUnmap",
-                        ));
-                        // SAFETY: `mc_base` was reserved for `arena_bytes`.
-                        local = local.and(driver.check(
-                            unsafe { (driver.mem_address_free)(slice.mc_base, arena_bytes) },
-                            "cuMemAddressFree",
+                            unsafe {
+                                (api.unbind)(mc_handle.raw(), slice.dev_handle, 0, arena_bytes)
+                            },
+                            "cuMulticastUnbind",
                         ));
                     }
-                    // SAFETY: this device bound its granules covering `[0, arena_bytes)` onto `mc_handle`.
-                    local.and(driver.check(
-                        unsafe { (api.unbind)(mc_handle.raw(), slice.dev_handle, 0, arena_bytes) },
-                        "cuMulticastUnbind",
-                    ))
+                    local
                 });
                 result = result.and(step);
+                std::thread::yield_now();
             }
 
-            // 3. Release all physical handles (local + imported remote references), then drop
-            // `mc_handle` so `OwnedAllocationHandle::drop` releases it after every unbind.
+            // 3. Release all physical handles (local + imported remote references) in bounded
+            // batches under `driver_gate`, then drop `mc_handle` so `OwnedAllocationHandle::drop`
+            // releases it after every unbind.
             if !reclaim::discarding() {
+                let all_handles: Vec<u64> = phys_handles
+                    .into_iter()
+                    .flatten()
+                    .filter(|&handle| handle != 0)
+                    .collect();
                 let release_all = |driver: &'static Driver| {
                     let mut local = Ok(());
-                    for rank_handles in phys_handles {
-                        for handle in rank_handles {
-                            if handle != 0 {
+                    let chunks: Vec<&[u64]> = all_handles.chunks(RELEASE_BATCH_HANDLES).collect();
+                    let chunk_count = chunks.len();
+                    for (idx, chunk) in chunks.into_iter().enumerate() {
+                        {
+                            let _background = crate::driver_gate::enter_background();
+                            let _gate = crate::driver_gate::enter_driver_op();
+                            for &handle in chunk {
                                 // SAFETY: owned by this process and unbound/unmapped above.
                                 local = local.and(driver.check(
                                     unsafe { (driver.mem_release)(handle) },
                                     "cuMemRelease",
                                 ));
                             }
+                        }
+                        if idx + 1 < chunk_count {
+                            std::thread::yield_now();
                         }
                     }
                     local
@@ -607,6 +729,139 @@ impl Drop for FabricTeam {
             result
         });
     }
+}
+
+/// Process-local multi-GPU launch alignment barrier for NCCL collectives inside
+/// [`rendezvous_fabric`]. Ensures all `local_count` ranks enter
+/// [`crate::driver_gate::enter_collective_submit`] together across the non-blocking NCCL stream
+/// enqueue and exit once every local rank finishes enqueueing, preventing concurrent VMM driver
+/// calls from draining a partially-launched local collective.
+struct LocalLaunchState {
+    arrived: usize,
+    released: bool,
+    aborted: bool,
+}
+
+struct LocalLaunchSlot {
+    state: Mutex<LocalLaunchState>,
+    ready: Condvar,
+    remaining: AtomicUsize,
+}
+
+type LocalLaunchTable = Mutex<HashMap<LocalGatherKey, Arc<LocalLaunchSlot>>>;
+
+fn local_launch_table() -> &'static LocalLaunchTable {
+    static TABLE: OnceLock<LocalLaunchTable> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct FabricLaunchPermit {
+    slot: Option<Arc<LocalLaunchSlot>>,
+}
+
+impl Drop for FabricLaunchPermit {
+    fn drop(&mut self) {
+        match self.slot.take() {
+            Some(slot) => {
+                if slot.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    crate::driver_gate::exit_collective_submit();
+                }
+            }
+            None => {
+                crate::driver_gate::exit_collective_submit();
+            }
+        }
+    }
+}
+
+fn acquire_collective_launch_permit(
+    key: LocalGatherKey,
+    local_count: usize,
+    timeout: Duration,
+) -> Result<FabricLaunchPermit> {
+    if local_count <= 1 {
+        crate::driver_gate::enter_collective_submit();
+        return Ok(FabricLaunchPermit { slot: None });
+    }
+
+    let slot = {
+        let mut table = lock(local_launch_table());
+        Arc::clone(table.entry(key).or_insert_with(|| {
+            Arc::new(LocalLaunchSlot {
+                state: Mutex::new(LocalLaunchState {
+                    arrived: 0,
+                    released: false,
+                    aborted: false,
+                }),
+                ready: Condvar::new(),
+                remaining: AtomicUsize::new(local_count),
+            })
+        }))
+    };
+
+    let is_last = {
+        let mut state = lock(&slot.state);
+        if state.aborted {
+            drop(state);
+            lock(local_launch_table()).remove(&key);
+            return Err(Error::invalid(
+                "fabric collective launch barrier aborted by a peer rank",
+            ));
+        }
+        state.arrived += 1;
+        state.arrived == local_count
+    };
+
+    if is_last {
+        // Acquire the process-wide collective submit gate outside `slot.state` so waiting peers
+        // never contend on the barrier mutex while the gate drains active driver ops.
+        crate::driver_gate::enter_collective_submit();
+        let mut state = lock(&slot.state);
+        if state.aborted {
+            drop(state);
+            crate::driver_gate::exit_collective_submit();
+            lock(local_launch_table()).remove(&key);
+            return Err(Error::invalid(
+                "fabric collective launch barrier timed out before release",
+            ));
+        }
+        state.released = true;
+        slot.ready.notify_all();
+        drop(state);
+        lock(local_launch_table()).remove(&key);
+        return Ok(FabricLaunchPermit { slot: Some(slot) });
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut state = lock(&slot.state);
+    while !state.released && !state.aborted {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            state.aborted = true;
+            slot.ready.notify_all();
+            break;
+        };
+        if remaining.is_zero() {
+            state.aborted = true;
+            slot.ready.notify_all();
+            break;
+        }
+        let wait_res;
+        (state, wait_res) = wait_condvar_timeout(&slot.ready, state, remaining);
+        if wait_res.timed_out() && !state.released {
+            state.aborted = true;
+            slot.ready.notify_all();
+            break;
+        }
+    }
+    if !state.released {
+        drop(state);
+        lock(local_launch_table()).remove(&key);
+        return Err(Error::invalid(
+            "fabric collective launch barrier timed out waiting for local peers",
+        ));
+    }
+    drop(state);
+    Ok(FabricLaunchPermit { slot: Some(slot) })
 }
 
 /// Process-local multi-GPU gathering barrier used between NCCL phases (never held across NCCL).
@@ -773,14 +1028,21 @@ impl Drop for BoundLocal {
         }
         let _ = in_context(self.context.raw(), |driver| {
             if self.mc_base != 0 {
-                // SAFETY: `mc_base` was mapped over `arena_bytes`.
-                let _ = unsafe { (driver.mem_unmap)(self.mc_base, self.arena_bytes) };
-                // SAFETY: `mc_base` was reserved for `arena_bytes`.
-                let _ = unsafe { (driver.mem_address_free)(self.mc_base, self.arena_bytes) };
+                {
+                    let _gate = crate::driver_gate::enter_driver_op();
+                    // SAFETY: `mc_base` was mapped over `arena_bytes`.
+                    let _ = unsafe { (driver.mem_unmap)(self.mc_base, self.arena_bytes) };
+                }
+                {
+                    let _gate = crate::driver_gate::enter_driver_op();
+                    // SAFETY: `mc_base` was reserved for `arena_bytes`.
+                    let _ = unsafe { (driver.mem_address_free)(self.mc_base, self.arena_bytes) };
+                }
                 self.mc_base = 0;
             }
             if self.bound_granules > 0 {
                 let bound_bytes = self.bound_granules * self.gran;
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: granules `[0 .. bound_granules)` were bound onto `mc_handle`.
                 let _ = unsafe {
                     (self.api.unbind)(self.mc_handle.raw(), self.dev_handle, 0, bound_bytes)
@@ -862,11 +1124,17 @@ fn probe_local_fabric(
 ///
 /// All-or-nothing across all `size` ranks: if any rank lacks NVSwitch multicast or MNNVL fabric
 /// handles, or if any setup step fails, every rank returns `None` cleanly and falls back to NCCL.
+///
+/// When `local_count_hint` is `Some(n)` (known upfront by the caller from process identity
+/// exchange), Phase 1's initial NCCL `all_gather` also aligns all `n` local ranks through
+/// `driver_gate::enter_collective_submit()`; Phases 2–4 always use the exact discovered
+/// `local_count`.
 pub(super) fn rendezvous_fabric(
     comm: &Communicator,
     device: DeviceId,
     size: i32,
     rank: i32,
+    local_count_hint: Option<usize>,
     id: &UniqueId,
 ) -> Option<SymmetricHeap> {
     let size_usize = usize::try_from(size).ok()?;
@@ -889,7 +1157,10 @@ pub(super) fn rendezvous_fabric(
     send_p1[16..24].copy_from_slice(&my_tag.to_ne_bytes());
 
     let mut recv_p1 = vec![0_u8; size_usize * 24];
-    nccl_all_gather(comm, &stream, &send_p1, &mut recv_p1).ok()?;
+    let p1_align = local_count_hint
+        .filter(|&n| n >= 1)
+        .map(|n| ((id.0, 10), n));
+    nccl_all_gather(comm, &stream, &send_p1, &mut recv_p1, p1_align).ok()?;
 
     let mut global_gran = 1usize;
     let mut local_ranks = Vec::new();
@@ -926,11 +1197,14 @@ pub(super) fn rendezvous_fabric(
                 flags: 0,
             };
             let mut raw = 0_u64;
-            driver.check(
-                // SAFETY: `prop` is valid for CUDA 13 `cuMulticastCreate`.
-                unsafe { (api.create)(&mut raw, &prop) },
-                "cuMulticastCreate",
-            )?;
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
+                driver.check(
+                    // SAFETY: `prop` is valid for CUDA 13 `cuMulticastCreate`.
+                    unsafe { (api.create)(&mut raw, &prop) },
+                    "cuMulticastCreate",
+                )?;
+            }
             // SAFETY: fresh multicast object owned here.
             let owned = unsafe { OwnedAllocationHandle::from_raw(raw) };
             let fabric = export_fabric(driver, owned.raw())?;
@@ -948,7 +1222,14 @@ pub(super) fn rendezvous_fabric(
         None
     };
 
-    nccl_broadcast(comm, &stream, &mut mc_bcast, 0).ok()?;
+    nccl_broadcast(
+        comm,
+        &stream,
+        &mut mc_bcast,
+        0,
+        Some(((id.0, 11), local_count)),
+    )
+    .ok()?;
     let mc_ok = u64::from_ne_bytes(mc_bcast[0..8].try_into().ok()?);
     if mc_ok == 0 {
         return None;
@@ -983,6 +1264,7 @@ pub(super) fn rendezvous_fabric(
                 None => import_fabric(driver, &mc_fabric).ok()?,
             };
             for &dh in &dev_handles {
+                let _gate = crate::driver_gate::enter_driver_op();
                 driver
                     .check(
                         // SAFETY: `mc_handle` is live and `dh` is a distinct local device.
@@ -999,7 +1281,13 @@ pub(super) fn rendezvous_fabric(
 
     // Phase 2d: Global barrier confirming every device across all hosts joined `mc_handle` before
     // any rank calls `cuMulticastBindMem`.
-    let add_ok = nccl_all_reduce_min(comm, &stream, u64::from(shared_mc.is_some())).ok()?;
+    let add_ok = nccl_all_reduce_min(
+        comm,
+        &stream,
+        u64::from(shared_mc.is_some()),
+        Some(((id.0, 12), local_count)),
+    )
+    .ok()?;
     if add_ok == 0 {
         return None;
     }
@@ -1030,34 +1318,44 @@ pub(super) fn rendezvous_fabric(
         };
         let mut my_fabrics = Vec::with_capacity(num_granules);
         {
+            // Lock order: `lock_device_window(device) < driver_gate < CUDA driver locks`.
+            // Release `driver_gate` after every single granule so co-resident serving epochs can
+            // interleave collective `cuGraphLaunch` calls without driver-lock stalls.
             let _window = private::lock_device_window(device);
             for g in 0..num_granules {
-                let mut raw_phys = 0_u64;
-                driver.check(
-                    // SAFETY: driver allocates one `global_gran`-sized fabric physical granule.
-                    unsafe { (driver.mem_create)(&mut raw_phys, global_gran, &alloc_prop, 0) },
-                    "cuMemCreate",
-                )?;
-                // SAFETY: fresh physical allocation owned here.
-                let phys = unsafe { OwnedAllocationHandle::from_raw(raw_phys) };
-                driver.check(
-                    // SAFETY: all devices joined `mc_handle` before Phase 2d barrier.
-                    unsafe {
-                        (api.bind_mem)(
-                            shared_mc.handle.raw(),
-                            g * global_gran,
-                            phys.raw(),
-                            0,
-                            global_gran,
-                            0,
-                        )
-                    },
-                    "cuMulticastBindMem",
-                )?;
-                let fab = export_fabric(driver, phys.raw())?;
+                let (phys, fab) = {
+                    let _gate = crate::driver_gate::enter_driver_op();
+                    let mut raw_phys = 0_u64;
+                    driver.check(
+                        // SAFETY: driver allocates one `global_gran`-sized fabric physical granule.
+                        unsafe { (driver.mem_create)(&mut raw_phys, global_gran, &alloc_prop, 0) },
+                        "cuMemCreate",
+                    )?;
+                    // SAFETY: fresh physical allocation owned here.
+                    let phys = unsafe { OwnedAllocationHandle::from_raw(raw_phys) };
+                    driver.check(
+                        // SAFETY: all devices joined `mc_handle` before Phase 2d barrier.
+                        unsafe {
+                            (api.bind_mem)(
+                                shared_mc.handle.raw(),
+                                g * global_gran,
+                                phys.raw(),
+                                0,
+                                global_gran,
+                                0,
+                            )
+                        },
+                        "cuMulticastBindMem",
+                    )?;
+                    let fab = export_fabric(driver, phys.raw())?;
+                    (phys, fab)
+                };
                 bound.phys.push(phys);
                 bound.bound_granules = g + 1;
                 my_fabrics.push(fab);
+                if (g + 1) % 8 == 0 && g + 1 < num_granules {
+                    std::thread::yield_now();
+                }
             }
             if let Some(ref res) = bound.reservation {
                 res.mark_nvml_live();
@@ -1093,15 +1391,34 @@ pub(super) fn rendezvous_fabric(
                     std::slice::from_ref(&self_access),
                 )?;
                 mapped_init = g + 1;
+                if (g + 1) % 8 == 0 && g + 1 < num_granules {
+                    std::thread::yield_now();
+                }
             }
             // SAFETY: `init_uc` maps all `arena_bytes` read-write on `device`.
             unsafe { memset_d8(init_uc.address(), 0, arena_bytes, &stream)? };
             stream.synchronize()
         })();
-        for g in 0..mapped_init {
-            let addr = init_uc.address() + (g * global_gran) as u64;
-            // SAFETY: granule `g` was mapped immediately above.
-            let _ = unsafe { (driver.mem_unmap)(addr, global_gran) };
+        // Coalesce `cuMemUnmap` into bounded chunks through the serving-priority background lane
+        // and `driver_gate`, releasing both between chunks so live collective graph launches on
+        // co-resident slots interleave without driver-lock deadlocks or multi-hundred-ms stalls.
+        let unmap_runs = unmap_chunk_runs(
+            init_uc.address(),
+            mapped_init,
+            global_gran,
+            UNMAP_CHUNK_GRANULES,
+        );
+        let unmap_count = unmap_runs.len();
+        for (idx, (addr, bytes)) in unmap_runs.into_iter().enumerate() {
+            {
+                let _background = crate::driver_gate::enter_background();
+                let _gate = crate::driver_gate::enter_driver_op();
+                // SAFETY: `[addr, addr + bytes)` is a contiguous prefix mapped immediately above.
+                let _ = unsafe { (driver.mem_unmap)(addr, bytes) };
+            }
+            if idx + 1 < unmap_count {
+                std::thread::yield_now();
+            }
         }
         drop(init_uc);
         map_init_res?;
@@ -1121,7 +1438,14 @@ pub(super) fn rendezvous_fabric(
         }
     }
     let mut recv_p3 = vec![0_u8; size_usize * per_rank_bytes];
-    nccl_all_gather(comm, &stream, &send_p3, &mut recv_p3).ok()?;
+    nccl_all_gather(
+        comm,
+        &stream,
+        &send_p3,
+        &mut recv_p3,
+        Some(((id.0, 13), local_count)),
+    )
+    .ok()?;
 
     let mut all_phys_fabrics = Vec::with_capacity(size_usize);
     for r in 0..size_usize {
@@ -1187,7 +1511,13 @@ pub(super) fn rendezvous_fabric(
 
     // Phase 4b: Final cross-host barrier confirming every host zeroed and built `FabricTeam`
     // before handing `SymmetricHeap` to any rank.
-    let ready = nccl_all_reduce_min(comm, &stream, u64::from(team.is_some())).ok()?;
+    let ready = nccl_all_reduce_min(
+        comm,
+        &stream,
+        u64::from(team.is_some()),
+        Some(((id.0, 14), local_count)),
+    )
+    .ok()?;
     if ready == 0 {
         return None;
     }
@@ -1244,8 +1574,113 @@ fn carved_layout_digest<'a>(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    use super::{Fill, Reservation, carved_layout_digest};
+    use super::{
+        Fill, Reservation, acquire_collective_launch_permit, carved_layout_digest, unmap_chunk_runs,
+    };
+
+    #[test]
+    fn unmap_chunk_runs_covers_contiguous_granules_without_gaps() {
+        let gran = 2 * 1024 * 1024;
+        assert!(unmap_chunk_runs(0x1000_0000, 0, gran, 16).is_empty());
+
+        let exact = unmap_chunk_runs(0x1000_0000, 32, gran, 16);
+        assert_eq!(
+            exact,
+            vec![
+                (0x1000_0000, 16 * gran),
+                (0x1000_0000 + (16 * gran) as u64, 16 * gran)
+            ]
+        );
+
+        let uneven = unmap_chunk_runs(0x2000_0000, 192, gran, 16);
+        assert_eq!(uneven.len(), 12);
+        let mut cursor = 0x2000_0000_u64;
+        for (addr, len) in uneven {
+            assert_eq!(addr, cursor);
+            assert!(len <= 16 * gran);
+            cursor += len as u64;
+        }
+        assert_eq!(cursor, 0x2000_0000 + (192 * gran) as u64);
+
+        let remainder = unmap_chunk_runs(0x3000_0000, 19, gran, 16);
+        assert_eq!(
+            remainder,
+            vec![
+                (0x3000_0000, 16 * gran),
+                (0x3000_0000 + (16 * gran) as u64, 3 * gran)
+            ]
+        );
+    }
+
+    #[test]
+    fn collective_launch_permit_aligns_local_ranks_and_excludes_driver_ops() {
+        let key = ([0x5A_u8; 128], 10);
+        let in_collective = Arc::new(AtomicUsize::new(0));
+        let overlap_detected = Arc::new(AtomicBool::new(false));
+        let entered_driver = Arc::new(AtomicBool::new(false));
+
+        let driver_in_collective = Arc::clone(&in_collective);
+        let driver_overlap = Arc::clone(&overlap_detected);
+        let driver_entered = Arc::clone(&entered_driver);
+
+        // Concurrently contend with Side B (`enter_driver_op`) while 4 local ranks align and
+        // enter Side A (`acquire_collective_launch_permit`). Neither side may overlap or wedge.
+        let driver_thread = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let _gate = crate::driver_gate::enter_driver_op();
+                driver_entered.store(true, Ordering::Release);
+                if driver_in_collective.load(Ordering::Acquire) > 0 {
+                    driver_overlap.store(true, Ordering::Release);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let handles: Vec<_> = (0..4)
+            .map(|rank| {
+                let active = Arc::clone(&in_collective);
+                std::thread::spawn(move || {
+                    // Stagger rank arrivals before the barrier, simulating uneven `private::allocate`
+                    // slow paths on one rank while peers are ready to launch NCCL.
+                    if rank == 3 {
+                        std::thread::sleep(Duration::from_millis(5));
+                        let _pre_alloc = crate::driver_gate::enter_driver_op();
+                    }
+                    let permit = acquire_collective_launch_permit(key, 4, Duration::from_secs(5));
+                    assert!(permit.is_ok(), "all 4 local ranks must acquire permit");
+                    active.fetch_add(1, Ordering::AcqRel);
+                    std::thread::sleep(Duration::from_millis(2));
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    drop(permit);
+                })
+            })
+            .collect();
+
+        for h in handles {
+            assert!(h.join().is_ok());
+        }
+        assert!(driver_thread.join().is_ok());
+        assert!(entered_driver.load(Ordering::Acquire));
+        assert!(
+            !overlap_detected.load(Ordering::Acquire),
+            "driver_op overlapped a local fabric collective launch"
+        );
+        // Verify driver_gate Side A returned to 0 cleanly so subsequent Side B enters immediately.
+        let _post = crate::driver_gate::enter_driver_op();
+    }
+
+    #[test]
+    fn collective_launch_permit_timeout_aborts_cleanly_without_wedging_driver_gate() {
+        let key = ([0xA5_u8; 128], 11);
+        let res = acquire_collective_launch_permit(key, 2, Duration::from_millis(20));
+        assert!(res.is_err());
+        // Side A must not have been entered on timeout; Side B must enter without blocking.
+        let _gate = crate::driver_gate::enter_driver_op();
+    }
 
     fn simulate_carve(requests: &[(&str, Reservation)], gran: usize) -> u64 {
         let mut next = 0usize;

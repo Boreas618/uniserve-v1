@@ -229,10 +229,26 @@ impl Communicator {
     /// (`CU_MEM_HANDLE_TYPE_FABRIC`), also establishes a cross-process/multi-host
     /// [`SymmetricHeap`]; otherwise falls back transparently to standard NCCL.
     pub fn init(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
+        Self::init_with_local_count(device, size, rank, None, id)
+    }
+
+    /// Joins communicator `id` as `rank` of `size` on `device`, with an optional count of ranks
+    /// belonging to the current OS process (`local_count`).
+    ///
+    /// When `local_count` is provided, multi-host fabric multicast setup aligns even its initial
+    /// Phase 1 NCCL collective across all local ranks under [`crate::driver_gate`], preventing
+    /// driver-syncing VMM calls from overlapping a partially-launched local collective.
+    pub fn init_with_local_count(
+        device: DeviceId,
+        size: i32,
+        rank: i32,
+        local_count: Option<usize>,
+        id: &UniqueId,
+    ) -> Result<Self> {
         let mut comm = Self::init_nccl(device, size, rank, id)?;
         if size >= 2 {
             let began = std::time::Instant::now();
-            comm.symmetric = fabric::rendezvous_fabric(&comm, device, size, rank, id);
+            comm.symmetric = fabric::rendezvous_fabric(&comm, device, size, rank, local_count, id);
             comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
         }
         Ok(comm)

@@ -324,18 +324,21 @@ impl PinnedBuffer {
         let driver = driver()?;
 
         let mut pointer = std::ptr::null_mut();
-        driver.check(
-            // SAFETY: the driver writes the base of a new host allocation to the
-            // local `pointer`.
-            unsafe {
-                (driver.mem_host_alloc)(
-                    &mut pointer,
-                    bytes,
-                    sys::CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
-                )
-            },
-            "cuMemHostAlloc",
-        )?;
+        {
+            let _gate = crate::driver_gate::enter_driver_op();
+            driver.check(
+                // SAFETY: the driver writes the base of a new host allocation to the
+                // local `pointer`.
+                unsafe {
+                    (driver.mem_host_alloc)(
+                        &mut pointer,
+                        bytes,
+                        sys::CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
+                    )
+                },
+                "cuMemHostAlloc",
+            )?;
+        }
         let pointer = NonNull::new(pointer.cast::<u8>())
             .ok_or_else(|| Error::invalid("cuMemHostAlloc returned a null pointer"))?;
 
@@ -351,6 +354,7 @@ impl PinnedBuffer {
             },
             "cuMemHostGetDevicePointer_v2",
         ) {
+            let _gate = crate::driver_gate::enter_driver_op();
             // SAFETY: release the allocation we just created before propagating the error.
             let _ = unsafe { (driver.mem_free_host)(pointer.as_ptr().cast()) };
             return Err(error);
