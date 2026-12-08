@@ -2558,12 +2558,13 @@ fn ensure_switch_host_attached(
 /// refreshes each scheduler's catalogue (`Message::Relist`).
 ///
 /// Called for same-layout successors (`shares_regions == Some(true)`) before parking
-/// (`ReadyPromotionJob`) and again before opening admission (`OpenAdmissionJob`):
+/// (`ReadyPromotionJob`) and again asynchronously after promotion (`MainProcess::opened`, outside
+/// the admission-pause critical section):
 /// - Keeps the Storage Server session refcount above zero so predecessor shutdown preserves host
 ///   memfds until this epoch finishes regrowing `kv_ro` after predecessor exit.
-/// - Re-probes already-adopted classes idempotently to map any in-place active-unit growth the
-///   predecessor performed between `ReadyPromotion` and `Promote`, and re-issues `Message::Relist`
-///   so any additional blocks stored into the adopted host regions are learned before admission.
+/// - Probes `server_region_state` first and skips `attach_host` when an already-adopted class has
+///   not grown; only maps new parts and sends `Message::Relist` when a new class is adopted or an
+///   existing host region actually grew (`!entries.is_empty()`).
 /// - Returns the number of live switch-host classes currently attached after the probe.
 pub(crate) fn adopt_existing_switch_host(
     schedulers: &[Sender<Message>],
@@ -2616,9 +2617,20 @@ pub(crate) fn adopt_existing_switch_host(
             let part_bytes = plan.attachment.region.part_bytes;
             let unit_bytes = plan.attachment.region.unit_bytes;
 
-            // Probe existence without creating a new host region: `BufferPool::region_peer_state`
-            // succeeds iff the deployment's buffer pool already numbers `name`.
-            if head.server_region_state(&name).is_err() {
+            // Probe existence and current live host units without mutating session state:
+            // `BufferPool::region_peer_state` succeeds iff the deployment's buffer pool already
+            // numbers `name`, and `Deployment::segments` reports live host units in the second
+            // tuple slot. Skip `attach_host` completely when an already-adopted class has not
+            // grown.
+            let Ok((_, server_units, _)) = head.server_region_state(&name) else {
+                continue;
+            };
+            if server_units == Some(0) {
+                continue;
+            }
+            if let Some(&(cur_active, _)) = existing_attached.get(&class)
+                && server_units.is_some_and(|units| units <= cur_active)
+            {
                 continue;
             }
 
@@ -2700,14 +2712,12 @@ pub(crate) fn adopt_existing_switch_host(
             }
         }
         state.attached.extend(newly_recorded);
-    }
-
-    let total_attached = lock(switch_host).attached.len();
-    if total_attached > 0 {
         for scheduler in schedulers {
             let _ = scheduler.send(Message::Relist);
         }
     }
+
+    let total_attached = lock(switch_host).attached.len();
     Ok(total_attached)
 }
 

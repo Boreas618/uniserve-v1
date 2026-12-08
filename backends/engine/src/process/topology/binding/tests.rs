@@ -332,3 +332,63 @@ fn an_opening_without_the_session_head_restores_and_reserves_nothing() {
     );
     assert_eq!(operated, [Vec::<DataOperation>::new()]);
 }
+
+#[test]
+fn ledger_unaccounted_step_ignores_overcounting_narrowing_and_catches_real_leaks() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // Co-resident double-count: ledger exceeds driver usage by 8.87 GiB -> 0 unaccounted.
+    let (diff0, unacc0, grown0) = ledger_unaccounted_step(164 * GIB, 173 * GIB, None);
+    assert_eq!(diff0, -(9 * GIB as i64));
+    assert_eq!(unacc0, 0);
+    assert_eq!(grown0, None);
+
+    // Predecessor exits and removes 6.62 GiB of its own reservation, leaving ledger still 2.25 GiB
+    // above driver usage: narrowing a negative over-count must report 0 unaccounted growth.
+    let (diff1, unacc1, grown1) = ledger_unaccounted_step(164 * GIB, 166 * GIB, Some(unacc0));
+    assert_eq!(diff1, -(2 * GIB as i64));
+    assert_eq!(unacc1, 0);
+    assert_eq!(grown1, Some(0));
+
+    // After solo process settlement establishes the fixed +28 MiB driver baseline:
+    let (diff_solo, unacc_solo, _) = ledger_unaccounted_step(164 * GIB + 28 * MIB, 164 * GIB, None);
+    assert_eq!(diff_solo, 28 * MIB as i64);
+    assert_eq!(unacc_solo, 28 * MIB as i64);
+
+    // Zero-leak update stays at 0 growth.
+    let (_, unacc_same, grown_same) =
+        ledger_unaccounted_step(164 * GIB + 28 * MIB, 164 * GIB, Some(unacc_solo));
+    assert_eq!(unacc_same, 28 * MIB as i64);
+    assert_eq!(grown_same, Some(0));
+
+    // Real +100 MiB leak above the ledger is still caught with exact byte delta.
+    let (_, unacc_leak, grown_leak) =
+        ledger_unaccounted_step(164 * GIB + 128 * MIB, 164 * GIB, Some(unacc_same));
+    assert_eq!(unacc_leak, 128 * MIB as i64);
+    assert_eq!(grown_leak, Some(100 * MIB as i64));
+}
+
+#[test]
+fn settle_process_all_propagates_to_remote_peers() {
+    let settling = |operation: &DataOperation| match operation {
+        DataOperation::SettleProcess => OperatedReply::Unit,
+        other => panic!("unexpected peer operation: {other:?}"),
+    };
+    let operated = over(
+        vec![
+            peer(1, vec![GroupId(0)], settling),
+            peer(2, vec![GroupId(1)], settling),
+        ],
+        |binding| {
+            binding.settle_process_all().unwrap();
+        },
+    );
+    assert_eq!(
+        operated,
+        [
+            [DataOperation::SettleProcess],
+            [DataOperation::SettleProcess]
+        ]
+    );
+}

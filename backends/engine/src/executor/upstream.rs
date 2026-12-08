@@ -71,6 +71,7 @@ impl ReplyKind {
             | DataOperation::SuspendGraphs
             | DataOperation::RestoreGraphs
             | DataOperation::ReserveServing
+            | DataOperation::SettleProcess
             | DataOperation::WarmUpCold
             | DataOperation::ServingIdle { .. }
             | DataOperation::InstantiateGraphs
