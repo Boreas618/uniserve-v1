@@ -45,15 +45,8 @@ fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_c
     let e_ready = CudaEvent::new(EventFlags::default());
     let e_published = CudaEvent::new(EventFlags::default());
 
-    // Construct SmCopier using the VMM-backed segment 5 as its device descriptor ring (zero
-    // `cuMemAlloc_v2` / DeviceAllocation::linear).
-    let ring_lease = mapping
-        .segment_ro_lease(5)
-        .expect("ring segment lease")
-        .slice(0, 64 << 10)
-        .expect("slice ring");
-    let mut copier =
-        SmCopier::with_device_ring(device, ring_lease).expect("SmCopier::with_device_ring");
+    // Construct SmCopier using its zero-copy device-mapped pinned host descriptor ring.
+    let mut copier = SmCopier::new(device).expect("SmCopier::new");
 
     // Prepare mixed payloads spanning a 2 MiB segment boundary, an aligned mid-sized block, and an
     // unaligned odd-sized slice to exercise every branch of `batched_sm_copy.ptx`.

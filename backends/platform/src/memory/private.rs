@@ -1007,14 +1007,6 @@ where
     unreachable!("MAX_OOM_ATTEMPTS > 0")
 }
 
-/// Whether `device` currently has a registered [`StorageAccounting`] backend.
-///
-/// Alias for [`is_registered`] kept solely for `backends/engine/src/process/topology/binding/ledger.rs`
-/// (`:245`, `:303`, `:389`) until the Wave-2 merge switches those callers to [`is_registered`].
-pub fn has_accounting(device: DeviceId) -> bool {
-    is_registered(device)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
