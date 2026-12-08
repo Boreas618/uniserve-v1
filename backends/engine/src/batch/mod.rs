@@ -689,6 +689,59 @@ impl StepMode {
         join: false,
     };
 
+    /// Whether this mode matches one of the 10 defined execution modes rather than an invalid
+    /// combination of the underlying modifier flags.
+    pub const fn is_valid(&self) -> bool {
+        matches!(
+            *self,
+            Self::DEFAULT
+                | Self::EXPERT_JOIN
+                | Self::DECODE_GREEDY
+                | Self::DECODE_SAMPLED
+                | Self::PREFILL_WRITE
+                | Self::PREFILL_GREEDY
+                | Self::PREFILL_OUTPUT
+                | Self::PREFILL_SCORED
+                | Self::HOST
+                | Self::HOST_DEALT
+        )
+    }
+
+    /// Whether this mode picks each row's token by argmax.
+    pub const fn is_greedy(&self) -> bool {
+        self.greedy
+    }
+
+    /// Whether this mode scores prompt targets.
+    pub const fn is_scores(&self) -> bool {
+        self.scores
+    }
+
+    /// Whether this mode projects sampling logits.
+    pub const fn has_outputs(&self) -> bool {
+        self.outputs
+    }
+
+    /// Whether this mode executes outside device token graphs.
+    pub const fn is_host(&self) -> bool {
+        self.host
+    }
+
+    /// Whether this host mode executes in every process holding ranks of its group.
+    pub const fn is_dealt(&self) -> bool {
+        self.dealt
+    }
+
+    /// Whether this mode continues rows from device progress.
+    pub const fn is_progress(&self) -> bool {
+        self.progress
+    }
+
+    /// Whether this mode is an auxiliary expert-parallel union join step.
+    pub const fn is_join(&self) -> bool {
+        self.join
+    }
+
     /// Human-readable step label combining `function` and this mode for logs and error messages.
     pub fn label<'a>(&self, function: &'a str) -> Cow<'a, str> {
         if *self == Self::DEFAULT || self.host || self.join {
@@ -1065,6 +1118,12 @@ impl ScheduleOutput {
     ///
     /// [`ValidationError`] naming the first rule the batch breaks.
     pub fn check(&self) -> ValidationResult<()> {
+        ensure_valid!(
+            self.shape.mode.is_valid(),
+            "batch {} carries an illegal StepMode combination: {:?}",
+            self.id.0,
+            self.shape.mode
+        );
         let mut requests = HashSet::with_capacity(self.requests.len());
         ensure_valid!(
             self.requests
@@ -1747,5 +1806,56 @@ mod tests {
         };
         assert_eq!(empty.dealt(0), 0);
         assert!(empty.computing(Some(0)).is_empty());
+    }
+
+    #[test]
+    fn step_mode_rejects_illegal_flag_combinations() {
+        for valid in [
+            StepMode::DEFAULT,
+            StepMode::EXPERT_JOIN,
+            StepMode::DECODE_GREEDY,
+            StepMode::DECODE_SAMPLED,
+            StepMode::PREFILL_WRITE,
+            StepMode::PREFILL_GREEDY,
+            StepMode::PREFILL_OUTPUT,
+            StepMode::PREFILL_SCORED,
+            StepMode::HOST,
+            StepMode::HOST_DEALT,
+        ] {
+            assert!(valid.is_valid(), "{valid:?} must be valid");
+        }
+
+        let illegal = [
+            StepMode {
+                host: true,
+                progress: true,
+                ..StepMode::DEFAULT
+            },
+            StepMode {
+                join: true,
+                greedy: true,
+                ..StepMode::DEFAULT
+            },
+            StepMode {
+                progress: true,
+                scores: true,
+                outputs: true,
+                ..StepMode::DEFAULT
+            },
+            StepMode {
+                dealt: true,
+                ..StepMode::DEFAULT
+            },
+            StepMode {
+                scores: true,
+                ..StepMode::DEFAULT
+            },
+        ];
+        for mode in illegal {
+            assert!(!mode.is_valid(), "{mode:?} must be rejected as illegal");
+            let mut batch = verification();
+            batch.shape.mode = mode;
+            assert!(refusal(&batch).contains("illegal StepMode combination"));
+        }
     }
 }
