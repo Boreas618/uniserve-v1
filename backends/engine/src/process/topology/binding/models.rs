@@ -39,9 +39,9 @@ use crate::worker::{Error, Result, Worker};
 /// `Model::open` under the generation's kernel sources ([`WeightBinding::meta_models`]).
 pub(crate) type MetaModel = (Model, u64, crate::modules::kernels::Keys);
 
-/// A model one rank loaded for a kernel generation: its weights in its load's order, and those
-/// of them the rank's serving model does not read, which the load published.
-pub(super) struct Loaded {
+/// A candidate model one rank loaded for a kernel generation: its weights in its load's order,
+/// and those of them the rank's serving model does not read, which the load published.
+pub(super) struct LoadedCandidate {
     /// The rank's index among the binding's ranks.
     rank: usize,
     order: Vec<(WeightKey, bool)>,
@@ -52,7 +52,7 @@ pub(super) struct Loaded {
 pub(super) struct Drafting {
     generation: u64,
     target: Target,
-    ranks: Vec<Loaded>,
+    ranks: Vec<LoadedCandidate>,
 }
 
 impl WeightBinding {
@@ -64,7 +64,7 @@ impl WeightBinding {
     /// module or other built-in packages, whose model computes another forward (module
     /// documentation).
     fn loads_model(&self, options: &GraphOptions) -> bool {
-        let target = lock(&self.target);
+        let target = lock(&self.models.target);
         target.drafts != options.drafts
             || target.rejection_sampling != options.rejection_sampling
             || target.drafter != options.drafter
@@ -203,7 +203,7 @@ impl WeightBinding {
                 "each worker requires its own kernel generation for device model load",
             ));
         }
-        let mut held = lock(&self.models);
+        let mut held = lock(&self.models.drafting);
         if let Some(drafting) = held.as_ref() {
             return Err(Error::State(if drafting.generation == generation {
                 "the generation's models are loaded already"
@@ -229,7 +229,7 @@ impl WeightBinding {
             })
             .collect();
         let target = &target;
-        let loads: Vec<Option<Result<(Model, Loaded)>>> = std::thread::scope(|scope| {
+        let loads: Vec<Option<Result<(Model, LoadedCandidate)>>> = std::thread::scope(|scope| {
             let loading: Vec<_> = indices
                 .into_iter()
                 .map(|entry| {
@@ -283,7 +283,7 @@ impl WeightBinding {
         index: usize,
         target: &Target,
         kernels: Arc<ops::Generation>,
-    ) -> Result<(Model, Loaded)> {
+    ) -> Result<(Model, LoadedCandidate)> {
         let (device, model, weights, serving) = {
             let rank = lock(&self.ranks[index]);
             let serving: HashSet<WeightKey> = rank
@@ -358,7 +358,7 @@ impl WeightBinding {
             .collect();
         Ok((
             model,
-            Loaded {
+            LoadedCandidate {
                 rank: index,
                 order,
                 added,
@@ -377,7 +377,7 @@ impl WeightBinding {
     /// all the same.
     pub(crate) fn commit_models(&self, generation: u64) -> Result<()> {
         let drafting = {
-            let mut held = lock(&self.models);
+            let mut held = lock(&self.models.drafting);
             match held.take() {
                 Some(drafting) if drafting.generation == generation => drafting,
                 other => {
@@ -412,7 +412,7 @@ impl WeightBinding {
                 first = result;
             }
         }
-        *lock(&self.target) = drafting.target;
+        *lock(&self.models.target) = drafting.target;
         first
     }
 
@@ -424,7 +424,7 @@ impl WeightBinding {
     /// The first rank's store that refused to end a retention.
     pub(crate) fn release_models(&self, generation: u64) -> Result<()> {
         let drafting = {
-            let mut held = lock(&self.models);
+            let mut held = lock(&self.models.drafting);
             match held.take() {
                 Some(drafting) if drafting.generation == generation => drafting,
                 other => {
@@ -443,7 +443,7 @@ impl WeightBinding {
     ///
     /// As [`Self::release_models`].
     pub(crate) fn release_models_before(&self, generation: u64) -> Result<()> {
-        let earlier = lock(&self.models)
+        let earlier = lock(&self.models.drafting)
             .as_ref()
             .map(|drafting| drafting.generation)
             .filter(|held| *held < generation);

@@ -779,19 +779,13 @@ impl WeightBinding {
 
     /// Records that `gpu` belongs to the remote peer process whose first rank is `remote_rank`.
     pub(crate) fn record_peer_gpu(&self, remote_rank: u32, gpu: [u8; 16]) {
-        if let Some(index) = self
-            .remotes
-            .iter()
-            .position(|(_, remote)| remote.rank() == remote_rank)
-        {
-            lock(&self.peer_gpus).insert(gpu, index);
-        }
+        self.mesh.record_peer_gpu(remote_rank, gpu);
     }
 
     /// Whether `gpu` belongs to this process's local host (always true on single-host epochs and
     /// rankless CPU harnesses; on multi-host epochs, true iff a local rank owns `gpu`).
     fn owns_gpu_locally(&self, gpu: [u8; 16]) -> bool {
-        if self.remotes.is_empty() {
+        if self.mesh.is_empty() {
             return true;
         }
         self.ranks
@@ -802,13 +796,13 @@ impl WeightBinding {
     /// Whether this engine's ranks (local or known peers) touch `gpu`, or `true` in rankless CPU
     /// test harnesses that bind no ranks or remotes.
     pub(crate) fn serves_gpu_or_rankless(&self, gpu: [u8; 16]) -> bool {
-        if self.ranks.is_empty() && self.remotes.is_empty() {
+        if self.ranks.is_empty() && self.mesh.is_empty() {
             return true;
         }
         self.ranks
             .iter()
             .any(|rank| lock(rank).device.uuid().is_ok_and(|uuid| uuid.0 == gpu))
-            || lock(&self.peer_gpus).contains_key(&gpu)
+            || self.mesh.knows_peer_gpu(gpu)
     }
 
     /// Resolves the peer [`Remote`] owning `gpu`, if `gpu` is not local to this process.
@@ -816,17 +810,8 @@ impl WeightBinding {
         if self.owns_gpu_locally(gpu) {
             return None;
         }
-        let cached = lock(&self.peer_gpus)
-            .get(&gpu)
-            .and_then(|&index| self.remotes.get(index))
-            .map(|(_, remote)| Arc::clone(remote));
-        if cached.is_some() {
-            return cached;
-        }
-        // On a host with local ranks (every real GPU scheduler node), `owns_gpu_locally` already
-        // filtered all local GPUs, so a single-peer epoch unambiguously routes any remaining GPU
-        // to the sole peer even before `device_rooms` runs.
-        (!self.ranks.is_empty() && self.remotes.len() == 1).then(|| Arc::clone(&self.remotes[0].1))
+        self.mesh
+            .remote_for_non_local_gpu(gpu, !self.ranks.is_empty())
     }
 
     /// Queries reclaim context for `gpu` from its owning peer's local Storage Server; returns
@@ -1018,7 +1003,7 @@ impl WeightBinding {
                 )
             })
             .collect();
-        let host_parts = &self.host_parts;
+        let host_parts = &self.arenas.host_parts;
         let map_entries = &map_entries;
         let results: Vec<Result<()>> = std::thread::scope(|scope| {
             let handles: Vec<_> = targets
@@ -1134,7 +1119,14 @@ impl WeightBinding {
                                 let host =
                                     placement.memory.split('/').next().unwrap_or("").to_owned();
                                 for (_, name, _, _) in entries {
-                                    let _ = client.place(name, &host, part, &[], None);
+                                    client.place(name, &host, part, &[], None).map_err(
+                                        |error| {
+                                            Error::transport_source(
+                                                "advertising temporary host part",
+                                                error,
+                                            )
+                                        },
+                                    )?;
                                 }
                             }
                             Ok(())
@@ -1173,8 +1165,13 @@ impl WeightBinding {
     /// Local ranks' side of [`Self::detach_temporary_host_parts`]. Synchronizes detachment through
     /// each rank's worker (`PageTable::detach_host_regions`) before releasing `HostPart`
     /// mappings (`cuMemHostUnregister`) so no queued host copy can race with unregistration.
+    ///
+    /// When a live worker refuses or cancels detachment, its `HostPart` handles are retained in
+    /// `ArenaState::retained_host_parts` until the binding drops after workers exit, preventing
+    /// premature `cuMemHostUnregister` while GPU DMA could still reference the region.
     pub(crate) fn detach_temporary_host_parts_here(&self, names: &[String]) -> Result<()> {
         let mut to_release = Vec::new();
+        let mut first_error: Option<Error> = None;
         for rank in &self.ranks {
             let (cache, worker) = {
                 let rank = lock(rank);
@@ -1190,21 +1187,38 @@ impl WeightBinding {
                     cache.detach_temporary_host_parts(names);
                 (part, detached, removed_names, dropped_parts)
             };
-            if !detached.is_empty()
+            let detach_result = if !detached.is_empty()
                 && let Some(worker) = worker
-                && let Ok(sub) = worker.detach_host_regions(detached)
             {
-                let _ = sub.wait();
+                let wait = worker.detach_host_regions(detached).map(|sub| sub.wait());
+                verify_host_detach(wait)
+            } else {
+                Ok(())
+            };
+            match detach_result {
+                Ok(()) => to_release.push((part, removed_names, dropped_parts)),
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        retained_parts = dropped_parts.len(),
+                        "worker failed to detach temporary host regions; retaining host mappings \
+                         until binding teardown to prevent GPU DMA use-after-unregister"
+                    );
+                    self.arenas.retain_on_failed_detach(dropped_parts);
+                    first_error.get_or_insert(error);
+                }
             }
-            to_release.push((part, removed_names, dropped_parts));
         }
         for (part, removed_names, dropped_parts) in to_release {
             for name in removed_names {
-                self.host_parts.remove(&name, part);
+                self.arenas.host_parts.remove(&name, part);
             }
             drop(dropped_parts);
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across every
@@ -1224,7 +1238,7 @@ impl WeightBinding {
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
-        agree_dual_pool(here, peers)
+        mesh::agree_on("dual-arena pool state", here, peers)
     }
 
     fn dual_pool_units_here(
@@ -1277,7 +1291,7 @@ impl WeightBinding {
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
-        agree_dual_pool(here, peers)
+        mesh::agree_on("dual-arena pool state", here, peers)
     }
 
     fn premap_dual_buffers_here(
@@ -1328,7 +1342,7 @@ impl WeightBinding {
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
-        agree_dual_pool(here, peers)
+        mesh::agree_on("dual-arena pool state", here, peers)
     }
 
     fn map_free_segments_here(
@@ -1378,7 +1392,7 @@ impl WeightBinding {
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
-        agree_dual_pool(here, peers)
+        mesh::agree_on("dual-arena pool state", here, peers)
     }
 
     fn migrate_dual_segments_here(
@@ -1388,8 +1402,6 @@ impl WeightBinding {
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         use crate::storage::pool::{ArenaSubregion, MigrationDirection};
-        const DRAIN_POLL: std::time::Duration = std::time::Duration::from_micros(200);
-        const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
         let selected = self.select_dual_ranks(groups)?;
         self.run_dual_pool_op(selected, |cache, client, gauge| {
@@ -1409,45 +1421,12 @@ impl WeightBinding {
                 guard.begin_migrate_segments(direction, count)?;
                 direction
             };
-
-            // Non-blocking drain poll outside the cache lock so inference steps continue unblocked.
-            let deadline = std::time::Instant::now() + DRAIN_BOUND;
-            loop {
-                let drained = {
-                    let mut guard = lock(cache);
-                    match guard.poll_dual_retire_drained() {
-                        Ok(done) => done,
-                        Err(error) => {
-                            guard.cancel_dual_retire();
-                            return Err(error);
-                        }
-                    }
-                };
-                if drained {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    lock(cache).cancel_dual_retire();
-                    return Err(Error::Invalid(format!(
-                        "timed out waiting for in-flight launches to drain before {direction:?} \
-                         migration of {count} segments"
-                    )));
-                }
-                std::thread::sleep(DRAIN_POLL);
-            }
-
-            let pool = {
-                let mut guard = lock(cache);
-                if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
-                    guard.cancel_dual_retire();
-                    return Err(error);
-                }
-                publish(gauge, &guard);
-                crate::profiling::storage_remapped();
-                guard.dual_pool_units()
-            };
-            place_units(client, cache)?;
-            Ok(pool)
+            finish_dual_retire(
+                cache,
+                client,
+                gauge,
+                &format!("{direction:?} migration of {count} segments"),
+            )
         })
     }
 
@@ -1468,7 +1447,7 @@ impl WeightBinding {
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
-        agree_dual_reclaim(here, peers)
+        mesh::agree_on("dual-arena reclaim state", here, peers)
     }
 
     fn dual_reclaim_info_here(
@@ -1527,7 +1506,7 @@ impl WeightBinding {
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
-        agree_dual_pool(here, peers)
+        mesh::agree_on("dual-arena pool state", here, peers)
     }
 
     fn park_dual_segments_here(
@@ -1536,9 +1515,6 @@ impl WeightBinding {
         region: u8,
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
-        const DRAIN_POLL: std::time::Duration = std::time::Duration::from_micros(200);
-        const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
-
         let selected = self.select_dual_ranks(groups)?;
         self.run_dual_pool_op(selected, |cache, client, gauge| {
             {
@@ -1548,44 +1524,12 @@ impl WeightBinding {
                 }
                 guard.begin_park_segments(region, count)?;
             }
-
-            let deadline = std::time::Instant::now() + DRAIN_BOUND;
-            loop {
-                let drained = {
-                    let mut guard = lock(cache);
-                    match guard.poll_dual_retire_drained() {
-                        Ok(done) => done,
-                        Err(error) => {
-                            guard.cancel_dual_retire();
-                            return Err(error);
-                        }
-                    }
-                };
-                if drained {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    lock(cache).cancel_dual_retire();
-                    return Err(Error::Invalid(format!(
-                        "timed out waiting for in-flight launches to drain before parking \
-                         {count} segments of region {region}"
-                    )));
-                }
-                std::thread::sleep(DRAIN_POLL);
-            }
-
-            let pool = {
-                let mut guard = lock(cache);
-                if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
-                    guard.cancel_dual_retire();
-                    return Err(error);
-                }
-                publish(gauge, &guard);
-                crate::profiling::storage_remapped();
-                guard.dual_pool_units()
-            };
-            place_units(client, cache)?;
-            Ok(pool)
+            finish_dual_retire(
+                cache,
+                client,
+                gauge,
+                &format!("parking {count} segments of region {region}"),
+            )
         })
     }
 
@@ -1608,7 +1552,7 @@ impl WeightBinding {
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
-        agree_dual_pool(here, peers)
+        mesh::agree_on("dual-arena pool state", here, peers)
     }
 
     fn rehome_dual_segments_here(
@@ -1743,49 +1687,80 @@ impl WeightBinding {
     }
 }
 
+/// Validates the worker-side `detach_host_regions` result before allowing `cuMemHostUnregister`.
+/// Only an explicit `Status::Success` guarantees the worker cleared its `PageTable` entries and
+/// no subsequent GPU DMA can target the unregistered host VA.
+pub(super) fn verify_host_detach<T>(
+    wait: Result<Status<T, crate::worker::completion::Fault>>,
+) -> Result<()> {
+    match wait? {
+        Status::Success(_) => Ok(()),
+        Status::Failed(fault) => Err(Error::Shared(fault)),
+        Status::Cancelled => Err(Error::State(
+            "the rank's worker closed before detaching temporary host regions",
+        )),
+    }
+}
+
+/// Shared non-blocking drain + retire completion helper for dual-arena segment migration and
+/// parking. Polls `poll_dual_retire_drained` outside the cache lock with bounded
+/// backoff so inference steps proceed unblocked, then executes `complete_dual_retire`, publishes
+/// the KV gauge, and refreshes Storage Server `Place`.
+fn finish_dual_retire(
+    cache: &Mutex<KvStorage>,
+    client: &StorageClient,
+    gauge: Option<&AtomicU64>,
+    what: &str,
+) -> Result<Option<(u32, u32, u32, u32)>> {
+    const INITIAL_POLL: std::time::Duration = std::time::Duration::from_micros(200);
+    const MAX_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+    const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+    let deadline = std::time::Instant::now() + DRAIN_BOUND;
+    let mut poll = INITIAL_POLL;
+    loop {
+        let drained = {
+            let mut guard = lock(cache);
+            match guard.poll_dual_retire_drained() {
+                Ok(done) => done,
+                Err(error) => {
+                    guard.cancel_dual_retire();
+                    return Err(error);
+                }
+            }
+        };
+        if drained {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            lock(cache).cancel_dual_retire();
+            return Err(Error::Invalid(format!(
+                "timed out waiting for in-flight launches to drain before {what}"
+            )));
+        }
+        std::thread::sleep(poll);
+        poll = (poll * 2).min(MAX_POLL);
+    }
+
+    let pool = {
+        let mut guard = lock(cache);
+        if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
+            guard.cancel_dual_retire();
+            return Err(error);
+        }
+        publish(gauge, &guard);
+        crate::profiling::storage_remapped();
+        guard.dual_pool_units()
+    };
+    place_units(client, cache)?;
+    Ok(pool)
+}
+
 type DualRankTarget = (
     Arc<Mutex<KvStorage>>,
     Arc<StorageClient>,
     Option<Arc<AtomicU64>>,
 );
-
-fn agree_dual_pool(
-    here: Option<(u32, u32, u32, u32)>,
-    peers: Vec<Option<(u32, u32, u32, u32)>>,
-) -> Result<Option<(u32, u32, u32, u32)>> {
-    let mut expected = here;
-    for peer in peers {
-        match (expected, peer) {
-            (None, Some(pool)) => expected = Some(pool),
-            (Some(a), Some(b)) if a != b => {
-                return Err(Error::Invariant(format!(
-                    "hosts disagree on dual-arena pool state: {a:?} vs {b:?}"
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(expected)
-}
-
-fn agree_dual_reclaim(
-    here: Option<DualReclaimInfo>,
-    peers: Vec<Option<DualReclaimInfo>>,
-) -> Result<Option<DualReclaimInfo>> {
-    let mut expected = here;
-    for peer in peers {
-        match (expected, peer) {
-            (None, Some(info)) => expected = Some(info),
-            (Some(a), Some(b)) if a != b => {
-                return Err(Error::Invariant(format!(
-                    "hosts disagree on dual-arena reclaim state: {a:?} vs {b:?}"
-                )));
-            }
-            _ => {}
-        }
-    }
-    Ok(expected)
-}
 
 /// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
 /// lies: the runs of the segments the arena holds now, with its pages' layout

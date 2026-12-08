@@ -15,7 +15,7 @@ use tensor::{Shape, Tensor};
 use testkit::StorageServer;
 use weights::{DType, FileIdentity, Layout, RetainedWeights as _, Source, WeightKey};
 
-use super::{Drafting, Loaded};
+use super::{Drafting, LoadedCandidate};
 use crate::process::topology::binding::{ModelLoad, Rank, Target, WeightBinding};
 use crate::runner::RunnerId;
 use crate::storage::client::{StorageClient, StorageLaunch};
@@ -238,10 +238,10 @@ impl Bench {
         };
         let binding = WeightBinding::new(vec![rank], target, Vec::new());
         // Generation 2's load, as it left the rank.
-        *service::lock(&binding.models) = Some(Drafting {
+        *service::lock(&binding.models.drafting) = Some(Drafting {
             generation: 2,
             target: binding.target(),
-            ranks: vec![Loaded {
+            ranks: vec![LoadedCandidate {
                 rank: 0,
                 order: vec![(shared, false), (added.clone(), false)],
                 added: vec![added],
