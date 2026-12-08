@@ -957,7 +957,7 @@ pub(crate) mod tests {
         fn completed_operations_are_delivered_without_a_forced_flush() -> Result<()> {
             let _serial = lock(&crate::cupti::tests::SERIAL);
             let device = DeviceId(0);
-            let stream = Stream::new(device)?;
+            let stream = Stream::with_least_priority(device)?;
             let storage = DeviceAllocation::linear(device, FILL_BYTES)?;
             let activity = StreamActivity::start([("device", &stream)], false)?;
             let _ = take();
@@ -989,8 +989,8 @@ pub(crate) mod tests {
         fn a_stream_counts_its_operations_once_and_its_idle_time_as_gap() -> Result<()> {
             let _serial = lock(&crate::cupti::tests::SERIAL);
             let device = DeviceId(0);
-            let stream = Stream::new(device)?;
-            let other = Stream::new(device)?;
+            let stream = Stream::with_least_priority(device)?;
+            let other = Stream::with_least_priority(device)?;
             let storage = DeviceAllocation::linear(device, FILL_BYTES)?;
             let graph = captured(&storage, &stream, 16)?;
             let activity = StreamActivity::start([("device", &stream)], false)?;

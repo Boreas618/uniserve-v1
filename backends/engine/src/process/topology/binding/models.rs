@@ -310,7 +310,7 @@ impl WeightBinding {
         let _current = context
             .enter()
             .map_err(|error| Error::transport_source("entering the device's context", error))?;
-        let load_stream = platform::Stream::new(device)
+        let load_stream = platform::Stream::with_least_priority(device)
             .map_err(|error| Error::transport_source("creating weight-load stream", error))?;
         let load_ctx = ops::Context::new(
             device.0 as usize,

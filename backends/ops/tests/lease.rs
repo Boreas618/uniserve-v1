@@ -40,7 +40,7 @@ fn captured<T>(forward: impl FnOnce() -> T) -> Option<(Box<dyn Recording>, T)> {
         eprintln!("skipped: a capture needs a CUDA device");
         return None;
     }
-    let stream = Stream::new(DeviceId(0)).unwrap();
+    let stream = Stream::with_least_priority(DeviceId(0)).unwrap();
     let region = Arc::new(DeviceAllocation::linear(DeviceId(0), REGION).unwrap());
     let context = Context::new(0, stream, Arc::new(Generation::new(1)), region.lease());
     let _guard = context.enter();
@@ -128,7 +128,7 @@ fn a_dropped_recording_keeps_the_memory_until_its_last_replay_passed() {
     let lease = owner.lease();
     drop(owner);
 
-    let stream = Stream::new(DeviceId(0)).unwrap();
+    let stream = Stream::with_least_priority(DeviceId(0)).unwrap();
     let region = Arc::new(DeviceAllocation::linear(DeviceId(0), REGION).unwrap());
     let context = Context::new(
         0,

@@ -437,7 +437,7 @@ impl LoadedRank {
             weights: Arc::clone(store),
             cache,
             graphs: Arc::clone(pool),
-            stream: Stream::new(device)
+            stream: Stream::with_least_priority(device)
                 .with_context(|| format!("creating device {}'s stream", device.0))?,
             _private: self.private.clone(),
             model: Arc::new(RankModel::new(self.model_runner.clone(), expert_layers)),
@@ -1853,7 +1853,7 @@ fn load_rank(
             .context("lowering the deployment's largest requests for the rank's planning pass")?;
         let captures = crate::runner::media::Captures::of(model.as_ref(), &computes, &records)
             .context("stating the media calls the rank captures")?;
-        let stream = Stream::new(device)
+        let stream = Stream::with_least_priority(device)
             .with_context(|| format!("creating device {}'s stream", device.0))?;
         let plan = MediaRunner::plan_load(
             &model,
@@ -2029,15 +2029,10 @@ fn plan_load(
 ) -> Result<LoadPass> {
     let began = std::time::Instant::now();
     let inputs = step::ModelRunner::input_bytes(config, model.as_ref())?;
-    let co_resident = model_runner.launch.predecessor.is_some();
-    // Co-resident epoch replacements plan on the lowest CUDA stream priority so the GPU hardware
-    // scheduler always favors the live predecessor's default-priority decode stream.
-    let stream = if co_resident {
-        Stream::with_least_priority(device)
-    } else {
-        Stream::new(device)
-    }
-    .with_context(|| format!("creating device {}'s stream", device.0))?;
+    // Load-time planning runs on the lowest CUDA stream priority so any co-resident live serving
+    // epoch retains strict GPU scheduling priority.
+    let stream = Stream::with_least_priority(device)
+        .with_context(|| format!("creating device {}'s stream", device.0))?;
     let growing_region = region.is_none();
     let graphs = Graphs::load_planning(stream, Arc::clone(kernels), inputs, profiles, region)?;
 
@@ -2085,7 +2080,7 @@ fn plan_load(
     for bucket in &buckets {
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
         let cost = {
-            let _background = platform::driver_gate::enter_background("load_weights");
+            let _background = platform::driver_gate::enter_background("load_plan");
             graphs
                 .plan(&runner, bucket, kernels)
                 .with_context(|| format!("planning bucket {bucket} at the rank's load"))?

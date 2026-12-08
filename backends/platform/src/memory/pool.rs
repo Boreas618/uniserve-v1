@@ -757,7 +757,7 @@ impl VirtualPool {
         if self.suspended {
             return Ok(());
         }
-        let stream = Stream::new(self.device)?;
+        let stream = Stream::with_least_priority(self.device)?;
         for index in 0..self.chunks.len() {
             let Some(block) = self.chunks[index].block.clone() else {
                 continue;
@@ -817,7 +817,7 @@ impl VirtualPool {
         if !self.suspended {
             return Ok(());
         }
-        let stream = Stream::new(self.device)?;
+        let stream = Stream::with_least_priority(self.device)?;
         let mut mapped: Vec<usize> = Vec::new();
         let mut failure: Option<Error> = None;
         for index in 0..self.chunks.len() {
@@ -1050,6 +1050,7 @@ impl Drop for VirtualPool {
             let result = in_context(context.raw(), |driver| {
                 let mut result = Ok(());
                 for (chunk, bytes, handle) in mapped {
+                    let _bg = crate::driver_gate::enter_background("pool_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("pool_teardown_unmap");
                     // SAFETY: each chunk was mapped by this pool, and the permission map granted
                     // its unmap.
@@ -1065,6 +1066,7 @@ impl Drop for VirtualPool {
                          permission map refused their unmap"
                     ))));
                 }
+                let _bg = crate::driver_gate::enter_background("pool_teardown");
                 let _gate = crate::driver_gate::enter_driver_op("pool_address_free");
                 // SAFETY: the range was reserved by this pool, and no block is mapped in it.
                 let status = unsafe { driver.mem_address_free(address, reserved) };

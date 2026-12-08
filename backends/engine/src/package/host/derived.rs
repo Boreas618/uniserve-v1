@@ -658,7 +658,7 @@ impl DerivedGraph {
                 let storage = Storage::linear(device, bytes.max(1))
                     .map_err(|error| format!("allocating derived temporary: {error}"))?;
                 if bytes > 0 {
-                    let stream = platform::Stream::new(device)
+                    let stream = platform::Stream::with_least_priority(device)
                         .map_err(|error| format!("creating scratch zero stream: {error}"))?;
                     let zeroed = storage
                         .lease()

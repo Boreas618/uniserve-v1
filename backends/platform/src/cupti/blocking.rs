@@ -209,7 +209,7 @@ mod tests {
     fn only_a_watched_thread_counts_its_waits_on_the_device() -> Result<()> {
         let _serial = lock(&crate::cupti::tests::SERIAL);
         let watch = BlockingWatch::start()?;
-        let stream = Stream::new(DeviceId(0))?;
+        let stream = Stream::with_least_priority(DeviceId(0))?;
 
         // Outside a scope a wait is not counted.
         let before = Calls::current();
@@ -229,7 +229,7 @@ mod tests {
     #[ignore = "requires a CUDA device"]
     fn a_stopped_watch_counts_nothing_until_a_new_one_starts() -> Result<()> {
         let _serial = lock(&crate::cupti::tests::SERIAL);
-        let stream = Stream::new(DeviceId(0))?;
+        let stream = Stream::with_least_priority(DeviceId(0))?;
         let scope = Watched::enter();
         let watch = BlockingWatch::start()?;
         drop(StreamActivity::start([("device", &stream)], false)?);

@@ -431,9 +431,67 @@ impl Drop for PinnedBuffer {
     }
 }
 
-/// A page-locked registration of existing host storage (`cuMemHostRegister`,
+/// Maximum bytes registered or unregistered per `cuMemHostRegister_v2` / `cuMemHostUnregister`
+/// call (`64 MiB`), bounding each `driver_gate` + `background_lane` hold inside `platform` so no
+/// caller can submit an unchunked multi-GiB host pin/unpin storm.
+const HOST_REGISTER_CHUNK_BYTES: usize = 64 << 20;
+
+fn os_page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory preconditions.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if raw > 0 { raw as usize } else { 4096 }
+    })
+}
+
+/// Splits `[ptr, ptr + bytes)` into contiguous chunks of at most `max_chunk_bytes` whose OS-page
+/// intervals `[align_down(start, page), align_up(end, page))` are strictly disjoint (safe on both
+/// 4 KiB x86_64 and 64 KiB aarch64 GB200 pages, including unaligned pointers).
+fn host_register_chunks(
+    ptr: usize,
+    bytes: usize,
+    page_size: usize,
+    max_chunk_bytes: usize,
+) -> Vec<(usize, usize)> {
+    let page = page_size.max(1);
+    let step = if max_chunk_bytes >= page {
+        (max_chunk_bytes / page) * page
+    } else {
+        page
+    };
+    let end = ptr.saturating_add(bytes);
+    let mut chunks = Vec::new();
+    let mut cursor = ptr;
+    while cursor < end {
+        let remaining = end - cursor;
+        let next = if remaining <= step {
+            end
+        } else {
+            // Land strictly on an OS page boundary so consecutive chunks never share a host page
+            // (which would fail with `CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED`).
+            let raw_end = cursor.saturating_add(step);
+            let aligned_end = (raw_end / page) * page;
+            if aligned_end > cursor {
+                aligned_end
+            } else {
+                // Unaligned start within one page of `raw_end`: advance to the next page boundary.
+                ((cursor / page) + 1).saturating_mul(page).min(end)
+            }
+        };
+        chunks.push((cursor, next - cursor));
+        cursor = next;
+    }
+    chunks
+}
+
+/// A page-locked registration of existing host storage (`cuMemHostRegister_v2`,
 /// portable), for example a POSIX shared-memory mapping used as a DMA source
 /// or destination.
+///
+/// Internally chunks registration and unregistration at [`HOST_REGISTER_CHUNK_BYTES`] (`64 MiB`)
+/// on disjoint OS page boundaries and yields through [`crate::driver_gate::enter_background`]
+/// between chunks so live serving collectives retain strict priority.
 ///
 /// Unregistration is synchronous, on the dropping thread, because the owner
 /// unmaps the storage right after: a deferred unregister could run after the
@@ -443,6 +501,9 @@ pub struct HostRegistration {
     context: PrimaryContext,
     pointer: NonNull<u8>,
     bytes: usize,
+    /// Exact start pointer of every registered `<= 64 MiB` chunk (`cuMemHostUnregister` requires
+    /// each base pointer originally passed to `cuMemHostRegister_v2`).
+    chunks: Vec<NonNull<u8>>,
 }
 
 // SAFETY: the registration only stores the address to unregister; it grants
@@ -502,19 +563,50 @@ impl HostRegistration {
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
-        let _gate = crate::driver_gate::enter_driver_op("cuMemHostRegister_v2");
 
-        driver.check(
-            // SAFETY: the caller guarantees the range is mapped and stays mapped
-            // until it is unregistered.
-            unsafe { driver.mem_host_register(pointer.as_ptr().cast(), bytes, flags) },
-            "cuMemHostRegister_v2",
-        )?;
+        let planned = host_register_chunks(
+            pointer.as_ptr() as usize,
+            bytes,
+            os_page_size(),
+            HOST_REGISTER_CHUNK_BYTES,
+        );
+        let mut registered = Vec::with_capacity(planned.len());
+        for (chunk_addr, chunk_len) in planned {
+            let Some(chunk_ptr) = NonNull::new(chunk_addr as *mut u8) else {
+                continue;
+            };
+            let result = {
+                let _bg = crate::driver_gate::enter_background("cuMemHostRegister_v2");
+                let _gate = crate::driver_gate::enter_driver_op("cuMemHostRegister_v2");
+                driver.check(
+                    // SAFETY: the caller guarantees `[pointer, pointer + bytes)` is mapped and
+                    // stays mapped until unregistered, and chunks cover disjoint OS page ranges.
+                    unsafe {
+                        driver.mem_host_register(chunk_ptr.as_ptr().cast(), chunk_len, flags)
+                    },
+                    "cuMemHostRegister_v2",
+                )
+            };
+            match result {
+                Ok(()) => registered.push(chunk_ptr),
+                Err(error) => {
+                    // Roll back chunks already pinned before propagating the error.
+                    for prev in registered.into_iter().rev() {
+                        let _bg = crate::driver_gate::enter_background("cuMemHostUnregister");
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemHostUnregister");
+                        // SAFETY: `prev` was registered in the loop above and is still mapped.
+                        let _ = unsafe { driver.mem_host_unregister(prev.as_ptr().cast()) };
+                    }
+                    return Err(error);
+                }
+            }
+        }
 
         Ok(Self {
             context,
             pointer,
             bytes,
+            chunks: registered,
         })
     }
 
@@ -535,15 +627,18 @@ impl HostRegistration {
 
 impl Drop for HostRegistration {
     fn drop(&mut self) {
-        let pointer = self.pointer.as_ptr();
-        let _gate = crate::driver_gate::enter_driver_op("cuMemHostUnregister");
-        let _ = in_context(self.context.raw(), |driver| {
-            // SAFETY: the range was registered by this owner and is still mapped.
-            driver.check(
-                unsafe { driver.mem_host_unregister(pointer.cast()) },
-                "cuMemHostUnregister",
-            )
-        });
+        for chunk in self.chunks.iter().rev() {
+            let pointer = chunk.as_ptr();
+            let _bg = crate::driver_gate::enter_background("cuMemHostUnregister");
+            let _gate = crate::driver_gate::enter_driver_op("cuMemHostUnregister");
+            let _ = in_context(self.context.raw(), |driver| {
+                // SAFETY: each chunk was registered by this owner and is still mapped.
+                driver.check(
+                    unsafe { driver.mem_host_unregister(pointer.cast()) },
+                    "cuMemHostUnregister",
+                )
+            });
+        }
     }
 }
 
@@ -843,5 +938,43 @@ impl From<&HostRegistration> for DeviceRange {
 impl From<&PeerMapping> for DeviceRange {
     fn from(mapping: &PeerMapping) -> Self {
         Self::new(DevicePtr::from_address(mapping.address()), mapping.len())
+    }
+}
+
+#[cfg(test)]
+mod host_register_chunk_tests {
+    use super::{HOST_REGISTER_CHUNK_BYTES, host_register_chunks};
+
+    #[test]
+    fn host_register_chunks_cover_exact_range_with_disjoint_os_pages() {
+        for page in [4096_usize, 65_536_usize] {
+            for (ptr, bytes) in [
+                (0x1_0000_0000_usize, 1024),
+                (0x1_0000_0000, HOST_REGISTER_CHUNK_BYTES),
+                (0x1_0000_0000, HOST_REGISTER_CHUNK_BYTES * 3 + 123_456),
+                (0x1_0000_0123, HOST_REGISTER_CHUNK_BYTES * 2 + 7_777),
+                (0x1_0000_FF00, HOST_REGISTER_CHUNK_BYTES + 17),
+            ] {
+                let chunks = host_register_chunks(ptr, bytes, page, HOST_REGISTER_CHUNK_BYTES);
+                assert!(!chunks.is_empty());
+                let mut cursor = ptr;
+                let mut prev_last_page: Option<usize> = None;
+                for &(start, len) in &chunks {
+                    assert_eq!(start, cursor, "chunks must be contiguous");
+                    assert!(len > 0 && len <= HOST_REGISTER_CHUNK_BYTES);
+                    let first_page = start / page;
+                    let last_page = (start + len - 1) / page;
+                    if let Some(prev) = prev_last_page {
+                        assert!(
+                            first_page > prev,
+                            "chunks share OS page {first_page} (prev={prev}, page={page}, ptr={ptr:#x})"
+                        );
+                    }
+                    prev_last_page = Some(last_page);
+                    cursor += len;
+                }
+                assert_eq!(cursor, ptr + bytes);
+            }
+        }
     }
 }

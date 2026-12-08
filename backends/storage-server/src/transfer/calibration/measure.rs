@@ -625,7 +625,7 @@ impl Scratch {
 
     /// `gpu`'s scratch: two device allocations of `bytes` and a host buffer of `host_bytes`.
     fn new(gpu: &Gpu, bytes: usize, host_bytes: usize) -> Result<Self, Error> {
-        let stream = Stream::new(gpu.device)?;
+        let stream = Stream::with_least_priority(gpu.device)?;
         let source = Arc::new(DeviceAllocation::exportable(
             gpu.device,
             bytes,
@@ -900,7 +900,7 @@ impl Timing {
         // run at once in the duplex timing.
         let backs = gpus
             .iter()
-            .map(|gpu| Stream::new(gpu.device))
+            .map(|gpu| Stream::with_least_priority(gpu.device))
             .collect::<Result<Vec<_>, _>>()?;
         let out: Vec<Concurrent<'_>> = gpus
             .iter()
@@ -958,7 +958,7 @@ impl Timing {
             for (peer, _) in &senders {
                 let bytes = self.bytes(&device(peer), &device(gpu));
                 lanes.push((
-                    Stream::new(gpu.device)?,
+                    Stream::with_least_priority(gpu.device)?,
                     Arc::new(DeviceAllocation::exportable(
                         gpu.device,
                         bytes,
@@ -1074,7 +1074,12 @@ impl Timing {
                     .into());
                 }
             };
-            lanes.push((Stream::new(engine)?, destination, source, link));
+            lanes.push((
+                Stream::with_least_priority(engine)?,
+                destination,
+                source,
+                link,
+            ));
         }
 
         let copies: Vec<Concurrent<'_>> = lanes

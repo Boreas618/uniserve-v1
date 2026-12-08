@@ -1267,12 +1267,10 @@ pub(crate) fn capturing() -> bool {
 // Collective group and step barrier
 // ---------------------------------------------------------------------------
 
-/// The priority of a group's side stream: the driver clamps it to the device's highest.
-///
-/// A started collective's kernels are small and everything on the forward's stream waits for
-/// them sooner or later, so they take an SM as soon as one frees instead of queueing behind a
-/// whole projection.
-const SIDE_PRIORITY: i32 = -5;
+// A group's side stream runs at the device's highest hardware CUDA stream priority
+// (`Stream::side_priority`, e.g. `-5` on GB200): a started collective's kernels are small and
+// everything on the forward's serving stream (`-4`) waits for them sooner or later, so they take
+// an SM as soon as one frees instead of queueing behind a whole projection.
 
 /// How many started collectives a group keeps an end event for.
 ///
@@ -1386,7 +1384,7 @@ impl Group {
     ///
     /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
     pub fn new(communicator: Communicator) -> Result<Self> {
-        let side = Stream::with_priority(communicator.device(), SIDE_PRIORITY)?;
+        let side = Stream::with_side_priority(communicator.device())?;
 
         Ok(Self {
             communicator: Arc::new(Mutex::new(communicator)),
@@ -1410,7 +1408,8 @@ impl Group {
     ///
     /// When a stream cannot be created.
     pub fn reserve_side_streams(device: platform::DeviceId, count: usize) -> Result<()> {
-        Ok(Stream::reserve(device, SIDE_PRIORITY, count)?)
+        let priority = Stream::side_priority(device)?;
+        Ok(Stream::reserve(device, priority, count)?)
     }
 
     /// Attaches a lock-free intra-process pre-launch step barrier to align local ranks before
@@ -1453,7 +1452,7 @@ impl Group {
     /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
     pub fn beside(&self) -> Result<Self> {
         let device = self.communicator().device();
-        let side = Stream::with_priority(device, SIDE_PRIORITY)?;
+        let side = Stream::with_side_priority(device)?;
 
         Ok(Self {
             communicator: Arc::clone(&self.communicator),

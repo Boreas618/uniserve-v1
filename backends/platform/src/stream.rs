@@ -3,10 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::driver::{
-    CU_DEV_RESOURCE_TYPE_SM, CU_GREEN_CTX_DEFAULT_STREAM, ContextScope, CuDevResource, Handle,
-    driver, in_context,
-};
+use crate::driver::{ContextScope, Handle, driver, in_context};
 use crate::sys::cuda as sys;
 use crate::{
     DeviceGuard, DeviceId, Error, Event, Lease, MemoryInfo, PrimaryContext, Recording, Result, lock,
@@ -22,7 +19,7 @@ const BACKGROUND_GREEN_CTX_TARGET_SMS: u32 = 8;
 ///
 /// Destroyed via `cuGreenCtxDestroy` when its last `Arc` drops (including during the reset hook
 /// run before `PrimaryContext::reset_all`).
-pub(crate) struct GreenContext {
+struct GreenContext {
     raw: Handle,
     sm_count: u32,
     primary: PrimaryContext,
@@ -40,14 +37,12 @@ impl Drop for GreenContext {
         if crate::reclaim::discarding() {
             return;
         }
-        if let Ok(driver) = driver()
-            && let Some(api) = &driver.green_ctx
-        {
+        if let Ok(driver) = driver() {
             let _gate = crate::driver_gate::enter_driver_op("cuGreenCtxDestroy");
             // SAFETY: `self.raw` was created by `cuGreenCtxCreate` and is destroyed once here
             // after every stream referencing this `Arc<GreenContext>` has been destroyed, while
             // `self.primary` keeps the device's primary context alive.
-            let _ = unsafe { (api.green_ctx_destroy)(self.raw) };
+            unsafe { driver.green_ctx_destroy(self.raw) };
         }
     }
 }
@@ -57,7 +52,7 @@ impl Drop for GreenContext {
 ///
 /// Returns `None` when the device lacks enough SMs to carve an isolated background partition
 /// while leaving at least half the GPU available for live serving.
-pub(crate) const fn background_green_ctx_sm_count(
+const fn background_green_ctx_sm_count(
     total_sms: u32,
     min_partition: u32,
     alignment: u32,
@@ -119,72 +114,32 @@ fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>
     }
 
     let driver = driver()?;
-    let Some(api) = &driver.green_ctx else {
+    if !driver.supports_green_context() {
         lock(&BACKGROUND_GREEN_CTX).insert(device, None);
         return Ok(None);
-    };
+    }
 
     let primary = PrimaryContext::retain(device)?;
     let dev_handle = device.handle()?;
-    let created = (|| -> Option<Arc<GreenContext>> {
+    let created = {
         let _gate = crate::driver_gate::enter_driver_op("cuGreenCtxCreate");
-
-        let mut sm_res = CuDevResource::default();
-        // SAFETY: `dev_handle` is valid and `sm_res` matches CUDA 13.0 `CUdevResource_v1`.
-        let status = unsafe {
-            (api.device_get_dev_resource)(dev_handle, &mut sm_res, CU_DEV_RESOURCE_TYPE_SM)
-        };
-        if status != sys::CUDA_SUCCESS {
-            return None;
-        }
-
-        let requested = background_green_ctx_sm_count(
-            sm_res.sm.sm_count,
-            sm_res.sm.min_sm_partition_size,
-            sm_res.sm.sm_coscheduled_alignment,
-            BACKGROUND_GREEN_CTX_TARGET_SMS,
-        )?;
-
-        let mut bg_res = CuDevResource::default();
-        let mut nb_groups: u32 = 1;
-        // SAFETY: `bg_res` holds one output `CUdevResource`, `nb_groups == 1`, `sm_res` is
-        // initialized from `cuDeviceGetDevResource`, and `remaining` is null (unused).
-        let status = unsafe {
-            (api.dev_sm_resource_split_by_count)(
-                &mut bg_res,
-                &mut nb_groups,
-                &sm_res,
-                std::ptr::null_mut(),
-                0,
-                requested,
-            )
-        };
-        if status != sys::CUDA_SUCCESS || nb_groups == 0 || bg_res.sm.sm_count == 0 {
-            return None;
-        }
-
-        let mut desc: Handle = std::ptr::null_mut();
-        // SAFETY: `bg_res` is one valid `CUdevResource` produced by `cuDevSmResourceSplitByCount`.
-        let status = unsafe { (api.dev_resource_generate_desc)(&mut desc, &mut bg_res, 1) };
-        if status != sys::CUDA_SUCCESS || desc.is_null() {
-            return None;
-        }
-
-        let mut raw: Handle = std::ptr::null_mut();
-        // SAFETY: `desc` was generated above and `CU_GREEN_CTX_DEFAULT_STREAM` is required.
-        let status = unsafe {
-            (api.green_ctx_create)(&mut raw, desc, dev_handle, CU_GREEN_CTX_DEFAULT_STREAM)
-        };
-        if status != sys::CUDA_SUCCESS || raw.is_null() {
-            return None;
-        }
-
-        Some(Arc::new(GreenContext {
-            raw,
-            sm_count: bg_res.sm.sm_count,
-            primary,
-        }))
-    })();
+        driver
+            .create_green_context_sm_partition(dev_handle, |total, min_part, align| {
+                background_green_ctx_sm_count(
+                    total,
+                    min_part,
+                    align,
+                    BACKGROUND_GREEN_CTX_TARGET_SMS,
+                )
+            })
+            .map(|(raw, sm_count)| {
+                Arc::new(GreenContext {
+                    raw,
+                    sm_count,
+                    primary,
+                })
+            })
+    };
 
     let mut table = lock(&BACKGROUND_GREEN_CTX);
     let entry = table.entry(device).or_insert_with(|| created.clone());
@@ -193,13 +148,13 @@ fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>
 
 /// What keeps a stream's (and its events') CUDA context alive.
 #[derive(Clone)]
-pub(crate) enum Retention {
+enum Retention {
     Primary { _context: PrimaryContext },
     Green { green: Arc<GreenContext> },
 }
 
 impl Retention {
-    pub(crate) fn primary_raw(&self) -> Handle {
+    fn primary_raw(&self) -> Handle {
         match self {
             Self::Primary { _context } => _context.raw(),
             Self::Green { green } => green.primary.raw(),
@@ -581,18 +536,6 @@ mod idle_pool_tests {
         assert_eq!(background_green_ctx_sm_count(12, 8, 8, 8), None);
         assert_eq!(background_green_ctx_sm_count(0, 8, 8, 8), None);
     }
-
-    #[test]
-    fn green_ctx_dev_resource_abi_matches_cuda_13() {
-        use crate::driver::{CuDevResource, CuDevSmResource};
-
-        assert_eq!(std::mem::size_of::<CuDevSmResource>(), 12);
-        assert_eq!(std::mem::align_of::<CuDevSmResource>(), 4);
-        assert_eq!(std::mem::size_of::<CuDevResource>(), 144);
-        assert_eq!(std::mem::align_of::<CuDevResource>(), 4);
-        assert_eq!(std::mem::offset_of!(CuDevResource, kind), 0);
-        assert_eq!(std::mem::offset_of!(CuDevResource, sm), 96);
-    }
 }
 
 // SAFETY: as for `Stream`; the driver accepts `cuStreamDestroy` from any host
@@ -645,7 +588,7 @@ impl Drop for OwnedStream {
 /// places live serving compute at `greatest + 1` (e.g. `-4`), strictly above `least` (`0`) where
 /// background capture, weight derivation, KV offload, and sanitizer streams run. On 2-level
 /// devices (`least - greatest == 1`) this collapses to `greatest`; on 1-level devices to `least`.
-pub(crate) const fn serving_priority_for_range(least: i32, greatest: i32) -> i32 {
+const fn serving_priority_for_range(least: i32, greatest: i32) -> i32 {
     if greatest < least {
         let one_below_greatest = greatest.saturating_add(1);
         let one_above_least = least.saturating_sub(1);
@@ -660,17 +603,14 @@ pub(crate) const fn serving_priority_for_range(least: i32, greatest: i32) -> i32
 }
 
 impl Stream {
-    /// Creates a non-blocking stream of default priority in `device`'s
-    /// primary context, kept idle for the next when its last handle drops
-    /// ([`Self::with_priority`]; [`Self::transient`] for one that is not).
-    pub fn new(device: DeviceId) -> Result<Self> {
-        Self::with_priority(device, 0)
-    }
-
     /// Creates a non-blocking stream with a CUDA priority (lower is higher
     /// priority; the driver clamps values outside the device's range), or takes
     /// one an earlier stream of the same device and priority left idle ([`Idle`]):
     /// its last handle's drop keeps it for the next.
+    ///
+    /// Prefer the explicit role constructors ([`Self::with_serving_priority`],
+    /// [`Self::with_least_priority`], [`Self::with_side_priority`],
+    /// [`Self::with_background_green_context`]) over raw numeric priorities.
     pub fn with_priority(device: DeviceId, priority: i32) -> Result<Self> {
         let idle = lock(&IDLE).pop((device, priority));
         if let Some(Idle { raw, retention }) = idle {
@@ -712,8 +652,8 @@ impl Stream {
         })
     }
 
-    /// Creates a non-blocking stream of `device`'s primary context at the default priority that
-    /// is destroyed with its last handle, never kept idle for a later stream: the stream's
+    /// Creates a non-blocking least-priority stream of `device`'s primary context that is
+    /// destroyed with its last handle, never kept idle for a later stream: the stream's
     /// retention of the context ends with it. A process that holds a GPU's context only while it
     /// has work there (the Transfer Server, `storage_server::transfer::contexts`) makes its
     /// streams so; a stream kept idle ([`Self::with_priority`]) would keep the context, and its
@@ -723,13 +663,18 @@ impl Stream {
     ///
     /// When the context cannot be retained or the stream cannot be created.
     pub fn transient(device: DeviceId) -> Result<Self> {
+        let (least, _) = Self::priority_range(device)?;
         let context = PrimaryContext::retain(device)?;
         let mut raw = std::ptr::null_mut();
         in_context(context.raw(), |driver| {
             // SAFETY: the driver writes a stream handle in the current context.
             driver.check(
                 unsafe {
-                    (driver.stream_create_with_priority)(&mut raw, sys::CU_STREAM_NON_BLOCKING, 0)
+                    (driver.stream_create_with_priority)(
+                        &mut raw,
+                        sys::CU_STREAM_NON_BLOCKING,
+                        least,
+                    )
                 },
                 "cuStreamCreateWithPriority",
             )
@@ -807,14 +752,25 @@ impl Stream {
         Self::with_priority(device, priority)
     }
 
-    /// Creates a non-blocking stream of the greatest priority `device`'s
-    /// primary context offers (the numerically lowest of
-    /// `cuCtxGetStreamPriorityRange`): work queued on it is scheduled ahead of
-    /// every other stream's pending work, as a short control operation beside
-    /// long-running computation needs.
-    pub fn with_greatest_priority(device: DeviceId) -> Result<Self> {
+    /// Returns the highest CUDA stream priority `device`'s primary context offers (the
+    /// numerically lowest value of `cuCtxGetStreamPriorityRange`, e.g. `-5` on GB200), reserved
+    /// for short collective side streams and control markers ([`Self::with_side_priority`]).
+    ///
+    /// # Errors
+    ///
+    /// When [`Self::priority_range`] fails.
+    pub fn side_priority(device: DeviceId) -> Result<i32> {
         let (_, greatest) = Self::priority_range(device)?;
-        Self::with_priority(device, greatest)
+        Ok(greatest)
+    }
+
+    /// Creates a non-blocking stream at [`Self::side_priority`] (the numerically lowest priority
+    /// `device`'s primary context offers, e.g. `-5` on GB200): work queued on it is scheduled
+    /// ahead of live serving and background streams, as short collective side streams and control
+    /// markers require.
+    pub fn with_side_priority(device: DeviceId) -> Result<Self> {
+        let priority = Self::side_priority(device)?;
+        Self::with_priority(device, priority)
     }
 
     /// Creates a non-blocking stream of the least priority `device`'s primary
@@ -841,31 +797,22 @@ impl Stream {
         let (least, _) = Self::priority_range(device)?;
         if let Some(green) = background_green_context(device)?
             && let Ok(driver) = driver()
-            && let Some(api) = &driver.green_ctx
-        {
-            let mut raw = std::ptr::null_mut();
             // SAFETY: `green.raw` is a live `CUgreenCtx` retained by `green` and
             // `CU_STREAM_NON_BLOCKING` is required by `cuGreenCtxStreamCreate`.
-            let status = unsafe {
-                (api.green_ctx_stream_create)(
-                    &mut raw,
-                    green.raw,
-                    sys::CU_STREAM_NON_BLOCKING,
-                    least,
-                )
-            };
-            if status == sys::CUDA_SUCCESS && !raw.is_null() {
-                let context = green.primary.raw();
-                let retention = Retention::Green { green };
-                created(device, raw, &retention);
-                return Ok(Self {
-                    raw,
-                    device,
-                    context,
-                    _created: OwnedStream::new(raw, &retention),
-                    retention,
-                });
+            && let Ok(raw) = unsafe {
+                driver.green_ctx_stream_create(green.raw, sys::CU_STREAM_NON_BLOCKING, least)
             }
+        {
+            let context = green.primary.raw();
+            let retention = Retention::Green { green };
+            created(device, raw, &retention);
+            return Ok(Self {
+                raw,
+                device,
+                context,
+                _created: OwnedStream::new(raw, &retention),
+                retention,
+            });
         }
         Self::with_priority(device, least)
     }
@@ -889,27 +836,16 @@ impl Stream {
     /// borrowed stream inherits the borrow's lifetime rule.
     pub fn fork(&self) -> Result<Self> {
         let priority = self.priority()?;
-        let mut raw = std::ptr::null_mut();
-        match &self.retention {
+        let raw = match &self.retention {
             Retention::Green { green, .. } => {
                 let driver = driver()?;
-                let api = driver.green_ctx.as_ref().ok_or_else(|| {
-                    Error::invalid("Green Context driver symbols unavailable while forking stream")
-                })?;
-                driver.check(
-                    // SAFETY: `green.raw` is live and `CU_STREAM_NON_BLOCKING` is required.
-                    unsafe {
-                        (api.green_ctx_stream_create)(
-                            &mut raw,
-                            green.raw,
-                            sys::CU_STREAM_NON_BLOCKING,
-                            priority,
-                        )
-                    },
-                    "cuGreenCtxStreamCreate",
-                )?;
+                // SAFETY: `green.raw` is live and `CU_STREAM_NON_BLOCKING` is required.
+                unsafe {
+                    driver.green_ctx_stream_create(green.raw, sys::CU_STREAM_NON_BLOCKING, priority)
+                }?
             }
             Retention::Primary { .. } => {
+                let mut raw = std::ptr::null_mut();
                 in_context(self.context, |driver| {
                     // SAFETY: the driver writes a stream handle in self's context.
                     driver.check(
@@ -923,8 +859,9 @@ impl Stream {
                         "cuStreamCreateWithPriority",
                     )
                 })?;
+                raw
             }
-        }
+        };
 
         created(self.device, raw, &self.retention);
         Ok(Self {
@@ -965,7 +902,7 @@ impl Stream {
         Ok(call())
     }
 
-    pub(crate) fn retention(&self) -> Retention {
+    fn retention(&self) -> Retention {
         self.retention.clone()
     }
 
@@ -1490,11 +1427,6 @@ impl Device {
     /// host thread.
     pub fn enter(&self) -> Result<DeviceGuard> {
         self.context.enter()
-    }
-
-    /// Creates a new non-blocking stream on this device.
-    pub fn stream(&self) -> Result<Stream> {
-        Stream::new(self.id)
     }
 }
 

@@ -119,7 +119,7 @@ fn a_freed_block_is_given_out_again_at_its_address_with_its_contents() {
     let budget = RecordingBudget::new(16 << 20);
     let mut allocator = with_budget(&device, &budget);
     allocator.reserve(PoolKind::Graph, 8 << 20).unwrap();
-    let stream = device.stream().unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
 
     let first = allocator.allocate(PoolKind::Graph, 4096).unwrap();
     let address = first.address();
@@ -161,7 +161,7 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
     let budget = RecordingBudget::new(64 << 20);
     let mut allocator = with_budget(&device, &budget);
     allocator.reserve(PoolKind::Resident, 32 << 20).unwrap();
-    let stream = device.stream().unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
 
     // A freed block of the parts' size is not taken: every part is new storage after the last.
     let freed = allocator.allocate(PoolKind::Resident, 4096).unwrap();
@@ -269,7 +269,7 @@ fn each_pool_has_its_own_range_and_a_block_exports_a_working_descriptor() {
     imported.import(0, &descriptor).unwrap();
     assert!(imported.is_mapped(0));
 
-    let stream = device.stream().unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
     let host = platform::PinnedBuffer::new(DEVICE, 16).unwrap();
     // SAFETY: both mappings hold the bytes and outlive the copies, which the
     // stream runs in order.
@@ -291,7 +291,7 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
     for pool in [PoolKind::Graph, PoolKind::Scratch] {
         allocator.reserve(pool, 8 << 20).unwrap();
     }
-    let stream = device.stream().unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
 
     let first = allocator.allocate(PoolKind::Scratch, 4096).unwrap();
     let second = allocator.allocate(PoolKind::Scratch, 4096).unwrap();
@@ -355,7 +355,7 @@ fn a_parked_block_changes_access_in_place_and_keeps_its_address() {
     let budget = RecordingBudget::new(32 << 20);
     let mut allocator = with_budget(&device, &budget);
     allocator.reserve(PoolKind::Resident, 8 << 20).unwrap();
-    let stream = device.stream().unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
 
     let block = allocator.allocate(PoolKind::Resident, 4096).unwrap();
     let address = block.address();
@@ -406,7 +406,7 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     for pool in [PoolKind::Graph, PoolKind::Scratch, PoolKind::Resident] {
         allocator.reserve(pool, 64 << 20).unwrap();
     }
-    let stream = device.stream().unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
     let graph = allocator.allocate(PoolKind::Graph, 1 << 20).unwrap();
     let scratch = allocator.allocate(PoolKind::Scratch, 1 << 20).unwrap();
     // The resident block is the large one: the budget reserves each pool's *own*
@@ -508,7 +508,7 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
         Some(mapped as u64),
         "the pool reserves the storage it maps, and the reservation carries the pool's total"
     );
-    let stream = device.stream().unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
     let host = PinnedBuffer::new(DEVICE, 256).unwrap();
 
     // The first block holds 5s written before the suspension; a graph captured
@@ -741,7 +741,7 @@ fn a_block_is_given_out_read_write_whatever_its_last_holder_asked_for() {
     let budget = RecordingBudget::new(8 << 20);
     let mut allocator = with_budget(&device, &budget);
     allocator.reserve(PoolKind::Resident, 8 << 20).unwrap();
-    let stream = device.stream().unwrap();
+    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
 
     let parked = allocator.allocate(PoolKind::Resident, 4096).unwrap();
     let address = parked.address();

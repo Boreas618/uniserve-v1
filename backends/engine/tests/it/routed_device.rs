@@ -373,7 +373,7 @@ fn compare(
     profiled.graphs.profile_run(&profiled)?;
     let generation = kernels.generation(1, &profiled.graphs.keys())?;
 
-    let stream = Stream::new(DEVICE)?;
+    let stream = Stream::with_least_priority(DEVICE)?;
     let (memory, tensors): (Vec<_>, Vec<_>) = operands
         .iter()
         .map(|(bytes, dims, dtype)| upload(&stream, bytes, dims, *dtype))

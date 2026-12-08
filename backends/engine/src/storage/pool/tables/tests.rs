@@ -1267,7 +1267,7 @@ fn the_device_tables_hold_the_host_tables_after_a_crossing_through_a_full_ring()
     let layout = CacheLayout::new(&contexts, 16, DType::BF16).unwrap();
     let (slots, width) = (32_u32, 16_u32);
     let device = DeviceId(0);
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
     let mut tables =
         PageTable::<TableRingStorage>::open(&layout, (slots, width), (device, &stream), 512)
             .unwrap();
@@ -1377,7 +1377,7 @@ fn table_ring_rotates_with_behind_leases_catches_up_deltas_and_stages_step_desc(
     let layout = layout();
     let (slots, width) = (4_u32, 3_u32);
     let device = DeviceId(0);
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
     let shape = StepDescShape {
         max_rows: 4,
         max_tokens: 8,
@@ -1514,7 +1514,7 @@ fn table_ring_hardware_fault_isolation() {
     if let Ok(mode) = std::env::var(MODE_ENV) {
         let layout = layout();
         let device = DeviceId(0);
-        let stream = Stream::new(device).unwrap();
+        let stream = Stream::with_least_priority(device).unwrap();
         let shape = StepDescShape {
             max_rows: 2,
             max_tokens: 4,
@@ -1576,7 +1576,7 @@ fn table_ring_bounded_history_catches_up_lagged_slot_on_gpu() {
     let layout = layout();
     let block = layout.appended().next().unwrap().1.block_bytes();
     let device = DeviceId(0);
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
     let mut tables = PageTable::<TableRingStorage>::open_ring(
         &layout,
         (2, 4),

@@ -353,7 +353,7 @@ fn upload<O: ?Sized>(device: DeviceId, storage: &O, bytes: &[u8])
 where
     for<'a> DeviceRange: From<&'a O>,
 {
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
     // SAFETY: the storage holds `bytes.len()` bytes and outlives the wait below.
     let to = unsafe { lease_of(storage, bytes.len()) };
     platform::copy_from_host(&to, bytes, &stream)
@@ -367,7 +367,7 @@ fn download<O: ?Sized>(device: DeviceId, storage: &O, len: usize) -> Vec<u8>
 where
     for<'a> DeviceRange: From<&'a O>,
 {
-    let stream = Stream::new(device).unwrap();
+    let stream = Stream::with_least_priority(device).unwrap();
     // SAFETY: the storage holds `len` bytes for the call, which returns once the copy ended.
     let from = unsafe { lease_of(storage, len) };
     let mut bytes = vec![0_u8; len];

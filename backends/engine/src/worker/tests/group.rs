@@ -974,7 +974,7 @@ impl HeldArena {
         use crate::storage::pool::{CacheLayout, KvCacheConfig, KvStorage};
 
         let device = platform::DeviceId(0);
-        let stream = platform::Stream::new(device).unwrap();
+        let stream = platform::Stream::with_least_priority(device).unwrap();
         let field = |name: &str| StateField {
             name: name.to_owned(),
             dtype: DType::BF16,
@@ -1031,7 +1031,7 @@ impl HeldArena {
 
     /// Fills page `index` with `byte` on a stream of its own, and waits for it.
     fn fill(&self, index: u64, byte: u8) {
-        let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
+        let side = platform::Stream::with_least_priority(platform::DeviceId(0)).unwrap();
         let page = self.base.slice(index * PAGE_BYTES, PAGE_BYTES).unwrap();
         platform::fill_u8(&page, byte, &side)
             .unwrap()
@@ -1065,7 +1065,7 @@ impl HeldArena {
 
     /// Releases the arena's stream from another stream, and waits until it ran what it held.
     fn release(&self) {
-        let side = platform::Stream::new(platform::DeviceId(0)).unwrap();
+        let side = platform::Stream::with_least_priority(platform::DeviceId(0)).unwrap();
         side.write_value32(&self.flag.lease(), 1)
             .unwrap()
             .wait()

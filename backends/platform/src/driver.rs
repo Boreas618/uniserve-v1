@@ -27,30 +27,30 @@ pub(crate) type HostFn = unsafe extern "C" fn(Handle);
 pub(crate) const LIBCUDA: &str = "libcuda.so.1";
 
 /// `CUdevResourceType::CU_DEV_RESOURCE_TYPE_SM`.
-pub(crate) const CU_DEV_RESOURCE_TYPE_SM: u32 = 1;
+const CU_DEV_RESOURCE_TYPE_SM: u32 = 1;
 
 /// `CUgreenCtxCreate_flags::CU_GREEN_CTX_DEFAULT_STREAM` (required by `cuGreenCtxCreate`).
-pub(crate) const CU_GREEN_CTX_DEFAULT_STREAM: u32 = 0x1;
+const CU_GREEN_CTX_DEFAULT_STREAM: u32 = 0x1;
 
 /// `CUdevSmResource`: SM partition metadata returned by `cuDeviceGetDevResource` and
 /// `cuDevSmResourceSplitByCount` (CUDA 12.4+ / 13.0 ABI).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CuDevSmResource {
-    pub(crate) sm_count: u32,
-    pub(crate) min_sm_partition_size: u32,
-    pub(crate) sm_coscheduled_alignment: u32,
+struct CuDevSmResource {
+    sm_count: u32,
+    min_sm_partition_size: u32,
+    sm_coscheduled_alignment: u32,
 }
 
 /// `CUdevResource_v1` (144 bytes, 4-byte aligned, `sm` at offset 96; verified against CUDA 13.0
 /// `cuda.h` `RESOURCE_ABI_VERSION=1`, `RESOURCE_ABI_EXTERNAL_BYTES=48`).
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct CuDevResource {
-    pub(crate) kind: u32,
-    pub(crate) internal_padding: [u8; 92],
-    pub(crate) sm: CuDevSmResource,
-    pub(crate) external_padding: [u8; 48 - std::mem::size_of::<CuDevSmResource>()],
+struct CuDevResource {
+    kind: u32,
+    internal_padding: [u8; 92],
+    sm: CuDevSmResource,
+    external_padding: [u8; 48 - std::mem::size_of::<CuDevSmResource>()],
 }
 
 impl Default for CuDevResource {
@@ -66,10 +66,9 @@ impl Default for CuDevResource {
 
 /// Optional CUDA Green Context driver entry points (CUDA 12.4+ / 13.0). Resolved dynamically via
 /// `libcuda.so.1` so older drivers and non-CUDA environments degrade gracefully to `None`.
-pub(crate) struct GreenCtxApi {
-    pub(crate) device_get_dev_resource:
-        unsafe extern "C" fn(i32, *mut CuDevResource, u32) -> CuResult,
-    pub(crate) dev_sm_resource_split_by_count: unsafe extern "C" fn(
+struct GreenCtxApi {
+    device_get_dev_resource: unsafe extern "C" fn(i32, *mut CuDevResource, u32) -> CuResult,
+    dev_sm_resource_split_by_count: unsafe extern "C" fn(
         *mut CuDevResource,
         *mut u32,
         *const CuDevResource,
@@ -77,12 +76,11 @@ pub(crate) struct GreenCtxApi {
         u32,
         u32,
     ) -> CuResult,
-    pub(crate) dev_resource_generate_desc:
+    dev_resource_generate_desc:
         unsafe extern "C" fn(*mut Handle, *mut CuDevResource, u32) -> CuResult,
-    pub(crate) green_ctx_create: unsafe extern "C" fn(*mut Handle, Handle, i32, u32) -> CuResult,
-    pub(crate) green_ctx_destroy: unsafe extern "C" fn(Handle) -> CuResult,
-    pub(crate) green_ctx_stream_create:
-        unsafe extern "C" fn(*mut Handle, Handle, u32, i32) -> CuResult,
+    green_ctx_create: unsafe extern "C" fn(*mut Handle, Handle, i32, u32) -> CuResult,
+    green_ctx_destroy: unsafe extern "C" fn(Handle) -> CuResult,
+    green_ctx_stream_create: unsafe extern "C" fn(*mut Handle, Handle, u32, i32) -> CuResult,
 }
 
 impl GreenCtxApi {
@@ -169,7 +167,7 @@ macro_rules! driver_table {
             $(pub(crate) $pfield: unsafe extern "C" fn($($parg),*) -> CuResult,)*
             $($tfield: unsafe extern "C" fn($($targ_ty),*) -> CuResult,)*
             /// Optional CUDA Green Context symbols (present on CUDA 12.4+ / 13.0 drivers).
-            pub(crate) green_ctx: Option<GreenCtxApi>,
+            green_ctx: Option<GreenCtxApi>,
             // Declared last: the library outlives every copied function pointer.
             _library: Library,
         }
@@ -589,6 +587,118 @@ impl Driver {
         unsafe { self._library.get::<T>(name) }.ok().map(|sym| *sym)
     }
 
+    /// Reports whether the loaded driver exports the optional CUDA Green Context symbols.
+    pub(crate) fn supports_green_context(&self) -> bool {
+        self.green_ctx.is_some()
+    }
+
+    /// Splits an SM partition of `dev_handle` chosen by `select_sms(total, min_part, align)` and
+    /// creates a CUDA Green Context for it, returning `(CUgreenCtx, provisioned_sm_count)`.
+    #[track_caller]
+    pub(crate) fn create_green_context_sm_partition(
+        &self,
+        dev_handle: i32,
+        select_sms: impl FnOnce(u32, u32, u32) -> Option<u32>,
+    ) -> Option<(Handle, u32)> {
+        let api = self.green_ctx.as_ref()?;
+
+        let mut sm_res = CuDevResource::default();
+        // SAFETY: `dev_handle` is valid and `sm_res` matches CUDA 13.0 `CUdevResource_v1`.
+        let status = unsafe {
+            (api.device_get_dev_resource)(dev_handle, &mut sm_res, CU_DEV_RESOURCE_TYPE_SM)
+        };
+        if status != sys::CUDA_SUCCESS {
+            return None;
+        }
+
+        let requested = select_sms(
+            sm_res.sm.sm_count,
+            sm_res.sm.min_sm_partition_size,
+            sm_res.sm.sm_coscheduled_alignment,
+        )?;
+
+        let mut bg_res = CuDevResource::default();
+        let mut nb_groups: u32 = 1;
+        // SAFETY: `bg_res` holds one output `CUdevResource`, `nb_groups == 1`, `sm_res` is
+        // initialized from `cuDeviceGetDevResource`, and `remaining` is null (unused).
+        let status = unsafe {
+            (api.dev_sm_resource_split_by_count)(
+                &mut bg_res,
+                &mut nb_groups,
+                &sm_res,
+                std::ptr::null_mut(),
+                0,
+                requested,
+            )
+        };
+        if status != sys::CUDA_SUCCESS || nb_groups == 0 || bg_res.sm.sm_count == 0 {
+            return None;
+        }
+
+        let mut desc: Handle = std::ptr::null_mut();
+        // SAFETY: `bg_res` is one valid `CUdevResource` produced by `cuDevSmResourceSplitByCount`.
+        let status = unsafe { (api.dev_resource_generate_desc)(&mut desc, &mut bg_res, 1) };
+        if status != sys::CUDA_SUCCESS || desc.is_null() {
+            return None;
+        }
+
+        let mut raw: Handle = std::ptr::null_mut();
+        // SAFETY: `desc` was generated above and `CU_GREEN_CTX_DEFAULT_STREAM` is required.
+        let status = crate::driver_gate::cuda_call("cuGreenCtxCreate", || unsafe {
+            (api.green_ctx_create)(&mut raw, desc, dev_handle, CU_GREEN_CTX_DEFAULT_STREAM)
+        });
+        if status != sys::CUDA_SUCCESS || raw.is_null() {
+            return None;
+        }
+
+        Some((raw, bg_res.sm.sm_count))
+    }
+
+    /// Creates a non-blocking stream in `green_ctx` with `flags` and `priority`.
+    ///
+    /// # Safety
+    ///
+    /// `green_ctx` must be a live `CUgreenCtx` handle created by this driver.
+    #[track_caller]
+    pub(crate) unsafe fn green_ctx_stream_create(
+        &self,
+        green_ctx: Handle,
+        flags: u32,
+        priority: i32,
+    ) -> Result<Handle> {
+        let api = self.green_ctx.as_ref().ok_or_else(|| {
+            Error::invalid("Green Context driver symbols unavailable while creating stream")
+        })?;
+        let mut raw = std::ptr::null_mut();
+        let status = crate::driver_gate::cuda_call("cuGreenCtxStreamCreate", || {
+            // SAFETY: forwarded from caller; `green_ctx` is live.
+            unsafe { (api.green_ctx_stream_create)(&mut raw, green_ctx, flags, priority) }
+        });
+        self.check(status, "cuGreenCtxStreamCreate")?;
+        if raw.is_null() {
+            return Err(Error::invalid(
+                "cuGreenCtxStreamCreate returned null handle",
+            ));
+        }
+        Ok(raw)
+    }
+
+    /// Destroys a `CUgreenCtx` created by [`Self::create_green_context_sm_partition`].
+    ///
+    /// # Safety
+    ///
+    /// `green_ctx` must be a live `CUgreenCtx` handle with no remaining streams referencing it,
+    /// destroyed at most once.
+    #[track_caller]
+    pub(crate) unsafe fn green_ctx_destroy(&self, green_ctx: Handle) {
+        if let Some(api) = &self.green_ctx {
+            let _ = crate::driver_gate::cuda_call("cuGreenCtxDestroy", || {
+                // SAFETY: forwarded from caller.
+                unsafe { (api.green_ctx_destroy)(green_ctx) }
+            });
+        }
+    }
+
     /// Converts a `CUresult` into a typed error naming the failed call.
     pub(crate) fn check(&self, status: CuResult, call: &'static str) -> Result<()> {
         if status == sys::CUDA_SUCCESS {
@@ -691,5 +801,15 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(DRIVER_PACKAGE), "{text}");
+    }
+
+    #[test]
+    fn green_ctx_dev_resource_abi_matches_cuda_13() {
+        assert_eq!(std::mem::size_of::<CuDevSmResource>(), 12);
+        assert_eq!(std::mem::align_of::<CuDevSmResource>(), 4);
+        assert_eq!(std::mem::size_of::<CuDevResource>(), 144);
+        assert_eq!(std::mem::align_of::<CuDevResource>(), 4);
+        assert_eq!(std::mem::offset_of!(CuDevResource, kind), 0);
+        assert_eq!(std::mem::offset_of!(CuDevResource, sm), 96);
     }
 }

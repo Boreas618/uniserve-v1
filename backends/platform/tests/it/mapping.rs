@@ -127,7 +127,7 @@ fn frame_mapping_costs_against_copies() {
 
     // A copy of one recurrent state and of one frame, device to device, as a compaction that
     // moves bytes performs it.
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let source = DeviceAllocation::linear(DEVICE, STATE_BYTES).unwrap();
     let destination = DeviceAllocation::linear(DEVICE, STATE_BYTES).unwrap();
     for (name, bytes) in [("state", STATE_BYTES), ("frame", granularity)] {

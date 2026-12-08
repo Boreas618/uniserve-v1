@@ -213,7 +213,7 @@ impl Rank {
         let id = DeviceId(rank as i32);
         Self {
             id,
-            stream: Stream::new(id).unwrap(),
+            stream: Stream::with_least_priority(id).unwrap(),
             region: Arc::new(DeviceAllocation::linear(id, REGION).unwrap()),
         }
     }

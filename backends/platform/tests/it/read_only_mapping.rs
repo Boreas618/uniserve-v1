@@ -40,7 +40,7 @@ fn fault_writer_child() {
     let device = Device::new(DEVICE).unwrap();
     let library = Library::load(&device, KERNELS).unwrap();
     let write = library.kernel("write").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
 
     let mut mapping = SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap();
     mapping
@@ -89,7 +89,7 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     let mut mapping = SegmentedMapping::reserve(DEVICE, &[granularity], &[]).unwrap();
     let descriptor = mapping.create(0).unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let host = PinnedBuffer::new(DEVICE, granularity).unwrap();
 
     // Initialize the block while writable (private).
@@ -172,8 +172,8 @@ fn same_process_dual_mapping_child() {
     let library = Library::load(&device, KERNELS).unwrap();
     let write = library.kernel("write").unwrap();
     let nothing = library.kernel("nothing").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
-    let probe_stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
+    let probe_stream = Stream::with_least_priority(DEVICE).unwrap();
     let host = PinnedBuffer::new(DEVICE, bytes).unwrap();
 
     let (mut rw, mut ro) = (
@@ -290,7 +290,7 @@ fn same_process_dual_mapping_child() {
 fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
     let _driver = exclusive_driver();
     let granularity = PhysicalAllocation::granularity(DEVICE).unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let host = PinnedBuffer::new(DEVICE, granularity).unwrap();
 
     for order in ["rw_first", "ro_first"] {
@@ -376,7 +376,7 @@ fn dual_mapping_guard_fault_child() {
     let library = Library::load(&device, KERNELS).unwrap();
     let write = library.kernel("write").unwrap();
     let read_copy = library.kernel("read_copy").unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
 
     let (fault_addr, is_read, _keep_dual, _keep_guard, _keep_dst) = match case.as_str() {
         "ro_write" => {
@@ -498,7 +498,7 @@ fn dual_mapping_guard_fault_child() {
 fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
     let _driver = exclusive_driver();
     let g = DualMapping::granularity(DEVICE).unwrap();
-    let stream = Stream::new(DEVICE).unwrap();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let exe = std::env::current_exe().expect("current test binary path");
 
     // 1. Single-handle DualMapping::create_guarded + child RO fault + parent byte integrity.

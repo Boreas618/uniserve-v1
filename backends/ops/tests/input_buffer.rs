@@ -24,7 +24,7 @@ fn an_eager_forward_copies_more_than_its_input_buffer_holds() {
         return;
     }
     let id = DeviceId(0);
-    let stream = Stream::new(id).unwrap();
+    let stream = Stream::with_least_priority(id).unwrap();
     let region = Arc::new(DeviceAllocation::linear(id, REGION).unwrap());
     let buffer = Arc::new(PinnedBuffer::new(id, BUFFER).unwrap());
     let context = Context::new(
