@@ -31,23 +31,16 @@ use platform::{Lease, WeakLease};
 /// What a fingerprint word starts from: a word no fold reaches from zero inputs.
 pub(crate) const SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// `word` folded into `print`: a multiplicative mix of 64-bit words, whose result depends on every
-/// word and on their order.
+/// `word` folded into `print` via XXH3 seeded with `print`, depending on every word and their
+/// order.
 pub(crate) fn fold(print: u64, word: u64) -> u64 {
-    (print.rotate_left(23) ^ word)
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .rotate_right(17)
+    xxhash_rust::xxh3::xxh3_64_with_seed(&word.to_le_bytes(), print)
 }
 
-/// The words of `text`, folded into `print`.
+/// The bytes of `text` (length-prefixed) folded into `print`.
 pub(crate) fn fold_text(print: u64, text: &str) -> u64 {
-    let mut print = fold(print, text.len() as u64);
-    for chunk in text.as_bytes().chunks(8) {
-        let mut word = [0_u8; 8];
-        word[..chunk.len()].copy_from_slice(chunk);
-        print = fold(print, u64::from_le_bytes(word));
-    }
-    print
+    let print = fold(print, text.len() as u64);
+    xxhash_rust::xxh3::xxh3_64_with_seed(text.as_bytes(), print)
 }
 
 /// A range stated equal to an earlier one.
@@ -83,17 +76,18 @@ pub fn equate(lease: &Lease, canonical: u64) {
     );
 }
 
-/// The address `address` folds as: the same offset of the earliest equal range when it lies in a
-/// range [`equate`] stated whose owner lives; `address` itself otherwise.
+/// The address `address` folds as: the same offset of the innermost live equal range containing
+/// `address`, or `address` itself when no live range covers it.
 pub fn canonical(address: u64) -> u64 {
     let ranges = RANGES.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some((base, range)) = ranges.range(..=address).next_back() else {
-        return address;
-    };
-    if address >= range.end || !range.owner.alive() {
-        return address;
+    // Walk backwards from the highest base <= `address` so an expired or narrower inner sub-range
+    // does not shadow a still-live enclosing range.
+    for (&base, range) in ranges.range(..=address).rev() {
+        if address < range.end && range.owner.alive() {
+            return range.canonical + (address - base);
+        }
     }
-    range.canonical + (address - base)
+    address
 }
 
 #[cfg(test)]
@@ -125,5 +119,31 @@ mod tests {
         assert_ne!(one, other);
         assert_eq!(fold_text(SEED, "gemm"), fold_text(SEED, "gemm"));
         assert_ne!(fold_text(SEED, "gemm"), fold_text(SEED, "gemn"));
+    }
+
+    /// A narrower or expired inner range must never shadow an enclosing live range.
+    #[test]
+    fn inner_or_expired_range_does_not_shadow_enclosing_live_range() {
+        let outer_owner = platform::Lender::new();
+        let inner_owner = platform::Lender::new();
+        // SAFETY: addresses are synthetic; nothing dereferences them.
+        let outer =
+            unsafe { outer_owner.lease_foreign(0x8000_0000 as *mut std::ffi::c_void, 0x200) };
+        // SAFETY: as above.
+        let inner =
+            unsafe { inner_owner.lease_foreign(0x8000_0040 as *mut std::ffi::c_void, 0x40) };
+        equate(&outer, 0x6000_0000);
+        equate(&inner, 0x6100_0000);
+
+        // Inside inner hits inner; past inner's end still hits enclosing outer.
+        assert_eq!(canonical(0x8000_0050), 0x6100_0010);
+        assert_eq!(canonical(0x8000_0100), 0x6000_0100);
+
+        // Once inner expires, addresses in its former span fall back to the live enclosing outer.
+        drop((inner_owner, inner));
+        assert_eq!(canonical(0x8000_0050), 0x6000_0050);
+
+        drop((outer_owner, outer));
+        assert_eq!(canonical(0x8000_0050), 0x8000_0050);
     }
 }

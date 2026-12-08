@@ -14,7 +14,7 @@
 //! `commit` compacted to a prefix of its row. The progress is the worker's: `ops` names it,
 //! allocates nothing and keeps nothing.
 
-use crate::kernel::{Argument, Listed, elements};
+use crate::kernel::{Argument, Listed, Written, elements};
 use crate::{Extents, Op, Operand, Span};
 
 /// A tensor a call reads, or writes where its field is `#[written]`, when the caller lends one:
@@ -23,6 +23,12 @@ use crate::{Extents, Op, Operand, Span};
 /// `hlse::kernel::Arg::bound_mut`).
 #[derive(Clone, Debug, Default)]
 pub struct Lent(pub Option<Operand>);
+
+impl Written for Lent {
+    fn written<'a>(&'a mut self, out: &mut Vec<&'a mut Operand>) {
+        self.0.written(out);
+    }
+}
 
 impl Listed for Lent {
     fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
@@ -276,9 +282,12 @@ impl Extents for CompactEntriesArgs {
             .map(|view| match (view.dims(), crate::abi::bytes(view.dtype)) {
                 (&[units, page, entry], Some(width)) => {
                     let slots = (units as u64).saturating_mul(page as u64);
-                    tokens.min(slots) * entry as u64 * width
+                    tokens
+                        .min(slots)
+                        .saturating_mul(entry as u64)
+                        .saturating_mul(width)
                 }
-                _ => crate::kernel::whole_bytes(view).unwrap_or(0),
+                _ => crate::comparison::whole_bytes(view).unwrap_or(0),
             })
             .collect()
     }
@@ -301,6 +310,14 @@ impl Extents for CompactEntriesArgs {
             .filter(|&target| target < tokens)
             .collect();
 
+        if self.views.len() != self.slots.len() {
+            return Err(crate::Error::Shape(format!(
+                "compact_entries expects one slots column per view ({} views, {} slots)",
+                self.views.len(),
+                self.slots.len()
+            )));
+        }
+
         let mut spans = Vec::with_capacity(self.views.len());
         for (view, slots) in self.views.iter().zip(&self.slots) {
             let (&[units, page, entry], &[unit_stride, slot_stride, _]) =
@@ -319,15 +336,34 @@ impl Extents for CompactEntriesArgs {
                 .collect();
             let [units, page, entry, unit_stride, slot_stride] =
                 [units, page, entry, unit_stride, slot_stride].map(|extent| extent as u64);
-            let written = targets.iter().filter_map(|&target| {
-                let slot = u64::try_from(*slots.get(target)?).ok()?;
-                let unit = slot.checked_div(page)?;
-                (unit < units).then(|| Span {
-                    at: (unit * unit_stride + slot % page * slot_stride) * width,
-                    bytes: entry * width,
-                })
-            });
-            spans.push(Span::merged(written.collect()));
+            let mut written = Vec::new();
+            for &target in &targets {
+                let Some(slot) = slots.get(target).and_then(|&s| u64::try_from(s).ok()) else {
+                    continue;
+                };
+                let Some(unit) = slot.checked_div(page) else {
+                    continue;
+                };
+                if unit >= units {
+                    continue;
+                }
+                let at = unit
+                    .checked_mul(unit_stride)
+                    .and_then(|u| {
+                        (slot % page)
+                            .checked_mul(slot_stride)
+                            .and_then(|s| u.checked_add(s))
+                    })
+                    .and_then(|elems| elems.checked_mul(width))
+                    .ok_or_else(|| {
+                        crate::Error::Shape("compact_entries span offset overflows u64".to_owned())
+                    })?;
+                let bytes = entry.checked_mul(width).ok_or_else(|| {
+                    crate::Error::Shape("compact_entries span bytes overflow u64".to_owned())
+                })?;
+                written.push(Span { at, bytes });
+            }
+            spans.push(Span::merged(written));
         }
         Ok(spans)
     }

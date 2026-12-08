@@ -40,7 +40,7 @@ impl PagesArgs {
     /// # Errors
     ///
     /// A list of other arguments than the operator's.
-    pub fn listed(arguments: &[Argument<'_>]) -> crate::Result<Self> {
+    pub(crate) fn listed(arguments: &[Argument<'_>]) -> crate::Result<Self> {
         let refused = || {
             crate::Error::Shape(
                 "copy_pages takes the arena written, four columns read and the largest page"
@@ -73,7 +73,7 @@ impl Extents for PagesArgs {
     /// A page of each field for each row, of `page` bytes at most, and no more than the arena.
     fn bounds(&self) -> Vec<u64> {
         let pages = self.into.numel();
-        let arena = crate::kernel::whole_bytes(&self.arena).unwrap_or(0);
+        let arena = crate::comparison::whole_bytes(&self.arena).unwrap_or(0);
         vec![pages.saturating_mul(self.page).min(arena)]
     }
 
@@ -143,20 +143,20 @@ impl Extents for PagesArgs {
 /// into[at[i]] = source[i]    i < count, at[i] ≥ 0
 /// ```
 ///
-/// `source` is `[count, columns]` contiguous and `at` I32. `into` is `[rows, columns]` or
+/// `source` is `[count, columns]` contiguous and `at` I64. `into` is `[rows, columns]` or
 /// `[outer, inner, columns]`, its last axis contiguous and its leading axes at any strides: row
 /// `r` of a three-axis `into` is `into[r / inner, r % inner]`. Its kernel is a package's; the
 /// base states only what a call writes ([`PutArgs`]).
-pub const INDEX_PUT: &str = "index_put";
+pub(crate) const INDEX_PUT: &str = "index_put";
 
 /// The arguments of [`INDEX_PUT`], in the order of `layers::ops::IndexPutArgs`.
 ///
 /// A call writes, of `into`, the rows `at` names alone ([`Extents`]).
 #[derive(Clone)]
-pub struct PutArgs {
+pub(crate) struct PutArgs {
     /// `[rows, columns]` or `[outer, inner, columns]`: written in place at the rows `at` names.
     pub into: Operand,
-    /// `[count]` or longer, I32: the row of `into` each row of `source` goes to, −1 for none.
+    /// `[count]` or longer, I64: the row of `into` each row of `source` goes to, −1 for none.
     pub at: Operand,
     /// `[count, columns]`: the rows written.
     pub source: Operand,
@@ -169,7 +169,7 @@ impl PutArgs {
     /// # Errors
     ///
     /// A list of other arguments than the operator's.
-    pub fn listed(arguments: &[Argument<'_>]) -> crate::Result<Self> {
+    pub(crate) fn listed(arguments: &[Argument<'_>]) -> crate::Result<Self> {
         let [
             Argument::Write(into),
             Argument::Read(at),
@@ -197,7 +197,7 @@ impl PutArgs {
 impl Extents for PutArgs {
     /// A row of `into` for each row of `source`, and no more than `into`.
     fn bounds(&self) -> Vec<u64> {
-        let whole = crate::kernel::whole_bytes(&self.into).unwrap_or(0);
+        let whole = crate::comparison::whole_bytes(&self.into).unwrap_or(0);
         let count = self.source.dims().first().map_or(0, |&count| count as u64);
         vec![
             self.row_bytes()

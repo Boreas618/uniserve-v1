@@ -1,4 +1,4 @@
-//! Kernel module loading, operator dispatch, profiler ranges, and graph breaks.
+//! Kernel module loading, operator dispatch, and profiler ranges.
 
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use builder::Key;
 pub use builder::{Constant, File, Source, Value};
-use platform::{CaptureStatus, Stream};
+use platform::Stream;
 
-use crate::base::{BREAK, HostWork, Profiler};
+use crate::base::Profiler;
 use crate::context::{self, Context};
 pub use crate::kernel::Arg;
 use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall, PACKAGE, hold_operand, join};
 pub use crate::sources::{Named, NamedFile, request};
-use crate::sources::{forget_requests, remember, remember_once};
+use crate::sources::{forget_requests, remember_once};
 use crate::{Args, Error, Op, Result};
 
 // ---------------------------------------------------------------------------
@@ -34,21 +34,6 @@ impl Module {
         &self.key
     }
 
-    /// The compile-time definition `name` of the loaded module, as a non-negative integer: what
-    /// a launch reads of the module it launches (the tile a grid is counted in). A meta context's
-    /// module has none, so a launch that reads one is computed from the constants instead.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Metadata`] for a module that states no such definition, or one that is not loaded.
-    pub fn definition(&self, name: &str) -> Result<u64> {
-        let image = self
-            .image
-            .as_ref()
-            .ok_or_else(|| Error::Metadata(format!("module {} is not loaded", self.key)))?;
-        image.cubin("definition")?.integer(name)
-    }
-
     /// Drops remembered compile requests for `keys` whose loaded images have been evicted from
     /// every device cache. A future profile run reaching any of these keys re-records its request.
     pub fn forget_requests(keys: &[Key]) -> usize {
@@ -58,7 +43,7 @@ impl Module {
 
 /// The C entry every native module exports: `int32_t hlse_launch(const <call>* call, void*
 /// stream)`, its call structure being the kernel's own.
-pub const LAUNCH_ENTRY: &str = "hlse_launch";
+pub(crate) const LAUNCH_ENTRY: &str = "hlse_launch";
 
 /// The C entry a native module that reads files published beside its library exports:
 /// `int32_t hlse_load(LoadCall* call, void* stream)`, called once when the module is loaded
@@ -126,7 +111,7 @@ pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
 
 /// Loads a [`StagedModule`] onto `device`: a cubin via `cuLibraryLoadData` / `cuKernelGetFunction`,
 /// or a native library via `dlopen`, its optional [`LOAD_ENTRY`] and, for a module that selects
-/// among equivalent kernels, the table of its choices ([`crate::selection::bind`]).
+/// among equivalent kernels, the table of its choices (`crate::selection::bind`).
 ///
 /// # Errors
 ///
@@ -159,7 +144,7 @@ pub fn load_staged(device: &platform::Device, staged: &StagedModule) -> Result<I
 
 /// Loads the module a compile job published in `directory` on `device`: a cubin with the launch
 /// metadata written beside it (`module.cubin`, `metadata.json`), or a native library
-/// (`module.so`) with its [`LAUNCH_ENTRY`], passed its directory through its [`LOAD_ENTRY`] when it
+/// (`module.so`) with its `hlse_launch` entry, passed its directory through its [`LOAD_ENTRY`] when it
 /// exports one.
 ///
 /// # Errors
@@ -171,38 +156,20 @@ pub fn load(device: &platform::Device, directory: &std::path::Path) -> Result<Im
     load_staged(device, &staged)
 }
 
-/// Compiles `source` with `constants` for the installed context's device, or finds it in the
-/// cache: under a meta context it records the module, under a launching context it is the module
-/// the context's generation loaded.
+/// Compiles `source` (named by package files) with `constants` for the installed context's device,
+/// or finds it in the cache: under a meta context it records the module, under a launching context
+/// it is the module the context's generation loaded. Its key is computed from the digests the
+/// context's generation holds of the files it names ([`crate::Generation::with_sources`]), and
+/// what the key stands for is remembered for the compile job and for a generation of other kernel
+/// sources ([`crate::Generation::replaced`]).
 ///
 /// # Errors
 ///
 /// [`Error::NoContext`] when no context is installed; [`Error::Compile`] when the context knows
-/// no device to compile for or two constants share a name; [`Error::MissingModule`] when a
-/// launching context's generation did not load the module.
-pub fn module<S, F>(source: &Source<S, F>, constants: &[(S, Value)]) -> Result<Module>
-where
-    S: AsRef<str> + Clone + Into<Cow<'static, str>>,
-    F: AsRef<[File<S>]>,
-{
-    let context = context::current("a module")?;
-    let generation = generation_of(&context, &source.name())?;
-    let key = generation.module_key(source, constants)?;
-    remember(&key, source, constants);
-    reached(&context, generation, key, source.name())
-}
-
-/// [`module`] of a source a package's kernel names, `source`, compiled with `constants`: its key
-/// is computed from the digests the context's generation holds of the files it names
-/// ([`crate::Generation::with_sources`]), and what the key stands for, the files' texts with the
-/// names, is remembered for the compile job and for a generation of other kernel sources
-/// ([`crate::Generation::replaced`]).
-///
-/// # Errors
-///
-/// As [`module`], and [`Error::Compile`] when the generation's kernel sources hold no file the
-/// source names.
-pub fn module_named(source: &Named, constants: &[(String, Value)]) -> Result<Module> {
+/// no device to compile for, two constants share a name, or the generation's kernel sources hold
+/// no file the source names; [`Error::MissingModule`] when a launching context's generation did
+/// not load the module.
+pub(crate) fn module_named(source: &Named, constants: &[(String, Value)]) -> Result<Module> {
     let context = context::current("a module")?;
     let generation = generation_of(&context, &source.name())?;
     let key = generation.named_key(source, constants)?;
@@ -210,16 +177,16 @@ pub fn module_named(source: &Named, constants: &[(String, Value)]) -> Result<Mod
     reached(&context, generation, key, source.name())
 }
 
-/// [`module_named`] of the source and constants `message` names: the bytes a package's kernel
+/// Resolves the source and constants `message` names: the bytes a package's kernel
 /// sent for its module (`hlse::base::module`), which `decode` reads. The context's generation
-/// keys each message once and finds every later one by its bytes
-/// ([`crate::Generation::message_key`]), so a kernel launched at every step costs one digest of
-/// its message, not a decode and a key digest; what the key stands for is remembered as
-/// [`module_named`] remembers it.
+/// keys each message once and finds every later one by its bytes, so a kernel launched at every
+/// step costs one digest of its message, not a decode and a key digest; what the key stands for
+/// is remembered for compilation and replacement.
 ///
 /// # Errors
 ///
-/// As [`module_named`]; [`Error::Compile`] with what `decode` refuses of the message.
+/// [`Error::NoContext`], [`Error::Compile`] (including what `decode` refuses of the message), or
+/// [`Error::MissingModule`].
 pub fn module_message(
     message: &[u8],
     decode: impl FnOnce(&[u8]) -> std::result::Result<(Named, Vec<(String, Value)>), String>,
@@ -310,27 +277,6 @@ pub fn device() -> Result<Option<platform::DeviceId>> {
     Ok(context.stream().map(platform::Stream::device))
 }
 
-/// The GPU target the installed context's generation compiles its modules for, such as
-/// `sm_100a`, whose facts say which instructions a kernel's source may use; `None` when the
-/// generation's build names no GPU target, as a build that only keys a meta forward's modules.
-///
-/// A kernel whose sources are written for different architectures launches the one the target
-/// runs.
-///
-/// # Errors
-///
-/// [`Error::NoContext`] when no context is installed; [`Error::Compile`] when the context's
-/// generation states no build.
-pub fn target() -> Result<Option<builder::Target>> {
-    let context = context::current("a module's target")?;
-    let generation = context.state().kernels.clone().ok_or_else(|| {
-        Error::Compile(
-            "the context's generation states no device a module is compiled for".to_owned(),
-        )
-    })?;
-    generation.target()
-}
-
 /// Launches `module` over `grid` with `arguments`, on the installed context's stream; a meta
 /// context launches nothing.
 ///
@@ -416,11 +362,11 @@ const INLINE: usize = 0;
 /// goes on at once, and returns what [`finish`] is given to order the stream after it
 /// (`torch.cuda.Stream` work joined by an event).
 ///
-/// The launch runs on the context's branch ([`crate::base::Branch`]), after everything the stream
+/// The launch runs on the context's branch, after everything the stream
 /// issued so far; under a capture it is a branch of the graph, joined where it is finished. Its
 /// tensors belong to it until then: the caller neither frees nor writes them, and reads what it
-/// wrote only after [`finish`]. Every started launch is finished before the forward's captured
-/// segment ends ([`graph_break`] refuses a break while one is outstanding).
+/// wrote only after [`finish`]. Every started launch must be finished before the forward's
+/// captured segment ends.
 ///
 /// It runs on the context's stream instead, as [`launch`] does, where a branch would break what
 /// the stream's order guarantees: inside a cut step's parts (whose kernels run one at a time,
@@ -443,7 +389,7 @@ pub fn start(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Re
         return Ok(INLINE);
     };
 
-    let cut = context.state().order.is_some();
+    let cut = context.order().is_some();
     let inline = cut || !crate::offload::reads(arguments).is_empty();
     let branch = match inline {
         true => None,
@@ -503,7 +449,7 @@ fn fold_launch(module: &Module, grid: LaunchGrid, arguments: &[Arg<'_>]) {
             folder.word(u64::from(blocks));
         }
         for argument in arguments {
-            fold_argument(folder, argument);
+            folder.launch_arg(argument);
         }
     });
 }
@@ -533,12 +479,12 @@ fn launch_on_stream(
 
     let offloaded = crate::offload::reads(arguments);
     if !offloaded.is_empty() {
-        crate::offload::before(&mut context.state().offload, &offloaded, stream)?;
+        crate::offload::before(&mut context.offload(), &offloaded, stream)?;
     }
 
     let launched = launch_image(image, grid, arguments, stream);
     if !offloaded.is_empty() && launched.is_ok() {
-        crate::offload::after(&mut context.state().offload, &offloaded, stream)?;
+        crate::offload::after(&mut context.offload(), &offloaded, stream)?;
     }
     launched
 }
@@ -550,6 +496,13 @@ fn launch_image(
     arguments: &mut [Arg<'_>],
     stream: &platform::Stream,
 ) -> Result<()> {
+    // Retain leases on every operand uniformly across cubin AND native positional launches so no
+    // captured launch can bake an unleased device address.
+    for argument in arguments.iter() {
+        if let Arg::Read(operand) | Arg::Write(operand) | Arg::Pointer(operand) = argument {
+            hold_operand(operand)?;
+        }
+    }
     match image {
         Image::Cubin { metadata, .. } => {
             let mut packed = Arguments::new("launch");
@@ -587,60 +540,6 @@ fn launch_image(
             }
             positional => image.native_positional(positional, Some(stream)),
         },
-    }
-}
-
-/// Folds one launch argument into a call's fingerprint: an operand's address, element type and
-/// layout, a pointer's address, a scalar's bits and its kind, and every field of a native call's
-/// structure ([`crate::abi::Fields`]).
-fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
-    match argument {
-        Arg::Read(operand) | Arg::Write(operand) => {
-            folder.word(1);
-            folder.address(operand.address());
-            folder.text(crate::abi::name(operand.dtype));
-            for (dim, stride) in operand.dims().iter().zip(operand.strides()) {
-                folder.word(*dim as u64);
-                folder.word(*stride as u64);
-            }
-        }
-        Arg::Pointer(pointer) => {
-            folder.word(2);
-            folder.address(pointer.address());
-        }
-        Arg::I32(value) => {
-            folder.word(3);
-            folder.word(u64::from(*value as u32));
-        }
-        Arg::U32(value) => {
-            folder.word(4);
-            folder.word(u64::from(*value));
-        }
-        Arg::I64(value) => {
-            folder.word(5);
-            folder.word(*value as u64);
-        }
-        Arg::U64(value) => {
-            folder.word(6);
-            folder.word(*value);
-        }
-        Arg::F32(value) => {
-            folder.word(7);
-            folder.word(u64::from(value.to_bits()));
-        }
-        Arg::F64(value) => {
-            folder.word(8);
-            folder.word(value.to_bits());
-        }
-        // A native entry reads its call structure: every field folds, an address as across
-        // equal tables.
-        Arg::Native(call) => {
-            folder.word(9);
-            call.fold(&mut |word| match word {
-                crate::abi::Word::Value(value) => folder.word(value),
-                crate::abi::Word::Address(address) => folder.address(address),
-            });
-        }
     }
 }
 
@@ -710,8 +609,8 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
         });
         let whole = written
             .into_iter()
-            .map(|written| crate::kernel::whole_bytes(written).ok());
-        crate::kernel::shadow_bytes(
+            .map(|written| crate::comparison::whole_bytes(written).ok());
+        crate::comparison::bytes(
             whole
                 .zip(bounds)
                 .filter_map(|(whole, bound)| Some((whole?, bound))),
@@ -788,41 +687,33 @@ pub fn begin_call(key: &str) -> Result<()> {
     let Some(context) = context::installed() else {
         return Ok(());
     };
-    let profiler = {
-        let mut state = context.state();
-        if state.launches.is_some() {
-            state.reached.push(Vec::new());
-            state.folding.push(crate::fingerprint::SEED);
-        }
-        state.profiler.clone()
+    let (profiler, range) = {
+        let state = context.state();
+        (state.profiler.clone(), crate::base::path(&state.paths))
     };
 
-    // The probe's site is kept for the call's end whether or not one was placed, so the ends
-    // pair with their beginnings.
+    // Launch the probe BEFORE mutating `reached`/`folding`/`sites` so a probe failure never leaves
+    // unmatched stack entries when the caller skips `end_call`.
     let operator = key.split('/').next().unwrap_or(key);
-    let probe = match (profiler, context.stream()) {
-        (Some(profiler), Some(stream)) => {
-            let range = crate::base::path(&context.state().paths);
-            profiler
-                .launch(operator, key, &range, stream)
-                .map(|site| site.map(|site| (profiler, stream.clone(), site)))
-        }
-        _ => Ok(None),
+    let site = match (profiler, context.stream()) {
+        (Some(profiler), Some(stream)) => profiler
+            .launch(operator, key, &range, stream)
+            .map(|site| site.map(|site| (profiler, stream.clone(), site)))
+            .map_err(|source| Error::Launch {
+                operator: Cow::Owned(operator.to_owned()),
+                key: key.to_owned(),
+                source: Box::new(Error::Probe(source)),
+            })?,
+        _ => None,
     };
-    let (site, failed) = match probe {
-        Ok(site) => (site, None),
-        Err(source) => (None, Some(source)),
-    };
-    context.state().sites.push(site);
 
-    match failed {
-        None => Ok(()),
-        Some(source) => Err(Error::Launch {
-            operator: Cow::Owned(operator.to_owned()),
-            key: key.to_owned(),
-            source: Box::new(Error::Probe(source)),
-        }),
+    let mut state = context.state();
+    if state.launches.is_some() {
+        state.reached.push(Vec::new());
+        state.folding.push(crate::fingerprint::SEED);
     }
+    state.sites.push(site);
+    Ok(())
 }
 
 /// Whether the context installed on this thread records a launch table: the calls made now
@@ -1152,19 +1043,30 @@ pub(crate) mod dispatch_tests {
     #[test]
     fn forget_requests_reclaims_evicted_compile_keys() {
         let build = builder::Build::new("tc", "sm_100a", "NVIDIA GB200");
+        let sources = crate::sources::Sources::of([(
+            "ephemeral",
+            "ephemeral_op.py",
+            "@triton.jit\ndef ephemeral_k(): pass\n",
+        )]);
         let context = Context::meta(None);
-        context.set_kernels(Arc::new(Generation::new(1).with_build(Arc::new(build))));
+        context.set_kernels(Arc::new(
+            Generation::new(1)
+                .with_build(Arc::new(build))
+                .with_sources(Arc::new(sources)),
+        ));
         let _guard = context.enter();
 
-        let source: Source<String, Vec<File<String>>> = Source::Triton {
-            files: vec![File {
-                path: "ephemeral_op.py".to_owned(),
-                text: "@triton.jit\ndef ephemeral_k(): pass\n".to_owned(),
-            }],
+        let source = Named {
+            kind: builder::Kind::Triton,
             module: "ephemeral_op".to_owned(),
-            kernel: "ephemeral_k".to_owned(),
+            kernel: Some("ephemeral_k".to_owned()),
+            files: vec![NamedFile {
+                path: "ephemeral_op.py".to_owned(),
+                package: "ephemeral".to_owned(),
+                file: "ephemeral_op.py".to_owned(),
+            }],
         };
-        let module = super::module(&source, &[]).unwrap();
+        let module = super::module_named(&source, &[]).unwrap();
         let key = module.key().clone();
         assert!(super::request(&key).is_some());
         assert_eq!(Module::forget_requests(std::slice::from_ref(&key)), 1);
@@ -1234,6 +1136,8 @@ pub struct Range {
     profiler: std::sync::Arc<dyn Profiler>,
     stream: Stream,
     instance: u32,
+    class: String,
+    path: String,
 }
 
 /// Enters the range of the function `function` on the installed context: what a call that
@@ -1263,6 +1167,8 @@ pub fn enter(function: &str) -> crate::Result<Option<Range>> {
         profiler,
         stream,
         instance,
+        class: function.to_owned(),
+        path: String::new(),
     }))
 }
 
@@ -1273,11 +1179,18 @@ impl Range {
     ///
     /// [`Error::Range`] when the profiler could not launch its point.
     pub fn exit(self) -> crate::Result<()> {
-        self.profiler
-            .exit(self.instance, &self.stream)
+        let Range {
+            profiler,
+            stream,
+            instance,
+            class,
+            path,
+        } = self;
+        profiler
+            .exit(instance, &stream)
             .map_err(|source| Error::Range {
-                class: String::new(),
-                path: String::new(),
+                class,
+                path,
                 source,
             })
     }
@@ -1341,107 +1254,6 @@ mod profiler_tests {
     fn a_range_with_no_context_installed_runs_its_body() {
         let output: Result<u32> = range("Block", "layers.0", || Ok(7));
         assert_eq!(output.unwrap(), 7);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Graph breaks
-// ---------------------------------------------------------------------------
-
-/// States `work` as the host work between the launches issued so far and those that follow, by
-/// the context installed on this thread.
-///
-/// # Errors
-///
-/// [`Error::NoContext`]; [`Error::Break`] when the work fails, when the break taker refuses it,
-/// or when the stream is being captured and the context holds no break taker;
-/// [`Error::Platform`] when the stream cannot be queried.
-pub fn graph_break(work: HostWork) -> Result<()> {
-    let context = context::current("a graph break")?;
-
-    let taker = {
-        let mut state = context.state();
-        let path = crate::base::path(&state.paths);
-        if let Some(launches) = state.launches.as_mut() {
-            launches.push((Cow::Borrowed(BREAK), String::new(), path, 0, 0));
-        }
-        state.breaks.clone()
-    };
-
-    // A meta forward computes nothing, on the device or on the host.
-    let Some(stream) = context.stream() else {
-        return Ok(());
-    };
-    // A break ends the captured segment, which joins no branch still running.
-    if context
-        .made_branch()
-        .is_some_and(|branch| branch.outstanding())
-    {
-        return Err(Error::Break(
-            "a launch started beside the stream is not finished before a graph break".into(),
-        ));
-    }
-
-    match taker {
-        Some(taker) => taker(work),
-        None if stream.capture_status()? != CaptureStatus::None => Err(Error::Break(
-            "the stream is being captured and nothing takes the forward's graph breaks".into(),
-        )),
-        None => work().map_err(Error::Break),
-    }
-}
-
-#[cfg(test)]
-mod breaks_tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::{BREAK, HostWork, graph_break};
-    use crate::{Context, Error};
-
-    /// Host work that counts its calls.
-    fn counted(calls: &Arc<AtomicUsize>) -> HostWork {
-        let calls = Arc::clone(calls);
-        Arc::new(move || {
-            calls.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn a_meta_context_records_the_break_and_runs_nothing() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let context = Context::meta(None);
-        context.record_launches();
-        let _guard = context.enter();
-
-        graph_break(counted(&calls)).unwrap();
-
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            context.take_launches(),
-            [(
-                std::borrow::Cow::Borrowed(BREAK),
-                String::new(),
-                String::new(),
-                0,
-                0
-            )]
-        );
-    }
-
-    #[test]
-    fn a_break_with_no_context_installed_names_what_is_missing() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let refused = graph_break(counted(&calls)).unwrap_err();
-
-        assert!(matches!(
-            refused,
-            Error::NoContext {
-                operation: "a graph break"
-            }
-        ));
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }
 

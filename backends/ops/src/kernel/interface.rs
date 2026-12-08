@@ -57,10 +57,11 @@ impl Operand {
     ///
     /// # Errors
     ///
-    /// [`Error::Shape`] when an element the layout reaches does not lie inside the range.
-    pub fn leased_layout(lease: &Lease, dtype: DType, layout: &Layout) -> Result<Self> {
+    /// [`Error::Shape`] when an element the layout reaches does not lie inside the range or the
+    /// span overflows `u64`.
+    pub(crate) fn leased_layout(lease: &Lease, dtype: DType, layout: &Layout) -> Result<Self> {
         let view = Self::with_layout(Some(lease.clone()), lease.address(), dtype, layout);
-        let span = view.span_bytes();
+        let span = view.span_bytes()?;
         if !lease.covers(lease.address(), span) {
             return Err(Error::Shape(format!(
                 "a view of {:?} {} elements spans {span} bytes, past the {} its lease lends",
@@ -84,7 +85,7 @@ impl Operand {
     ///
     /// When `strides` has another number of axes than `dims`.
     #[track_caller]
-    pub fn meta_strided(address: u64, dtype: DType, dims: &[u64], strides: &[u64]) -> Self {
+    pub(crate) fn meta_strided(address: u64, dtype: DType, dims: &[u64], strides: &[u64]) -> Self {
         assert_eq!(dims.len(), strides.len(), "one stride per axis");
         Self::with_layout(
             None,
@@ -131,20 +132,8 @@ impl Operand {
 
     /// The bytes from the first element to the end of the last the view reaches: zero for a view
     /// of no element, and the packed bytes of an element type narrower than a byte.
-    pub(crate) fn span_bytes(&self) -> u64 {
-        if self.numel() == 0 {
-            return 0;
-        }
-        let last: u64 = self
-            .dims()
-            .iter()
-            .zip(self.strides())
-            .map(|(&extent, &stride)| (extent as u64 - 1) * stride as u64)
-            .sum();
-        match abi::bytes(self.dtype) {
-            Some(bytes) => (last + 1) * bytes,
-            None => (last + 1).div_ceil(2),
-        }
+    pub(crate) fn span_bytes(&self) -> Result<u64> {
+        checked_span_bytes(self.dims(), self.strides(), self.dtype)
     }
 
     /// The extents and strides, starting at the view's address.
@@ -192,7 +181,7 @@ impl Operand {
     }
 
     /// The stride of the last axis; zero for a view of no axis.
-    pub fn last_stride(&self) -> u64 {
+    pub(crate) fn last_stride(&self) -> u64 {
         self.strides().last().map_or(0, |&stride| stride as u64)
     }
 
@@ -220,33 +209,51 @@ impl Operand {
 
     /// The same elements under the extents `dims`, with the same element type and address.
     ///
-    /// A view whose axes are row-major packed reshapes into the row-major packed view of the new
-    /// extents: `[tokens, heads * head_dim]` refined to `[tokens, heads, head_dim]` strides
-    /// `(heads * head_dim, head_dim, 1)`. A view that is not row-major cannot be reshaped without
-    /// moving bytes, so its strides are kept and only the extents change - correct when the new
-    /// extents refine or merge the last axis, which is the only reshape a strided view can
-    /// express.
-    pub fn reshape(&self, dims: &[u64]) -> Self {
-        let layout = if self.is_row_major() {
-            Layout::contiguous(words(dims))
-        } else {
-            Layout::new(Shape::from(words(dims)), self.strides().to_vec(), 0)
-        };
-        Self {
-            layout,
-            ..self.clone()
+    /// Only row-major packed views whose element count matches `dims` can be reshaped without
+    /// copying bytes; strided or mismatched reshapes return [`Error::Shape`].
+    pub fn reshape(&self, dims: &[u64]) -> Result<Self> {
+        if !self.is_row_major() {
+            return Err(Error::Shape(format!(
+                "cannot reshape non-row-major view {:?} (strides {:?}) to {dims:?}",
+                self.dims(),
+                self.strides()
+            )));
         }
+        let target_numel = dims
+            .iter()
+            .try_fold(1_u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::Shape(format!("reshape target {dims:?} overflows u64")))?;
+        if target_numel != self.numel() {
+            return Err(Error::Shape(format!(
+                "cannot reshape {:?} ({} elements) to {dims:?} ({target_numel} elements)",
+                self.dims(),
+                self.numel()
+            )));
+        }
+        Ok(Self {
+            layout: Layout::contiguous(words(dims)),
+            ..self.clone()
+        })
     }
 
-    /// Whether the axes are packed row-major: the last axis's stride is one and every axis's
-    /// stride is the extent of the axis after it times that axis's stride.
-    pub fn is_row_major(&self) -> bool {
-        let mut expected = 1;
+    /// Whether the axes are packed row-major: empty views are trivially row-major, size-1 axes may
+    /// carry any stride, and every other axis has stride equal to the product of trailing extents.
+    pub(crate) fn is_row_major(&self) -> bool {
+        if self.dims().contains(&0) {
+            return true;
+        }
+        let mut expected = 1_usize;
         for (&dim, &stride) in self.dims().iter().zip(self.strides()).rev() {
+            if dim == 1 {
+                continue;
+            }
             if stride != expected {
                 return false;
             }
-            expected *= dim;
+            let Some(next) = expected.checked_mul(dim) else {
+                return false;
+            };
+            expected = next;
         }
         true
     }
@@ -259,17 +266,9 @@ impl Operand {
                 abi::name(self.dtype)
             ))
         })?;
-        Ok(self.numel() * bytes)
-    }
-
-    /// The address of the element at `index`.
-    pub fn element(&self, index: &[u64]) -> u64 {
-        let element = index
-            .iter()
-            .zip(self.strides())
-            .map(|(value, &stride)| value * stride as u64)
-            .sum::<u64>();
-        self.offset_elements(element)
+        self.numel()
+            .checked_mul(bytes)
+            .ok_or_else(|| Error::Shape(format!("byte length of {:?} overflows u64", self.dims())))
     }
 
     /// The `length` entries of `axis` starting at `start`, at the view's own strides: torch's
@@ -278,32 +277,60 @@ impl Operand {
     ///
     /// # Errors
     ///
-    /// An axis past the view's rank, or entries past the axis's extent.
+    /// An axis past the view's rank, entries past the axis's extent, overflow, or a non-zero
+    /// offset into a sub-byte element type (`F4`).
     pub fn narrow(&self, axis: usize, start: u64, length: u64) -> Result<Self> {
-        if axis >= self.rank() || start + length > self.dim(axis) {
+        let Some(end) = start.checked_add(length) else {
             return Err(Error::Shape(format!(
-                "entries {start}..{} of axis {axis} lie outside the view {:?}",
-                start + length,
+                "narrow range {start} + {length} on axis {axis} overflows u64"
+            )));
+        };
+        if axis >= self.rank() || end > self.dim(axis) {
+            return Err(Error::Shape(format!(
+                "entries {start}..{end} of axis {axis} lie outside the view {:?}",
                 self.dims()
             )));
         }
+        let elem_offset = start.checked_mul(self.stride(axis)).ok_or_else(|| {
+            Error::Shape(format!(
+                "narrow offset {start} * {} on axis {axis} overflows u64",
+                self.stride(axis)
+            ))
+        })?;
+        let address = self.offset_elements(elem_offset)?;
         let mut dims = self.dims().to_vec();
-        dims[axis] = length as usize;
+        dims[axis] = usize::try_from(length)
+            .map_err(|_| Error::Shape(format!("narrow length {length} overflows usize")))?;
 
         Ok(Self {
-            address: self.offset_elements(start * self.stride(axis)),
+            address,
             dtype: self.dtype,
             layout: Layout::new(Shape::from(dims), self.strides().to_vec(), 0),
             lease: self.lease.clone(),
         })
     }
 
-    /// The address `elements` elements further, when the element type has a whole-byte size.
-    pub fn offset_elements(&self, elements: u64) -> u64 {
-        match abi::bytes(self.dtype) {
-            Some(bytes) => self.address + elements * bytes,
-            None => self.address,
+    /// The address `elements` elements further, rejecting non-zero offsets on sub-byte dtypes and
+    /// arithmetic overflow.
+    pub(crate) fn offset_elements(&self, elements: u64) -> Result<u64> {
+        if elements == 0 {
+            return Ok(self.address);
         }
+        let bytes = abi::bytes(self.dtype).ok_or_else(|| {
+            Error::Shape(format!(
+                "cannot offset {} view by {elements} sub-byte elements",
+                abi::name(self.dtype)
+            ))
+        })?;
+        let byte_offset = elements.checked_mul(bytes).ok_or_else(|| {
+            Error::Shape(format!(
+                "element offset {elements} of {} overflows u64",
+                abi::name(self.dtype)
+            ))
+        })?;
+        self.address
+            .checked_add(byte_offset)
+            .ok_or_else(|| Error::Shape("offset address overflows u64".to_owned()))
     }
 
     /// Check that this view is `dtype` with `last` elements on its last axis and a unit last
@@ -312,7 +339,12 @@ impl Operand {
     /// A refusal names the view it refused: the operator alone does not say *which* of its operands
     /// disagrees with the call's key, and an operator with several same-typed operands (a residual, an
     /// activation's two halves, a projection's input and output) leaves the reader to guess.
-    pub fn require_row(&self, operator: &'static str, dtype: DType, last: u64) -> Result<()> {
+    pub(crate) fn require_row(
+        &self,
+        operator: &'static str,
+        dtype: DType,
+        last: u64,
+    ) -> Result<()> {
         if self.dtype != dtype {
             return Err(Error::argument(
                 operator,
@@ -359,7 +391,7 @@ impl Operand {
     }
 
     /// Whether this view has the extents `dims`.
-    pub fn has_dims(&self, dims: &[u64]) -> bool {
+    pub(crate) fn has_dims(&self, dims: &[u64]) -> bool {
         self.rank() == dims.len()
             && self
                 .dims()
@@ -392,6 +424,35 @@ impl fmt::Debug for Operand {
     }
 }
 
+/// Computes the checked byte span from element 0 through the highest addressed element of
+/// `(dims, strides)` in `dtype` (zero for any empty view; ceil-halved for packed `F4`).
+pub(crate) fn checked_span_bytes(dims: &[usize], strides: &[usize], dtype: DType) -> Result<u64> {
+    if dims.contains(&0) {
+        return Ok(0);
+    }
+    let mut last = 0_u64;
+    for (&extent, &stride) in dims.iter().zip(strides) {
+        let term = (extent as u64 - 1)
+            .checked_mul(stride as u64)
+            .ok_or_else(|| Error::Shape(format!("stride span for {dims:?} overflows u64")))?;
+        last = last
+            .checked_add(term)
+            .ok_or_else(|| Error::Shape(format!("stride span for {dims:?} overflows u64")))?;
+    }
+    let elements = last
+        .checked_add(1)
+        .ok_or_else(|| Error::Shape(format!("element span for {dims:?} overflows u64")))?;
+    match abi::bytes(dtype) {
+        Some(bytes) => elements.checked_mul(bytes).ok_or_else(|| {
+            Error::Shape(format!(
+                "byte span for {dims:?} of {} overflows u64",
+                abi::name(dtype)
+            ))
+        }),
+        None => Ok(elements.div_ceil(2)),
+    }
+}
+
 /// The extents or strides `values` as the tensor library's words.
 fn words(values: &[u64]) -> Vec<usize> {
     values.iter().map(|&value| value as usize).collect()
@@ -411,7 +472,7 @@ mod operand_tests {
         // move, so the refined axes are row-major at the new extents. Carrying the packed pair over
         // left the head axis at stride one, which read a token's four heads as one element.
         let packed = view(&[15, 512], &[512, 1]);
-        let refined = packed.reshape(&[15, 4, 128]);
+        let refined = packed.reshape(&[15, 4, 128]).unwrap();
         assert_eq!(refined.stride(0), 512);
         assert_eq!(refined.stride(1), 128);
         assert_eq!(refined.last_stride(), 1);
@@ -430,16 +491,24 @@ mod operand_tests {
         assert_eq!(rows.address(), 0x1000 + 40);
         assert!(raster.narrow(1, 3, 2).is_err());
         assert!(raster.narrow(4, 0, 1).is_err());
+        assert!(raster.narrow(1, u64::MAX, 1).is_err());
+        // Non-zero narrow offset on sub-byte F4 is rejected.
+        let f4 = Operand::meta(0x1000, DType::F4, &[4, 4]);
+        assert!(f4.narrow(0, 1, 1).is_err());
+        assert!(f4.narrow(0, 0, 2).is_ok());
     }
 
     #[test]
-    fn a_reshape_of_a_strided_view_keeps_the_layout_it_cannot_move() {
-        // A last axis that is not unit-strided cannot be repacked without a copy, so the strides are
-        // the caller's and only the extents change.
+    fn reshape_rejects_strided_or_mismatched_views_and_is_row_major_allows_unit_dims() {
         let strided = view(&[8, 16], &[512, 8]);
-        let reshaped = strided.reshape(&[8, 2, 8]);
-        assert_eq!(reshaped.stride(0), 512);
-        assert_eq!(reshaped.stride(1), 8);
+        assert!(strided.reshape(&[8, 2, 8]).is_err());
+
+        let packed = view(&[4, 4], &[4, 1]);
+        assert!(packed.reshape(&[3, 5]).is_err());
+
+        // Size-1 axes with arbitrary stride and empty tensors are still row-major.
+        assert!(view(&[1, 8], &[999, 1]).is_row_major());
+        assert!(view(&[0, 8], &[999, 999]).is_row_major());
     }
 }
 
@@ -494,6 +563,38 @@ pub trait Args: Clone {
     /// [`Extents`].
     fn extents(&self) -> Option<&dyn Extents> {
         None
+    }
+}
+
+/// A field marked `#[written]` inside a `#[derive(ops::Args)]` structure, yielding mutable
+/// references to every [`Operand`] it writes.
+pub trait Written {
+    fn written<'a>(&'a mut self, out: &mut Vec<&'a mut Operand>);
+}
+
+impl Written for Operand {
+    fn written<'a>(&'a mut self, out: &mut Vec<&'a mut Operand>) {
+        out.push(self);
+    }
+}
+
+impl Written for Option<Operand> {
+    fn written<'a>(&'a mut self, out: &mut Vec<&'a mut Operand>) {
+        if let Some(operand) = self.as_mut() {
+            out.push(operand);
+        }
+    }
+}
+
+impl Written for Vec<Operand> {
+    fn written<'a>(&'a mut self, out: &mut Vec<&'a mut Operand>) {
+        out.extend(self.iter_mut());
+    }
+}
+
+impl<const N: usize> Written for [Operand; N] {
+    fn written<'a>(&'a mut self, out: &mut Vec<&'a mut Operand>) {
+        out.extend(self.iter_mut());
     }
 }
 
@@ -733,25 +834,39 @@ pub trait Packages: Send + Sync {
     ) -> Result<String>;
 }
 
-thread_local! {
-    /// The packages the computation in progress on this thread computes with, innermost last.
-    static PACKAGES: std::cell::RefCell<Vec<Arc<dyn Packages>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+struct PackageStack {
+    next_token: u64,
+    stack: Vec<(u64, Arc<dyn Packages>)>,
 }
 
-/// Keeps the packages [`enter`] entered current on this thread; dropping it returns the ones
-/// current before.
+thread_local! {
+    /// The packages the computation in progress on this thread computes with, innermost last.
+    static PACKAGES: std::cell::RefCell<PackageStack> = const {
+        std::cell::RefCell::new(PackageStack {
+            next_token: 0,
+            stack: Vec::new(),
+        })
+    };
+}
+
+/// Keeps the packages [`enter`] entered current on this thread; dropping it removes its own entry
+/// (safe even if guards drop out of order or during TLS teardown).
 #[must_use = "the packages are current only until the guard drops"]
 pub struct Entered {
-    /// The guard stays on the thread whose stack it pops (a raw pointer is neither `Send` nor
-    /// `Sync`).
+    token: u64,
+    /// The guard stays on the thread whose stack it removes from (a raw pointer is neither `Send`
+    /// nor `Sync`).
     _thread: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        PACKAGES.with(|entered| {
-            entered.borrow_mut().pop();
+        let _ = PACKAGES.try_with(|entered| {
+            if let Ok(mut state) = entered.try_borrow_mut()
+                && let Some(pos) = state.stack.iter().rposition(|(t, _)| *t == self.token)
+            {
+                state.stack.remove(pos);
+            }
         });
     }
 }
@@ -761,15 +876,25 @@ impl Drop for Entered {
 /// behalf. Guards nest as scopes do, so a computation inside another (the reference side of a
 /// compared call) resolves in its own packages and returns the outer one's.
 pub fn enter(packages: Arc<dyn Packages>) -> Entered {
-    PACKAGES.with(|entered| entered.borrow_mut().push(packages));
+    let token = PACKAGES.with(|entered| {
+        let mut state = entered.borrow_mut();
+        state.next_token = state.next_token.wrapping_add(1);
+        let token = state.next_token;
+        state.stack.push((token, packages));
+        token
+    });
     Entered {
+        token,
         _thread: std::marker::PhantomData,
     }
 }
 
 /// The packages calls on this thread resolve in, innermost first entered last ([`enter`]).
 pub(crate) fn current_packages() -> Option<Arc<dyn Packages>> {
-    PACKAGES.with(|entered| entered.borrow().last().cloned())
+    PACKAGES
+        .try_with(|entered| entered.borrow().stack.last().map(|(_, p)| Arc::clone(p)))
+        .ok()
+        .flatten()
 }
 
 /// `name` and `path` joined by `/`, or `name` alone for an empty path.

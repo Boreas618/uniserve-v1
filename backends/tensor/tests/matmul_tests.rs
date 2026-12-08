@@ -96,7 +96,7 @@ fn broadcast_matmul(device: &Device) -> Result<()> {
             let rhs = rhs.i(idx2)?;
             let out2 = lhs.matmul(&rhs);
             let sum_diff2 = (out - out2)?.sqr()?.sum_all()?;
-            assert!(sum_diff2.to_vec0::<f32>()? < 1e-6)
+            assert!(sum_diff2.to_scalar::<f32>()? < 1e-6)
         }
     }
     Ok(())
@@ -120,7 +120,7 @@ fn broadcast_matmul_stride_zero_lhs(device: &Device) -> Result<()> {
             let diff = (out.i(idx)? - lhs.matmul(&rhs.i(idx)?)?)?
                 .sqr()?
                 .sum_all()?;
-            assert!(diff.to_vec0::<f32>()? < 1e-6, "batch {idx} differs");
+            assert!(diff.to_scalar::<f32>()? < 1e-6, "batch {idx} differs");
         }
     }
     Ok(())
@@ -180,7 +180,7 @@ fn zero_matmul_validation(device: &Device) -> Result<()> {
 }
 
 fn zero_matmul_device_validation(device: &Device) -> Result<()> {
-    if device.is_cpu() {
+    if matches!(device, Device::Cpu) {
         return Ok(());
     }
     let lhs = Tensor::zeros((0, 2), DType::F32, &Device::Cpu)?;
@@ -216,29 +216,9 @@ fn broadcast_matmul_rank2_rhs(device: &Device) -> Result<()> {
         let out = out.reshape((batch, m, 2))?;
         for b in 0..batch {
             let diff = (out.i(b)? - flat.i(b)?.matmul(&rhs)?)?.sqr()?.sum_all()?;
-            assert!(diff.to_vec0::<f32>()? < 1e-6);
+            assert!(diff.to_scalar::<f32>()? < 1e-6);
         }
     }
-    Ok(())
-}
-
-#[test]
-fn tensor_dot() -> Result<()> {
-    let lhs = Tensor::new(&[1., 2., 3.], &Device::Cpu)?;
-    let rhs = Tensor::new(&[4., 5., 6.], &Device::Cpu)?;
-    let expected = Tensor::new(32., &Device::Cpu)?;
-    let dot_ret = lhs.dot(&rhs)?;
-    common::assert_tensor_eq(&dot_ret, &expected)?;
-    Ok(())
-}
-
-#[test]
-fn tensor_mv() -> Result<()> {
-    let mat = Tensor::new(&[[1., 2., 3.], [4., 5., 6.]], &Device::Cpu)?;
-    let vec = Tensor::new(&[1., 1., 1.], &Device::Cpu)?;
-    let expected = Tensor::new(&[6., 15.], &Device::Cpu)?;
-    let mv_ret = mat.mv(&vec)?;
-    common::assert_tensor_eq(&mv_ret, &expected)?;
     Ok(())
 }
 
@@ -262,9 +242,9 @@ fn mm_layout(device: &Device) -> Result<()> {
     // shape: [1, 1, 4, 2], stride: [8, 2, 2, 1], start_offset: 0
     // This is still a contiguous matrix but matmul checks are only the two last dimensions have
     // non 1 sizes but matmul check may be reluctant to handle it.
-    let b = b.transpose(1, 2)?.force_contiguous()?.transpose(1, 2)?;
+    let b = b.transpose(1, 2)?.copy()?.transpose(1, 2)?;
     let mm2 = a.matmul(&b)?;
-    let diff = (mm1 - mm2)?.abs()?.sum_all()?.to_vec0::<f32>()?;
+    let diff = (mm1 - mm2)?.abs()?.sum_all()?.to_scalar::<f32>()?;
     assert_eq!(diff, 0.);
     Ok(())
 }

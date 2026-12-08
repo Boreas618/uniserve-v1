@@ -11,13 +11,13 @@
 //! [`BackendDevice::same_device`] that the operands may meet, so an implementation downcasts
 //! through [`BackendStorage::as_any`] to its own storage type.
 //!
-//! A backend reports a failure of its own as [`Error::Backend`](crate::Error::Backend), which
+//! A backend reports a failure of its own as [`Error::Backend`], which
 //! keeps the backend's error type.
 //!
 //! A layout argument describes how a tensor views its storage: shape, strides and start
 //! offset, all in elements. Unless stated otherwise the returned storage holds the result
 //! contiguously in row-major order from offset zero. Index operands are `U8`, `U32` or `I64`.
-use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvTranspose2D};
+use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D};
 use crate::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use crate::scalar::Scalar;
 use crate::{CpuStorage, DType, DeviceLocation, Error, Layout, Result, Shape};
@@ -42,12 +42,9 @@ pub trait BackendDevice: Debug + Send + Sync + 'static {
     /// A storage of `shape.elem_count()` elements of `dtype`, all zero.
     fn zeros(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>>;
 
-    /// A storage of `shape.elem_count()` elements of `dtype` whose content is unspecified.
-    ///
-    /// # Safety
-    ///
-    /// The caller writes every element before it reads one.
-    unsafe fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>>;
+    /// A storage of `shape.elem_count()` elements of `dtype` whose content is unspecified
+    /// (zero-initialized by safe backends).
+    fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<Box<dyn BackendStorage>>;
 
     /// The host-to-device copy: a storage on this device with the elements of `storage`.
     fn storage_from_cpu_storage(&self, storage: &CpuStorage) -> Result<Box<dyn BackendStorage>>;
@@ -86,16 +83,6 @@ pub trait BackendDevice: Debug + Send + Sync + 'static {
             "the {:?} device replays no work",
             self.location()
         )))
-    }
-
-    /// Performs the device work `forward` issues now: what a runner does with a shape it does not
-    /// replay.
-    ///
-    /// # Errors
-    ///
-    /// What `forward` fails with.
-    fn execute(&self, forward: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-        forward()
     }
 }
 
@@ -147,12 +134,6 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
 
     /// `x * mul + add` for every element.
     fn affine(&self, layout: &Layout, mul: f64, add: f64) -> Result<Box<dyn BackendStorage>>;
-
-    /// `x.powf(exponent)` for every element.
-    fn powf(&self, layout: &Layout, exponent: f64) -> Result<Box<dyn BackendStorage>>;
-
-    /// `x` where it is positive and `alpha * (exp(x) - 1)` elsewhere.
-    fn elu(&self, layout: &Layout, alpha: f64) -> Result<Box<dyn BackendStorage>>;
 
     fn unary(&self, op: UnaryOp, layout: &Layout) -> Result<Box<dyn BackendStorage>>;
 
@@ -213,6 +194,14 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
     /// An element type narrower than a byte, on either side, is an error.
     fn view(&self, dtype: DType) -> Result<Box<dyn BackendStorage>>;
 
+    /// Whether [`BackendStorage::view`] returns a zero-copy alias over the same backing memory.
+    ///
+    /// When `true`, [`crate::Tensor::view`] shares the original tensor's storage lock and
+    /// [`crate::Tensor::same_storage`] reports `true`, preserving lock isolation and provenance.
+    fn view_aliases(&self) -> bool {
+        false
+    }
+
     /// Batched matrix product. `bmnk` is `(b, m, n, k)`: `self` views `b` matrices of `m` by
     /// `k`, `rhs` views `b` matrices of `k` by `n`, and the result holds `b` matrices of `m` by
     /// `n`.
@@ -225,6 +214,8 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
     ) -> Result<Box<dyn BackendStorage>>;
 
     /// Selects along `dim` the slices of `self` at the one-dimensional indices `ids`.
+    ///
+    /// An index equal to its integer type's maximum value (`ABSENT`) selects a zero slice.
     fn index_select(
         &self,
         ids: &dyn BackendStorage,
@@ -235,6 +226,8 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
 
     /// The result has the shape of `ids`; each element is the element of `self` whose index
     /// along `dim` is the value of `ids` and whose other indices are those of the result.
+    ///
+    /// An index equal to its integer type's maximum value (`ABSENT`) yields zero.
     fn gather(
         &self,
         layout: &Layout,
@@ -245,6 +238,8 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
 
     /// A copy of `self` where the slices of `src` along `dim` have been added at the
     /// one-dimensional indices `ids`.
+    ///
+    /// An index equal to its integer type's maximum value (`ABSENT`) skips that slice.
     fn index_add(
         &self,
         layout: &Layout,
@@ -254,29 +249,6 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
         src_layout: &Layout,
         dim: usize,
     ) -> Result<Box<dyn BackendStorage>>;
-
-    /// Writes each element of `src` into `self` at the index along `dim` given by `ids`, which
-    /// has the shape of `src`.
-    fn scatter_set(
-        &mut self,
-        layout: &Layout,
-        ids: &dyn BackendStorage,
-        ids_layout: &Layout,
-        src: &dyn BackendStorage,
-        src_layout: &Layout,
-        dim: usize,
-    ) -> Result<()>;
-
-    /// The accumulating counterpart of [`BackendStorage::scatter_set`].
-    fn scatter_add_set(
-        &mut self,
-        layout: &Layout,
-        ids: &dyn BackendStorage,
-        ids_layout: &Layout,
-        src: &dyn BackendStorage,
-        src_layout: &Layout,
-        dim: usize,
-    ) -> Result<()>;
 
     /// Copies the elements `src_layout` views in `self`, in row-major order, into `dst` from
     /// element `dst_offset` on.
@@ -328,14 +300,6 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
         params: &ParamsConv2D,
     ) -> Result<Box<dyn BackendStorage>>;
 
-    fn conv_transpose2d(
-        &self,
-        layout: &Layout,
-        kernel: &dyn BackendStorage,
-        kernel_layout: &Layout,
-        params: &ParamsConvTranspose2D,
-    ) -> Result<Box<dyn BackendStorage>>;
-
     fn avg_pool2d(
         &self,
         layout: &Layout,
@@ -350,25 +314,10 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
         stride: (usize, usize),
     ) -> Result<Box<dyn BackendStorage>>;
 
-    fn upsample_nearest1d(&self, layout: &Layout, size: usize) -> Result<Box<dyn BackendStorage>>;
-
     fn upsample_nearest2d(
         &self,
         layout: &Layout,
         height: usize,
         width: usize,
-    ) -> Result<Box<dyn BackendStorage>>;
-
-    /// `scale_h` and `scale_w` are the scale factors the caller asked for, when the output size
-    /// was derived from them; the source coordinates are then computed from the factors rather
-    /// than from the size ratio, as PyTorch does.
-    fn upsample_bilinear2d(
-        &self,
-        layout: &Layout,
-        height: usize,
-        width: usize,
-        align_corners: bool,
-        scale_h: Option<f64>,
-        scale_w: Option<f64>,
     ) -> Result<Box<dyn BackendStorage>>;
 }

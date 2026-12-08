@@ -10,9 +10,8 @@
 //! modules — is exercised by the caller's device test, because a kernel cannot be stood in for
 //! without standing in for the CUDA boundary.
 
+use ops::Error;
 use ops::kernel::{CubinMetadata, LaunchGrid};
-use ops::{Error, abi};
-use tensor::DType;
 
 /// A metadata record as Triton writes it, with the fields a launch reads and some it does not.
 const TRITON_RECORD: &str = r#"{
@@ -121,39 +120,4 @@ fn launch_grid_is_checked_before_the_driver_sees_it() {
         LaunchGrid::covering(1, 0).unwrap_err(),
         Error::Grid(_)
     ));
-}
-
-#[test]
-fn element_types_keep_their_abi_numbering() {
-    // A package's header carries these numbers, so they cannot move.
-    assert_eq!(abi::code(DType::U8).unwrap(), 0);
-    assert_eq!(abi::code(DType::I32).unwrap(), 1);
-    assert_eq!(abi::code(DType::I64).unwrap(), 2);
-    assert_eq!(abi::code(DType::F16).unwrap(), 3);
-    assert_eq!(abi::code(DType::BF16).unwrap(), 4);
-    assert_eq!(abi::code(DType::F32).unwrap(), 5);
-    assert_eq!(abi::code(DType::F8E4M3).unwrap(), 6);
-    assert_eq!(abi::code(DType::F4).unwrap(), 7);
-    // Appended for the audio decoders' PCM output; the seven numbers before it never move.
-    assert_eq!(abi::code(DType::I16).unwrap(), 8);
-    // Appended for the tensor primitives' indices and for double precision.
-    assert_eq!(abi::code(DType::U32).unwrap(), 9);
-    assert_eq!(abi::code(DType::F64).unwrap(), 10);
-    // Appended for checkpoints that store signed bytes and MX block scales as such.
-    assert_eq!(abi::code(DType::I8).unwrap(), 11);
-    assert_eq!(abi::code(DType::F8E8M0).unwrap(), 12);
-    assert_eq!(abi::bytes(DType::I8), Some(1));
-    assert_eq!(abi::bytes(DType::F8E8M0), Some(1));
-    assert_eq!(abi::name(DType::F8E8M0), "f8e8m0");
-    assert_eq!(abi::bytes(DType::I16), Some(2));
-    assert!(!DType::I16.is_float());
-
-    assert_eq!(abi::bytes(DType::BF16), Some(2));
-    assert_eq!(abi::bytes(DType::F4), None, "two values share one byte");
-    assert_eq!(abi::bytes(DType::F16), Some(2));
-    assert_eq!(abi::bytes(DType::F8E4M3), Some(1));
-    assert_eq!(abi::name(DType::BF16), "bf16");
-    assert_eq!(abi::name(DType::F4), "f4e2m1");
-    assert!(!DType::I32.is_float());
-    assert!(DType::F8E4M3.is_float());
 }

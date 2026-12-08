@@ -80,34 +80,3 @@ impl ParamsConv2D {
         vec![self.b_size, self.c_out, self.out_h(), self.out_w()]
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParamsConvTranspose2D {
-    pub b_size: usize,
-    pub i_h: usize,
-    pub i_w: usize,
-    pub k_h: usize,
-    pub k_w: usize,
-    pub c_out: usize,
-    pub c_in: usize,
-    pub padding: usize,
-    pub output_padding: usize,
-    pub stride: usize,
-    pub dilation: usize,
-}
-
-impl ParamsConvTranspose2D {
-    pub fn out_h(&self) -> usize {
-        (self.i_h - 1) * self.stride + self.dilation * (self.k_h - 1) + self.output_padding + 1
-            - 2 * self.padding
-    }
-
-    pub fn out_w(&self) -> usize {
-        (self.i_w - 1) * self.stride + self.dilation * (self.k_w - 1) + self.output_padding + 1
-            - 2 * self.padding
-    }
-
-    pub fn out_dims(&self) -> Vec<usize> {
-        vec![self.b_size, self.c_out, self.out_h(), self.out_w()]
-    }
-}
