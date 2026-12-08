@@ -2076,3 +2076,53 @@ fn unheld_named_count_is_version_isolated_across_replace() {
     assert_eq!(m.unheld_named_count(0, 0), 1);
     m.check().unwrap();
 }
+
+#[test]
+fn sliding_window_commit_two_interval_walk_tracks_window_edges_across_steps() {
+    // Block size 2, sliding window 6 (3 blocks): decode across n < w and n >= w boundaries.
+    let decls = vec![kv(), ContextDecl::new("swa", Kind::Append, 6, false)];
+    let mut m = Contexts::new(2, 24, 4, 2, decls, 1);
+    let r = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(admit_request(&mut m, r).0, 0);
+
+    // Prefill through 4 (n: 0 -> 4 < w=6): publishes blocks 0, 1; nothing slides out.
+    let t1 = pick(&mut m, r, 4);
+    place(&mut m, r, t1);
+    forward(&mut m, r, Vec::new());
+    let l1 = commit(&mut m, r, Vec::new());
+    assert!(l1.released.is_empty());
+    m.check().unwrap();
+
+    // Advance 4 -> 7 (n: 4 -> 7 >= w=6, kept - w = 1 < b=2): still no block slid out yet.
+    let t2 = pick(&mut m, r, 3);
+    place(&mut m, r, t2);
+    forward(&mut m, r, vec![8]);
+    let l2 = commit(&mut m, r, Vec::new());
+    assert!(l2.released.is_empty());
+    m.check().unwrap();
+
+    // Decode 7 -> 8 (kept - w = 2 == b): block 0 of sliding context 1 slides out and is released,
+    // while middle blocks 1..3 remain mapped untouched.
+    let t3 = pick(&mut m, r, 1);
+    place(&mut m, r, t3);
+    forward(&mut m, r, vec![9]);
+    let l3 = commit(&mut m, r, Vec::new());
+    assert!(l3.released.contains(&(1, 0)));
+    assert!(matches!(m.requests()[r].tab[1][0], Cell::Empty));
+    assert!(matches!(m.requests()[r].tab[1][1], Cell::Shared(_)));
+    assert!(matches!(m.requests()[r].tab[1][2], Cell::Shared(_)));
+    assert!(matches!(m.requests()[r].tab[1][3], Cell::Shared(_)));
+    m.check().unwrap();
+
+    // Decode 8 -> 10 (kept - w = 4 == 2*b): block 1 slides out; blocks 2..4 remain mapped.
+    let t4 = pick(&mut m, r, 2);
+    place(&mut m, r, t4);
+    forward(&mut m, r, vec![10, 11]);
+    let l4 = commit(&mut m, r, Vec::new());
+    assert!(l4.released.contains(&(1, 1)));
+    assert!(matches!(m.requests()[r].tab[1][1], Cell::Empty));
+    assert!(matches!(m.requests()[r].tab[1][2], Cell::Shared(_)));
+    assert!(matches!(m.requests()[r].tab[1][3], Cell::Shared(_)));
+    assert!(matches!(m.requests()[r].tab[1][4], Cell::Shared(_)));
+    m.check().unwrap();
+}
