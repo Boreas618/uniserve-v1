@@ -5,7 +5,7 @@
 //!
 //! - Only `http` and `https` are requested, a redirect never goes from `https` to `http`, and a
 //!   fetch follows at most `max_redirects` redirects.
-//! - Unless `allow_private` is set, every destination address is public ([`is_public`]). A
+//! - Unless `allow_private` is set, every destination address is public. A
 //!   literal address in a URL is checked before it is requested; a host name is checked inside
 //!   the client's resolver, and the client connects only to the addresses that resolver returned,
 //!   so a host cannot pass the check with one DNS answer and connect with another. A host with
@@ -20,15 +20,49 @@
 //! A refusal names the URL's own terms (its scheme, a status, a limit) and never a redirect's
 //! target or an address, which may belong to a network the client cannot otherwise observe.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use reqwest::header::{ACCEPT, LOCATION};
 use reqwest::{StatusCode, Url};
 use service::download::MediaFetch;
+
+/// Upper bound on distinct `(allow_private, connect_timeout)` clients kept cached so arbitrary
+/// per-request timeouts cannot grow the cache without bound.
+const MAX_CACHED_CLIENTS: usize = 16;
+
+static MEDIA_CLIENTS: LazyLock<Mutex<HashMap<(bool, Duration), reqwest::Client>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn media_client(allow_private: bool, connect_timeout: Duration) -> Result<reqwest::Client, String> {
+    let key = (allow_private, connect_timeout);
+    if let Ok(guard) = MEDIA_CLIENTS.lock()
+        && let Some(client) = guard.get(&key)
+    {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        // Redirects are followed here, so that each hop is checked before it is requested.
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(Resolver { allow_private }))
+        .connect_timeout(connect_timeout)
+        .user_agent(concat!("hlse-download/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| format!("the HTTP client could not start: {error}"))?;
+    if let Ok(mut guard) = MEDIA_CLIENTS.lock() {
+        if guard.len() >= MAX_CACHED_CLIENTS {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
 
 /// A fetched medium: the sealed memory file that holds it and its length.
 #[derive(Debug)]
@@ -46,17 +80,7 @@ pub async fn fetch(fetch: &MediaFetch) -> Result<Fetched, String> {
     let url = Url::parse(&fetch.url).map_err(|error| format!("the URL does not parse: {error}"))?;
     check_destination(&url, fetch.allow_private, false)?;
 
-    let client = reqwest::Client::builder()
-        // Redirects are followed here, so that each hop is checked before it is requested.
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(Arc::new(Resolver {
-            allow_private: fetch.allow_private,
-        }))
-        .connect_timeout(fetch.connect_timeout)
-        .user_agent(concat!("hlse/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| format!("the HTTP client could not start: {error}"))?;
+    let client = media_client(fetch.allow_private, fetch.connect_timeout)?;
 
     tokio::time::timeout(fetch.timeout, download(&client, url, fetch))
         .await
@@ -128,7 +152,7 @@ async fn download(
             .await
             .map_err(|error| transport_error(&error, redirected))?
         {
-            bytes += chunk.len() as u64;
+            bytes = bytes.saturating_add(chunk.len() as u64);
             if bytes > fetch.max_bytes {
                 return Err(too_large());
             }
@@ -251,7 +275,7 @@ impl reqwest::dns::Resolve for Resolver {
 /// leaves out unique-local (`fd00:ec2::254`), link-local and the deprecated forms. IPv6 forms that
 /// carry an IPv4 destination (IPv4-mapped, IPv4-translated, the well-known NAT64 prefix and
 /// 6to4) are judged by that IPv4 address, which a connection to them reaches.
-pub fn is_public(address: IpAddr) -> bool {
+pub(crate) fn is_public(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_v4(address),
         IpAddr::V6(address) => match embedded_v4(address) {

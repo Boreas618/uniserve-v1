@@ -5,56 +5,59 @@
 //! While a request is resolved the service sends [`Response::Resolving`] every [`HEARTBEAT`], so
 //! its supervisor bounds its wait by the helper's silence rather than by the transfer. The
 //! helper's own requests to the Hub are bounded by the timeouts of
-//! [`HubSettings`](crate::HubSettings), which it reads from its environment.
+//! [`HubSettings`], which it reads from its environment.
 
 use std::future::Future;
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use service::Connection;
 use service::download::{Checkpoint, HEARTBEAT, Lookup, Request, Response};
+use tokio::net::unix::pipe::Receiver as PipeReceiver;
 
-use crate::error::Result;
-use crate::hub::{HubAsset, HubSettings};
-use crate::source::{CheckpointResolver, HubSource, LocalSource, ResolvedCheckpoint};
+use crate::error::{Error, Result};
+use crate::hub::{Hub, HubAsset, HubSettings};
 
-/// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `hlse-download`,
-/// and pinned requests against its Hugging Face Hub source.
+/// Dispatcher executing [`Request`]s inside `hlse-download` against local directories and a
+/// cached [`Hub`] client.
 #[derive(Default)]
 pub struct Service {
-    resolver: CheckpointResolver,
-    /// The Hub a pinned request resolves through when it names no settings of its own.
-    hub: HubSource,
+    settings: Option<HubSettings>,
+    hub: Mutex<Option<Arc<Hub>>>,
 }
 
 impl Service {
-    /// Creates a service with the default checkpoint sources (`local` and `hf`), reading the Hub's
-    /// settings from the environment.
+    /// Creates a service resolving local directories and Hugging Face Hub checkpoints using
+    /// `HF_*` environment settings.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a service backed by a custom [`CheckpointResolver`], whose pinned requests read the
-    /// Hub's settings from the environment.
-    pub fn with_resolver(resolver: CheckpointResolver) -> Self {
+    /// Creates a service bound to explicit [`HubSettings`].
+    pub fn with_hub(settings: HubSettings) -> Self {
         Self {
-            resolver,
-            hub: HubSource::from_env(),
+            settings: Some(settings),
+            hub: Mutex::new(None),
         }
     }
 
-    /// Creates a service whose checkpoint sources are a local directory and the Hub of
-    /// `settings`, which its pinned requests resolve through too.
-    pub fn with_hub(settings: HubSettings) -> Self {
-        let resolver = CheckpointResolver::new(vec![
-            Box::new(LocalSource),
-            Box::new(HubSource::with_settings(settings.clone())),
-        ]);
-        Self {
-            resolver,
-            hub: HubSource::with_settings(settings),
+    /// Returns the cached [`Hub`] client, constructing it once on first use so connection pools
+    /// and TLS sessions are reused across requests.
+    fn hub(&self) -> Result<Arc<Hub>> {
+        let mut slot = self.hub.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(hub) = slot.as_ref() {
+            return Ok(Arc::clone(hub));
         }
+        let hub = match &self.settings {
+            Some(settings) => Hub::new(settings.clone())?,
+            None => Hub::from_env()?,
+        };
+        let hub = Arc::new(hub);
+        *slot = Some(Arc::clone(&hub));
+        Ok(hub)
     }
 
     /// Dispatches one typed request.
@@ -84,28 +87,86 @@ impl Service {
         };
 
         let resolved = match lookup {
-            Lookup::Cached => self.resolver.resolve_cached(&locator)?,
-            Lookup::Fetched => Some(self.resolver.resolve(&locator, files.as_deref()).await?),
-            // A pinned release is resolved through the Hub alone, never as a local path or
-            // through another source.
+            Lookup::Cached => self.resolve_cached(&locator)?,
+            Lookup::Fetched => Some(self.resolve_fetched(&locator, files.as_deref()).await?),
+            // A pinned release is resolved through the Hub alone, never as a local path.
             Lookup::Pinned => {
                 let asset = HubAsset::parse_pin(&locator)?;
-                Some(self.hub.fetch(&asset, files.as_deref()).await?)
+                let hub = self.hub()?;
+                let snapshot = hub.snapshot(&asset, files.as_deref()).await?;
+                Some(Checkpoint {
+                    directory: snapshot.directory().to_path_buf(),
+                    files: snapshot.files().to_vec(),
+                    locked: Some(asset.locked(snapshot.commit())),
+                })
             }
         };
 
         Ok(match resolved {
-            Some(ResolvedCheckpoint {
-                directory,
-                files,
-                locked,
-            }) => Response::Checkpoint(Checkpoint {
-                directory,
-                files,
-                locked,
-            }),
+            Some(checkpoint) => Response::Checkpoint(checkpoint),
             None => Response::NotFound,
         })
+    }
+
+    fn resolve_cached(&self, locator: &str) -> Result<Option<Checkpoint>> {
+        if let Some(path) = local_path(locator) {
+            return Ok(path.is_dir().then(|| Checkpoint {
+                directory: path.to_path_buf(),
+                files: Vec::new(),
+                locked: None,
+            }));
+        }
+        if is_hub_locator(locator) {
+            let asset = HubAsset::parse_locator(locator)?;
+            let hub = self.hub()?;
+            return Ok(hub.try_cached_snapshot(&asset)?.map(|snapshot| Checkpoint {
+                directory: snapshot.directory().to_path_buf(),
+                files: snapshot.files().to_vec(),
+                locked: Some(asset.locked(snapshot.commit())),
+            }));
+        }
+        if let Some(scheme) = uri_scheme(locator) {
+            return Err(Error::UnsupportedSource {
+                scheme: scheme.to_owned(),
+                locator: locator.to_owned(),
+            });
+        }
+        Ok(None)
+    }
+
+    async fn resolve_fetched(&self, locator: &str, files: Option<&[String]>) -> Result<Checkpoint> {
+        if let Some(path) = local_path(locator) {
+            if !path.is_dir() {
+                return Err(Error::invalid(format!(
+                    "checkpoint directory {} does not exist",
+                    path.display()
+                )));
+            }
+            return Ok(Checkpoint {
+                directory: path.to_path_buf(),
+                files: Vec::new(),
+                locked: None,
+            });
+        }
+        if is_hub_locator(locator) {
+            let asset = HubAsset::parse_locator(locator)?;
+            let hub = self.hub()?;
+            let snapshot = hub.snapshot(&asset, files).await?;
+            return Ok(Checkpoint {
+                directory: snapshot.directory().to_path_buf(),
+                files: snapshot.files().to_vec(),
+                locked: Some(asset.locked(snapshot.commit())),
+            });
+        }
+        if let Some(scheme) = uri_scheme(locator) {
+            return Err(Error::UnsupportedSource {
+                scheme: scheme.to_owned(),
+                locator: locator.to_owned(),
+            });
+        }
+        Err(Error::invalid(format!(
+            "checkpoint locator `{locator}` matched no supported source"
+        )))
     }
 
     /// Serves requests on `connection` until the peer closes it or `stop` fires.
@@ -128,8 +189,14 @@ impl Service {
             };
             match request {
                 Request::FetchMedia(fetch) => {
-                    let fetched = runtime
-                        .block_on(heartbeating(crate::media::fetch(&fetch), &mut connection))?;
+                    let Some(fetched) = runtime.block_on(heartbeating(
+                        crate::media::fetch(&fetch),
+                        &mut connection,
+                        stop,
+                    ))?
+                    else {
+                        return Ok(());
+                    };
                     match fetched {
                         Ok(fetched) => {
                             let response = Response::Media {
@@ -142,8 +209,14 @@ impl Service {
                     }
                 }
                 request => {
-                    let response =
-                        runtime.block_on(heartbeating(self.dispatch(request), &mut connection))?;
+                    let Some(response) = runtime.block_on(heartbeating(
+                        self.dispatch(request),
+                        &mut connection,
+                        stop,
+                    ))?
+                    else {
+                        return Ok(());
+                    };
                     connection.deliver(&response)?;
                 }
             }
@@ -151,19 +224,73 @@ impl Service {
     }
 }
 
+/// Extracts a local filesystem path when `locator` explicitly names one (`file://`, absolute or
+/// dot-relative path, or an existing local directory).
+fn local_path(locator: &str) -> Option<&Path> {
+    if let Some(rest) = locator.strip_prefix("file://") {
+        return Some(Path::new(rest));
+    }
+    let path = Path::new(locator);
+    if path.is_dir()
+        || locator.starts_with('/')
+        || locator.starts_with("./")
+        || locator.starts_with("../")
+        || locator == "."
+        || locator == ".."
+    {
+        return Some(path);
+    }
+    None
+}
+
+/// Whether `locator` is a valid Hugging Face Hub locator (`hf://...` or bare `<owner>/<name>`).
+fn is_hub_locator(locator: &str) -> bool {
+    if let Some(rest) = locator.strip_prefix("hf://") {
+        return HubAsset::parse(rest).is_ok();
+    }
+    if uri_scheme(locator).is_some() {
+        return false;
+    }
+    !Path::new(locator).is_dir() && HubAsset::parse(locator).is_ok()
+}
+
+/// Returns the URI scheme before `"://"` when `locator` is a valid URI.
+fn uri_scheme(locator: &str) -> Option<&str> {
+    let (scheme, _) = locator.split_once("://")?;
+    let valid = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    valid.then_some(scheme)
+}
+
 /// Runs `work`, reporting [`Response::Resolving`] on `connection` every [`HEARTBEAT`] until its
-/// answer is ready.
+/// answer is ready, or returning `Ok(None)` immediately when `stop` becomes readable.
 async fn heartbeating<T>(
     work: impl Future<Output = T>,
     connection: &mut Connection,
-) -> io::Result<T> {
+    stop: Option<BorrowedFd<'_>>,
+) -> io::Result<Option<T>> {
     tokio::pin!(work);
+    let stop_pipe = match stop {
+        Some(fd) => Some(PipeReceiver::from_owned_fd(fd.try_clone_to_owned()?)?),
+        None => None,
+    };
     let start = tokio::time::Instant::now() + HEARTBEAT;
     let mut heartbeat = tokio::time::interval_at(start, HEARTBEAT);
     loop {
         tokio::select! {
-            answer = &mut work => return Ok(answer),
+            answer = &mut work => return Ok(Some(answer)),
             _ = heartbeat.tick() => connection.deliver(&Response::Resolving)?,
+            ready = async {
+                match &stop_pipe {
+                    Some(pipe) => pipe.readable().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                ready?;
+                return Ok(None);
+            }
         }
     }
 }
@@ -189,6 +316,7 @@ fn recv_request(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
 
@@ -336,69 +464,33 @@ mod tests {
         );
     }
 
-    /// A source that takes `delay` to resolve any locator to `directory`.
-    struct Slow {
-        delay: Duration,
-        directory: PathBuf,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::CheckpointSource for Slow {
-        fn name(&self) -> &'static str {
-            "slow"
-        }
-
-        fn matches(&self, _locator: &str) -> bool {
-            true
-        }
-
-        fn resolve_cached(&self, _locator: &str) -> Result<Option<ResolvedCheckpoint>> {
-            Ok(None)
-        }
-
-        async fn resolve(
-            &self,
-            _locator: &str,
-            _files: Option<&[String]>,
-        ) -> Result<ResolvedCheckpoint> {
-            tokio::time::sleep(self.delay).await;
-            Ok(ResolvedCheckpoint {
-                directory: self.directory.clone(),
-                files: Vec::new(),
-                locked: None,
-            })
-        }
-    }
-
-    /// While a resolution runs, the child reports every heartbeat that it is resolving, and then
-    /// answers.
+    /// While a resolution runs, `heartbeating` reports `Response::Resolving` every heartbeat and
+    /// then delivers the answer; when `stop` fires mid-operation, it cancels promptly.
     #[test]
-    fn a_long_resolution_reports_it_is_resolving_until_it_answers() {
+    fn heartbeating_reports_progress_and_cancels_on_stop_fd() {
         let (client_sock, server_sock) = UnixStream::pair().unwrap();
-        let server_conn = Connection::new(server_sock).unwrap();
+        let mut server_conn = Connection::new(server_sock).unwrap();
         let mut client_conn = Connection::new(client_sock).unwrap();
-        let directory = PathBuf::from("/resolved");
-        let resolver = CheckpointResolver::new(vec![Box::new(Slow {
-            delay: HEARTBEAT * 5 / 2,
-            directory: directory.clone(),
-        })]);
+
         let server_thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            Service::with_resolver(resolver)
-                .serve(server_conn, None, &runtime)
+            let answer = runtime
+                .block_on(heartbeating(
+                    async {
+                        tokio::time::sleep(HEARTBEAT * 5 / 2).await;
+                        Response::Pong
+                    },
+                    &mut server_conn,
+                    None,
+                ))
+                .unwrap()
                 .unwrap();
+            server_conn.deliver(&answer).unwrap();
         });
 
-        client_conn
-            .deliver(&Request::ResolveCheckpoint {
-                locator: "org/model".to_owned(),
-                files: None,
-                lookup: Lookup::Fetched,
-            })
-            .unwrap();
         let mut reports = 0;
         let answer = loop {
             match client_conn.recv_next::<Response>().unwrap() {
@@ -406,18 +498,32 @@ mod tests {
                 other => break other,
             }
         };
-        assert_eq!(
-            answer,
-            Response::Checkpoint(Checkpoint {
-                directory,
-                files: Vec::new(),
-                locked: None,
-            })
-        );
+        assert_eq!(answer, Response::Pong);
         assert_eq!(reports, 2, "one report per heartbeat while it resolved");
-
-        client_conn.shutdown();
         server_thread.join().unwrap();
+
+        // Stop descriptor immediately cancels an in-flight future.
+        let (stop_read, mut stop_write) = std::io::pipe().unwrap();
+        let (_c2, s2) = UnixStream::pair().unwrap();
+        let mut s2_conn = Connection::new(s2).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = stop_write.write_all(b"x");
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let stopped = runtime
+            .block_on(heartbeating(
+                std::future::pending::<()>(),
+                &mut s2_conn,
+                Some(stop_read.as_fd()),
+            ))
+            .unwrap();
+        assert!(stopped.is_none(), "stop fd should cancel in-flight work");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
