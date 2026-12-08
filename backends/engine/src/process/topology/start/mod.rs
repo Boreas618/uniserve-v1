@@ -637,7 +637,15 @@ impl Engine {
         }
         // The weight binding holds the owners of every rank's device storage; a peer's
         // operations thread held it until its link closed.
-        let released = Arc::into_inner(binding).is_some() && streams_released;
+        let binding_refs = Arc::strong_count(&binding);
+        let binding_released = Arc::into_inner(binding).is_some();
+        let released = binding_released && streams_released;
+        // Under `EngineHost`, flush deferred CUDA unmaps (`WeightStore`, `KvStorage`, `GraphPool`)
+        // synchronously before returning `Stopped` so retired GPU pages and Storage Server
+        // reservations leave the device deterministically before the next epoch starts.
+        if devices && hosted {
+            let _ = platform::reclaim::flush();
+        }
 
         result = result.and(session().context("ending the session with the buffer pool"));
         drop((head, peer_hosts));
@@ -648,10 +656,13 @@ impl Engine {
             // which is its last step, and no other thread of it issues on one.
             let reset = unsafe { platform::PrimaryContext::reset_all() };
             result = result.and(reset.map(drop).context("resetting the devices' contexts"));
-        } else if devices && !hosted {
+        } else if devices && !released {
             tracing::warn!(
-                "the weight binding or a stream is still held after the engine closed: the \
-                 devices' contexts are left to the process's exit"
+                hosted,
+                binding_released,
+                binding_refs,
+                streams_released,
+                "the weight binding or a stream is still held after the engine closed"
             );
         }
 

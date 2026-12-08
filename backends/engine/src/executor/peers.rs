@@ -578,6 +578,9 @@ impl Remote {
         {
             tracing::warn!(rank = self.rank, "a peer link's thread panicked");
         }
+        // Drop any attached reclaim callback once the link thread has exited so captures held by
+        // the callback are released deterministically on close.
+        *lock(&self.reclaim) = ReclaimSink::Pending(Vec::new());
     }
 }
 

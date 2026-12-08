@@ -261,18 +261,25 @@ impl MainProcess {
                 }
             }
             // Subscribe to unsolicited `Event::Reclaim` / `Event::LiftReclaim` signals relayed
-            // from each peer host's local Storage Server over its peer link.
+            // from each peer host's local Storage Server over its peer link. Hold a `Weak`
+            // reference to `engine.binding` because `WeightBinding` owns `Arc<Remote>` — a strong
+            // `Arc` here would form a permanent `WeightBinding <-> Remote` reference cycle and
+            // leak every retired multi-host epoch's GPU storage inside a shared `EngineHost`.
             for remote in &engine.remotes {
                 let control = self.jobs.control();
-                let binding = Arc::clone(&engine.binding);
+                let binding = Arc::downgrade(&engine.binding);
                 let remote_rank = remote.rank();
                 remote.on_reclaim(move |signal| match signal {
                     crate::executor::messages::PeerReclaim::Reclaim { gpu, bytes } => {
-                        binding.record_peer_gpu(remote_rank, gpu);
+                        if let Some(binding) = binding.upgrade() {
+                            binding.record_peer_gpu(remote_rank, gpu);
+                        }
                         let _ = control.post(move |proc| proc.on_reclaim(gpu, bytes));
                     }
                     crate::executor::messages::PeerReclaim::LiftReclaim { gpu } => {
-                        binding.record_peer_gpu(remote_rank, gpu);
+                        if let Some(binding) = binding.upgrade() {
+                            binding.record_peer_gpu(remote_rank, gpu);
+                        }
                         let _ = control.post(move |proc| proc.on_lift_reclaim(gpu));
                     }
                 });
