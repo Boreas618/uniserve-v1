@@ -43,7 +43,6 @@ pub(super) proof fn lemma_map_at_absent(
 /// The catalogue is unchanged while the commit walks from `(c, k)` to `(c1, k1)` cells that
 /// add no key it lacks.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(40)]
 pub(super) proof fn lemma_map_at_advance(
     pre: Contexts,
     p: Request,
@@ -68,6 +67,14 @@ pub(super) proof fn lemma_map_at_advance(
     ensures
         commit_map_at(pre, p, snaps, map, c1, k1),
 {
+    // Only the catalogue's shape matters here: the cells' freshness, digests and entries stay
+    // opaque atoms, so the solver does not unfold the request's record behind them.
+    hide(commit_fresh);
+    hide(commit_new_snap);
+    hide(commit_pub_bytes);
+    hide(commit_snap_bytes);
+    hide(commit_fresh_entry);
+    hide(commit_snap_entry);
     reveal(commit_map_at);
     let g = p.group as int;
     let nc = pre.decls@.len() as int;
@@ -136,7 +143,6 @@ pub(super) proof fn lemma_map_at_advance(
 
 /// Publishing the fresh filled block `(c, k)` under `d` walks it.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(40)]
 pub(super) proof fn lemma_map_at_publish(
     pre: Contexts,
     p: Request,
@@ -158,12 +164,24 @@ pub(super) proof fn lemma_map_at_publish(
     ensures
         commit_map_at(pre, p, snaps, map.insert(d, e), c, k + 1),
 {
+    // Only the catalogue's shape matters here: the cells' freshness, digests and entries stay
+    // opaque atoms, so the solver does not unfold the request's record behind them.
+    hide(commit_fresh);
+    hide(commit_new_snap);
+    hide(commit_pub_bytes);
+    hide(commit_snap_bytes);
+    hide(commit_fresh_entry);
+    hide(commit_snap_entry);
     reveal(commit_map_at);
     let g = p.group as int;
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
     let m2 = map.insert(d, e);
-    assert(!pre.has(g, d));
+
+    // A fresh block's digest is one the group lacks (`commit_fresh`), so `d` is no key it has.
+    assert(!pre.has(g, d)) by {
+        reveal(commit_fresh);
+    };
     assert forall|x: Key| #[trigger] m2.contains_key(x) <==> (
         pre.has(g, x)
         || (exists|c2: int, k2: int|
