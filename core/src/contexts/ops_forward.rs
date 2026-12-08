@@ -12,8 +12,8 @@ use vstd::prelude::*;
 use super::keys::*;
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame, lemma_snap_slot_frame,
-    spec_snaps_kept,
+    lemma_digests_frame, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
+    lemma_snap_slot_frame, spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -1125,6 +1125,19 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Forwarded { request });

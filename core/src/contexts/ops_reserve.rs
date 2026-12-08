@@ -2100,6 +2100,7 @@ fn trim_request(
     ensures
         spec_trim(s, *old(req), *final(req), keep as int),
         final(req).snap_slot@ == old(req).snap_slot@,
+        final(req).digests == old(req).digests,
         forall|x: (usize, usize)| #[trigger] res.0@.contains(x) <==> {
             &&& (x.0 as int) < s.decls@.len()
             &&& (x.1 as int) < ni
@@ -2420,6 +2421,19 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Picked { request, base: upper, top, reserve });
@@ -2525,6 +2539,19 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Placed { request, through });
@@ -2660,6 +2687,19 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Withdrawn { request, steps: count - keep, released, dropped });
@@ -2811,6 +2851,19 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Withdrawn { request, steps: 1, released, dropped });

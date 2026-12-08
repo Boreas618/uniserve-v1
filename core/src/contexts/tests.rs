@@ -2126,3 +2126,55 @@ fn sliding_window_commit_two_interval_walk_tracks_window_edges_across_steps() {
     assert!(matches!(m.requests()[r].tab[1][4], Cell::Shared(_)));
     m.check().unwrap();
 }
+
+#[test]
+fn tier_hits_reuses_chained_digests_truncates_unbounded_miss_and_clears_digests_on_admit_or_replace() {
+    let decls = vec![kv(), recurrent()];
+    let mut m = Contexts::new(2, 16, 4, 2, decls.clone(), 1);
+    let prompt = vec![10, 11, 12, 13, 14];
+
+    // Publish blocks 0, 1 of KV and snapshot at depth 4 of recurrent, then demote all to tier.
+    let r0 = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, r0).0, 0);
+    let top = pick(&mut m, r0, 4);
+    place(&mut m, r0, top);
+    forward(&mut m, r0, Vec::new());
+    let landed = commit(&mut m, r0, vec![1]);
+    let mut ids = Vec::new();
+    for (i, (_, _, key)) in landed.published.into_iter().enumerate() {
+        let block = 10 + i;
+        let _ = take(&mut m, Input::Learned { group: 0, block, key });
+        ids.push(block);
+    }
+    let _ = take(&mut m, Input::Discard { request: r0 });
+    for block in ids {
+        let _ = take(&mut m, Input::Demote { block });
+    }
+
+    // Waiting request with precomputed Chained: tier_hits borrows digests in place and returns all
+    // 3 tier blocks (KV blocks 0, 1 + recurrent snapshot at index 1).
+    let ch = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, m.ver, &decls);
+    let r1 = add_chained(&mut m, prompt.clone(), ch);
+    assert!(m.requests()[r1].digests.is_some());
+    let hits = m.tier_hits(r1);
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().any(|(c, idx, _)| *c == 0 && *idx == 0));
+    assert!(hits.iter().any(|(c, idx, _)| *c == 0 && *idx == 1));
+    assert!(hits.iter().any(|(c, idx, _)| *c == 1 && *idx == 1));
+    // tier_hits did not consume req.digests; admit moves them out leaving None.
+    assert!(m.requests()[r1].digests.is_some());
+    assert_eq!(admit_request(&mut m, r1).0, 0);
+    assert!(m.requests()[r1].digests.is_none());
+
+    // Cold-miss waiting request on unbounded KV stops immediately and returns no tier hits.
+    let cold_prompt = vec![99, 98, 97, 96, 95];
+    let cold_ch = Chained::new(Vec::new(), cold_prompt.clone(), Vec::new(), 2, m.ver, &decls);
+    let r2 = add_chained(&mut m, cold_prompt, cold_ch);
+    assert!(m.tier_hits(r2).is_empty());
+
+    // Replace bumps version and clears stale waiting digests.
+    let _ = take(&mut m, Input::Discard { request: r1 });
+    let _ = take(&mut m, Input::Replace { decls: None });
+    assert!(m.requests()[r2].digests.is_none());
+    m.check().unwrap();
+}
