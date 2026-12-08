@@ -57,7 +57,7 @@ pub(crate) mod columns {
     //!
     //! ## Token ids
     //!
-    //! A model whose layers read token ids (`crate::runner::model::TextModel::token_history`) reads the `w`
+    //! A model whose layers read token ids (`crate::package::PackageModel::token_history`) reads the `w`
     //! ids before each row's first token its history declares (`ops::ForwardBatch::token_history`),
     //! which the request slots keep on the device (`slots`): the forward gathers each row's by its
     //! slot row ([`Column::SlotRows`]), and the step's commit appends the ids of the positions the
@@ -1616,7 +1616,7 @@ pub(crate) mod slots {
     //! | `rotation` | U32 `[slots + 1]` | the page of the slot's recurrent-state ring that holds its state, 0 its live block (`hlse::progress`) |
     //!
     //! The context table is held only where a forward reads it: for a model whose layers read token
-    //! ids (`crate::runner::model::TextModel::token_history`). The distributions table is held only
+    //! ids (`crate::package::PackageModel::token_history`). The distributions table is held only
     //! where a verification reads it, for a deployment whose drafter draws its drafts under a rule that
     //! judges them by their distributions (`hlse::progress::Acceptance::keeps_distributions`), and
     //! a step of more than one next input token a slot. It belongs to the proposals beside it: the
@@ -2380,12 +2380,15 @@ pub(crate) mod slots {
                 ));
             };
             // The whole allocation, ordered on its stream ahead of every later write and forward
-            // that reads it.
+            // that reads it — including any separately allocated ban-mask or future-token tables.
             drop(platform::fill_u8(
                 &device.storage.lease(),
                 0,
                 &device.stream,
             )?);
+            if let Some(bans) = &device.bans {
+                drop(platform::fill_u8(&bans.lease(), 0, &device.stream)?);
+            }
             if let Some(future) = &device.future {
                 drop(platform::fill_u8(
                     &future.storage.lease(),

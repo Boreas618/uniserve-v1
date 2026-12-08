@@ -113,12 +113,13 @@ pub(crate) fn batch_shape(shape: &crate::batch::Shape) -> Option<Shape> {
     })
 }
 
-/// Whether two shapes are one prepared/captured shape, including expert capacity class and the
-/// microbatches a step of it is cut into.
+/// Whether two shapes are one prepared/captured shape, including mode flags, expert capacity
+/// class, and the microbatches a step of it is cut into.
 pub(crate) fn same(one: &Shape, other: &Shape) -> bool {
     one.function == other.function
         && one.tokens == other.tokens
         && one.requests == other.requests
+        && one.flags == other.flags
         && one.capacity == other.capacity
         && one.microbatches == other.microbatches
 }
@@ -126,7 +127,10 @@ pub(crate) fn same(one: &Shape, other: &Shape) -> bool {
 /// Whether two shapes serve the same batch geometry (ignoring expert capacity class,
 /// microbatches and micros).
 fn same_batch(one: &Shape, other: &Shape) -> bool {
-    one.function == other.function && one.tokens == other.tokens && one.requests == other.requests
+    one.function == other.function
+        && one.tokens == other.tokens
+        && one.requests == other.requests
+        && one.flags == other.flags
 }
 
 /// What the runner's calls to the base wrote: the shapes it captured, those it serves, and its
@@ -637,5 +641,28 @@ mod tests {
         let captured = backend.call(&mut handles, 0, 0, &capture(&prepared).unwrap());
         assert!(captured.is_ok(), "{captured:?}");
         assert_eq!(lock(&state).captured, vec![prepared]);
+    }
+
+    #[test]
+    fn a_capture_of_a_shape_with_different_flags_is_refused() {
+        let prepared = shape(&Bucket::decode(4, true)).unwrap();
+        assert_ne!(prepared.flags, 0);
+        let state = Arc::new(Mutex::new(State {
+            prepared: vec![prepared.clone()],
+            ..State::default()
+        }));
+        let mut backend = RunnerBackend(Arc::clone(&state));
+        let mut handles = Handles::new();
+        let capture = |shape: &Shape| hlse::abi::encode(&(hlse::abi::encode(shape).unwrap(),));
+
+        let unflagged = Shape {
+            flags: 0,
+            ..prepared.clone()
+        };
+        let refused = backend.call(&mut handles, 0, 0, &capture(&unflagged).unwrap());
+        assert!(refused.is_err(), "{refused:?}");
+
+        let captured = backend.call(&mut handles, 0, 0, &capture(&prepared).unwrap());
+        assert!(captured.is_ok(), "{captured:?}");
     }
 }
