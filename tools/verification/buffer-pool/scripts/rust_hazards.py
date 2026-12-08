@@ -44,7 +44,7 @@ sys.path = [str(VERIF_DIR)] + [
     p for p in sys.path if Path(p or ".").resolve() != HERE
 ]
 
-import rust_hazards as shared_hazards  # noqa: E402
+import hazards_lib as shared_hazards  # noqa: E402
 
 BUFFER_POOL_HARNESS_RS = (HERE / "harness.rs").read_text()
 

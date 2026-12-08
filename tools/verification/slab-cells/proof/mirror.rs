@@ -1,4 +1,4 @@
-// The cells of one arena (`Mirror` of `packages/allocators/slab/src/lib.rs`): runs, classes,
+// The cells of one arena (`Mirror` of `packages/allocators/src/slab/mod.rs`): runs, classes,
 // counts and moves in flight. Every operation keeps the invariants S1, S3 and S4 (`wf`);
 // `placeable`, `slot` and `compact` state the room S5, `compact`, `close`, `ended` and `release`
 // the moves S6, and every loop's `decreases` and `compact`'s count of `slot` calls the work S7.

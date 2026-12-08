@@ -84,14 +84,14 @@ MC_Pacing LeakOnSkip InFlightExact
 MC_Pacing EvictBeforeStore NoEvictWhileStoring
 MC_Pacing CarrierStorm CarrierAndWaveBounded
 MC_DrainWave DoubleLend LendAtMostOnce
-MC_DrainWave WaveExceedsBound WaveWidthBound
+MC_DrainWave FallbackEarly DeadlineFallbackSafe
 MC_DrainWave ExpandDuringDrain NoExpandDuringDrain
 "
 driver_witnesses="
 MC_Relief NoCreditHit NoMultiChunkEvict NoYieldPreempt NoAllDone
 MC_DualRelief NoDualPreempt NoParkAndWake NoWithheldDue NoDecodeDone
 MC_Pacing NoMultiWave NoBehindStore NoCoalescedCarrier NoReoffer NoAllStored
-MC_DrainWave NoWave2 NoPeerDecode NoFallback NoUncordon NoAllDrained
+MC_DrainWave NoFullWave NoPeerDecode NoFallback NoUncordon NoAllDrained
 "
 
 for part in $parts; do

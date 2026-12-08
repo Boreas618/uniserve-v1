@@ -1,7 +1,7 @@
 ----------------------------- MODULE MemberExec -----------------------------
 (***************************************************************************)
 (* Multi-node member-daemon in-place `exec`, commit, and rollback          *)
-(* coordination (`backends/daemon/src/supervision/service.rs`,             *)
+(* coordination (`backends/daemon/src/supervision/service/mod.rs`,             *)
 (* `backends/daemon/src/node/{handoff,serve}.rs`).                         *)
 (*                                                                         *)
 (* When a submission names another executable or sysroot on a multi-node   *)

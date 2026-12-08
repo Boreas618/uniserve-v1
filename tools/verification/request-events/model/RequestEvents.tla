@@ -1,7 +1,7 @@
 ---------------------------- MODULE RequestEvents ----------------------------
 (***************************************************************************)
 (* The daemon's cross-engine continuation of one token request             *)
-(* (`backends/daemon/src/leader/migration.rs`, `RequestEvents`), with the  *)
+(* (`backends/daemon/src/leader/wal.rs`, `RequestEvents`), with the  *)
 (* engines that serve it, the engine connection's `EventStream`, the       *)
 (* response that consumes it (`node/choices.rs`, `node/responses.rs`) and  *)
 (* the daemon's exec, which hands the stream and the request's record to   *)

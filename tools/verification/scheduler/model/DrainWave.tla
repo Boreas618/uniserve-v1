@@ -1,26 +1,25 @@
 ----------------------------- MODULE DrainWave ------------------------------
-(* Native rolling-wave lending drain in `core/src/serving/{mod,ops,          *)
-(* ops/drain,ops/end}.rs`.                                                   *)
+(* Single-wave full-concurrency lending drain in `core/src/serving/{mod,     *)
+(* ops,ops/drain,ops/end}.rs`.                                               *)
 (*                                                                           *)
-(* When `Input::Drain { deadline: Some(dl), lend: TRUE, fallback: Some(fb) }`*)
-(* arrives and `now >= dl` (before `fb`), `Serving::lend_due` paces lending  *)
-(* in bounded waves via `wave_active` and `wave_done`:                       *)
-(*   - Wave 1 (seed): `wave_done = 0 => |wave_active| <= 1`                  *)
-(*   - Waves 2+:      `wave_done >= 1 => |wave_active| <= 2`                 *)
-(* All remaining running requests continue decoding (`StepDecode`) with zero *)
-(* pause. Each `Input::LendReturned { request }` frees its slot, increments  *)
-(* `wave_done`, and lets the next wave advance. When `now >= fb`,            *)
-(* `FallbackDrain` lends every remaining running request at once so drain    *)
-(* completion is guaranteed even if a successor stalls (`DrainFinality`).    *)
-(* Arena expansion (`allows_arena_expansion()`) is strictly forbidden while  *)
-(* `cordoned = TRUE` (`NoExpandDuringDrain`), and `Input::Uncordon` clears   *)
-(* all drain/wave state and restores every held request (`UncordonRestores`).*)
+(* When `Input::Drain { deadline: Some(dl), lend: TRUE, fallback: Some(fb),  *)
+(* wave_limit: Some(usize::MAX) }` arrives and `now >= dl` (before `fb`),    *)
+(* `Serving::lend_due` lends every eligible running request concurrently in  *)
+(* one wave (`WaveLimit == Cardinality(Reqs)`). Any request not yet lent     *)
+(* continues decoding (`StepDecode`) with zero pause. Each                   *)
+(* `Input::LendReturned { request }` frees its slot and increments           *)
+(* `wave_done`. When `now >= fb`, `FallbackDrain` lends every remaining      *)
+(* running request at once so drain completion is guaranteed even if a       *)
+(* successor stalls (`DrainFinality`). Arena expansion                       *)
+(* (`allows_arena_expansion()`) is strictly forbidden while `cordoned = TRUE`*)
+(* (`NoExpandDuringDrain`), and `Input::Uncordon` clears all drain/wave      *)
+(* state and restores every held request (`UncordonRestores`).               *)
 (*                                                                           *)
 (* Hazards switched on by name in `Hazards`:                                 *)
 (*   - `DoubleLend`: `LendWave` omits the `st[r] = "run" /\ r \notin         *)
 (*     waveActive` guard, permitting the same request to be lent twice.      *)
-(*   - `WaveExceedsBound`: `LendWave` omits `Cardinality(waveActive) <       *)
-(*     WaveLimit`, letting waves exceed W=1 (seed) / W=2 (steady).           *)
+(*   - `FallbackEarly`: `FallbackDrain` omits `now >= fallback`, firing      *)
+(*     hard fallback before its deadline (`DeadlineFallbackSafe`).           *)
 (*   - `ExpandDuringDrain`: `TryExpand` omits `~cordoned`.                   *)
 (*   - `NoDeadlineFallback`: `FallbackDrain` is disabled when `now >= fb`,   *)
 (*     breaking `DrainFinality` if wave returns stop arriving.               *)
@@ -47,14 +46,14 @@ VARIABLES
     expandedWhileCordoned, \* history flag: expansion occurred while cordoned
     fallbackTriggered,     \* history flag: hard fallback fired in current drain
     uncordoned,            \* witness: at least one Uncordon occurred
-    wave2Reached,          \* witness: Wave 2+ reached concurrency 2
+    fullWaveReached,       \* witness: single wave lent all requests with waveDone = 0
     peerDecoded            \* witness: a peer decoded while a wave lend stood
 
 vars == <<cordoned, lend, deadline, fallback, now, st, waveActive, waveDone,
           lentInDrain, expandedWhileCordoned, fallbackTriggered,
-          uncordoned, wave2Reached, peerDecoded>>
+          uncordoned, fullWaveReached, peerDecoded>>
 
-WaveLimit == IF waveDone = 0 THEN 1 ELSE 2
+WaveLimit == Cardinality(Reqs)
 
 AllDrained == \A r \in Reqs : st[r] \in {"lent", "ended"}
 
@@ -71,11 +70,10 @@ Init ==
     /\ expandedWhileCordoned = FALSE
     /\ fallbackTriggered = FALSE
     /\ uncordoned = FALSE
-    /\ wave2Reached = FALSE
+    /\ fullWaveReached = FALSE
     /\ peerDecoded = FALSE
 
-\* `Input::Drain { deadline: Some(dl), lend: TRUE, fallback: Some(fb) }`
-\* Preserves `waveActive` / `waveDone` across repeated rolling-wave drains.
+\* `Input::Drain { deadline: Some(dl), lend: TRUE, fallback: Some(fb), wave_limit: Some(usize::MAX) }`
 StartDrain(dl, fb) ==
     /\ ~cordoned
     /\ dl \in now..MaxTime
@@ -90,7 +88,7 @@ StartDrain(dl, fb) ==
     /\ lentInDrain' = [r \in Reqs |-> 0]
     /\ fallbackTriggered' = FALSE
     /\ UNCHANGED <<now, st, expandedWhileCordoned,
-                   uncordoned, wave2Reached, peerDecoded>>
+                   uncordoned, fullWaveReached, peerDecoded>>
 
 \* A running peer continues decoding uninterrupted while other requests are
 \* lent in-flight.
@@ -100,10 +98,10 @@ StepDecode(r) ==
     /\ peerDecoded' = (peerDecoded \/ (waveActive # {}))
     /\ UNCHANGED <<cordoned, lend, deadline, fallback, now, st, waveActive,
                    waveDone, lentInDrain, expandedWhileCordoned,
-                   fallbackTriggered, uncordoned, wave2Reached>>
+                   fallbackTriggered, uncordoned, fullWaveReached>>
 
-\* `Serving::advance_wave` lends one eligible running request within the
-\* bounded rolling-wave width (`W = 1` for Wave 1, `W = 2` for Waves 2+).
+\* `Serving::advance_wave` lends eligible running requests concurrently in a
+\* single wave (`WaveLimit == Cardinality(Reqs)`).
 LendWave(r) ==
     /\ cordoned
     /\ lend
@@ -115,13 +113,11 @@ LendWave(r) ==
     /\ IF On("DoubleLend")
        THEN st[r] \in {"run", "held"}
        ELSE st[r] = "run" /\ r \notin waveActive
-    /\ IF On("WaveExceedsBound")
-       THEN TRUE
-       ELSE Cardinality(waveActive) < WaveLimit
+    /\ Cardinality(waveActive) < WaveLimit
     /\ st' = [st EXCEPT ![r] = "held"]
     /\ waveActive' = waveActive \cup {r}
     /\ lentInDrain' = [lentInDrain EXCEPT ![r] = @ + 1]
-    /\ wave2Reached' = (wave2Reached \/ (waveDone >= 1 /\ Cardinality(waveActive \cup {r}) = 2))
+    /\ fullWaveReached' = (fullWaveReached \/ (waveDone = 0 /\ (waveActive \cup {r}) = Reqs))
     /\ UNCHANGED <<cordoned, lend, deadline, fallback, now, waveDone,
                    expandedWhileCordoned, fallbackTriggered,
                    uncordoned, peerDecoded>>
@@ -138,7 +134,7 @@ LendReturned(r) ==
     /\ waveDone' = IF r \in waveActive THEN waveDone + 1 ELSE waveDone
     /\ UNCHANGED <<cordoned, lend, deadline, fallback, now, lentInDrain,
                    expandedWhileCordoned, fallbackTriggered,
-                   uncordoned, wave2Reached, peerDecoded>>
+                   uncordoned, fullWaveReached, peerDecoded>>
 
 \* A request finishes naturally or cancels (`Serving::end`), removing itself
 \* from `waveActive` without incrementing `waveDone`.
@@ -149,7 +145,7 @@ EndRequest(r) ==
     /\ waveActive' = waveActive \ {r}
     /\ UNCHANGED <<cordoned, lend, deadline, fallback, now, waveDone,
                    lentInDrain, expandedWhileCordoned, fallbackTriggered,
-                   uncordoned, wave2Reached, peerDecoded>>
+                   uncordoned, fullWaveReached, peerDecoded>>
 
 \* Hard fallback deadline (`now >= fallback`): lend every remaining running
 \* request at once and clear `waveActive`.
@@ -160,13 +156,13 @@ FallbackDrain ==
     /\ deadline # NONE
     /\ now >= deadline
     /\ fallback # NONE
-    /\ now >= fallback
+    /\ IF On("FallbackEarly") THEN TRUE ELSE now >= fallback
     /\ \E r \in Reqs : st[r] = "run"
     /\ st' = [r \in Reqs |-> IF st[r] = "run" THEN "held" ELSE st[r]]
     /\ lentInDrain' = [r \in Reqs |-> IF st[r] = "run" THEN lentInDrain[r] + 1 ELSE lentInDrain[r]]
     /\ fallbackTriggered' = TRUE
     /\ UNCHANGED <<cordoned, lend, deadline, fallback, now, waveActive, waveDone,
-                   expandedWhileCordoned, uncordoned, wave2Reached, peerDecoded>>
+                   expandedWhileCordoned, uncordoned, fullWaveReached, peerDecoded>>
 
 \* Discrete clock advance.
 Tick ==
@@ -174,7 +170,7 @@ Tick ==
     /\ now' = now + 1
     /\ UNCHANGED <<cordoned, lend, deadline, fallback, st, waveActive, waveDone,
                    lentInDrain, expandedWhileCordoned, fallbackTriggered,
-                   uncordoned, wave2Reached, peerDecoded>>
+                   uncordoned, fullWaveReached, peerDecoded>>
 
 \* Arena expansion attempt (`Serving::allows_arena_expansion()`).
 TryExpand ==
@@ -182,7 +178,7 @@ TryExpand ==
     /\ expandedWhileCordoned' = (expandedWhileCordoned \/ cordoned)
     /\ UNCHANGED <<cordoned, lend, deadline, fallback, now, st, waveActive,
                    waveDone, lentInDrain, fallbackTriggered,
-                   uncordoned, wave2Reached, peerDecoded>>
+                   uncordoned, fullWaveReached, peerDecoded>>
 
 \* `Input::Uncordon`: rollback/abort drain, clearing wave state and restoring
 \* held requests back to running.
@@ -198,7 +194,7 @@ Uncordon ==
     /\ fallbackTriggered' = FALSE
     /\ st' = [r \in Reqs |-> IF st[r] = "held" THEN "run" ELSE st[r]]
     /\ uncordoned' = TRUE
-    /\ UNCHANGED <<now, expandedWhileCordoned, wave2Reached, peerDecoded>>
+    /\ UNCHANGED <<now, expandedWhileCordoned, fullWaveReached, peerDecoded>>
 
 Next ==
     \/ \E dl \in 0..MaxTime, fb \in 0..MaxTime : StartDrain(dl, fb)

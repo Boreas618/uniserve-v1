@@ -24,6 +24,9 @@ ROOT = Path(__file__).resolve().parents[2]
 LAYERS = ROOT / "tools" / "ownership" / "layers.sh"
 RULES = ROOT / "tools" / "ownership" / "rules.py"
 VERUS_CORE = ROOT / "tools" / "verification" / "scripts" / "verus_core.sh"
+SLAB_VERIFY = (
+    ROOT / "tools" / "verification" / "slab-cells" / "scripts" / "verify.sh"
+)
 STORAGE_TESTS = (
     ROOT / "tools" / "verification" / "device-storage" / "scripts" / "tests.sh"
 )
@@ -267,3 +270,56 @@ def test_storage_tests_count_a_run_only_with_its_verdict(
     result = _storage_tests(tmp_path, tools)
 
     assert (result.returncode == 0) is passes, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("results", "passes"),
+    [
+        ("verification results:: 177 verified, 0 errors", True),
+        ("verification results:: 0 verified, 0 errors", False),
+        ("verification results:: 176 verified, 1 errors", False),
+    ],
+)
+def test_slab_cells_verify_requires_verified_results_without_errors(
+    tmp_path: Path, results: str, passes: bool
+) -> None:
+    ran = tmp_path / "verus-slab-ran"
+    tools = _tools(tmp_path / "bin", verus=_verus(results, ran))
+
+    result = _run(
+        [str(SLAB_VERIFY)],
+        tools,
+        tmp_path,
+        VERUS=str(tools / "verus"),
+        VERUS_LOGS=str(tmp_path / "logs"),
+    )
+
+    assert ran.exists()
+    assert (result.returncode == 0) is passes, result.stderr
+
+
+def test_active_verification_files_cite_only_existing_repo_paths() -> None:
+    """Every repo source path cited in active (non-log.md) verification docs,
+    specs, and scripts resolves to an existing file in the repository.
+    """  # noqa: D205
+    import re
+
+    pattern = re.compile(
+        r"\b(?:core|backends|packages|cli|tests|tools)/[A-Za-z0-9_./-]+\.(?:rs|py|toml|tla|sh|json|cu)\b"
+    )
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "tools/verification/"], cwd=ROOT, text=True
+    ).splitlines()
+    missing: list[str] = []
+    for rel in tracked:
+        if rel.endswith("log.md"):
+            continue
+        text = (ROOT / rel).read_text(errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for match in pattern.finditer(line):
+                cited = match.group(0)
+                if cited == "core/src/NAME.rs":
+                    continue
+                if not (ROOT / cited).exists():
+                    missing.append(f"{rel}:{lineno}: {cited}")
+    assert not missing, "\n".join(missing)

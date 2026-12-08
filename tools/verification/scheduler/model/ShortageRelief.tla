@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Formal model of concurrent-shortage relief crediting and batched        *)
 (* eviction in the serving scheduler driver                                *)
-(* (`backends/engine/src/scheduler/serving.rs`: `Scheduler::relieve`,      *)
+(* (`backends/engine/src/scheduler/serving/relief.rs`: `Scheduler::relieve`,      *)
 (* `Scheduler::adjust_credited`, `Scheduler::reclaimed`,                   *)
 (* `Scheduler::flush_evicts`, `Scheduler::preempt_yielding`;               *)
 (* `backends/engine/src/scheduler/queue.rs`: `Pair::submit_evicts`).       *)

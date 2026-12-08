@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 VERIF_ROOT = HERE.parents[1]
 sys.path.insert(0, str(VERIF_ROOT))
 
-import rust_hazards as rh  # noqa: E402
+import hazards_lib as rh  # noqa: E402
 
 HARNESS_RS = (HERE / "harness.rs").read_text(encoding="utf-8")
 

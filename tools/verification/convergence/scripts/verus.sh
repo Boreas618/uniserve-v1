@@ -2,19 +2,8 @@
 # Verifies the shipped `Updater` state machine in place (`core/src/updater/`).
 #   verus.sh [extra verus args...]
 set -euo pipefail
-
 source "$(dirname "$0")/../../scripts/env.sh"
-VERUS=$(resolve_verus)
-ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
-LOGS=${VERUS_LOGS:-$ROOT/artifacts/verification/convergence}
-mkdir -p "$LOGS"
-LOG="$LOGS/verus-updater.log"
-
-"$VERUS" \
-    --edition=2024 \
-    --crate-type=lib \
-    --triggers-mode silent \
-    --num-threads "${VERUS_THREADS:-8}" \
+verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/convergence}/verus-updater.log" \
     --verify-module updater::types \
     --verify-module updater::helpers \
     --verify-module updater::sanitizer \
@@ -32,7 +21,4 @@ LOG="$LOGS/verus-updater.log"
     --verify-module updater::transitions::reports \
     --verify-module updater::transitions::retention \
     --verify-module updater::transitions::rollback \
-    "$ROOT/core/src/lib.rs" \
-    "$@" 2>&1 | tee "$LOG"
-
-verus_verified "$LOG"
+    "$@"
