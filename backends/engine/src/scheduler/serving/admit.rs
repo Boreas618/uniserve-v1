@@ -118,8 +118,83 @@ impl Scheduler {
                 |held| cache.contains_key(held),
             );
         }
-        self.cache.insert(id, entry);
+        let _ = self.cache.insert(id, entry);
         self.waiting.push_back(id);
+    }
+
+    /// Anchors any overwritten snapshot at a shared-prefix branch boundary of `chain` (where at
+    /// least one running request on `home` already holds the appended prefix block and holder
+    /// count drops on the next block, or holds through the last full block) so eviction order
+    /// protects catalogue-learned and reloaded shared branch snapshots as well as newly published
+    /// ones.
+    fn anchor_shared_prefix_snapshots(
+        &mut self,
+        home: usize,
+        chain: &hlse_core::contexts::Chained,
+    ) {
+        if self.overwritten.is_empty() {
+            return;
+        }
+        let Some(first_appended) = self.first_appended() else {
+            return;
+        };
+        let Some(app_digests) = chain.block_digests().get(first_appended) else {
+            return;
+        };
+        if app_digests.is_empty() {
+            return;
+        }
+        let overwritten_ctxs: Vec<usize> = self
+            .contexts
+            .iter()
+            .enumerate()
+            .filter_map(|(ctx, class)| self.overwritten.contains(class).then_some(ctx))
+            .collect();
+        if overwritten_ctxs.is_empty() {
+            return;
+        }
+        let contexts = self.serving.contexts();
+        let ver = contexts.version();
+        let mut anchors: Vec<(storage::Key, storage::Key)> = Vec::new();
+        let len = app_digests.len();
+        let mut prev_holders = 0usize;
+        for (idx, digest) in app_digests.iter().enumerate() {
+            let h = contexts.holder_count(home, digest);
+            if prev_holders >= 1 && h < prev_holders {
+                let boundary_idx = idx - 1;
+                let app_key = storage::Key(app_digests[boundary_idx].0);
+                for &ctx in &overwritten_ctxs {
+                    if let Some(snap) = chain.snapshot_digest(ver, ctx, boundary_idx + 1) {
+                        anchors.push((storage::Key(snap.0), app_key));
+                    }
+                }
+            }
+            prev_holders = h;
+            if h == 0 {
+                break;
+            }
+        }
+        if prev_holders >= 1 {
+            let boundary_idx = len - 1;
+            let app_key = storage::Key(app_digests[boundary_idx].0);
+            for &ctx in &overwritten_ctxs {
+                if let Some(snap) = chain.snapshot_digest(ver, ctx, boundary_idx + 1) {
+                    anchors.push((storage::Key(snap.0), app_key));
+                }
+            }
+        }
+        for (snap_key, app_key) in anchors {
+            self.blocks.anchor_snapshot(snap_key, app_key);
+        }
+        let tier_keys: HashSet<storage::Key> = self
+            .serving
+            .contexts()
+            .tier_blocks()
+            .into_iter()
+            .map(|(digest, _)| storage::Key(digest.0))
+            .collect();
+        self.blocks
+            .prune_snapshot_anchors(|key| tier_keys.contains(key));
     }
 
     /// Serves `request`, a warm-up request of the engine, like a request from the daemon under an
@@ -452,6 +527,9 @@ impl Scheduler {
             .map(|lend| (lend.tokens as usize).min(prompt.len()));
         let salt = salt(&self.key_root(home), input);
         let chain = self.chains.take(id);
+        if let Some(ref chained) = chain {
+            self.anchor_shared_prefix_snapshots(home, chained);
+        }
         let skip_reading_prefix_cache = !cache_read
             || !(caching || is_migrated)
             || prompt_logprobs

@@ -473,6 +473,10 @@ impl Scheduler {
         for (placed, _) in loads.values().filter(|(_, yielding)| *yielding) {
             freed.add_all(placed, 1);
         }
+        let demoting = self.in_flight_eviction_demote_places_for_group(index);
+        if !demoting.is_empty() {
+            freed.add_all(&demoting, 1);
+        }
         if freed.covers(&lack) {
             self.adjust_credited(index, id, &Places::default(), &lack);
             return;
@@ -661,9 +665,17 @@ impl Scheduler {
             if self.groups.len() <= 1 {
                 window = window.min(unheld_for_class);
             }
-            let oldest = self.blocks.oldest_unheld(class, window, |key| {
-                contexts.holder_count(index, &hlse_core::key::Key(key.0))
-            });
+            let eviction_demotes = &self.eviction_demotes;
+            let storing = &self.storing;
+            let oldest = self.blocks.oldest_unheld_skipping(
+                class,
+                window,
+                |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
+                |key| {
+                    eviction_demotes.contains(key)
+                        || storing.get(key).is_some_and(|store| store.demotes())
+                },
+            );
             for (id, released) in oldest {
                 let at = hlse::time::Instant::from_nanos(registry::clock::at(released));
                 let lent = Block::new(
@@ -749,10 +761,14 @@ impl Scheduler {
                     if !freed.relieved_by(places, &target) {
                         continue;
                     }
-                    if self.reclaim(ids[position]) {
-                        evicted = true;
-                        freed.add_all(places, 1);
-                        newly_freed.add_all(places, 1);
+                    match self.evict_or_demote_block(ids[position]) {
+                        super::reserve::EvictOutcome::Evicted
+                        | super::reserve::EvictOutcome::Demoting => {
+                            evicted = true;
+                            freed.add_all(places, 1);
+                            newly_freed.add_all(places, 1);
+                        }
+                        super::reserve::EvictOutcome::Ignored => {}
                     }
                 }
                 Ok(position) => {
@@ -829,6 +845,7 @@ impl Scheduler {
             self.reclaim_unheld(index);
         }
         self.perform();
+        self.flush_stores();
         self.flush_evicts();
     }
 
@@ -1104,16 +1121,42 @@ impl Scheduler {
             } else {
                 usize::MAX
             };
-            let oldest = self.blocks.oldest_unheld(class, limit, |key| {
-                contexts.holder_count(index, &hlse_core::key::Key(key.0))
-            });
+            let eviction_demotes = &self.eviction_demotes;
+            let storing = &self.storing;
+            let oldest = self.blocks.oldest_unheld_skipping(
+                class,
+                limit,
+                |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
+                |key| {
+                    eviction_demotes.contains(key)
+                        || storing.get(key).is_some_and(|store| store.demotes())
+                },
+            );
             unheld.extend(oldest.into_iter().map(|(block, _)| block));
         }
-        // One machine pass for every block: nothing holds them, so each is granted.
+        // One machine pass for every block: hosted non-superseded full blocks demote to host,
+        // while unhosted / superseded / tail blocks reclaim directly.
+        let mut demote_keys = Vec::new();
         for &block in &unheld {
-            self.take(Input::Reclaim { block });
+            if let Some(key) = self.can_demote_on_evict(block) {
+                if self.storing.contains_key(&key) {
+                    self.eviction_demotes.insert(key);
+                } else {
+                    self.offered.insert(key);
+                    self.take(Input::Demote { block });
+                    demote_keys.push(key);
+                }
+            } else {
+                self.take(Input::Reclaim { block });
+            }
         }
         self.perform();
+        for key in demote_keys {
+            if self.storing.contains_key(&key) {
+                self.eviction_demotes.insert(key);
+            }
+        }
+        self.flush_stores();
     }
 
     /// Preempts each request giving way ([`Scheduler::yielding`]) whose steps in flight ended,
@@ -1232,15 +1275,6 @@ impl Scheduler {
         }
         self.take(Input::Cancelled { request: id.0 });
         self.perform();
-    }
-
-    /// Offers published block `block` to the machine for reclaim; whether it was granted (no
-    /// request of its group holds it), and queued for batched eviction.
-    pub(super) fn reclaim(&mut self, block: usize) -> bool {
-        let granted = self.granted;
-        self.take(Input::Reclaim { block });
-        self.perform();
-        self.granted > granted
     }
 
     /// Records a shortage of request `id` for a `top`-position context on group `index`, which
@@ -1379,6 +1413,7 @@ impl Scheduler {
             || self.pair.evicting()
             || !self.pending_evicts.is_empty()
             || !self.kept.is_empty()
+            || !self.eviction_demotes.is_empty()
     }
 
     /// Whether the free bytes of group `index`'s arenas, what they hold now less what is held

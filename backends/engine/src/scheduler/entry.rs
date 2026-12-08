@@ -46,6 +46,13 @@ pub(super) struct Blocks {
     /// ([`Blocks::supersede`]): each enters the eviction order at its oldest end, whenever it is
     /// used, until another request maps it ([`Blocks::reused`]).
     superseded: HashSet<usize>,
+    /// Published sub-block tail identities (`tokens < block_size`): tails are never stored to a
+    /// host tier and always reclaim directly via `Input::Reclaim`.
+    tails: HashSet<usize>,
+    /// Maps an overwritten snapshot block key to the appended-context block key ending at the same
+    /// token boundary so eviction order can protect shared-prefix branch checkpoints while
+    /// multiple running requests hold that prefix (`holder_count >= 2`).
+    snapshot_anchors: HashMap<Key, Key>,
     /// Whether the blocks published before the index kept order have entered it.
     seeded: bool,
 }
@@ -106,7 +113,54 @@ impl Blocks {
         self.ids.remove(&key);
         self.released.remove(&id);
         self.superseded.remove(&id);
+        self.tails.remove(&id);
         Some(key)
+    }
+
+    /// Marks published block `id` as a sub-block tail (`tokens < block_size`).
+    pub(super) fn mark_tail(&mut self, id: usize) {
+        if self.keys.contains_key(&id) {
+            self.tails.insert(id);
+        }
+    }
+
+    /// Whether block `id` is a published sub-block tail (`tokens < block_size`).
+    pub(super) fn is_tail(&self, id: usize) -> bool {
+        self.tails.contains(&id)
+    }
+
+    /// Associates an overwritten snapshot key with the appended-context block key ending at the
+    /// same token boundary.
+    pub(super) fn anchor_snapshot(&mut self, snapshot: Key, appended: Key) {
+        self.snapshot_anchors.insert(snapshot, appended);
+    }
+
+    /// Whether block `id` is a non-superseded overwritten snapshot whose anchored appended prefix
+    /// block is actively shared by at least two running requests (`holders(anchor) >= 2`).
+    pub(super) fn is_shared_prefix_snapshot(
+        &self,
+        id: usize,
+        holders: impl Fn(&Key) -> usize,
+    ) -> bool {
+        if self.superseded.contains(&id) {
+            return false;
+        }
+        self.keys
+            .get(&id)
+            .and_then(|(key, ..)| self.snapshot_anchors.get(key))
+            .is_some_and(|anchor| holders(anchor) >= 2)
+    }
+
+    /// Bounds `snapshot_anchors` by dropping entries neither currently resident on device nor kept
+    /// by `keep` (for example, keys still present in the host tier).
+    pub(super) fn prune_snapshot_anchors(&mut self, keep: impl Fn(&Key) -> bool) {
+        let cap = self.keys.len().saturating_mul(4).max(4096);
+        if self.snapshot_anchors.len() <= cap {
+            return;
+        }
+        let ids = &self.ids;
+        self.snapshot_anchors
+            .retain(|snapshot, _| ids.contains_key(snapshot) || keep(snapshot));
     }
 
     /// Block `id` was used now: a cell holding it was released (it may have lost its last
@@ -182,11 +236,26 @@ impl Blocks {
     /// in the order whether or not its holders' releases are seen (a request's last cells may be
     /// released after the scheduler forgot it), and the next read does not pass it again. A held
     /// superseded decode checkpoint keeps its place at the oldest end.
+    #[cfg(test)]
     pub(super) fn oldest_unheld(
         &mut self,
         class: u8,
         limit: usize,
         holders: impl Fn(&Key) -> usize,
+    ) -> Vec<(usize, Instant)> {
+        self.oldest_unheld_skipping(class, limit, holders, |_| false)
+    }
+
+    /// Like [`Blocks::oldest_unheld`], additionally skipping keys where `skip(key)` holds (for
+    /// example, blocks already queued for host-tier demotion) and deferring non-superseded
+    /// overwritten snapshots whose anchored appended prefix is actively shared by multiple running
+    /// requests (`holders(anchor) >= 2`) behind ordinary unheld blocks.
+    pub(super) fn oldest_unheld_skipping(
+        &mut self,
+        class: u8,
+        limit: usize,
+        holders: impl Fn(&Key) -> usize,
+        skip: impl Fn(&Key) -> bool,
     ) -> Vec<(usize, Instant)> {
         let mut oldest = Vec::new();
         if limit == 0 {
@@ -200,6 +269,7 @@ impl Blocks {
         // began is met at most once.
         let mut unread = order.len();
         let mut kept = Vec::new();
+        let mut deferred = Vec::new();
         let mut used = Vec::new();
         while unread > 0 && oldest.len() < limit {
             let Some((sequence, id)) = order.pop_front() else {
@@ -213,9 +283,24 @@ impl Blocks {
                 .map(|&(_, released)| released);
             let key = self.keys.get(&id).map(|(key, ..)| *key);
             match (current, key) {
-                (Some(released), Some(key)) if holders(&key) == 0 => {
-                    oldest.push((id, released));
+                (Some(_), Some(key)) if skip(&key) => {
                     kept.push((sequence, id));
+                }
+                (Some(released), Some(key)) if holders(&key) == 0 => {
+                    let shared_branch = !self.superseded.contains(&id)
+                        && self
+                            .snapshot_anchors
+                            .get(&key)
+                            .is_some_and(|anchor| holders(anchor) >= 2);
+                    if shared_branch {
+                        // Actively shared prefix branch checkpoint: move to the newest end like a
+                        // held block and use only if ordinary unheld blocks cannot cover `limit`.
+                        deferred.push((id, released));
+                        used.push(id);
+                    } else {
+                        oldest.push((id, released));
+                        kept.push((sequence, id));
+                    }
                 }
                 (Some(_), Some(_)) if self.superseded.contains(&id) => {
                     kept.push((sequence, id));
@@ -226,8 +311,14 @@ impl Blocks {
                 _ => {}
             }
         }
-        // Restore kept entries (unheld + held superseded checkpoints) to the front in their
-        // original relative order.
+        for (id, released) in deferred {
+            if oldest.len() >= limit {
+                break;
+            }
+            oldest.push((id, released));
+        }
+        // Restore kept entries (unheld, skipped, and held superseded checkpoints) to the front in
+        // their original relative order.
         for entry in kept.into_iter().rev() {
             order.push_front(entry);
         }
@@ -818,5 +909,80 @@ mod tests {
             all_ids,
             vec![unheld_a, unheld_b, held_front_a, held_front_b]
         );
+    }
+
+    #[test]
+    fn oldest_unheld_protects_shared_prefix_snapshots_behind_private_blocks() {
+        let key_of = |n: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            Key(bytes)
+        };
+        let mut blocks = Blocks::default();
+        let snapshot_class = 1u8;
+
+        // Publish oldest-first: a shared-prefix branch snapshot, an ordinary unanchored snapshot,
+        // a single-lane private snapshot, and a superseded decode checkpoint.
+        let shared_snap = blocks.identity(key_of(10), snapshot_class);
+        let shared_app_anchor = key_of(100);
+        blocks.anchor_snapshot(key_of(10), shared_app_anchor);
+
+        let plain_snap = blocks.identity(key_of(11), snapshot_class);
+
+        let private_snap = blocks.identity(key_of(12), snapshot_class);
+        let private_app_anchor = key_of(101);
+        blocks.anchor_snapshot(key_of(12), private_app_anchor);
+
+        let superseded_snap = blocks.identity(key_of(13), snapshot_class);
+        blocks.anchor_snapshot(key_of(13), shared_app_anchor);
+        blocks.supersede(superseded_snap);
+
+        let mut holder_counts: HashMap<Key, usize> =
+            HashMap::from([(shared_app_anchor, 2), (private_app_anchor, 1)]);
+
+        // Even though `shared_snap` is the oldest unheld non-superseded snapshot, requesting 3
+        // victims picks superseded -> plain -> private and protects `shared_snap`.
+        let three = blocks.oldest_unheld(snapshot_class, 3, |k| {
+            holder_counts.get(k).copied().unwrap_or(0)
+        });
+        let three_ids: Vec<usize> = three.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(three_ids, vec![superseded_snap, plain_snap, private_snap]);
+        assert!(blocks.is_shared_prefix_snapshot(shared_snap, |k| {
+            holder_counts.get(k).copied().unwrap_or(0)
+        }));
+        assert!(!blocks.is_shared_prefix_snapshot(private_snap, |k| {
+            holder_counts.get(k).copied().unwrap_or(0)
+        }));
+        assert!(!blocks.is_shared_prefix_snapshot(superseded_snap, |k| {
+            holder_counts.get(k).copied().unwrap_or(0)
+        }));
+
+        // Under extreme pressure (`limit = 4`), `shared_snap` is still returned last as a
+        // fallback victim so eviction never stalls.
+        let four = blocks.oldest_unheld(snapshot_class, 4, |k| {
+            holder_counts.get(k).copied().unwrap_or(0)
+        });
+        let four_ids: Vec<usize> = four.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            four_ids,
+            vec![superseded_snap, plain_snap, private_snap, shared_snap]
+        );
+
+        // Skipping an already-demoting key omits it without dropping its ordering.
+        let skipping = blocks.oldest_unheld_skipping(
+            snapshot_class,
+            2,
+            |k| holder_counts.get(k).copied().unwrap_or(0),
+            |k| *k == key_of(13) || *k == key_of(11),
+        );
+        let skipping_ids: Vec<usize> = skipping.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(skipping_ids, vec![private_snap, shared_snap]);
+
+        // Once the shared prefix loses its second holder (`holders < 2`), `shared_snap` ceases to
+        // be protected and becomes an ordinary LRU victim.
+        holder_counts.insert(shared_app_anchor, 1);
+        assert!(!blocks.is_shared_prefix_snapshot(shared_snap, |k| {
+            holder_counts.get(k).copied().unwrap_or(0)
+        }));
     }
 }

@@ -278,12 +278,29 @@ struct ClassRoom {
     demand: u64,
 }
 
+/// Outcome of offering an unheld cached block for eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EvictOutcome {
+    /// Device copy was evicted immediately (`Output::Reclaim { granted: true }`), either because
+    /// the class has no host tier, the block is a superseded decode checkpoint or tail, or the
+    /// host tier already held its copy (synchronous `Input::Demote`).
+    Evicted,
+    /// Host-tier store (`Input::Demote` -> `Output::Store`) is queued or already in flight; the
+    /// device copy will evict as soon as the store lands (or fall back to `Input::Reclaim` on
+    /// host-store failure).
+    Demoting,
+    /// Block could not be evicted (held or unknown).
+    Ignored,
+}
+
 /// A cached block the reserve may evict: its pages per size, whether it is a superseded decode
-/// checkpoint, and when it was last released.
+/// checkpoint, whether it is an actively shared-prefix branch snapshot, and when it was last
+/// released.
 struct Candidate {
     block: usize,
     places: Places,
     superseded: bool,
+    shared_prefix: bool,
     released: Instant,
 }
 
@@ -781,11 +798,118 @@ impl Scheduler {
             .sum()
     }
 
+    /// The device arena places returned when one cached block of `class` on group `index` is
+    /// evicted: its immutable partner (`ro`) in dual-arena mode, otherwise its primary arena.
+    pub(super) fn eviction_places_for_class(&self, index: usize, class: u8) -> Option<Places> {
+        let group = self.groups.get(index)?;
+        let regions = group.regions(class);
+        if regions.len() == 2 {
+            self.class_places_in(class, self.arena(regions[1]))
+        } else {
+            self.class_places(index, class)
+        }
+    }
+
+    /// Returns the block's key when evicting `block` should offload to an attached host tier via
+    /// `Input::Demote` instead of destroying it directly via `Input::Reclaim`: requires an active
+    /// host tier (`hosted ∪ switch_hosted`), a non-superseded checkpoint, and a full block (never
+    /// a sub-block tail).
+    pub(super) fn can_demote_on_evict(&self, block: usize) -> Option<Key> {
+        let key = self.blocks.key_of(block)?;
+        let class = self.blocks.class_of(block)?;
+        let hosted = self.hosted.contains(&class) || self.switch_hosted.contains(&class);
+        if !hosted || self.blocks.is_superseded(block) || self.blocks.is_tail(block) {
+            return None;
+        }
+        Some(key)
+    }
+
+    /// Device places already covered by in-flight eviction-triggered host demotions on group
+    /// `index`, resolved against `class_places`.
+    fn in_flight_eviction_demote_places(
+        &self,
+        index: usize,
+        class_places: &HashMap<u8, Places>,
+    ) -> Places {
+        let mut total = Places::default();
+        for key in &self.eviction_demotes {
+            let Some(store) = self.storing.get(key) else {
+                continue;
+            };
+            if usize::try_from(store.group()).ok() != Some(index) {
+                continue;
+            }
+            let Some(class) = self.blocks.class_of(store.block()) else {
+                continue;
+            };
+            if let Some(places) = class_places.get(&class) {
+                total.add_all(places, 1);
+            }
+        }
+        total
+    }
+
+    /// Device places already covered by in-flight eviction-triggered host demotions on group
+    /// `index`, using each class's eviction arena (`ro` when dual-arena, otherwise primary).
+    pub(super) fn in_flight_eviction_demote_places_for_group(&self, index: usize) -> Places {
+        let mut total = Places::default();
+        for key in &self.eviction_demotes {
+            let Some(store) = self.storing.get(key) else {
+                continue;
+            };
+            if usize::try_from(store.group()).ok() != Some(index) {
+                continue;
+            }
+            let Some(class) = self.blocks.class_of(store.block()) else {
+                continue;
+            };
+            if let Some(places) = self.eviction_places_for_class(index, class) {
+                total.add_all(&places, 1);
+            }
+        }
+        total
+    }
+
+    /// Offers unheld published block `block` for eviction: when its class has an attached host
+    /// tier (`hosted ∪ switch_hosted`) and the block is neither a superseded decode checkpoint nor
+    /// a sub-block tail, routes through `Input::Demote` so its host copy is preserved before
+    /// device eviction (synchronously if the host already holds it, or asynchronously via
+    /// `Output::Store` with automatic `Input::Reclaim` fallback if the host store fails).
+    pub(super) fn evict_or_demote_block(&mut self, block: usize) -> EvictOutcome {
+        let granted_before = self.granted;
+        let Some(key) = self.can_demote_on_evict(block) else {
+            self.take(Input::Reclaim { block });
+            self.perform();
+            return if self.granted > granted_before {
+                EvictOutcome::Evicted
+            } else {
+                EvictOutcome::Ignored
+            };
+        };
+        if self.storing.contains_key(&key) {
+            self.eviction_demotes.insert(key);
+            return EvictOutcome::Demoting;
+        }
+        self.offered.insert(key);
+        self.take(Input::Demote { block });
+        self.perform();
+        if self.granted > granted_before {
+            EvictOutcome::Evicted
+        } else if self.storing.contains_key(&key) {
+            self.eviction_demotes.insert(key);
+            EvictOutcome::Demoting
+        } else {
+            EvictOutcome::Ignored
+        }
+    }
+
     /// Evicts, for group `index`, the cached blocks no request of the group holds that the
-    /// cache's least-recently-used order gives way first, superseded decode checkpoints ahead
-    /// of all, among the blocks of the classes holding pages of a size `wanted` counts, until
-    /// their pages cover `wanted` ([`choose`]). Each class's order is read only as far as its
-    /// pages of the wanted sizes reach, so the work follows the lack.
+    /// cache's least-recently-used order gives way first — superseded decode checkpoints first,
+    /// ordinary unheld blocks next, and actively shared-prefix branch snapshots last — among the
+    /// blocks of the classes holding pages of a size `wanted` counts, until their pages cover
+    /// `wanted` ([`choose`]). When a block's class has an active host tier (`hosted ∪
+    /// switch_hosted`), non-superseded full blocks demote to host via `Input::Demote` instead of
+    /// being destroyed via `Input::Reclaim`.
     fn evict_in(
         &mut self,
         index: usize,
@@ -793,9 +917,24 @@ impl Scheduler {
         classes: &[ClassRoom],
         completed: u64,
     ) -> u64 {
+        let class_map: HashMap<u8, Places> = classes
+            .iter()
+            .map(|class| (class.class, class.places.clone()))
+            .collect();
+        let in_flight_demoting = self.in_flight_eviction_demote_places(index, &class_map);
+        let remaining_wanted = wanted.beyond(&in_flight_demoting);
+        if remaining_wanted.is_empty() {
+            return u64::from(!in_flight_demoting.is_empty());
+        }
+
         let single_group = self.groups.len() <= 1;
         let contexts = self.serving.contexts();
+        let eviction_demotes = &self.eviction_demotes;
+        let storing = &self.storing;
         let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
+        let skip_demoting = |key: &Key| {
+            eviction_demotes.contains(key) || storing.get(key).is_some_and(|store| store.demotes())
+        };
 
         let mut candidates: Vec<Candidate> = Vec::new();
         for class in classes {
@@ -812,7 +951,7 @@ impl Scheduler {
                 .places
                 .iter()
                 .filter(|(_, pages)| **pages > 0)
-                .map(|(size, pages)| wanted.get(size).div_ceil(*pages))
+                .map(|(size, pages)| remaining_wanted.get(size).div_ceil(*pages))
                 .max()
                 .unwrap_or(0);
             if limit == 0 {
@@ -822,55 +961,93 @@ impl Scheduler {
             if single_group {
                 limit = limit.min(unheld_for_class);
             }
-            for (block, released) in self.blocks.oldest_unheld(class.class, limit, holders) {
+            for (block, released) in
+                self.blocks
+                    .oldest_unheld_skipping(class.class, limit, holders, skip_demoting)
+            {
+                let shared_prefix = self.blocks.is_shared_prefix_snapshot(block, holders);
                 candidates.push(Candidate {
                     block,
                     places: class.places.clone(),
                     superseded: self.blocks.is_superseded(block),
+                    shared_prefix,
                     released,
                 });
             }
         }
-        candidates.sort_by_key(|candidate| (!candidate.superseded, candidate.released));
+        candidates.sort_by_key(|candidate| {
+            (
+                !candidate.superseded,
+                candidate.shared_prefix,
+                candidate.released,
+            )
+        });
 
         let mut freed = Places::default();
         let offered = choose(
-            wanted,
+            &remaining_wanted,
             &mut freed,
-            candidates
-                .into_iter()
-                .map(|candidate| (candidate.block, candidate.places)),
+            candidates.into_iter().map(|candidate| {
+                (
+                    (candidate.block, candidate.places.clone()),
+                    candidate.places,
+                )
+            }),
         );
         if offered.is_empty() {
-            return 0;
+            return u64::from(!in_flight_demoting.is_empty());
         }
 
         let granted = self.granted;
-        for &block in &offered {
-            self.take(Input::Reclaim { block });
+        let mut demoted: u64 = 0;
+        let mut demote_offered: Vec<(usize, Key, Places)> = Vec::new();
+        let mut reclaim_offered: Vec<(usize, Places)> = Vec::new();
+        for (block, places) in offered {
+            if let Some(key) = self.can_demote_on_evict(block) {
+                if self.storing.contains_key(&key) {
+                    self.eviction_demotes.insert(key);
+                    demoted += 1;
+                } else {
+                    self.offered.insert(key);
+                    self.take(Input::Demote { block });
+                    demote_offered.push((block, key, places));
+                }
+            } else {
+                self.take(Input::Reclaim { block });
+                reclaim_offered.push((block, places));
+            }
         }
         self.perform();
         let evicted = self.granted - granted;
+
+        let mut returned = Places::default();
+        for (block, places) in reclaim_offered {
+            if self.blocks.key_of(block).is_none() {
+                returned.add_all(&places, 1);
+            }
+        }
+        for (block, key, places) in demote_offered {
+            if self.storing.contains_key(&key) {
+                self.eviction_demotes.insert(key);
+                demoted += 1;
+            } else if self.blocks.key_of(block).is_none() {
+                returned.add_all(&places, 1);
+            }
+        }
+        self.flush_stores();
+
         tracing::debug!(
             group = index,
             ?wanted,
-            offered = offered.len(),
             evicted,
-            "the page reserve evicted released blocks"
+            demoted,
+            "the page reserve evicted or demoted released blocks"
         );
 
-        // Every block offered is unheld, so each is granted; the places count those that were.
-        let offered = offered.len() as u64;
-        let mut returned = Places::default();
-        for (&size, &pages) in freed.iter() {
-            let pages = pages
-                .saturating_mul(evicted)
-                .checked_div(offered)
-                .unwrap_or(0);
-            returned.add(size, pages);
+        if !returned.is_empty() {
+            self.reserve.evicted(index, completed, &returned);
         }
-        self.reserve.evicted(index, completed, &returned);
-        evicted
+        evicted.saturating_add(demoted)
     }
 
     /// The context classes group `index` places pages of, with their pages per size and the
