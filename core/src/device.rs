@@ -38,9 +38,9 @@
 //! write, and no passed table-reading step sees an entry naming an unheld or regrown unit
 //! ([`lemma_inv_implies_device`]).
 //!
-//! A backend does not drive this machine while it serves: the engine writes a trace of its
-//! device operations, and a checker replays it here offline, refusing the first operation whose
-//! rule does not hold.
+//! Backends can drive this machine both offline (replaying recorded device traces) and online
+//! via `backends/platform/src/{ledger,trace}.rs` (`Mode::Report` / `Mode::Enforce`), refusing the
+//! first operation whose rule does not hold.
 
 use vstd::prelude::*;
 

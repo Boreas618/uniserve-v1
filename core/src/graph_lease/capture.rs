@@ -151,7 +151,7 @@ pub struct CaptureCoordinator {
     /// Generation of the background `Work` currently running on the capture thread.
     pub active_work: Option<GenId>,
     /// Queued background `Work` generations waiting behind `active_work`.
-    pub queued_work: Vec<GenId>,
+    pub queued_work: FifoQueue<GenId>,
     /// Default capture/planning pair generation held per runner.
     pub default_instances: DenseMap<RunnerId, GenId>,
     /// Completed background captures waiting in the stash: `(gen, key) -> has_graph`.
@@ -170,7 +170,7 @@ pub struct CaptureCoordinator {
     /// Generations confirmed completely drained (zero capture-thread leases held).
     pub drained: DenseMap<GenId, bool>,
     /// High-priority `Renew` requests that preempt background cold captures.
-    pub renew_pending: Vec<(RunnerId, GenId)>,
+    pub renew_pending: FifoQueue<(RunnerId, GenId)>,
     /// Readiness bucket order per generation.
     pub readiness_order: DenseMap<GenId, Vec<WorkerKey>>,
     /// Count of leading buckets with no serving graph per generation.
@@ -254,7 +254,7 @@ impl CaptureCoordinator {
     {
         Self {
             active_work: None,
-            queued_work: Vec::new(),
+            queued_work: FifoQueue::new(),
             default_instances: DenseMap::new(),
             stash: DenseMap::new(),
             completed: DenseMap::new(),
@@ -263,7 +263,7 @@ impl CaptureCoordinator {
             retired: DenseMap::new(),
             pending_drains: Vec::new(),
             drained: DenseMap::new(),
-            renew_pending: Vec::new(),
+            renew_pending: FifoQueue::new(),
             readiness_order: DenseMap::new(),
             readiness_fresh: DenseMap::new(),
             readiness_foreground: DenseMap::new(),
@@ -279,6 +279,11 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            ok <==> (!old(self).retired.dom_spec().contains(generation)
+                && !old(self).drained.dom_spec().contains(generation)),
+            ok ==> (final(self).default_instances.dom_spec().contains(runner)
+                && final(self).default_instances.map_view()[runner] == generation),
     {
         if self.retired.contains_key(&generation) || self.drained.contains_key(&generation) {
             return false;
@@ -299,6 +304,9 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).readiness_order.dom_spec().contains(generation),
+            !final(self).readiness_failed.dom_spec().contains(generation),
     {
         let clamped_fg = if foreground <= order.len() {
             foreground
@@ -322,6 +330,8 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).readiness_failed.dom_spec().contains(generation),
     {
         let _ = self.readiness_failed.insert(generation, true);
     }
@@ -332,6 +342,9 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            !final(self).readiness_order.dom_spec().contains(generation),
+            !final(self).readiness_failed.dom_spec().contains(generation),
     {
         let _ = self.readiness_order.remove(&generation);
         let _ = self.readiness_fresh.remove(&generation);
@@ -464,18 +477,23 @@ impl CaptureCoordinator {
 
     /// Helper: whether `queued_work` contains `g`.
     fn has_queued_work(&self, g: GenId) -> (res: bool)
+        requires
+            self.queued_work.wf(),
         ensures
             res <==> self.queued_work@.contains(g),
     {
         let mut i: usize = 0;
         while i < self.queued_work.len()
             invariant
+                self.queued_work.wf(),
                 0 <= i <= self.queued_work@.len(),
                 forall|j: int| 0 <= j < i ==> self.queued_work@[j] != g,
             decreases self.queued_work@.len() - i,
         {
-            if self.queued_work[i] == g {
-                return true;
+            if let Some(&item) = self.queued_work.get(i) {
+                if item == g {
+                    return true;
+                }
             }
             i = i + 1;
         }
@@ -763,7 +781,10 @@ impl CaptureCoordinator {
 
     /// Removes all entries equal to `g` from `queued_work`.
     fn purge_queued_for(&mut self, g: GenId)
+        requires
+            old(self).queued_work.wf(),
         ensures
+            final(self).queued_work.wf(),
             !final(self).queued_work@.contains(g),
             forall|i: int|
                 0 <= i < final(self).queued_work@.len() ==> (
@@ -787,10 +808,12 @@ impl CaptureCoordinator {
             final(self).readiness_failed == old(self).readiness_failed,
             final(self).outputs == old(self).outputs,
     {
-        let mut kept: Vec<GenId> = Vec::new();
+        let mut kept: FifoQueue<GenId> = FifoQueue::new();
         let mut i: usize = 0;
         while i < self.queued_work.len()
             invariant
+                self.queued_work.wf(),
+                kept.wf(),
                 0 <= i <= self.queued_work@.len(),
                 forall|j: int|
                     0 <= j < kept@.len() ==> (
@@ -798,9 +821,10 @@ impl CaptureCoordinator {
                     ),
             decreases self.queued_work@.len() - i,
         {
-            let item = self.queued_work[i];
-            if item != g {
-                kept.push(item);
+            if let Some(&item) = self.queued_work.get(i) {
+                if item != g {
+                    kept.push_back(item);
+                }
             }
             i = i + 1;
         }
@@ -809,7 +833,10 @@ impl CaptureCoordinator {
 
     /// Removes all pending `Renew` entries targeting `g`.
     fn purge_renew_for(&mut self, g: GenId)
+        requires
+            old(self).renew_pending.wf(),
         ensures
+            final(self).renew_pending.wf(),
             forall|i: int|
                 0 <= i < final(self).renew_pending@.len() ==> (
                     old(self).renew_pending@.contains(#[trigger] final(self).renew_pending@[i])
@@ -832,10 +859,12 @@ impl CaptureCoordinator {
             final(self).readiness_failed == old(self).readiness_failed,
             final(self).outputs == old(self).outputs,
     {
-        let mut kept: Vec<(RunnerId, GenId)> = Vec::new();
+        let mut kept: FifoQueue<(RunnerId, GenId)> = FifoQueue::new();
         let mut i: usize = 0;
         while i < self.renew_pending.len()
             invariant
+                self.renew_pending.wf(),
+                kept.wf(),
                 0 <= i <= self.renew_pending@.len(),
                 forall|j: int|
                     0 <= j < kept@.len() ==> (
@@ -843,9 +872,10 @@ impl CaptureCoordinator {
                     ),
             decreases self.renew_pending@.len() - i,
         {
-            let item = self.renew_pending[i];
-            if item.1 != g {
-                kept.push(item);
+            if let Some(&item) = self.renew_pending.get(i) {
+                if item.1 != g {
+                    kept.push_back(item);
+                }
             }
             i = i + 1;
         }
@@ -859,9 +889,10 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
-            ok ==> !old(self).spec_is_bg_cancelled(generation),
-            ok ==> !old(self).retired.dom_spec().contains(generation),
-            ok ==> !old(self).drained.dom_spec().contains(generation),
+            final(self).outputs == old(self).outputs,
+            ok <==> (!old(self).spec_is_bg_cancelled(generation)
+                && !old(self).retired.dom_spec().contains(generation)
+                && !old(self).drained.dom_spec().contains(generation)),
     {
         if self.is_bg_cancelled(generation)
             || self.retired.contains_key(&generation)
@@ -869,7 +900,7 @@ impl CaptureCoordinator {
         {
             return false;
         }
-        self.queued_work.push(generation);
+        self.queued_work.push_back(generation);
         true
     }
 
@@ -880,6 +911,7 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             final(self).bg_cancelled.dom_spec().contains(g),
             forall|g2: GenId|
                 old(self).bg_cancelled.dom_spec().contains(g2)
@@ -906,6 +938,7 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             final(self).min_bg_gen >= next,
             forall|g: GenId| g < next ==> final(self).spec_is_bg_cancelled(g),
             forall|i: int|
@@ -913,36 +946,61 @@ impl CaptureCoordinator {
             forall|g: GenId, k: WorkerKey|
                 final(self).stash.dom_spec().contains((g, k)) ==> g >= next,
     {
+        // Collect distinct generations `< next` in O(|queued| + |stash|) so each generation is
+        // cancelled once instead of rescanning once per stashed bucket.
+        let mut seen: DenseMap<GenId, bool> = DenseMap::new();
         let mut to_cancel: Vec<GenId> = Vec::new();
         if let Some(active) = self.active_work {
             if active < next {
+                let _ = seen.insert(active, true);
                 to_cancel.push(active);
+                proof {
+                    assert(to_cancel@[0] == active);
+                }
             }
         }
         let mut qi: usize = 0;
         while qi < self.queued_work.len()
             invariant
                 self.inv(),
+                seen.wf(),
                 0 <= qi <= self.queued_work@.len(),
+                forall|g: GenId| #[trigger] seen.dom_spec().contains(g) ==> to_cancel@.contains(g),
                 forall|j: int|
                     0 <= j < qi && (#[trigger] self.queued_work@[j]) < next ==> to_cancel@.contains(
                         self.queued_work@[j],
                     ),
             decreases self.queued_work@.len() - qi,
         {
-            let g = self.queued_work[qi];
-            let ghost prev = to_cancel@;
-            if g < next {
-                to_cancel.push(g);
+            if let Some(&g) = self.queued_work.get(qi) {
+                let ghost prev = to_cancel@;
+                let ghost prev_seen = seen.dom_spec();
                 proof {
-                    assert forall|j: int|
-                        0 <= j < qi && (#[trigger] self.queued_work@[j]) < next implies to_cancel@
-                        .contains(self.queued_work@[j]) by {
-                        let x = self.queued_work@[j];
-                        let m = choose|m: int| 0 <= m < prev.len() && prev[m] == x;
-                        assert(to_cancel@[m] == x);
-                    };
-                    assert(to_cancel@[prev.len() as int] == g);
+                    assert(forall|x: GenId| #[trigger] prev_seen.contains(x) ==> prev.contains(x));
+                }
+                if g < next && !seen.contains_key(&g) {
+                    let _ = seen.insert(g, true);
+                    to_cancel.push(g);
+                    proof {
+                        assert forall|x: GenId| #[trigger] seen.dom_spec().contains(x) implies to_cancel@.contains(x) by {
+                            if x == g {
+                                assert(to_cancel@[prev.len() as int] == g);
+                            } else {
+                                assert(prev_seen.contains(x));
+                                assert(prev.contains(x));
+                                let m = choose|m: int| 0 <= m < prev.len() && prev[m] == x;
+                                assert(to_cancel@[m] == x);
+                            }
+                        };
+                        assert forall|j: int|
+                            0 <= j < qi && (#[trigger] self.queued_work@[j]) < next implies to_cancel@
+                            .contains(self.queued_work@[j]) by {
+                            let x = self.queued_work@[j];
+                            let m = choose|m: int| 0 <= m < prev.len() && prev[m] == x;
+                            assert(to_cancel@[m] == x);
+                        };
+                        assert(to_cancel@[prev.len() as int] == g);
+                    }
                 }
             }
             qi = qi + 1;
@@ -951,7 +1009,9 @@ impl CaptureCoordinator {
         while si < self.stash.len()
             invariant
                 self.inv(),
+                seen.wf(),
                 0 <= si <= self.stash.keys_spec().len(),
+                forall|g: GenId| #[trigger] seen.dom_spec().contains(g) ==> to_cancel@.contains(g),
                 forall|j: int|
                     0 <= j < self.queued_work@.len() && (#[trigger] self.queued_work@[j]) < next
                         ==> to_cancel@.contains(self.queued_work@[j]),
@@ -962,9 +1022,24 @@ impl CaptureCoordinator {
         {
             let g = self.stash.key_at(si).0;
             let ghost prev = to_cancel@;
-            if g < next {
+            let ghost prev_seen = seen.dom_spec();
+            proof {
+                assert(forall|x: GenId| #[trigger] prev_seen.contains(x) ==> prev.contains(x));
+            }
+            if g < next && !seen.contains_key(&g) {
+                let _ = seen.insert(g, true);
                 to_cancel.push(g);
                 proof {
+                    assert forall|x: GenId| #[trigger] seen.dom_spec().contains(x) implies to_cancel@.contains(x) by {
+                        if x == g {
+                            assert(to_cancel@[prev.len() as int] == g);
+                        } else {
+                            assert(prev_seen.contains(x));
+                            assert(prev.contains(x));
+                            let m = choose|m: int| 0 <= m < prev.len() && prev[m] == x;
+                            assert(to_cancel@[m] == x);
+                        }
+                    };
                     assert forall|j: int|
                         0 <= j < self.queued_work@.len() && (#[trigger] self.queued_work@[j]) < next
                         implies to_cancel@.contains(self.queued_work@[j]) by {
@@ -996,6 +1071,7 @@ impl CaptureCoordinator {
         while ci < to_cancel.len()
             invariant
                 self.inv(),
+                self.outputs == old(self).outputs,
                 0 <= ci <= to_cancel@.len(),
                 forall|j: int|
                     0 <= j < self.queued_work@.len() && (#[trigger] self.queued_work@[j]) < next
@@ -1047,6 +1123,7 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             final(self).bg_cancelled.dom_spec().contains(generation),
             final(self).retired.dom_spec().contains(generation),
             !final(self).queued_work@.contains(generation),
@@ -1068,12 +1145,15 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            ok <==> (!old(self).retired.dom_spec().contains(generation)
+                && !old(self).drained.dom_spec().contains(generation)),
             ok ==> final(self).renew_pending@.len() == old(self).renew_pending@.len() + 1,
     {
         if self.retired.contains_key(&generation) || self.drained.contains_key(&generation) {
             return false;
         }
-        self.renew_pending.push((runner, generation));
+        self.renew_pending.push_back((runner, generation));
         true
     }
 
@@ -1085,19 +1165,36 @@ impl CaptureCoordinator {
         ensures
             final(self).inv(),
     {
+        let mut kept: FifoQueue<(RunnerId, GenId)> = FifoQueue::new();
+        let mut matched = false;
         let mut i: usize = 0;
         while i < self.renew_pending.len()
             invariant
                 self.inv(),
+                kept.wf(),
                 0 <= i <= self.renew_pending@.len(),
+                forall|j: int|
+                    0 <= j < kept@.len() ==> {
+                        let g = (#[trigger] kept@[j]).1;
+                        !self.retired.dom_spec().contains(g) && !self.drained.dom_spec().contains(g)
+                    },
+                matched ==> !self.retired.dom_spec().contains(generation)
+                    && !self.drained.dom_spec().contains(generation),
             decreases self.renew_pending@.len() - i,
         {
-            if self.renew_pending[i].0 == runner && self.renew_pending[i].1 == generation {
-                let _ = self.renew_pending.remove(i);
-                let _ = self.default_instances.insert(runner, generation);
-                return true;
+            if let Some(&item) = self.renew_pending.get(i) {
+                if !matched && item.0 == runner && item.1 == generation {
+                    matched = true;
+                } else {
+                    kept.push_back(item);
+                }
             }
             i = i + 1;
+        }
+        if matched {
+            self.renew_pending = kept;
+            let _ = self.default_instances.insert(runner, generation);
+            return true;
         }
         false
     }
@@ -1146,21 +1243,38 @@ impl CaptureCoordinator {
         if self.active_work.is_some() || !self.renew_pending.is_empty() {
             return false;
         }
+        let mut kept: FifoQueue<GenId> = FifoQueue::new();
+        let mut matched = false;
         let mut i: usize = 0;
         while i < self.queued_work.len()
             invariant
                 self.inv(),
+                kept.wf(),
                 self.active_work.is_none(),
                 self.renew_pending@.len() == 0,
                 0 <= i <= self.queued_work@.len(),
+                forall|j: int|
+                    0 <= j < kept@.len() ==> (
+                        self.queued_work@.contains(#[trigger] kept@[j])
+                            && !self.spec_is_bg_cancelled(kept@[j])
+                    ),
+                matched ==> !self.spec_is_bg_cancelled(generation)
+                    && !self.drained.dom_spec().contains(generation),
             decreases self.queued_work@.len() - i,
         {
-            if self.queued_work[i] == generation {
-                let _ = self.queued_work.remove(i);
-                self.active_work = Some(generation);
-                return true;
+            if let Some(&item) = self.queued_work.get(i) {
+                if !matched && item == generation {
+                    matched = true;
+                } else {
+                    kept.push_back(item);
+                }
             }
             i = i + 1;
+        }
+        if matched {
+            self.queued_work = kept;
+            self.active_work = Some(generation);
+            return true;
         }
         false
     }
@@ -1175,6 +1289,7 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             old(self).renew_pending@.len() > 0 ==> matches!(action, CaptureAction::RunRenew { .. }),
             match action {
                 CaptureAction::CompleteDrain { generation } => {
@@ -1186,7 +1301,9 @@ impl CaptureCoordinator {
     {
         // Priority 1: high-priority `Renew` always preempts background cold captures.
         if !self.renew_pending.is_empty() {
-            let (runner, generation) = self.renew_pending.remove(0);
+            let Some((runner, generation)) = self.renew_pending.pop_front() else {
+                return CaptureAction::Idle;
+            };
             let _ = self.default_instances.insert(runner, generation);
             return CaptureAction::RunRenew { runner, generation };
         }
@@ -1216,7 +1333,9 @@ impl CaptureCoordinator {
             return CaptureAction::RunBgBucket { generation: active };
         }
         if !self.queued_work.is_empty() {
-            let next_gen = self.queued_work.remove(0);
+            let Some(next_gen) = self.queued_work.pop_front() else {
+                return CaptureAction::Idle;
+            };
             self.active_work = Some(next_gen);
             return CaptureAction::StartBgWork { generation: next_gen };
         }
@@ -1237,6 +1356,7 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             old(self).spec_is_bg_cancelled(generation) ==> (
                 outcome == StashOutcome::DroppedCancelled
                     && !final(self).stash.dom_spec().contains((generation, key))
@@ -1261,6 +1381,7 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             final(self).active_work.is_none(),
     {
         self.active_work = None;
@@ -1279,6 +1400,7 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             old(self).spec_is_bg_cancelled(generation) ==> (
                 decision == InstallDecision::DropCancelled
             ),
@@ -1301,8 +1423,10 @@ impl CaptureCoordinator {
     }
 
     /// Worker thread requests an uncaptured cold bucket on demand (`ensure_captured`).
-    /// Pops from `stash` if background capture already finished it; otherwise instructs the
-    /// worker to issue high-priority `CaptureNow` and records completion/readiness.
+    /// Pops from `stash` if background capture already finished it (marking it ready); otherwise
+    /// instructs the worker to issue high-priority `CaptureNow` without prematurely marking the
+    /// bucket ready before synchronous capture succeeds (`mark_ready` records readiness after
+    /// installation).
     pub fn on_demand_capture(
         &mut self,
         generation: GenId,
@@ -1312,8 +1436,13 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             old(self).retired.dom_spec().contains(generation) ==> (
                 decision == OnDemandDecision::Retired
+            ),
+            matches!(decision, OnDemandDecision::CaptureNow) ==> (
+                !old(self).retired.dom_spec().contains(generation)
+                    && final(self).readiness_ready == old(self).readiness_ready
             ),
     {
         if self.retired.contains_key(&generation) {
@@ -1324,8 +1453,9 @@ impl CaptureCoordinator {
             let _ = self.readiness_ready.insert((generation, key), true);
             return OnDemandDecision::FromStash { has_graph };
         }
+        // Mark `completed` so concurrent background capture does not duplicate work, while leaving
+        // `readiness_ready` untouched until synchronous `CaptureNow` actually installs the graph.
         let _ = self.completed.insert((generation, key), true);
-        let _ = self.readiness_ready.insert((generation, key), true);
         OnDemandDecision::CaptureNow
     }
 
@@ -1369,12 +1499,118 @@ impl CaptureCoordinator {
         done
     }
 
+    /// Behavioral step relation for [`Self::step`] covering every [`CaptureInput`] variant.
+    pub closed spec fn spec_step_out(
+        pre: Self,
+        post: Self,
+        input: CaptureInput,
+        out: CaptureOutput,
+    ) -> bool {
+        match input {
+            CaptureInput::RegisterInstance { runner, generation } => match out {
+                CaptureOutput::Ack => !pre.retired.dom_spec().contains(generation)
+                    && !pre.drained.dom_spec().contains(generation)
+                    && post.default_instances.dom_spec().contains(runner)
+                    && post.default_instances.map_view()[runner] == generation,
+                CaptureOutput::Refused => pre.retired.dom_spec().contains(generation)
+                    || pre.drained.dom_spec().contains(generation),
+                _ => false,
+            },
+            CaptureInput::BeginReadiness { generation, .. } => out == CaptureOutput::Ack
+                && post.readiness_order.dom_spec().contains(generation)
+                && !post.readiness_failed.dom_spec().contains(generation),
+            CaptureInput::SubmitWork { generation } => match out {
+                CaptureOutput::Ack => !pre.spec_is_bg_cancelled(generation)
+                    && !pre.retired.dom_spec().contains(generation)
+                    && !pre.drained.dom_spec().contains(generation),
+                CaptureOutput::Refused => pre.spec_is_bg_cancelled(generation)
+                    || pre.retired.dom_spec().contains(generation)
+                    || pre.drained.dom_spec().contains(generation),
+                _ => false,
+            },
+            CaptureInput::CancelBackgroundOlderThan { next } => out == CaptureOutput::Ack
+                && post.min_bg_gen >= next
+                && (forall|g: GenId| g < next ==> post.spec_is_bg_cancelled(g))
+                && (forall|i: int| 0 <= i < post.queued_work@.len() ==> post.queued_work@[i] >= next)
+                && (forall|g: GenId, k: WorkerKey| post.stash.dom_spec().contains((g, k)) ==> g >= next),
+            CaptureInput::CancelAndDrain { generation } => out == CaptureOutput::Ack
+                && post.bg_cancelled.dom_spec().contains(generation)
+                && post.retired.dom_spec().contains(generation)
+                && !post.queued_work@.contains(generation)
+                && (forall|k: WorkerKey| !post.stash.dom_spec().contains((generation, k))),
+            CaptureInput::EnqueueRenew { generation, .. } => match out {
+                CaptureOutput::Ack => post.renew_pending@.len() == pre.renew_pending@.len() + 1
+                    && !pre.retired.dom_spec().contains(generation)
+                    && !pre.drained.dom_spec().contains(generation),
+                CaptureOutput::Refused => pre.retired.dom_spec().contains(generation)
+                    || pre.drained.dom_spec().contains(generation),
+                _ => false,
+            },
+            CaptureInput::DispatchNext => match out {
+                CaptureOutput::Action(action) => {
+                    &&& (pre.renew_pending@.len() > 0 ==> matches!(action, CaptureAction::RunRenew { .. }))
+                    &&& match action {
+                        CaptureAction::CompleteDrain { generation } => {
+                            &&& post.drained.dom_spec().contains(generation)
+                            &&& !post.spec_gen_lease_held(generation)
+                        }
+                        _ => true,
+                    }
+                }
+                _ => false,
+            },
+            CaptureInput::FinishBgCapture { generation, runner, bucket, .. } => match out {
+                CaptureOutput::Stashed(outcome) => {
+                    &&& (pre.spec_is_bg_cancelled(generation) ==> (
+                        outcome == StashOutcome::DroppedCancelled
+                            && !post.stash.dom_spec().contains((generation, (runner, bucket)))
+                    ))
+                    &&& (outcome == StashOutcome::Stashed ==> (
+                        !pre.spec_is_bg_cancelled(generation)
+                            && post.stash.dom_spec().contains((generation, (runner, bucket)))
+                    ))
+                }
+                _ => false,
+            },
+            CaptureInput::FinishActiveWork => out == CaptureOutput::Ack && post.active_work.is_none(),
+            CaptureInput::TakeForInstall { generation, runner, bucket } => match out {
+                CaptureOutput::Install(decision) => {
+                    &&& (pre.spec_is_bg_cancelled(generation)
+                        ==> decision == InstallDecision::DropCancelled)
+                    &&& (matches!(decision, InstallDecision::Install { .. }) ==> (
+                        !pre.spec_is_bg_cancelled(generation)
+                            && post.readiness_ready.dom_spec().contains((generation, (runner, bucket)))
+                    ))
+                }
+                _ => false,
+            },
+            CaptureInput::OnDemandCapture { generation, .. } => match out {
+                CaptureOutput::OnDemand(decision) => {
+                    &&& (pre.retired.dom_spec().contains(generation)
+                        ==> decision == OnDemandDecision::Retired)
+                    &&& (matches!(decision, OnDemandDecision::CaptureNow) ==> (
+                        !pre.retired.dom_spec().contains(generation)
+                            && post.readiness_ready == pre.readiness_ready
+                    ))
+                }
+                _ => false,
+            },
+            CaptureInput::FailReadiness { generation } => out == CaptureOutput::Ack
+                && post.readiness_failed.dom_spec().contains(generation),
+            CaptureInput::ForgetReadiness { generation } => out == CaptureOutput::Ack
+                && !post.readiness_order.dom_spec().contains(generation)
+                && !post.readiness_failed.dom_spec().contains(generation),
+        }
+    }
+
     /// Steps one [`CaptureInput`] synchronously and returns its [`CaptureOutput`].
     pub fn step(&mut self, input: CaptureInput) -> (out: CaptureOutput)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            Self::spec_step_out(*old(self), *final(self), input, out),
     {
         match input {
             CaptureInput::RegisterInstance { runner, generation } => {
@@ -1463,6 +1699,8 @@ impl Machine for CaptureCoordinator {
     type Output = CaptureOutput;
 
     closed spec fn inv(&self) -> bool {
+        &&& self.queued_work.wf()
+        &&& self.renew_pending.wf()
         &&& self.default_instances.wf()
         &&& self.stash.wf()
         &&& self.completed.wf()
@@ -1483,13 +1721,21 @@ impl Machine for CaptureCoordinator {
         &&& self.spec_renew_valid()
     }
 
-    closed spec fn spec_step(pre: Self, post: Self, _input: Self::Input) -> bool {
-        pre.inv() && post.inv()
+    closed spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& pre.inv()
+        &&& post.inv()
+        &&& post.outputs.view().len() == pre.outputs.view().len() + 1
+        &&& post.outputs.view().drop_last() =~= pre.outputs.view()
+        &&& Self::spec_step_out(pre, post, input, post.outputs.view().last())
     }
 
     fn take(&mut self, input: Self::Input) {
         let out = self.step(input);
         self.outputs.push_back(out);
+        proof {
+            assert(self.outputs.view().drop_last() =~= old(self).outputs.view());
+            assert(self.outputs.view().last() == out);
+        }
     }
 
     fn next(&mut self) -> Option<Self::Output> {

@@ -2,10 +2,9 @@
 //! dual-arena physical segment management (`[ImmutableArena | GuardPage | MutableArena]`) and
 //! hardware write-protected `TableRing` slot reuse.
 //!
-//! `backends/engine/src/memory/pool/{arena,tables}.rs` are stateless execution shells over these
-//! machines: every VMM segment map/park/migrate/detach/restore decision and every `TableRing`
-//! slot acquisition / delta-replay vs. full-rebuild decision is gated here and verified in place
-//! by Verus.
+//! `backends/engine/src/storage/pool/` wraps these machines: every VMM segment
+//! map/park/migrate/detach/restore decision and every `TableRing` slot acquisition /
+//! delta-replay vs. full-rebuild decision is gated here and verified in place by Verus.
 
 use vstd::prelude::*;
 
@@ -1006,6 +1005,26 @@ impl DualPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_outputs().len() == old(self).spec_outputs().len() + 1,
+            (old(self).spec_pending() is None
+                && handle.wf()
+                && old(self).spec_ro_slots().len() + old(self).spec_rw_slots().len()
+                    + old(self).spec_free_slots().len() < old(self).spec_capacity()
+                && !seq_contains_id(old(self).spec_ro_slots(), handle.handle_id)
+                && !seq_contains_id(old(self).spec_rw_slots(), handle.handle_id)
+                && !seq_contains_id(old(self).spec_free_slots(), handle.handle_id)) ==> {
+                &&& final(self).spec_slots_of(subregion)
+                    == old(self).spec_slots_of(subregion).push(handle)
+                &&& final(self).spec_slots_of(Self::spec_peer(subregion))
+                    == old(self).spec_slots_of(Self::spec_peer(subregion))
+                &&& final(self).spec_free_slots() == old(self).spec_free_slots()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(DualPoolOutput::Seeded {
+                        subregion,
+                        slot_idx: old(self).spec_slots_of(subregion).len() as usize,
+                        handle_id: handle.handle_id,
+                    })
+            },
     {
         if self.pending.is_some() {
             return self.refuse(DualPoolRule::ActiveRetire);
@@ -1043,6 +1062,22 @@ impl DualPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_ro_slots() == old(self).spec_ro_slots(),
+            final(self).spec_rw_slots() == old(self).spec_rw_slots(),
+            final(self).spec_outputs().len() == old(self).spec_outputs().len() + 1,
+            (handle.wf()
+                && old(self).spec_ro_slots().len() + old(self).spec_rw_slots().len()
+                    + old(self).spec_free_slots().len() < old(self).spec_capacity()
+                && !seq_contains_id(old(self).spec_ro_slots(), handle.handle_id)
+                && !seq_contains_id(old(self).spec_rw_slots(), handle.handle_id)
+                && !seq_contains_id(old(self).spec_free_slots(), handle.handle_id)) ==> {
+                &&& final(self).spec_free_slots().len() == old(self).spec_free_slots().len() + 1
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(DualPoolOutput::Parked {
+                        handle_id: handle.handle_id,
+                        front,
+                    })
+            },
     {
         if handle.column != owner_column(handle.owner) {
             return self.refuse(DualPoolRule::InvalidColumn);
@@ -1601,6 +1636,28 @@ impl DualPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_ro_slots() == old(self).spec_ro_slots(),
+            final(self).spec_rw_slots() == old(self).spec_rw_slots(),
+            final(self).spec_free_slots() == old(self).spec_free_slots(),
+            final(self).spec_outputs().len() == old(self).spec_outputs().len() + 1,
+            (old(self).spec_pending() is None
+                && count > 0
+                && count <= old(self).spec_slots_of(spec_retire_source(kind)).len()) ==> {
+                let source = spec_retire_source(kind);
+                let new_units = (old(self).spec_slots_of(source).len() - count) as usize;
+                &&& final(self).spec_pending() == Some(RetireState {
+                    kind,
+                    count,
+                    new_extent_units: new_units,
+                    lease_drained: false,
+                    publish_drained: !spec_needs_publish_drain(kind),
+                })
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(DualPoolOutput::ShrinkExtent {
+                        source,
+                        new_units,
+                    })
+            },
     {
         if self.pending.is_some() {
             return self.refuse(DualPoolRule::ActiveRetire);
@@ -1632,6 +1689,18 @@ impl DualPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_ro_slots() == old(self).spec_ro_slots(),
+            final(self).spec_rw_slots() == old(self).spec_rw_slots(),
+            final(self).spec_free_slots() == old(self).spec_free_slots(),
+            match old(self).spec_pending() {
+                None => final(self).spec_pending() is None
+                    && final(self).spec_outputs()
+                        == old(self).spec_outputs().push(DualPoolOutput::Refused {
+                            rule: DualPoolRule::NoActiveRetire,
+                        }),
+                Some(p) => final(self).spec_pending() == Some(RetireState { lease_drained: true, ..p })
+                    && final(self).spec_outputs() == old(self).spec_outputs(),
+            },
     {
         match self.pending {
             None => self.refuse(DualPoolRule::NoActiveRetire),
@@ -1647,6 +1716,19 @@ impl DualPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_ro_slots() == old(self).spec_ro_slots(),
+            final(self).spec_rw_slots() == old(self).spec_rw_slots(),
+            final(self).spec_free_slots() == old(self).spec_free_slots(),
+            match old(self).spec_pending() {
+                None => final(self).spec_pending() is None
+                    && final(self).spec_outputs()
+                        == old(self).spec_outputs().push(DualPoolOutput::Refused {
+                            rule: DualPoolRule::NoActiveRetire,
+                        }),
+                Some(p) => final(self).spec_pending()
+                    == Some(RetireState { publish_drained: true, ..p })
+                    && final(self).spec_outputs() == old(self).spec_outputs(),
+            },
     {
         match self.pending {
             None => self.refuse(DualPoolRule::NoActiveRetire),
@@ -1662,6 +1744,21 @@ impl DualPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_ro_slots() == old(self).spec_ro_slots(),
+            final(self).spec_rw_slots() == old(self).spec_rw_slots(),
+            final(self).spec_free_slots() == old(self).spec_free_slots(),
+            final(self).spec_pending() is None,
+            match old(self).spec_pending() {
+                None => final(self).spec_outputs()
+                    == old(self).spec_outputs().push(DualPoolOutput::Refused {
+                        rule: DualPoolRule::NoActiveRetire,
+                    }),
+                Some(_) => final(self).spec_outputs()
+                    == old(self).spec_outputs().push(DualPoolOutput::RestoreExtent {
+                        ro_units: old(self).spec_ro_slots().len() as usize,
+                        rw_units: old(self).spec_rw_slots().len() as usize,
+                    }),
+            },
     {
         if self.pending.is_none() {
             return self.refuse(DualPoolRule::NoActiveRetire);
@@ -2597,6 +2694,16 @@ impl DualPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_outputs().len() == old(self).spec_outputs().len() + 1,
+            old(self).spec_pending() is Some ==> {
+                &&& final(self).spec_ro_slots() == old(self).spec_ro_slots()
+                &&& final(self).spec_rw_slots() == old(self).spec_rw_slots()
+                &&& final(self).spec_free_slots() == old(self).spec_free_slots()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(DualPoolOutput::Refused {
+                        rule: DualPoolRule::ActiveRetire,
+                    })
+            },
     {
         if self.pending.is_some() {
             return self.refuse(DualPoolRule::ActiveRetire);
@@ -2677,6 +2784,46 @@ impl Machine for DualPool {
     open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
         &&& post.spec_guard_isolated()
         &&& match input {
+            DualPoolInput::SeedMapped { subregion, handle } => {
+                &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
+                &&& ((pre.spec_pending() is None
+                    && handle.wf()
+                    && pre.spec_ro_slots().len() + pre.spec_rw_slots().len()
+                        + pre.spec_free_slots().len() < pre.spec_capacity()
+                    && !seq_contains_id(pre.spec_ro_slots(), handle.handle_id)
+                    && !seq_contains_id(pre.spec_rw_slots(), handle.handle_id)
+                    && !seq_contains_id(pre.spec_free_slots(), handle.handle_id)) ==> {
+                    &&& post.spec_slots_of(subregion)
+                        == pre.spec_slots_of(subregion).push(handle)
+                    &&& post.spec_slots_of(Self::spec_peer(subregion))
+                        == pre.spec_slots_of(Self::spec_peer(subregion))
+                    &&& post.spec_free_slots() == pre.spec_free_slots()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(DualPoolOutput::Seeded {
+                            subregion,
+                            slot_idx: pre.spec_slots_of(subregion).len() as usize,
+                            handle_id: handle.handle_id,
+                        })
+                })
+            }
+            DualPoolInput::AllocateParked { handle, front } => {
+                &&& post.spec_ro_slots() == pre.spec_ro_slots()
+                &&& post.spec_rw_slots() == pre.spec_rw_slots()
+                &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
+                &&& ((handle.wf()
+                    && pre.spec_ro_slots().len() + pre.spec_rw_slots().len()
+                        + pre.spec_free_slots().len() < pre.spec_capacity()
+                    && !seq_contains_id(pre.spec_ro_slots(), handle.handle_id)
+                    && !seq_contains_id(pre.spec_rw_slots(), handle.handle_id)
+                    && !seq_contains_id(pre.spec_free_slots(), handle.handle_id)) ==> {
+                    &&& post.spec_free_slots().len() == pre.spec_free_slots().len() + 1
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(DualPoolOutput::Parked {
+                            handle_id: handle.handle_id,
+                            front,
+                        })
+                })
+            }
             DualPoolInput::MapFree { target, count } => {
                 (pre.spec_pending() is None
                     && count > 0
@@ -2687,6 +2834,60 @@ impl Machine for DualPool {
                     &&& forall|i: int|
                         pre.spec_slots_of(target).len() <= i < post.spec_slots_of(target).len()
                             ==> (#[trigger] post.spec_slots_of(target)[i]).owner == target
+                }
+            }
+            DualPoolInput::BeginRetire { kind, count } => {
+                &&& post.spec_ro_slots() == pre.spec_ro_slots()
+                &&& post.spec_rw_slots() == pre.spec_rw_slots()
+                &&& post.spec_free_slots() == pre.spec_free_slots()
+                &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
+                &&& ((pre.spec_pending() is None
+                    && count > 0
+                    && count <= pre.spec_slots_of(spec_retire_source(kind)).len()) ==> {
+                    let source = spec_retire_source(kind);
+                    let new_units = (pre.spec_slots_of(source).len() - count) as usize;
+                    &&& post.spec_pending() == Some(RetireState {
+                        kind,
+                        count,
+                        new_extent_units: new_units,
+                        lease_drained: false,
+                        publish_drained: !spec_needs_publish_drain(kind),
+                    })
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(DualPoolOutput::ShrinkExtent {
+                            source,
+                            new_units,
+                        })
+                })
+            }
+            DualPoolInput::ObserveLeaseDrain => {
+                &&& post.spec_ro_slots() == pre.spec_ro_slots()
+                &&& post.spec_rw_slots() == pre.spec_rw_slots()
+                &&& post.spec_free_slots() == pre.spec_free_slots()
+                &&& match pre.spec_pending() {
+                    None => post.spec_pending() is None
+                        && post.spec_outputs()
+                            == pre.spec_outputs().push(DualPoolOutput::Refused {
+                                rule: DualPoolRule::NoActiveRetire,
+                            }),
+                    Some(p) => post.spec_pending()
+                        == Some(RetireState { lease_drained: true, ..p })
+                        && post.spec_outputs() == pre.spec_outputs(),
+                }
+            }
+            DualPoolInput::ObservePublishDrain => {
+                &&& post.spec_ro_slots() == pre.spec_ro_slots()
+                &&& post.spec_rw_slots() == pre.spec_rw_slots()
+                &&& post.spec_free_slots() == pre.spec_free_slots()
+                &&& match pre.spec_pending() {
+                    None => post.spec_pending() is None
+                        && post.spec_outputs()
+                            == pre.spec_outputs().push(DualPoolOutput::Refused {
+                                rule: DualPoolRule::NoActiveRetire,
+                            }),
+                    Some(p) => post.spec_pending()
+                        == Some(RetireState { publish_drained: true, ..p })
+                        && post.spec_outputs() == pre.spec_outputs(),
                 }
             }
             DualPoolInput::CompleteRetire => match pre.spec_pending() {
@@ -2701,6 +2902,23 @@ impl Machine for DualPool {
                 }
                 _ => true,
             },
+            DualPoolInput::CancelRetire => {
+                &&& post.spec_ro_slots() == pre.spec_ro_slots()
+                &&& post.spec_rw_slots() == pre.spec_rw_slots()
+                &&& post.spec_free_slots() == pre.spec_free_slots()
+                &&& post.spec_pending() is None
+                &&& match pre.spec_pending() {
+                    None => post.spec_outputs()
+                        == pre.spec_outputs().push(DualPoolOutput::Refused {
+                            rule: DualPoolRule::NoActiveRetire,
+                        }),
+                    Some(_) => post.spec_outputs()
+                        == pre.spec_outputs().push(DualPoolOutput::RestoreExtent {
+                            ro_units: pre.spec_ro_slots().len() as usize,
+                            rw_units: pre.spec_rw_slots().len() as usize,
+                        }),
+                }
+            }
             DualPoolInput::Detach {
                 subregion,
                 keep_owned,
@@ -2749,7 +2967,18 @@ impl Machine for DualPool {
                         == pre.spec_total_owned(peer) - pre.spec_peer_borrowed(peer)
                 })
             }
-            _ => true,
+            DualPoolInput::Restore { .. } => {
+                &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
+                &&& (pre.spec_pending() is Some ==> {
+                    &&& post.spec_ro_slots() == pre.spec_ro_slots()
+                    &&& post.spec_rw_slots() == pre.spec_rw_slots()
+                    &&& post.spec_free_slots() == pre.spec_free_slots()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(DualPoolOutput::Refused {
+                            rule: DualPoolRule::ActiveRetire,
+                        })
+                })
+            }
         }
     }
 
@@ -3031,6 +3260,19 @@ impl TableRingModel {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_cursor() == old(self).spec_cursor(),
+            final(self).spec_slot_leases() == old(self).spec_slot_leases(),
+            final(self).spec_slot_gen() == old(self).spec_slot_gen(),
+            if old(self).spec_host_gen() == u64::MAX {
+                &&& final(self).spec_host_gen() == old(self).spec_host_gen()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::Capacity,
+                    })
+            } else {
+                &&& final(self).spec_host_gen() == old(self).spec_host_gen() + 1
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+            },
     {
         if self.host_gen == u64::MAX {
             return self.refuse(TableRingRule::Capacity);
@@ -3048,7 +3290,12 @@ impl TableRingModel {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_cursor() == old(self).spec_cursor(),
+            final(self).spec_slot_leases() == old(self).spec_slot_leases(),
+            final(self).spec_slot_gen() == old(self).spec_slot_gen(),
+            final(self).spec_host_gen() == old(self).spec_host_gen(),
             final(self).spec_history_base_gen() == final(self).spec_host_gen(),
+            final(self).spec_outputs() == old(self).spec_outputs(),
     {
         self.history_base_gen = self.host_gen;
         self.history_len = 0;
@@ -3059,6 +3306,29 @@ impl TableRingModel {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_cursor() == old(self).spec_cursor(),
+            final(self).spec_slot_gen() == old(self).spec_slot_gen(),
+            final(self).spec_host_gen() == old(self).spec_host_gen(),
+            if slot >= old(self).spec_depth() {
+                &&& final(self).spec_slot_leases() == old(self).spec_slot_leases()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::UnknownSlot,
+                    })
+            } else if old(self).spec_slot_leases()[slot as int] == u32::MAX {
+                &&& final(self).spec_slot_leases() == old(self).spec_slot_leases()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::Capacity,
+                    })
+            } else {
+                &&& final(self).spec_slot_leases()
+                    == old(self).spec_slot_leases().update(
+                        slot as int,
+                        (old(self).spec_slot_leases()[slot as int] + 1) as u32,
+                    )
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+            },
     {
         if slot >= self.depth {
             return self.refuse(TableRingRule::UnknownSlot);
@@ -3075,6 +3345,29 @@ impl TableRingModel {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_cursor() == old(self).spec_cursor(),
+            final(self).spec_slot_gen() == old(self).spec_slot_gen(),
+            final(self).spec_host_gen() == old(self).spec_host_gen(),
+            if slot >= old(self).spec_depth() {
+                &&& final(self).spec_slot_leases() == old(self).spec_slot_leases()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::UnknownSlot,
+                    })
+            } else if old(self).spec_slot_leases()[slot as int] == 0 {
+                &&& final(self).spec_slot_leases() == old(self).spec_slot_leases()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(TableRingOutput::Refused {
+                        rule: TableRingRule::LeaseUnderflow,
+                    })
+            } else {
+                &&& final(self).spec_slot_leases()
+                    == old(self).spec_slot_leases().update(
+                        slot as int,
+                        (old(self).spec_slot_leases()[slot as int] - 1) as u32,
+                    )
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+            },
     {
         if slot >= self.depth {
             return self.refuse(TableRingRule::UnknownSlot);
@@ -3267,7 +3560,79 @@ impl Machine for TableRingModel {
                     })
                 }
             }
-            _ => true,
+            TableRingInput::HostDelta => {
+                &&& post.spec_cursor() == pre.spec_cursor()
+                &&& post.spec_slot_leases() == pre.spec_slot_leases()
+                &&& post.spec_slot_gen() == pre.spec_slot_gen()
+                &&& if pre.spec_host_gen() == u64::MAX {
+                    &&& post.spec_host_gen() == pre.spec_host_gen()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(TableRingOutput::Refused {
+                            rule: TableRingRule::Capacity,
+                        })
+                } else {
+                    &&& post.spec_host_gen() == pre.spec_host_gen() + 1
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                }
+            }
+            TableRingInput::HostOverflow => {
+                &&& post.spec_cursor() == pre.spec_cursor()
+                &&& post.spec_slot_leases() == pre.spec_slot_leases()
+                &&& post.spec_slot_gen() == pre.spec_slot_gen()
+                &&& post.spec_host_gen() == pre.spec_host_gen()
+                &&& post.spec_history_base_gen() == post.spec_host_gen()
+                &&& post.spec_outputs() == pre.spec_outputs()
+            }
+            TableRingInput::GrantReadLease { slot } => {
+                &&& post.spec_cursor() == pre.spec_cursor()
+                &&& post.spec_slot_gen() == pre.spec_slot_gen()
+                &&& post.spec_host_gen() == pre.spec_host_gen()
+                &&& if slot >= pre.spec_depth() {
+                    &&& post.spec_slot_leases() == pre.spec_slot_leases()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(TableRingOutput::Refused {
+                            rule: TableRingRule::UnknownSlot,
+                        })
+                } else if pre.spec_slot_leases()[slot as int] == u32::MAX {
+                    &&& post.spec_slot_leases() == pre.spec_slot_leases()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(TableRingOutput::Refused {
+                            rule: TableRingRule::Capacity,
+                        })
+                } else {
+                    &&& post.spec_slot_leases()
+                        == pre.spec_slot_leases().update(
+                            slot as int,
+                            (pre.spec_slot_leases()[slot as int] + 1) as u32,
+                        )
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                }
+            }
+            TableRingInput::ReturnReadLease { slot } => {
+                &&& post.spec_cursor() == pre.spec_cursor()
+                &&& post.spec_slot_gen() == pre.spec_slot_gen()
+                &&& post.spec_host_gen() == pre.spec_host_gen()
+                &&& if slot >= pre.spec_depth() {
+                    &&& post.spec_slot_leases() == pre.spec_slot_leases()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(TableRingOutput::Refused {
+                            rule: TableRingRule::UnknownSlot,
+                        })
+                } else if pre.spec_slot_leases()[slot as int] == 0 {
+                    &&& post.spec_slot_leases() == pre.spec_slot_leases()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(TableRingOutput::Refused {
+                            rule: TableRingRule::LeaseUnderflow,
+                        })
+                } else {
+                    &&& post.spec_slot_leases()
+                        == pre.spec_slot_leases().update(
+                            slot as int,
+                            (pre.spec_slot_leases()[slot as int] - 1) as u32,
+                        )
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                }
+            }
         }
     }
 
@@ -3292,14 +3657,7 @@ impl Machine for TableRingModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn drain<M: Machine>(m: &mut M) -> Vec<M::Output> {
-        let mut out = Vec::new();
-        while let Some(o) = m.next() {
-            out.push(o);
-        }
-        out
-    }
+    use crate::machine::drain;
 
     fn ro_handle(id: u64) -> SlotHandle {
         SlotHandle {
