@@ -624,6 +624,9 @@ fn capture_on_demand(
     let generation = kernels.number();
     let graphs = capture.graphs();
     let began = Instant::now();
+    // Re-profile cold or `evict_unused`-evicted buckets if their cached profile was recorded under
+    // a replaced model generation whose kernel keys are no longer in `kernels`.
+    graphs.refresh_profile_if_stale(capture, bucket, serving, kernels)?;
     let first = graphs.first_uses(bucket, serving, kernels, used)?;
     let key = (*runner, bucket.clone());
     if !first.is_empty() || force_replan || !planned.contains(&key) {
@@ -1223,6 +1226,7 @@ fn capture_bucket(
     }
 
     let began = Instant::now();
+    graphs.refresh_profile_if_stale(capture, bucket, serving, &work.kernels)?;
     let first = graphs.first_uses(bucket, serving, &work.kernels, used)?;
     let key = (runner, bucket.clone());
     let own_instances = work.instances.contains_key(&runner);

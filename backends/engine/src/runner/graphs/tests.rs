@@ -1483,3 +1483,116 @@ fn media_launch_barriers_align_lazy_instantiation_abort_before_replay_and_close_
         "worker shutdown must close all registered per-function media barriers"
     );
 }
+
+#[test]
+fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
+    let (runner, serving) = captured();
+    let buckets = runner.buckets();
+    assert!(
+        buckets.len() >= 2,
+        "test runner must hold at least 2 buckets"
+    );
+    let active = buckets[0].clone();
+    let unused = buckets[1].clone();
+
+    // Idle runner (`all uses == 0`) evicts nothing.
+    assert!(runner.graphs.evict_unused().is_empty());
+
+    // Record active replay on `active` so `unused` is eligible for pre-update eviction.
+    runner
+        .graphs
+        .state
+        .borrow_mut()
+        .uses
+        .insert(active.clone(), 12);
+    let evicted = runner.graphs.evict_unused();
+    assert!(evicted.contains(&unused));
+    assert!(!evicted.contains(&active));
+    assert_eq!(runner.graphs.needs_capture(&unused), Some(serving.number()));
+
+    // Simulate a replaced-model generation whose `unused` cached profile held an old-package
+    // kernel key absent from `next`: commit prunes the stale profile and on-demand capture
+    // re-profiles `unused` against the active model without error.
+    let stale_parsed = builder::Key::parse(&"1".repeat(64)).unwrap();
+    let stale_key = format!("all_reduce_add_rms_norm package {stale_parsed}");
+    let serving_with_stale = Arc::new(
+        serving
+            .next(serving.number())
+            .with_modules([(stale_parsed, unlaunched_kernel())]),
+    );
+    runner
+        .graphs
+        .state
+        .borrow_mut()
+        .generations
+        .insert(serving.number(), Arc::clone(&serving_with_stale));
+    runner
+        .graphs
+        .state
+        .borrow_mut()
+        .profiles
+        .get_mut(&unused)
+        .unwrap()
+        .push((
+            std::borrow::Cow::Borrowed("all_reduce_add_rms_norm"),
+            stale_key.clone(),
+            String::new(),
+        ));
+
+    let next = Arc::new(serving.next(serving.number() + 1));
+    let prepared = runner
+        .graphs
+        .prepare(vec![active.clone()], Arc::clone(&next))
+        .unwrap();
+    assert_eq!(prepared, vec![active.clone()]);
+    let beside = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+    let graph = beside.graphs().capture(&*beside, &active, &next).unwrap();
+    runner
+        .graphs
+        .install(&active, next.number(), Some(graph))
+        .unwrap();
+    runner
+        .graphs
+        .switch_buckets(next.number(), std::slice::from_ref(&active))
+        .unwrap();
+    runner.graphs.switch(next.number()).unwrap();
+    runner.graphs.commit(next.number()).unwrap();
+
+    // Commit pruned the stale profile of `unused`; `Graphs::keys()` no longer contains `stale_key`.
+    assert!(
+        !runner
+            .graphs
+            .keys()
+            .iter()
+            .any(|(_, key)| key == &stale_key)
+    );
+
+    // On-demand capture of `unused` under `next` refreshes its profile and succeeds.
+    let renewed = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+    renewed
+        .graphs()
+        .refresh_profile_if_stale(&*renewed, &unused, None, &next)
+        .unwrap();
+    let _first = renewed
+        .graphs()
+        .first_uses(&unused, None, &next, &FirstUses::default())
+        .unwrap();
+    let on_demand = renewed.graphs().capture(&*renewed, &unused, &next).unwrap();
+    runner
+        .graphs
+        .install_on_demand(&unused, next.number(), on_demand)
+        .unwrap();
+    assert_eq!(runner.graphs.needs_capture(&unused), None);
+
+    // A generation genuinely missing a kernel launched by the current model is still refused.
+    let missing_gen = Arc::new(crate::modules::kernels::generation(next.number() + 1));
+    renewed
+        .graphs()
+        .refresh_profile_if_stale(&*renewed, &unused, Some(&next), &missing_gen)
+        .unwrap();
+    let err = renewed
+        .graphs()
+        .first_uses(&unused, Some(&next), &missing_gen, &FirstUses::default())
+        .unwrap_err();
+    assert!(matches!(err, Error::Interface(_)), "{err}");
+}

@@ -1726,6 +1726,33 @@ impl Graphs {
         Ok(needs_generation_capture(&profiled, held, serving, next))
     }
 
+    /// Re-profiles `bucket` against `runner` when no profile is held or the held profile
+    /// references kernel keys absent from `next` (for example, an uncaptured or `evict_unused`-
+    /// dropped bucket whose cached startup profile still points at a replaced model generation's
+    /// kernel keys). Callers still invoke [`Self::first_uses`] afterwards, so a generation that
+    /// genuinely lacks a kernel launched by `runner` is still refused.
+    pub(crate) fn refresh_profile_if_stale(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        serving: Option<&Generation>,
+        next: &Generation,
+    ) -> Result<()> {
+        let stale = {
+            let state = self.state.borrow();
+            match state.profiles.get(bucket) {
+                None => true,
+                Some(profiled) => self
+                    .verify_generation_launches(bucket, profiled, serving, next)
+                    .is_err(),
+            }
+        };
+        if stale {
+            self.profile(runner, bucket)?;
+        }
+        Ok(())
+    }
+
     /// The native kernels `bucket`'s forward launches under `next` whose first use has not run on
     /// the device (`used`, [`FirstUses`]): a planning walk of the bucket ([`Graphs::plan`]) plans
     /// them before its capture, and the caller records them in `used` once it did. Empty when
