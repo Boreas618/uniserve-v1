@@ -633,11 +633,14 @@ pub(crate) fn bind(
         })()?;
         host_tasks.push(task);
     }
+    let host_ctx = crate::process::control::host::SlotContext::current();
     let host_registrations: Vec<Result<Vec<Place>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = host_tasks
             .into_iter()
             .map(|task| {
+                let host_ctx = host_ctx.clone();
                 scope.spawn(move || -> Result<Vec<Place>> {
+                    let _ctx = host_ctx.enter();
                     let Some((client, cache, device, host, part, names)) = task else {
                         return Ok(Vec::new());
                     };

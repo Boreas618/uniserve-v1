@@ -26,7 +26,7 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{IntoRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result, bail};
@@ -43,9 +43,6 @@ use service::{Connection, lock};
 use super::super::ingress::egress;
 use super::{Input, state_shared_memory};
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
-
-/// Process-wide hardware runtime owned by the active `EngineHost` in this OS process.
-static HOST_RUNTIME: Mutex<Option<Arc<dyn DeviceRuntime>>> = Mutex::new(None);
 
 /// Weights and KV-encoding identity of one active epoch slot hosted in this `EngineHost`.
 ///
@@ -99,28 +96,20 @@ impl SlotModelSignature {
     }
 }
 
-fn slot_models() -> &'static Mutex<HashMap<(String, u64), SlotModelSignature>> {
-    static MODELS: OnceLock<Mutex<HashMap<(String, u64), SlotModelSignature>>> = OnceLock::new();
-    MODELS.get_or_init(|| Mutex::new(HashMap::new()))
-}
+type SlotModelMap = Arc<Mutex<HashMap<(String, u64), SlotModelSignature>>>;
 
-pub(crate) fn register_slot_model(deployment: &str, epoch: u64, signature: SlotModelSignature) {
-    lock(slot_models()).insert((deployment.to_owned(), epoch), signature);
-}
-
-pub(crate) fn unregister_slot_model(deployment: &str, epoch: u64) {
-    lock(slot_models()).remove(&(deployment.to_owned(), epoch));
-}
-
-/// Returns `true` iff both `pred_epoch` and `target_epoch` of `deployment` are registered in this
-/// host with identical model weights and KV-cache element encodings and `target_epoch` has prefix
-/// caching enabled.
+/// Returns `true` iff both `pred_epoch` and `target_epoch` of `deployment` are registered in the
+/// active `EngineHost`'s [`SlotContext`] with identical model weights and KV-cache element
+/// encodings and `target_epoch` has prefix caching enabled.
 pub(crate) fn slots_prefix_compatible(
     deployment: &str,
     pred_epoch: u64,
     target_epoch: u64,
 ) -> bool {
-    let models = lock(slot_models());
+    let Some(slot_models) = CURRENT_SLOT.with(|cell| cell.borrow().slot_models.clone()) else {
+        return false;
+    };
+    let models = lock(&slot_models);
     let Some(pred) = models.get(&(deployment.to_owned(), pred_epoch)) else {
         return false;
     };
@@ -144,6 +133,7 @@ pub(crate) struct SlotContext {
     pub(crate) egress: Option<Arc<egress::Relay>>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
+    slot_models: Option<SlotModelMap>,
 }
 
 /// RAII guard restoring the calling thread's previous [`SlotContext`], [`ops::SourceScope`], and
@@ -164,15 +154,12 @@ impl Drop for SlotContextGuard {
 }
 
 impl SlotContext {
-    /// Captures the calling thread's active slot context (falling back to the process-wide
-    /// `HOST_RUNTIME` and `ops::current_scope()` when unset on the thread).
+    /// Captures the calling thread's active slot context (inheriting `ops::current_scope()` when
+    /// unset on the slot context itself).
     pub(crate) fn current() -> Self {
         let mut ctx = CURRENT_SLOT.with(|cell| cell.borrow().clone());
         if ctx.source_scope.is_none() {
             ctx.source_scope = ops::current_scope();
-        }
-        if ctx.runtime.is_none() {
-            ctx.runtime = lock(&HOST_RUNTIME).clone();
         }
         ctx
     }
@@ -193,11 +180,9 @@ impl SlotContext {
     }
 }
 
-/// Returns the active [`DeviceRuntime`] for the calling thread or resident `EngineHost`.
+/// Returns the active [`DeviceRuntime`] bound to the calling thread's [`SlotContext`], if any.
 pub(crate) fn current_runtime() -> Option<Arc<dyn DeviceRuntime>> {
-    CURRENT_SLOT
-        .with(|cell| cell.borrow().runtime.clone())
-        .or_else(|| lock(&HOST_RUNTIME).clone())
+    CURRENT_SLOT.with(|cell| cell.borrow().runtime.clone())
 }
 
 /// Returns the resident `EngineHost`'s shared [`DeviceBufferRegistry`] bound to the calling
@@ -211,22 +196,6 @@ pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
 /// reclaim discard to `EngineHost` on last-slot exit).
 pub(crate) fn has_runtime() -> bool {
     current_runtime().is_some()
-}
-
-/// RAII guard installing the process-wide `HOST_RUNTIME` for the lifetime of `run_host`.
-struct HostRuntimeGuard;
-
-impl HostRuntimeGuard {
-    fn install(runtime: Arc<dyn DeviceRuntime>) -> Self {
-        *lock(&HOST_RUNTIME) = Some(runtime);
-        Self
-    }
-}
-
-impl Drop for HostRuntimeGuard {
-    fn drop(&mut self) {
-        *lock(&HOST_RUNTIME) = None;
-    }
 }
 
 /// Unpacked payload delivered for one logical `EpochSlot` (either the initial `--launch` slot or a
@@ -474,10 +443,12 @@ where
     ) -> Result<SlotHandle>,
 {
     let device_buffers = Arc::new(DeviceBufferRegistry::new());
+    let slot_models: SlotModelMap = Arc::new(Mutex::new(HashMap::new()));
     let _runtime_scope = {
         let mut ctx = SlotContext::current();
         ctx.runtime = Some(Arc::clone(&runtime));
         ctx.device_buffers = Some(Arc::clone(&device_buffers));
+        ctx.slot_models = Some(Arc::clone(&slot_models));
         ctx.enter()
     };
     let (events_tx, events_rx): (Sender<HostEvent>, Receiver<HostEvent>) =
@@ -521,9 +492,8 @@ where
     let initial_engine = initial_launch.engine;
     let initial_deployment = initial_launch.deployment.clone();
     let initial_epoch = initial_launch.epoch;
-    register_slot_model(
-        &initial_deployment,
-        initial_epoch,
+    lock(&slot_models).insert(
+        (initial_deployment.clone(), initial_epoch),
         SlotModelSignature::of(&initial_launch.engine_config),
     );
     let initial_scope = ops::SourceScope::new();
@@ -534,7 +504,7 @@ where
         slot_done_tx.clone(),
     )
     .map_err(|error| {
-        unregister_slot_model(&initial_deployment, initial_epoch);
+        lock(&slot_models).remove(&(initial_deployment.clone(), initial_epoch));
         HostFault {
             reason: format!("spawning initial epoch slot {initial_engine}: {error:#}"),
             sticky_fault: false,
@@ -680,7 +650,8 @@ where
                     let target_deployment = payload.launch.deployment.clone();
                     let target_epoch = payload.launch.epoch;
                     let target_sig = SlotModelSignature::of(&payload.launch.engine_config);
-                    register_slot_model(&target_deployment, target_epoch, target_sig);
+                    lock(&slot_models)
+                        .insert((target_deployment.clone(), target_epoch), target_sig);
                     let scope = ops::SourceScope::new();
                     match spawn_slot(payload, Arc::clone(&runtime), scope, slot_done_tx.clone()) {
                         Ok(handle) => {
@@ -696,7 +667,7 @@ where
                             );
                         }
                         Err(error) => {
-                            unregister_slot_model(&target_deployment, target_epoch);
+                            lock(&slot_models).remove(&(target_deployment, target_epoch));
                             send_from_host(
                                 &mut control_writer,
                                 from_host::Kind::EpochSpawned(EpochSpawned {
@@ -729,7 +700,7 @@ where
             HostEvent::SlotDone(done) => {
                 let removed = slots.remove(&done.engine);
                 if let Some(deployment) = slot_deployments.remove(&done.engine) {
-                    unregister_slot_model(&deployment, done.epoch);
+                    lock(&slot_models).remove(&(deployment.clone(), done.epoch));
                     crate::scheduler::prefix_seed::unregister_epoch(&deployment, done.epoch);
                 }
 
@@ -860,7 +831,6 @@ pub(crate) fn run_host_session(
 
     let runtime =
         open_host_runtime(&initial_launch).map_err(|e| (format!("{e:#}"), false, None))?;
-    let _host_guard = HostRuntimeGuard::install(Arc::clone(&runtime));
 
     run_with_runtime(
         runtime,
@@ -1049,6 +1019,7 @@ mod tests {
         launch1.deployment = "test-deployment-coexist".to_owned();
         launch1.engine_config.kv_cache.prefix_caching = true;
 
+        let (ctx_tx, ctx_rx) = crossbeam_channel::unbounded::<SlotContext>();
         let rt_host = Arc::clone(&rt_dyn);
         let host_thread = std::thread::spawn(move || {
             run_with_runtime(
@@ -1066,6 +1037,7 @@ mod tests {
                     let mut slot_ctx = SlotContext::current();
                     slot_ctx.source_scope = Some(scope);
                     slot_ctx.runtime = Some(Arc::clone(&runtime));
+                    let _ = ctx_tx.send(slot_ctx.clone());
                     let thread = std::thread::spawn(move || {
                         let _ctx = slot_ctx.enter();
                         assert!(has_runtime());
@@ -1173,7 +1145,16 @@ mod tests {
             rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
             slab_bytes
         );
-        assert!(slots_prefix_compatible("test-deployment-coexist", 10, 20));
+        // Outside the host's SlotContext, neither runtime nor slot_models leak globally.
+        assert!(!has_runtime());
+        assert!(!slots_prefix_compatible("test-deployment-coexist", 10, 20));
+        let host_ctx = ctx_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host slot context");
+        {
+            let _entered = host_ctx.enter();
+            assert!(slots_prefix_compatible("test-deployment-coexist", 10, 20));
+        }
         assert!(!rt.was_reset());
 
         // 3. Stop Slot 1 (non-last): runtime MUST NOT reset; Slot 1's slab returns to free list.
@@ -1208,7 +1189,10 @@ mod tests {
             slab_bytes
         );
         assert_eq!(rt.slab_pool().stats(DeviceId(0)).free_slabs, 1);
-        assert!(!slots_prefix_compatible("test-deployment-coexist", 10, 20));
+        {
+            let _entered = host_ctx.enter();
+            assert!(!slots_prefix_compatible("test-deployment-coexist", 10, 20));
+        }
 
         // 4. Stop Slot 2 (last): runtime MUST reset cleanly and host thread exits Ok(()).
         daemon

@@ -141,10 +141,12 @@ impl Upstream {
         let operator = {
             let responses = responses.clone();
             let wake = wake.clone();
+            let slot_ctx = crate::process::control::host::SlotContext::current();
 
             std::thread::Builder::new()
                 .name("peer-operations".into())
                 .spawn(move || {
+                    let _ctx = slot_ctx.enter();
                     for (id, operation) in operating {
                         let response = match operate(operation) {
                             Ok(reply) => MainProcessResponse::Operated { reply },

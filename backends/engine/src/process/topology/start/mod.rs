@@ -200,9 +200,13 @@ impl EarlySanitizer {
         sanitizer.weights_published();
         sanitizer.begin_early()?;
         let worker = Arc::clone(&sanitizer);
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         let handle = std::thread::Builder::new()
             .name("sanitizer-early-succeed".to_owned())
-            .spawn(move || worker.succeed_early(predecessor, compile_timeout))
+            .spawn(move || {
+                let _ctx = slot_ctx.enter();
+                worker.succeed_early(predecessor, compile_timeout)
+            })
             .context("spawning overlapped epoch-update sanitizer thread")?;
         Ok(Self {
             sanitizer,
@@ -705,6 +709,13 @@ pub(crate) fn start(
     (schedule, slices): Loading,
     liveness: Arc<Liveness>,
 ) -> Result<Engine> {
+    // Standalone tests calling `start` outside `EngineHost` enter an isolated `SourceScope` here
+    // so `modules::kernels::{serve, start}` never touch a process-global fallback.
+    let _standalone_scope = ops::current_scope().is_none().then(|| {
+        let mut ctx = crate::process::control::host::SlotContext::current();
+        ctx.source_scope = Some(ops::SourceScope::new());
+        ctx.enter()
+    });
     // Every generation the start makes, from resolution on, keys its packages' kernels by the
     // kernel sources the launch records.
     crate::modules::kernels::serve(launch)?;
