@@ -410,8 +410,9 @@ impl Held {
                     block: (block, block),
                 })
             }
-            Scheme::Fp8 => Err(Error::new(format!(
-                "the experts at `{}` are stored as {scheme:?}, which no routed product reads",
+            Scheme::Fp8 | Scheme::Mxfp4 => Err(Error::new(format!(
+                "the experts at `{}` are stored as {scheme:?}, which no per-module routed product \
+                 reads",
                 experts.path()
             ))),
         }

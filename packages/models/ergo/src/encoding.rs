@@ -38,18 +38,6 @@ const CLOSE: &str = "<ctrl100>";
 /// The label of the assistant's turns, which the generation prompt opens.
 const ASSISTANT: &str = "Assistant";
 
-/// The roles a message may take, as the reference serving's request schema accepts them: `user`
-/// exactly, and the others in any letter case (`ChatCompletionMessageGenericParam`).
-const ROLES: [&str; 7] = [
-    "system",
-    "assistant",
-    "tool",
-    "function",
-    "developer",
-    "latest_reminder",
-    "root",
-];
-
 /// A conversation to encode, as the base states it ([`Messages`]).
 #[derive(Debug, Deserialize)]
 struct Conversation {
@@ -105,42 +93,45 @@ pub(crate) fn encode(messages: &Messages) -> Result<Prompt, Refusal> {
         .map_err(|error| Refusal::new(format!("invalid conversation: {error}")))?;
     let thinking = thinking(&conversation);
 
-    let messages = conversation
+    let turns = conversation
         .messages
         .into_iter()
-        .map(|mut message| {
-            message.role = role(&message.role)?.to_owned();
-            Ok(message)
-        })
+        .map(|message| Ok((speaker(&message.role)?, message)))
         .collect::<Result<Vec<_>, Refusal>>()?;
-    let mut ordered = order_tool_results(messages);
-    if !ordered
-        .iter()
-        .any(|message| matches!(message.role.as_str(), "system" | "developer"))
-    {
-        ordered.insert(0, system(DEFAULT_SYSTEM_PROMPT));
-    }
+    let ordered = order_tool_results(turns);
+    let has_system = ordered.iter().any(|(label, _)| *label == "System");
     let continues_last = conversation.continue_final_message == Some(true)
-        && ordered
-            .last()
-            .is_some_and(|message| message.role == "assistant");
+        && ordered.last().is_some_and(|(label, _)| *label == ASSISTANT);
 
     let mut pieces = Vec::new();
     // The tool definitions go on the first system turn only.
     let mut tools = conversation.tools.unwrap_or_default();
-    for (index, message) in ordered.iter().enumerate() {
-        let label = label(&message.role)?;
-        if index > 0 {
+    let mut emitted = false;
+    if !has_system {
+        text(&mut pieces, "System");
+        special(&mut pieces, OPEN);
+        let mut body = DEFAULT_SYSTEM_PROMPT.to_owned();
+        if !tools.is_empty() {
+            body.push_str(&tool_definitions(&std::mem::take(&mut tools))?);
+        }
+        text(&mut pieces, &body);
+        special(&mut pieces, CLOSE);
+        emitted = true;
+    }
+
+    for (index, (label, message)) in ordered.iter().enumerate() {
+        if emitted {
             text(&mut pieces, "\n");
         }
+        emitted = true;
         text(&mut pieces, label);
         special(&mut pieces, OPEN);
 
-        if message.role == "assistant" {
+        if *label == ASSISTANT {
             assistant(&mut pieces, message)?;
         } else {
             let mut body = content(message.content.as_ref())?;
-            if label == "System" && !tools.is_empty() {
+            if *label == "System" && !tools.is_empty() {
                 // One text: a system prompt ending in "\n" merges with the block's leading "\n"
                 // into one token, as in the model's training data.
                 body.push_str(&tool_definitions(&std::mem::take(&mut tools))?);
@@ -198,63 +189,46 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-/// The role `role` names, as the request schema normalizes it: `user`, or another known role in
-/// lower case.
-fn role(role: &str) -> Result<&'static str, Refusal> {
-    if role == "user" {
-        return Ok("user");
+/// Maps a message's role to its Ergo speaker label in one pass (`user` case-sensitively, other
+/// OpenAI roles case-insensitively, refusing speakerless or unknown roles).
+fn speaker(raw: &str) -> Result<&'static str, Refusal> {
+    if raw == "user" {
+        return Ok("User");
     }
-    let lower = role.to_lowercase();
-    ROLES
-        .into_iter()
-        .find(|known| *known == lower)
-        .ok_or_else(|| Refusal::of("messages", format!("unsupported message role {role:?}")))
-}
-
-/// The speaker label of `role`'s turns.
-fn label(role: &str) -> Result<&'static str, Refusal> {
-    match role {
+    match raw.to_ascii_lowercase().as_str() {
         "system" | "developer" => Ok("System"),
-        "user" => Ok("User"),
         "assistant" => Ok(ASSISTANT),
         "tool" | "function" => Ok("CodeExecutor"),
-        other => Err(Refusal::of(
+        other @ ("latest_reminder" | "root") => Err(Refusal::of(
             "messages",
             format!("Unsupported Ergo chat role: {other:?}"),
+        )),
+        _ => Err(Refusal::of(
+            "messages",
+            format!("unsupported message role {raw:?}"),
         )),
     }
 }
 
-/// A system message of `content`.
-fn system(content: &str) -> Message {
-    Message {
-        role: "system".to_owned(),
-        content: Some(Value::String(content.to_owned())),
-        reasoning_content: None,
-        tool_calls: None,
-        tool_call_id: None,
-    }
-}
-
-/// `messages` with each run of tool results after an assistant turn that made calls put in the
+/// `turns` with each run of tool results after an assistant turn that made calls put in the
 /// order of the calls they answer.
 ///
 /// The format carries no call identifier: the n-th result answers the n-th call, while a client
 /// may send results in completion order. A result matching no call keeps its place after the
 /// others; results keep their order among themselves (a stable sort), and of two calls with one
 /// identifier, a result answers the later.
-fn order_tool_results(messages: Vec<Message>) -> Vec<Message> {
-    let mut ordered = Vec::with_capacity(messages.len());
-    let mut messages = messages.into_iter().peekable();
-    while let Some(message) = messages.next() {
+fn order_tool_results(turns: Vec<(&'static str, Message)>) -> Vec<(&'static str, Message)> {
+    let mut ordered = Vec::with_capacity(turns.len());
+    let mut turns = turns.into_iter().peekable();
+    while let Some((label, message)) = turns.next() {
         let calls: Vec<Option<String>> = message
             .tool_calls
             .iter()
             .flatten()
             .map(|call| call.id.clone())
             .collect();
-        let made_calls = message.role == "assistant" && !calls.is_empty();
-        ordered.push(message);
+        let made_calls = label == ASSISTANT && !calls.is_empty();
+        ordered.push((label, message));
         if !made_calls {
             continue;
         }
@@ -266,12 +240,10 @@ fn order_tool_results(messages: Vec<Message>) -> Vec<Message> {
                 .unwrap_or(calls.len())
         };
         let mut results = Vec::new();
-        while let Some(result) =
-            messages.next_if(|next| matches!(next.role.as_str(), "tool" | "function"))
-        {
+        while let Some(result) = turns.next_if(|(next_label, _)| *next_label == "CodeExecutor") {
             results.push(result);
         }
-        results.sort_by_key(|result| position(&result.tool_call_id));
+        results.sort_by_key(|(_, result)| position(&result.tool_call_id));
         ordered.extend(results);
     }
     ordered

@@ -14,7 +14,7 @@ use hlse::mesh::{Axis, Parallel, Split};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, base};
 
-use super::layers::Linear;
+use super::linear::Linear;
 use crate::ops::{CausalConv1d, CausalConv1dArgs, TensorExt, concat};
 
 const PLE_CUDA: Source = Source::Cuda {

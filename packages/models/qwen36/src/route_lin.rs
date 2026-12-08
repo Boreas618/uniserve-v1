@@ -46,14 +46,16 @@ const HIDDEN: usize = 2048;
 const CORE_K: usize = 1024;
 const SLICE_K: usize = 512;
 const RLIN_K: usize = CORE_K + SLICE_K;
-const RLIN_ROWS: usize = 1288;
-const COMBINED_COLS: usize = 520;
 const EXPERTS: usize = 256;
 /// The routes of a token the consumer chooses (`route_select.cuh`).
 const TOP: usize = 8;
 const GATE_STRIDE: usize = 8;
 const SHARED_INTERMEDIATE: usize = 512;
-const LOCAL_SHARED: usize = 128;
+const LOCAL_SHARED: usize = SHARED_INTERMEDIATE / (NRANKS as usize);
+/// `[router (256) | sg_pad (8) | shared_gu_r0..r3 (4 * 256)]` = 1288 rows.
+const RLIN_ROWS: usize = EXPERTS + GATE_STRIDE + (NRANKS as usize) * 2 * LOCAL_SHARED;
+/// `[router (256) | sg_pad (8) | own_shared_gu (256)]` = 520 columns.
+const COMBINED_COLS: usize = EXPERTS + GATE_STRIDE + 2 * LOCAL_SHARED;
 
 /// Maximum token count served by the fused Tensor-Core `route_lin` path: a verification of
 /// three drafts (four tokens a row) over 32 rows.
@@ -61,8 +63,23 @@ pub(crate) const MAX_TOKENS: usize = 128;
 
 /// Dedicated symmetric Lamport buffer name (strictly isolated from `all_reduce_add_rms_norm`).
 const SYMMETRIC_NAME: &str = "qwen36/route_lin_ar_norm_t128";
-/// 3 ring slots x 4 rank lanes x 41216 uint4 per lane (`MAX_TOKENS` tokens of 322 uint4 each).
-const SYMMETRIC_BYTES: usize = 3 * 4 * 41216 * 16;
+/// Ring slot count for the zero-barrier Lamport protocol (`route_lin.cu`).
+const RING_SLOTS: usize = 3;
+const UINT4_BYTES: usize = 16;
+const BF16_PER_UINT4: usize = UINT4_BYTES / 2;
+/// `out_proj` BF16 elements per token (`HIDDEN / 8 = 256` uint4).
+const OUT_UINT4: usize = HIDDEN / BF16_PER_UINT4;
+/// Router logits + padded shared-expert gate per token (`(EXPERTS + GATE_STRIDE) / 8 = 33` uint4).
+const ROUTER_UINT4: usize = (EXPERTS + GATE_STRIDE) / BF16_PER_UINT4;
+/// One rank's local `[shared_gate | shared_up]` per token (`2 * LOCAL_SHARED / 8 = 32` uint4).
+const SHARED_GU_UINT4: usize = (2 * LOCAL_SHARED) / BF16_PER_UINT4;
+/// Per-token uint4 stride inside one rank lane, rounded up to an even count for 256-bit
+/// (`v4.u64`) clear stores (`256 + 33 + 32 = 321` -> `322` uint4).
+const TOKEN_UINT4: usize = (OUT_UINT4 + ROUTER_UINT4 + SHARED_GU_UINT4).next_multiple_of(2);
+/// Per-rank lane extent in uint4 (`MAX_TOKENS * TOKEN_UINT4 = 41216`).
+const LANE_UINT4: usize = MAX_TOKENS * TOKEN_UINT4;
+/// Total symmetric region bytes: `RING_SLOTS * NRANKS * LANE_UINT4 * UINT4_BYTES`.
+const SYMMETRIC_BYTES: usize = RING_SLOTS * (NRANKS as usize) * LANE_UINT4 * UINT4_BYTES;
 /// `lstate[0]` = seq, `lstate[1]` = arrive, `lstate[2..4]` = `slot_clear_tokens[3]`.
 const SYMMETRIC_LOCAL_BYTES: usize = 256;
 /// Pre-filled `-0.0bf16` sentinel (`0x8000` in every 16-bit halfword) -> zero init barrier needed.
@@ -178,11 +195,30 @@ impl RouteLin {
         Ok(Some(Self { w_rlin, rank }))
     }
 
-    /// Reserves the dedicated symmetric Lamport buffer on `Axis::Tensor`.
+    /// Reserves the dedicated symmetric Lamport buffer on `Axis::Tensor` and returns it only when
+    /// `tokens` and the activation/residual dtypes satisfy this fused path's contract.
     ///
-    /// Callers MUST invoke this unconditionally before filtering on `tokens <= MAX_TOKENS` so
-    /// every profile run reserves the buffer before any CUDA-graph capture begins.
-    pub(crate) fn reserve_symmetric(&self) -> Result<Option<collective::Symmetric>> {
+    /// Reservation executes unconditionally before checking `tokens` or dtypes so every warmup /
+    /// profile step reserves the buffer before CUDA-graph capture begins, eliminating any caller
+    /// ordering hazard.
+    pub(crate) fn symmetric_for(
+        &self,
+        tokens: usize,
+        hidden_dtype: DType,
+        stream_dtype: DType,
+    ) -> Result<Option<collective::Symmetric>> {
+        let Some(sym) = self.reserve_symmetric()? else {
+            return Ok(None);
+        };
+        let eligible = tokens > 0
+            && tokens <= MAX_TOKENS
+            && sym.ranks == u64::from(NRANKS)
+            && hidden_dtype == DType::Bf16
+            && stream_dtype == DType::Bf16;
+        Ok(eligible.then_some(sym))
+    }
+
+    fn reserve_symmetric(&self) -> Result<Option<collective::Symmetric>> {
         collective::symmetric(
             Axis::Tensor,
             SYMMETRIC_NAME,
@@ -204,18 +240,23 @@ impl RouteLin {
     /// Updates `residual` in place (`h1 = sum_r(z_r @ W_out_r^T) + h0`) and returns
     /// `(out_norm [T, 2048], combined [T, 520])` in BF16. With `routes` ([`Self::chooses`]), the
     /// consumer also writes the step's routes into them.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
         z_r: &Tensor,
         residual: &mut Tensor,
         w_out: &Tensor,
-        w_norm: &Tensor,
-        eps: f32,
+        norm: &RmsNorm,
         mut sym: collective::Symmetric,
         routes: Option<&mut ChosenRoutes<'_>>,
     ) -> Result<(Tensor, Tensor)> {
         let tokens = z_r.len();
+        if tokens == 0 || tokens > MAX_TOKENS || sym.ranks != u64::from(NRANKS) {
+            return Err(Error::new(format!(
+                "route_lin requires 1..={MAX_TOKENS} tokens on {NRANKS} ranks, got {tokens} \
+                 tokens on {} ranks",
+                sym.ranks
+            )));
+        }
         let region_bytes = sym.unicast.len() as i64;
 
         // The publish kernel by token count. The 64-token kernel also takes the ring position of
@@ -296,13 +337,13 @@ impl RouteLin {
         )?;
         let mut arguments = vec![
             Arg::Write(residual),
-            Arg::Read(w_norm),
+            Arg::Read(norm.weight()),
             Arg::Write(&mut out_norm),
             Arg::Write(&mut combined),
             Arg::Write(&mut sym.unicast),
             Arg::Write(&mut sym.local),
             Arg::from(tokens as i32),
-            Arg::from(eps),
+            Arg::from(norm.eps()),
         ];
         match routes {
             // An expert load the step does not count is unbound: a null pointer.
@@ -322,5 +363,22 @@ impl RouteLin {
         collective::launch(Axis::Tensor, &ar_norm, Grid::linear(tokens), &mut arguments)?;
 
         Ok((out_norm, combined))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symmetric_layout_constants_match_cuda_kernel_contract() {
+        assert_eq!(RLIN_ROWS, 1288);
+        assert_eq!(COMBINED_COLS, 520);
+        assert_eq!(OUT_UINT4, 256);
+        assert_eq!(ROUTER_UINT4, 33);
+        assert_eq!(SHARED_GU_UINT4, 32);
+        assert_eq!(TOKEN_UINT4, 322);
+        assert_eq!(LANE_UINT4, 41_216);
+        assert_eq!(SYMMETRIC_BYTES, 3 * 4 * 41_216 * 16);
     }
 }

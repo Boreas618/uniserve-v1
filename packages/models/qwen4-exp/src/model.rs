@@ -3,8 +3,8 @@
 use hlse::compute::collective;
 use hlse::context;
 use layers::nn::{
-    Columns, Embedding, FUSED_SPAN, FUSED_STEP_TOKENS, Head, HyperConnection, HyperStreams,
-    kv_split, ngram_context, sample, token_history,
+    Columns, DraftStep, Embedding, FUSED_SPAN, FUSED_STEP_TOKENS, Head, HyperConnection,
+    HyperStreams, Rotary, kv_split, ngram_context, sample, token_history,
 };
 use layers::ops::MATRICES;
 use layers::prelude::*;
@@ -14,7 +14,6 @@ use crate::attention::Placement;
 use crate::config::{Config, LayerType, TextConfig};
 use crate::layer::{DecoderLayer, LayerContexts};
 use crate::mtp::{DraftContexts, Drafting, Mtp};
-use crate::rope::Rope;
 
 /// What one request keeps on the device.
 pub struct Qwen4ExpState {
@@ -61,7 +60,7 @@ pub struct Qwen4Exp {
     lm_head: Head,
     /// The sectioned rotation of every step, over the time, row and column coordinates, which
     /// the drafter shares.
-    rope: Rope,
+    rope: Rotary,
     /// Bytes of a position of the attention cache.
     /// The key/value heads this rank keeps of every attention layer.
     kv_heads: usize,
@@ -112,7 +111,7 @@ impl Qwen4Exp {
             true => None,
             false => {
                 let coordinates = self.rope.coordinates(positions)?;
-                let (cos, sin) = self.rope.rotary().forward(&coordinates)?;
+                let (cos, sin) = self.rope.forward(&coordinates)?;
                 Some((coordinates, cos, sin))
             }
         };
@@ -159,11 +158,8 @@ impl Qwen4Exp {
             };
             let (folded, output, logits) = layer
                 .forward(
-                    residual,
-                    pending.take(),
-                    rope,
-                    self.rope.rotary(),
-                    coordinates,
+                    (residual, pending.take()),
+                    (rope, &self.rope, coordinates),
                     &columns,
                     context.as_ref(),
                     contexts,
@@ -277,7 +273,7 @@ impl Model for Qwen4Exp {
                 text.vocab_size,
                 mesh.tensor,
             )?,
-            rope: Rope::new(&text)?,
+            rope: text.rotary()?,
             kv_heads,
             tensor: mesh.tensor,
             dtype,
@@ -325,7 +321,7 @@ impl Model for Qwen4Exp {
         let entry_rope = match needs_entry_rope {
             true => {
                 let coordinates = self.rope.coordinates(batch.positions)?;
-                let (cos, sin) = self.rope.rotary().forward(&coordinates)?;
+                let (cos, sin) = self.rope.forward(&coordinates)?;
                 Some((coordinates, cos, sin))
             }
             false => None,
@@ -392,13 +388,16 @@ impl Model for Qwen4Exp {
         };
         let proposal = mtp.chain().propose(
             &drafter,
-            (batch.following, batch.logits),
-            batch.positions,
-            rope_refs,
-            batch.offsets,
-            &streams,
-            &tokens,
-            commit.as_ref(),
+            &DraftStep {
+                following: batch.following,
+                logits: batch.logits,
+                positions: batch.positions,
+                entry_rope: rope_refs,
+                offsets: batch.offsets,
+                hidden: &streams,
+                chosen: &tokens,
+                commit: commit.as_ref(),
+            },
             &mut contexts,
         )?;
         drop(entry_rope);

@@ -244,6 +244,10 @@ impl Weight {
                     block: (block, block),
                 })
             }
+            Scheme::Mxfp4 => Err(refuse(
+                "MXFP4 weights are served only as stacked routed experts (`Held::stacked_mxfp4`)"
+                    .to_owned(),
+            )),
         }
     }
 

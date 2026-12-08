@@ -1,7 +1,8 @@
 //! The model: open, declare, next, forward.
 
 use layers::nn::{
-    Embedding, GatedDeltaConfig, Head, Partial, Pipeline, RmsNorm, attention_context, sample,
+    DraftStep, Embedding, GatedDeltaConfig, Head, Partial, Pipeline, RmsNorm, Rotary,
+    attention_context, sample,
 };
 use layers::prelude::*;
 use qwen3_vl::{ImageRules, VisionConfig, VisionTower};
@@ -10,7 +11,6 @@ use crate::attention::AttentionCoords;
 use crate::config::Config;
 use crate::layer::DecoderLayer;
 use crate::mtp::{Drafting, Mtp};
-use crate::rope::Rope;
 
 /// What one request keeps on the device.
 pub struct Qwen36State {
@@ -51,7 +51,7 @@ pub struct Qwen36 {
     norm: RmsNorm,
     lm_head: Head,
     /// Every attention layer's rotation, the drafter's too.
-    rope: Rope,
+    rope: Rotary,
     visual: VisionTower,
     /// Optional 1-layer multi-token-prediction drafter, loaded when `checkpoint.drafts() > 0`.
     mtp: Option<Mtp>,
@@ -169,7 +169,7 @@ impl Model for Qwen36 {
             &config.quantization,
         )?
         .with_images(ImageRules::open(checkpoint)?)?;
-        let rope = Rope::new(text)?;
+        let rope = text.rope_parameters.rotary(text.head_dim)?;
         let drafts = checkpoint.drafts();
         let draft_kv = (text.mtp_num_hidden_layers > 0)
             .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype));
@@ -287,41 +287,35 @@ impl Model for Qwen36 {
             head: &self.lm_head,
             rope: &self.rope,
         };
-        if is_verify {
-            let (commit, committed) = mtp.chain().accept(&chosen, ids, parents, offsets, draws)?;
-            drop(chosen);
-
-            let proposal = mtp.chain().propose(
-                &drafter,
-                (following, logits),
-                positions,
-                (&cos, &sin),
-                offsets,
-                &normalized,
-                &committed,
-                Some(&commit),
-                mtp_ctx,
-            )?;
-            drop((cos, sin));
-            return Ok(Outputs::tokens(committed)
-                .commit(commit)
-                .propose(proposal)
-                .hidden(normalized));
-        }
-
+        let (tokens, commit) = match is_verify {
+            true => {
+                let (commit, committed) =
+                    mtp.chain().accept(&chosen, ids, parents, offsets, draws)?;
+                drop(chosen);
+                (committed, Some(commit))
+            }
+            false => (chosen, None),
+        };
         let proposal = mtp.chain().propose(
             &drafter,
-            (following, logits),
-            positions,
-            (&cos, &sin),
-            offsets,
-            &normalized,
-            &chosen,
-            None,
+            &DraftStep {
+                following,
+                logits,
+                positions,
+                entry_rope: (&cos, &sin),
+                offsets,
+                hidden: &normalized,
+                chosen: &tokens,
+                commit: commit.as_ref(),
+            },
             mtp_ctx,
         )?;
         drop((cos, sin));
-        Ok(Outputs::tokens(chosen).propose(proposal).hidden(normalized))
+        let outputs = Outputs::tokens(tokens).propose(proposal).hidden(normalized);
+        Ok(match commit {
+            Some(commit) => outputs.commit(commit),
+            None => outputs,
+        })
     }
 
     /// The head's logits of normalized hidden rows, as the forward projects its chosen rows.
