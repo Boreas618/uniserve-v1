@@ -96,8 +96,10 @@ fn report_panics() {
 /// Host-side test router for unit tests of packages (e.g. `hlse-testing`).
 ///
 /// Uses safe `RefCell` scoping with zero `unsafe`, zero `Host` trait, and zero native package
-/// execution: only dispatches base-object `#[interface]` calls in unit tests.
+/// execution: only dispatches base-object `#[interface]` calls in unit tests. Hidden from public
+/// documentation so production host crates do not treat it as a supported runtime entry point.
 #[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
 pub mod test_objects {
     use std::cell::RefCell;
 
@@ -127,17 +129,46 @@ pub mod test_objects {
     }
 
     /// Runs `body` with a boxed dispatcher serving base-object interface calls on this thread.
+    ///
+    /// Restores any previously installed thread-local dispatcher even if `body` unwinds, so a
+    /// panicking unit test never leaks its dispatcher onto subsequent tests sharing the thread.
     pub fn scope<R>(
         dispatcher: Box<dyn Dispatcher>,
         body: impl FnOnce() -> R,
     ) -> (Box<dyn Dispatcher>, R) {
+        struct ScopeGuard {
+            previous: Option<Box<dyn Dispatcher>>,
+            restored: bool,
+        }
+
+        impl ScopeGuard {
+            fn restore(&mut self) -> Option<Box<dyn Dispatcher>> {
+                self.restored = true;
+                let previous = self.previous.take();
+                DISPATCHER.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    let current = slot.take();
+                    *slot = previous;
+                    current
+                })
+            }
+        }
+
+        impl Drop for ScopeGuard {
+            fn drop(&mut self) {
+                if !self.restored {
+                    let _ = self.restore();
+                }
+            }
+        }
+
         let previous = DISPATCHER.with(|cell| cell.borrow_mut().replace(dispatcher));
+        let mut guard = ScopeGuard {
+            previous,
+            restored: false,
+        };
         let result = body();
-        let current = DISPATCHER.with(|cell| {
-            let current = cell.borrow_mut().take();
-            *cell.borrow_mut() = previous;
-            current
-        });
+        let current = guard.restore();
         match current {
             Some(dispatcher) => (dispatcher, result),
             None => panic!("test object dispatcher was removed while in scope"),
@@ -832,10 +863,11 @@ pub fn replay(graph: u32, batch: u32) -> Result<()> {
     Proxy::<dyn Runner>::new(graph).replay(batch)
 }
 
-/// The fields of a request record a package reads, by their index at the boundary.
-#[derive(Clone, Copy, Debug)]
+/// The fields of a request record a package reads, by their wire index at the boundary
+/// (`Scheduler::request_field`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
-pub(crate) enum RequestField {
+pub enum RequestField {
     Priority = 0,
     ArrivedAt = 1,
     EmittedAt = 2,
@@ -847,6 +879,30 @@ pub(crate) enum RequestField {
     InFlight = 8,
     /// `1` for a waiting request whose admission the base has started, `0` otherwise.
     Admitting = 9,
+}
+
+impl RequestField {
+    /// Wire index passed across [`Scheduler::request_field`].
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// Decodes a wire index from [`Scheduler::request_field`].
+    pub const fn from_wire(code: u32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Priority,
+            1 => Self::ArrivedAt,
+            2 => Self::EmittedAt,
+            3 => Self::Generated,
+            4 => Self::Pending,
+            5 => Self::Prompt,
+            6 => Self::AdmittedAt,
+            7 => Self::Computed,
+            8 => Self::InFlight,
+            9 => Self::Admitting,
+            _ => return None,
+        })
+    }
 }
 
 /// The field `field` of the request record of `request`.
@@ -972,10 +1028,11 @@ pub(crate) fn metric(kind: MetricKind, name: &str, labels: &[(&str, &str)], valu
     service::<dyn Metrics>().metric(kind as u32, &message, value);
 }
 
-/// The fields of a span a probe reads, by their index at the boundary.
-#[derive(Clone, Copy, Debug)]
+/// The fields of a span a probe reads, by their wire index at the boundary
+/// (`Metrics::span_field`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
-pub(crate) enum SpanField {
+pub enum SpanField {
     /// The function's message.
     Function = 0,
     /// The request's identifier.
@@ -992,6 +1049,28 @@ pub(crate) enum SpanField {
     Batch = 6,
     /// The most likely tokens at each position, `Vec<Vec<u32>>`'s message.
     Candidates = 7,
+}
+
+impl SpanField {
+    /// Wire index passed across [`Metrics::span_field`].
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// Decodes a wire index from [`Metrics::span_field`].
+    pub const fn from_wire(code: u32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Function,
+            1 => Self::Request,
+            2 => Self::Tokens,
+            3 => Self::Record,
+            4 => Self::Reference,
+            5 => Self::Queue,
+            6 => Self::Batch,
+            7 => Self::Candidates,
+            _ => return None,
+        })
+    }
 }
 
 /// The bytes of the field `field` of the span `span`.
@@ -1184,5 +1263,124 @@ mod tests {
             assert_ne!(packed, i64::from(crate::abi::FAILED));
             assert_eq!(decode_inline_object_reply(packed), Some(payload));
         }
+    }
+
+    #[test]
+    fn request_and_span_field_wire_codes_round_trip() {
+        for (code, expected) in [
+            (0, super::RequestField::Priority),
+            (1, super::RequestField::ArrivedAt),
+            (2, super::RequestField::EmittedAt),
+            (3, super::RequestField::Generated),
+            (4, super::RequestField::Pending),
+            (5, super::RequestField::Prompt),
+            (6, super::RequestField::AdmittedAt),
+            (7, super::RequestField::Computed),
+            (8, super::RequestField::InFlight),
+            (9, super::RequestField::Admitting),
+        ] {
+            assert_eq!(expected.code(), code);
+            assert_eq!(super::RequestField::from_wire(code), Some(expected));
+        }
+        assert_eq!(super::RequestField::from_wire(10), None);
+
+        for (code, expected) in [
+            (0, super::SpanField::Function),
+            (1, super::SpanField::Request),
+            (2, super::SpanField::Tokens),
+            (3, super::SpanField::Record),
+            (4, super::SpanField::Reference),
+            (5, super::SpanField::Queue),
+            (6, super::SpanField::Batch),
+            (7, super::SpanField::Candidates),
+        ] {
+            assert_eq!(expected.code(), code);
+            assert_eq!(super::SpanField::from_wire(code), Some(expected));
+        }
+        assert_eq!(super::SpanField::from_wire(8), None);
+    }
+
+    #[test]
+    fn generated_interface_method_constants_match_declaration_order() {
+        use crate::allocator::Allocator;
+        use crate::controller::Controller;
+        use crate::handler::Handler;
+        use crate::interface::Interface;
+        use crate::objects::{
+            Checkpoint, Device, Io, Media, Metrics, Module, Runner, Scheduler, Tensor,
+        };
+        use crate::probe::Probe;
+
+        assert_eq!(crate::abi::INVOKE_FAST, "hlse_invoke_fast");
+        assert_eq!(crate::abi::LAUNCH, "hlse_launch");
+
+        assert_eq!(<dyn Probe>::ENABLED, 0);
+        assert_eq!(<dyn Probe>::ON_CLOSE, 1);
+        assert_eq!(<dyn Probe>::METHODS[0], "enabled");
+        assert_eq!(<dyn Probe>::METHODS[1], "on_close");
+
+        assert_eq!(<dyn Handler>::ACCEPT, 0);
+        assert_eq!(<dyn Handler>::RESPOND, 1);
+        assert_eq!(<dyn Controller>::PERIOD, 0);
+        assert_eq!(<dyn Controller>::TUNE, 1);
+        assert_eq!(<dyn Controller>::TARGET_LOST, 2);
+        assert_eq!(<dyn Controller>::SAVE, 3);
+        assert_eq!(<dyn Controller>::RESTORE, 4);
+
+        assert_eq!(<dyn Allocator>::ALLOCATE, crate::abi::allocator::ALLOCATE);
+        assert_eq!(<dyn Allocator>::RESTORE, crate::abi::allocator::RESTORE);
+
+        assert_eq!(<dyn Checkpoint>::FILE, 0);
+        assert_eq!(<dyn Checkpoint>::GENERATION_CONFIG, 13);
+        assert_eq!(<dyn Device>::TENSOR_TEMPORARY, 0);
+        assert_eq!(<dyn Device>::LOADS_MODULES, 15);
+        assert_eq!(<dyn Tensor>::SHAPE, 0);
+        assert_eq!(<dyn Tensor>::COPY_FROM, 5);
+        assert_eq!(<dyn Tensor>::CONTEXT_CONTENT, 23);
+        assert_eq!(<dyn Module>::LAUNCH, 0);
+        assert_eq!(<dyn Module>::PLAN, 4);
+        assert_eq!(<dyn Runner>::CAPTURE, 0);
+        assert_eq!(<dyn Runner>::REPLAY, 3);
+        assert_eq!(<dyn Scheduler>::OPTIONS, 0);
+        assert_eq!(<dyn Scheduler>::EVENTS, 9);
+        assert_eq!(<dyn Metrics>::SERIES, 0);
+        assert_eq!(<dyn Metrics>::QUANTILE, 2);
+        assert_eq!(<dyn Metrics>::SPAN_FIELD, 9);
+        assert_eq!(<dyn Metrics>::EVENTS_SNAPSHOT, 13);
+        assert_eq!(<dyn Io>::CONNECT, 0);
+        assert_eq!(<dyn Io>::WRITE, 1);
+        assert_eq!(<dyn Io>::ACCEPT, 5);
+        assert_eq!(<dyn Media>::DECODE_IMAGE, 0);
+        assert_eq!(<dyn Media>::MUX_MP4, 7);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_objects_scope_restores_previous_dispatcher_after_panic() {
+        use super::test_objects::{self, Dispatcher};
+
+        struct Tagged(u32);
+        impl Dispatcher for Tagged {
+            fn call(&mut self, _: u32, _: &str, _: u32, _: &[u8]) -> crate::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn startup(&mut self, _: &str) -> crate::Result<u32> {
+                Ok(self.0)
+            }
+        }
+
+        let (_, outer_after) = test_objects::scope(Box::new(Tagged(11)), || {
+            assert_eq!(super::startup("Metrics").ok(), Some(11));
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = test_objects::scope(Box::new(Tagged(22)), || {
+                    assert_eq!(super::startup("Metrics").ok(), Some(22));
+                    panic!("simulated package test failure");
+                });
+            }));
+            assert!(panicked.is_err());
+            super::startup("Metrics").ok()
+        });
+        assert_eq!(outer_after, Some(11));
+        assert!(super::startup("Metrics").is_err());
     }
 }
