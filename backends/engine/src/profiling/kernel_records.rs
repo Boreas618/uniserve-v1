@@ -95,16 +95,15 @@ pub(crate) fn set(directory: Option<&Path>) {
                         %error,
                         "kernel record file could not be attached; keeping previous state"
                     );
-                    if switched_to_node {
-                        if let Err(restore_error) =
+                    if switched_to_node
+                        && let Err(restore_error) =
                             platform::cupti::activity::hold_graph_trace(true)
-                        {
-                            tracing::warn!(
-                                %restore_error,
-                                "failed to restore whole-graph tracing after record_kernels error"
-                            );
-                            state.node_trace_active = true;
-                        }
+                    {
+                        tracing::warn!(
+                            %restore_error,
+                            "failed to restore whole-graph tracing after record_kernels error"
+                        );
+                        state.node_trace_active = true;
                     }
                 }
             }

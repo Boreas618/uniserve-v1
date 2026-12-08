@@ -142,7 +142,8 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
         let drop_count = map.len().saturating_sub(target);
         let ready_keys: Vec<K> = map
             .iter()
-            .filter_map(|(key, entry)| matches!(entry, CacheEntry::Ready(_)).then(|| key.clone()))
+            .filter(|(_, entry)| matches!(entry, CacheEntry::Ready(_)))
+            .map(|(key, _)| key.clone())
             .take(drop_count)
             .collect();
         for key in ready_keys {
