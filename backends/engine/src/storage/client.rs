@@ -203,13 +203,18 @@ impl StorageAccounting for ServingAccounting {
 ///    current process/private bytes onto the surviving slot's `StorageClient`;
 /// 3. `platform::private`'s underlying `AccountingGuard` drops only when the last slot on `device`
 ///    exits.
-struct DeviceAccountingHub {
+///
+/// `window_holder` pins the exact slot backend that called [`StorageAccounting::begin_window`] so
+/// the paired [`StorageAccounting::end_window`] always routes to the same Storage Server
+/// `WindowOwner` even if a sibling slot registers or exits while the window is open.
+struct DeviceAccountingHub<B: StorageAccounting = ServingAccounting> {
     device: DeviceId,
-    slots: Mutex<Vec<(u64, u64, Arc<ServingAccounting>)>>,
+    slots: Mutex<Vec<(u64, u64, Arc<B>)>>,
+    window_holder: Mutex<Option<Arc<B>>>,
     platform_guard: Mutex<Option<AccountingGuard>>,
 }
 
-impl DeviceAccountingHub {
+impl DeviceAccountingHub<ServingAccounting> {
     fn for_device(device: DeviceId) -> Arc<Self> {
         static HUBS: OnceLock<Mutex<BTreeMap<i32, Arc<DeviceAccountingHub>>>> = OnceLock::new();
         let map = HUBS.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -218,12 +223,15 @@ impl DeviceAccountingHub {
             Arc::new(Self {
                 device,
                 slots: Mutex::new(Vec::new()),
+                window_holder: Mutex::new(None),
                 platform_guard: Mutex::new(None),
             })
         }))
     }
+}
 
-    fn active(&self) -> platform::Result<Arc<ServingAccounting>> {
+impl<B: StorageAccounting> DeviceAccountingHub<B> {
+    fn active(&self) -> platform::Result<Arc<B>> {
         lock(&self.slots)
             .last()
             .map(|(_, _, backend)| Arc::clone(backend))
@@ -236,17 +244,24 @@ impl DeviceAccountingHub {
     }
 }
 
-impl StorageAccounting for DeviceAccountingHub {
+impl<B: StorageAccounting> StorageAccounting for DeviceAccountingHub<B> {
     fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
         self.active()?.charge(device, bytes)
     }
 
     fn begin_window(&self, device: DeviceId) -> platform::Result<()> {
-        self.active()?.begin_window(device)
+        let slot = self.active()?;
+        slot.begin_window(device)?;
+        *lock(&self.window_holder) = Some(slot);
+        Ok(())
     }
 
     fn end_window(&self, device: DeviceId, tag: StorageTag, bytes: u64) -> platform::Result<()> {
-        self.active()?.end_window(device, tag, bytes)
+        let slot = match lock(&self.window_holder).take() {
+            Some(slot) => slot,
+            None => self.active()?,
+        };
+        slot.end_window(device, tag, bytes)
     }
 
     fn reclaim(&self, device: DeviceId, bytes: u64) -> platform::Result<bool> {
@@ -275,6 +290,9 @@ impl Drop for SlotAccountingGuard {
             return;
         };
         let (removed, survivor) = {
+            // Wait for any active in-process `MeasuredWindow` on `hub.device` to complete before
+            // detaching the retiring slot, then release the local window lock prior to RPCs.
+            let _window = platform::private::lock_device_window(hub.device);
             let mut slots = lock(&hub.slots);
             let removed = slots
                 .iter()
@@ -381,11 +399,6 @@ struct State {
     /// Registrations placed by this rank in [`host_buffers()`] for in-process zero-IPC P2P copies,
     /// automatically unregistered on segment give-back or client drop.
     buffer_tokens: HashMap<(Key, [u8; 16]), u64>,
-    /// Shared same-layout `kv_ro` views registered in the resident host's `SlabPool`, detached on
-    /// segment release or client drop.
-    shared_arenas: HashMap<(Key, [u8; 16]), platform::runtime::SharedArenaKey>,
-    /// Epoch owning this client's shared arena attachments.
-    epoch: u64,
 }
 
 impl Drop for State {
@@ -393,15 +406,6 @@ impl Drop for State {
         let registry = host_buffers();
         for ((key, gpu), token) in self.buffer_tokens.drain() {
             registry.unregister(key, gpu, token);
-        }
-        if !self.shared_arenas.is_empty()
-            && let Some(runtime) = crate::process::control::host::current_runtime()
-        {
-            let pool = runtime.slab_pool();
-            let epoch = platform::runtime::EpochId(self.epoch);
-            for (_, arena_key) in self.shared_arenas.drain() {
-                pool.detach_shared_arena(epoch, &arena_key);
-            }
         }
     }
 }
@@ -533,8 +537,6 @@ impl StorageClient {
                 elsewhere: BTreeSet::new(),
                 storages: HashMap::new(),
                 buffer_tokens: HashMap::new(),
-                shared_arenas: HashMap::new(),
-                epoch,
             }),
             session: None,
             window_launch,
@@ -719,27 +721,6 @@ impl StorageClient {
             LiveDeviceBuffer::new(device, gpu, read_ptr, write_ptr, part_len, keepalive),
         );
         state.buffer_tokens.insert((key, gpu), token);
-
-        if dual_ro && let Some(runtime) = crate::process::control::host::current_runtime() {
-            let arena_key = platform::runtime::SharedArenaKey::new(
-                device,
-                format!("kv_ro/{}", key.hex()),
-                part_len,
-            );
-            let epoch = platform::runtime::EpochId(state.epoch);
-            if let Some(prev) = state.shared_arenas.remove(&(key, gpu)) {
-                runtime.slab_pool().detach_shared_arena(epoch, &prev);
-            }
-            let view = platform::runtime::SharedArenaView::new(
-                arena_key.clone(),
-                read_ptr,
-                write_ptr,
-                part_len as usize,
-                Arc::clone(storage),
-            );
-            let _ = runtime.slab_pool().insert_shared_arena(epoch, view);
-            state.shared_arenas.insert((key, gpu), arena_key);
-        }
     }
 
     /// Updates a single process-owned ledger tag without changing the deployment's quota limit.
@@ -2491,13 +2472,6 @@ impl ExclusiveStorage for StorageClient {
             if let Some(token) = state.buffer_tokens.remove(&(key, gpu)) {
                 host_buffers().unregister(key, gpu, token);
             }
-            if let Some(arena_key) = state.shared_arenas.remove(&(key, gpu))
-                && let Some(runtime) = crate::process::control::host::current_runtime()
-            {
-                runtime
-                    .slab_pool()
-                    .detach_shared_arena(platform::runtime::EpochId(state.epoch), &arena_key);
-            }
             given.insert(key);
         }
 
@@ -2549,13 +2523,6 @@ impl ExclusiveStorage for StorageClient {
                 state.taken.remove(&key);
                 if let Some(token) = state.buffer_tokens.remove(&(key, gpu)) {
                     host_buffers().unregister(key, gpu, token);
-                }
-                if let Some(arena_key) = state.shared_arenas.remove(&(key, gpu))
-                    && let Some(runtime) = crate::process::control::host::current_runtime()
-                {
-                    runtime
-                        .slab_pool()
-                        .detach_shared_arena(platform::runtime::EpochId(state.epoch), &arena_key);
                 }
                 given.insert(key);
             }
@@ -3243,5 +3210,74 @@ mod tests {
         let one_taken =
             untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::from([Key([1; 32])]));
         assert_eq!(one_taken, 3 * 4096);
+    }
+
+    /// `DeviceAccountingHub` must route `end_window` to the exact slot backend that called
+    /// `begin_window`, even when a newer co-resident epoch slot registers while the window is
+    /// still open; otherwise the Storage Server leaks the prior owner's exclusive device window.
+    #[test]
+    fn device_accounting_hub_pairs_window_owner_across_slot_registration() {
+        struct RecordingSlot {
+            id: u64,
+            events: Arc<Mutex<Vec<(u64, &'static str)>>>,
+        }
+
+        impl StorageAccounting for RecordingSlot {
+            fn charge(&self, _device: DeviceId, _total_bytes: u64) -> platform::Result<()> {
+                self.events.lock().unwrap().push((self.id, "charge"));
+                Ok(())
+            }
+
+            fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
+                self.events.lock().unwrap().push((self.id, "begin"));
+                Ok(())
+            }
+
+            fn end_window(
+                &self,
+                _device: DeviceId,
+                _tag: StorageTag,
+                _bytes: u64,
+            ) -> platform::Result<()> {
+                self.events.lock().unwrap().push((self.id, "end"));
+                Ok(())
+            }
+
+            fn reclaim(&self, _device: DeviceId, _bytes: u64) -> platform::Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let slot1 = Arc::new(RecordingSlot {
+            id: 1,
+            events: Arc::clone(&events),
+        });
+        let slot2 = Arc::new(RecordingSlot {
+            id: 2,
+            events: Arc::clone(&events),
+        });
+        let hub = DeviceAccountingHub {
+            device: DeviceId(0),
+            slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1))]),
+            window_holder: Mutex::new(None),
+            platform_guard: Mutex::new(None),
+        };
+
+        hub.begin_window(DeviceId(0)).unwrap();
+        // A newer co-resident slot registers before `end_window` runs.
+        hub.slots.lock().unwrap().push((2, 2, Arc::clone(&slot2)));
+        hub.end_window(DeviceId(0), StorageTag::Process, 1024)
+            .unwrap();
+
+        // Subsequent windows use the newer active slot end-to-end.
+        hub.begin_window(DeviceId(0)).unwrap();
+        hub.end_window(DeviceId(0), StorageTag::Process, 2048)
+            .unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![(1, "begin"), (1, "end"), (2, "begin"), (2, "end")]
+        );
     }
 }

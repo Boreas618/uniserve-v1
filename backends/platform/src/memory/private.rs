@@ -795,6 +795,27 @@ impl MeasuredWindow {
         result
     }
 
+    /// Flushes deferred releases, samples current live driver-attributed bytes on `self.device`,
+    /// settles that exact live total into `self.tag`, and exits the window cleanly, returning
+    /// `(settled_bytes, signed_delta)`. When NVML is unavailable (e.g. pure-CPU tests), falls back
+    /// to [`Self::settle`].
+    pub fn settle_observed(self) -> Result<(u64, i64)> {
+        let _ = crate::reclaim::flush();
+        match sample_driver_bytes(self.device)? {
+            Some(current) => {
+                let delta = match self.before_driver {
+                    Some(before) => (current as i128 - before as i128)
+                        .clamp(i64::MIN as i128, i64::MAX as i128)
+                        as i64,
+                    None => 0,
+                };
+                self.settle_total(current)?;
+                Ok((current, delta))
+            }
+            None => self.settle(),
+        }
+    }
+
     /// Flushes deferred releases, samples current driver-attributed bytes on `self.device`,
     /// settles that exact total into `self.tag`, and exits the window cleanly.
     pub fn settle_current(self) -> Result<u64> {
@@ -870,7 +891,7 @@ where
         let window = MeasuredWindow::enter(device, StorageTag::Process, prior)?;
         match op() {
             Ok(value) => {
-                let (_settled, delta) = window.settle()?;
+                let (_settled, delta) = window.settle_observed()?;
                 let added = u64::try_from(delta).unwrap_or(0);
                 return Ok((value, added));
             }
