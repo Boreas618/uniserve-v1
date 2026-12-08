@@ -2025,7 +2025,7 @@ mod tests {
 
         // Target opens with an empty prefix catalogue (`learned = 0`), just like Stage 3/4.
         finish_initial_list(&mut target, &mut target_pool, Vec::new());
-        assert!(target.serving.contexts().shared_blocks(0).is_empty());
+        assert_eq!(target.serving.contexts().shared_blocks(0).len(), 0);
 
         // Insert 2 active running requests on predecessor sharing `shared` under isolation 42.
         for (req_id, prompt) in [(1u64, prompt1), (2u64, prompt2)] {
