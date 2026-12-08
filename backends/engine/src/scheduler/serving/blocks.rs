@@ -183,27 +183,7 @@ impl Scheduler {
         if !adopted_own.is_empty()
             && let Some(group) = group_index
         {
-            let first_appended = (!self.overwritten.is_empty())
-                .then(|| self.first_appended())
-                .flatten();
-            let mut touched_first_appended = false;
-            if let Some(entry) = self.cache.get_mut(&id) {
-                entry.adopted_shared.reserve(adopted_own.len());
-                for (context, index, key) in adopted_own {
-                    if let Some((old_group, old_key)) =
-                        entry.adopted_shared.insert((context, index), (group, key))
-                    {
-                        self.adopted_holders.decrement(old_group, context, old_key);
-                    }
-                    self.adopted_holders.increment(group, context, key);
-                    if first_appended == Some(context) {
-                        touched_first_appended = true;
-                    }
-                }
-            }
-            if touched_first_appended {
-                self.shared_snapshot_anchors_dirty = true;
-            }
+            self.track_adopted_holders(id, group, &adopted_own);
         }
         if blocks.is_empty() {
             self.take(publish.learned(Vec::new()));
@@ -242,6 +222,7 @@ impl Scheduler {
             && previous != block
         {
             self.blocks.supersede(previous);
+            self.pending_superseded_reclaims.push(previous);
         }
     }
 

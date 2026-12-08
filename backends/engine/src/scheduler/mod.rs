@@ -278,6 +278,21 @@ const LENT_GIVE_BACK_GRACE: std::time::Duration = std::time::Duration::from_mill
 pub(super) const DRAIN_PROMOTION_FLUSH_CAP: std::time::Duration =
     std::time::Duration::from_millis(20);
 
+/// Number of superseded decode checkpoints accumulated before automatically triggering one
+/// batched `Input::Reclaim` -> `Request::Evict` pass on batch completion (`P0-5`), eliminating
+/// multi-GB accumulation of dead overwritten snapshots during steady-state decode and preventing
+/// them from leaking into a successor's `Request::List` / `cuMemHostRegister_v2`.
+pub(super) const SUPERSEDED_RECLAIM_BATCH: usize = 16;
+
+/// Maximum unheld blocks issued per scheduler tick by `Message::DemoteUnheld` (`P0-5`) so large
+/// switch-time host offloads stream smoothly between live decode batches instead of freezing one
+/// scheduler tick.
+const DEMOTE_UNHELD_WAVE_BLOCKS: usize = 64;
+
+/// Maximum unlisted blocks forgotten per scheduler tick by `Scheduler::forget_unlisted` (`P0-5`)
+/// so large shrink/relist catalogue reconciliations never stall live decode steps.
+pub(super) const FORGET_WAVE_BLOCKS: usize = 128;
+
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
 /// the deadline, or lends what still runs then; the reply is owed once it holds no request and
 /// every lend it made ended, and with `shrink` once every arena of the scheduler's groups
@@ -388,10 +403,13 @@ enum Listing {
     Catalogue { forget: bool, asked: Instant },
 }
 
-/// In-flight `DemoteUnheld` offload tracking: replies with [`DemotedUnheld`] once all issued
-/// host-tier stores finish.
+/// In-flight `DemoteUnheld` offload tracking: streams queued reclaims and host-tier demotions in
+/// bounded [`DEMOTE_UNHELD_WAVE_BLOCKS`] waves and replies with [`DemotedUnheld`] once all queued
+/// actions and issued host stores finish.
 struct DemoteUnheld {
     reply: Sender<DemotedUnheld>,
+    reclaims: VecDeque<usize>,
+    demotes: VecDeque<(usize, storage::Key)>,
     pending: HashSet<storage::Key>,
     blocks: u32,
     bytes: u64,
@@ -677,6 +695,13 @@ pub struct Scheduler {
     /// A `DemoteUnheld`'s reply and pending keys: sent with `(demoted_blocks, demoted_bytes)`
     /// once every store it issued ended.
     demoting_unheld: Option<DemoteUnheld>,
+    /// Superseded decode checkpoint block IDs (`Blocks::supersede`) queued for batched
+    /// `Input::Reclaim` -> `Request::Evict` on batch completion (`SUPERSEDED_RECLAIM_BATCH`) or
+    /// immediately before `InspectTail` / `DemoteUnheld` / `Drain`.
+    pending_superseded_reclaims: Vec<usize>,
+    /// Unlisted blocks `(block_id, is_tiered)` queued for bounded-wave forgetting
+    /// (`FORGET_WAVE_BLOCKS`) after a large `Listing::Shrunk` / catalogue reconciliation.
+    pending_forgets: VecDeque<(usize, bool)>,
     /// While [`Scheduler::store_unoffered`] issues stores, the keys of those the machine gave.
     issuing: Option<HashSet<storage::Key>>,
     /// The sliding window of each context, in positions (0 for a context that keeps every
@@ -1145,6 +1170,8 @@ impl Scheduler {
             relist: false,
             demoting: None,
             demoting_unheld: None,
+            pending_superseded_reclaims: Vec::new(),
+            pending_forgets: VecDeque::new(),
             issuing: None,
             windows,
             preempted: HashSet::new(),
@@ -1370,8 +1397,10 @@ impl Scheduler {
                         self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
                     })
             });
+            let wave_work = !self.pending_forgets.is_empty() || self.demote_unheld_ready();
             ready = formed
                 || idle_moves
+                || wave_work
                 || (!self.stopped && !self.pair.arm(self.interest(), self.seen));
         }
     }
@@ -1410,6 +1439,7 @@ impl Scheduler {
             Message::Resume => self.resume(),
             Message::Relist => self.list_catalogue(true),
             Message::Drain(cause, deadline, shrink, lend, reply) => {
+                self.flush_superseded_reclaims(true);
                 self.relist = true;
                 self.draining = Some(Drain {
                     reply,
@@ -1571,9 +1601,13 @@ impl Scheduler {
                 self.start_seed_shared_prefixes(prefixes, reply);
             }
             Message::InspectTail(region, units, unheld_keys, reply) => {
+                self.flush_pending_forgets_all();
+                self.flush_superseded_reclaims(true);
                 self.inspect_tail(region, units, &unheld_keys, reply);
             }
             Message::DemoteUnheld(region, unheld_keys, reply) => {
+                self.flush_pending_forgets_all();
+                self.flush_superseded_reclaims(true);
                 self.demote_unheld(region, &unheld_keys, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
@@ -1810,6 +1844,10 @@ impl Scheduler {
         for group in carry_groups {
             self.carry(group);
         }
+        // Advance bounded background maintenance waves after live batches have been dispatched so
+        // large catalogue forgets and switch-time host demotions interleave smoothly with decode.
+        self.advance_pending_forgets();
+        self.advance_demote_unheld();
         // The room the next steps place their pages in is made now, while the steps in flight
         // run, and its evictions leave with this step's requests.
         self.refill();
@@ -1969,6 +2007,12 @@ impl Scheduler {
         if drain.flushing {
             return;
         }
+        if !self.pending_forgets.is_empty() {
+            self.flush_pending_forgets_all();
+        }
+        let Some(drain) = &self.draining else {
+            return;
+        };
         let shrink = drain.shrink;
         let flushed_published = drain.flushed_published;
         let flushed_aside = drain.flushed_aside;
@@ -2399,27 +2443,36 @@ impl Scheduler {
             .has_effective_unheld_named(self.serving.contexts(), group, ctx)
     }
 
-    /// Records that request `id` holds `key` at `(context, index)` on `group` via in-place
+    /// Records that request `id` holds each `(context, index, key)` on `group` via in-place
     /// `Request::Take` while `core::contexts` kept the cell as a duplicate `Cell::Own`.
-    #[cfg(test)]
-    pub(in crate::scheduler) fn track_adopted_holder(
+    pub(in crate::scheduler) fn track_adopted_holders(
         &mut self,
         id: RequestId,
         group: usize,
-        context: usize,
-        index: usize,
-        key: storage::Key,
+        entries: &[(usize, usize, storage::Key)],
     ) {
-        let Some(entry) = self.cache.get_mut(&id) else {
+        if entries.is_empty() {
             return;
-        };
-        if let Some((old_group, old_key)) =
-            entry.adopted_shared.insert((context, index), (group, key))
-        {
-            self.adopted_holders.decrement(old_group, context, old_key);
         }
-        self.adopted_holders.increment(group, context, key);
-        if !self.overwritten.is_empty() && self.first_appended() == Some(context) {
+        let first_appended = (!self.overwritten.is_empty())
+            .then(|| self.first_appended())
+            .flatten();
+        let mut touched_first_appended = false;
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.adopted_shared.reserve(entries.len());
+            for &(context, index, key) in entries {
+                if let Some((old_group, old_key)) =
+                    entry.adopted_shared.insert((context, index), (group, key))
+                {
+                    self.adopted_holders.decrement(old_group, context, old_key);
+                }
+                self.adopted_holders.increment(group, context, key);
+                if first_appended == Some(context) {
+                    touched_first_appended = true;
+                }
+            }
+        }
+        if touched_first_appended {
             self.shared_snapshot_anchors_dirty = true;
         }
     }
@@ -2632,10 +2685,93 @@ impl Scheduler {
         self.reply_to_demote();
     }
 
+    /// Reclaims queued superseded decode checkpoints (`pending_superseded_reclaims`) via batched
+    /// `Input::Reclaim` -> `Request::Evict` once [`SUPERSEDED_RECLAIM_BATCH`] accumulate (or
+    /// immediately when `force` is true before `InspectTail` / `DemoteUnheld` / `Drain`).
+    /// Skips any block reused by another request (`!is_superseded`) or still actively held.
+    pub(in crate::scheduler) fn flush_superseded_reclaims(&mut self, force: bool) {
+        if self.pending_superseded_reclaims.is_empty()
+            || (!force && self.pending_superseded_reclaims.len() < SUPERSEDED_RECLAIM_BATCH)
+        {
+            return;
+        }
+        let blocks = std::mem::take(&mut self.pending_superseded_reclaims);
+        let mut reclaimed = false;
+        for block in blocks {
+            if !self.blocks.is_superseded(block) {
+                continue;
+            }
+            let Some(key) = self.blocks.key_of(block) else {
+                continue;
+            };
+            if (0..self.groups.len()).all(|group| self.effective_holder_count(group, &key) == 0) {
+                self.take(Input::Reclaim { block });
+                reclaimed = true;
+            }
+        }
+        if reclaimed {
+            self.perform();
+            self.flush_evicts();
+        }
+    }
+
+    /// Processes up to [`FORGET_WAVE_BLOCKS`] queued unlisted blocks from `pending_forgets`.
+    pub(in crate::scheduler) fn advance_pending_forgets(&mut self) {
+        self.drain_pending_forgets(FORGET_WAVE_BLOCKS);
+    }
+
+    /// Processes all remaining queued unlisted blocks in `pending_forgets` before a
+    /// synchronization boundary (`admit` with waiting arrivals, `InspectTail`, `DemoteUnheld`, or
+    /// `respond_to_drain`).
+    pub(in crate::scheduler) fn flush_pending_forgets_all(&mut self) {
+        let len = self.pending_forgets.len();
+        if len > 0 {
+            self.drain_pending_forgets(len);
+        }
+    }
+
+    fn drain_pending_forgets(&mut self, limit: usize) {
+        let mut processed = 0usize;
+        while processed < limit {
+            let Some((block, is_tiered)) = self.pending_forgets.pop_front() else {
+                break;
+            };
+            if self.blocks.key_of(block).is_none() {
+                self.vanished.remove(&block);
+                continue;
+            }
+            self.vanished.insert(block);
+            if is_tiered {
+                self.take(Input::Demote { block });
+            } else {
+                self.take(Input::Reclaim { block });
+            }
+            processed += 1;
+        }
+        if processed > 0 {
+            self.perform();
+        }
+    }
+
+    fn queued_store_count(&self) -> usize {
+        self.pending_stores.values().map(VecDeque::len).sum()
+    }
+
+    /// Whether an active `DemoteUnheld` has queued work ready to run without exceeding the
+    /// bounded `pending_stores` backpressure window.
+    fn demote_unheld_ready(&self) -> bool {
+        let Some(demote) = self.demoting_unheld.as_ref() else {
+            return false;
+        };
+        !demote.reclaims.is_empty()
+            || (!demote.demotes.is_empty() && self.queued_store_count() < DEMOTE_UNHELD_WAVE_BLOCKS)
+    }
+
     /// `DemoteUnheld`: reclaims superseded decode checkpoints and sub-block tails in `unheld_keys`
     /// directly via `Input::Reclaim`, and offloads remaining **unheld** published full blocks
     /// (`holder_count == 0`) of classes in `hosted ∪ switch_hosted` to the host tier via
-    /// `Input::Demote`, replying with [`DemotedUnheld`] once all issued host stores finish.
+    /// `Input::Demote`, streaming in bounded [`DEMOTE_UNHELD_WAVE_BLOCKS`] waves and replying with
+    /// [`DemotedUnheld`] once all queued actions and host stores finish.
     fn demote_unheld(
         &mut self,
         _region: u8,
@@ -2653,28 +2789,10 @@ impl Scheduler {
                 by_class: earlier.by_class,
             });
         }
-        let pending = self.demote_unheld_blocks(unheld_keys);
-        self.demoting_unheld = Some(DemoteUnheld {
-            reply,
-            pending,
-            blocks: 0,
-            bytes: 0,
-            by_class: Vec::new(),
-        });
-        self.reply_to_demote();
-    }
-
-    /// Reclaims superseded decode checkpoints and sub-block tails in `unheld_keys` directly via
-    /// `Input::Reclaim` (matching [`Scheduler::can_demote_on_evict`]) and offloads remaining
-    /// unheld (`holder_count == 0`) published full blocks of classes with an active steady-state
-    /// or switch-temporary host tier via `Input::Demote`. Blocks not yet in the host tier copy to
-    /// host first and evict atomically upon `StoreEnd::Held`; blocks already in the host tier
-    /// evict from device immediately so they do not linger in a pinned reclaim tail.
-    fn demote_unheld_blocks(&mut self, unheld_keys: &[storage::Key]) -> HashSet<storage::Key> {
         let unheld_set: HashSet<storage::Key> = unheld_keys.iter().copied().collect();
-        let mut to_demote = Vec::new();
-        let mut to_reclaim = Vec::new();
-        let mut in_flight = HashSet::new();
+        let mut reclaims = VecDeque::new();
+        let mut demotes = VecDeque::new();
+        let mut pending = HashSet::new();
         let mut seen = HashSet::new();
         let contexts = self.serving.contexts();
         for group in 0..self.groups.len() {
@@ -2693,33 +2811,91 @@ impl Scheduler {
                     continue;
                 }
                 if self.blocks.is_superseded(block) || self.blocks.is_tail(block) {
-                    to_reclaim.push(block);
+                    reclaims.push_back(block);
                     continue;
                 }
                 if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
                     continue;
                 }
                 if self.storing.contains_key(&key) {
-                    in_flight.insert(key);
+                    pending.insert(key);
                 } else {
-                    to_demote.push((block, key));
+                    demotes.push_back((block, key));
                 }
             }
         }
-        self.issuing = Some(HashSet::new());
-        for block in to_reclaim {
-            self.take(Input::Reclaim { block });
+        self.demoting_unheld = Some(DemoteUnheld {
+            reply,
+            reclaims,
+            demotes,
+            pending,
+            blocks: 0,
+            bytes: 0,
+            by_class: Vec::new(),
+        });
+        self.advance_demote_unheld();
+    }
+
+    /// Advances an active [`DemoteUnheld`] by at most [`DEMOTE_UNHELD_WAVE_BLOCKS`] actions while
+    /// keeping queued host-tier stores bounded by [`DEMOTE_UNHELD_WAVE_BLOCKS`], then checks
+    /// completion via [`Scheduler::reply_to_demote`].
+    pub(in crate::scheduler) fn advance_demote_unheld(&mut self) {
+        if self.demoting_unheld.is_none() {
+            return;
         }
-        for (block, key) in to_demote {
-            self.offered.insert(key);
-            self.take(Input::Demote { block });
+        let store_budget = DEMOTE_UNHELD_WAVE_BLOCKS.saturating_sub(self.queued_store_count());
+        let mut wave_reclaims = Vec::new();
+        let mut wave_demotes = Vec::new();
+        if let Some(demote) = self.demoting_unheld.as_mut() {
+            while wave_reclaims.len() < DEMOTE_UNHELD_WAVE_BLOCKS {
+                let Some(block) = demote.reclaims.pop_front() else {
+                    break;
+                };
+                wave_reclaims.push(block);
+            }
+            let remaining = DEMOTE_UNHELD_WAVE_BLOCKS
+                .saturating_sub(wave_reclaims.len())
+                .min(store_budget);
+            while wave_demotes.len() < remaining {
+                let Some(item) = demote.demotes.pop_front() else {
+                    break;
+                };
+                wave_demotes.push(item);
+            }
         }
-        self.perform();
-        let mut issued = self.issuing.take().unwrap_or_default();
-        issued.extend(in_flight);
-        self.flush_stores();
-        self.flush_evicts();
-        issued
+        if !wave_reclaims.is_empty() || !wave_demotes.is_empty() {
+            let mut already_storing = Vec::new();
+            self.issuing = Some(HashSet::new());
+            for block in wave_reclaims {
+                if self.blocks.key_of(block).is_some() {
+                    self.take(Input::Reclaim { block });
+                }
+            }
+            for (block, key) in wave_demotes {
+                if self.blocks.key_of(block).is_none() {
+                    continue;
+                }
+                if self.storing.contains_key(&key) {
+                    already_storing.push(key);
+                    continue;
+                }
+                if (0..self.groups.len()).any(|group| self.effective_holder_count(group, &key) != 0)
+                {
+                    continue;
+                }
+                self.offered.insert(key);
+                self.take(Input::Demote { block });
+            }
+            self.perform();
+            let issued = self.issuing.take().unwrap_or_default();
+            if let Some(demote) = self.demoting_unheld.as_mut() {
+                demote.pending.extend(issued);
+                demote.pending.extend(already_storing);
+            }
+            self.flush_stores();
+            self.flush_evicts();
+        }
+        self.reply_to_demote();
     }
 
     /// Stores to the host tier every published block the write policy has not offered it; the
