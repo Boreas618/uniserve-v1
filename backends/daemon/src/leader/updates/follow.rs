@@ -1,5 +1,7 @@
 //! Per-replica and replica-set update followers (`impl Replica`, `impl Replicas`).
 
+use crate::observation::record::Recorder;
+
 use super::*;
 
 /// Settles the WAL's active trial state when a generation or epoch update ends without committing.
@@ -97,10 +99,13 @@ impl Replica {
             .replacing
             .try_lock()
             .map_err(|_| UpdateError::InProgress)?;
-        let current = service::lock(&self.config).clone();
+        let (current, served) = {
+            let serving = service::lock(&self.serving);
+            (serving.1.clone(), serving.0.clone())
+        };
         let changes = proto::reload::changes(Some(&current), &target);
         if changes.is_empty() {
-            *service::lock(&self.config) = target;
+            self.set_config(target);
             return Ok(Convergence::Unchanged);
         }
         if Effects::of(&changes).daemon {
@@ -110,9 +115,7 @@ impl Replica {
                 config: Box::new(next),
             });
         }
-        let served = service::lock(&self.served)
-            .clone()
-            .ok_or(UpdateError::NoEngine)?;
+        let served = served.ok_or(UpdateError::NoEngine)?;
         let engine = prepare_engine(&target, &stated, checkpoints, installed_media)
             .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
         let replicas =
@@ -184,7 +187,7 @@ impl Replica {
                 &current.moe_config.expert_order,
                 &target.moe_config.expert_order,
                 || {
-                    if let Some(served) = service::lock(&self.served).as_mut() {
+                    if let Some(served) = service::lock(&self.serving).0.as_mut() {
                         served.engine_config.moe.expert_order =
                             target.moe_config.expert_order.clone();
                     }
@@ -248,12 +251,15 @@ impl Replica {
         if !current.asleep && target.asleep {
             self.sleep(&running).await?;
         }
-        if let Some(mut args) = served {
-            args.engine_config = target_engine;
-            args.revision = revision;
-            *service::lock(&self.served) = Some(args);
+        {
+            let mut serving = service::lock(&self.serving);
+            if let Some(mut args) = served {
+                args.engine_config = target_engine;
+                args.revision = revision;
+                serving.0 = Some(args);
+            }
+            serving.1 = target;
         }
-        *service::lock(&self.config) = target;
         Ok(Convergence::InPlace)
     }
 
@@ -350,10 +356,13 @@ impl Replica {
                 }
                 Some(Phase::Committed) => {
                     self.wal.commit_trial(number);
-                    *service::lock(&self.config) = config;
-                    if let Some(args) = service::lock(&self.served).as_mut() {
-                        args.engine_config.take_generation(&target);
-                        args.revision = revision;
+                    {
+                        let mut serving = service::lock(&self.serving);
+                        serving.1 = config;
+                        if let Some(args) = serving.0.as_mut() {
+                            args.engine_config.take_generation(&target);
+                            args.revision = revision;
+                        }
                     }
                     // A program the serving engines took, the updater has the parked standby
                     // install as well; a generation's change starts it again.
@@ -425,16 +434,44 @@ impl Replica {
     }
 }
 
-impl Replicas {
-    /// Follows an epoch update across the deployment's replicas.
-    pub(super) async fn follow_epoch(
-        self: &Arc<Self>,
+/// Private execution state for one epoch update followed by [`Replicas::follow_epoch`].
+///
+/// Decomposes the 6 stages of an epoch transition (preparation throttling, target join, pre-switch
+/// wait, target activation, trial/rollback loop, and finalization/drain) into focused methods.
+struct EpochFollow {
+    replicas: Arc<Replicas>,
+    control: Arc<EngineControl>,
+    targets: Vec<(proto::config::EngineArgs, Vec<(String, u64)>)>,
+    deployment: Vec<Arc<Replica>>,
+    previous: Vec<Arc<Replica>>,
+    partial: bool,
+    config: Config,
+    epoch: u64,
+    keep: bool,
+    raised_fractions: Vec<(usize, f64, std::collections::BTreeMap<String, f64>)>,
+    observers: Vec<Arc<Observer>>,
+    recorder: Recorder,
+    // Post-switch trial/rollback tracking, populated once `served >= epoch`.
+    before: Vec<(Option<Arc<EngineClient>>, Option<proto::config::EngineArgs>)>,
+    config_before: Config,
+    beside: Vec<Arc<Replica>>,
+    routed: Vec<Arc<Replica>>,
+    serving_again: Vec<Option<Arc<EngineClient>>>,
+    relaunched: Vec<Option<Result<Vec<u64>, String>>>,
+    on_target: Vec<bool>,
+    recovering: Vec<bool>,
+    returned: bool,
+    began: bool,
+    wal_settled: bool,
+}
+
+impl EpochFollow {
+    fn new(
+        replicas: Arc<Replicas>,
         first: &Arc<Replica>,
-        updater: &Arc<crate::updates::Updater>,
-        number: u64,
         options: &crate::config::UpdateConfig,
         target: EpochTarget,
-    ) {
+    ) -> Self {
         let EpochTarget {
             control,
             targets,
@@ -444,65 +481,97 @@ impl Replicas {
             keep,
             raised_fractions,
         } = target;
-        let config = *config;
-        let recorder = first.recorder();
-        let deployment: Vec<Arc<Replica>> = self.list();
-        // The update ends without committing: expire any pending Storage Server requests of the
-        // abandoned/rolled-back target epoch (lifting reclaim pressure on serving epochs), and
-        // restore any temporarily raised GPU fractions on serving replicas that remain on the
-        // previous epoch (a replica `kept` on the target epoch keeps its own shares). Held
-        // sanitizers are released by the core `Updater` itself
-        // (`Output::HoldSanitizer { held: false }`).
-        let restore_serving = |kept: Vec<Arc<Replica>>| {
-            let control = Arc::clone(&control);
-            let deployment = deployment.clone();
-            let raised = raised_fractions.clone();
-            async move {
-                let expired = tokio::task::spawn_blocking(move || {
-                    control.node_op(NodeOp::ExpirePending { epoch })
-                })
-                .await;
-                match expired {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => warn!(
-                        epoch,
-                        error = format!("{error:#}"),
-                        "expiring pending Storage Server requests for ended target epoch failed"
-                    ),
-                    Err(error) => warn!(
-                        epoch,
-                        %error,
-                        "task expiring pending Storage Server requests failed"
-                    ),
-                }
-                for (index, prev_dep, prev_groups) in raised {
-                    let Some(replica) = deployment.get(index) else {
-                        continue;
-                    };
-                    if kept.iter().any(|kept| Arc::ptr_eq(kept, replica)) {
-                        continue;
-                    }
-                    if let Some(client) = replica.client() {
-                        let _ = client
-                            .operate(EngineOp::LowerFractions {
-                                deployment: prev_dep,
-                                groups: prev_groups,
-                            })
-                            .await;
-                    }
-                }
-            }
-        };
+        let deployment: Vec<Arc<Replica>> = replicas.list();
         let previous: Vec<Arc<Replica>> = moved
             .iter()
             .filter_map(|index| deployment.get(*index).cloned())
             .collect();
         let partial = previous.len() < deployment.len();
-        let mut phases = updater.watch();
+        let observers: Vec<Arc<Observer>> = (0..targets.len())
+            .map(|index| match previous.get(index) {
+                Some(replica) => replica.observer(),
+                None => Arc::new(Observer::new(observe_span(options))),
+            })
+            .collect();
+        let previous_len = previous.len();
+        Self {
+            replicas,
+            control,
+            targets,
+            deployment,
+            previous,
+            partial,
+            config: *config,
+            epoch,
+            keep,
+            raised_fractions,
+            observers,
+            recorder: first.recorder(),
+            before: Vec::new(),
+            config_before: Config::default(),
+            beside: Vec::new(),
+            routed: Vec::new(),
+            serving_again: Vec::new(),
+            relaunched: vec![None; previous_len],
+            on_target: vec![false; previous_len],
+            recovering: vec![false; previous_len],
+            returned: false,
+            began: false,
+            wal_settled: false,
+        }
+    }
 
+    /// Expires pending Storage Server requests of an abandoned/rolled-back target epoch and
+    /// restores temporarily raised GPU memory fractions on serving replicas that remain on the
+    /// previous epoch.
+    async fn restore_serving(&self, kept: Vec<Arc<Replica>>) {
+        let control = Arc::clone(&self.control);
+        let epoch = self.epoch;
+        let expired =
+            tokio::task::spawn_blocking(move || control.node_op(NodeOp::ExpirePending { epoch }))
+                .await;
+        match expired {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => warn!(
+                epoch,
+                error = format!("{error:#}"),
+                "expiring pending Storage Server requests for ended target epoch failed"
+            ),
+            Err(error) => warn!(
+                epoch,
+                %error,
+                "task expiring pending Storage Server requests failed"
+            ),
+        }
+        for (index, prev_dep, prev_groups) in &self.raised_fractions {
+            let Some(replica) = self.deployment.get(*index) else {
+                continue;
+            };
+            if kept.iter().any(|kept| Arc::ptr_eq(kept, replica)) {
+                continue;
+            }
+            if let Some(client) = replica.client() {
+                let _ = client
+                    .operate(EngineOp::LowerFractions {
+                        deployment: *prev_dep,
+                        groups: prev_groups.clone(),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    /// Spawns transfer-interference throttling for the preparation phase; dropping the returned
+    /// guard stops the throttle task once preparation completes.
+    fn spawn_throttle(
+        &self,
+        options: &crate::config::UpdateConfig,
+        updater: &Arc<crate::updates::Updater>,
+    ) -> tokio_util::sync::DropGuard {
         let preparing = tokio_util::sync::CancellationToken::new();
-        let preparation = preparing.clone().drop_guard();
-        let throttled: Vec<_> = previous
+        let guard = preparing.clone().drop_guard();
+        let throttled: Vec<_> = self
+            .previous
             .iter()
             .filter_map(|replica| {
                 let slowdown = options.transfer_slowdown?;
@@ -521,62 +590,65 @@ impl Replicas {
         let steps = Arc::new(std::sync::Mutex::new(proto::admin::StepTime::default()));
         updater.watch_transfers(Arc::clone(&steps));
         tokio::spawn(throttle_control(
-            Arc::new(ControlThrottle(Arc::clone(&control))) as Arc<dyn Throttle>,
+            Arc::new(ControlThrottle(Arc::clone(&self.control))) as Arc<dyn Throttle>,
             throttled,
             preparing,
             steps,
         ));
+        guard
+    }
 
+    /// Concurrently joins every target replica's engine world, cancelling waits if the update ends
+    /// before all targets dial in.
+    async fn join_targets(
+        &self,
+        updater: &Arc<crate::updates::Updater>,
+        number: u64,
+        phases: &mut watch::Receiver<Option<(u64, Phase)>>,
+    ) -> Option<Vec<Arc<EngineClient>>> {
         let (abandon, abandoned) = match service::Cancel::new() {
             Ok(pair) => pair,
             Err(error) => {
                 let reason = format!("awaiting the update's targets: {error}");
-                warn!(epoch, "{reason}");
+                warn!(epoch = self.epoch, "{reason}");
                 updater.rollback(proto::admin::Failure::new(
                     proto::admin::FailureKind::PrepareFailed,
                     reason,
                 ));
-                restore_serving(Vec::new()).await;
-                return;
+                self.restore_serving(Vec::new()).await;
+                return None;
             }
         };
-        let observers: Vec<Arc<Observer>> = (0..targets.len())
-            .map(|index| match previous.get(index) {
-                Some(replica) => replica.observer(),
-                None => Arc::new(Observer::new(observe_span(options))),
-            })
-            .collect();
-        let joining =
-            targets
-                .iter()
-                .zip(&observers)
-                .enumerate()
-                .map(|(index, (target, observer))| {
-                    let ordinal = previous
-                        .get(index)
-                        .map_or(index, |replica| replica.ordinal());
-                    let sink = stats_sink(Arc::clone(observer), recorder.clone(), ordinal);
-                    let (control, processes) = (Arc::clone(&control), target.1.clone());
-                    let abandoned = abandoned.clone();
-                    tokio::task::spawn_blocking(move || {
-                        control.join_target(&processes, epoch, sink, &abandoned)
-                    })
-                });
+        let joining = self.targets.iter().zip(&self.observers).enumerate().map(
+            |(index, (target, observer))| {
+                let ordinal = self
+                    .previous
+                    .get(index)
+                    .map_or(index, |replica| replica.ordinal());
+                let sink = stats_sink(Arc::clone(observer), self.recorder.clone(), ordinal);
+                let (control, processes, epoch) =
+                    (Arc::clone(&self.control), target.1.clone(), self.epoch);
+                let abandoned = abandoned.clone();
+                tokio::task::spawn_blocking(move || {
+                    control.join_target(&processes, epoch, sink, &abandoned)
+                })
+            },
+        );
         let joined = tokio::select! {
             joined = futures::future::join_all(joining) => joined,
-            () = Replica::ended(updater, number, &mut phases) => {
+            () = Replica::ended(updater, number, phases) => {
                 info!(
-                    epoch,
+                    epoch = self.epoch,
                     "the update ended before its targets joined; the waits for their dials end \
                      with it"
                 );
                 abandon.cancel();
-                restore_serving(Vec::new()).await;
-                return;
+                self.restore_serving(Vec::new()).await;
+                return None;
             }
         };
         drop(abandon);
-        let mut clients: Vec<Arc<EngineClient>> = Vec::with_capacity(targets.len());
+        let mut clients: Vec<Arc<EngineClient>> = Vec::with_capacity(self.targets.len());
         for joined in joined {
             let reason = match joined {
                 Ok(Ok(client)) => {
@@ -586,23 +658,33 @@ impl Replicas {
                 Ok(Err(error)) => format!("the update's target did not join: {error:#}"),
                 Err(error) => format!("joining the update's target ended: {error}"),
             };
-            warn!(epoch, "{reason}");
+            warn!(epoch = self.epoch, "{reason}");
             updater.rollback(proto::admin::Failure::new(
                 proto::admin::FailureKind::PrepareFailed,
                 reason,
             ));
-            restore_serving(Vec::new()).await;
-            return;
+            self.restore_serving(Vec::new()).await;
+            return None;
         }
+        Some(clients)
+    }
 
-        let mut served = self.epochs().served();
+    /// Waits until the deployment serves `self.epoch`, restarting any target lost before switch
+    /// and returning non-target relaunches deferred until after switch.
+    async fn wait_for_switch(
+        &self,
+        first: &Arc<Replica>,
+        updater: &Arc<crate::updates::Updater>,
+        number: u64,
+        clients: &mut [Arc<EngineClient>],
+        served: &mut watch::Receiver<u64>,
+        phases: &mut watch::Receiver<Option<(u64, Phase)>>,
+    ) -> Option<Vec<core::Relaunch>> {
         let mut phase = updater.phase_of(number);
-        // The relaunches asked before any target serves, of engines that are no target: the loop
-        // after the switch starts them, as it starts those it is asked for.
         let mut deferred: Vec<core::Relaunch> = Vec::new();
         loop {
-            if *served.borrow_and_update() >= epoch {
-                break;
+            if *served.borrow_and_update() >= self.epoch {
+                return Some(deferred);
             }
             if phase.is_none_or(Phase::ended) {
                 for relaunch in deferred {
@@ -610,8 +692,8 @@ impl Replicas {
                         relaunch.failed("the update ended before it was started".to_owned(), now_ns)
                     });
                 }
-                restore_serving(Vec::new()).await;
-                return;
+                self.restore_serving(Vec::new()).await;
+                return None;
             }
             // A target lost on the way to serving starts again in its place before any request
             // reaches it; the world it started is the one the switch routes to.
@@ -623,13 +705,13 @@ impl Replicas {
                     deferred.push(relaunch);
                     continue;
                 };
-                let holder = previous.get(index).unwrap_or(first);
+                let holder = self.previous.get(index).unwrap_or(first);
                 let started = restart_target(
                     updater,
                     holder,
-                    &control,
+                    &self.control,
                     &clients[index],
-                    targets[index].0.clone(),
+                    self.targets[index].0.clone(),
                     vec![relaunch],
                 )
                 .await;
@@ -640,443 +722,406 @@ impl Replicas {
             tokio::select! {
                 changed = served.changed() => {
                     if changed.is_err() {
-                        return;
+                        return None;
                     }
                 }
                 () = updater.relaunch_wanted() => {}
-                next = Replica::next_phase(updater, number, &mut phases) => {
+                next = Replica::next_phase(updater, number, phases) => {
                     phase = next;
                 }
             }
         }
-        drop(preparation);
+    }
 
-        let before: Vec<_> = previous
+    fn route(
+        &self,
+        replicas: &[Arc<Replica>],
+        serving: &[Arc<Replica>],
+        clients: &[Option<Arc<EngineClient>>],
+        keeps: bool,
+    ) {
+        for (index, replica) in replicas.iter().enumerate() {
+            replica.enter_update(routed_client(clients, index), keeps);
+        }
+        if self.partial {
+            self.replicas.replace_serving(self.deployment.clone());
+        } else {
+            self.replicas.replace_serving(serving.to_vec());
+        }
+    }
+
+    /// Routes every moved replica onto `clients` (spawning new replicas if the target scaled up)
+    /// and updates `self.routed`.
+    fn make_whole(&mut self, clients: &[Arc<EngineClient>]) {
+        let mut routed: Vec<Arc<Replica>> = Vec::with_capacity(clients.len());
+        for (index, (client, (args, _))) in clients.iter().zip(&self.targets).enumerate() {
+            let replica = match self.previous.get(index) {
+                Some(replica) => Arc::clone(replica),
+                None => {
+                    let replica = self.replicas.create_replica(
+                        &self.config,
+                        Arc::clone(client),
+                        Arc::clone(&self.observers[index]),
+                        self.recorder.clone(),
+                        index,
+                    );
+                    replica.set_control(Arc::clone(&self.control));
+                    replica
+                }
+            };
+            replica.set_serving_state(Some(args.clone()), self.config.clone());
+            routed.push(replica);
+        }
+        let target_clients: Vec<_> = clients.iter().cloned().map(Some).collect();
+        let mut everyone = routed.clone();
+        everyone.extend(self.previous.iter().skip(routed.len()).cloned());
+        self.route(&everyone, &routed, &target_clients, self.keep);
+        for (replica, client) in routed.iter().zip(clients) {
+            tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(client)));
+        }
+        self.routed = routed;
+    }
+
+    /// Retires split-share `beside` replicas once one side takes all new requests again.
+    fn retire_beside(&self, leading: &[Arc<Replica>]) {
+        self.replicas.end_split();
+        for (index, replica) in self.beside.iter().enumerate() {
+            if let Some(spread) = index.checked_rem(leading.len()) {
+                replica.follow_hold(&leading[spread]);
+            }
+        }
+    }
+
+    /// Snapshots pre-switch serving state and activates targets either as split-share `beside`
+    /// replicas or as the whole serving set.
+    fn activate_targets(
+        &mut self,
+        first: &Arc<Replica>,
+        clients: &[Arc<EngineClient>],
+        share: &mut watch::Receiver<u32>,
+    ) {
+        self.before = self
+            .previous
             .iter()
             .map(|replica| (replica.client(), replica.served()))
             .collect();
-        let config_before = first.config();
+        self.config_before = first.config();
+        self.serving_again = self
+            .before
+            .iter()
+            .map(|(client, _)| client.clone())
+            .collect();
 
-        let route = |replicas: &[Arc<Replica>],
-                     serving: &[Arc<Replica>],
-                     clients: &[Option<Arc<EngineClient>>],
-                     keeps: bool| {
-            for (index, replica) in replicas.iter().enumerate() {
-                replica.enter_update(routed_client(clients, index), keeps);
-            }
-            if partial {
-                self.replace_serving(deployment.clone());
-            } else {
-                self.replace_serving(serving.to_vec());
-            }
-        };
-        // Every new request of the moved replicas goes to the targets: each moved replica's hold
-        // follows its target (a target beyond them is a replica of its own), and the requests the
-        // previous epoch's drain migrates follow the holds. Returns the replicas that route to the
-        // targets and every replica whose hold the update moved.
-        let make_whole = |clients: &[Arc<EngineClient>]| {
-            let mut routed: Vec<Arc<Replica>> = Vec::with_capacity(clients.len());
-            for (index, (client, (args, _))) in clients.iter().zip(&targets).enumerate() {
-                let replica = match previous.get(index) {
-                    Some(replica) => Arc::clone(replica),
-                    None => {
-                        let replica = self.create_replica(
-                            &config,
-                            Arc::clone(client),
-                            Arc::clone(&observers[index]),
-                            recorder.clone(),
-                            index,
-                        );
-                        replica.set_control(Arc::clone(&control));
-                        replica
-                    }
-                };
-                replica.set_served(args.clone());
-                replica.set_config(config.clone());
-                routed.push(replica);
-            }
-            let target_clients: Vec<_> = clients.iter().cloned().map(Some).collect();
-            let mut everyone = routed.clone();
-            everyone.extend(previous.iter().skip(routed.len()).cloned());
-            route(&everyone, &routed, &target_clients, keep);
-            for (replica, client) in routed.iter().zip(clients) {
-                tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(client)));
-            }
-            (routed, everyone)
-        };
-        // Once one side takes every new request again, the target replicas that served beside
-        // the moved ones take none: the requests they still hold migrate wherever the replica of
-        // their index sends its own. They stay under the update, so none recovers an engine.
-        let retire_beside = |beside: &[Arc<Replica>], leading: &[Arc<Replica>]| {
-            self.end_split();
-            for (index, replica) in beside.iter().enumerate() {
-                if let Some(spread) = index.checked_rem(leading.len()) {
-                    replica.follow_hold(&leading[spread]);
-                }
-            }
-        };
-
-        // With a part share each target serves as a replica of its own beside the replica it
-        // replaces, which serves on in the previous epoch: the new requests of the moved replicas
-        // are split between the two sides (`Replicas::excluded`) until the share is whole.
-        let mut share = self.epochs().share();
-        let mut beside: Vec<Arc<Replica>> = Vec::new();
-        let mut routed: Vec<Arc<Replica>> = Vec::new();
         if *share.borrow_and_update() < core::WHOLE {
-            for (index, (client, (args, _))) in clients.iter().zip(&targets).enumerate() {
-                let replica = self.create_replica(
-                    &config,
+            for (index, (client, (args, _))) in clients.iter().zip(&self.targets).enumerate() {
+                let replica = self.replicas.create_replica(
+                    &self.config,
                     Arc::clone(client),
-                    Arc::clone(&observers[index]),
-                    recorder.clone(),
-                    deployment.len() + index,
+                    Arc::clone(&self.observers[index]),
+                    self.recorder.clone(),
+                    self.deployment.len() + index,
                 );
-                replica.set_control(Arc::clone(&control));
+                replica.set_control(Arc::clone(&self.control));
                 replica.set_served(args.clone());
                 replica.enter_update(None, false);
                 tokio::spawn(Arc::clone(&replica).watch_engine(Arc::downgrade(client)));
-                beside.push(replica);
+                self.beside.push(replica);
             }
-            let mut serving = deployment.clone();
-            serving.extend(beside.iter().cloned());
-            self.replace_serving(serving);
-            self.begin_split(previous.clone(), beside.clone());
+            let mut serving = self.deployment.clone();
+            serving.extend(self.beside.iter().cloned());
+            self.replicas.replace_serving(serving);
+            self.replicas
+                .begin_split(self.previous.clone(), self.beside.clone());
             info!(
-                epoch,
-                replicas = beside.len(),
+                epoch = self.epoch,
+                replicas = self.beside.len(),
                 share = *share.borrow(),
                 "the update's targets serve a part of the new requests beside the replicas they \
                  replace"
             );
         } else {
-            (routed, _) = make_whole(&clients);
+            self.make_whole(clients);
             info!(
-                epoch,
-                replicas = routed.len(),
+                epoch = self.epoch,
+                replicas = self.routed.len(),
                 "the update's target serves the deployment"
             );
         }
+    }
 
-        // The update goes back to the previous epoch: the moved replicas serve their previous
-        // configuration again, every replica the update moved routing to the engines
-        // `serving_again` names (each moved replica's engine before the update, the world a
-        // rollback started in its place, or the target that keeps serving it), and the targets
-        // that served beside them retire. A replica `on_target` names stays on the target epoch,
-        // with the target's configuration.
-        let go_back = |routed: &[Arc<Replica>],
-                       serving_again: &[Option<Arc<EngineClient>>],
-                       on_target: &[bool]| {
-            for ((replica, (_, args)), kept) in previous.iter().zip(&before).zip(on_target) {
-                if *kept {
-                    continue;
-                }
-                replica.replace_served(args.clone());
-                replica.set_config(config_before.clone());
-            }
-            let mut everyone = previous.clone();
-            everyone.extend(routed.iter().skip(previous.len()).cloned());
-            route(&everyone, &previous, serving_again, false);
-            if routed.is_empty() {
-                retire_beside(&beside, &previous);
-            }
-        };
-
-        let previous_epoch = before
-            .iter()
-            .find_map(|(client, _)| client.as_ref())
-            .map(|client| client.epoch());
-        let mut began = false;
-        let mut serving_again: Vec<Option<Arc<EngineClient>>> =
-            before.iter().map(|(client, _)| client.clone()).collect();
-        let mut relaunched: Vec<Option<Result<Vec<u64>, String>>> = vec![None; previous.len()];
-        // The moved replicas whose previous engine did not start again, by index: those the
-        // update keeps on the target epoch, served by their targets, and those it left serving
-        // nothing, whose engine starts again outside the update.
-        let mut on_target = vec![false; previous.len()];
-        let mut recovering = vec![false; previous.len()];
-        let mut returned = false;
-        let mut wal_settled = false;
-        let mut phase = updater.phase_of(number);
-        while phase.is_some_and(|phase| !phase.ended()) {
-            if phase == Some(Phase::Trial) && !began {
-                let judged = || observers.iter().take(previous.len());
-                let target_opts = controller_options(&config, None);
-                let kept_opts = controller_options(&config_before, Some("kept"));
-                let began_trial = updater.begin_trial(|switch| {
-                    let baselines = judged()
-                        .map(|observer| {
-                            TrialBaseline::new(
-                                Arc::clone(observer),
-                                epoch,
-                                previous_epoch,
-                                options.baseline,
-                                switch,
-                            )
-                        })
-                        .collect();
-                    Trial::begin(
-                        baselines,
-                        recorder.requests().counts(),
-                        target_opts,
-                        kept_opts,
-                    )
-                    .over(recorder.clone())
-                });
-                began = began_trial;
-                if began {
-                    first.wal.enter_trial(number);
-                }
-            }
-            // The engines of the previous epoch the rollback starts again, by replica: a replica's
-            // world starts once, and each engine's start is reported by consuming its relaunch.
-            let mut asked = std::mem::take(&mut deferred);
-            asked.extend(updater.relaunches());
-            if !asked.is_empty() {
-                let mut wanted: BTreeMap<usize, Vec<core::Relaunch>> = BTreeMap::new();
-                let mut lost: BTreeMap<usize, Vec<core::Relaunch>> = BTreeMap::new();
-                for relaunch in asked {
-                    // A target lost on trial: its world starts again in its place.
-                    if let Some(index) = clients
-                        .iter()
-                        .position(|client| launches(client).contains(&relaunch.launch()))
-                    {
-                        lost.entry(index).or_default().push(relaunch);
-                        continue;
-                    }
-                    let replica = (0..previous.len()).find(|index| {
-                        before[*index]
-                            .0
-                            .as_ref()
-                            .is_some_and(|client| launches(client).contains(&relaunch.launch()))
-                    });
-                    match replica {
-                        Some(index) => wanted.entry(index).or_default().push(relaunch),
-                        None => updater.done(|now_ns| {
-                            relaunch.failed(
-                                "no replica of the previous epoch ran the engine".to_owned(),
-                                now_ns,
-                            )
-                        }),
-                    }
-                }
-                for (index, relaunches) in lost {
-                    // The replica that routes to the target: its own while the targets take a
-                    // part share, else the moved replica.
-                    let holder = if routed.is_empty() {
-                        Arc::clone(&beside[index])
-                    } else {
-                        Arc::clone(&routed[index])
-                    };
-                    let started = restart_target(
-                        updater,
-                        &holder,
-                        &control,
-                        &clients[index],
-                        targets[index].0.clone(),
-                        relaunches,
-                    )
-                    .await;
-                    if let Some(started) = started {
-                        clients[index] = started;
-                        // The replica's hold follows the target's new world unless the update
-                        // already went back.
-                        if !returned && routed.is_empty() {
-                            holder.enter_update(Some(Arc::clone(&clients[index])), false);
-                        } else if !returned {
-                            let target_clients: Vec<_> =
-                                clients.iter().cloned().map(Some).collect();
-                            let mut everyone = routed.clone();
-                            everyone.extend(previous.iter().skip(routed.len()).cloned());
-                            route(&everyone, &routed, &target_clients, keep);
-                        }
-                    }
-                }
-                for (index, relaunches) in wanted {
-                    if relaunched[index].is_none() {
-                        let replica = &previous[index];
-                        let started = replica
-                            .relaunch_previous(&control, before[index].1.clone())
-                            .await;
-                        relaunched[index] = Some(match started {
-                            Ok(started) => {
-                                tokio::spawn(
-                                    Arc::clone(replica).watch_engine(Arc::downgrade(&started)),
-                                );
-                                let launched = launches(&started);
-                                serving_again[index] = Some(started);
-                                Ok(launched)
-                            }
-                            Err(error) => {
-                                let reason =
-                                    format!("the previous epoch did not start again: {error:#}");
-                                tracing::error!(%reason, "the replica's previous engine is lost");
-                                serving_again[index] = None;
-                                Err(reason)
-                            }
-                        });
-                    }
-                    // The target engines that still serve the replica, which the update may keep
-                    // serving it when its previous world did not start again.
-                    let serving_targets = clients.get(index).map(|client| launches(client));
-                    let stopped = before[index].0.as_deref().map(launches).unwrap_or_default();
-                    let mut kept = false;
-                    for relaunch in relaunches {
-                        // The world starts again rank for rank: the engine of the stopped
-                        // world's rank is the new world's of the same place.
-                        let place = stopped
-                            .iter()
-                            .position(|launch| *launch == relaunch.launch());
-                        let outcome = match &relaunched[index] {
-                            Some(Ok(launched)) => place
-                                .and_then(|place| launched.get(place).copied())
-                                .ok_or_else(|| {
-                                    (
-                                        "the started world has no engine in its place".to_owned(),
-                                        None,
-                                    )
-                                }),
-                            Some(Err(reason)) => Err((reason.clone(), serving_targets.clone())),
-                            None => Err(("the world did not start".to_owned(), None)),
-                        };
-                        match outcome {
-                            Ok(launch) => updater.done(|now_ns| relaunch.started(launch, now_ns)),
-                            Err((reason, Some(targets))) => {
-                                kept |= updater.relaunch_failed(relaunch, reason, targets);
-                            }
-                            Err((reason, None)) => {
-                                updater.done(|now_ns| relaunch.failed(reason, now_ns));
-                            }
-                        }
-                    }
-                    if !matches!(relaunched[index], Some(Err(_)))
-                        || on_target[index]
-                        || recovering[index]
-                    {
-                        continue;
-                    }
-                    let replica = &previous[index];
-                    if kept {
-                        // The replica stays on the target epoch: it serves the target's
-                        // arguments and configuration, routes to the target's world (`go_back`)
-                        // and watches it as its engine, which with a part share only the
-                        // target's own replica did.
-                        let client = Arc::clone(&clients[index]);
-                        replica.set_served(targets[index].0.clone());
-                        replica.set_config(config.clone());
-                        if routed.is_empty() {
-                            tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(&client)));
-                        }
-                        serving_again[index] = Some(client);
-                        on_target[index] = true;
-                        warn!(
-                            epoch,
-                            replica = replica.ordinal(),
-                            "the replica's previous engine did not start again; it stays on the \
-                             target epoch"
-                        );
-                    } else {
-                        // Nothing of the update serves the replica: its requests wait in its hold
-                        // while its previous epoch's engine starts again, and keep waiting should
-                        // that start fail too.
-                        replica.replace_served(before[index].1.clone());
-                        replica.set_config(config_before.clone());
-                        replica.relaunch_lost();
-                        recovering[index] = true;
-                    }
-                }
-                returned = false;
-                phase = updater.phase_of(number);
+    /// Returns unkept moved replicas to their previous epoch configuration and routes to
+    /// `self.serving_again`.
+    fn go_back(&self) {
+        for ((replica, (_, args)), kept) in
+            self.previous.iter().zip(&self.before).zip(&self.on_target)
+        {
+            if *kept {
                 continue;
             }
-            if !returned && *served.borrow_and_update() < epoch {
-                returned = true;
-                if began && !wal_settled {
-                    settle_rolled_back_trial(&first.wal, updater, number, "epoch");
-                    wal_settled = true;
-                }
-                go_back(&routed, &serving_again, &on_target);
-                warn!(
-                    epoch,
-                    "the update returns the deployment to the previous epoch"
-                );
+            replica.set_serving_state(args.clone(), self.config_before.clone());
+        }
+        let mut everyone = self.previous.clone();
+        everyone.extend(self.routed.iter().skip(self.previous.len()).cloned());
+        self.route(&everyone, &self.previous, &self.serving_again, false);
+        if self.routed.is_empty() {
+            self.retire_beside(&self.previous);
+        }
+    }
+
+    /// Begins trial observation and WAL trial tracking on the first entry into [`Phase::Trial`].
+    fn begin_trial_if_needed(
+        &mut self,
+        first: &Arc<Replica>,
+        updater: &Arc<crate::updates::Updater>,
+        number: u64,
+        options: &crate::config::UpdateConfig,
+        previous_epoch: Option<u64>,
+    ) {
+        if self.began {
+            return;
+        }
+        let target_opts = controller_options(&self.config, None);
+        let kept_opts = controller_options(&self.config_before, Some("kept"));
+        let began_trial = updater.begin_trial(|switch| {
+            let baselines = self
+                .observers
+                .iter()
+                .take(self.previous.len())
+                .map(|observer| {
+                    TrialBaseline::new(
+                        Arc::clone(observer),
+                        self.epoch,
+                        previous_epoch,
+                        options.baseline,
+                        switch,
+                    )
+                })
+                .collect();
+            Trial::begin(
+                baselines,
+                self.recorder.requests().counts(),
+                target_opts,
+                kept_opts,
+            )
+            .over(self.recorder.clone())
+        });
+        self.began = began_trial;
+        if self.began {
+            first.wal.enter_trial(number);
+        }
+    }
+
+    /// Handles target-lost-on-trial and previous-epoch rollback relaunches requested by the
+    /// updater.
+    async fn handle_relaunches(
+        &mut self,
+        updater: &Arc<crate::updates::Updater>,
+        clients: &mut [Arc<EngineClient>],
+        asked: Vec<core::Relaunch>,
+    ) {
+        let mut wanted: BTreeMap<usize, Vec<core::Relaunch>> = BTreeMap::new();
+        let mut lost: BTreeMap<usize, Vec<core::Relaunch>> = BTreeMap::new();
+        for relaunch in asked {
+            if let Some(index) = clients
+                .iter()
+                .position(|client| launches(client).contains(&relaunch.launch()))
+            {
+                lost.entry(index).or_default().push(relaunch);
+                continue;
             }
-            // A part share made whole (by a steer, or by the commit) sends every new request of
-            // the moved replicas to the targets, and the previous epoch drains.
-            if !returned && routed.is_empty() && *share.borrow_and_update() >= core::WHOLE {
-                (routed, _) = make_whole(&clients);
-                retire_beside(&beside, &routed);
-                info!(
-                    epoch,
-                    replicas = routed.len(),
-                    "the update's targets take every new request"
-                );
-            }
-            // A target whose stop ended without proof may serve on: the rollback revokes it once
-            // no replica routes to the target's epoch. Its connection closes, so its requests end,
-            // and the rollback's claims then retire the epoch's storage.
-            if returned {
-                let revocations = updater.revocations();
-                for revoke in revocations {
-                    let revoked = clients
-                        .iter()
-                        .find(|client| launches(client).contains(&revoke.launch()))
-                        .cloned();
-                    if let Some(client) = revoked {
-                        let _ = tokio::task::spawn_blocking(move || client.detach()).await;
-                    }
-                    warn!(
-                        epoch,
-                        launch = revoke.launch(),
-                        "a target whose end was not proven is revoked"
-                    );
-                    updater.done(|now_ns| revoke.revoked(now_ns));
-                }
-            }
-            tokio::select! {
-                changed = served.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                }
-                () = updater.relaunch_wanted() => {}
-                () = updater.revocation_wanted() => {}
-                changed = share.changed(), if routed.is_empty() && !returned => {
-                    if changed.is_err() {
-                        break;
-                    }
-                }
-                next = Replica::next_phase(updater, number, &mut phases) => phase = next,
+            let replica = (0..self.previous.len()).find(|index| {
+                self.before[*index]
+                    .0
+                    .as_ref()
+                    .is_some_and(|client| launches(client).contains(&relaunch.launch()))
+            });
+            match replica {
+                Some(index) => wanted.entry(index).or_default().push(relaunch),
+                None => updater.done(|now_ns| {
+                    relaunch.failed(
+                        "no replica of the previous epoch ran the engine".to_owned(),
+                        now_ns,
+                    )
+                }),
             }
         }
+        for (index, relaunches) in lost {
+            let holder = if self.routed.is_empty() {
+                Arc::clone(&self.beside[index])
+            } else {
+                Arc::clone(&self.routed[index])
+            };
+            let started = restart_target(
+                updater,
+                &holder,
+                &self.control,
+                &clients[index],
+                self.targets[index].0.clone(),
+                relaunches,
+            )
+            .await;
+            if let Some(started) = started {
+                clients[index] = started;
+                if !self.returned && self.routed.is_empty() {
+                    holder.enter_update(Some(Arc::clone(&clients[index])), false);
+                } else if !self.returned {
+                    let target_clients: Vec<_> = clients.iter().cloned().map(Some).collect();
+                    let mut everyone = self.routed.clone();
+                    everyone.extend(self.previous.iter().skip(self.routed.len()).cloned());
+                    self.route(&everyone, &self.routed, &target_clients, self.keep);
+                }
+            }
+        }
+        for (index, relaunches) in wanted {
+            self.relaunch_previous_replica(updater, clients, index, relaunches)
+                .await;
+        }
+        self.returned = false;
+    }
 
+    async fn relaunch_previous_replica(
+        &mut self,
+        updater: &Arc<crate::updates::Updater>,
+        clients: &[Arc<EngineClient>],
+        index: usize,
+        relaunches: Vec<core::Relaunch>,
+    ) {
+        if self.relaunched[index].is_none() {
+            let replica = &self.previous[index];
+            let started = replica
+                .relaunch_previous(&self.control, self.before[index].1.clone())
+                .await;
+            self.relaunched[index] = Some(match started {
+                Ok(started) => {
+                    tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(&started)));
+                    let launched = launches(&started);
+                    self.serving_again[index] = Some(started);
+                    Ok(launched)
+                }
+                Err(error) => {
+                    let reason = format!("the previous epoch did not start again: {error:#}");
+                    tracing::error!(%reason, "the replica's previous engine is lost");
+                    self.serving_again[index] = None;
+                    Err(reason)
+                }
+            });
+        }
+        let serving_targets = clients.get(index).map(|client| launches(client));
+        let stopped = self.before[index]
+            .0
+            .as_deref()
+            .map(launches)
+            .unwrap_or_default();
+        let mut kept = false;
+        for relaunch in relaunches {
+            let place = stopped
+                .iter()
+                .position(|launch| *launch == relaunch.launch());
+            let outcome = match &self.relaunched[index] {
+                Some(Ok(launched)) => place
+                    .and_then(|place| launched.get(place).copied())
+                    .ok_or_else(|| {
+                        (
+                            "the started world has no engine in its place".to_owned(),
+                            None,
+                        )
+                    }),
+                Some(Err(reason)) => Err((reason.clone(), serving_targets.clone())),
+                None => Err(("the world did not start".to_owned(), None)),
+            };
+            match outcome {
+                Ok(launch) => updater.done(|now_ns| relaunch.started(launch, now_ns)),
+                Err((reason, Some(targets))) => {
+                    kept |= updater.relaunch_failed(relaunch, reason, targets);
+                }
+                Err((reason, None)) => {
+                    updater.done(|now_ns| relaunch.failed(reason, now_ns));
+                }
+            }
+        }
+        if !matches!(self.relaunched[index], Some(Err(_)))
+            || self.on_target[index]
+            || self.recovering[index]
+        {
+            return;
+        }
+        let replica = &self.previous[index];
+        if kept {
+            let client = Arc::clone(&clients[index]);
+            replica.set_serving_state(Some(self.targets[index].0.clone()), self.config.clone());
+            if self.routed.is_empty() {
+                tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(&client)));
+            }
+            self.serving_again[index] = Some(client);
+            self.on_target[index] = true;
+            warn!(
+                epoch = self.epoch,
+                replica = replica.ordinal(),
+                "the replica's previous engine did not start again; it stays on the target epoch"
+            );
+        } else {
+            replica.set_serving_state(self.before[index].1.clone(), self.config_before.clone());
+            replica.relaunch_lost();
+            self.recovering[index] = true;
+        }
+    }
+
+    /// Detaches any target engine whose stop ended without proof once no replica routes to it.
+    async fn revoke_unproven(
+        &self,
+        updater: &Arc<crate::updates::Updater>,
+        clients: &[Arc<EngineClient>],
+    ) {
+        for revoke in updater.revocations() {
+            let revoked = clients
+                .iter()
+                .find(|client| launches(client).contains(&revoke.launch()))
+                .cloned();
+            if let Some(client) = revoked {
+                let _ = tokio::task::spawn_blocking(move || client.detach()).await;
+            }
+            warn!(
+                epoch = self.epoch,
+                launch = revoke.launch(),
+                "a target whose end was not proven is revoked"
+            );
+            updater.done(|now_ns| revoke.revoked(now_ns));
+        }
+    }
+
+    /// Finalizes WAL state, serving routes, replica update flags, and retired-client draining.
+    async fn finish(
+        mut self,
+        first: &Arc<Replica>,
+        updater: &Arc<crate::updates::Updater>,
+        number: u64,
+        phase: Option<Phase>,
+        clients: Vec<Arc<EngineClient>>,
+    ) {
         if phase == Some(Phase::Committed) {
             first.wal.commit_trial(number);
-        }
-        // A commit makes a part share whole before the update ends; should both reach this loop at
-        // once, the targets take every new request now.
-        if phase == Some(Phase::Committed) && !returned && routed.is_empty() {
-            (routed, _) = make_whole(&clients);
-            retire_beside(&beside, &routed);
-        }
-        if phase != Some(Phase::Committed) {
-            if began && !wal_settled {
+            if !self.returned && self.routed.is_empty() {
+                self.make_whole(&clients);
+                self.retire_beside(&self.routed);
+            }
+        } else {
+            if self.began && !self.wal_settled {
                 settle_rolled_back_trial(&first.wal, updater, number, "epoch");
             }
-            if !returned {
-                go_back(&routed, &serving_again, &on_target);
+            if !self.returned {
+                self.go_back();
             }
-        }
-        if phase != Some(Phase::Committed) {
-            let kept = previous
+            let kept = self
+                .previous
                 .iter()
-                .zip(&on_target)
+                .zip(&self.on_target)
                 .filter(|(_, kept)| **kept)
                 .map(|(replica, _)| Arc::clone(replica))
                 .collect();
-            restore_serving(kept).await;
+            self.restore_serving(kept).await;
         }
-        let active = self.list();
-        for replica in previous.iter().chain(&routed) {
+        let active = self.replicas.list();
+        for replica in self.previous.iter().chain(&self.routed) {
             if !active.iter().any(|live| Arc::ptr_eq(live, replica)) {
                 replica.leave_update(false);
             }
@@ -1085,14 +1130,13 @@ impl Replicas {
             replica.leave_update(true);
         }
 
-        // Every engine client the update held, the previous epoch's and the targets', is let go
-        // of: at once when a serving replica's hold routes to it, since the hold keeps it and
-        // this is not its last reference; once nothing is in flight on it otherwise
-        // ([`release_drained`]).
-        let (serving, retired): (Vec<Arc<EngineClient>>, Vec<Arc<EngineClient>>) = before
+        // Every engine client the update held is released immediately if still routed, or once
+        // drained otherwise (`release_drained`).
+        let (serving, retired): (Vec<Arc<EngineClient>>, Vec<Arc<EngineClient>>) = self
+            .before
             .into_iter()
             .filter_map(|(client, _)| client)
-            .chain(serving_again.into_iter().flatten())
+            .chain(self.serving_again.into_iter().flatten())
             .chain(clients)
             .partition(|client| {
                 active.iter().any(|replica| {
@@ -1103,6 +1147,108 @@ impl Replicas {
             });
         drop(serving);
         release_drained(retired);
+    }
+}
+
+impl Replicas {
+    /// Follows an epoch update across the deployment's replicas.
+    pub(super) async fn follow_epoch(
+        self: &Arc<Self>,
+        first: &Arc<Replica>,
+        updater: &Arc<crate::updates::Updater>,
+        number: u64,
+        options: &crate::config::UpdateConfig,
+        target: EpochTarget,
+    ) {
+        let mut follow = EpochFollow::new(Arc::clone(self), first, options, target);
+        let mut phases = updater.watch();
+        let preparation = follow.spawn_throttle(options, updater);
+
+        let Some(mut clients) = follow.join_targets(updater, number, &mut phases).await else {
+            return;
+        };
+
+        let mut served = self.epochs().served();
+        let Some(mut deferred) = follow
+            .wait_for_switch(
+                first,
+                updater,
+                number,
+                &mut clients,
+                &mut served,
+                &mut phases,
+            )
+            .await
+        else {
+            return;
+        };
+        drop(preparation);
+
+        let mut share = self.epochs().share();
+        follow.activate_targets(first, &clients, &mut share);
+
+        let previous_epoch = follow
+            .before
+            .iter()
+            .find_map(|(client, _)| client.as_ref())
+            .map(|client| client.epoch());
+        let mut phase = updater.phase_of(number);
+        while phase.is_some_and(|phase| !phase.ended()) {
+            if phase == Some(Phase::Trial) {
+                follow.begin_trial_if_needed(first, updater, number, options, previous_epoch);
+            }
+            let mut asked = std::mem::take(&mut deferred);
+            asked.extend(updater.relaunches());
+            if !asked.is_empty() {
+                follow.handle_relaunches(updater, &mut clients, asked).await;
+                phase = updater.phase_of(number);
+                continue;
+            }
+            if !follow.returned && *served.borrow_and_update() < follow.epoch {
+                follow.returned = true;
+                if follow.began && !follow.wal_settled {
+                    settle_rolled_back_trial(&first.wal, updater, number, "epoch");
+                    follow.wal_settled = true;
+                }
+                follow.go_back();
+                warn!(
+                    epoch = follow.epoch,
+                    "the update returns the deployment to the previous epoch"
+                );
+            }
+            if !follow.returned
+                && follow.routed.is_empty()
+                && *share.borrow_and_update() >= core::WHOLE
+            {
+                follow.make_whole(&clients);
+                follow.retire_beside(&follow.routed);
+                info!(
+                    epoch = follow.epoch,
+                    replicas = follow.routed.len(),
+                    "the update's targets take every new request"
+                );
+            }
+            if follow.returned {
+                follow.revoke_unproven(updater, &clients).await;
+            }
+            tokio::select! {
+                changed = served.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                () = updater.relaunch_wanted() => {}
+                () = updater.revocation_wanted() => {}
+                changed = share.changed(), if follow.routed.is_empty() && !follow.returned => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                next = Replica::next_phase(updater, number, &mut phases) => phase = next,
+            }
+        }
+
+        follow.finish(first, updater, number, phase, clients).await;
     }
 }
 
