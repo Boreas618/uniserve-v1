@@ -11,7 +11,7 @@ import triton.language as tl
 from hlse_kernels import dependent_launch
 
 
-@triton.jit(do_not_specialize=["rows", "columns"])
+@triton.jit(do_not_specialize=["rows", "columns", "requested_stride"])
 def _logprob_score_kernel(
     logits_ptr,
     tokens_ptr,
@@ -21,8 +21,8 @@ def _logprob_score_kernel(
     columns,
     STEP: tl.constexpr,  # noqa: N803
     requested_ptr,
+    requested_stride,
     SELECTED: tl.constexpr,  # noqa: N803
-    REQUESTED_STRIDE: tl.constexpr,  # noqa: N803
     LEAST: tl.constexpr,  # noqa: N803
     PDL: tl.constexpr,  # noqa: N803
 ):
@@ -36,10 +36,10 @@ def _logprob_score_kernel(
 
     row = tl.program_id(0).to(tl.int64)
 
-    # A row whose request asks for less than this kernel computes stores nothing: its outputs
-    # are read for no request.
+    # A row whose request asks for less than this kernel computes stores
+    # nothing: its outputs are read for no request.
     if SELECTED:
-        asked = tl.load(requested_ptr + row * REQUESTED_STRIDE)
+        asked = tl.load(requested_ptr + row * requested_stride)
         if asked < LEAST:
             return
     base = row * columns

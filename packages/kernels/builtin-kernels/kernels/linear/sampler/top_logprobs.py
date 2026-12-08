@@ -1,5 +1,4 @@
-"""A row's few most likely entries: the Triton source of the ``top_logprobs``
-operator.
+"""A row's few most likely entries: Triton source of ``top_logprobs``.
 
 The candidates a request asks for at a position (``top_logprobs``,
 ``prompt_logprobs``) are a handful of a vocabulary-wide row, and a row is scored
@@ -22,7 +21,7 @@ import triton.language as tl
 from hlse_kernels import dependent_launch
 
 
-@triton.jit(do_not_specialize=["width", "tiles"])
+@triton.jit(do_not_specialize=["width", "tiles", "requested_stride"])
 def _top_logprobs_kernel(
     values_ptr,
     ids_ptr,
@@ -30,12 +29,12 @@ def _top_logprobs_kernel(
     out_ids_ptr,
     width,
     tiles,
-    CANDIDATES: tl.constexpr,
-    TILE: tl.constexpr,
-    INDIRECT: tl.constexpr,
+    CANDIDATES: tl.constexpr,  # noqa: N803
+    TILE: tl.constexpr,  # noqa: N803
+    INDIRECT: tl.constexpr,  # noqa: N803
     requested_ptr,
+    requested_stride,
     SELECTED: tl.constexpr,  # noqa: N803
-    REQUESTED_STRIDE: tl.constexpr,  # noqa: N803
     LEAST: tl.constexpr,  # noqa: N803
     PDL: tl.constexpr,  # noqa: N803
 ):
@@ -51,17 +50,19 @@ def _top_logprobs_kernel(
 
     row = tl.program_id(0).to(tl.int64)
 
-    # A row whose request asks for less than this kernel computes stores nothing: its outputs
-    # are read for no request.
+    # A row whose request asks for less than this kernel computes stores
+    # nothing: its outputs are read for no request.
     if SELECTED:
-        asked = tl.load(requested_ptr + row * REQUESTED_STRIDE)
+        asked = tl.load(requested_ptr + row * requested_stride)
         if asked < LEAST:
             return
     tile = tl.program_id(1).to(tl.int64)
     lanes = tl.arange(0, TILE)
     columns = tile * TILE + lanes
     alive = columns < width
-    values = tl.load(values_ptr + row * width + columns, mask=alive, other=-float("inf"))
+    values = tl.load(
+        values_ptr + row * width + columns, mask=alive, other=-float("inf")
+    )
     if INDIRECT:
         ids = tl.load(ids_ptr + row * width + columns, mask=alive, other=-1)
     else:
@@ -70,7 +71,7 @@ def _top_logprobs_kernel(
     out = (row * tiles + tile) * CANDIDATES
     for k in tl.static_range(CANDIDATES):
         best = tl.max(tl.where(alive, values, -float("inf")), axis=0)
-        # The lowest live lane holding the largest value: the lowest id among equals.
+        # The lowest live lane holding the largest value (lowest id on ties).
         lane = tl.min(tl.where(alive & (values == best), lanes, TILE), axis=0)
         picked = lanes == lane
         found = lane < TILE

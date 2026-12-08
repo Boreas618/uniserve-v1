@@ -7,7 +7,7 @@ mod media;
 use hlse::compute::{Arg, Constant, File, Grid, Source, Value};
 use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
-use hlse::{Error, Result, base, compute, register};
+use hlse::{Error, Result, compute, register};
 use layers::ops::{
     AddNoise, AddNoiseArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, EulerStep, EulerStepArgs,
     GatedResidual, GatedResidualArgs, LayerNorm, LayerNormArgs, Linear, LinearArgs,
@@ -18,10 +18,11 @@ use layers::ops::{
     SinusoidalArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
 };
 
+use crate::gemm::launch_gemm;
 use crate::triton::{
     EULER_STEP_SOURCE, F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I64_ARG,
     ROTARY_FACTORS_SECTIONED_SOURCE, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG, cols, copy, dtype_of,
-    extent, launch_gemm, launch_scaled_add, numel, parse_extents, ptr, ptr_unaligned, row_stride,
+    extent, launch_scaled_add, numel, parse_extents, ptr, ptr_unaligned, row_major, row_stride,
     row_tile, row_warps, rows,
 };
 
@@ -105,23 +106,6 @@ const ROPE_APPLY_NARROWED_SOURCE: Source = Source::Triton {
     kernel: "_rope_apply_narrowed_kernel",
 };
 
-const QK_NORM_ROPE_UNWEIGHTED_FILES: &[File] = &[hlse::kernel_file!(
-    "qk_norm_rope.py",
-    "sequence/rope/qk_norm_rope.py"
-)];
-
-const QK_NORM_ROPE_UNWEIGHTED_SOURCE: Source = Source::Triton {
-    files: QK_NORM_ROPE_UNWEIGHTED_FILES,
-    module: "qk_norm_rope",
-    kernel: "_qk_norm_rope_unweighted_kernel",
-};
-
-const QK_NORM_ROPE_UNWEIGHTED_NARROWED_SOURCE: Source = Source::Triton {
-    files: QK_NORM_ROPE_UNWEIGHTED_FILES,
-    module: "qk_norm_rope",
-    kernel: "_qk_norm_rope_unweighted_narrowed_kernel",
-};
-
 struct BuiltinLinear;
 impl Kernel<Linear> for BuiltinLinear {
     fn launch(&self, a: LinearArgs<'_>) -> Result<()> {
@@ -130,7 +114,7 @@ impl Kernel<Linear> for BuiltinLinear {
             *last = a.weight.len();
         }
         let mut out = Tensor::temporary(&out_shape, a.x.dtype());
-        let bias = (a.bias.handle() != 0).then_some(a.bias);
+        let bias = a.bias.is_bound().then_some(a.bias);
         launch_gemm(a.x, a.weight, bias, None, &mut out, false, 1.0)?;
         *a.out = out;
         Ok(())
@@ -146,7 +130,7 @@ impl Kernel<LayerNorm> for BuiltinLayerNorm {
         let mut out = Tensor::temporary(&shape, a.x.dtype());
         if num_rows > 0 && columns > 0 {
             let tile = row_tile(columns);
-            let has_bias = a.bias.handle() != 0;
+            let has_bias = a.bias.is_bound();
             let bias_ref = if has_bias { a.bias } else { a.weight };
             let constants: [Constant; 11] = [
                 ("x_ptr", ptr_unaligned(a.x.dtype())),
@@ -208,9 +192,9 @@ impl Kernel<ModulatedRmsNorm> for BuiltinModulatedRmsNorm {
                 ("gate_row_stride", extent(0)),
                 ("shift_row_stride", extent(shift_stride)),
                 ("scale_row_stride", extent(scale_stride)),
-                ("WIDTH", Value::from(columns)),
+                ("width", I32_ARG),
+                ("eps", F32_ARG),
                 ("BLOCK", Value::from(block)),
-                ("EPS", Value::from(a.eps)),
                 ("HAS_UPDATE", Value::Bool(false)),
                 ("FP8_OUTPUT", Value::Bool(false)),
                 ("RETAIN", Value::Bool(false)),
@@ -236,6 +220,8 @@ impl Kernel<ModulatedRmsNorm> for BuiltinModulatedRmsNorm {
                     Arg::from(0),
                     Arg::from(shift_stride),
                     Arg::from(scale_stride),
+                    Arg::from(columns),
+                    Arg::from(a.eps),
                 ],
             )?;
         }
@@ -285,7 +271,7 @@ impl Kernel<GatedResidual> for BuiltinGatedResidual {
                 ("row_indices_ptr", ptr(a.rows.dtype())),
                 ("out_ptr", ptr(dtype)),
                 ("gate_row_stride", extent(gate_stride)),
-                ("WIDTH", Value::from(columns)),
+                ("WIDTH", I32_ARG),
                 ("BLOCK", Value::from(BLOCK)),
                 ("num_warps", Value::Integer(8)),
                 ("enable_fp_fusion", Value::Bool(false)),
@@ -301,6 +287,7 @@ impl Kernel<GatedResidual> for BuiltinGatedResidual {
                     Arg::Read(a.rows),
                     Arg::Write(&mut out),
                     Arg::from(gate_stride),
+                    Arg::from(columns),
                 ],
             )?;
         }
@@ -341,9 +328,9 @@ impl Kernel<ModulatedRmsNormResidual> for BuiltinModulatedRmsNormResidual {
                 ("gate_row_stride", extent(gate_stride)),
                 ("shift_row_stride", extent(shift_stride)),
                 ("scale_row_stride", extent(scale_stride)),
-                ("WIDTH", Value::from(columns)),
+                ("width", I32_ARG),
+                ("eps", F32_ARG),
                 ("BLOCK", Value::from(block)),
-                ("EPS", Value::from(a.eps)),
                 ("HAS_UPDATE", Value::Bool(true)),
                 ("FP8_OUTPUT", Value::Bool(false)),
                 ("RETAIN", Value::Bool(false)),
@@ -369,6 +356,8 @@ impl Kernel<ModulatedRmsNormResidual> for BuiltinModulatedRmsNormResidual {
                     Arg::from(gate_stride),
                     Arg::from(shift_stride),
                     Arg::from(scale_stride),
+                    Arg::from(columns),
+                    Arg::from(a.eps),
                 ],
             )?;
         }
@@ -381,21 +370,7 @@ impl Kernel<ModulatedRmsNormResidual> for BuiltinModulatedRmsNormResidual {
 struct BuiltinRopeFrequencies;
 impl Kernel<RopeFrequencies> for BuiltinRopeFrequencies {
     fn launch(&self, a: RopeFrequenciesArgs<'_>) -> Result<()> {
-        let axes = a.axes.max(1);
-        let axis_dim = a.dim / axes;
-        let pairs_per_axis = axis_dim / 2;
-        let mut values = Vec::with_capacity(pairs_per_axis * axes);
-        let theta = f64::from(a.theta);
-        for _ in 0..axes {
-            for i in 0..pairs_per_axis {
-                let exp = (2 * i) as f64 / (axis_dim as f64);
-                values.push((1.0 / theta.powf(exp)) as f32);
-            }
-        }
-        let host = Tensor::host(&values, &[values.len()])?;
-        let device = Tensor::new(&[values.len()], DType::F32);
-        base::copy(device.handle(), host.handle())?;
-        *a.out = device;
+        *a.out = crate::core::rope_inv_freq(a.dim, a.theta, a.axes.max(1))?;
         Ok(())
     }
 }
@@ -493,21 +468,33 @@ impl Kernel<RotaryFactors> for BuiltinRotaryFactors {
 struct BuiltinSinusoidal;
 impl Kernel<Sinusoidal> for BuiltinSinusoidal {
     fn launch(&self, a: SinusoidalArgs<'_>) -> Result<()> {
+        if a.times.dtype() != DType::F32 {
+            return Err(Error::new(format!(
+                "sinusoidal expects F32 times, got {:?}",
+                a.times.dtype()
+            )));
+        }
         let count = numel(&a.times.shape());
         let half = a.dim / 2;
-        let bytes = a.times.read_bytes().unwrap_or_default();
         let mut values = vec![0.0_f32; count * a.dim];
-        let log_max = (10000.0_f64).ln();
-        for t_idx in 0..count {
-            let time = bytes
-                .get(t_idx * 4..t_idx * 4 + 4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .unwrap_or(0.0);
-            for i in 0..half {
-                let freq = (-log_max * (i as f64) / (half.max(1) as f64)).exp();
-                let angle = f64::from(time) * freq;
-                values[t_idx * a.dim + i] = angle.cos() as f32;
-                values[t_idx * a.dim + half + i] = angle.sin() as f32;
+        if count > 0 {
+            let bytes = a.times.read_bytes()?;
+            let expected = count * std::mem::size_of::<f32>();
+            if bytes.len() != expected {
+                return Err(Error::new(format!(
+                    "sinusoidal: expected {expected} bytes of F32 times, got {}",
+                    bytes.len()
+                )));
+            }
+            let log_max = (10000.0_f64).ln();
+            for (t_idx, &chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let time = f32::from_le_bytes(chunk);
+                for i in 0..half {
+                    let freq = (-log_max * (i as f64) / (half.max(1) as f64)).exp();
+                    let angle = f64::from(time) * freq;
+                    values[t_idx * a.dim + i] = angle.cos() as f32;
+                    values[t_idx * a.dim + half + i] = angle.sin() as f32;
+                }
             }
         }
         *a.out = Tensor::host(&values, &[count, a.dim])?;
@@ -518,38 +505,33 @@ impl Kernel<Sinusoidal> for BuiltinSinusoidal {
 struct BuiltinEulerStep;
 /// Refuses operands `euler_step`'s program cannot read as it reads them: it indexes the sample,
 /// the velocity and the levels as flat row-major arrays, so each must be contiguous, the sample
-/// and the velocity of one shape, and the levels the `[2]` FP32 `(sigma, sigma_next)`. Each
-/// operand is its `(shape, strides)`, the levels with their element type.
+/// and the velocity of one shape and element type, and the levels the `[2]` FP32
+/// `(sigma, sigma_next)`. Each operand is its `(shape, strides, dtype)`.
 fn euler_operands(
-    (sample, sample_strides): (&[usize], &[usize]),
-    (velocity, velocity_strides): (&[usize], &[usize]),
+    (sample, sample_strides, sample_dtype): (&[usize], &[usize], DType),
+    (velocity, velocity_strides, velocity_dtype): (&[usize], &[usize], DType),
     (levels, levels_strides, levels_dtype): (&[usize], &[usize], DType),
 ) -> Result<()> {
-    if velocity != sample || levels != [2] || levels_dtype != DType::F32 {
+    if velocity != sample
+        || velocity_dtype != sample_dtype
+        || levels != [2]
+        || levels_dtype != DType::F32
+    {
         return Err(Error::new(format!(
-            "euler_step reads a sample and a velocity of one shape and [2] F32 levels, got \
-             {sample:?}, {velocity:?} and {levels:?} {levels_dtype:?}"
+            "euler_step reads a sample and a velocity of one shape and dtype and [2] F32 levels, \
+             got {sample:?} {sample_dtype:?}, {velocity:?} {velocity_dtype:?} and \
+             {levels:?} {levels_dtype:?}"
         )));
     }
 
     // A view's elements lie at its strides; the program reads them at their row-major positions.
     // An axis of one element is stepped through by no stride, whatever it states.
-    let contiguous = |shape: &[usize], strides: &[usize]| {
-        let mut step = 1;
-        for (&extent, &stride) in shape.iter().zip(strides).rev() {
-            if extent != 1 && stride != step {
-                return false;
-            }
-            step *= extent;
-        }
-        shape.len() == strides.len()
-    };
     for (name, shape, strides) in [
         ("sample", sample, sample_strides),
         ("velocity", velocity, velocity_strides),
         ("levels", levels, levels_strides),
     ] {
-        if !contiguous(shape, strides) {
+        if !row_major(shape, strides) {
             return Err(Error::new(format!(
                 "euler_step reads its {name} as a contiguous array, and it is a view of \
                  {shape:?} at strides {strides:?}"
@@ -567,8 +549,12 @@ impl Kernel<EulerStep> for BuiltinEulerStep {
         const BLOCK: usize = 1024;
         let shape = a.sample.shape();
         euler_operands(
-            (&shape, &a.sample.strides()),
-            (&a.velocity.shape(), &a.velocity.strides()),
+            (&shape, &a.sample.strides(), a.sample.dtype()),
+            (
+                &a.velocity.shape(),
+                &a.velocity.strides(),
+                a.velocity.dtype(),
+            ),
             (&a.sigmas.shape(), &a.sigmas.strides(), a.sigmas.dtype()),
         )?;
         let mut out = Tensor::temporary(&shape, a.sample.dtype());
@@ -694,8 +680,8 @@ impl Kernel<ScaledResidualRmsNorm> for BuiltinScaledResidualRmsNorm {
                 ("output_ptr", ptr_unaligned(activation)),
                 ("eps", F32_ARG),
                 ("scale_width", U32_ARG),
+                ("width", I32_ARG),
                 ("HAS_UPDATE_BIAS", Value::Bool(false)),
-                ("WIDTH", Value::from(columns)),
                 ("BLOCK", Value::from(tile)),
                 ("num_warps", Value::Integer(warps)),
                 ("enable_fp_fusion", Value::Bool(false)),
@@ -713,6 +699,7 @@ impl Kernel<ScaledResidualRmsNorm> for BuiltinScaledResidualRmsNorm {
                     Arg::Write(&mut normalized),
                     Arg::from(a.eps),
                     Arg::from(scale_width),
+                    Arg::from(columns),
                 ],
             )?;
         }
@@ -745,8 +732,8 @@ impl Kernel<ScaledResidualLayerNorm> for BuiltinScaledResidualLayerNorm {
                 ("output_ptr", ptr_unaligned(activation)),
                 ("eps", F32_ARG),
                 ("scale_width", U32_ARG),
+                ("width", I32_ARG),
                 ("HAS_UPDATE_BIAS", Value::Bool(false)),
-                ("WIDTH", Value::from(columns)),
                 ("BLOCK", Value::from(tile)),
                 ("num_warps", Value::Integer(warps)),
                 ("enable_fp_fusion", Value::Bool(false)),
@@ -765,6 +752,7 @@ impl Kernel<ScaledResidualLayerNorm> for BuiltinScaledResidualLayerNorm {
                     Arg::Write(&mut out),
                     Arg::from(a.eps),
                     Arg::from(scale_width),
+                    Arg::from(columns),
                 ],
             )?;
         }
@@ -831,79 +819,14 @@ impl Kernel<ValueFirstSwiglu> for BuiltinValueFirstSwiglu {
 struct BuiltinQkRmsRope;
 impl Kernel<QkRmsRope> for BuiltinQkRmsRope {
     fn launch(&self, a: QkRmsRopeArgs<'_>) -> Result<()> {
-        const QK_NORM_ROWS: usize = 16;
-
-        let q_shape = a.query.shape();
-        let k_shape = a.key.shape();
-        if q_shape.len() != 3 || k_shape.len() != 3 {
-            return Err(Error::new(format!(
-                "qk_rms_rope expects 3D [tokens, heads, head_dim], got {q_shape:?} and {k_shape:?}"
-            )));
-        }
-        let (tokens, q_heads, head_dim) = (q_shape[0], q_shape[1], q_shape[2]);
-        let k_heads = k_shape[1];
-        if tokens == 0 {
-            return Ok(());
-        }
-        let pairs = a.cos.width();
-        let rotated = 2 * pairs;
-        if rotated == 0 || rotated > head_dim {
-            return Err(Error::new(format!(
-                "qk_rms_rope: rotated width {rotated} does not fit head_dim {head_dim}"
-            )));
-        }
-        let narrowed = rotated != head_dim;
-        let mut q_out = a.query.like();
-        let mut k_out = a.key.like();
-
-        let mut constants: Vec<Constant> = vec![
-            ("query_ptr", ptr_unaligned(a.query.dtype())),
-            ("key_ptr", ptr_unaligned(a.key.dtype())),
-            ("cosine_ptr", ptr_unaligned(a.cos.dtype())),
-            ("sine_ptr", ptr_unaligned(a.sin.dtype())),
-            ("q_out_ptr", ptr_unaligned(q_out.dtype())),
-            ("k_out_ptr", ptr_unaligned(k_out.dtype())),
-            ("tokens", I64_ARG),
-            ("epsilon", F32_ARG),
-        ];
-        if narrowed {
-            constants.push(("rotated", U32_ARG));
-        }
-        constants.extend([
-            ("Q_HEADS", Value::from(q_heads)),
-            ("K_HEADS", Value::from(k_heads)),
-            ("DIM", Value::from(head_dim)),
-            ("ROTATED", Value::from(rotated)),
-            ("PAIRS", Value::from((rotated / 2).next_power_of_two())),
-            ("ROWS", Value::from(QK_NORM_ROWS)),
-            ("INTERLEAVED", Value::Bool(false)),
-            ("PDL", Value::Bool(false)),
-            ("num_warps", Value::Integer(4)),
-        ]);
-        let source = if narrowed {
-            QK_NORM_ROPE_UNWEIGHTED_NARROWED_SOURCE
-        } else {
-            QK_NORM_ROPE_UNWEIGHTED_SOURCE
-        };
-        let program = compute::module(source, &constants)?;
-        let programs =
-            (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
-        let mut arguments = vec![
-            Arg::Read(a.query),
-            Arg::Read(a.key),
-            Arg::Read(a.cos),
-            Arg::Read(a.sin),
-            Arg::Write(&mut q_out),
-            Arg::Write(&mut k_out),
-            Arg::from(tokens),
-            Arg::from(a.eps),
-        ];
-        if narrowed {
-            arguments.push(Arg::from(rotated));
-        }
-        compute::launch(&program, Grid::linear(programs), &mut arguments)?;
-        base::copy(a.query.handle(), q_out.handle())?;
-        base::copy(a.key.handle(), k_out.handle())
+        crate::core::launch_qk_norm_rope(
+            "qk_rms_rope",
+            (Some(a.query), a.key),
+            None,
+            (a.cos, a.sin),
+            a.eps,
+            (false, false, false),
+        )
     }
 }
 
@@ -1010,27 +933,29 @@ pub(crate) fn register() {
 mod tests {
     use super::*;
 
-    /// `euler_step` reads contiguous operands of one shape and `[2]` FP32 levels, an axis of one
-    /// element at any stride; a strided or transposed view, a velocity of another shape and
-    /// levels of another type or extent are refused, naming what is wrong.
+    /// `euler_step` reads contiguous operands of one shape and element type and `[2]` FP32 levels,
+    /// an axis of one element at any stride; a strided or transposed view, a velocity of another
+    /// shape or dtype, and levels of another type or extent are refused, naming what is wrong.
     #[test]
     fn the_euler_step_refuses_operands_it_would_misread() {
         let levels = (&[2][..], &[1][..], DType::F32);
-        let refused = |sample: (&[usize], &[usize]), velocity: (&[usize], &[usize])| {
+        let refused = |sample: (&[usize], &[usize], DType),
+                       velocity: (&[usize], &[usize], DType)| {
             euler_operands(sample, velocity, levels)
                 .unwrap_err()
                 .to_string()
         };
 
-        let rows = (&[4, 8][..], &[8, 1][..]);
+        let rows = (&[4, 8][..], &[8, 1][..], DType::Bf16);
         assert!(euler_operands(rows, rows, levels).is_ok());
-        let unit_axis = (&[1, 8][..], &[96, 1][..]);
+        let unit_axis = (&[1, 8][..], &[96, 1][..], DType::Bf16);
         assert!(euler_operands(unit_axis, unit_axis, levels).is_ok());
 
-        // Every other row of a larger buffer, and a transposed view.
-        assert!(refused((&[4, 8], &[16, 1]), rows).contains("sample"));
-        assert!(refused(rows, (&[4, 8], &[1, 4])).contains("velocity"));
-        assert!(refused(rows, (&[8, 4], &[4, 1])).contains("one shape"));
+        // Every other row of a larger buffer, a transposed view, mismatched shape, and mismatched dtype.
+        assert!(refused((&[4, 8], &[16, 1], DType::Bf16), rows).contains("sample"));
+        assert!(refused(rows, (&[4, 8], &[1, 4], DType::Bf16)).contains("velocity"));
+        assert!(refused(rows, (&[8, 4], &[4, 1], DType::Bf16)).contains("one shape"));
+        assert!(refused(rows, (&[4, 8], &[8, 1], DType::F32)).contains("one shape and dtype"));
 
         let wrong_levels =
             |levels: (&[usize], &[usize], DType)| euler_operands(rows, rows, levels).is_err();

@@ -36,9 +36,10 @@ use layers::ops::{
     Nvfp4QuantizeArgs,
 };
 
+use crate::gemm::launch_gemm;
 use crate::triton::{
     F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I64_ARG, abi_dtype_name, bound, contiguous_strides,
-    extent, launch_gemm, numel, ptr_name, row_stride,
+    extent, numel, ptr_name, row_stride,
 };
 
 const ABSMAX: Source = Source::Triton {

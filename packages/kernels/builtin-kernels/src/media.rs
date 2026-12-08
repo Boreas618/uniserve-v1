@@ -8,6 +8,8 @@ use hlse::primitives::{PcmInterleave, PcmInterleaveArgs, RGB_CHANNELS, RgbBytes,
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
 
+use crate::triton::{F32_PTR_UNALIGNED, I32_ARG, I64_ARG, ptr_unaligned};
+
 const RGB_BYTES: Source = Source::Triton {
     files: &[kernel_file!("rgb_bytes.py", "media/rgb/rgb_bytes.py")],
     module: "rgb_bytes",
@@ -28,21 +30,6 @@ const BLOCK: usize = 1024;
 
 /// The warps of a packing program.
 const WARPS: i64 = 2;
-
-const I64: Value = Value::Type {
-    name: "i64",
-    aligned: false,
-};
-
-const I32: Value = Value::Type {
-    name: "i32",
-    aligned: false,
-};
-
-const FP32: Value = Value::Type {
-    name: "*fp32",
-    aligned: false,
-};
 
 /// Check that `view`, a rank-4 raster the call `name`s, steps over every element once: no zero
 /// stride, and no axis whose stride falls inside the axis within it.
@@ -69,17 +56,12 @@ struct RgbBytesTriton;
 impl Kernel<RgbBytes> for RgbBytesTriton {
     fn launch(&self, args: RgbBytesArgs<'_>) -> Result<()> {
         let dtype = args.input.dtype();
-        let pointer = match dtype {
-            DType::F32 => "*fp32",
-            DType::Bf16 => "*bf16",
-            DType::F16 => "*fp16",
-            other => {
-                return Err(Error::new(format!(
-                    "rgb_bytes: an f16, bf16 or f32 raster, not {}",
-                    other.name()
-                )));
-            }
-        };
+        if !matches!(dtype, DType::F32 | DType::Bf16 | DType::F16) {
+            return Err(Error::new(format!(
+                "rgb_bytes: an f16, bf16 or f32 raster, not {}",
+                dtype.name()
+            )));
+        }
         let input = args.input.shape();
         let [channels, frames, rows, columns] = input[..] else {
             return Err(Error::new(format!(
@@ -117,32 +99,20 @@ impl Kernel<RgbBytes> for RgbBytesTriton {
         let module = compute::module(
             RGB_BYTES,
             &[
-                (
-                    "input",
-                    Value::Type {
-                        name: pointer,
-                        aligned: false,
-                    },
-                ),
-                ("mean", FP32),
-                ("std", FP32),
-                (
-                    "out",
-                    Value::Type {
-                        name: "*u8",
-                        aligned: false,
-                    },
-                ),
-                ("frames", I64),
-                ("rows", I64),
-                ("columns", I64),
-                ("channels", I32),
-                ("in0", I64),
-                ("in1", I64),
-                ("in2", I64),
-                ("out0", I64),
-                ("out1", I64),
-                ("out2", I64),
+                ("input", ptr_unaligned(dtype)),
+                ("mean", F32_PTR_UNALIGNED),
+                ("std", F32_PTR_UNALIGNED),
+                ("out", ptr_unaligned(DType::U8)),
+                ("frames", I64_ARG),
+                ("rows", I64_ARG),
+                ("columns", I64_ARG),
+                ("channels", I32_ARG),
+                ("in0", I64_ARG),
+                ("in1", I64_ARG),
+                ("in2", I64_ARG),
+                ("out0", I64_ARG),
+                ("out1", I64_ARG),
+                ("out2", I64_ARG),
                 ("CHANNELS", Value::from(RGB_CHANNELS)),
                 ("BLOCK", Value::from(BLOCK)),
                 ("PDL", Value::Bool(false)),
@@ -198,17 +168,11 @@ impl Kernel<PcmInterleave> for PcmInterleaveTriton {
         let module = compute::module(
             PCM_INTERLEAVE,
             &[
-                ("left", FP32),
-                ("right", FP32),
-                (
-                    "out",
-                    Value::Type {
-                        name: "*i16",
-                        aligned: false,
-                    },
-                ),
-                ("samples", I32),
-                ("block", I32),
+                ("left", F32_PTR_UNALIGNED),
+                ("right", F32_PTR_UNALIGNED),
+                ("out", ptr_unaligned(DType::I16)),
+                ("samples", I32_ARG),
+                ("block", I32_ARG),
                 ("BLOCK", Value::from(BLOCK)),
                 ("PDL", Value::Bool(false)),
                 ("num_warps", Value::Integer(WARPS)),

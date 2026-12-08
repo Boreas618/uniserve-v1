@@ -63,6 +63,10 @@ HlseGemmCall product_of(const HlseActLinearCall* call) {
   gemm_call.weight_row_stride = call->weight_row_stride;
   gemm_call.out_row_stride = call->out_row_stride;
   gemm_call.workspace_bytes = call->workspace_bytes;
+  gemm_call.batch_count = 1;
+  gemm_call.input_batch_stride = 0;
+  gemm_call.weight_batch_stride = 0;
+  gemm_call.out_batch_stride = 0;
   gemm_call.alpha = call->alpha;
   return gemm_call;
 }

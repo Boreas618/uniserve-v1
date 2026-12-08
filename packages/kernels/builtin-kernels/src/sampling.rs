@@ -9,6 +9,11 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
 use layers::ops::{Distribution, DistributionArgs, Sample, SampleArgs};
 
+use crate::triton::{
+    F32_PTR_UNALIGNED as FP32, I32_ARG as I32, I32_PTR_UNALIGNED as INDICES, I64_ARG as I64,
+    multiprocessors, ptr_unaligned, row_warps,
+};
+
 // ---------------------------------------------------------------------------
 // The choice of each row's token
 // ---------------------------------------------------------------------------
@@ -119,55 +124,20 @@ const TOP_LOGPROBS_CHUNK: usize = 4096;
 /// The widest row the second, indirect `top_logprobs` selection reads in one chunk.
 const TOP_LOGPROBS_MAX_CHUNK: usize = 8192;
 
-const I32: Value = Value::Type {
-    name: "i32",
-    aligned: false,
-};
-
-const I64: Value = Value::Type {
-    name: "i64",
-    aligned: false,
-};
-
-const FP32: Value = Value::Type {
-    name: "*fp32",
-    aligned: false,
-};
-
-/// A pointer to 32-bit integers, which the sampler reads every index column through: a token, a
-/// slot or a mask index, `u32::MAX` read as the -1 that names nothing.
-const INDICES: Value = Value::Type {
-    name: "*i32",
-    aligned: false,
-};
-
 /// The launch type of a pointer to `dtype` logits.
 fn logits_pointer(dtype: DType) -> Result<Value> {
-    let name = match dtype {
-        DType::F32 => "*fp32",
-        DType::Bf16 => "*bf16",
-        DType::F16 => "*fp16",
-        other => {
-            return Err(Error::new(format!(
-                "sample: {} logits are not read",
-                other.name()
-            )));
-        }
-    };
-    Ok(Value::Type {
-        name,
-        aligned: false,
-    })
+    match dtype {
+        DType::F32 | DType::Bf16 | DType::F16 => Ok(ptr_unaligned(dtype)),
+        other => Err(Error::new(format!(
+            "sample: {} logits are not read",
+            other.name()
+        ))),
+    }
 }
 
 /// The lanes of one step through a row of `columns`.
 fn lanes(columns: usize) -> usize {
     columns.max(1).next_power_of_two().min(LANES)
-}
-
-/// The warps of a program that holds `lanes` lanes.
-fn warps(lanes: usize) -> i64 {
-    if lanes >= 2048 { 8 } else { 4 }
 }
 
 /// The step's rows and vocabulary: the logits are `[rows, vocabulary]`, unit-strided along a row.
@@ -257,9 +227,7 @@ fn greedy_sample(logits: &Tensor, record: &Sampling, tokens: &mut Tensor) -> Res
     let counted = counted(record, rows)?;
     // Use 32 warps per row when row count is well below SM capacity to saturate memory bandwidth,
     // and 16 warps once enough rows run concurrently to fill the device's multiprocessors.
-    let sms = usize::try_from(compute::properties()?.multiprocessors)
-        .unwrap_or(1)
-        .max(1);
+    let sms = multiprocessors()?;
     let warps: i64 = if rows * 4 < sms { 32 } else { 16 };
     let module = compute::module(
         GREEDY_SAMPLE,
@@ -377,13 +345,8 @@ fn sampler_entry(kernel: &'static str) -> Result<compute::Module> {
 }
 
 /// One token per row drawn from its shaped logits under its top-k width, nucleus and min-p, into
-/// `tokens`, and whether each row's kept candidates formed a distribution, into `valid`.
-fn sampling_from_logits(
-    shaped: &Tensor,
-    record: &Sampling,
-    tokens: &mut Tensor,
-    valid: &mut Tensor,
-) -> Result<()> {
+/// `tokens`, and whether each row's kept candidates formed a distribution, into `record.valid`.
+fn sampling_from_logits(shaped: &Tensor, record: &mut Sampling, tokens: &mut Tensor) -> Result<()> {
     let (rows, vocabulary) = sampled_matrix(shaped)?;
     let module = sampler_entry("hlse_sampling_from_logits")?;
     compute::launch(
@@ -397,7 +360,7 @@ fn sampling_from_logits(
             Arg::Read(&record.parameters),
             Arg::Read(&record.draws),
             Arg::Write(tokens),
-            Arg::Write(valid),
+            Arg::Write(&mut record.valid),
         ],
     )
 }
@@ -405,12 +368,11 @@ fn sampling_from_logits(
 /// The distribution `sampling_from_logits` draws each row's token from, written into
 /// `distribution` (`[rows, vocabulary]` F32, not overlapping `shaped`): each kept token's mass over
 /// the kept total and zero elsewhere, an all-zero row where the kept set is unusable, and each
-/// row's validity into `valid` as the draw writes it.
+/// row's validity into `record.valid` as the draw writes it.
 fn sampling_distribution(
     shaped: &Tensor,
-    record: &Sampling,
+    record: &mut Sampling,
     distribution: &mut Tensor,
-    valid: &mut Tensor,
 ) -> Result<()> {
     let (rows, vocabulary) = sampled_matrix(shaped)?;
     let module = sampler_entry("hlse_sampling_distribution")?;
@@ -426,7 +388,7 @@ fn sampling_distribution(
             Arg::Read(&record.parameters),
             Arg::Write(distribution),
             Arg::from(stride),
-            Arg::Write(valid),
+            Arg::Write(&mut record.valid),
         ],
     )
 }
@@ -461,16 +423,21 @@ fn argmax(values: &Tensor, tokens: &mut Tensor) -> Result<()> {
             ("values_ptr", logits_pointer(values.dtype())?),
             ("out_ptr", INDICES),
             ("rows", I64),
-            ("WIDTH", Value::from(width)),
+            ("width", I32),
             ("BLOCK", Value::from(ARGMAX_BLOCK)),
             ("PDL", Value::Bool(false)),
-            ("num_warps", Value::Integer(warps(width))),
+            ("num_warps", Value::Integer(row_warps(width))),
         ],
     )?;
     compute::launch(
         &module,
         Grid::linear(rows),
-        &mut [Arg::Read(values), Arg::Write(tokens), Arg::from(rows)],
+        &mut [
+            Arg::Read(values),
+            Arg::Write(tokens),
+            Arg::from(rows),
+            Arg::from(width),
+        ],
     )
 }
 
@@ -505,11 +472,11 @@ fn logprob_score(
             ("columns", I32),
             ("STEP", Value::from(step)),
             ("requested_ptr", FP32),
+            ("requested_stride", I64),
             ("SELECTED", Value::Bool(selected)),
-            ("REQUESTED_STRIDE", Value::from(stride)),
             ("LEAST", Value::from(1usize)),
             ("PDL", Value::Bool(false)),
-            ("num_warps", Value::Integer(warps(step))),
+            ("num_warps", Value::Integer(row_warps(step))),
         ],
     )?;
     compute::launch(
@@ -523,6 +490,7 @@ fn logprob_score(
             Arg::from(rows),
             Arg::from(columns),
             Arg::Read(requested_tensor),
+            Arg::from(stride),
         ],
     )
 }
@@ -545,11 +513,11 @@ fn log_softmax(logits: &Tensor, requested: Option<(&Tensor, usize)>) -> Result<T
             ("columns", I32),
             ("STEP", Value::from(step)),
             ("requested_ptr", FP32),
+            ("requested_stride", I64),
             ("SELECTED", Value::Bool(selected)),
-            ("REQUESTED_STRIDE", Value::from(stride)),
             ("LEAST", Value::from(1usize)),
             ("PDL", Value::Bool(false)),
-            ("num_warps", Value::Integer(warps(step))),
+            ("num_warps", Value::Integer(row_warps(step))),
         ],
     )?;
     let mut out = Tensor::temporary(&[rows, columns], DType::F32);
@@ -561,6 +529,7 @@ fn log_softmax(logits: &Tensor, requested: Option<(&Tensor, usize)>) -> Result<T
             Arg::Write(&mut out),
             Arg::from(columns),
             Arg::Read(requested_tensor),
+            Arg::from(stride),
         ],
     )?;
     Ok(out)
@@ -591,11 +560,11 @@ fn logprob_gather(
             ("columns", I32),
             ("STEP", Value::from(step)),
             ("requested_ptr", FP32),
+            ("requested_stride", I64),
             ("SELECTED", Value::Bool(selected)),
-            ("REQUESTED_STRIDE", Value::from(stride)),
             ("LEAST", Value::from(1usize)),
             ("PDL", Value::Bool(false)),
-            ("num_warps", Value::Integer(warps(step))),
+            ("num_warps", Value::Integer(row_warps(step))),
         ],
     )?;
     compute::launch(
@@ -609,6 +578,7 @@ fn logprob_gather(
             Arg::from(rows),
             Arg::from(columns),
             Arg::Read(requested_tensor),
+            Arg::from(stride),
         ],
     )
 }
@@ -652,11 +622,11 @@ fn select_top(
             ("TILE", Value::from(tile)),
             ("INDIRECT", Value::Bool(ids.is_some())),
             ("requested_ptr", FP32),
+            ("requested_stride", I64),
             ("SELECTED", Value::Bool(selected)),
-            ("REQUESTED_STRIDE", Value::from(stride)),
             ("LEAST", Value::from(2usize)),
             ("PDL", Value::Bool(false)),
-            ("num_warps", Value::Integer(warps(tile))),
+            ("num_warps", Value::Integer(row_warps(tile))),
         ],
     )?;
     // A direct selection reads no ids: the values stand in their place, never dereferenced.
@@ -671,6 +641,7 @@ fn select_top(
             Arg::from(width),
             Arg::from(chunks),
             Arg::Read(requested_tensor),
+            Arg::from(stride),
         ],
     )
 }
@@ -766,9 +737,7 @@ impl Kernel<Sample> for SampleKernel {
             false => greedy_sample(args.logits, &record, args.tokens)?,
             true => {
                 let shaped = logits_shape(args.logits, &record)?;
-                let mut valid = std::mem::replace(&mut record.valid, Tensor::unbound());
-                sampling_from_logits(&shaped, &record, args.tokens, &mut valid)?;
-                record.valid = valid;
+                sampling_from_logits(&shaped, &mut record, args.tokens)?;
             }
         }
 
@@ -845,10 +814,7 @@ impl Kernel<Distribution> for DistributionKernel {
                 // The shaped rows are a temporary, so the distribution overwrites the logits
                 // without reading back what it wrote.
                 let shaped = logits_shape(logits, &record)?;
-                let mut valid = std::mem::replace(&mut record.valid, Tensor::unbound());
-                sampling_distribution(&shaped, &record, logits, &mut valid)?;
-                record.valid = valid;
-                Ok(())
+                sampling_distribution(&shaped, &mut record, logits)
             }
         }
     }
