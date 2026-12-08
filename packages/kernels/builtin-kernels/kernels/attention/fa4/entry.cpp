@@ -95,7 +95,8 @@ extern "C" int32_t hlse_launch(const hlse_dense_attention_call* call, void* stre
   cu_seqlens_k.dynamic_shapes[0] = static_cast<int32_t>(call->batch + 1);
 
   const int32_t status = cute_dsl_flash_attn_dense_wrapper(
-      &cute_dsl_module<flash_attn_dense_Kernel_Module_t, flash_attn_dense_Kernel_Module_Load>(),
+      &cute_dsl_module<flash_attn_dense_Kernel_Module_t, flash_attn_dense_Kernel_Module_Load,
+                       flash_attn_dense_Kernel_Module_Unload>(),
       &query, &key, &value, &out, static_cast<float>(call->scale), &cu_seqlens_q, &cu_seqlens_k,
       static_cast<int32_t>(call->max_q_len), reinterpret_cast<cudaStream_t>(stream));
   if (status != 0) {
@@ -109,5 +110,11 @@ extern "C" int32_t hlse_plan(const hlse_dense_attention_call* call, struct hlse_
   (void)call;
   (void)plan;
   (void)stream;
-  return cute_dsl_plan<flash_attn_dense_Kernel_Module_t, flash_attn_dense_Kernel_Module_Load>();
+  return cute_dsl_plan<flash_attn_dense_Kernel_Module_t, flash_attn_dense_Kernel_Module_Load,
+                       flash_attn_dense_Kernel_Module_Unload>();
+}
+
+extern "C" void hlse_unload() {
+  cute_dsl_unload<flash_attn_dense_Kernel_Module_t, flash_attn_dense_Kernel_Module_Load,
+                  flash_attn_dense_Kernel_Module_Unload>();
 }

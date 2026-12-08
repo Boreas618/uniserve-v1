@@ -1009,4 +1009,5 @@ extern "C" int32_t hlse_plan(hlse_dense_attention_f32_call* call, struct hlse_pl
 extern "C" void hlse_unload() {
   matmuls().clear();
   handles().clear();
+  loaded().clear();
 }
