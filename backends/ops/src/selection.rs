@@ -38,9 +38,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::abi::{self, MESSAGE};
@@ -138,7 +136,8 @@ pub fn set_roots((read_only, writable): (Vec<PathBuf>, PathBuf)) -> Result<()> {
     if ROOTS.get().is_some() {
         return Ok(());
     }
-    std::fs::create_dir_all(&writable).map_err(|error| io(&writable, &error))?;
+    builder::Cache::prepare_selection_root(&writable)
+        .map_err(|error| Error::Metadata(format!("kernel selection {error}")))?;
     let _ = ROOTS.set(Roots {
         read_only,
         writable,
@@ -271,19 +270,9 @@ fn read_from_roots(module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
     let Some(roots) = ROOTS.get() else {
         return Ok(None);
     };
-    for root in roots
-        .read_only
-        .iter()
-        .chain(std::iter::once(&roots.writable))
-    {
-        let path = place(root, module, problem);
-        match std::fs::read(&path) {
-            Ok(choice) => return Ok(Some(choice)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io(&path, &error)),
-        }
-    }
-    Ok(None)
+    let name = problem_name(problem);
+    builder::Cache::read_selection(&roots.read_only, &roots.writable, module, &name)
+        .map_err(|error| Error::Metadata(format!("kernel selection {error}")))
 }
 
 /// Ensures `module` is a single safe directory component (no path separators or traversal).
@@ -306,9 +295,9 @@ fn validate_module(module: &str) -> Result<()> {
 /// `ENAMETOOLONG` (POSIX `NAME_MAX = 255`).
 const MAX_VERBATIM_PROBLEM_BYTES: usize = 64;
 
-/// The file of `problem` of the module `module` under `root`.
-fn place(root: &Path, module: &str, problem: &[u8]) -> PathBuf {
-    let name = if problem.len() <= MAX_VERBATIM_PROBLEM_BYTES {
+/// Single-component filename for `problem` under a selection root's `<module>/` directory.
+fn problem_name(problem: &[u8]) -> String {
+    if problem.len() <= MAX_VERBATIM_PROBLEM_BYTES {
         let mut hex = String::with_capacity(problem.len() * 2);
         for byte in problem {
             use std::fmt::Write as _;
@@ -317,8 +306,7 @@ fn place(root: &Path, module: &str, problem: &[u8]) -> PathBuf {
         hex
     } else {
         format!("h-{:032x}", xxhash_rust::xxh3::xxh3_128(problem))
-    };
-    root.join(module).join(name)
+    }
 }
 
 /// Records `proposal` as the choice of `problem` in `root` unless a file there records one, and
@@ -326,34 +314,9 @@ fn place(root: &Path, module: &str, problem: &[u8]) -> PathBuf {
 /// linked into place, which fails when another process linked first: the file linked first is
 /// the choice, and no reader finds a partial one.
 fn publish(root: &Path, module: &str, problem: &[u8], proposal: &[u8]) -> Result<Vec<u8>> {
-    static STAGED: AtomicU64 = AtomicU64::new(0);
-
-    let path = place(root, module, problem);
-    let directory = root.join(module);
-    std::fs::create_dir_all(&directory).map_err(|error| io(&directory, &error))?;
-    let staged = directory.join(format!(
-        ".staged-{}-{}",
-        std::process::id(),
-        STAGED.fetch_add(1, Ordering::Relaxed)
-    ));
-
-    let written = std::fs::File::create(&staged).and_then(|mut file| {
-        file.write_all(proposal)?;
-        file.sync_all()
-    });
-    let linked = written.and_then(|()| std::fs::hard_link(&staged, &path));
-    let _ = std::fs::remove_file(&staged);
-    match linked {
-        Ok(()) => Ok(proposal.to_vec()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::read(&path).map_err(|error| io(&path, &error))
-        }
-        Err(error) => Err(io(&path, &error)),
-    }
-}
-
-fn io(path: &Path, error: &std::io::Error) -> Error {
-    Error::Metadata(format!("kernel selection {}: {error}", path.display()))
+    let name = problem_name(problem);
+    builder::Cache::publish_selection(root, module, &name, proposal)
+        .map_err(|error| Error::Metadata(format!("kernel selection {error}")))
 }
 
 /// Writes `message` into a module's `HLSE_MESSAGE`-byte error buffer, cut to fit with its
@@ -535,8 +498,7 @@ mod tests {
             );
         }
         let long_problem = vec![0xab_u8; 256];
-        let path = place(Path::new("/tmp/root"), "mod_key", &long_problem);
-        let file_name = path.file_name().unwrap().to_str().unwrap();
+        let file_name = problem_name(&long_problem);
         assert!(file_name.starts_with("h-"), "{file_name}");
         assert!(file_name.len() <= 64, "{file_name}");
         assert_eq!(
