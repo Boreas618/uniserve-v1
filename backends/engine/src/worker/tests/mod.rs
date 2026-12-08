@@ -399,6 +399,11 @@ impl Runner for LoggingRunner {
         // The runner holds no device: its copies are issued on no stream.
         platform::Event::pending(Ok(()), Vec::new(), Vec::new())
     }
+
+    fn settle_slot(&mut self, slot: Option<u32>) -> Result<platform::Event<platform::Pending>> {
+        self.state(format!("settle {slot:?}"));
+        Ok(platform::Event::empty())
+    }
 }
 
 /// The output of a batch whose runner holds no device and issues nothing: its work ends as it is

@@ -2362,6 +2362,52 @@ pub(crate) struct SplitRelease {
 /// refused rather than unmap memory it may still write.
 const RETURN_BOUND: Duration = Duration::from_secs(60);
 
+/// Maximum mapped segments unmapped per chunk inside [`SplitRelease::run`] so concurrent serving
+/// steps and in-process `LocalCopy` transfers interleave cleanly through `driver_gate` (matching
+/// `reclaim::MAX_RECLAIM_RELEASE_CHUNK`).
+const RELEASE_CHUNK_SEGMENTS: usize = 32;
+
+/// Splits `(indices, key_parts)` into bounded chunks of at most `max_segments` mapped segments
+/// each, attaching parked-only `key_parts` (indices not in `indices`) to the first chunk so every
+/// mapped segment and every Storage Server key is released once without monolithic VMM stalls.
+fn partition_release_chunks(
+    indices: &[usize],
+    key_parts: &[usize],
+    max_segments: usize,
+) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let chunk_size = max_segments.max(1);
+    if indices.is_empty() {
+        return if key_parts.is_empty() {
+            Vec::new()
+        } else {
+            vec![(Vec::new(), key_parts.to_vec())]
+        };
+    }
+    let mapped_set: std::collections::HashSet<usize> = indices.iter().copied().collect();
+    let key_set: std::collections::HashSet<usize> = key_parts.iter().copied().collect();
+    let parked_only: Vec<usize> = key_parts
+        .iter()
+        .copied()
+        .filter(|idx| !mapped_set.contains(idx))
+        .collect();
+    let mut chunks = Vec::with_capacity(indices.len().div_ceil(chunk_size));
+    for (chunk_idx, seg_chunk) in indices.chunks(chunk_size).enumerate() {
+        let mut keys = Vec::with_capacity(
+            seg_chunk.len() + if chunk_idx == 0 { parked_only.len() } else { 0 },
+        );
+        if chunk_idx == 0 {
+            keys.extend_from_slice(&parked_only);
+        }
+        for &idx in seg_chunk {
+            if key_set.contains(&idx) {
+                keys.push(idx);
+            }
+        }
+        chunks.push((seg_chunk.to_vec(), keys));
+    }
+    chunks
+}
+
 impl SplitRelease {
     /// Executes the linear detach plan emitted by [`DualPool::detach`] (or single-arena release)
     /// once no launch leases the retiring range ([`Extent::wait_returned`] /
@@ -2385,9 +2431,14 @@ impl SplitRelease {
                 .park_range(start, count, self.park_tail_front, true)?;
             parked_back = count;
         }
-        // Step 3: unmap subregion-owned mapped tail segments and drop all released Storage Server
-        // keys (both mapped and already-parked handles) in one retention round trip.
-        if !self.indices.is_empty() || !self.key_parts.is_empty() {
+        // Step 3: unmap subregion-owned mapped tail segments and drop released Storage Server keys
+        // in bounded chunks (`RELEASE_CHUNK_SEGMENTS`) so concurrent serving steps and `LocalCopy`
+        // transfers interleave through `driver_gate` instead of stalling behind one monolithic
+        // unmap.
+        let chunks =
+            partition_release_chunks(&self.indices, &self.key_parts, RELEASE_CHUNK_SEGMENTS);
+        let total_chunks = chunks.len();
+        if !chunks.is_empty() {
             let config = SegmentedConfig {
                 name: ARENA,
                 device: self.device,
@@ -2397,12 +2448,12 @@ impl SplitRelease {
                 spares: &[],
                 dual: self.dual_storage,
             };
-            owner.release_segments_with_keys(
-                &config,
-                &self.storage,
-                &self.indices,
-                &self.key_parts,
-            )?;
+            for (chunk_idx, (seg_chunk, key_chunk)) in chunks.into_iter().enumerate() {
+                owner.release_segments_with_keys(&config, &self.storage, &seg_chunk, &key_chunk)?;
+                if chunk_idx + 1 < total_chunks {
+                    std::thread::yield_now();
+                }
+            }
         }
 
         tracing::info!(
@@ -3721,5 +3772,39 @@ mod tests {
             .map(|s| s.ordinal)
             .collect();
         assert_eq!(after_grows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn split_release_chunks_segments_and_preserves_parked_keys() {
+        let indices: Vec<usize> = (10..90).collect(); // 80 mapped segments
+        let mut key_parts: Vec<usize> = vec![1, 2, 3, 4, 5]; // 5 parked-only keys
+        key_parts.extend_from_slice(&indices);
+
+        let chunks =
+            super::partition_release_chunks(&indices, &key_parts, super::RELEASE_CHUNK_SEGMENTS);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].0.len(), 32);
+        assert_eq!(chunks[1].0.len(), 32);
+        assert_eq!(chunks[2].0.len(), 16);
+        assert_eq!(
+            chunks[0].1.len(),
+            37,
+            "first chunk carries parked-only keys"
+        );
+        assert_eq!(chunks[1].1.len(), 32);
+        assert_eq!(chunks[2].1.len(), 16);
+
+        let flat_segs: Vec<usize> = chunks.iter().flat_map(|(s, _)| s.iter().copied()).collect();
+        let flat_keys: Vec<usize> = chunks.iter().flat_map(|(_, k)| k.iter().copied()).collect();
+        assert_eq!(flat_segs, indices);
+        assert_eq!(flat_keys, key_parts);
+
+        // Parked-only release with zero mapped segments still produces one key-only chunk.
+        let parked_only =
+            super::partition_release_chunks(&[], &[7, 8], super::RELEASE_CHUNK_SEGMENTS);
+        assert_eq!(parked_only, vec![(Vec::new(), vec![7, 8])]);
+        assert!(
+            super::partition_release_chunks(&[], &[], super::RELEASE_CHUNK_SEGMENTS).is_empty()
+        );
     }
 }

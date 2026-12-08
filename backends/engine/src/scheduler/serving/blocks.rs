@@ -69,13 +69,24 @@ impl Scheduler {
         // own cell, so it names no checkpoint, no shared cell of the request and no offer.
         let tail = publish.tokens();
         let tokens = u16::try_from(tail.unwrap_or(self.block_size)).unwrap_or(u16::MAX);
-        let snapshots = self.cells(publish.blocks().iter().map(|(c, k, _)| (*c, *k)));
+        let snapshots = if tail.is_none()
+            && !self.overwritten.is_empty()
+            && self
+                .cache
+                .get(&id)
+                .is_some_and(|entry| !entry.strays.is_empty())
+        {
+            self.cells(publish.blocks().iter().map(|(c, k, _)| (*c, *k)))
+        } else {
+            Vec::new()
+        };
         if tail.is_none()
             && let Some(entry) = self.cache.get_mut(&id)
         {
             for place in snapshots {
                 entry.strays.remove(&place);
             }
+            entry.shared.reserve(publish.blocks().len());
             entry.shared.extend(
                 publish
                     .blocks()
@@ -96,6 +107,7 @@ impl Scheduler {
             );
         }
         if tail.is_none()
+            && !self.overwritten.is_empty()
             && let Some(first_appended) = self.first_appended()
             && let Some(entry) = self.cache.get(&id)
         {
@@ -112,7 +124,10 @@ impl Scheduler {
         }
         let group_index = usize::try_from(publish.group()).ok();
         let slot = publish.slot();
-        let mut blocks = Vec::new();
+        let mut in_place = self.in_place.remove(&owner);
+        let mut blocks = Vec::with_capacity(publish.blocks().len());
+        let mut all_in_place = true;
+        let mut adopted_own: Vec<(usize, usize, Key)> = Vec::new();
         for (context, index, key) in publish.blocks() {
             let Some(&class) = self.contexts.get(*context) else {
                 continue;
@@ -122,9 +137,8 @@ impl Scheduler {
             // A block the owner took in place from its lent owner was committed on the predecessor
             // already: it is published as it lies, as a commit answered `Duplicate` would be. The
             // pool takes no commit of a block the owner holds shared.
-            let taken = self
-                .in_place
-                .get_mut(&owner)
+            let taken = in_place
+                .as_mut()
                 .is_some_and(|taken| taken.remove(&(class, at)));
             if tail.is_none() && taken {
                 let identity = self.blocks.identity(key, class);
@@ -134,8 +148,8 @@ impl Scheduler {
                 // When the block was already in the group's catalogue before this import commit,
                 // `core::contexts` keeps the cell as `Cell::Own` (duplicate) without incrementing
                 // `holder_count`, even though `Request::Take` holds a shared reference (`refs >=
-                // 2`) in the BufferPool. Track that reference here so eviction and unheld counts
-                // never treat an actively held shared prefix block as unheld.
+                // 2`) in the BufferPool. Record it in a single batched update below so large
+                // same-layout imports avoid thousands of per-block cache/holder lookups.
                 let is_own_in_contexts = self
                     .serving
                     .contexts()
@@ -144,12 +158,13 @@ impl Scheduler {
                     .and_then(|req| req.tab.get(*context))
                     .and_then(|row| row.get(*index))
                     .is_some_and(|cell| matches!(cell, hlse_core::contexts::Cell::Own));
-                if is_own_in_contexts && let Some(group) = group_index {
-                    self.track_adopted_holder(id, group, *context, *index, key);
+                if is_own_in_contexts && group_index.is_some() {
+                    adopted_own.push((*context, *index, key));
                 }
                 blocks.push((owner, class, at, key, Some(Some(identity))));
                 continue;
             }
+            all_in_place = false;
             blocks.push((owner, class, at, key, None));
             self.pair.submit(runtime::Request::Commit {
                 owner,
@@ -160,12 +175,15 @@ impl Scheduler {
                 after: Vec::new(),
             });
         }
-        if self
-            .in_place
-            .get(&owner)
-            .is_some_and(|pinned| pinned.is_empty())
+        if let Some(remaining) = in_place
+            && !remaining.is_empty()
         {
-            self.in_place.remove(&owner);
+            self.in_place.insert(owner, remaining);
+        }
+        if !adopted_own.is_empty()
+            && let Some(group) = group_index
+        {
+            self.track_adopted_holders(id, group, &adopted_own);
         }
         if blocks.is_empty() {
             self.take(publish.learned(Vec::new()));
@@ -173,9 +191,9 @@ impl Scheduler {
         }
         // Every block was pinned in place: the machine learns their identities at once, within
         // the outputs being performed. Their host tier offers were the lender's publication's.
-        if blocks.iter().all(|block| block.4.is_some()) {
+        if all_in_place {
             let ids: Vec<usize> = blocks
-                .iter()
+                .into_iter()
                 .filter_map(|block| block.4.flatten())
                 .collect();
             self.take(publish.learned(ids));
@@ -204,6 +222,7 @@ impl Scheduler {
             && previous != block
         {
             self.blocks.supersede(previous);
+            self.pending_superseded_reclaims.push(previous);
         }
     }
 
@@ -330,6 +349,7 @@ impl Scheduler {
         // The terminals that waited for these commits leave once the machine knows the blocks'
         // identities: a shrinking drain answered then reclaims every block it published.
         self.send_migrations();
+        self.flush_deferred_lends();
     }
 
     /// `Map`: the cached prefix an admission (or a resumption) continues from: a `Pin` of each
@@ -1084,11 +1104,82 @@ impl Scheduler {
         }
     }
 
+    /// Whether a dual-arena engine has in-flight `kv_rw -> kv_ro` publish promotions (`publishing`
+    /// commits, queued `Completion::Move`s, pending empty carriers, or running batches carrying a
+    /// move) whose completion lets a same-layout successor adopt the committed blocks zero-copy
+    /// via `Request::Take`.
+    pub(in crate::scheduler) fn has_pending_dual_promotions(&self) -> bool {
+        let is_dual = self
+            .context_arenas()
+            .into_iter()
+            .any(|arena| self.dual_pair(arena).is_some());
+        if !is_dual {
+            return false;
+        }
+        !self.publishing.is_empty()
+            || self.pair.has_moves()
+            || !self.pending_carriers.is_empty()
+            || self.groups.iter().any(|group| group.in_flight > 0)
+    }
+
+    /// Submits any `Output::Lend`s deferred during a same-layout dual-arena drain once pending
+    /// `kv_rw -> kv_ro` publish promotions finish or [`DRAIN_PROMOTION_FLUSH_CAP`] elapses.
+    pub(in crate::scheduler) fn flush_deferred_lends(&mut self) {
+        let ready = match self.draining.as_ref() {
+            Some(drain) if !drain.deferred_lends.is_empty() => {
+                !self.has_pending_dual_promotions()
+                    || drain.deferred_lends_since.is_some_and(|since| {
+                        since.elapsed() >= super::super::DRAIN_PROMOTION_FLUSH_CAP
+                    })
+            }
+            _ => false,
+        };
+        if !ready {
+            return;
+        }
+        let Some(drain) = self.draining.as_mut() else {
+            return;
+        };
+        let deferred = std::mem::take(&mut drain.deferred_lends);
+        drain.deferred_lends_since = None;
+        for lend in deferred {
+            self.submit_lend(lend);
+        }
+    }
+
     /// `Lend` (P/D's prefill side, or a drain's lend): the owner's `Lend` for the replica that
     /// continues the request, stamped behind the batches that may still write its pages, for the
     /// deployment's lease. The machine lends only once the request's steps in flight landed, so
     /// a drain's lend marks the request's last step on this engine.
     pub(super) fn lend(&mut self, lend: hlse_core::serving::Lend) {
+        // On a same-layout dual-arena lending drain (`!drain.shrink`), defer submitting
+        // `Request::Lend` briefly while pending `kv_rw -> kv_ro` publish promotions complete
+        // (bounded by `DRAIN_PROMOTION_FLUSH_CAP`) so newly committed GDN checkpoints and KV
+        // blocks land in shared `kv_ro` before the successor runs `Request::Take`.
+        if lend.drains()
+            && self
+                .draining
+                .as_ref()
+                .is_some_and(|drain| drain.lend && !drain.shrink)
+            && self.has_pending_dual_promotions()
+        {
+            let should_defer = self.draining.as_mut().is_some_and(|drain| {
+                let since = *drain
+                    .deferred_lends_since
+                    .get_or_insert_with(std::time::Instant::now);
+                since.elapsed() < super::super::DRAIN_PROMOTION_FLUSH_CAP
+            });
+            if should_defer {
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.deferred_lends.push(lend);
+                }
+                return;
+            }
+        }
+        self.submit_lend(lend);
+    }
+
+    fn submit_lend(&mut self, lend: hlse_core::serving::Lend) {
         let id = RequestId(lend.request());
         // A drain does not lend a media request (its continuation never imports a lend:
         // `scheduler/media.rs` clears `lend`, and the daemon drops `lend` for `Request::Media`,

@@ -779,7 +779,7 @@ impl<B: PageTableStorage> PageTable<B> {
                     )));
                 }
 
-                let mut entries = Vec::new();
+                let mut entries = Vec::with_capacity(blocks.len());
                 for (index, block) in blocks.iter().enumerate() {
                     self.check_block(*class, block)?;
                     let reached = self.reached(block)?;
@@ -811,7 +811,7 @@ impl<B: PageTableStorage> PageTable<B> {
                     )));
                 }
 
-                let mut entries = Vec::new();
+                let mut entries = Vec::with_capacity(blocks.len());
                 for (index, block) in blocks.iter().enumerate() {
                     self.check_block(*class, block)?;
                     let reached = self.reached(block)?;
@@ -852,7 +852,7 @@ impl<B: PageTableStorage> PageTable<B> {
                     }
                 }
 
-                let mut entries = Vec::new();
+                let mut entries = Vec::with_capacity(blocks.len());
                 let mut rest = pages.as_slice();
                 for (class, position, shape) in blocks {
                     let (block, after) = rest.split_at(shape);
@@ -1205,6 +1205,16 @@ impl<B: PageTableStorage> PageTable<B> {
     }
 
     fn check_vacant(&self, slot: u32, entries: &[Entry]) -> Result<()> {
+        if entries.is_empty()
+            || self
+                .host
+                .entries
+                .range((slot, 0, 0)..=(slot, u8::MAX, u32::MAX))
+                .next()
+                .is_none()
+        {
+            return Ok(());
+        }
         let occupied = entries.iter().find(|(class, position, ..)| {
             self.host.entries.contains_key(&(slot, *class, *position))
         });
@@ -1274,6 +1284,7 @@ impl<B: PageTableStorage> PageTable<B> {
 
     fn put(&mut self, owner: OwnerId, slot: u32, entries: Vec<Entry>, reset: bool, imported: bool) {
         self.host.slots.entry(owner).or_insert((slot, false));
+        self.host.named.reserve(entries.len());
 
         for (class, position, pages, writable) in entries {
             let key = (slot, class, position);
