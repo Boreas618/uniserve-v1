@@ -179,8 +179,7 @@ fn token_pages<'f>(
     (token_pages, pages): (&'f Tensor, &'f Tensor),
     tokens: usize,
 ) -> Result<(&'f Tensor, usize)> {
-    // Handle zero is the unbound tensor: the step keeps no state after each token.
-    if token_pages.handle() == 0 {
+    if !token_pages.is_bound() {
         return Ok((pages, 0));
     }
     if token_pages.shape() != [tokens] || token_pages.dtype() != DType::I64 {
@@ -196,10 +195,7 @@ fn token_pages<'f>(
 /// Checks that the caller's output, which the programs write row after row, is a contiguous
 /// `shape` of `dtype`.
 fn contiguous_output(operator: &str, out: &Tensor, shape: &[usize], dtype: DType) -> Result<()> {
-    let mut strides = vec![1; shape.len()];
-    for axis in (0..shape.len().saturating_sub(1)).rev() {
-        strides[axis] = strides[axis + 1] * shape[axis + 1];
-    }
+    let strides = crate::triton::contiguous_strides(shape);
     if out.shape() != shape || out.dtype() != dtype || out.strides() != strides {
         return Err(Error::new(format!(
             "{operator}: the output is {:?} {:?} at strides {:?}, a contiguous {shape:?} \
@@ -274,7 +270,7 @@ impl Kernel<CausalConv1d> for BuiltinCausalConv1d {
         // A history that fits in registers takes the CUDA programs: a long prefill runs its
         // outputs token-parallel, the tile of each request's first token also advancing its
         // window; every other step runs one pass a request.
-        if history <= 16 {
+        if history <= 16 && crate::triton::capability_at_least(9, 0)? {
             let constants = |kernel: &'static str| {
                 [
                     ("dtype", Value::Text(element)),
@@ -477,7 +473,8 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
         };
         let elements = value_heads * key_dim * value_dim;
         arena(NAME, &field.arena, state_dtype, elements)?;
-        let (_, per_token) = token_pages(NAME, (&field.token_pages, &field.pages), tokens)?;
+        let (token_pages, per_token) =
+            token_pages(NAME, (&field.token_pages, &field.pages), tokens)?;
         // The query is scaled by the inverse square root of its width before it reads the state.
         let scale = (key_dim as f32).sqrt().recip();
 
@@ -509,15 +506,15 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
             };
             return chunked_rule(rule, &mut field, value_rows, None, a.out);
         }
-        let (token_pages, _) = token_pages(NAME, (&field.token_pages, &field.pages), tokens)?;
 
-        if key_dim == 128 && value_dim.is_multiple_of(32) {
+        if key_dim == 128
+            && value_dim.is_multiple_of(32)
+            && crate::triton::capability_at_least(9, 0)?
+        {
             // Size TILE_V in {32, 16, 8} so the grid `(value_dim / tile) * rows * value_heads`
             // covers SMs while keeping register usage <= 66 regs/thread (avoiding TILE_V=64's
             // 129-reg occupancy cliff on wide batches).
-            let sms = usize::try_from(compute::properties()?.multiprocessors)
-                .unwrap_or(1)
-                .max(1);
+            let sms = crate::triton::multiprocessors()?;
             let pairs = rows * value_heads;
             let tile = [32usize, 16, 8]
                 .into_iter()
@@ -970,12 +967,9 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
         let z_stride = a.gate.strides()[0];
         // A packed step advances each request by any number of tokens and keeps no state after
         // each one.
-        let packed = {
-            let matrices = context::field(a.present, a.layer, MATRICES)?;
-            let (_, per_token) =
-                token_pages(NAME, (&matrices.token_pages, &matrices.pages), tokens)?;
-            per_token == 0 && matrices.span == 0
-        };
+        let mut matrices = context::field(a.present, a.layer, MATRICES)?;
+        let (_, per_token) = token_pages(NAME, (&matrices.token_pages, &matrices.pages), tokens)?;
+        let packed = per_token == 0 && matrices.span == 0;
 
         // Single-kernel fused `causal_conv1d (WIDTH=4, SiLU) + gdn_recurrent + gated_rms_norm`
         // for recurrent `KeyValue` steps (`K=V=128`), eliminating 30 `causal_conv1d` launches and
@@ -987,6 +981,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             && key_dim == 128
             && value_dim == 128
             && conv_width == 4
+            && crate::triton::capability_at_least(9, 0)?
         {
             addressable(
                 NAME,
@@ -994,7 +989,6 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                     .max(gate_stride * tokens)
                     .max(z_stride * tokens),
             )?;
-            let mut matrices = context::field(a.present, a.layer, MATRICES)?;
             let rows = requests(NAME, &matrices)?;
             let state_dtype = matrices.arena.dtype();
             let state_element = match state_dtype {
@@ -1035,9 +1029,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                     //   `cluster_v = 2` (`112` regs, `4`-CTA clusters) for mid batches
                     //   (`pairs * 2 <= sms`, BS=4..8 -> `-24..-36 us` / 30L vs `cv=4`); and
                     //   `cluster_v = 1` above that up to `2 * sms` (BS=16..32).
-                    let sms = usize::try_from(compute::properties()?.multiprocessors)
-                        .unwrap_or(1)
-                        .max(1);
+                    let sms = crate::triton::multiprocessors()?;
                     let pairs = rows * value_heads;
                     let use_smem =
                         dtype == DType::Bf16 && state_dtype == DType::Bf16 && pairs > 2 * sms;
@@ -1117,6 +1109,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             }
         }
 
+        drop(matrices);
         let mut mixed = Tensor::temporary(&[tokens, channels], dtype);
         call::<CausalConv1d>(CausalConv1dArgs {
             x: a.qkv,
@@ -1198,7 +1191,14 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             return Err(outside_chunked_rule(NAME, dtype, key_dim, value_dim));
         }
 
-        if !packed && qkv_ok && z_ok && !value_rows && key_dim == 128 && value_dim == 128 {
+        if !packed
+            && qkv_ok
+            && z_ok
+            && !value_rows
+            && key_dim == 128
+            && value_dim == 128
+            && crate::triton::capability_at_least(9, 0)?
+        {
             addressable(
                 NAME,
                 (row_stride * tokens)
@@ -1213,15 +1213,13 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                 DType::Bf16 => Some("bf16"),
                 _ => None,
             };
-            let (_, per_token) =
+            let (token_pages, per_token) =
                 token_pages(NAME, (&matrices.token_pages, &matrices.pages), tokens)?;
             if let Some(state_element) = state_element {
                 let elements = value_heads * key_dim * value_dim;
                 arena(NAME, &matrices.arena, state_dtype, elements)?;
                 let scale = (key_dim as f32).sqrt().recip();
                 contiguous_output(NAME, a.out, &[tokens, value_heads, value_dim], dtype)?;
-                let (token_pages, _) =
-                    token_pages(NAME, (&matrices.token_pages, &matrices.pages), tokens)?;
                 let module = compute::module(
                     RULE_CUDA,
                     &[

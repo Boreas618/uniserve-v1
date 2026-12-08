@@ -26,6 +26,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include "hlse_device_ops.cuh"
 #include "hlse_pdl.h"
 
 // Keep static weight loads pinned above `griddepcontrol.wait` (`ACQBULK`): without a
@@ -52,13 +53,7 @@ __device__ __forceinline__ const U* launder_ptr(const U* p) {
     return p;
 }
 
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
+using hlse::warp_reduce_sum;
 
 __device__ __forceinline__ float halfwarp_reduce_sum(float v) {
     #pragma unroll
@@ -571,14 +566,6 @@ HLSE_ROUTES_UP_GATE(hlse_routes_up_gate_f16, __half)
 HLSE_ROUTES_DOWN(hlse_routes_down_bf16, __nv_bfloat16)
 HLSE_ROUTES_DOWN(hlse_routes_down_f16, __half)
 
-__device__ __forceinline__ float silu_f32_r(float x) {
-    return x / (1.0f + __expf(-x));
-}
-
-__device__ __forceinline__ float sigmoid_f32_r(float x) {
-    return 1.0f / (1.0f + __expf(-x));
-}
-
 __device__ __forceinline__ uint4 silu_mul_u4_r(uint4 gv, uint4 uv) {
     const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
     const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
@@ -588,7 +575,7 @@ __device__ __forceinline__ uint4 silu_mul_u4_r(uint4 gv, uint4 uv) {
     for (int i = 0; i < 4; ++i) {
         float2 gf = __bfloat1622float2(g2[i]);
         float2 uf = __bfloat1622float2(u2[i]);
-        o2[i] = __floats2bfloat162_rn(silu_f32_r(gf.x) * uf.x, silu_f32_r(gf.y) * uf.y);
+        o2[i] = __floats2bfloat162_rn(hlse::silu_f32(gf.x) * uf.x, hlse::silu_f32(gf.y) * uf.y);
     }
     return out;
 }
@@ -716,7 +703,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf1
             s_weights[threadIdx.x] = weights[token * 8 + threadIdx.x];
         }
         if (threadIdx.x == 0) {
-            s_router_sig[0] = sigmoid_f32_r(
+            s_router_sig[0] = hlse::sigmoid_f32(
                 __bfloat162float(router_gate[static_cast<int64_t>(token) * router_gate_stride]));
         }
 
@@ -787,7 +774,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf1
             s_weights[r] = weights[token * 10 + r];
         }
         if (threadIdx.x == 0) {
-            s_router_sig[0] = sigmoid_f32_r(
+            s_router_sig[0] = hlse::sigmoid_f32(
                 __bfloat162float(router_gate[static_cast<int64_t>(token) * router_gate_stride]));
         }
         u64x4* s_gated8 = reinterpret_cast<u64x4*>(s_gated);
@@ -867,7 +854,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf1
         const __nv_bfloat16* sg = shared_gate + static_cast<int64_t>(token) * shared_gate_stride;
         const __nv_bfloat16* su = shared_up + static_cast<int64_t>(token) * shared_up_stride;
         for (int32_t i = threadIdx.x; i < shared_k; i += 256) {
-            s_sh_bf16[i] = __float2bfloat16(silu_f32_r(__bfloat162float(sg[i])) * __bfloat162float(su[i]));
+            s_sh_bf16[i] = __float2bfloat16(hlse::silu_f32(__bfloat162float(sg[i])) * __bfloat162float(su[i]));
         }
     }
     if (threadIdx.x < top) {
@@ -877,7 +864,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf1
         s_weights[r] = weights[token * top + r];
     }
     if (threadIdx.x == 0) {
-        s_router_sig[0] = sigmoid_f32_r(
+        s_router_sig[0] = hlse::sigmoid_f32(
             __bfloat162float(router_gate[static_cast<int64_t>(token) * router_gate_stride]));
     }
     const uint4* g_base = reinterpret_cast<const uint4*>(

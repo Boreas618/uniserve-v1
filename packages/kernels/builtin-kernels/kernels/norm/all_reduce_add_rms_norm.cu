@@ -47,6 +47,8 @@
 #include <exception>
 
 #include "all_reduce_add_rms_norm.h"
+#include "hlse_device.h"
+#include "hlse_device_ops.cuh"
 #include "hlse_plan.h"
 #include "hlse_pdl.h"
 
@@ -118,14 +120,6 @@ __device__ __forceinline__ void gpu_mc_barrier(
         }
     }
     __syncthreads();
-}
-
-__device__ __forceinline__ float warp_reduce_sum_f32(float val) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_xor_sync(0xffffffffu, val, offset);
-    }
-    return val;
 }
 
 __device__ __forceinline__ uint32_t add_bf16x2_to_f32_and_pack(
@@ -546,7 +540,7 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_narrow_bf16(
     const int lane = tid & 31;
     const float inv_hidden = 1.0f / static_cast<float>(hidden);
 
-    ss = warp_reduce_sum_f32(ss);
+    ss = hlse::warp_reduce_sum(ss);
     if (lane == 0) {
         smem[warp] = ss;
     }
@@ -943,8 +937,8 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_multirow2_bf
     const int lane = tid & 31;
     const float inv_hidden = 1.0f / static_cast<float>(hidden);
 
-    ss0 = warp_reduce_sum_f32(ss0);
-    ss1 = warp_reduce_sum_f32(ss1);
+    ss0 = hlse::warp_reduce_sum(ss0);
+    ss1 = hlse::warp_reduce_sum(ss1);
     if (lane == 0) {
         smem[0][warp] = ss0;
         smem[1][warp] = ss1;
@@ -1267,8 +1261,8 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_multirow_pip
         }
 
         const int buf = iter & 1;
-        ss0 = warp_reduce_sum_f32(ss0);
-        ss1 = warp_reduce_sum_f32(ss1);
+        ss0 = hlse::warp_reduce_sum(ss0);
+        ss1 = hlse::warp_reduce_sum(ss1);
         if (lane == 0) {
             smem[buf][0][warp] = ss0;
             smem[buf][1][warp] = ss1;
@@ -1484,8 +1478,8 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_n
             res_u4[idx1] = new_r1;
         }
 
-        ss0 = warp_reduce_sum_f32(ss0);
-        ss1 = warp_reduce_sum_f32(ss1);
+        ss0 = hlse::warp_reduce_sum(ss0);
+        ss1 = hlse::warp_reduce_sum(ss1);
         if (lane == 0) {
             smem[0][warp] = ss0;
             smem[1][warp] = ss1;
@@ -1544,7 +1538,7 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_n
             res_u4[idx] = new_r;
         }
 
-        ss = warp_reduce_sum_f32(ss);
+        ss = hlse::warp_reduce_sum(ss);
         if (lane == 0) {
             smem[0][warp] = ss;
         }
@@ -1670,7 +1664,7 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_b
             }
         }
 
-        ss = warp_reduce_sum_f32(ss);
+        ss = hlse::warp_reduce_sum(ss);
         if (lane == 0) {
             smem[warp] = ss;
         }
@@ -1843,7 +1837,7 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_twoshot_w
             }
         }
 
-        ss = warp_reduce_sum_f32(ss);
+        ss = hlse::warp_reduce_sum(ss);
         const float inv_rms = rsqrtf(ss * inv_hidden + eps);
 
         #pragma unroll
@@ -1995,7 +1989,7 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_twoshot_b
             }
         }
 
-        ss = warp_reduce_sum_f32(ss);
+        ss = hlse::warp_reduce_sum(ss);
         if (lane == 0) {
             smem[warp] = ss;
         }
@@ -2041,7 +2035,7 @@ constexpr int kWideThreads = 1024;
 constexpr int kWideWarps = kWideThreads / 32;  // 32 warps (1 CTA/SM)
 
 __device__ __forceinline__ float block_reduce_sum_w32(float val, float* slot, int warp, int lane) {
-    const float w = warp_reduce_sum_f32(val);
+    const float w = hlse::warp_reduce_sum(val);
     if (lane == 0) {
         slot[warp] = w;
     }
@@ -2736,7 +2730,7 @@ __device__ __forceinline__ uint4 arn_bt_poll_reduce_canonical(
 
 template <int kWarps>
 __device__ __forceinline__ float arn_block_reduce_sum(float val, float* slot, int warp, int lane) {
-    const float w = warp_reduce_sum_f32(val);
+    const float w = hlse::warp_reduce_sum(val);
     if (lane == 0) {
         slot[warp] = w;
     }
@@ -2977,46 +2971,29 @@ int32_t refuse(hlse_all_reduce_add_rms_norm_call* call, const char* message) {
 
 bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) % 16 == 0; }
 
+hlse::SmCountCache& sm_cache() {
+  static hlse::SmCountCache cache;
+  return cache;
+}
+
 // The CTAs of a launch on the current device: its multiprocessors, at most `kMaxCtas`, so every
 // CTA of the arrival barrier is resident at once. Read once per device.
 int ctas() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+  const int multiprocessors = sm_cache().current();
+  if (multiprocessors <= 0) {
     return 0;
   }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached == 0) {
-    int multiprocessors = 0;
-    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) !=
-        cudaSuccess) {
-      return 0;
-    }
-    cached = multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
-    counts[device].store(cached, std::memory_order_relaxed);
-  }
-  return cached;
+  return multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
 }
 
 // Full device multiprocessor count (up to 256) for zero-barrier BT launches whose own `bt_local`
 // state has no `kMaxCtas = 128` arrival-stride coupling.
 int sms_count() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+  const int multiprocessors = sm_cache().current();
+  if (multiprocessors <= 0) {
     return 0;
   }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached == 0) {
-    int multiprocessors = 0;
-    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) !=
-        cudaSuccess) {
-      return 0;
-    }
-    cached = multiprocessors < 256 ? multiprocessors : 256;
-    counts[device].store(cached, std::memory_order_relaxed);
-  }
-  return cached;
+  return multiprocessors < 256 ? multiprocessors : 256;
 }
 
 template <typename... Args>

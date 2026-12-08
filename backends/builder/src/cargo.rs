@@ -2,7 +2,7 @@
 //! toolchain child ([`crate::child`]).
 //!
 //! A package states the toolchain its crate is built with by a channel in a `rust-toolchain.toml`
-//! (or a legacy `rust-toolchain`) of its directory or one above; a crate that pins none is built
+//! of its directory or one above; a crate that pins none is built
 //! with the toolchain the base itself is built with. The base reads that file itself and names the
 //! channel to rustup (`RUSTUP_TOOLCHAIN`), so rustup never reads a package's toolchain file: a
 //! toolchain file that names a `path` would have rustup run the package's own binaries in place
@@ -37,30 +37,34 @@ const BASE_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
 pub fn child(directory: &Path, timeout: Duration, memory: u64) -> Result<Child, String> {
     let cargo = std::env::var_os("CARGO")
         .map(PathBuf::from)
-        .or_else(|| {
-            let home = std::env::var_os("HOME")?;
-            Some(PathBuf::from(home).join(".cargo/bin/cargo"))
-        })
         .filter(|cargo| cargo.exists())
+        .or_else(|| {
+            std::env::var_os("CARGO_HOME")
+                .map(|home| PathBuf::from(home).join("bin/cargo"))
+                .filter(|cargo| cargo.exists())
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".cargo/bin/cargo"))
+                .filter(|cargo| cargo.exists())
+        })
         .unwrap_or_else(|| PathBuf::from("cargo"));
     Ok(Child::new(cargo, timeout, memory)
         .current_dir("/")
         .env("RUSTUP_TOOLCHAIN", toolchain(directory)?))
 }
 
-/// The toolchain channel the crate in `directory` is built with: the one the nearest toolchain
-/// file at or above `directory` states, or the base's when there is none.
+/// The toolchain channel the crate in `directory` is built with: the one the nearest
+/// `rust-toolchain.toml` at or above `directory` states, or the base's when there is none.
 ///
 /// # Errors
 ///
 /// The nearest toolchain file names no channel, names a path, or cannot be read.
 pub fn toolchain(directory: &Path) -> Result<String, String> {
-    let pinned = directory.ancestors().find_map(|ancestor| {
-        ["rust-toolchain.toml", "rust-toolchain"]
-            .into_iter()
-            .map(|name| ancestor.join(name))
-            .find(|file| file.is_file())
-    });
+    let pinned = directory
+        .ancestors()
+        .map(|ancestor| ancestor.join("rust-toolchain.toml"))
+        .find(|file| file.is_file());
     let (file, text) = match pinned {
         Some(file) => {
             let text = std::fs::read_to_string(&file)
@@ -80,31 +84,26 @@ pub fn toolchain(directory: &Path) -> Result<String, String> {
     })
 }
 
-/// The channel a toolchain file `text` states: the value of its `[toolchain]` table's
-/// `channel`, or the single line of a legacy file, when it is a channel's name ([`named`]). A
-/// file that names a `path`, or a channel that is no name, states none.
+/// The channel a `rust-toolchain.toml` file `text` states: the value of its `[toolchain]` table's
+/// `channel` when it is a safe identifier ([`is_safe_name`]). A file that names a `path`, is not
+/// valid TOML, or has an invalid channel states none.
 fn channel(text: &str) -> Option<String> {
-    let stated = match text.parse::<toml::Table>() {
-        Ok(table) => {
-            let toolchain = table.get("toolchain")?.as_table()?;
-            if toolchain.contains_key("path") {
-                return None;
-            }
-            toolchain.get("channel")?.as_str()?.to_owned()
-        }
-        Err(_) => text.trim().to_owned(),
-    };
-    named(&stated).then_some(stated)
+    let table = text.parse::<toml::Table>().ok()?;
+    let toolchain = table.get("toolchain")?.as_table()?;
+    if toolchain.contains_key("path") {
+        return None;
+    }
+    let stated = toolchain.get("channel")?.as_str()?;
+    is_safe_name(stated).then(|| stated.to_owned())
 }
 
-/// Whether `channel` is a toolchain's name, which rustup never takes for a path: an ASCII letter
-/// or digit, then ASCII letters, digits, `.`, `-` and `_`.
-fn named(channel: &str) -> bool {
-    channel
-        .bytes()
+/// Whether `name` is a safe single-component identifier (starts with an ASCII alphanumeric and
+/// contains only ASCII alphanumerics, `.`, `-`, `_`): never a path or option flag.
+pub(crate) fn is_safe_name(name: &str) -> bool {
+    name.bytes()
         .next()
         .is_some_and(|first| first.is_ascii_alphanumeric())
-        && channel
+        && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
 }
@@ -113,8 +112,8 @@ fn named(channel: &str) -> bool {
 mod tests {
     use super::{BASE_TOOLCHAIN, channel, toolchain};
 
-    /// A toolchain file's channel is the value of its `channel` key, whatever surrounds it, or the
-    /// one line of a legacy file; a file without the key, or one naming a path, states none.
+    /// A `rust-toolchain.toml` file's channel is the value of its `channel` key; a file without
+    /// the key, a non-TOML legacy file, or one naming a path states none.
     #[test]
     fn a_toolchain_file_states_its_channel_and_never_a_path() {
         let file = "# The toolchain.\n[toolchain]\nchannel = \"1.99.1\"\ntargets = [\"wasm32\"]\n";
@@ -123,10 +122,7 @@ mod tests {
             channel("[toolchain]\n  channel=\"nightly-2026-01-01\"\n").as_deref(),
             Some("nightly-2026-01-01")
         );
-        assert_eq!(
-            channel("nightly-2026-01-01\n").as_deref(),
-            Some("nightly-2026-01-01")
-        );
+        assert_eq!(channel("nightly-2026-01-01\n"), None);
         assert_eq!(channel("[toolchain]\ncomponents = [\"clippy\"]\n"), None);
         assert_eq!(channel("[toolchain]\npath = \"/package/tc\"\n"), None);
         assert_eq!(channel("/package/tc\n"), None);

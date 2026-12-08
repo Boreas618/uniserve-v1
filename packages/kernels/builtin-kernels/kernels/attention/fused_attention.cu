@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "hlse_device_ops.cuh"
 #include "hlse_pdl.h"
 
 #ifndef HLSE_ROPE_MODE
@@ -40,13 +41,8 @@
 
 namespace {
 
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
+using hlse::sigmoid_f32;
+using hlse::warp_reduce_sum;
 
 __device__ __forceinline__ float half_warp_reduce_sum(float v) {
 #pragma unroll
@@ -54,10 +50,6 @@ __device__ __forceinline__ float half_warp_reduce_sum(float v) {
         v += __shfl_xor_sync(0xffffffffu, v, offset);
     }
     return v;
-}
-
-__device__ __forceinline__ float sigmoid_f32(float x) {
-    return 1.0f / (1.0f + __expf(-x));
 }
 
 // Forces `ptxas` to keep pre-wait read-only weight loads above `griddepcontrol.wait` (`ACQBULK`)

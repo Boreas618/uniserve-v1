@@ -10,13 +10,6 @@
 
 #pragma once
 
-#include <cuda.h>
-#include <cutlass/cutlass.h>
-#include <cutlass/arch/barrier.h>
-#include <cutlass/detail/sm100_tmem_helper.hpp>
-#include <cute/tensor.hpp>
-#include <cute/arch/tmem_allocator_sm100.hpp>
-
 namespace qsa {
 
 __global__ void pack_dense_four_kernel(const unsigned* weight, uint4* packed,
@@ -217,46 +210,6 @@ __global__ __launch_bounds__(256, 2) void projection_four_kernel(const bf16* x, 
 /// intermediate `[rows, 2560]` matrix or breaking PDL with a cuBLASLt launch.
 namespace o_proj_fused {
 
-inline CUresult encode_bf16_2d(CUtensorMap* map, const void* ptr, int rows, int cols,
-    int box_rows, int box_cols) {
-    uint64_t extent[2] = {uint64_t(cols), uint64_t(rows)};
-    uint64_t strides[1] = {uint64_t(cols) * 2};
-    uint32_t box[2] = {uint32_t(box_cols), uint32_t(box_rows)};
-    uint32_t elem[2] = {1, 1};
-    return cuTensorMapEncodeTiled(map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2,
-        const_cast<void*>(ptr), extent, strides, box, elem,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-}
-
-__device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, uint64_t& bar,
-    int col, int row) {
-    uint32_t sa = uint32_t(__cvta_generic_to_shared(dst));
-    uint32_t ba = uint32_t(__cvta_generic_to_shared(&bar));
-    asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-        "[%0], [%1, {%2, %3}], [%4];"
-        :: "r"(sa), "l"(map), "r"(col), "r"(row), "r"(ba) : "memory");
-}
-
-template<int BM, int BN, int Stages>
-struct Shared {
-    using B16 = cutlass::bfloat16_t;
-    using Mma = decltype(cute::make_tiled_mma(cute::SM100_MMA_F16BF16_SS<
-        B16, B16, float, BM, BN, cute::UMMA::Major::K, cute::UMMA::Major::K>{}));
-    using LA = decltype(cute::UMMA::tile_to_mma_shape(cute::UMMA::Layout_K_SW128_Atom<B16>{},
-        cute::partition_shape_A(Mma{}, cute::Shape<cute::Int<BM>, cute::_64>{})));
-    using LB = decltype(cute::UMMA::tile_to_mma_shape(cute::UMMA::Layout_K_SW128_Atom<B16>{},
-        cute::partition_shape_B(Mma{}, cute::Shape<cute::Int<BN>, cute::_64>{})));
-    alignas(1024) cute::ArrayEngine<B16, cute::cosize_v<LA>> a[Stages];
-    alignas(1024) cute::ArrayEngine<B16, cute::cosize_v<LB>> b[Stages];
-    alignas(16) uint64_t a_ready[Stages];
-    alignas(16) uint64_t b_ready[Stages];
-    alignas(16) uint64_t mma_done;
-    alignas(16) uint64_t empty[Stages];
-    alignas(16) uint32_t tmem;
-};
-
 template<int BM, int BN, int Stages>
 __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen05_kernel(
     const __grid_constant__ CUtensorMap w_map,
@@ -274,7 +227,7 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
     constexpr int THREADS = BM == 128 ? 256 : 128;
 
     extern __shared__ __align__(1024) uint8_t smem_raw[];
-    using S = Shared<BM, BN, Stages>;
+    using S = Bf16TmaShared<BM, BN, Stages>;
     auto& sm = *reinterpret_cast<S*>(smem_raw);
     using Mma = typename S::Mma;
     using LA = typename S::LA;

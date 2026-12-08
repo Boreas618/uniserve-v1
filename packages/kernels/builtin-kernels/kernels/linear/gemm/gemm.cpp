@@ -222,6 +222,25 @@ struct Matmul {
 /// creating it is host work a capture cannot record (the plan entry makes the first use).
 class Handles {
  public:
+  ~Handles() { clear(); }
+
+  void clear() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    // Only destroy handles while the CUDA runtime is still alive (safe on `hlse_unload` and
+    // `dlclose`; avoids crashing during process teardown after cudart has unloaded).
+    int device = 0;
+    const bool cuda_alive = cudaGetDevice(&device) == cudaSuccess;
+    if (cuda_alive) {
+      for (auto& [dev, handle] : handles_) {
+        (void)dev;
+        if (handle != nullptr) {
+          cublasLtDestroy(handle);
+        }
+      }
+    }
+    handles_.clear();
+  }
+
   cublasLtHandle_t of(int device, bool capturing, std::string* error) {
     std::lock_guard<std::mutex> guard(mutex_);
     auto found = handles_.find(device);
@@ -321,8 +340,8 @@ std::atomic<const hlse_selection_table*> selection_table{nullptr};
 
 /// A problem as the selection table keys it, beside this module's key (which
 /// states the element types, the weight order and the bias): the cuBLASLt
-/// version, whose algorithms a recorded choice names, and the shape, strides
-/// and workspace of the product. Eight 64-bit words, so it holds no padding.
+/// version, whose algorithms a recorded choice names, and the shape, strides,
+/// batch geometry and workspace of the product. Twelve 64-bit words, so it holds no padding.
 struct Problem {
   int64_t library;
   int64_t m;
@@ -332,8 +351,12 @@ struct Problem {
   int64_t weight_row_stride;
   int64_t out_row_stride;
   int64_t workspace_bytes;
+  int64_t batch_count;
+  int64_t input_batch_stride;
+  int64_t weight_batch_stride;
+  int64_t out_batch_stride;
 };
-static_assert(sizeof(Problem) == 8 * sizeof(int64_t), "a problem's bytes hold no padding");
+static_assert(sizeof(Problem) == 12 * sizeof(int64_t), "a problem's bytes hold no padding");
 
 /// The key of a matmul: everything about a launch that changes cuBLASLt's
 /// choice. The rows `m` is part of it because the heuristic's result depends
@@ -348,12 +371,19 @@ struct MatmulKey {
   int64_t weight_row_stride;
   int64_t out_row_stride;
   int64_t workspace_bytes;
+  int64_t batch_count;
+  int64_t input_batch_stride;
+  int64_t weight_batch_stride;
+  int64_t out_batch_stride;
 
   bool operator==(const MatmulKey& other) const {
     return device == other.device && m == other.m && n == other.n && k == other.k &&
            input_row_stride == other.input_row_stride &&
            weight_row_stride == other.weight_row_stride &&
-           out_row_stride == other.out_row_stride && workspace_bytes == other.workspace_bytes;
+           out_row_stride == other.out_row_stride && workspace_bytes == other.workspace_bytes &&
+           batch_count == other.batch_count && input_batch_stride == other.input_batch_stride &&
+           weight_batch_stride == other.weight_batch_stride &&
+           out_batch_stride == other.out_batch_stride;
   }
 };
 
@@ -366,13 +396,28 @@ struct MatmulKeyHash {
                               key.input_row_stride,
                               key.weight_row_stride,
                               key.out_row_stride,
-                              key.workspace_bytes};
+                              key.workspace_bytes,
+                              key.batch_count,
+                              key.input_batch_stride,
+                              key.weight_batch_stride,
+                              key.out_batch_stride};
     for (int64_t value : values) {
       hash ^= static_cast<size_t>(value) + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
     }
     return hash;
   }
 };
+
+/// Total element span covered by a strided batch of `batch_count` matrices, each taking
+/// `rows * row_stride` elements separated by `batch_stride` elements.
+size_t batched_span_bytes(int64_t batch_count, int64_t batch_stride, int64_t rows,
+                          int64_t row_stride, cudaDataType_t dtype) {
+  const uint64_t matrix_elems = static_cast<uint64_t>(rows) * static_cast<uint64_t>(row_stride);
+  const uint64_t batch_elems =
+      batch_count > 1 ? static_cast<uint64_t>(batch_count - 1) * static_cast<uint64_t>(batch_stride)
+                      : 0;
+  return static_cast<size_t>((batch_elems + matrix_elems) * dtype_bytes(dtype));
+}
 
 /// The matmul cache. A matmul is built once per shape and device and then
 /// reused; the bias and the operands' scales are the parts that change per
@@ -385,6 +430,11 @@ struct MatmulKeyHash {
 /// leave with its one choice; the first matmul inserted is kept.
 class MatmulCache {
  public:
+  void clear() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    matmuls_.clear();
+  }
+
   /// Returns the cached matmul for `key`, or null when the shape has not been built yet.
   Matmul* find(const MatmulKey& key) {
     std::lock_guard<std::mutex> guard(mutex_);
@@ -420,16 +470,18 @@ class MatmulCache {
         call->weight == nullptr) {
       return false;
     }
-    const size_t out_bytes = static_cast<size_t>(call->m) *
-                             static_cast<size_t>(call->out_row_stride) *
-                             dtype_bytes(HLSE_OUTPUT_TYPE);
-    const size_t in_bytes = static_cast<size_t>(call->m) *
-                            static_cast<size_t>(call->input_row_stride) *
-                            dtype_bytes(HLSE_INPUT_TYPE);
+    if (call->batch_count > 1 && (call->out_batch_stride < 0 || call->input_batch_stride < 0 ||
+                                  call->weight_batch_stride < 0)) {
+      return false;
+    }
+    const size_t out_bytes = batched_span_bytes(call->batch_count, call->out_batch_stride, call->m,
+                                                call->out_row_stride, HLSE_OUTPUT_TYPE);
+    const size_t in_bytes = batched_span_bytes(call->batch_count, call->input_batch_stride, call->m,
+                                               call->input_row_stride, HLSE_INPUT_TYPE);
     const int64_t weight_rows = HLSE_KXN ? call->k : call->n;
-    const size_t w_bytes = static_cast<size_t>(weight_rows) *
-                           static_cast<size_t>(call->weight_row_stride) *
-                           dtype_bytes(HLSE_WEIGHT_TYPE);
+    const size_t w_bytes = batched_span_bytes(call->batch_count, call->weight_batch_stride,
+                                              weight_rows, call->weight_row_stride,
+                                              HLSE_WEIGHT_TYPE);
     const size_t bias_bytes =
         HLSE_BIAS && call->bias != nullptr
             ? static_cast<size_t>(call->n) * dtype_bytes(HLSE_OUTPUT_TYPE)
@@ -625,6 +677,28 @@ class MatmulCache {
                                           static_cast<uint64_t>(key.n),
                                           static_cast<uint64_t>(key.m), key.out_row_stride);
     }
+    if (status == CUBLAS_STATUS_SUCCESS && key.batch_count > 1) {
+      const int32_t batch_count = static_cast<int32_t>(key.batch_count);
+      const auto set_batch = [&](cublasLtMatrixLayout_t layout, int64_t batch_stride) {
+        cublasStatus_t s = cublasLtMatrixLayoutSetAttribute(
+            layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch_count, sizeof(batch_count));
+        if (s == CUBLAS_STATUS_SUCCESS) {
+          s = cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                               &batch_stride, sizeof(batch_stride));
+        }
+        return s;
+      };
+      status = set_batch(matmul->a, key.weight_batch_stride);
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        status = set_batch(matmul->b, key.input_batch_stride);
+      }
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        status = set_batch(matmul->c, key.out_batch_stride);
+      }
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        status = set_batch(matmul->d, key.out_batch_stride);
+      }
+    }
     if (status != CUBLAS_STATUS_SUCCESS) {
       *error = std::string("creating a matrix layout: ") + cublas_status(status);
       return false;
@@ -687,7 +761,11 @@ class MatmulCache {
                           key.input_row_stride,
                           key.weight_row_stride,
                           key.out_row_stride,
-                          key.workspace_bytes};
+                          key.workspace_bytes,
+                          key.batch_count,
+                          key.input_batch_stride,
+                          key.weight_batch_stride,
+                          key.out_batch_stride};
     const auto* problem_bytes = reinterpret_cast<const uint8_t*>(&problem);
     char message[HLSE_MESSAGE] = {};
     cublasLtMatmulAlgo_t algorithm{};
@@ -755,6 +833,18 @@ int check(HlseGemmCall* call) {
                 static_cast<long long>(call->m), static_cast<long long>(call->n),
                 static_cast<long long>(call->k));
   }
+  if (call->batch_count <= 0 ||
+      call->batch_count > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    return fail(call, "the batch count %lld is outside [1, INT32_MAX]",
+                static_cast<long long>(call->batch_count));
+  }
+  if (call->batch_count > 1 && (call->input_batch_stride < 0 || call->weight_batch_stride < 0 ||
+                                call->out_batch_stride < 0)) {
+    return fail(call, "negative batch stride (%lld, %lld, %lld) is not supported",
+                static_cast<long long>(call->input_batch_stride),
+                static_cast<long long>(call->weight_batch_stride),
+                static_cast<long long>(call->out_batch_stride));
+  }
   if (call->workspace_bytes < 0 || (call->workspace_bytes > 0 && call->workspace == nullptr)) {
     return fail(call, "the call offers %lld bytes of workspace at %p, which hold none",
                 static_cast<long long>(call->workspace_bytes), call->workspace);
@@ -764,6 +854,7 @@ int check(HlseGemmCall* call) {
 
 /// The matmul key of a call on `device`.
 MatmulKey key_of(const HlseGemmCall* call, int device) {
+  const int64_t batch_count = call->batch_count;
   return MatmulKey{device,
                    call->m,
                    call->n,
@@ -771,7 +862,11 @@ MatmulKey key_of(const HlseGemmCall* call, int device) {
                    call->input_row_stride,
                    call->weight_row_stride,
                    call->out_row_stride,
-                   call->workspace_bytes};
+                   call->workspace_bytes,
+                   batch_count,
+                   batch_count > 1 ? call->input_batch_stride : 0,
+                   batch_count > 1 ? call->weight_batch_stride : 0,
+                   batch_count > 1 ? call->out_batch_stride : 0};
 }
 
 }  // namespace
@@ -894,13 +989,13 @@ int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
   }
 
   hlse::Scratch scratch(*plan);
-  const uint64_t input_bytes = static_cast<uint64_t>(call->m) *
-                               static_cast<uint64_t>(call->input_row_stride) *
-                               dtype_bytes(HLSE_INPUT_TYPE);
+  const uint64_t input_bytes = static_cast<uint64_t>(batched_span_bytes(
+      call->batch_count, call->input_batch_stride, call->m, call->input_row_stride,
+      HLSE_INPUT_TYPE));
   void* input = scratch.take(input_bytes);
-  void* out = scratch.take(static_cast<uint64_t>(call->m) *
-                           static_cast<uint64_t>(call->out_row_stride) *
-                           dtype_bytes(HLSE_OUTPUT_TYPE));
+  void* out = scratch.take(static_cast<uint64_t>(batched_span_bytes(
+      call->batch_count, call->out_batch_stride, call->m, call->out_row_stride,
+      HLSE_OUTPUT_TYPE)));
   void* workspace = scratch.take(static_cast<uint64_t>(call->workspace_bytes));
   if (!scratch.fits()) {
     fail(call,
@@ -974,6 +1069,12 @@ extern "C" int32_t hlse_selections(const hlse_selection_table* table, void* stre
   }
   selection_table.store(table, std::memory_order_release);
   return 0;
+}
+
+extern "C" void hlse_unload() {
+  matmuls().clear();
+  handles().clear();
+  selection_table.store(nullptr, std::memory_order_release);
 }
 
 #ifndef HLSE_GEMM_EMBEDDED

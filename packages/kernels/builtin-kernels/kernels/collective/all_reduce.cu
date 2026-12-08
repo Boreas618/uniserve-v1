@@ -26,6 +26,7 @@
 #include <exception>
 
 #include "all_reduce.h"
+#include "hlse_device.h"
 #include "hlse_plan.h"
 
 namespace {
@@ -850,23 +851,17 @@ __global__ void __launch_bounds__(kBtThreads) hlse_ar_bt_twoshot_bf16(
   }
 }
 
+hlse::SmCountCache& sm_cache() {
+  static hlse::SmCountCache cache;
+  return cache;
+}
+
 int sms_count() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+  const int multiprocessors = sm_cache().current();
+  if (multiprocessors <= 0) {
     return 0;
   }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached == 0) {
-    int multiprocessors = 0;
-    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) !=
-        cudaSuccess) {
-      return 0;
-    }
-    cached = multiprocessors < 256 ? multiprocessors : 256;
-    counts[device].store(cached, std::memory_order_relaxed);
-  }
-  return cached;
+  return multiprocessors < 256 ? multiprocessors : 256;
 }
 
 template <typename... Args>
@@ -893,22 +888,11 @@ int32_t refuse(hlse_all_reduce_call* call, const char* message) {
 bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) % 16 == 0; }
 
 int ctas() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+  const int multiprocessors = sm_cache().current();
+  if (multiprocessors <= 0) {
     return 0;
   }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached == 0) {
-    int multiprocessors = 0;
-    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) !=
-        cudaSuccess) {
-      return 0;
-    }
-    cached = multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
-    counts[device].store(cached, std::memory_order_relaxed);
-  }
-  return cached;
+  return multiprocessors < kMaxCtas ? multiprocessors : kMaxCtas;
 }
 
 template <typename... Args>

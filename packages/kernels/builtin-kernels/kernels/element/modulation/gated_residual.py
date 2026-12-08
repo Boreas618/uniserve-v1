@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["gate_row_stride"])
+@triton.jit(do_not_specialize=["gate_row_stride", "WIDTH"])
 def _gated_residual_kernel(
     residual_ptr,
     update_ptr,
@@ -27,7 +27,7 @@ def _gated_residual_kernel(
     row_indices_ptr,
     out_ptr,
     gate_row_stride,
-    WIDTH: tl.constexpr,  # noqa: N803
+    WIDTH,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
 ):
     """Write ``BLOCK`` columns of one row of ``out``.

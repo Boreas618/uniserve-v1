@@ -17,22 +17,34 @@ use layers::ops::{
     VocabEmbedding, VocabEmbeddingArgs, VocabUnpad, VocabUnpadArgs,
 };
 
+use crate::gemm::{CUBLAS_WORKSPACE, launch_gemm};
 use crate::triton::{
-    CUBLAS_WORKSPACE, F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
-    activation_name, cols, copy, extent, launch_gemm, launch_scaled_add, numel, ptr, ptr_unaligned,
-    row_stride, row_tile, row_warps, rows,
+    F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG, activation_name,
+    capability_at_least, cols, copy, extent, launch_scaled_add, multiprocessors, numel, ptr,
+    ptr_unaligned, row_major, row_stride, row_tile, row_warps, rows,
 };
 
 /// Whether the device executes the multimem instructions of a multicast all-reduce: compute
 /// capability 9.0 (Hopper) and later. Otherwise a reduction takes the communicator's path.
 pub(crate) fn multicast_capable() -> Result<bool> {
-    Ok(compute::properties()?.capability >= (9, 0))
+    capability_at_least(9, 0)
 }
 
 /// A symmetric buffer one of this package's collective modules lays out: its name, the bytes of
 /// every rank's memory and of the rank's own its layout takes (the module's `kRegionBytes` and
-/// `kLocalBytes`), zero-filled. Each module reserves a buffer of its own, so no two modules share
-/// memory or barrier counters.
+/// `kLocalBytes`).
+///
+/// Ownership and sharing boundaries (serialized on one compute stream; Wave 2 migrates these to
+/// `ops::collective::SymmetricArena`):
+/// - `ALL_REDUCE_BUFFER` is shared sequentially by `all_reduce` and `vocab_embedding`.
+/// - `ALL_REDUCE_ADD_RMS_NORM_BUFFER` is shared sequentially by `all_reduce_add_rms_norm` and
+///   `all_gather_rms_norm` (sharing the 24 MiB two-shot window and `state2` barrier layout).
+/// - `ALL_REDUCE_ARGMAX_BUFFER` is shared sequentially by `all_reduce_argmax` and
+///   `lm_head_argmax`.
+/// - `COLLECTIVE_LAMPORT_BUFFER` is shared sequentially by `vocab_embedding` and
+///   `all_gather_rms_norm`.
+/// - `ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER` is written by `quantized_moe`'s direct-publish
+///   combine (via [`reserve_ar_grn_bt_buffer`]) and consumed by `all_reduce_gated_residual_norm`.
 pub(crate) struct Buffer {
     pub(crate) name: &'static str,
     pub(crate) bytes: usize,
@@ -46,6 +58,15 @@ impl Buffer {
         self.reserve_with(axis, collective::Fill::Zero)
     }
 
+    /// Reserves this buffer on `axis` only when the device is multicast-capable (`SM >= 9.0`).
+    pub(crate) fn reserve_if_multicast(&self, axis: Axis) -> Result<Option<collective::Symmetric>> {
+        if multicast_capable()? {
+            self.reserve(axis)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Reserves this buffer on `axis` with an explicit initial fill pattern.
     pub(crate) fn reserve_with(
         &self,
@@ -54,6 +75,26 @@ impl Buffer {
     ) -> Result<Option<collective::Symmetric>> {
         collective::symmetric(axis, self.name, self.bytes, self.local_bytes, fill)
     }
+
+    /// Reserves this buffer on `axis` with `fill` only when the device is multicast-capable.
+    pub(crate) fn reserve_with_if_multicast(
+        &self,
+        axis: Axis,
+        fill: collective::Fill,
+    ) -> Result<Option<collective::Symmetric>> {
+        if multicast_capable()? {
+            self.reserve_with(axis, fill)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Reserves `all_reduce_gated_residual_norm`'s 3-ring BT symmetric buffer for the paired
+/// `quantized_moe` direct-publish producer (`skip_publish = 2` handoff).
+pub(crate) fn reserve_ar_grn_bt_buffer(axis: Axis) -> Result<Option<collective::Symmetric>> {
+    ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER
+        .reserve_with_if_multicast(axis, collective::Fill::Bits16(0x8000))
 }
 
 const MIB: usize = 1024 * 1024;
@@ -107,7 +148,7 @@ const ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER: Buffer = Buffer {
 /// (`Fill::Bits16(0x8000)`): three 36 MiB slots (`18 MiB` Stage-1 peer mailboxes + `18 MiB`
 /// Stage-2 multicast sums, covering full BS=64 FFN without chunking) and 256 B local sequence
 /// state.
-pub(crate) const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
+const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
     name: "builtin-kernels/all_reduce_gated_residual_norm_bt",
     bytes: 108 * MIB,
     local_bytes: 256,
@@ -151,7 +192,7 @@ const RMS_NORM_SOURCE: Source = Source::Triton {
 const ADD_RMS_NORM_SOURCE: Source = Source::Triton {
     files: &[hlse::kernel_file!(
         "add_rms_norm_inplace.py",
-        "add_rms_norm_inplace.py"
+        "norm/add_rms_norm_inplace.py"
     )],
     module: "add_rms_norm_inplace",
     kernel: "_add_rms_norm_inplace_kernel",
@@ -226,26 +267,34 @@ const VOCAB_UNPAD_CUDA_SOURCE: Source = Source::Cuda {
     module: "vocab_unpad_build",
 };
 
+const ACT_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("act_cuda.cu", "element/activation/act_cuda.cu"),
+        hlse::kernel_file!("act_build.py", "element/activation/act_build.py"),
+    ],
+    module: "act_build",
+};
+
 const LOCAL_ARGMAX_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        hlse::kernel_file!("local_argmax_cuda.cu", "local_argmax_cuda.cu"),
-        hlse::kernel_file!("local_argmax_build.py", "local_argmax_build.py"),
+        hlse::kernel_file!("local_argmax_cuda.cu", "collective/local_argmax_cuda.cu"),
+        hlse::kernel_file!("local_argmax_build.py", "collective/local_argmax_build.py"),
     ],
     module: "local_argmax_build",
 };
 
 const CAT_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        hlse::kernel_file!("cat_cuda.cu", "cat_cuda.cu"),
-        hlse::kernel_file!("cat_build.py", "cat_build.py"),
+        hlse::kernel_file!("cat_cuda.cu", "element/cat_cuda.cu"),
+        hlse::kernel_file!("cat_build.py", "element/cat_build.py"),
     ],
     module: "cat_build",
 };
 
 pub(crate) const ROW_GATHER_CUDA_SOURCE: Source = Source::Cuda {
     files: &[
-        hlse::kernel_file!("row_gather_cuda.cu", "row_gather_cuda.cu"),
-        hlse::kernel_file!("row_gather_build.py", "row_gather_build.py"),
+        hlse::kernel_file!("row_gather_cuda.cu", "element/row_gather_cuda.cu"),
+        hlse::kernel_file!("row_gather_build.py", "element/row_gather_build.py"),
     ],
     module: "row_gather_build",
 };
@@ -383,13 +432,11 @@ fn launch_act_and_mul(
         && gate.strides() == [width, 1]
         && out.strides() == [width, 1]
         && elements.is_multiple_of(8)
+        && capability_at_least(9, 0)?
     {
         let program = compute::module(
-            crate::moe::SHARED_EXPERT,
-            &[
-                ("KERNEL", Value::Text("hlse_relu2_bf16")),
-                ("SHARED", Value::from(0)),
-            ],
+            ACT_CUDA_SOURCE,
+            &[("KERNEL", Value::Text("hlse_relu2_bf16"))],
         )?;
         return compute::launch(
             &program,
@@ -411,13 +458,11 @@ fn launch_act_and_mul(
         && gate.strides()[1] == 1
         && value.strides()[1] == 1
         && out.strides() == [width, 1]
+        && capability_at_least(9, 0)?
     {
         let program = compute::module(
-            crate::moe::SHARED_EXPERT,
-            &[
-                ("KERNEL", Value::Text("hlse_silu_mul_bf16")),
-                ("SHARED", Value::from(0)),
-            ],
+            ACT_CUDA_SOURCE,
+            &[("KERNEL", Value::Text("hlse_silu_mul_bf16"))],
         )?;
         return compute::launch(
             &program,
@@ -477,23 +522,6 @@ impl Kernel<Add> for BuiltinAdd {
     }
 }
 
-/// Returns true when `strides` form a dense row-major layout over `shape` (ignoring size-1 axes).
-pub(crate) fn is_row_major_contiguous(shape: &[usize], strides: &[usize]) -> bool {
-    if shape.len() != strides.len() {
-        return false;
-    }
-    let mut expected = 1usize;
-    for (&dim, &stride) in shape.iter().rev().zip(strides.iter().rev()) {
-        if dim > 1 {
-            if stride != expected {
-                return false;
-            }
-            expected = expected.saturating_mul(dim);
-        }
-    }
-    true
-}
-
 struct BuiltinCat;
 impl Kernel<Cat> for BuiltinCat {
     fn launch(&self, a: CatArgs<'_>) -> Result<()> {
@@ -526,11 +554,11 @@ impl Kernel<Cat> for BuiltinCat {
             && left_width + right_width == out_shape[rank - 1]
             && left_bytes.is_multiple_of(16)
             && right_bytes.is_multiple_of(16)
-            && is_row_major_contiguous(&left_shape, &a.left.strides())
-            && is_row_major_contiguous(&right_shape, &a.right.strides())
-            && is_row_major_contiguous(&out_shape, &a.out.strides());
+            && row_major(&left_shape, &a.left.strides())
+            && row_major(&right_shape, &a.right.strides())
+            && row_major(&out_shape, &a.out.strides());
 
-        if fast_eligible {
+        if fast_eligible && capability_at_least(9, 0)? {
             let total_vecs = total_bytes / 16;
             let tiles_per_row = total_vecs.div_ceil(256).max(1);
             let program = compute::module(
@@ -559,7 +587,7 @@ impl Kernel<Cat> for BuiltinCat {
     }
 }
 
-pub(crate) fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
+fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
     match dtype {
         DType::U32 => Some("hlse_row_gather_u32_u128"),
         DType::I32 => Some("hlse_row_gather_i32_u128"),
@@ -608,9 +636,10 @@ impl Kernel<Embedding> for BuiltinEmbedding {
         if let Some(kernel) = row_gather_kernel(a.ids.dtype())
             && a.table.dtype() == a.out.dtype()
             && row_bytes.is_multiple_of(16)
-            && is_row_major_contiguous(&a.ids.shape(), &a.ids.strides())
-            && is_row_major_contiguous(&table_shape, &a.table.strides())
-            && is_row_major_contiguous(&a.out.shape(), &a.out.strides())
+            && row_major(&a.ids.shape(), &a.ids.strides())
+            && row_major(&table_shape, &a.table.strides())
+            && row_major(&a.out.shape(), &a.out.strides())
+            && capability_at_least(9, 0)?
         {
             let tiles_per_row = (row_bytes / 16).div_ceil(256).max(1);
             let program =
@@ -839,9 +868,10 @@ impl Kernel<IndexSelect> for BuiltinIndexSelect {
         if let Some(kernel) = row_gather_kernel(a.indices.dtype())
             && a.x.dtype() == a.out.dtype()
             && row_bytes.is_multiple_of(16)
-            && is_row_major_contiguous(&a.indices.shape(), &a.indices.strides())
-            && is_row_major_contiguous(&a.x.shape(), &a.x.strides())
-            && is_row_major_contiguous(&a.out.shape(), &a.out.strides())
+            && row_major(&a.indices.shape(), &a.indices.strides())
+            && row_major(&a.x.shape(), &a.x.strides())
+            && row_major(&a.out.shape(), &a.out.strides())
+            && capability_at_least(9, 0)?
         {
             let tiles_per_row = (row_bytes / 16).div_ceil(256).max(1);
             let program =
@@ -904,9 +934,10 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
             && a.x.dtype() == DType::Bf16
             && a.weight.dtype() == DType::Bf16
             && a.out.dtype() == DType::Bf16
-            && is_row_major_contiguous(&shape, &a.x.strides())
-            && is_row_major_contiguous(&a.weight.shape(), &a.weight.strides())
-            && is_row_major_contiguous(&a.out.shape(), &a.out.strides())
+            && row_major(&shape, &a.x.strides())
+            && row_major(&a.weight.shape(), &a.weight.strides())
+            && row_major(&a.out.shape(), &a.out.strides())
+            && capability_at_least(9, 0)?
         {
             let program = compute::module(
                 RMS_NORM_CUDA_SOURCE,
@@ -954,7 +985,7 @@ impl Kernel<RmsNorm> for BuiltinRmsNorm {
     }
 }
 
-pub(crate) struct BuiltinAddRmsNorm;
+struct BuiltinAddRmsNorm;
 impl Kernel<AddRmsNorm> for BuiltinAddRmsNorm {
     fn launch(&self, a: AddRmsNormArgs<'_>) -> Result<()> {
         let shape = a.x.shape();
@@ -1045,11 +1076,11 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
                 || (contig_row(a.shared)
                     && a.shared_weight.dtype() == DType::F32
                     && a.shared_weight.strides() == [1]));
-        if fast_cuda {
+        if fast_cuda && capability_at_least(9, 0)? {
             // For `4097..=8192`, `w32` (1024 threads, 1 CTA/SM) stays 100% register-resident in
-            // one wave up to 148 rows; above 148 rows `w16c2` (512 threads, <=64 regs, 2 CTAs/SM)
-            // halves wave count and beats both `w32` and Triton.
-            let wide_chunked = num_rows > 148;
+            // one wave up to one CTA per SM; above that `w16c2` (512 threads, <=64 regs,
+            // 2 CTAs/SM) halves wave count and beats both `w32` and Triton.
+            let wide_chunked = num_rows > multiprocessors()?;
             let kernel = match (branch, shared, columns, wide_chunked) {
                 (false, _, ..=2048, _) => "hlse_gated_residual_norm_plain_w8_bf16",
                 (false, _, ..=4096, _) => "hlse_gated_residual_norm_plain_w16_bf16",
@@ -1179,21 +1210,15 @@ impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
             && dtypes_ok
             && hidden > 0
             && hidden.is_multiple_of(8)
-            && is_row_major_contiguous(&table_shape, &a.table.strides())
+            && row_major(&table_shape, &a.table.strides())
             && a.out.shape() == [tokens, hidden]
             && a.out.strides() == [hidden, 1];
 
-        let buffer = if multicast_capable()? {
-            ALL_REDUCE_BUFFER.reserve(axis)?
-        } else {
-            None
-        };
+        let buffer = ALL_REDUCE_BUFFER.reserve_if_multicast(axis)?;
         match buffer.filter(|_| fits) {
             Some(mut buffer) => {
                 let mut lamport = COLLECTIVE_LAMPORT_BUFFER
-                    .reserve_with(axis, collective::Fill::Bits16(0x8000))
-                    .ok()
-                    .flatten();
+                    .reserve_with(axis, collective::Fill::Bits16(0x8000))?;
                 let program = compute::module(VOCAB_EMBEDDING_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
                 let (lp_uc, lp_mc, lp_local, lp_region, lp_local_bytes) = match lamport.as_mut() {
@@ -1297,11 +1322,7 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
             }
             _ => None,
         };
-        let buffer = if multicast_capable()? {
-            ALL_REDUCE_BUFFER.reserve(axis)?
-        } else {
-            None
-        };
+        let buffer = ALL_REDUCE_BUFFER.reserve_if_multicast(axis)?;
         let bt_buffer = if buffer.is_some() {
             ALL_REDUCE_BT_BUFFER.reserve_with(axis, collective::Fill::Bits16(0x8000))?
         } else {
@@ -1392,7 +1413,7 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
             && a.out.dtype() == DType::Bf16;
         let fits = bf16 && hidden > 0 && hidden <= MAX_HIDDEN && hidden.is_multiple_of(8);
 
-        let buffer = ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve(axis)?;
+        let buffer = ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve_if_multicast(axis)?;
         let bt_buffer = if buffer
             .as_ref()
             .is_some_and(|b| matches!(b.ranks, 2 | 4 | 8))
@@ -1523,17 +1544,11 @@ impl Kernel<AllGatherRmsNorm> for BuiltinAllGatherRmsNorm {
             && a.weight.shape() == [hidden]
             && a.weight.strides() == [1];
 
-        let buffer = if multicast_capable()? {
-            ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve(axis)?
-        } else {
-            None
-        };
+        let buffer = ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve_if_multicast(axis)?;
         match buffer.filter(|b| fits && b.ranks == ranks as u64) {
             Some(mut buffer) => {
                 let mut lamport = COLLECTIVE_LAMPORT_BUFFER
-                    .reserve_with(axis, collective::Fill::Bits16(0x8000))
-                    .ok()
-                    .flatten();
+                    .reserve_with(axis, collective::Fill::Bits16(0x8000))?;
                 let program = compute::module(ALL_GATHER_RMS_NORM_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
                 let (lp_uc, lp_mc, lp_local, lp_region, lp_local_bytes) = match lamport.as_mut() {
@@ -1666,11 +1681,7 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
             && (!has_shared || a.shared_weight.strides() == [1])
             && captured_fits;
 
-        let buffer = if multicast_capable()? {
-            ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER.reserve(axis)?
-        } else {
-            None
-        };
+        let buffer = ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER.reserve_if_multicast(axis)?;
         let bt_buffer = if buffer
             .as_ref()
             .is_some_and(|b| matches!(b.ranks, 2 | 4 | 8))
@@ -1806,21 +1817,31 @@ impl Kernel<SiluAndMul> for BuiltinSiluAndMul {
     }
 }
 
+/// Computes inverse RoPE frequencies `1 / theta^(2*i / axis_dim)` repeated over `axes`
+/// (`[axes * (dim / axes / 2)]` FP32 on device). Shared by `InvFreq` and `RopeFrequencies`.
+pub(crate) fn rope_inv_freq(dim: usize, theta: f32, axes: usize) -> Result<Tensor> {
+    let axes = axes.max(1);
+    let axis_dim = dim / axes;
+    let pairs_per_axis = axis_dim / 2;
+    let mut values = Vec::with_capacity(pairs_per_axis * axes);
+    let theta = f64::from(theta);
+    let denom = axis_dim as f64;
+    for _ in 0..axes {
+        for i in 0..pairs_per_axis {
+            let exp = (2 * i) as f64 / denom;
+            values.push((1.0 / theta.powf(exp)) as f32);
+        }
+    }
+    let host = Tensor::host(&values, &[values.len()])?;
+    let device = Tensor::new(&[values.len()], DType::F32);
+    base::copy(device.handle(), host.handle())?;
+    Ok(device)
+}
+
 struct BuiltinInvFreq;
 impl Kernel<InvFreq> for BuiltinInvFreq {
     fn launch(&self, a: InvFreqArgs<'_>) -> Result<()> {
-        let pairs = a.dim / 2;
-        let mut values = Vec::with_capacity(pairs);
-        let theta = f64::from(a.theta);
-        let dim = a.dim as f64;
-        for i in 0..pairs {
-            let exp = (2 * i) as f64 / dim;
-            values.push((1.0 / theta.powf(exp)) as f32);
-        }
-        let host = Tensor::host(&values, &[pairs])?;
-        let device = Tensor::new(&[pairs], DType::F32);
-        base::copy(device.handle(), host.handle())?;
-        *a.out = device;
+        *a.out = rope_inv_freq(a.dim, a.theta, 1)?;
         Ok(())
     }
 }
@@ -1845,10 +1866,11 @@ impl Kernel<Rotary> for BuiltinRotary {
             && a.inv_freq.dtype() == DType::F32
             && a.cos.dtype() == DType::F32
             && a.sin.dtype() == DType::F32
-            && is_row_major_contiguous(&a.positions.shape(), &a.positions.strides())
-            && is_row_major_contiguous(&a.inv_freq.shape(), &a.inv_freq.strides())
-            && is_row_major_contiguous(&a.cos.shape(), &a.cos.strides())
-            && is_row_major_contiguous(&a.sin.shape(), &a.sin.strides())
+            && row_major(&a.positions.shape(), &a.positions.strides())
+            && row_major(&a.inv_freq.shape(), &a.inv_freq.strides())
+            && row_major(&a.cos.shape(), &a.cos.strides())
+            && row_major(&a.sin.shape(), &a.sin.strides())
+            && capability_at_least(9, 0)?
         {
             let program = compute::module(ROTARY_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
             return compute::launch(
@@ -1898,171 +1920,223 @@ impl Kernel<Rotary> for BuiltinRotary {
     }
 }
 
-pub(crate) struct BuiltinQkNormRope;
-impl Kernel<QkNormRope> for BuiltinQkNormRope {
-    fn launch(&self, a: QkNormRopeArgs<'_>) -> Result<()> {
-        const QK_NORM_ROWS: usize = 16;
-        let k_shape = a.key.shape();
-        if k_shape.len() != 3 {
-            return Err(Error::new(format!(
-                "qk_norm_rope expects 3D [tokens, heads, head_dim] key, got {k_shape:?}"
-            )));
-        }
-        let (tokens, k_heads, head_dim) = (k_shape[0], k_shape[1], k_shape[2]);
-        let k_strides = a.key.strides();
-        if k_strides[2] != 1 || (k_heads > 1 && k_strides[1] != head_dim) {
-            return Err(Error::new(format!(
-                "qk_norm_rope: key must be contiguous within each token's heads, got strides {k_strides:?}"
-            )));
-        }
-        let k_token_stride = k_strides[0];
-
-        let (q_heads, q_token_stride, q_dtype, q_weight_dtype) = match a.query.as_deref() {
-            Some(query) => {
-                let q_shape = query.shape();
-                if q_shape.len() != 3 || q_shape[0] != tokens || q_shape[2] != head_dim {
-                    return Err(Error::new(format!(
-                        "qk_norm_rope expects 3D [{tokens}, q_heads, {head_dim}] query, got {q_shape:?}"
-                    )));
-                }
-                let q_heads = q_shape[1];
-                let q_strides = query.strides();
-                if q_strides[2] != 1 || (q_heads > 1 && q_strides[1] != head_dim) {
-                    return Err(Error::new(format!(
-                        "qk_norm_rope: query must be contiguous within each token's heads, got strides {q_strides:?}"
-                    )));
-                }
-                if !a.query_weight.is_bound() {
-                    return Err(Error::new(
-                        "qk_norm_rope: query_weight must be bound when query is present",
-                    ));
-                }
-                (q_heads, q_strides[0], query.dtype(), a.query_weight.dtype())
+/// Shared in-place per-head Q/K RMS normalization and RoPE launcher (`qk_norm_rope.py`).
+///
+/// Serves both weighted [`BuiltinQkNormRope`] (`weights = Some((q_weight, k_weight))`) and
+/// unweighted [`crate::functional::BuiltinQkRmsRope`] (`weights = None`), avoiding duplicate
+/// Triton kernels and out-of-place copies.
+pub(crate) fn launch_qk_norm_rope(
+    operator: &str,
+    (query, key): (Option<&mut Tensor>, &mut Tensor),
+    weights: Option<(&Tensor, &Tensor)>,
+    (cos, sin): (&Tensor, &Tensor),
+    eps: f32,
+    (centred, interleaved, pdl): (bool, bool, bool),
+) -> Result<()> {
+    const QK_NORM_ROWS: usize = 16;
+    let k_shape = key.shape();
+    if k_shape.len() != 3 {
+        return Err(Error::new(format!(
+            "{operator} expects 3D [tokens, heads, head_dim] key, got {k_shape:?}"
+        )));
+    }
+    let (tokens, k_heads, head_dim) = (k_shape[0], k_shape[1], k_shape[2]);
+    let k_strides = key.strides();
+    if k_strides[2] != 1 || (k_heads > 1 && k_strides[1] != head_dim) {
+        return Err(Error::new(format!(
+            "{operator}: key must be contiguous within each token's heads, got strides {k_strides:?}"
+        )));
+    }
+    let k_token_stride = k_strides[0];
+    let k_dtype = key.dtype();
+    let affine = weights.is_some();
+    let k_weight_dtype = match weights {
+        Some((_, kw)) => {
+            if !kw.is_bound() {
+                return Err(Error::new(format!("{operator}: key_weight must be bound")));
             }
-            None => (0, 0, a.key.dtype(), a.key_weight.dtype()),
-        };
-        if a.cos.is_bound() != a.sin.is_bound() {
-            return Err(Error::new(
-                "qk_norm_rope: the cosine and sine factors are bound together or not at all",
-            ));
+            kw.dtype()
         }
-        if tokens == 0 {
-            return Ok(());
-        }
-        let programs =
-            (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
-        let has_query = a.query.is_some();
+        None => k_dtype,
+    };
 
-        // A call without factors (NoPE) normalizes and turns nothing: its own program, which
-        // has no factor ports.
-        if !a.cos.is_bound() {
-            let constants: [Constant; 15] = [
-                ("query_ptr", ptr_unaligned(q_dtype)),
-                ("key_ptr", ptr_unaligned(a.key.dtype())),
-                ("q_weight_ptr", ptr_unaligned(q_weight_dtype)),
-                ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
-                ("tokens", I64_ARG),
-                ("q_token_stride", I64_ARG),
-                ("k_token_stride", I64_ARG),
-                ("epsilon", F32_ARG),
-                ("Q_HEADS", Value::from(q_heads)),
-                ("K_HEADS", Value::from(k_heads)),
-                ("DIM", Value::from(head_dim)),
-                ("ROWS", Value::from(QK_NORM_ROWS)),
-                ("CENTRED", Value::Bool(a.centred)),
-                ("PDL", Value::Bool(true)),
-                ("num_warps", Value::Integer(4)),
-            ];
-            let program = compute::module(QK_NORM_SOURCE, &constants)?;
-            return compute::launch(
-                &program,
-                Grid::linear(programs),
-                &mut [
-                    match a.query {
-                        Some(query) => Arg::Write(query),
-                        None => Arg::from(0),
-                    },
-                    Arg::Write(a.key),
-                    if has_query {
-                        Arg::Read(a.query_weight)
-                    } else {
-                        Arg::from(0)
-                    },
-                    Arg::Read(a.key_weight),
-                    Arg::from(tokens),
-                    Arg::from(q_token_stride),
-                    Arg::from(k_token_stride),
-                    Arg::from(a.eps),
-                ],
-            );
+    let (q_heads, q_token_stride, q_dtype, q_weight_dtype) = match query.as_deref() {
+        Some(q) => {
+            let q_shape = q.shape();
+            if q_shape.len() != 3 || q_shape[0] != tokens || q_shape[2] != head_dim {
+                return Err(Error::new(format!(
+                    "{operator} expects 3D [{tokens}, q_heads, {head_dim}] query, got {q_shape:?}"
+                )));
+            }
+            let q_heads = q_shape[1];
+            let q_strides = q.strides();
+            if q_strides[2] != 1 || (q_heads > 1 && q_strides[1] != head_dim) {
+                return Err(Error::new(format!(
+                    "{operator}: query must be contiguous within each token's heads, got strides {q_strides:?}"
+                )));
+            }
+            let qw_dtype = match weights {
+                Some((qw, _)) => {
+                    if !qw.is_bound() {
+                        return Err(Error::new(format!(
+                            "{operator}: query_weight must be bound when query is present"
+                        )));
+                    }
+                    qw.dtype()
+                }
+                None => q.dtype(),
+            };
+            (q_heads, q_strides[0], q.dtype(), qw_dtype)
         }
+        None => (0, 0, k_dtype, k_weight_dtype),
+    };
+    if cos.is_bound() != sin.is_bound() {
+        return Err(Error::new(format!(
+            "{operator}: the cosine and sine factors are bound together or not at all"
+        )));
+    }
+    if tokens == 0 {
+        return Ok(());
+    }
+    let programs =
+        (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
+    let has_query = query.is_some();
 
-        let pairs = a.cos.width();
-        let rotated = 2 * pairs;
-        if rotated == 0 || rotated > head_dim {
+    // A call without factors (NoPE) normalizes and turns nothing: its own program, which
+    // has no factor ports.
+    if !cos.is_bound() {
+        let Some((q_weight, k_weight)) = weights else {
             return Err(Error::new(format!(
-                "qk_norm_rope: rotated width {rotated} does not fit head_dim {head_dim}"
+                "{operator}: unweighted NoPE normalization is not supported"
             )));
-        }
-        let narrowed = rotated != head_dim;
-
-        let mut constants: Vec<Constant> = vec![
+        };
+        let constants: [Constant; 15] = [
             ("query_ptr", ptr_unaligned(q_dtype)),
-            ("key_ptr", ptr_unaligned(a.key.dtype())),
+            ("key_ptr", ptr_unaligned(k_dtype)),
             ("q_weight_ptr", ptr_unaligned(q_weight_dtype)),
-            ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
-            ("cosine_ptr", ptr_unaligned(a.cos.dtype())),
-            ("sine_ptr", ptr_unaligned(a.sin.dtype())),
+            ("k_weight_ptr", ptr_unaligned(k_weight_dtype)),
             ("tokens", I64_ARG),
             ("q_token_stride", I64_ARG),
             ("k_token_stride", I64_ARG),
             ("epsilon", F32_ARG),
-        ];
-        if narrowed {
-            constants.push(("rotated", U32_ARG));
-        }
-        constants.extend([
             ("Q_HEADS", Value::from(q_heads)),
             ("K_HEADS", Value::from(k_heads)),
             ("DIM", Value::from(head_dim)),
-            ("ROTATED", Value::from(rotated)),
-            ("PAIRS", Value::from((rotated / 2).next_power_of_two())),
             ("ROWS", Value::from(QK_NORM_ROWS)),
-            ("INTERLEAVED", Value::Bool(a.interleaved)),
-            ("AFFINE", Value::Bool(true)),
-            ("CENTRED", Value::Bool(a.centred)),
-            ("PDL", Value::Bool(true)),
+            ("CENTRED", Value::Bool(centred)),
+            ("PDL", Value::Bool(pdl)),
             ("num_warps", Value::Integer(4)),
-        ]);
-        let source = if narrowed {
-            QK_NORM_ROPE_NARROWED_SOURCE
-        } else {
-            QK_NORM_ROPE_SOURCE
-        };
-        let program = compute::module(source, &constants)?;
-        let mut arguments = vec![
-            match a.query {
-                Some(query) => Arg::Write(query),
-                None => Arg::from(0),
-            },
-            Arg::Write(a.key),
+        ];
+        let program = compute::module(QK_NORM_SOURCE, &constants)?;
+        return compute::launch(
+            &program,
+            Grid::linear(programs),
+            &mut [
+                match query {
+                    Some(q) => Arg::Write(q),
+                    None => Arg::from(0),
+                },
+                Arg::Write(key),
+                if has_query {
+                    Arg::Read(q_weight)
+                } else {
+                    Arg::from(0)
+                },
+                Arg::Read(k_weight),
+                Arg::from(tokens),
+                Arg::from(q_token_stride),
+                Arg::from(k_token_stride),
+                Arg::from(eps),
+            ],
+        );
+    }
+
+    let pairs = cos.width();
+    let rotated = 2 * pairs;
+    if rotated == 0 || rotated > head_dim {
+        return Err(Error::new(format!(
+            "{operator}: rotated width {rotated} does not fit head_dim {head_dim}"
+        )));
+    }
+    let narrowed = rotated != head_dim;
+
+    let mut constants: Vec<Constant> = vec![
+        ("query_ptr", ptr_unaligned(q_dtype)),
+        ("key_ptr", ptr_unaligned(k_dtype)),
+        ("q_weight_ptr", ptr_unaligned(q_weight_dtype)),
+        ("k_weight_ptr", ptr_unaligned(k_weight_dtype)),
+        ("cosine_ptr", ptr_unaligned(cos.dtype())),
+        ("sine_ptr", ptr_unaligned(sin.dtype())),
+        ("tokens", I64_ARG),
+        ("q_token_stride", I64_ARG),
+        ("k_token_stride", I64_ARG),
+        ("epsilon", F32_ARG),
+    ];
+    if narrowed {
+        constants.push(("rotated", U32_ARG));
+    }
+    constants.extend([
+        ("Q_HEADS", Value::from(q_heads)),
+        ("K_HEADS", Value::from(k_heads)),
+        ("DIM", Value::from(head_dim)),
+        ("ROTATED", Value::from(rotated)),
+        ("PAIRS", Value::from((rotated / 2).next_power_of_two())),
+        ("ROWS", Value::from(QK_NORM_ROWS)),
+        ("INTERLEAVED", Value::Bool(interleaved)),
+        ("AFFINE", Value::Bool(affine)),
+        ("CENTRED", Value::Bool(centred)),
+        ("PDL", Value::Bool(pdl)),
+        ("num_warps", Value::Integer(4)),
+    ]);
+    let source = if narrowed {
+        QK_NORM_ROPE_NARROWED_SOURCE
+    } else {
+        QK_NORM_ROPE_SOURCE
+    };
+    let program = compute::module(source, &constants)?;
+    let (qw_arg, kw_arg) = match weights {
+        Some((qw, kw)) => (
             if has_query {
-                Arg::Read(a.query_weight)
+                Arg::Read(qw)
             } else {
                 Arg::from(0)
             },
-            Arg::Read(a.key_weight),
-            Arg::Read(a.cos),
-            Arg::Read(a.sin),
-            Arg::from(tokens),
-            Arg::from(q_token_stride),
-            Arg::from(k_token_stride),
-            Arg::from(a.eps),
-        ];
-        if narrowed {
-            arguments.push(Arg::from(rotated));
-        }
-        compute::launch(&program, Grid::linear(programs), &mut arguments)
+            Arg::Read(kw),
+        ),
+        None => (Arg::from(0), Arg::from(0)),
+    };
+    let mut arguments = vec![
+        match query {
+            Some(q) => Arg::Write(q),
+            None => Arg::from(0),
+        },
+        Arg::Write(key),
+        qw_arg,
+        kw_arg,
+        Arg::Read(cos),
+        Arg::Read(sin),
+        Arg::from(tokens),
+        Arg::from(q_token_stride),
+        Arg::from(k_token_stride),
+        Arg::from(eps),
+    ];
+    if narrowed {
+        arguments.push(Arg::from(rotated));
+    }
+    compute::launch(&program, Grid::linear(programs), &mut arguments)
+}
+
+struct BuiltinQkNormRope;
+impl Kernel<QkNormRope> for BuiltinQkNormRope {
+    fn launch(&self, a: QkNormRopeArgs<'_>) -> Result<()> {
+        launch_qk_norm_rope(
+            "qk_norm_rope",
+            (a.query, a.key),
+            Some((a.query_weight, a.key_weight)),
+            (a.cos, a.sin),
+            a.eps,
+            (a.centred, a.interleaved, true),
+        )
     }
 }
 
@@ -2263,11 +2337,7 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         let pairs_input = a.local_logits.dtype() == DType::I32;
         // The buffer is reserved whenever the device could launch the kernel, whatever the
         // call's rows and logits, so every forward of the model reserves alike.
-        let buffer = if multicast_capable()? {
-            ALL_REDUCE_ARGMAX_BUFFER.reserve(axis)?
-        } else {
-            None
-        };
+        let buffer = ALL_REDUCE_ARGMAX_BUFFER.reserve_if_multicast(axis)?;
         let fits = dtype_code.is_some()
             && rows <= MAX_MULTICAST_ROWS
             && (!pairs_input || a.local_logits.width() == 2);
@@ -2364,8 +2434,8 @@ impl Kernel<LmHeadArgmax> for BuiltinLmHeadArgmax {
 
         // Reserve `ALL_REDUCE_ARGMAX_BUFFER` unconditionally on multicast-capable multi-rank
         // devices so every forward of the model reserves identically across batch sizes.
-        let buffer = if a.ranks > 1 && multicast_capable()? {
-            ALL_REDUCE_ARGMAX_BUFFER.reserve(axis)?
+        let buffer = if a.ranks > 1 {
+            ALL_REDUCE_ARGMAX_BUFFER.reserve_if_multicast(axis)?
         } else {
             None
         };
@@ -2380,8 +2450,8 @@ impl Kernel<LmHeadArgmax> for BuiltinLmHeadArgmax {
             && a.valid_cols > 0
             && a.weight.width() == hidden_size
             && a.weight.len() >= a.valid_cols
-            && is_row_major_contiguous(&hidden_shape, &a.hidden.strides())
-            && is_row_major_contiguous(&weight_shape, &a.weight.strides());
+            && row_major(&hidden_shape, &a.hidden.strides())
+            && row_major(&weight_shape, &a.weight.strides());
 
         if fits && a.ranks == 1 {
             let program = compute::module(LM_HEAD_ARGMAX_SOURCE, &[])?;

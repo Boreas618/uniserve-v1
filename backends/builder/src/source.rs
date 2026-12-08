@@ -24,7 +24,7 @@ pub struct File<S = &'static str> {
 
 impl<S: Clone + Into<Cow<'static, str>>> File<S> {
     /// Clones this file into an owned representation backed by `Cow<'static, str>`.
-    pub fn to_owned_file(&self) -> File<Cow<'static, str>> {
+    pub(crate) fn to_owned_file(&self) -> File<Cow<'static, str>> {
         File {
             path: self.path.clone().into(),
             text: self.text.clone().into(),

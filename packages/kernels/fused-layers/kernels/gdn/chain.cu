@@ -6,8 +6,8 @@
 // its call structure is `gdn_layer.h`'s, the packed weights `weights.cuh`'s.
 #include "common.cuh"
 #include "gdn_layer.h"
+#include <hlse_device.h>
 #include "hlse_plan.h"
-#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -958,12 +958,6 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up_fused(const __grid_constan
 
 __device__ __forceinline__ float softplusf_(float x) { return x > 20.f ? x : log1pf(__expf(x)); }
 
-__device__ __forceinline__ float warp_sum(float x) {
-#pragma unroll
-  for (int o = 16; o; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
-  return x;
-}
-
 // =============================================================================================
 // Conv + gated delta rule + gated RMS norm in one kernel, a (request, value head) unit per CTA pass.
 // A request advances by `span` positions (1 in a decode, up to 4 in a verification); the closed form
@@ -1362,7 +1356,7 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
     }
     // the warp's sums of squares of the outputs per token
 #pragma unroll
-    for (int t = 0; t < 4; t++) { const float sq = warp_sum(c4 < 2 ? o4[t] * o4[t] : 0.f); if (lane == 0) part[warp * 4 + t] = sq; }
+    for (int t = 0; t < 4; t++) { const float sq = hlse::warp_reduce_sum(c4 < 2 ? o4[t] * o4[t] : 0.f); if (lane == 0) part[warp * 4 + t] = sq; }
     __syncthreads();
     if (k == 0) probe(p.tr, 3);
     // Gated RMS norm into the out-projection's operand: pack 8 consecutive channels via warp shuffles
@@ -1443,8 +1437,10 @@ __global__ void __maxnreg__(96) k_snap(const __grid_constant__ SnapP p) {
   trace_start(p.tr);
   // In the chain the next stage stages its weights beside this kernel; what this kernel reads is complete once its
   // predecessor is (a no-op when it is launched without programmatic dependence).
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  asm volatile("griddepcontrol.wait;" ::: "memory");
+  pdl_launch();
+  asm volatile("" ::: "memory");
+  hlse::pdl_wait();
+  asm volatile("" ::: "memory");
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, span = p.span;
   trace_wait(p.tr);
   // the windows: an item is 4 channels of a request
@@ -1962,7 +1958,7 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
           UNPACK8(w[i], wf);
 #pragma unroll
           for (int j = 0; j < 8; j++) sacc += h[j] * wf[j];
-          sacc = warp_sum(sacc);
+          sacc = hlse::warp_reduce_sum(sacc);
           if (lane == 0 && r + i < sr1) p.accx[(size_t)tt * p.acc_stride + r + i] = sacc * gs;
         }
       }
@@ -2735,13 +2731,12 @@ cudaError_t set_attributes() {
 // it sets and reads none. The record is atomic per device: plan entries for different devices run on different
 // threads at once.
 cudaError_t attributes_on_device() {
-  static std::atomic<bool> set[64]{};
+  static hlse::OncePerDevice done;
   int device = 0;
   if (cudaError_t e = cudaGetDevice(&device)) return e;
-  if (device < 0 || device >= 64) return cudaErrorInvalidDevice;
-  if (set[device].load(std::memory_order_acquire)) return cudaSuccess;
+  if (done.is_set(device)) return cudaSuccess;
   if (cudaError_t e = set_attributes()) return e;
-  set[device].store(true, std::memory_order_release);
+  done.mark_set(device);
   return cudaSuccess;
 }
 
@@ -3121,11 +3116,28 @@ int32_t run(hlse_gdn_layer_call* call, cudaStream_t stream) {
   if (call->span < 1 || call->span > SPAN_MAX || call->requests * call->span != call->tokens)
     return refuse(call, "the layer chain takes requests of 1 to 4 positions each, every request the same");
   if (call->ranks != RANKS || call->rank < 0 || call->rank >= RANKS) return refuse(call, "the axis's ranks are not the rank shape the module is built for");
-  if (call->weight_bytes != (int64_t)kW.total) return refuse(call, "the packed weights are not the layout this module reads");
-  if (call->part != 2 && call->scratch_bytes < (int64_t)kL.total) return refuse(call, "the scratch is smaller than the layer chain lays out");
-  if (call->part != 3 && call->snap_scratch_bytes < (int64_t)kS.total) return refuse(call, "the snap scratch is smaller than the layer chain lays out");
-  if (call->part != 2 && call->region_bytes < AR_BYTES) return refuse(call, "the symmetric buffer is smaller than the layer's two all-reduces take");
   if (call->multiprocessors < 1 || call->part < 0 || call->part > 3) return refuse(call, "a call of no multiprocessors or no part");
+  if (call->part != 2) {
+    if (call->weights == nullptr || call->weight_bytes != (int64_t)kW.total)
+      return refuse(call, "the packed weights are not the layout this module reads");
+    if (call->scratch == nullptr || call->scratch_bytes < (int64_t)kL.total)
+      return refuse(call, "the scratch is smaller than the layer chain lays out");
+    if (call->unicast == nullptr || call->multicast == nullptr || call->region_bytes < AR_BYTES)
+      return refuse(call, "the symmetric buffer is smaller than the layer's two all-reduces take");
+  }
+  if (call->part != 3) {
+    if (call->snap_scratch == nullptr || call->snap_scratch_bytes < (int64_t)kS.total)
+      return refuse(call, "the snap scratch is smaller than the layer chain lays out");
+    if (call->window == nullptr || call->matrices == nullptr)
+      return refuse(call, "the recurrent state arenas are null");
+  }
+  if ((call->part == 0 || call->part == 1)
+      && (call->streams == nullptr || call->output == nullptr || call->logits == nullptr
+          || call->streams_out == nullptr))
+    return refuse(call, "the head inputs or streams_out are null");
+  if ((call->part == 0 || call->part == 3)
+      && (call->output_out == nullptr || call->logits_out == nullptr))
+    return refuse(call, "the tail outputs are null");
   if (cudaError_t e = attributes_on_device()) return refuse(call, cudaGetErrorString(e));
 
   Runner r{};

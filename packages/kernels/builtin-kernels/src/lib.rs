@@ -4,6 +4,7 @@
 mod attention;
 mod core;
 mod functional;
+mod gemm;
 mod indexed;
 mod load;
 mod media;

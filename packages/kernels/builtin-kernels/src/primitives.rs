@@ -204,14 +204,7 @@ impl View {
     /// Whether the view's elements follow each other in row-major order; an axis of one element
     /// may carry any stride.
     fn contiguous(&self) -> bool {
-        let mut expected = 1;
-        for (&extent, &stride) in self.dims.iter().zip(&self.strides).rev() {
-            if extent != 1 && stride != expected {
-                return false;
-            }
-            expected *= extent;
-        }
-        true
+        crate::triton::row_major(&self.dims, &self.strides)
     }
 
     /// Whether the view is a row-major window: each axis steps past everything the axes inside it
@@ -995,69 +988,71 @@ impl Kernel<Index> for IndexTriton {
             if count == 0 || destination.numel() == 0 {
                 return Ok(());
             }
-            if axis == 0
-                && absent_fits
-                && destination.dims.len() == 1
-                && (src_rows <= 1 || source.strides[0] == 1)
-                && (count <= 1 || indices.strides[0] == 1)
-                && let Some(kernel) = crate::core::elem_gather_kernel(indices_dtype, dtype.size())
-            {
-                let program = compute::module(
-                    crate::core::ROW_GATHER_CUDA_SOURCE,
-                    &[("KERNEL", Value::Text(kernel))],
-                )?;
-                return compute::launch(
-                    &program,
-                    Grid::linear(count.div_ceil(256)),
-                    &mut [
-                        Arg::Read(args.indices),
-                        Arg::Read(args.source),
-                        Arg::Write(args.destination),
-                        Arg::from(count),
-                        Arg::from(src_rows),
-                    ],
-                );
-            }
-            if absent_fits
-                && axis + 1 < destination.dims.len()
-                && (count <= 1 || indices.strides[axis] == 1)
-                && indices
-                    .strides
-                    .iter()
-                    .enumerate()
-                    .all(|(dim, &stride)| dim == axis || stride == 0)
-                && crate::core::is_row_major_contiguous(&source.dims, &source.strides)
-                && let Some(kernel) = crate::core::batched_row_gather_kernel(indices_dtype)
-            {
-                let outer: usize = destination.dims[..axis].iter().product();
-                let row_elems: usize = destination.dims[axis + 1..].iter().product();
-                let row_bytes = row_elems.saturating_mul(dtype.size());
-                if row_bytes > 0 && row_bytes.is_multiple_of(16) {
-                    let total_pairs = outer.saturating_mul(count);
-                    let max_tiles = (row_bytes / 4096).max(1);
-                    let tiles_per_row = if total_pairs >= 296 {
-                        1
-                    } else {
-                        296usize.div_ceil(total_pairs).min(max_tiles).max(1)
-                    };
+            if absent_fits && crate::triton::capability_at_least(9, 0)? {
+                if axis == 0
+                    && destination.dims.len() == 1
+                    && (src_rows <= 1 || source.strides[0] == 1)
+                    && (count <= 1 || indices.strides[0] == 1)
+                    && let Some(kernel) =
+                        crate::core::elem_gather_kernel(indices_dtype, dtype.size())
+                {
                     let program = compute::module(
                         crate::core::ROW_GATHER_CUDA_SOURCE,
                         &[("KERNEL", Value::Text(kernel))],
                     )?;
                     return compute::launch(
                         &program,
-                        Grid::linear(total_pairs * tiles_per_row),
+                        Grid::linear(count.div_ceil(256)),
                         &mut [
                             Arg::Read(args.indices),
                             Arg::Read(args.source),
                             Arg::Write(args.destination),
-                            Arg::from(outer),
                             Arg::from(count),
                             Arg::from(src_rows),
-                            Arg::from(row_bytes),
-                            Arg::from(tiles_per_row),
                         ],
                     );
+                }
+                if axis + 1 < destination.dims.len()
+                    && (count <= 1 || indices.strides[axis] == 1)
+                    && indices
+                        .strides
+                        .iter()
+                        .enumerate()
+                        .all(|(dim, &stride)| dim == axis || stride == 0)
+                    && crate::triton::row_major(&source.dims, &source.strides)
+                    && let Some(kernel) = crate::core::batched_row_gather_kernel(indices_dtype)
+                {
+                    let outer: usize = destination.dims[..axis].iter().product();
+                    let row_elems: usize = destination.dims[axis + 1..].iter().product();
+                    let row_bytes = row_elems.saturating_mul(dtype.size());
+                    if row_bytes > 0 && row_bytes.is_multiple_of(16) {
+                        let total_pairs = outer.saturating_mul(count);
+                        let max_tiles = (row_bytes / 4096).max(1);
+                        let target_ctas = crate::triton::multiprocessors()? * 2;
+                        let tiles_per_row = if total_pairs >= target_ctas {
+                            1
+                        } else {
+                            target_ctas.div_ceil(total_pairs).min(max_tiles).max(1)
+                        };
+                        let program = compute::module(
+                            crate::core::ROW_GATHER_CUDA_SOURCE,
+                            &[("KERNEL", Value::Text(kernel))],
+                        )?;
+                        return compute::launch(
+                            &program,
+                            Grid::linear(total_pairs * tiles_per_row),
+                            &mut [
+                                Arg::Read(args.indices),
+                                Arg::Read(args.source),
+                                Arg::Write(args.destination),
+                                Arg::from(outer),
+                                Arg::from(count),
+                                Arg::from(src_rows),
+                                Arg::from(row_bytes),
+                                Arg::from(tiles_per_row),
+                            ],
+                        );
+                    }
                 }
             }
         }

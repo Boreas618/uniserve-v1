@@ -20,15 +20,12 @@
 
 #include <cstdint>
 
+#include "hlse_device_ops.cuh"
+
 namespace {
 
-__device__ __forceinline__ float silu_f32(float x) {
-  return x / (1.0f + __expf(-x));
-}
-
-__device__ __forceinline__ float sigmoid_f32(float x) {
-  return 1.0f / (1.0f + __expf(-x));
-}
+using hlse::sigmoid_f32;
+using hlse::silu_f32;
 
 __device__ __forceinline__ uint4 silu_mul_u4(uint4 gv, uint4 uv) {
   const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);

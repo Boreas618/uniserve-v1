@@ -33,9 +33,8 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
-use sha2::Digest as _;
 
-use crate::key::hex;
+use crate::key::{hex, parse_digest, sha256};
 use crate::seal;
 
 /// The directory of the sources' directory that holds every object.
@@ -77,11 +76,6 @@ impl Store {
     /// one that does not verify. The caller holds the tree ([`seal::hold_tree`]).
     fn tree(&self, digest: &str) -> anyhow::Result<Option<Tree>> {
         let path = self.tree_path(digest);
-        // A copy of an earlier form of the store, a sealed directory, is no tree: a writer
-        // replaces it.
-        if path.is_dir() {
-            return Ok(None);
-        }
         let bytes = match seal::read_file(&path, &seal::source_copy(digest)) {
             Ok(bytes) => bytes,
             Err(seal::Refused::Io { source, .. }) if source.kind() != ErrorKind::NotFound => {
@@ -93,7 +87,7 @@ impl Store {
             .with_context(|| format!("{} is no tree", path.display()))?;
         named
             .into_iter()
-            .map(|(file, digest)| Ok((file, parse(&digest)?)))
+            .map(|(file, digest)| Ok((file, parse_digest(&digest).map_err(anyhow::Error::msg)?)))
             .collect::<anyhow::Result<Tree>>()
             .map(Some)
     }
@@ -121,14 +115,15 @@ impl Store {
         let directory = self.sources.join(OBJECTS);
         std::fs::create_dir_all(&directory)
             .with_context(|| format!("creating {}", directory.display()))?;
-        let staged = directory.join(format!(".{}.{}", hex(digest), writer()));
+        let staged = directory.join(format!(".{}.{}", hex(digest), seal::unique_tag()));
         let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o444)
             .open(&staged)
-            .and_then(|mut file| file.write_all(bytes))
-            .and_then(|()| std::fs::rename(&staged, &path));
+            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+            .and_then(|()| std::fs::rename(&staged, &path))
+            .and_then(|()| seal::sync_dir(&directory));
         if let Err(error) = written {
             let _ = std::fs::remove_file(&staged);
             return Err(error).with_context(|| format!("writing {}", path.display()));
@@ -196,21 +191,13 @@ impl Store {
     /// file alone. A workspace's manifest, whose copy states its workspace otherwise
     /// ([`super::Content::Workspace`]), is read and kept as the copy states it.
     fn keep(&self, digest: &str, files: BTreeMap<PathBuf, super::Content>) -> anyhow::Result<()> {
-        let entries: Vec<(String, std::sync::Mutex<Option<super::Content>>)> = files
+        let entries: Vec<(String, super::Content)> = files
             .into_iter()
-            .map(|(path, content)| {
-                (
-                    path.to_string_lossy().into_owned(),
-                    std::sync::Mutex::new(Some(content)),
-                )
-            })
+            .map(|(path, content)| (path.to_string_lossy().into_owned(), content))
             .collect();
         let objects = service::fork_join(&entries, |(path, content)| {
             relative(path)?;
-            let content = service::lock(content)
-                .take()
-                .context("a file of the source is kept once")?;
-            let object = match &content {
+            let object = match content {
                 super::Content::File { digest, .. } => *digest,
                 super::Content::Workspace { .. } => {
                     let bytes = content.bytes()?;
@@ -240,10 +227,6 @@ impl Store {
         let path = self.tree_path(digest);
         let _held = seal::hold_tree(&path, true)
             .with_context(|| format!("holding the tree of {digest}"))?;
-        // A copy of an earlier form of the store, a sealed directory, gives way to the tree.
-        if path.is_dir() {
-            seal::remove_tree(&path).with_context(|| format!("removing {}", path.display()))?;
-        }
         let held = self.tree(digest)?;
         let mut tree = held.clone().unwrap_or_default();
         for (file, object) in objects {
@@ -362,14 +345,22 @@ fn placement<'tree>(
 /// The cache directory is not stated, `directory` is not an absolute path, or the tree cannot be
 /// read.
 pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
+    let store = Store::host()?;
     let key = (digest.to_owned(), directory.to_owned());
     let verified = VERIFIED.get_or_init(Default::default);
     if service::lock(verified).contains(&key) {
-        return Ok(true);
+        if store.tree_path(digest).is_file() {
+            return Ok(true);
+        }
+        service::lock(verified).remove(&key);
     }
-    let holds = Store::host()?.held(digest, directory)?;
+    let holds = store.held(digest, directory)?;
     if holds {
-        service::lock(verified).insert(key);
+        let mut guard = service::lock(verified);
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert(key);
     }
     Ok(holds)
 }
@@ -438,30 +429,6 @@ pub fn tree(digest: &str) -> anyhow::Result<Option<Tree>> {
 /// The object cannot be read, or holds other bytes than its name states.
 pub fn object(digest: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
     Store::host()?.object(digest)
-}
-
-/// The SHA-256 of `bytes`.
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    sha2::Sha256::digest(bytes).into()
-}
-
-/// The digest 64 lowercase hexadecimal digits state.
-fn parse(text: &str) -> anyhow::Result<[u8; 32]> {
-    ensure!(text.len() == 64, "{text:?} is no digest");
-    let mut digest = [0_u8; 32];
-    for (byte, pair) in digest.iter_mut().zip(text.as_bytes().chunks(2)) {
-        let pair = std::str::from_utf8(pair).context("a digest is hexadecimal")?;
-        *byte = u8::from_str_radix(pair, 16).context("a digest is hexadecimal")?;
-    }
-    Ok(digest)
-}
-
-/// A name of this write among every write of the host's processes: the process's identifier and
-/// the write's number in the process, so two threads writing one object at once stage apart.
-fn writer() -> String {
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{}.{write}", std::process::id())
 }
 
 /// `path`, an absolute path, as a path relative to the root: where a copy places the file.

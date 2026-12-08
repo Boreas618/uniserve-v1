@@ -17,7 +17,7 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
 use layers::ops::{Patchify, PatchifyArgs, ResizeBicubic, ResizeBicubicArgs, TensorExt};
 
-use crate::triton::{I32_PTR_UNALIGNED, I64_ARG, ptr_name};
+use crate::triton::{F32_PTR_UNALIGNED, I32_PTR_UNALIGNED, I64_ARG, ptr_unaligned};
 
 const RESIZE_BICUBIC: Source = Source::Triton {
     files: &[kernel_file!(
@@ -48,16 +48,6 @@ const A: f64 = -0.5;
 
 /// The largest fixed-point precision the reference considers.
 const MAX_PRECISION: u32 = 22;
-
-const U8_PTR: Value = Value::Type {
-    name: "*u8",
-    aligned: false,
-};
-
-const F32_PTR: Value = Value::Type {
-    name: "*fp32",
-    aligned: false,
-};
 
 /// One axis' filter: the source window of each output position and its fixed-point weights.
 struct Filter {
@@ -181,11 +171,11 @@ fn pass(source: &Tensor, filter: &Filter, horizontal: bool, out: &mut Tensor) ->
     let module = compute::module(
         RESIZE_BICUBIC,
         &[
-            ("source", U8_PTR),
+            ("source", ptr_unaligned(DType::U8)),
             ("starts", I32_PTR_UNALIGNED),
             ("counts", I32_PTR_UNALIGNED),
             ("weights", I32_PTR_UNALIGNED),
-            ("out", U8_PTR),
+            ("out", ptr_unaligned(DType::U8)),
             ("channels", I64_ARG),
             ("rows", I64_ARG),
             ("columns", I64_ARG),
@@ -314,16 +304,10 @@ impl Kernel<Patchify> for PatchifyTriton {
         let module = compute::module(
             PATCHIFY,
             &[
-                ("source", U8_PTR),
-                ("mean", F32_PTR),
-                ("std", F32_PTR),
-                (
-                    "out",
-                    Value::Type {
-                        name: ptr_name(dtype),
-                        aligned: false,
-                    },
-                ),
+                ("source", ptr_unaligned(DType::U8)),
+                ("mean", F32_PTR_UNALIGNED),
+                ("std", F32_PTR_UNALIGNED),
+                ("out", ptr_unaligned(dtype)),
                 ("rows", I64_ARG),
                 ("columns", I64_ARG),
                 ("patch", I64_ARG),

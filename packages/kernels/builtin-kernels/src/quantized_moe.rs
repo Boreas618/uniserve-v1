@@ -32,19 +32,20 @@ use layers::ops::{
     Nvfp4FusedMoeArgs, TopkSigmoidArgs, activation,
 };
 
-use crate::core::ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER;
+use crate::core::reserve_ar_grn_bt_buffer;
+use crate::gemm::{CUBLAS_WORKSPACE, start_act_linear_relu2};
 
 use crate::moe::{
-    GEMM_WORKSPACE, SHARED_EXPERT, SigmoidRouter, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster,
-    combine, max_tiles, sort, token_tile,
+    GEMM_WORKSPACE, SigmoidRouter, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster, combine,
+    routed_gemm_constants, routed_gemm_tactic, sort, token_tile,
 };
 use crate::quantized::{
     DEQUANT_BLOCK_N, Packing, dequant_tile, encode_nvfp4, matrix, pointer, require_dense,
     require_half, require_scale, require_unbound,
 };
 use crate::triton::{
-    CUBLAS_WORKSPACE, F32_ARG, F32_PTR_UNALIGNED, I32_ARG, activation_name, bound, extent, fill,
-    native_dtype_code, row_stride, start_act_linear_relu2,
+    F32_ARG, F32_PTR_UNALIGNED, I32_ARG, activation_name, bound, extent, fill, native_dtype_code,
+    row_stride,
 };
 
 const NVFP4_ALPHAS: Source = Source::Triton {
@@ -110,6 +111,22 @@ const COMBINE_NORMED: Source = Source::Triton {
     )],
     module: "combine_normed",
     kernel: "_combine_normed_kernel",
+};
+
+const COMBINE_NORMED_CUDA: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("build.py", "moe/combine_normed_build.py"),
+        hlse::kernel_file!("combine_normed_cuda.cu", "moe/combine_normed_cuda.cu"),
+    ],
+    module: "build",
+};
+
+const MXFP8_ROWS_CUDA: Source = Source::Cuda {
+    files: &[
+        hlse::kernel_file!("build.py", "moe/mxfp8_rows_build.py"),
+        hlse::kernel_file!("mxfp8_rows_cuda.cu", "moe/mxfp8_rows_cuda.cu"),
+    ],
+    module: "build",
 };
 
 /// The blocks of 32 elements one MXFP8 encoding program covers.
@@ -357,37 +374,20 @@ impl Kernel<Nvfp4FusedMoe> for Nvfp4Experts {
             ..
         } = routing.sort(tile)?;
 
-        let constants = |gated: bool| -> Vec<Constant> {
-            let mut constants: Vec<Constant> = vec![
-                ("hidden", Value::from(hidden)),
-                ("intermediate", Value::from(width)),
-                ("experts", Value::from(held)),
-                ("top", Value::from(top)),
-                ("tile", Value::from(vec![tile as i64, TILE_COLUMNS as i64])),
-                (
-                    "cluster",
-                    Value::from(vec![cluster_rows as i64, cluster_columns as i64]),
-                ),
-            ];
-            if gated {
-                constants.push(("activation", Value::Text(activation)));
-            }
-            constants
+        let constants = |gated: bool| {
+            routed_gemm_constants(
+                (hidden, width, held, top),
+                (tile, (cluster_rows, cluster_columns)),
+                gated.then_some(activation),
+            )
         };
         // The extents and the tactic both products' calls end with.
         let tactic = || {
-            [
-                Arg::from(tokens),
-                Arg::from(rows),
-                Arg::from(hidden),
-                Arg::from(width),
-                Arg::from(held),
-                Arg::from(top),
-                Arg::from(tile),
-                Arg::from(TILE_COLUMNS),
-                Arg::from(cluster_rows),
-                Arg::from(cluster_columns),
-            ]
+            routed_gemm_tactic(
+                (tokens, rows),
+                (hidden, width, held, top),
+                (tile, (cluster_rows, cluster_columns)),
+            )
         };
 
         // The gated rows, encoded by the first product's epilogue. Their block scales are in the
@@ -570,7 +570,6 @@ fn encode_and_sort_mxfp4(
 
 struct DirectPublish<'a> {
     axis: Axis,
-    mode: usize,
     shared_out: &'a Tensor,
 }
 
@@ -601,36 +600,19 @@ fn launch_mxfp4_gemms_and_combine(
         working,
         ..
     } = sorted;
-    let constants = |first: bool| -> Vec<Constant> {
-        let mut constants: Vec<Constant> = vec![
-            ("hidden", Value::from(hidden)),
-            ("intermediate", Value::from(stacks.width)),
-            ("experts", Value::from(stacks.held)),
-            ("top", Value::from(top)),
-            ("tile", Value::from(vec![tile as i64, TILE_COLUMNS as i64])),
-            (
-                "cluster",
-                Value::from(vec![cluster_rows as i64, cluster_columns as i64]),
-            ),
-        ];
-        if first {
-            constants.push(("activation", Value::Text(stacks.activation)));
-        }
-        constants
+    let constants = |first: bool| {
+        routed_gemm_constants(
+            (hidden, stacks.width, stacks.held, top),
+            (tile, (cluster_rows, cluster_columns)),
+            first.then_some(stacks.activation),
+        )
     };
     let tactic = || {
-        [
-            Arg::from(tokens),
-            Arg::from(rows),
-            Arg::from(hidden),
-            Arg::from(stacks.width),
-            Arg::from(stacks.held),
-            Arg::from(top),
-            Arg::from(tile),
-            Arg::from(TILE_COLUMNS),
-            Arg::from(cluster_rows),
-            Arg::from(cluster_columns),
-        ]
+        routed_gemm_tactic(
+            (tokens, rows),
+            (hidden, stacks.width, stacks.held, top),
+            (tile, (cluster_rows, cluster_columns)),
+        )
     };
 
     // The activated rows, MXFP8-encoded by the first product's epilogue, their block scales
@@ -878,6 +860,34 @@ impl Kernel<Mxfp4SparseExperts> for Mxfp4SparseExpertsKernel {
             && a.shared_down.strides().last() == Some(&1)
             && a.shared_out.strides().last() == Some(&1);
 
+        let route_and_encode = || -> Result<(Tensor, Tensor, Tensor, Sorted)> {
+            let mut ids = Tensor::temporary(&[tokens, a.top], DType::U32);
+            let mut weights = Tensor::temporary(&[tokens, a.top], DType::F32);
+            SigmoidRouter.launch(TopkSigmoidArgs {
+                scores: a.scores,
+                bias: a.bias,
+                top: a.top,
+                renormalize: a.renormalize,
+                scale: a.scale,
+                rounded: a.rounded,
+                slots: a.slots,
+                block: a.block,
+                ids: &mut ids,
+                weights: &mut weights,
+            })?;
+            let routing = Routing {
+                ids: &ids,
+                weights: &weights,
+                live: a.live,
+                experts: a.experts,
+                first: a.first,
+                held: stacks.held,
+            };
+            let (x_codes, x_scales, sorted) = encode_and_sort_mxfp4(&routing, tile, a.hidden)?;
+            drop(ids);
+            Ok((weights, x_codes, x_scales, sorted))
+        };
+
         let (weights, x_codes, x_scales, sorted) = if can_overlap_shared {
             let mut shared_activated = Tensor::temporary(&[tokens, shared_k], DType::Bf16);
             let mut shared_workspace = Tensor::temporary(&[CUBLAS_WORKSPACE], DType::U8);
@@ -891,63 +901,16 @@ impl Kernel<Mxfp4SparseExperts> for Mxfp4SparseExpertsKernel {
                 1.0,
             )?;
 
-            let mut ids = Tensor::temporary(&[tokens, a.top], DType::U32);
-            let mut weights = Tensor::temporary(&[tokens, a.top], DType::F32);
-            SigmoidRouter.launch(TopkSigmoidArgs {
-                scores: a.scores,
-                bias: a.bias,
-                top: a.top,
-                renormalize: a.renormalize,
-                scale: a.scale,
-                rounded: a.rounded,
-                slots: a.slots,
-                block: a.block,
-                ids: &mut ids,
-                weights: &mut weights,
-            })?;
-            let routing = Routing {
-                ids: &ids,
-                weights: &weights,
-                live: a.live,
-                experts: a.experts,
-                first: a.first,
-                held: stacks.held,
-            };
-            let (x_codes, x_scales, sorted) = encode_and_sort_mxfp4(&routing, tile, a.hidden)?;
-            drop(ids);
+            let routed = route_and_encode()?;
 
             // Join strictly before `mxfp4_up` so the branch-stream cuBLASLt matmul never overlaps
             // 2-CTA `tcgen05` cluster GEMMs, and release the shared scratch before MoE GEMM alloc.
             started.wait()?;
             drop((shared_activated, shared_workspace));
-            (weights, x_codes, x_scales, sorted)
+            routed
         } else {
             run_shared_sync(a.shared_out)?;
-            let mut ids = Tensor::temporary(&[tokens, a.top], DType::U32);
-            let mut weights = Tensor::temporary(&[tokens, a.top], DType::F32);
-            SigmoidRouter.launch(TopkSigmoidArgs {
-                scores: a.scores,
-                bias: a.bias,
-                top: a.top,
-                renormalize: a.renormalize,
-                scale: a.scale,
-                rounded: a.rounded,
-                slots: a.slots,
-                block: a.block,
-                ids: &mut ids,
-                weights: &mut weights,
-            })?;
-            let routing = Routing {
-                ids: &ids,
-                weights: &weights,
-                live: a.live,
-                experts: a.experts,
-                first: a.first,
-                held: stacks.held,
-            };
-            let (x_codes, x_scales, sorted) = encode_and_sort_mxfp4(&routing, tile, a.hidden)?;
-            drop(ids);
-            (weights, x_codes, x_scales, sorted)
+            route_and_encode()?
         };
 
         let publish = if a.publish_mode != 0 {
@@ -956,13 +919,12 @@ impl Kernel<Mxfp4SparseExperts> for Mxfp4SparseExpertsKernel {
             })?;
             if a.publish_mode != 2 {
                 return Err(Error::new(format!(
-                    "{NAME}: unsupported publish_mode {}",
+                    "{NAME}: unsupported publish_mode {} (only 0 or 2 is supported)",
                     a.publish_mode
                 )));
             }
             Some(DirectPublish {
                 axis,
-                mode: a.publish_mode,
                 shared_out: a.shared_out,
             })
         } else {
@@ -1038,22 +1000,10 @@ fn sort_and_mxfp8_bf16(
     let (tokens, top) = (routing.ids.len(), routing.ids.width());
     let columns = hidden.width();
     let stride = row_stride(hidden);
-    let tiles = max_tiles(tokens * top, routing.held, tile);
-    let rows = tiles * tile;
-
-    let mut sorted = Sorted {
-        rows,
-        tile_to_expert: Tensor::temporary(&[tiles], DType::U32),
-        tile_to_limit: Tensor::temporary(&[tiles], DType::U32),
-        expanded_to_permuted: Tensor::temporary(&[tokens, top], DType::U32),
-        permuted_to_expanded: Tensor::temporary(&[rows], DType::U32),
-        permuted_to_token: Tensor::temporary(&[rows], DType::U32),
-        padded: Tensor::temporary(&[1], DType::U32),
-        working: Tensor::temporary(&[1], DType::U32),
-    };
+    let mut sorted = Sorted::allocate(tokens, top, routing.held, tile);
     let shared = sort_mxfp8_shared_bytes(routing.held);
     let program = compute::module(
-        SHARED_EXPERT,
+        MXFP8_ROWS_CUDA,
         &[
             ("KERNEL", Value::Text("hlse_sort_mxfp8_bf16")),
             ("SHARED", Value::from(shared)),
@@ -1087,7 +1037,7 @@ fn sort_and_mxfp8_bf16(
     Ok(sorted)
 }
 
-/// The MXFP8 encoding of the BF16 rows `x` (`moe/shared_expert.cu` or `moe/mxfp8_rows.py`):
+/// The MXFP8 encoding of the BF16 rows `x` (`moe/mxfp8_rows_cuda.cu` or `moe/mxfp8_rows.py`):
 /// E4M3 `codes` and row-major UE8M0 `scales` of 32 elements.
 fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<()> {
     let (rows, columns) = (x.len(), x.width());
@@ -1098,9 +1048,10 @@ fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<(
         && x.strides().last() == Some(&1)
         && codes.strides() == [columns, 1]
         && scales.strides() == [columns / MX_BLOCK, 1]
+        && compute::properties()?.capability >= (10, 0)
     {
         let program = compute::module(
-            SHARED_EXPERT,
+            MXFP8_ROWS_CUDA,
             &[
                 ("KERNEL", Value::Text("hlse_mxfp8_rows_bf16")),
                 ("SHARED", Value::from(0)),
@@ -1147,10 +1098,10 @@ fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<(
     )
 }
 
-/// Direct-publish `combine_normed` (`moe/shared_expert.cu`): pushes `shared_out` right after
-/// `griddepcontrol.wait` and streams `fed` directly from registers into
-/// `AllReduceGatedResidualNorm`'s symmetric buffer (`mode == 1`: Path 1 Lamport `multimem.st`;
-/// `mode == 2`: Path 2 BT peer-unicast Stage-1 push with zero local HBM write on remote rows).
+/// Direct-publish `combine_normed` (`moe/combine_normed_cuda.cu`): pushes `shared_out` right
+/// after `griddepcontrol.wait` and streams `fed` directly from registers into
+/// `AllReduceGatedResidualNorm`'s BT peer-unicast Stage-1 symmetric buffer with zero local HBM
+/// write on remote rows.
 fn combine_normed_ar_grn(
     products: &Tensor,
     (expanded, weights, tile_to_expert): (&Tensor, &Tensor, &Tensor),
@@ -1180,61 +1131,47 @@ fn combine_normed_ar_grn(
         ));
     }
 
-    match pub_cfg.mode {
-        2 => {
-            let mut bt_buffer = ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER
-                .reserve_with(pub_cfg.axis, collective::Fill::Bits16(0x8000))?
-                .ok_or_else(|| {
-                    Error::new(
-                        "mxfp4_sparse_experts: publish_mode=2 requires ar_grn BT symmetric buffer",
-                    )
-                })?;
-            let region_bytes = bt_buffer.unicast.len();
-            let kernel = if hidden <= 2048 {
-                "hlse_combine_normed_bt_w8_bf16"
-            } else if hidden <= 4096 {
-                "hlse_combine_normed_bt_w16_bf16"
-            } else {
-                "hlse_combine_normed_bt_w16c2_bf16"
-            };
-            let program = compute::module(
-                SHARED_EXPERT,
-                &[("KERNEL", Value::Text(kernel)), ("SHARED", Value::from(0))],
-            )?;
-            collective::launch(
-                pub_cfg.axis,
-                &program,
-                Grid::linear(tokens),
-                &mut [
-                    Arg::Read(products),
-                    Arg::Read(expanded),
-                    Arg::Read(weights),
-                    Arg::Read(tile_to_expert),
-                    Arg::Read(norm),
-                    Arg::Read(pub_cfg.shared_out),
-                    Arg::Write(out),
-                    Arg::Write(&mut bt_buffer.peers),
-                    Arg::Read(&bt_buffer.local),
-                    Arg::from(region_bytes),
-                    Arg::from(tokens),
-                    Arg::from(hidden),
-                    Arg::from(top),
-                    Arg::from(tile),
-                    Arg::from(held),
-                    Arg::from(eps),
-                    Arg::from(bt_buffer.rank),
-                    Arg::from(bt_buffer.ranks),
-                ],
-            )
-        }
-        other => Err(Error::new(format!(
-            "mxfp4_sparse_experts: unsupported publish_mode {other}"
-        ))),
-    }
+    let mut bt_buffer = reserve_ar_grn_bt_buffer(pub_cfg.axis)?.ok_or_else(|| {
+        Error::new("mxfp4_sparse_experts: publish_mode=2 requires ar_grn BT symmetric buffer")
+    })?;
+    let region_bytes = bt_buffer.unicast.len();
+    let kernel = if hidden <= 2048 {
+        "hlse_combine_normed_bt_w8_bf16"
+    } else if hidden <= 4096 {
+        "hlse_combine_normed_bt_w16_bf16"
+    } else {
+        "hlse_combine_normed_bt_w16c2_bf16"
+    };
+    let program = compute::module(COMBINE_NORMED_CUDA, &[("KERNEL", Value::Text(kernel))])?;
+    collective::launch(
+        pub_cfg.axis,
+        &program,
+        Grid::linear(tokens),
+        &mut [
+            Arg::Read(products),
+            Arg::Read(expanded),
+            Arg::Read(weights),
+            Arg::Read(tile_to_expert),
+            Arg::Read(norm),
+            Arg::Read(pub_cfg.shared_out),
+            Arg::Write(out),
+            Arg::Write(&mut bt_buffer.peers),
+            Arg::Read(&bt_buffer.local),
+            Arg::from(region_bytes),
+            Arg::from(tokens),
+            Arg::from(hidden),
+            Arg::from(top),
+            Arg::from(tile),
+            Arg::from(held),
+            Arg::from(eps),
+            Arg::from(bt_buffer.rank),
+            Arg::from(bt_buffer.ranks),
+        ],
+    )
 }
 
 /// Each token's weighted sum of its held routes' `products`, each route normalized by its
-/// expert's row of `norm` first (`moe/shared_expert.cu` or `moe/combine_normed.py`):
+/// expert's row of `norm` first (`moe/combine_normed_cuda.cu` or `moe/combine_normed.py`):
 /// `expanded` maps a route to its permuted row, `tile_to_expert` a tile of `tile` permuted rows
 /// to its held expert.
 fn combine_normed(
@@ -1257,6 +1194,7 @@ fn combine_normed(
         && products.strides() == [hidden, 1]
         && out.strides() == [hidden, 1]
         && norm.strides() == [hidden, 1]
+        && compute::properties()?.capability >= (9, 0)
     {
         let kernel = if hidden <= 2048 {
             "hlse_combine_normed_w8_bf16"
@@ -1265,10 +1203,7 @@ fn combine_normed(
         } else {
             "hlse_combine_normed_w16c2_bf16"
         };
-        let program = compute::module(
-            SHARED_EXPERT,
-            &[("KERNEL", Value::Text(kernel)), ("SHARED", Value::from(0))],
-        )?;
+        let program = compute::module(COMBINE_NORMED_CUDA, &[("KERNEL", Value::Text(kernel))])?;
         return compute::launch(
             &program,
             Grid::linear(tokens),
