@@ -1939,15 +1939,40 @@ impl StorageClient {
     ///
     /// As [`Self::open`].
     pub(crate) fn open_hosts(&mut self, layout: &Open) -> anyhow::Result<()> {
+        let mut host_regions = Vec::new();
+        let mut host_indices: HashMap<u8, u8> = HashMap::new();
+        for (idx, region) in layout.regions.iter().enumerate() {
+            if region.tier == Medium::Host {
+                let new_idx =
+                    u8::try_from(host_regions.len()).context("host region count exceeds u8")?;
+                let old_idx = u8::try_from(idx).context("region count exceeds u8")?;
+                host_indices.insert(old_idx, new_idx);
+                host_regions.push(region.clone());
+            }
+        }
+        // Preserve the session's class table (remapping any pre-existing host-region index into
+        // `host_regions`) so later switch-time `AttachHost` RPCs on this peer host can bind
+        // temporary host regions to the exact classes required by `BufferPool::attach_host`.
+        let classes: Vec<_> = layout
+            .classes
+            .iter()
+            .map(|cls| {
+                let mut remapped = cls.clone();
+                remapped.host = cls
+                    .host
+                    .and_then(|(reg_idx, units)| host_indices.get(&reg_idx).map(|&i| (i, units)));
+                remapped
+            })
+            .collect();
+        let trajectory = if classes.is_empty() {
+            0
+        } else {
+            layout.trajectory
+        };
         let hosts = Open {
-            regions: layout
-                .regions
-                .iter()
-                .filter(|region| region.tier == Medium::Host)
-                .cloned()
-                .collect(),
-            classes: Vec::new(),
-            trajectory: 0,
+            regions: host_regions,
+            classes,
+            trajectory,
             groups: Vec::new(),
             schedulers: Vec::new(),
             ..layout.clone()

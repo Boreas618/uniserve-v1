@@ -1108,6 +1108,44 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
         "ep2 reservation must unblock promptly with Quota refusal once peer reports exhausted"
     );
 
+    // Multi-host switch-time `AttachHost` / `DetachHost`: attaching a temporary host region via
+    // `WeightBinding::attach_temporary_host_parts` must succeed on the peer's `open_hosts`
+    // session (preserving class bindings), allow a peer worker to open its `HostPart`, and detach
+    // cleanly without error.
+    let region_name = "host kv 0 peer-attach-test".to_owned();
+    let attachment = storage::runtime::HostAttachment {
+        region: storage::runtime::Region {
+            name: region_name.clone(),
+            tier: storage::runtime::Medium::Host,
+            space: region_name.clone(),
+            unit_bytes: 8192,
+            part_bytes: 4096,
+            reserved: 0,
+            units: 4,
+            limit: 16,
+            memory: String::new(),
+            segments: Vec::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GROUP, vec![(0, vec![(region_name.clone(), 0)])])],
+    };
+    let (head_region_num, head_units) = lock(&head_client)
+        .attach_host(attachment.clone())
+        .expect("head attach_host succeeds");
+    assert_eq!(head_units, 4);
+    let entries = vec![(0_u8, region_name.clone(), 4096_u64, head_region_num)];
+    binding
+        .attach_temporary_host_parts(&[attachment], &entries)
+        .expect("peer AttachHost over open_hosts session must succeed");
+    let (part_units, _fd) = ep1_worker
+        .host_part(region_name.clone(), 0, 4096, None)
+        .expect("peer worker can open HostPart of attached temporary host region");
+    assert_eq!(part_units, 16);
+    binding
+        .detach_temporary_host_parts(std::slice::from_ref(&region_name))
+        .expect("peer DetachHost must succeed");
+    let _ = lock(&head_client).detach_host(region_name);
+
     drop(peer_watch);
     remote.close();
     drop(remote);
