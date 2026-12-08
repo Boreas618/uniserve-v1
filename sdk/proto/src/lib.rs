@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, SANITIZER_HOLDS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, EPOCH_SLOTS);
 
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
@@ -292,6 +292,14 @@ pub const STEP_EVENTS: u32 = 42;
 /// back) releases the hold, and each engine starts its sandbox again. An engine whose link agreed
 /// on an earlier version is not asked, and its sandbox stays resident through the update.
 pub const SANITIZER_HOLDS: u32 = 43;
+
+/// The version of the engine interface in which each node's supervisor keeps one resident
+/// `hlse engine` host process per build and multiplexes same-build epochs inside it over a local
+/// Unix socketpair (`HOST_CONTROL_OPTION`, `process::ToHost`, `process::FromHost`), passing
+/// `EngineArgs` sealed memfds and optional reserved world listeners by `SCM_RIGHTS`. Cross-build
+/// upgrades and earlier engine builds that do not speak this version continue to start in
+/// separate OS processes.
+pub const EPOCH_SLOTS: u32 = 44;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
@@ -522,6 +530,8 @@ envelopes!(
     process::Downstream,
     process::ToMember,
     process::FromMember,
+    process::ToHost,
+    process::FromHost,
     request::wire::ToEngine,
     request::wire::FromEngine,
     request::wire::Artifact,
@@ -559,6 +569,11 @@ pub const LIFELINE_OPTION: &str = "--lifeline";
 /// inherited from the daemon that starts the process, of a sealed anonymous file that holds the
 /// process's [`config::EngineArgs`] (JSON). The process reads it whole as it starts.
 pub const LAUNCH_OPTION: &str = "--launch";
+
+/// The command-line option that names a resident engine host's local Unix socketpair with its
+/// supervising daemon (`process::ToHost` / `process::FromHost`), used to multiplex same-build
+/// `EpochSlot`s inside one `hlse engine` OS process via `SpawnEpoch` and `StopEpoch`.
+pub const HOST_CONTROL_OPTION: &str = "--host-control";
 
 /// The worker group of the Storage Server scope under which an engine's shadow sandbox publishes
 /// its baseline on a host, for the epoch that succeeds the engine's: the scope's rank is the
