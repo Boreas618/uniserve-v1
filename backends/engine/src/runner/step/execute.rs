@@ -39,7 +39,7 @@ impl ModelRunner {
         let readback = self.readback.as_ref().ok_or(Error::State(
             "the runner's graphs hold no device to read a step from",
         ))?;
-        land(&mut lock(readback), batch, flight)
+        land(readback, batch, flight)
     }
 
     /// Whether the step of `batch` may land after the runner launched the next one
@@ -52,7 +52,7 @@ impl ModelRunner {
         batch.media.is_empty()
             && self.readback.is_some()
             && self.union.is_none()
-            && (self.content.is_none() || batch.columns.vision.is_empty())
+            && (self.active.content.is_none() || batch.columns.vision.is_empty())
             && !batch.shape.is_expert_join()
             && !(batch.requests.is_empty() && batch.columns.calls() == 0)
     }
@@ -126,11 +126,12 @@ impl ModelRunner {
         // The slot state's writes, ahead of the replay that reads them, from a staging turn no
         // copy in flight reads (`Slots::begin`): a step launched while earlier ones replay does
         // not wait for them.
-        self.slots.begin()?;
-        self.slots
+        self.active.slots.begin()?;
+        self.active
+            .slots
             .start(&batch.columns, &batch.new_slots, base.is_decode())?;
         if !masks.is_empty() {
-            self.slots.ban(&masks)?;
+            self.active.slots.ban(&masks)?;
         }
 
         // A refused call's slot is restored from no checkpoint: its rows read no live block.
@@ -147,13 +148,13 @@ impl ModelRunner {
         let bucket = match self.union.as_mut() {
             Some(member) => {
                 let tokens = batch.columns.tokens() as u32;
-                let asked = plan::asked_parts(&self.buckets, &base);
+                let asked = plan::asked_parts(&self.active.buckets, &base);
                 let agreed = member.enter(tokens, asked, batch)?;
-                self.graphs.set_align_step(agreed.round);
+                self.active.graphs.set_align_step(agreed.round);
                 union_agreed = true;
 
                 let prepared = (|| -> Result<Bucket> {
-                    let bucket = at_capacity(&self.graphs, &base, agreed)?;
+                    let bucket = at_capacity(&self.active.graphs, &base, agreed)?;
                     if let Some(stream) = &self.stream {
                         member.write(agreed.capacity, stream)?;
                     }
@@ -162,7 +163,7 @@ impl ModelRunner {
                 match prepared {
                     Ok(bucket) => bucket,
                     Err(error) => {
-                        self.graphs.abort_pending_launch(None);
+                        self.active.graphs.abort_pending_launch(None);
                         return Err(error);
                     }
                 }
@@ -171,7 +172,7 @@ impl ModelRunner {
         };
         if !direct && let Err(error) = self.write_inputs(&bucket) {
             if union_agreed {
-                self.graphs.abort_pending_launch(None);
+                self.active.graphs.abort_pending_launch(None);
             }
             return Err(error);
         }
@@ -179,7 +180,7 @@ impl ModelRunner {
 
         let (Some(readback), Some(stream)) = (self.readback.as_ref(), self.stream.as_ref()) else {
             if union_agreed {
-                self.graphs.abort_pending_launch(None);
+                self.active.graphs.abort_pending_launch(None);
             }
             return Err(Error::State(
                 "the runner's graphs hold no device to read a step from",
@@ -197,14 +198,15 @@ impl ModelRunner {
         let launched = Instant::now();
         span::begin(Stage::Launch, id);
         let outputs = self
+            .active
             .graphs
             .bracket_step(|| match self.eager.get() {
-                true => self.graphs.eager(&*self, &bucket),
-                false => self.graphs.replay(&bucket),
+                true => self.active.graphs.eager(&*self, &bucket),
+                false => self.active.graphs.replay(&bucket),
             })
             .inspect_err(|_| {
                 if union_agreed {
-                    self.graphs.abort_pending_launch(None);
+                    self.active.graphs.abort_pending_launch(None);
                 }
             })?;
         span::end(Stage::Launch, id);
@@ -224,8 +226,8 @@ impl ModelRunner {
             bucket,
             refused,
             pending,
-            candidates: self.config.candidates,
-            vocabulary: self.model.vocabulary(),
+            candidates: self.active.config.candidates,
+            vocabulary: self.active.model.vocabulary(),
             started,
             launched,
             timing,
@@ -304,13 +306,16 @@ impl ModelRunner {
             return Ok(());
         }
         let (first, count) = match slot {
-            Some(slot) => (stage::slot_row(slot, self.config.slots)? as usize, 1),
-            None => (0, self.config.slots as usize),
+            Some(slot) => (stage::slot_row(slot, self.active.config.slots)? as usize, 1),
+            None => (0, self.active.config.slots as usize),
         };
 
         // The closure states the settle's own error, which the graphs' eager run passes through.
-        self.graphs
-            .run_eager(self.model.packages(), 0, || self.settle_rows(first, count))
+        self.active
+            .graphs
+            .run_eager(self.active.model.packages(), 0, || {
+                self.settle_rows(first, count)
+            })
     }
 
     /// The buckets of the settle ([`ModelRunner::settle`]) a runner whose slots own state rings
@@ -321,6 +326,7 @@ impl ModelRunner {
     /// generation the runner serves resolves the settle's kernels with its steps'.
     pub(crate) fn settle_buckets(&self) -> Vec<Bucket> {
         let rings = self
+            .active
             .state
             .as_ref()
             .is_some_and(|state| state.spares.is_some());
@@ -328,7 +334,7 @@ impl ModelRunner {
             return Vec::new();
         }
 
-        let slots = self.config.slots;
+        let slots = self.active.config.slots;
         let settle = |rows| Bucket::step(SETTLE, crate::batch::StepMode::DEFAULT, rows, 0);
         let mut buckets = vec![settle(slots)];
         if slots > 1 {
@@ -340,13 +346,13 @@ impl ModelRunner {
     /// The settle of `count` request slots' state rings from slot row `first` on
     /// ([`ModelRunner::settle`]), under the context and packages the caller entered.
     fn settle_rows(&self, first: usize, count: usize) -> Result<()> {
-        let Some(state) = self.state.as_ref() else {
+        let Some(state) = self.active.state.as_ref() else {
             return Ok(());
         };
         let Some(spares) = state.spares.as_ref() else {
             return Ok(());
         };
-        let slots = self.config.slots as usize;
+        let slots = self.active.config.slots as usize;
         let (fields, ring) = (state.aligns.dim(0)?, state.ring());
         let arena = state.arena.typed(DType::U8)?;
         let device = state.table.device();
@@ -370,10 +376,13 @@ impl ModelRunner {
 
         // Slot `s`'s spare `i` is column `s · (ring − 1) + i` of the spares: its ring page
         // `i + 1`. A slot whose ring stands at its live block, or that holds none, copies
-        // nothing (−1).
-        let rotation = self.slots.rotation().narrow(0, first, count)?;
+        // nothing (−1). Computed in exact `i64` arithmetic without `f64` round-trip.
+        let rotation = self.active.slots.rotation().narrow(0, first, count)?;
+        let stride = Tensor::full((ring - 1) as i64, count, device)?;
+        let minus_one = Tensor::full(-1_i64, count, device)?;
         let column = Tensor::arange(first as i64, (first + count) as i64, device)?
-            .affine((ring - 1) as f64, -1.0)?
+            .mul(&stride)?
+            .add(&minus_one)?
             .add(&rotation.to_dtype(DType::I64)?)?;
         let moved = rotation.gt(0_u32)?.mul(&held)?;
         let none = Tensor::full(-1_i64, count, device)?;
@@ -407,7 +416,7 @@ impl ModelRunner {
             self.settle_rows(0, bucket.rows as usize)?;
             return Ok((Vec::new(), None));
         }
-        if !self.buckets.contains(bucket) {
+        if !self.active.buckets.contains(bucket) {
             return Err(Error::Invariant(format!(
                 "bucket {bucket} is none the runner states"
             )));
@@ -423,10 +432,11 @@ impl ModelRunner {
         let joins =
             bucket.is_expert_join() || self.regions.as_ref().is_some_and(Regions::experts_only);
         let joined_fn = self
+            .active
             .buckets
             .iter()
             .find(|b| b.mode.progress)
-            .or_else(|| self.buckets.iter().find(|b| b.is_prefill()))
+            .or_else(|| self.active.buckets.iter().find(|b| b.is_prefill()))
             .map_or_else(|| bucket.function.clone(), |b| b.function.clone());
         let joined = Bucket::step(joined_fn, crate::batch::StepMode::DECODE_GREEDY, 1, 1);
         // The parts the model's step is cut into are the stated bucket's: a join's forward runs
@@ -463,7 +473,7 @@ impl ModelRunner {
         // The state the step's overwritten contexts read and write: the ring page that holds
         // each row's state, with their checkpoints and, at a stride above one, the ring page
         // each token keeps its state after in.
-        let lent_state = match (self.state.as_ref(), state_pages.as_ref()) {
+        let lent_state = match (self.active.state.as_ref(), state_pages.as_ref()) {
             (Some(state), Some(live)) => Some(self.state_columns(
                 state,
                 (live, &checkpoints, &checkpoint_pages),
@@ -475,13 +485,13 @@ impl ModelRunner {
         // The ids before each row's first token, for a model whose layers read them: its slot's
         // history, gathered before the forward, which the commit then advances in place by the
         // ids the row commits.
-        let contexts = match self.slots.context() {
+        let contexts = match self.active.slots.context() {
             Some(table) => Some(table.index_select(&self.column(Column::SlotRows, rows)?, 0)?),
             None => None,
         };
 
         // Staged content fields for the packed steps of runners lent a content context.
-        let content = self.content.as_ref().filter(|_| stride == 0);
+        let content = self.active.content.as_ref().filter(|_| stride == 0);
         let query_offsets = self.column(Column::QueryOffsets, rows + 1)?;
         let logits_rows = self.column(Column::LogitsRows, logits)?;
         let stateful = lent_state.is_some();
@@ -499,9 +509,9 @@ impl ModelRunner {
             query_offsets,
             logits_rows,
             decode: stride > 0,
-            page_size: self.config.page_size,
+            page_size: self.active.config.page_size,
             num_tokens: bucket.tokens,
-            max_kv_len: self.config.max_kv_len,
+            max_kv_len: self.active.config.max_kv_len,
             queries,
             live_tokens: Some(self.column(Column::LiveTokens, 1)?),
             state_pages: lent_state.as_ref().map(|lent| lent.pages.clone()),
@@ -516,6 +526,7 @@ impl ModelRunner {
             // The slots' draft distributions, `[slots + 1, width − 1, vocabulary]`, as the rows
             // of `draft_rows` name them.
             draft: self
+                .active
                 .slots
                 .distributions()
                 .map(|table| -> Result<Tensor> {
@@ -530,7 +541,7 @@ impl ModelRunner {
         // ---- The sampling record ----
         let parameters = self.column(Column::Parameters, (logits, PARAMETER_COLUMNS as usize))?;
         let adjustments = self.column(Column::Adjustments, (logits, 2))?;
-        let bans = self.slots.bans().narrow(0, 0, logits)?;
+        let bans = self.active.slots.bans().narrow(0, 0, logits)?;
         let sampled_draws = match (bucket.mode.greedy, stride) {
             (true, _) => None,
             (false, 0) => Some(
@@ -559,8 +570,8 @@ impl ModelRunner {
         let record = Sampling {
             parameters: parameters.clone(),
             slots: self.column(Column::Slots, logits)?,
-            counts: self.slots.counts().clone(),
-            bias: self.slots.bias().clone(),
+            counts: self.active.slots.counts().clone(),
+            bias: self.active.slots.bias().clone(),
             adjustments,
             bans,
             valid: sampled_draws
@@ -624,6 +635,7 @@ impl ModelRunner {
         let prompt = match bucket.mode.scores {
             true => self.score_prompt(bucket, |start, count| {
                 Ok(self
+                    .active
                     .model
                     .compute_logits(&hidden.narrow(0, start, count)?)?)
             })?,
@@ -661,8 +673,9 @@ impl ModelRunner {
 
 impl Forward for ModelRunner {
     fn buckets(&self) -> Vec<Bucket> {
-        let policy = lock(&self.policy);
-        self.buckets
+        let policy = lock(&self.active.policy);
+        self.active
+            .buckets
             .capture_order()
             .filter(|bucket| policy.captures(bucket))
             .cloned()
@@ -670,8 +683,9 @@ impl Forward for ModelRunner {
     }
 
     fn eager_buckets(&self) -> Vec<Bucket> {
-        let policy = lock(&self.policy);
-        self.buckets
+        let policy = lock(&self.active.policy);
+        self.active
+            .buckets
             .capture_order()
             .filter(|bucket| !policy.captures(bucket))
             .cloned()
@@ -684,7 +698,7 @@ impl Forward for ModelRunner {
     }
 
     fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
-        if !self.buckets.contains(bucket) {
+        if !self.active.buckets.contains(bucket) {
             return Err(Error::Invariant(format!(
                 "bucket {bucket} is none the runner states"
             )));
@@ -695,12 +709,16 @@ impl Forward for ModelRunner {
             return self.join_inputs(columns);
         }
 
-        let idle = stage::idle(bucket, self.config.page_size, self.config.max_kv_len);
+        let idle = stage::idle(
+            bucket,
+            self.active.config.page_size,
+            self.active.config.max_kv_len,
+        );
         stage::fill(
             (
-                &self.layout,
-                self.config.slots,
-                self.model.vocabulary(),
+                &self.active.layout,
+                self.active.config.slots,
+                self.active.model.vocabulary(),
                 self.bounds(),
             ),
             &idle,
@@ -711,28 +729,28 @@ impl Forward for ModelRunner {
     }
 
     fn graphs(&self) -> &Graphs {
-        &self.graphs
+        &self.active.graphs
     }
 
     fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
-        self.model.packages()
+        self.active.model.packages()
     }
 }
 
 impl Runner for ModelRunner {
     fn serves(&self, shape: &BatchShape) -> bool {
-        lock(&self.policy).serves(shape)
+        lock(&self.active.policy).serves(shape)
     }
 
     fn functions(&self) -> &[String] {
-        &self.config.functions
+        &self.active.config.functions
     }
 
     fn missing_buckets(&self, batch: &ScheduleOutput) -> Vec<(Bucket, u64)> {
         // Steady-state fast path: zero overhead once all buckets are installed and no unexamined
         // on-demand buckets remain from a concurrent generation preparation.
-        if self.graphs.captured_count() >= self.buckets.iter().len()
-            && !self.graphs.has_unexamined()
+        if self.active.graphs.captured_count() >= self.active.buckets.iter().len()
+            && !self.active.graphs.has_unexamined()
         {
             return Vec::new();
         }
@@ -744,44 +762,17 @@ impl Runner for ModelRunner {
             return Vec::new();
         }
 
-        let columns = &batch.columns;
-        let shape = match batch.shape.mode.progress {
-            true => {
-                let longest = columns
-                    .rows
-                    .query_offsets
-                    .windows(2)
-                    .map(|span| u32::try_from(span[1] - span[0]).unwrap_or(0))
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
-                let rows = columns.calls() as u32;
-                BatchShape::step(
-                    batch.shape.function.clone(),
-                    batch.shape.mode,
-                    rows,
-                    rows * longest,
-                )
-            }
-            false => batch.shape.clone(),
-        };
+        let shape = Self::effective_shape(batch);
 
         if self.union.is_none() && policy::batch_shape(&shape).is_some() {
-            let function = shape.function.as_ref();
-            let tokens = columns.tokens() as u32;
-            let id = batch.id.0 as u32;
-            let decision = lock(&self.policy)
-                .run(function, tokens, &batch.requests, id)
-                .and_then(|decisions| decisions.of(function, id));
-            let Ok(decision) = decision else {
+            let Ok(Some(decision)) = self.decide_policy(batch, &shape, false) else {
                 return Vec::new();
             };
-            *self.cached_decision.borrow_mut() = Some((batch.id.0, decision.clone()));
             if let Decision::Replay(graph) = decision
-                && let Some(bucket) = self.buckets.iter().find(|bucket| {
+                && let Some(bucket) = self.active.buckets.iter().find(|bucket| {
                     bucket.holds(&shape) && policy::shape(bucket).is_some_and(|held| held == graph)
                 })
-                && let Some(generation) = self.graphs.needs_capture(bucket)
+                && let Some(generation) = self.active.graphs.needs_capture(bucket)
             {
                 return vec![(bucket.clone(), generation)];
             }
@@ -789,8 +780,8 @@ impl Runner for ModelRunner {
         }
 
         if self.union.is_none() {
-            if let Some(bucket) = self.config.buckets.select(&shape)
-                && let Some(generation) = self.graphs.needs_capture(&bucket)
+            if let Some(bucket) = self.active.config.buckets.select(&shape)
+                && let Some(generation) = self.active.graphs.needs_capture(&bucket)
             {
                 return vec![(bucket, generation)];
             }
@@ -799,10 +790,11 @@ impl Runner for ModelRunner {
 
         // Expert union: capture any uncaptured capacity/microbatch variant of the base bucket
         // so every rank agrees on the agreed capacity class without falling back to a larger size.
-        let Some(base) = self.config.buckets.select(&shape) else {
+        let Some(base) = self.active.config.buckets.select(&shape) else {
             return Vec::new();
         };
-        self.buckets
+        self.active
+            .buckets
             .iter()
             .filter(|bucket| {
                 bucket.function == base.function
@@ -812,7 +804,8 @@ impl Runner for ModelRunner {
                     && bucket.extent == base.extent
             })
             .filter_map(|bucket| {
-                self.graphs
+                self.active
+                    .graphs
                     .needs_capture(bucket)
                     .map(|generation| (bucket.clone(), generation))
             })
@@ -828,7 +821,7 @@ impl Runner for ModelRunner {
             .readback
             .as_ref()
             .map_or(0, |readback| lock(readback).drain_retired())
-            + self.slots.drain_retired();
+            + self.active.slots.drain_retired();
         if let Some((_, shape)) = self.prepared.as_mut() {
             drained += shape.slots.drain_retired();
         }
@@ -842,38 +835,17 @@ impl Runner for ModelRunner {
     /// buffers, the content staging and the union's regions are the runner's own, which idle
     /// inputs address only at their padding rows and pages.
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
-        let shape = Form {
-            model: Arc::clone(&self.model),
-            config: self.config.clone(),
-            graphs,
-            layout: self.layout.clone(),
-            slots: self.slots.shared(),
-            buckets: self.buckets.clone(),
-            policy: Arc::clone(&self.policy),
-            content: self.content.clone(),
-            drafts: self.drafts.clone(),
-            state: self.state.clone(),
-        };
-
+        let shape = self
+            .active
+            .for_capture(Arc::clone(&self.active.model), graphs);
         Ok(Box::new(self.instance(shape)))
     }
 
     fn parallel_capturers(&self, count: usize) -> Result<Vec<Box<dyn Forward>>> {
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            let model = self.model.clone_instance()?;
-            let shape = Form {
-                model,
-                config: self.config.clone(),
-                graphs: self.graphs.beside()?,
-                layout: self.layout.clone(),
-                slots: self.slots.shared(),
-                buckets: self.buckets.clone(),
-                policy: Arc::clone(&self.policy),
-                content: self.content.clone(),
-                drafts: self.drafts.clone(),
-                state: self.state.clone(),
-            };
+            let model = self.active.model.clone_instance()?;
+            let shape = self.active.for_capture(model, self.active.graphs.beside()?);
             out.push(Box::new(self.instance(shape)) as Box<dyn Forward>);
         }
         Ok(out)
@@ -894,12 +866,13 @@ impl Runner for ModelRunner {
         model: Option<&crate::runner::model::Model>,
         kernels: &Arc<ops::Generation>,
     ) -> Result<Option<Measure>> {
-        let Some(model) = model.map_or(Some(&self.model), crate::runner::model::Model::text) else {
+        let Some(model) = model.map_or(Some(&self.active.model), crate::runner::model::Model::text)
+        else {
             return Ok(None);
         };
 
         let shape = self.shape(options, model, false, |inputs| {
-            self.graphs.measuring(Arc::clone(kernels), inputs)
+            self.active.graphs.measuring(Arc::clone(kernels), inputs)
         })?;
         let storage = self.shape_bytes(&shape)?;
 
@@ -932,12 +905,14 @@ impl Runner for ModelRunner {
             ));
         }
 
-        let Some(model) = model.map_or(Some(&self.model), crate::runner::model::Model::text) else {
+        let Some(model) = model.map_or(Some(&self.active.model), crate::runner::model::Model::text)
+        else {
             return Ok(false);
         };
         let model = Arc::clone(model);
         let shape = self.shape(options, &model, true, |inputs| {
-            self.graphs
+            self.active
+                .graphs
                 .over(kernels, region, inputs, (values, planning))
         })?;
         self.prepared = Some((number, shape));
@@ -962,19 +937,7 @@ impl Runner for ModelRunner {
         let Some((_, prepared)) = &self.prepared else {
             return Err(Error::State("the runner prepares no shape"));
         };
-        let shape = Form {
-            model: Arc::clone(&prepared.model),
-            config: prepared.config.clone(),
-            graphs,
-            layout: prepared.layout.clone(),
-            slots: prepared.slots.shared(),
-            buckets: prepared.buckets.clone(),
-            policy: Arc::clone(&prepared.policy),
-            content: prepared.content.clone(),
-            drafts: prepared.drafts.clone(),
-            state: prepared.state.clone(),
-        };
-
+        let shape = prepared.for_capture(Arc::clone(&prepared.model), graphs);
         Ok(Box::new(self.instance(shape)))
     }
 
@@ -989,11 +952,12 @@ impl Runner for ModelRunner {
             return Ok(None);
         };
 
-        let capture: Box<dyn Forward> = self.remodeled(model, self.graphs.beside()?)?;
+        let capture: Box<dyn Forward> = self.remodeled(model, self.active.graphs.beside()?)?;
         // The planning region is the runner's standing one, made at the worker's start for the
         // buckets it captures; a model whose buckets outgrow it computes in a shape of its own.
         let captured = Forward::buckets(self);
-        let planning: Box<dyn Forward> = self.remodeled(model, self.graphs.planning(&captured)?)?;
+        let planning: Box<dyn Forward> =
+            self.remodeled(model, self.active.graphs.planning(&captured)?)?;
         Ok(Some((capture, planning)))
     }
 
@@ -1010,7 +974,7 @@ impl Runner for ModelRunner {
             ));
         }
 
-        let next = self.remodeled(model, self.graphs.beside()?)?;
+        let next = self.remodeled(model, self.active.graphs.beside()?)?;
         self.next_model = Some((number, next));
         Ok(true)
     }
@@ -1103,18 +1067,18 @@ impl Runner for ModelRunner {
         // serving shape launched (the shape that serves next keeps the spares of its own rings),
         // then the serving graphs end their pairing, which switched nothing of theirs.
         self.settle(None)?;
-        self.graphs.rollback(number)?;
+        self.active.graphs.rollback(number)?;
 
         let Some((_, mut shape)) = self.prepared.take() else {
             return Err(Error::Invariant(format!(
                 "generation {number}'s prepared shape left the runner during its switch"
             )));
         };
-        shape.graphs.take_over(&self.graphs)?;
+        shape.graphs.take_over(&self.active.graphs)?;
         self.exchange(&mut shape);
         // The shape that serves now reads the slots' next tokens from its own future when the
         // two hold them apart: they are handed over behind the steps the kept shape launched.
-        shape.slots.carry(&self.slots)?;
+        shape.slots.carry(&self.active.slots)?;
         self.kept = Some((number, shape));
         Ok(true)
     }
@@ -1160,9 +1124,9 @@ impl Runner for ModelRunner {
                 "the shape generation {number} kept left the runner during its rollback"
             )));
         };
-        shape.graphs.take_over(&self.graphs)?;
+        shape.graphs.take_over(&self.active.graphs)?;
         self.exchange(&mut shape);
-        shape.slots.carry(&self.slots)?;
+        shape.slots.carry(&self.active.slots)?;
         // The rolled-back shape's graphs are released once the device passed them.
         shape.graphs.wait()?;
         drop(shape);
@@ -1222,11 +1186,9 @@ impl Runner for ModelRunner {
             "the runner's graphs hold no device to read a step from",
         ))?);
         let landed = Arc::new(Landed::default());
-        let event = lock(&readback).event(&flight.pending)?;
         let landing = Landing {
             flight,
             batch: Arc::clone(batch),
-            event,
             copies: copies.take(),
             readback,
             landed: Arc::clone(&landed),
@@ -1239,8 +1201,9 @@ impl Runner for ModelRunner {
 
         // A step no thread lands would never be read: it is read here, which frees its turn,
         // and the batch fails.
-        if let Err(landing) = watched {
-            let _ = land(&mut lock(&landing.readback), batch, landing.flight);
+        if let Err(mut landing) = watched {
+            *copies = landing.copies.take();
+            let _ = land(&landing.readback, batch, landing.flight);
             return Err(Error::State("a runner's lander thread has stopped"));
         }
         self.flights.push_back((batch.id, landed));
@@ -1282,7 +1245,7 @@ impl Runner for ModelRunner {
         match self.page_work.as_mut() {
             Some(hook) => {
                 hook(PageWork::Tables(tables))?;
-                self.graphs.behind()
+                self.active.graphs.behind()
             }
             None if !tables.has_pending() => Ok(Event::empty()),
             None => Err(Error::Invalid(format!(
@@ -1346,6 +1309,7 @@ impl Runner for ModelRunner {
 
     fn settle_slot(&mut self, slot: u32) -> Result<Event<platform::Pending>> {
         if self
+            .active
             .state
             .as_ref()
             .is_none_or(|state| state.spares.is_none())
@@ -1353,7 +1317,7 @@ impl Runner for ModelRunner {
             return Ok(Event::empty());
         }
         self.settle(Some(slot))?;
-        self.graphs.behind()
+        self.active.graphs.behind()
     }
 }
 
@@ -1532,8 +1496,8 @@ impl ModelRunner {
     ///
     /// A runner of no device stream, or what [`super::slots::Slots::start`] refuses.
     pub(crate) fn start_probe_slots(&mut self, columns: &Columns, slots: &[u32]) -> Result<()> {
-        self.slots.reset()?;
-        self.slots.begin()?;
+        self.active.slots.reset()?;
+        self.active.slots.begin()?;
         let new: Vec<NewSlot> = slots
             .iter()
             .map(|&slot| NewSlot {
@@ -1544,7 +1508,7 @@ impl ModelRunner {
                 context: Vec::new(),
             })
             .collect();
-        self.slots.start(columns, &new, false)
+        self.active.slots.start(columns, &new, false)
     }
 
     /// Writes multiple `(slot, futures)` updates asynchronously on the runner's stream and waits
@@ -1561,11 +1525,11 @@ impl ModelRunner {
         let Some(stream) = self.stream.as_ref() else {
             return Ok(());
         };
-        let future = self.slots.future();
+        let future = self.active.slots.future();
         let width = future.dims().get(1).copied().unwrap_or(1);
         let mut last = None;
         for &(slot, futures) in updates {
-            let row = stage::slot_row(slot, self.config.slots)?;
+            let row = stage::slot_row(slot, self.active.config.slots)?;
             if futures.len() > width {
                 return Err(Error::Invalid(format!(
                     "{} next inputs for a slot whose future row holds {width}",
@@ -1593,20 +1557,20 @@ impl ModelRunner {
     pub(crate) fn probe_state_leases(
         &self,
     ) -> Result<(platform::Lease, usize, usize, platform::Lease)> {
-        let rows = (self.config.slots as usize) + 1;
-        let future = self.slots.future();
+        let rows = (self.active.config.slots as usize) + 1;
+        let future = self.active.slots.future();
         let width = future.dims().get(1).copied().unwrap_or(1);
         let stride = future.stride().first().copied().unwrap_or(width);
         let future_bytes = (rows * stride * std::mem::size_of::<u32>()) as u64;
         let future_lease = crate::runner::span(future, future_bytes)?;
         let lengths_bytes = (rows * std::mem::size_of::<i32>()) as u64;
-        let lengths_lease = crate::runner::span(self.slots.lengths(), lengths_bytes)?;
+        let lengths_lease = crate::runner::span(self.active.slots.lengths(), lengths_bytes)?;
         Ok((future_lease, stride, width, lengths_lease))
     }
 
     /// Maps a 1-based probe slot id to its row index in `future` / `lengths`.
     pub(crate) fn probe_slot_row(&self, slot: u32) -> Result<usize> {
-        Ok(stage::slot_row(slot, self.config.slots)? as usize)
+        Ok(stage::slot_row(slot, self.active.config.slots)? as usize)
     }
 
     /// Writes `futures` as the first next inputs of request slot `slot` (the head of the slot's
@@ -1641,7 +1605,7 @@ impl ModelRunner {
         let refused = stage::refusals(
             &columns.rows,
             tables,
-            self.config.page_size,
+            self.active.config.page_size,
             self.cache.len() as u32,
         )?;
         if let Some(first) = refused.first() {
@@ -1651,9 +1615,9 @@ impl ModelRunner {
         }
         stage::fill(
             (
-                &self.layout,
-                self.config.slots,
-                self.model.vocabulary(),
+                &self.active.layout,
+                self.active.config.slots,
+                self.active.model.vocabulary(),
                 self.bounds(),
             ),
             columns,
@@ -1680,7 +1644,7 @@ impl ModelRunner {
 
         let logits_rows = self.column(Column::LogitsRows, bucket.logits() as usize)?;
         let selected = hidden.index_select(&logits_rows, 0)?;
-        let logits = self.model.compute_logits(&selected)?;
+        let logits = self.active.model.compute_logits(&selected)?;
         Ok(Some((chosen, logits)))
     }
 
@@ -1699,13 +1663,14 @@ impl ModelRunner {
         width: u32,
     ) -> Result<ShadowProfile> {
         let graphs = self
+            .active
             .graphs
-            .measuring(Arc::clone(kernels), self.graphs.inputs_bytes())?;
+            .measuring(Arc::clone(kernels), self.active.graphs.inputs_bytes())?;
         let mut profiled = self.remodeled(model, graphs)?;
         let distributed = model.keeps_distributions();
-        profiled.slots = match profiled.slots.holds_less(width, distributed) {
-            true => profiled.slots.with_future(width, distributed)?,
-            false => profiled.slots.keeping(distributed),
+        profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
+            true => profiled.active.slots.with_future(width, distributed)?,
+            false => profiled.active.slots.keeping(distributed),
         };
         let graphs = Forward::graphs(profiled.as_ref());
         for bucket in buckets {
@@ -1740,17 +1705,20 @@ impl ModelRunner {
         profiles: &Profiles,
         width: u32,
     ) -> Result<Box<Self>> {
-        let graphs = self
-            .graphs
-            .over(kernels, region, self.graphs.inputs_bytes(), (values, 0))?;
+        let graphs = self.active.graphs.over(
+            kernels,
+            region,
+            self.active.graphs.inputs_bytes(),
+            (values, 0),
+        )?;
         graphs.adopt_profiles(profiles);
         let mut runner = self.remodeled(model, graphs)?;
         // A remodeled instance reads the slot state and writes none of it from the host; the
         // candidate starts its own probe slots, so it holds the means to. When the candidate
         // speculates over more drafts than the serving slots hold, widen its future/parents tables.
-        let slots = self.slots.with_rows(self.slots.rows())?;
+        let slots = self.active.slots.with_rows(self.active.slots.rows())?;
         let distributed = model.keeps_distributions();
-        runner.slots = match slots.holds_less(width, distributed) {
+        runner.active.slots = match slots.holds_less(width, distributed) {
             true => slots.with_future(width, distributed)?,
             false => slots.keeping(distributed),
         };

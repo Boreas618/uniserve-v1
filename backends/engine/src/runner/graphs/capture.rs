@@ -8,6 +8,7 @@
 //! recording calls stay loaded while it can be replayed, and a recording the process declared
 //! stale is instantiated again before its next replay ([`crate::profiling::graph_renewals`]).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use ops::{Generation, Image};
@@ -105,6 +106,12 @@ impl Executable {
         Ok(device.replay(&*self.recording)?)
     }
 
+    /// Whether the recording has not yet been instantiated or was invalidated by a process-wide
+    /// graph renewal since its last instantiation.
+    pub(super) fn needs_refresh(&self) -> bool {
+        self.renewals != Some(crate::profiling::graph_renewals())
+    }
+
     /// Instantiates the recording when it was never instantiated, or again when the process
     /// declared every executable stale since it was ([`crate::profiling::graph_renewals`]):
     /// what a replay needs after the process's CUPTI recording changed how graphs are traced, or
@@ -123,7 +130,7 @@ impl Executable {
         // Read before the recording is instantiated, so that a renewal declared meanwhile
         // leaves the executable stale rather than counted current.
         let renewals = crate::profiling::graph_renewals();
-        if self.renewals == Some(renewals) {
+        if !self.needs_refresh() {
             return Ok(false);
         }
 
@@ -145,7 +152,7 @@ impl Executable {
         const INITIAL_GRAPH_RECLAIM_BYTES: u64 = 64 << 20;
 
         let renewals = crate::profiling::graph_renewals();
-        if self.renewals == Some(renewals) {
+        if !self.needs_refresh() {
             return Ok(());
         }
         let first = self.renewed().is_none();
@@ -212,6 +219,7 @@ pub(crate) fn kernels_of(
     table: &[(std::borrow::Cow<'static, str>, String, String)],
 ) -> Result<Vec<Arc<Image>>> {
     let mut held: Vec<Arc<Image>> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
 
     for (operator, key, _) in table {
         if operator.as_ref() == ops::breaks::BREAK {
@@ -226,9 +234,8 @@ pub(crate) fn kernels_of(
             }
             .into());
         }
-        let images = generation.images(key);
-        for image in images {
-            if !held.iter().any(|existing| Arc::ptr_eq(existing, &image)) {
+        for image in generation.images(key) {
+            if seen.insert(Arc::as_ptr(&image) as usize) {
                 held.push(image);
             }
         }

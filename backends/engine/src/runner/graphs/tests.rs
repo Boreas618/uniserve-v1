@@ -1596,3 +1596,32 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
         .unwrap_err();
     assert!(matches!(err, Error::Interface(_)), "{err}");
 }
+
+#[test]
+fn region_bytes_for_matches_full_region_bytes_and_prepare_clears_prior_state_on_error() {
+    let (runner, _) = captured();
+    let buckets = runner.buckets();
+    let profiles = runner.graphs.profiles();
+    assert_eq!(
+        profiles.region_bytes_for(INPUTS, &buckets),
+        profiles.region_bytes(INPUTS),
+        "region_bytes_for over all buckets must match region_bytes without extra alignment drift"
+    );
+
+    // Prepare a valid bucket, then fail `prepare_inputs` for a subsequent call: stale prepared
+    // state must be cleared rather than surviving across the error.
+    let valid = &buckets[0];
+    runner
+        .graphs
+        .prepare_inputs(&runner, valid, |_| Ok(()))
+        .unwrap();
+    let err = runner
+        .graphs
+        .prepare_inputs(&runner, valid, |_| Err(Error::State("stage failed")))
+        .unwrap_err();
+    assert!(matches!(err, Error::State(_)));
+    assert!(
+        runner.graphs.take_prepared(valid).is_err(),
+        "a failing prepare_inputs must clear any previously prepared bucket"
+    );
+}
