@@ -1,8 +1,9 @@
 //! The fields of `config.json` the model reads.
 
 use hlse::context::Context;
-use hlse::prelude::{DType, Error, Result, Split};
+use hlse::prelude::{DType, Result, Split};
 use layers::nn::{GatedDeltaConfig, NgramConfig, PleConfig, Rotary};
+pub use layers::nn::{LayerType, RopeParameters};
 use layers::ops::{INDEX_KEYS, KEYS, RING_KEYS, RING_POSITIONS, VALUES, WINDOW, axes};
 use layers::quantization::Quantization;
 use serde::Deserialize;
@@ -15,27 +16,6 @@ pub struct Config {
     /// How the checkpoint stores its projections (`quantization_config`), normalized as read.
     #[serde(default, rename = "quantization_config")]
     pub quantization: Quantization,
-}
-
-/// What a layer mixes its tokens with (`layer_types`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerType {
-    /// A gated delta network over the request's overwritten state.
-    LinearAttention,
-    /// Indexed attention over the request's appended keys and values.
-    FullAttention,
-}
-
-/// The rotary embedding's parameters (`rope_parameters`).
-#[derive(Clone, Debug, Deserialize)]
-pub struct RopeParameters {
-    pub rope_theta: f32,
-    /// The share of a head's channels the embedding rotates.
-    pub partial_rotary_factor: f32,
-    /// The frequencies of the rotated channels each M-RoPE axis (time, row, column) turns by,
-    /// dealt to the axes in turn.
-    pub mrope_section: Vec<usize>,
 }
 
 /// The language model's configuration (`Qwen4ExpTextConfig`).
@@ -110,53 +90,36 @@ pub struct TextConfig {
 impl TextConfig {
     /// Checks that the declared layer types match `num_hidden_layers`.
     pub fn validate(&self) -> Result<()> {
-        if self.layer_types.len() != self.num_hidden_layers {
-            return Err(Error::new(format!(
-                "{} layer types for {} layers",
-                self.layer_types.len(),
-                self.num_hidden_layers
-            )));
-        }
-        Ok(())
+        LayerType::validate(&self.layer_types, self.num_hidden_layers)
     }
 
     /// Each decoder layer's `(index, kind, ordinal, ple)`, where `ordinal` counts earlier layers
     /// of the same kind and `ple` is its dense PLE layer id, if any.
     pub fn layer_kinds(&self) -> Vec<(usize, LayerType, usize, Option<usize>)> {
-        let mut ordinals = [0usize; 2];
-        self.layer_types
-            .iter()
-            .enumerate()
-            .map(|(index, &kind)| {
-                let ordinal = ordinals[kind as usize];
-                ordinals[kind as usize] += 1;
-                (index, kind, ordinal, self.ple(index))
-            })
+        LayerType::indexed(&self.layer_types, 0..self.layer_types.len())
+            .into_iter()
+            .map(|(index, kind, ordinal)| (index, kind, ordinal, self.ple(index)))
             .collect()
     }
 
     /// The channels of a head the rotary embedding turns.
     pub fn rotary_dim(&self) -> usize {
-        (self.head_dim as f32 * self.rope_parameters.partial_rotary_factor) as usize
+        self.rope_parameters.rotary_dim(self.head_dim)
     }
 
     /// The number of M-RoPE coordinate axes.
     pub fn mrope_axes(&self) -> usize {
-        self.rope_parameters.mrope_section.len()
+        self.rope_parameters.mrope_axes()
     }
 
     /// The sectioned interleaved M-RoPE rotary table for this configuration.
     pub fn rotary(&self) -> Result<Rotary> {
-        let rope = &self.rope_parameters;
-        Rotary::interleaved(rope.rope_theta, self.rotary_dim(), &rope.mrope_section)
+        self.rope_parameters.rotary(self.head_dim)
     }
 
     /// The decoder layers of `kind`.
     pub fn layers_of(&self, kind: LayerType) -> usize {
-        self.layer_types
-            .iter()
-            .filter(|layer| **layer == kind)
-            .count()
+        kind.count(&self.layer_types)
     }
 
     /// The gated delta networks' shape and numerics over activations of `activations`: each

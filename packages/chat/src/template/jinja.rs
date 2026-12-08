@@ -76,6 +76,13 @@ fn generation_blocks(source: &str) -> Result<String> {
             _ => continue,
         };
         let (start, end) = (span.start_offset as usize, span.end_offset as usize);
+        if start < copied
+            || end > source.len()
+            || !source.is_char_boundary(start)
+            || !source.is_char_boundary(end)
+        {
+            continue;
+        }
         out.push_str(&source[copied..start]);
         out.push_str(block);
         copied = end;

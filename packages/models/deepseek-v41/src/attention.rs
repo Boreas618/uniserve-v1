@@ -20,13 +20,13 @@ use layers::ops::{Gemm, GemmArgs, InvFreq, InvFreqArgs};
 use layers::prelude::*;
 
 use crate::config::Config;
+use crate::hyper::{NormQuant, Partial};
 use crate::kernels::indexer::{
     IndexScoreCandidatesSharded, IndexScoreCandidatesShardedArgs, IndexScoreFullBlkmaxSharded,
-    IndexScoreFullBlkmaxShardedArgs, REINDEX_MAX_ROWS, ReindexSelectArgs,
-    SelectCandidateBlocksBlkmaxSharded, SelectCandidateBlocksBlkmaxShardedArgs,
-    SelectTopkCandidatesSharded, SelectTopkCandidatesShardedArgs, SelectTopkFullBlkmaxSharded,
-    SelectTopkFullBlkmaxShardedArgs, SliceSwizzledScales, SliceSwizzledScalesArgs,
-    start_reindex_select,
+    IndexScoreFullBlkmaxShardedArgs, ReindexSelectArgs, SelectCandidateBlocksBlkmaxSharded,
+    SelectCandidateBlocksBlkmaxShardedArgs, SelectTopkCandidatesSharded,
+    SelectTopkCandidatesShardedArgs, SelectTopkFullBlkmaxSharded, SelectTopkFullBlkmaxShardedArgs,
+    SliceSwizzledScales, SliceSwizzledScalesArgs, start_reindex_select,
 };
 use crate::kernels::{
     AttendInvQuant, AttendInvQuantArgs, AttendRopeInvQuant, AttendRopeInvQuantDedup,
@@ -35,13 +35,14 @@ use crate::kernels::{
     AttnOverlapSelectTopkFullBlkmaxArgs, AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs,
     Compress, CompressArgs, DedupSelectionG4, DedupSelectionG4Args, IndexScoreCandidates,
     IndexScoreCandidatesArgs, IndexScoreFull, IndexScoreFullArgs, IndexScoreFullBlkmax,
-    IndexScoreFullBlkmaxArgs, Place, RopeHeads, RopeHeadsArgs, RopeHeadsIndex, RopeHeadsIndexArgs,
-    Rotation, SelectCandidateBlocks, SelectCandidateBlocksArgs, SelectCandidateBlocksBlkmax,
-    SelectCandidateBlocksBlkmaxArgs, SelectTopkAndBlocks, SelectTopkAndBlocksArgs,
-    SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull, SelectTopkFullArgs,
-    SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows, SplitQKvNormCommit,
-    SplitQKvNormCommitArgs, start_compress, start_select_candidate_blocks_blkmax,
-    start_select_topk_candidates, start_select_topk_full_blkmax, start_weights_proj,
+    IndexScoreFullBlkmaxArgs, Place, REINDEX_MAX_ROWS, RopeHeads, RopeHeadsArgs, RopeHeadsIndex,
+    RopeHeadsIndexArgs, Rotation, SelectCandidateBlocks, SelectCandidateBlocksArgs,
+    SelectCandidateBlocksBlkmax, SelectCandidateBlocksBlkmaxArgs, SelectTopkAndBlocks,
+    SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull,
+    SelectTopkFullArgs, SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows,
+    SplitQKvNormCommit, SplitQKvNormCommitArgs, start_compress,
+    start_select_candidate_blocks_blkmax, start_select_topk_candidates,
+    start_select_topk_full_blkmax, start_weights_proj,
 };
 use crate::linear::BlockScaled;
 
@@ -444,37 +445,29 @@ impl Attention {
         self.compressor.is_some() || self.indexer.is_some()
     }
 
-    /// Attention over pre-quantized `(x_codes, x_scales)` alongside BF16 `x`, returning this TP
-    /// rank's pre-allreduce BF16 output so the caller can fuse `AllReduce` into hyper-connection
-    /// post+reduce+norm+quant. Invokes `before_out` right before `wo_b` (after `wo_a`) so a
-    /// spread started beside the forward is waited for before `wo_b` without breaking the
-    /// `wo_b` -> Lamport PDL dependency edge.
+    /// Attention over pre-quantized `(x, x_codes, x_scales)` ([`NormQuant`]), returning this TP
+    /// rank's pre-allreduce output as [`Partial`] so the caller can fuse `AllReduce` into
+    /// hyper-connection post+reduce+norm+quant. Invokes `before_out` right before `wo_b` (after
+    /// `wo_a`) so a spread started beside the forward is waited for before `wo_b` without breaking
+    /// the `wo_b` -> Lamport PDL dependency edge.
     ///
-    /// With `publish`, a small batch's `wo_b` (`rows <= 16` on Blackwell) also stores its output
-    /// into the Lamport data ring of the tensor axis ([`BlockScaled::local_quantized_publish`]);
-    /// the returned flag says whether it did, and then the caller's fused HC all-reduce must
-    /// consume it ([`crate::hyper::Streams::all_reduce_write_and_read_norm_quant`]).
-    #[allow(clippy::too_many_arguments)]
+    /// With `publish`, a small batch's `wo_b` (`rows <= 16` on Blackwell) stores its output into
+    /// the Lamport data ring of the tensor axis and returns [`Partial::Published`], which the
+    /// caller's fused HC all-reduce consumes.
     pub fn forward_quantized_local<F>(
         &self,
-        x: &Tensor,
-        x_codes: &Tensor,
-        x_scales: &Tensor,
-        batch: &Lent<'_>,
-        rope: &Rope,
-        selection: &mut Option<Tensor>,
-        candidates: &mut Option<Tensor>,
-        dedup: &mut Option<(usize, usize, Tensor, Tensor)>,
+        input: &NormQuant,
+        batch: &mut Lent<'_>,
         before_out: F,
         publish: bool,
-    ) -> Result<(Tensor, bool)>
+    ) -> Result<Partial>
     where
         F: FnOnce() -> Result<()>,
     {
+        let (x, x_codes, x_scales) = input;
         let tokens = x_codes.len();
         let (heads, dim) = (self.heads, self.head_dim);
-        let rotation = rope.of(self.rows.ratio > 0);
-        let place = batch.place();
+        let rotation = batch.rope.of(self.rows.ratio > 0);
         let sm100 = hlse::compute::properties()?.capability >= (10, 0);
 
         // Fused `wq_a` + `wkv` projection using pre-quantized activations, plus optional
@@ -582,7 +575,7 @@ impl Attention {
                 kv_norm: &self.kv_norm,
                 projections: projections.as_ref().unwrap_or(&self.sink),
                 rotation,
-                place,
+                place: batch.place(),
                 window: self.rows.win_off,
                 ratio,
                 eps: self.eps,
@@ -618,13 +611,9 @@ impl Attention {
                 .zip(projections.as_ref())
                 .map(|(c, p)| (*c, p));
             let (sel, query) = indexer.select(
-                &qr_codes,
-                &qr_scales,
-                x,
+                (&qr_codes, &qr_scales, x),
                 batch,
-                rotation,
-                source,
-                candidates,
+                (rotation, source),
                 comp_proj,
                 early_weights.take(),
                 || {
@@ -648,18 +637,18 @@ impl Attention {
                 let mut upack = Tensor::temporary(&[num_groups, 2048], DType::U32);
                 call::<DedupSelectionG4>(DedupSelectionG4Args {
                     list: &sel,
-                    place,
+                    place: batch.place(),
                     window: self.window,
                     ratio: source.ratio,
                     page_size,
                     meta: &mut meta,
                     upack: &mut upack,
                 })?;
-                *dedup = Some((source.ratio, self.window, meta, upack));
+                batch.dedup = Some((source.ratio, self.window, meta, upack));
             } else {
-                *dedup = None;
+                batch.dedup = None;
             }
-            *selection = Some(sel);
+            batch.selection = Some(sel);
             query
         } else {
             let query = self
@@ -667,14 +656,14 @@ impl Attention {
                 .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
                 .reshape(&[tokens, heads, dim])?;
             if let (Some(compressor), Some(projections)) = (compressor, &projections) {
-                launch_serial_compress(compressor, projections, batch, rotation, place)?;
+                launch_serial_compress(compressor, projections, batch, rotation, batch.place())?;
             }
             drop(projections);
             query
         };
         drop((qr_codes, qr_scales));
 
-        let (list, source) = match (self.source, selection.as_ref()) {
+        let (list, source) = match (self.source, batch.selection.as_ref()) {
             (Some(source), Some(list)) => (list, Some(source)),
             _ => (batch.positions, None),
         };
@@ -707,7 +696,7 @@ impl Attention {
                 list,
                 win_plane,
                 src_plane,
-                place,
+                place: batch.place(),
                 sink: &self.sink,
                 rotation,
                 window: self.rows.win_off,
@@ -717,7 +706,7 @@ impl Attention {
                 codes: &mut att_codes,
                 scales: &mut att_scales,
             };
-            let prededup = match (fuse_rope_q, source, dedup.as_ref()) {
+            let prededup = match (fuse_rope_q, source, batch.dedup.as_ref()) {
                 (true, Some(s), Some((d_ratio, d_window, meta, upack)))
                     if tokens >= 128
                         && heads == 16
@@ -749,22 +738,28 @@ impl Attention {
             drop((att_codes, att_scales));
             before_out()?;
             if publish {
-                return self
-                    .wo_b
-                    .local_quantized_publish(Axis::Tensor, &grp_codes, &grp_scales);
+                let (out, published) =
+                    self.wo_b
+                        .local_quantized_publish(Axis::Tensor, &grp_codes, &grp_scales)?;
+                return Ok(if published {
+                    Partial::Published(out)
+                } else {
+                    Partial::Rows(out)
+                });
             }
-            return Ok((
-                self.wo_b
-                    .local_quantized_input(&grp_codes, &grp_scales, 1, DType::Bf16)?,
-                false,
-            ));
+            return Ok(Partial::Rows(self.wo_b.local_quantized_input(
+                &grp_codes,
+                &grp_scales,
+                1,
+                DType::Bf16,
+            )?));
         }
         let grouped =
             self.wo_a
                 .forward_quantized(&att_codes, &att_scales, self.groups, DType::Bf16)?;
         drop((att_codes, att_scales));
         before_out()?;
-        Ok((self.wo_b.local(&grouped, 1, DType::Bf16)?, false))
+        Ok(Partial::Rows(self.wo_b.local(&grouped, 1, DType::Bf16)?))
     }
 }
 
@@ -860,16 +855,11 @@ impl Indexer {
             && self.weights_proj.dtype() == DType::Bf16
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn select<F>(
         &self,
-        qr_codes: &Tensor,
-        qr_scales: &Tensor,
-        x: &Tensor,
-        batch: &Lent<'_>,
-        rotation: Rotation<'_>,
-        source: SourceRows,
-        candidates: &mut Option<Tensor>,
+        inputs: (&Tensor, &Tensor, &Tensor),
+        batch: &mut Lent<'_>,
+        target: (Rotation<'_>, SourceRows),
         comp_proj: Option<(&Compressor, &Tensor)>,
         early: Option<EarlyWeights<'_>>,
         make_query: F,
@@ -877,6 +867,8 @@ impl Indexer {
     where
         F: FnOnce() -> Result<Tensor>,
     {
+        let (qr_codes, qr_scales, x) = inputs;
+        let (rotation, source) = target;
         let tokens = x.len();
         let place = batch.place();
         let (page_size, plane_width) = {
@@ -910,7 +902,8 @@ impl Indexer {
                 sm100
                     && self.heads == 32
                     && self.dim == 128
-                    && candidates
+                    && batch
+                        .candidates
                         .as_ref()
                         .is_some_and(|c| self.ranks > 0 && c.len() == tokens / self.ranks)
             }
@@ -1079,7 +1072,7 @@ impl Indexer {
         // Level-2 candidate-filtered indexing (layers 24, 28, 32, 36): score ONLY the
         // `candidate_topk_blocks * candidate_block_size = 16,384` entries selected by layer 20.
         if self.uses_candidates
-            && let Some(cand) = candidates.as_ref()
+            && let Some(cand) = batch.candidates.as_ref()
         {
             // Up to 8 rows (concurrency 1 and 2 unsharded, concurrency 8 sharded over 4 ranks):
             // the fused consumer scores and selects each row in one 16-CTA cluster, started
@@ -1380,7 +1373,7 @@ impl Indexer {
 
             cand_started.map(Started::wait).transpose()?;
             if let Some(cand) = cand_out {
-                *candidates = Some(cand);
+                batch.candidates = Some(cand);
             }
             return Ok((out_list, query));
         }
@@ -1528,7 +1521,7 @@ impl Indexer {
         drop(planes);
         let query = make_query()?;
         if let Some(cand) = cand_out {
-            *candidates = Some(cand);
+            batch.candidates = Some(cand);
         }
         if sharded {
             let mut list = Tensor::temporary(&[tokens, self.topk], DType::I32);
@@ -1539,13 +1532,18 @@ impl Indexer {
     }
 }
 
-/// What a layer reads of the batch: positions, offsets, page tables, cache slots and all 16 planes.
+/// What a layer reads and carries across one forward step: positions, offsets, page tables,
+/// cache slots, all 16 planes, rotary tables, and sparse indexer selection/dedup caches.
 pub struct Lent<'a> {
     pub positions: &'a Tensor,
     pub offsets: &'a Tensor,
     pub tables: Tensor,
     pub slots: Tensor,
     pub planes: RefCell<Vec<Tensor>>,
+    pub rope: &'a Rope,
+    pub selection: Option<Tensor>,
+    pub candidates: Option<Tensor>,
+    pub dedup: Option<(usize, usize, Tensor, Tensor)>,
 }
 
 impl Lent<'_> {

@@ -11,43 +11,18 @@ use layers::ops::{AllReduce, AllReduceArgs, RmsNorm as RmsNormOp, RmsNormArgs, T
 
 use super::{
     DsparkReduceArgmax, DsparkReduceArgmaxArgs, HC_ALLREDUCE_LAMPORT_SM100, HC_ROPE_QUANT_SM100,
-    HC_SPREAD_OVERLAP_SM100, Param, device_sms, is_sm100, launch, warps,
+    HC_SPREAD_OVERLAP_SM100, LAMPORT_ARGMAX_SLOT_BYTES, LAMPORT_DATA_IN_BYTES,
+    LAMPORT_DATA_SLOT_BYTES, LAMPORT_EMPTY, LAMPORT_FLAG_INPUT_F32, LAMPORT_FLAG_SKIP_PUBLISH,
+    LAMPORT_FLAG_SWIZZLE_SCALES, LAMPORT_MAX_ROUTES, LAMPORT_RINGS_BYTES,
+    LAMPORT_RINGS_LOCAL_BYTES, LAMPORT_TWO_SHOT_BYTES, LAMPORT_TWO_SHOT_LOCAL_BYTES,
+    LAMPORT_TWO_SHOT_WINDOW_BYTES, Param, device_sms, is_sm100, launch, warps,
 };
 
-const MIB: usize = 1024 * 1024;
-
-/// One data ring slot of `hc_allreduce_lamport_sm100.cu` (`kDataSlotBytes`); its first half
-/// holds one input lane per rank (`kBtInBytes`).
-const LAMPORT_DATA_SLOT_BYTES: usize = 8 * MIB;
-const LAMPORT_DATA_IN_BYTES: usize = 4 * MIB;
-const LAMPORT_ARGMAX_SLOT_BYTES: usize = 128 * 1024;
-/// The two-shot window (`kTwoShotBytes`): the largest fused HC payload.
-const LAMPORT_TWO_SHOT_WINDOW_BYTES: usize = 24 * MIB;
-
-/// The Lamport rings' symmetric buffer: three data ring slots and three argmax ring slots
-/// (`kRingsBytes`), and each ring's state (`kRingsLocalBytes`). It is filled with the rings'
-/// empty value, `0x8000` in every BF16 word, when the communicator makes it, so no launch
-/// initializes the rings. The name is the ring protocol's (entries self-cleaned to the empty
-/// value, a published sequence word for producers that store into the ring): a module whose
-/// protocol differs names another buffer.
+/// The Lamport rings' symmetric buffer name (layout constants in `super`).
 const LAMPORT_RINGS: &str = "deepseek-v41/lamport_rings";
-const LAMPORT_RINGS_BYTES: usize = 3 * LAMPORT_DATA_SLOT_BYTES + 3 * LAMPORT_ARGMAX_SLOT_BYTES;
-const LAMPORT_RINGS_LOCAL_BYTES: usize = 512;
-const LAMPORT_EMPTY: u16 = 0x8000;
 
-/// The fused two-shot's symmetric buffer: the window and its barrier flag
-/// (`kTwoShotRegionBytes`), and the barrier's state (`kTwoShotLocalBytes`), zero-filled.
+/// The fused two-shot's symmetric buffer name (layout constants in `super`).
 const LAMPORT_TWO_SHOT: &str = "deepseek-v41/lamport_two_shot";
-const LAMPORT_TWO_SHOT_BYTES: usize = LAMPORT_TWO_SHOT_WINDOW_BYTES + 128;
-const LAMPORT_TWO_SHOT_LOCAL_BYTES: usize = 256;
-
-// Upper-bit op flags packed into `hlse_dsv41_lamport_call::op` (matching
-// `hc_allreduce_lamport_sm100.cu`).
-const LAMPORT_FLAG_SWIZZLE_SCALES: usize = 1 << 8;
-const LAMPORT_FLAG_INPUT_F32: usize = 1 << 9;
-const LAMPORT_FLAG_SKIP_PUBLISH: usize = 1 << 10;
-/// The most routed rows the fused HC collectives add to a row of an FP32 input (`kMaxRoutes`).
-const LAMPORT_MAX_ROUTES: usize = 6;
 
 /// The Lamport rings' symmetric buffer on `axis` ([`LAMPORT_RINGS`]), `None` unless the device
 /// is Blackwell (`sm_100`) and the axis has symmetric buffers over 2, 4 or 8 ranks, the ranks the
@@ -182,6 +157,136 @@ struct HcSpreadKernel;
 
 const MIX_DEPTH: usize = 32;
 
+fn launch_hc_mix(
+    x: &Tensor,
+    weight: &Tensor,
+    dims: (usize, usize, usize, usize),
+    sm100_hc_shape: bool,
+    sms: usize,
+) -> Result<(usize, Tensor)> {
+    let (tokens, width, mixes, padded) = dims;
+    if sm100_hc_shape {
+        let tiles = tokens.div_ceil(64);
+        let target_runs = (2 * sms).div_ceil(tiles).clamp(1, (width / 128).max(1));
+        let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
+        let runs = width.div_ceil(chunk);
+        let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
+        let module = compute::module(
+            HC_ROPE_QUANT_SM100,
+            &[("kernel", Value::Text("hc_mix_tcgen05_sm100"))],
+        )?;
+        let mut args = vec![
+            Arg::Read(x),
+            Arg::Read(weight),
+            Arg::Write(&mut partial),
+            Arg::from(tokens),
+            Arg::from(width),
+            Arg::from(chunk),
+        ];
+        compute::launch(
+            &module,
+            Grid {
+                blocks: [tiles, runs, 1],
+            },
+            &mut args,
+        )?;
+        return Ok((runs, partial));
+    }
+
+    let (block_t, warp_count) = match tokens {
+        0..=256 => (16, 4),
+        _ => (128, 8),
+    };
+    let tiles = tokens.div_ceil(block_t);
+    let runs = (2 * sms).div_ceil(tiles).clamp(1, (width / 256).max(1));
+    let chunk = width.div_ceil(runs).div_ceil(MIX_DEPTH) * MIX_DEPTH;
+    let runs = width.div_ceil(chunk);
+    let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
+    launch(
+        "hc_mix",
+        vec![
+            Param::Read("x_ptr", x),
+            Param::Read("fn_ptr", weight),
+            Param::Write("partial_ptr", &mut partial),
+            Param::Int("tokens", tokens),
+            Param::Int("width", width),
+            Param::Int("chunk", chunk),
+        ],
+        &[
+            ("MIXES", Value::from(mixes)),
+            ("PADDED", Value::from(padded)),
+            ("BLOCK_T", Value::from(block_t)),
+            ("BLOCK_K", Value::from(MIX_DEPTH)),
+            warps(warp_count),
+        ],
+        [tiles, runs, 1],
+    )?;
+    Ok((runs, partial))
+}
+
+fn launch_hc_weights(
+    a: HcSpreadArgs<'_>,
+    partial: &mut Tensor,
+    dims: (usize, usize, usize, usize, usize),
+    runs: usize,
+    sm100: bool,
+) -> Result<()> {
+    let (tokens, width, hc, mixes, padded) = dims;
+    if sm100
+        && hc == 4
+        && mixes == 24
+        && padded == 32
+        && a.iterations >= 1
+        && a.scale.dtype() == DType::F32
+        && a.base.dtype() == DType::F32
+        && a.out.dtype() == DType::F32
+    {
+        // Above sixteen tokens the `tcgen05` mix already ran on the main stream; only its
+        // Sinkhorn weights remain, and the overlap module's entry owns that reduction.
+        let module = compute::module(HC_SPREAD_OVERLAP_SM100, &[])?;
+        let mut args = vec![
+            Arg::Read(a.x),
+            Arg::Read(a.weight),
+            Arg::Read(a.scale),
+            Arg::Read(a.base),
+            Arg::Write(partial),
+            Arg::Write(a.out),
+            Arg::from(tokens),
+            Arg::from(width),
+            Arg::from(0usize),
+            Arg::from(runs),
+            Arg::from(a.iterations),
+            Arg::from(a.norm_eps),
+            Arg::from(a.eps),
+            Arg::from(2usize),
+        ];
+        return compute::launch(&module, Grid::linear(1), &mut args);
+    }
+
+    launch(
+        "hc_mix_weights",
+        vec![
+            Param::Read("partial_ptr", partial),
+            Param::Read("scale_ptr", a.scale),
+            Param::Read("base_ptr", a.base),
+            Param::Write("out_ptr", a.out),
+            Param::Int("tokens", tokens),
+            Param::Int("width", width),
+            Param::Int("runs", runs),
+            Param::Int("iterations", a.iterations),
+            Param::Float("norm_eps", a.norm_eps),
+            Param::Float("eps", a.eps),
+        ],
+        &[
+            ("HC", Value::from(hc)),
+            ("MIXES", Value::from(mixes)),
+            ("PADDED", Value::from(padded)),
+            warps(1),
+        ],
+        [tokens, 1, 1],
+    )
+}
+
 impl Kernel<HcSpread> for HcSpreadKernel {
     fn launch(&self, a: HcSpreadArgs<'_>) -> Result<()> {
         let tokens = a.x.len();
@@ -203,124 +308,19 @@ impl Kernel<HcSpread> for HcSpreadKernel {
             && a.x.dtype() == DType::Bf16
             && a.weight.dtype() == DType::F32;
 
-        let (runs, mut partial) = if sm100_hc_shape {
-            let tiles = tokens.div_ceil(64);
-            let target_runs = (2 * sms).div_ceil(tiles).clamp(1, (width / 128).max(1));
-            let chunk = width.div_ceil(target_runs).div_ceil(128) * 128;
-            let runs = width.div_ceil(chunk);
-            let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
-            let module = compute::module(
-                HC_ROPE_QUANT_SM100,
-                &[("kernel", Value::Text("hc_mix_tcgen05_sm100"))],
-            )?;
-            let mut args = vec![
-                Arg::Read(a.x),
-                Arg::Read(a.weight),
-                Arg::Write(&mut partial),
-                Arg::from(tokens),
-                Arg::from(width),
-                Arg::from(chunk),
-            ];
-            compute::launch(
-                &module,
-                Grid {
-                    blocks: [tiles, runs, 1],
-                },
-                &mut args,
-            )?;
-            (runs, partial)
-        } else {
-            let (block_t, warp_count) = match tokens {
-                0..=256 => (16, 4),
-                _ => (128, 8),
-            };
-            let tiles = tokens.div_ceil(block_t);
-            let runs = (2 * sms).div_ceil(tiles).clamp(1, (width / 256).max(1));
-            let chunk = width.div_ceil(runs).div_ceil(MIX_DEPTH) * MIX_DEPTH;
-            let runs = width.div_ceil(chunk);
-            let mut partial = Tensor::temporary(&[runs, tokens, padded + 1], DType::F32);
-            let shape = [
-                ("MIXES", Value::from(mixes)),
-                ("PADDED", Value::from(padded)),
-            ];
-
-            launch(
-                "hc_mix",
-                vec![
-                    Param::Read("x_ptr", a.x),
-                    Param::Read("fn_ptr", a.weight),
-                    Param::Write("partial_ptr", &mut partial),
-                    Param::Int("tokens", tokens),
-                    Param::Int("width", width),
-                    Param::Int("chunk", chunk),
-                ],
-                &[
-                    shape[0].clone(),
-                    shape[1].clone(),
-                    ("BLOCK_T", Value::from(block_t)),
-                    ("BLOCK_K", Value::from(MIX_DEPTH)),
-                    warps(warp_count),
-                ],
-                [tiles, runs, 1],
-            )?;
-            (runs, partial)
-        };
-        if sm100
-            && hc == 4
-            && mixes == 24
-            && padded == 32
-            && a.iterations >= 1
-            && a.scale.dtype() == DType::F32
-            && a.base.dtype() == DType::F32
-            && a.out.dtype() == DType::F32
-        {
-            // Above sixteen tokens the `tcgen05` mix above already ran on the main stream; only
-            // its Sinkhorn weights remain, and the overlap module's entry owns that reduction.
-            let module = compute::module(HC_SPREAD_OVERLAP_SM100, &[])?;
-            let mut args = vec![
-                Arg::Read(a.x),
-                Arg::Read(a.weight),
-                Arg::Read(a.scale),
-                Arg::Read(a.base),
-                Arg::Write(&mut partial),
-                Arg::Write(a.out),
-                Arg::from(tokens),
-                Arg::from(width),
-                Arg::from(0usize),
-                Arg::from(runs),
-                Arg::from(a.iterations),
-                Arg::from(a.norm_eps),
-                Arg::from(a.eps),
-                Arg::from(2usize),
-            ];
-            return compute::launch(&module, Grid::linear(1), &mut args);
-        }
-
-        let shape = [
-            ("MIXES", Value::from(mixes)),
-            ("PADDED", Value::from(padded)),
-        ];
-        launch(
-            "hc_mix_weights",
-            vec![
-                Param::Read("partial_ptr", &partial),
-                Param::Read("scale_ptr", a.scale),
-                Param::Read("base_ptr", a.base),
-                Param::Write("out_ptr", a.out),
-                Param::Int("tokens", tokens),
-                Param::Int("width", width),
-                Param::Int("runs", runs),
-                Param::Int("iterations", a.iterations),
-                Param::Float("norm_eps", a.norm_eps),
-                Param::Float("eps", a.eps),
-            ],
-            &[
-                ("HC", Value::from(hc)),
-                shape[0].clone(),
-                shape[1].clone(),
-                warps(1),
-            ],
-            [tokens, 1, 1],
+        let (runs, mut partial) = launch_hc_mix(
+            a.x,
+            a.weight,
+            (tokens, width, mixes, padded),
+            sm100_hc_shape,
+            sms,
+        )?;
+        launch_hc_weights(
+            a,
+            &mut partial,
+            (tokens, width, hc, mixes, padded),
+            runs,
+            sm100,
         )
     }
 }

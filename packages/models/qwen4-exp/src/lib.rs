@@ -24,7 +24,6 @@ pub mod config;
 pub mod layer;
 mod model;
 pub mod mtp;
-pub mod rope;
 
 pub use config::{Config, LayerType, TextConfig};
 pub use layer::DecoderLayer;

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "device_state.cuh"
 #include "overlap_launch.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
@@ -706,16 +707,12 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
   DSV41_PDL_RELEASE();
 }
 
-// Configure `cudaSharedmemCarveoutMaxShared` once per device (`hlse_overlap::once_per_device`)
+// Configure `cudaSharedmemCarveoutMaxShared` once per device (`hlse_device::DeviceOnce`)
 // so started spread kernels never force a 32 KiB SMEM carveout eviction barrier against
 // main-stream `RouterOverlap`, `ExpertUp`, `shared_overlap`, or `BlockLinear` on Blackwell SMs.
-// The plan entry sets it before any capture of a launch; a launch without a plan before it sets
-// it under `cudaStreamCaptureModeRelaxed`, so a capture open elsewhere does not refuse the call.
 cudaError_t ensure_max_shared_carveout() {
-  static std::atomic<bool> done[hlse_overlap::kMaxDevices]{};
-  return hlse_overlap::once_per_device(done, [] {
-    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+  static hlse_device::DeviceOnce once;
+  return once.run_current([]() -> cudaError_t {
     const void* const kernels[5] = {
         reinterpret_cast<const void*>(hc_mix_bt4_sm100),
         reinterpret_cast<const void*>(hc_mix_bt8_sm100),
@@ -723,21 +720,16 @@ cudaError_t ensure_max_shared_carveout() {
         reinterpret_cast<const void*>(hc_mix_weights_sm100),
         reinterpret_cast<const void*>(hc_mix_weights_warp_sm100),
     };
-    cudaError_t err = cudaSuccess;
     for (int i = 0; i < 5; ++i) {
-      err = cudaFuncSetAttribute(
+      const cudaError_t err = cudaFuncSetAttribute(
           kernels[i],
           cudaFuncAttributePreferredSharedMemoryCarveout,
           cudaSharedmemCarveoutMaxShared);
       if (err != cudaSuccess) {
-        break;
+        return err;
       }
     }
-    if (swapped) {
-      cudaStreamCaptureMode restore_mode = prev_mode;
-      (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
-    }
-    return err;
+    return cudaSuccess;
   });
 }
 

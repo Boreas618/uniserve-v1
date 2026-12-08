@@ -686,29 +686,34 @@ int refuse(hlse_hyper_mixer_call* call, const char* message) {
   return 1;
 }
 
+constexpr int kMaxDevices = 64;
+
 // Raises the large kernel's dynamic shared memory to `kLargeSmemBytes` on the current device, once
-// per device; the plan entry raises it before any capture of a launch.
-bool ensure_large_smem() {
+// per device; the plan entry raises it before any capture of a launch. Returns
+// `cudaErrorInvalidDevice` if the active device ordinal is outside `[0, kMaxDevices)`.
+cudaError_t ensure_large_smem() {
   static std::atomic<uint64_t> configured{0ULL};
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-    return cudaFuncSetAttribute(
-               hlse_hyper_mixer_large_kernel,
-               cudaFuncAttributeMaxDynamicSharedMemorySize,
-               kLargeSmemBytes) == cudaSuccess;
+  const cudaError_t dev_err = cudaGetDevice(&dev);
+  if (dev_err != cudaSuccess) {
+    return dev_err;
+  }
+  if (dev < 0 || dev >= kMaxDevices) {
+    return cudaErrorInvalidDevice;
   }
   const uint64_t bit = 1ULL << static_cast<unsigned int>(dev);
   if ((configured.load(std::memory_order_acquire) & bit) != 0ULL) {
-    return true;
+    return cudaSuccess;
   }
-  if (cudaFuncSetAttribute(
-          hlse_hyper_mixer_large_kernel,
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          kLargeSmemBytes) != cudaSuccess) {
-    return false;
+  const cudaError_t attr_err = cudaFuncSetAttribute(
+      hlse_hyper_mixer_large_kernel,
+      cudaFuncAttributeMaxDynamicSharedMemorySize,
+      kLargeSmemBytes);
+  if (attr_err != cudaSuccess) {
+    return attr_err;
   }
   configured.fetch_or(bit, std::memory_order_release);
-  return true;
+  return cudaSuccess;
 }
 
 // Whether a cooperative launch of `kernel` over `grid` CTAs of `block` threads and `smem_bytes`
@@ -719,9 +724,13 @@ bool ensure_large_smem() {
 // occupancy cannot be read fits no grid.
 template <typename KernelFn>
 bool fits_cooperative_grid(
-    std::atomic<int> (&resident)[64], KernelFn kernel, int grid, int block, int smem_bytes) {
+    std::atomic<int> (&resident)[kMaxDevices],
+    KernelFn kernel,
+    int grid,
+    int block,
+    int smem_bytes) {
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
     return false;
   }
   int ctas = resident[dev].load(std::memory_order_relaxed);
@@ -740,9 +749,9 @@ bool fits_cooperative_grid(
 }
 
 // The resident-CTA caches of the module's three kernels (`fits_cooperative_grid`).
-std::atomic<int> small_one_resident[64]{};
-std::atomic<int> small_four_resident[64]{};
-std::atomic<int> large_resident[64]{};
+std::atomic<int> small_one_resident[kMaxDevices]{};
+std::atomic<int> small_four_resident[kMaxDevices]{};
+std::atomic<int> large_resident[kMaxDevices]{};
 
 // What `use_impl` does with the kernel the call selects: the plan entry's host work alone
 // (the attribute and the occupancy reads the selection makes), or that work and the launch.
@@ -836,8 +845,11 @@ int use_impl(hlse_hyper_mixer_call* call, void* stream) {
     if (call->partial_buf == nullptr) {
       return refuse(call, "hyper_mixer requires partial_buf for large cooperative launch");
     }
-    if (!ensure_large_smem() ||
-        !fits_cooperative_grid(
+    const cudaError_t smem_err = ensure_large_smem();
+    if (smem_err != cudaSuccess) {
+      return refuse(call, cudaGetErrorString(smem_err));
+    }
+    if (!fits_cooperative_grid(
             large_resident, hlse_hyper_mixer_large_kernel, kLargeGrid, 256, kLargeSmemBytes)) {
       return refuse(call, "hyper_mixer cooperative large grid exceeds device occupancy");
     }

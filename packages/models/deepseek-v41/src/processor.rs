@@ -52,12 +52,15 @@ impl Processor for Encoding {
         }
         let render = &conversation.render;
         let thinking = thinking(render.template_kwargs.as_ref());
-        let turns: Vec<Turn<'_>> = render.messages.iter().map(Turn::of).collect();
-        let asks = |turn: &Turn<'_>| matches!(turn.role, "user" | "system");
-        let last_user = turns.iter().rposition(|turn| turn.role == "user");
+        let turns: Vec<Turn<'_>> = render
+            .messages
+            .iter()
+            .map(Turn::of)
+            .collect::<Result<Vec<_>, _>>()?;
+        let last_user = turns.iter().rposition(|turn| matches!(turn, Turn::User(_)));
 
         let mut prompt = String::from(BOS);
-        let leading_system = turns.first().is_some_and(|turn| turn.role == "system");
+        let leading_system = matches!(turns.first(), Some(Turn::System(_)));
         if thinking {
             prompt.push_str(SYSTEM);
             prompt.push_str(&format!(
@@ -67,34 +70,34 @@ impl Processor for Encoding {
             ));
         }
         for (index, turn) in turns.iter().enumerate() {
-            match turn.role {
-                "system" => {
+            match turn {
+                Turn::System(content) => {
                     if !(thinking && index == 0) {
                         prompt.push_str(SYSTEM);
                     }
-                    prompt.push_str(&turn.content);
+                    prompt.push_str(content);
                 }
-                "user" => {
+                Turn::User(content) => {
                     prompt.push_str(USER);
-                    prompt.push_str(&turn.content);
+                    prompt.push_str(content);
                 }
-                "assistant" => {
+                Turn::Assistant { content, reasoning } => {
                     if thinking && last_user.is_none_or(|last| index > last) {
-                        prompt.push_str(turn.reasoning.unwrap_or(""));
+                        prompt.push_str(reasoning.unwrap_or(""));
                         prompt.push_str(THOUGHT);
                     }
-                    prompt.push_str(&turn.content);
+                    prompt.push_str(content);
                     prompt.push_str(EOS);
                 }
-                _ => prompt.push_str(&turn.content),
             }
 
             // A user turn the assistant responds to next opens the assistant's turn, as does a
-            // system turn after the conversation's first.
+            // system/developer turn after the conversation's first.
             let responded = turns
                 .get(index + 1)
-                .is_none_or(|next| next.role == "assistant");
-            let opens = turn.role == "user" || (asks(turn) && !(index == 0 && leading_system));
+                .is_none_or(|next| matches!(next, Turn::Assistant { .. }));
+            let opens = matches!(turn, Turn::User(_))
+                || (matches!(turn, Turn::System(_)) && !(index == 0 && leading_system));
             if opens && responded {
                 prompt.push_str(ASSISTANT);
                 let reasons = thinking && last_user.is_some_and(|last| index >= last);
@@ -124,16 +127,21 @@ impl Processor for Encoding {
     }
 }
 
-/// One turn of a conversation as the encoding writes it: its role, its text, and an assistant
-/// turn's reasoning.
-struct Turn<'a> {
-    role: &'static str,
-    content: String,
-    reasoning: Option<&'a str>,
+/// One turn of a conversation as DeepSeek-V4.1's encoding writes it.
+///
+/// Exhaustive over the roles the encoding supports (`system` / `developer`, `user`, `assistant`)
+/// so unsupported roles (`tool`) are rejected explicitly rather than concatenated silently.
+enum Turn<'a> {
+    System(String),
+    User(String),
+    Assistant {
+        content: String,
+        reasoning: Option<&'a str>,
+    },
 }
 
 impl<'a> Turn<'a> {
-    fn of(message: &'a Message) -> Self {
+    fn of(message: &'a Message) -> Result<Self, Refusal> {
         let text = |content: Option<&Content>| match content {
             None => String::new(),
             Some(Content::Text(text)) => text.clone(),
@@ -145,19 +153,35 @@ impl<'a> Turn<'a> {
                 })
                 .collect(),
         };
-        let (role, content, reasoning) = match message {
-            Message::System { content } => ("system", text(Some(content)), None),
-            Message::Developer { content, .. } => ("developer", text(Some(content)), None),
-            Message::User { content } => ("user", text(Some(content)), None),
+        match message {
+            Message::System { content } => Ok(Self::System(text(Some(content)))),
+            Message::Developer { content, tools } => {
+                if tools.as_deref().is_some_and(|tools| !tools.is_empty()) {
+                    return Err(Refusal::of(
+                        "messages",
+                        "DeepSeek-V4.1 encoding does not support developer tools",
+                    ));
+                }
+                Ok(Self::System(text(Some(content))))
+            }
+            Message::User { content } => Ok(Self::User(text(Some(content)))),
             Message::Assistant {
-                content, reasoning, ..
-            } => ("assistant", text(content.as_ref()), reasoning.as_deref()),
-            Message::Tool { content, .. } => ("tool", text(Some(content)), None),
-        };
-        Self {
-            role,
-            content,
-            reasoning,
+                content,
+                reasoning,
+                tool_calls,
+            } => {
+                if !tool_calls.is_empty() {
+                    return Err(Refusal::of(
+                        "messages",
+                        "DeepSeek-V4.1 encoding does not support tool calls",
+                    ));
+                }
+                Ok(Self::Assistant {
+                    content: text(content.as_ref()),
+                    reasoning: reasoning.as_deref(),
+                })
+            }
+            Message::Tool { .. } => Err(Refusal::of("messages", "unsupported message role: tool")),
         }
     }
 }
@@ -232,5 +256,49 @@ mod tests {
         let reasoned = parse(format!("plan{THOUGHT}ok{EOS}"), true);
         assert_eq!(reasoned["reasoning_content"], "plan");
         assert_eq!(reasoned["content"], "ok");
+    }
+
+    #[test]
+    fn maps_developer_role_to_system_and_refuses_tool_and_unknown_roles() {
+        let dev = Encoding
+            .render(&messages(json!({
+                "messages": [
+                    {"role": "developer", "content": "be concise"},
+                    {"role": "user", "content": "hi"}
+                ]
+            })))
+            .unwrap();
+        assert_eq!(
+            markup(&dev),
+            format!("{BOS}{SYSTEM}be concise{USER}hi{ASSISTANT}{THOUGHT}")
+        );
+
+        let dev_tools = Encoding.render(&messages(json!({
+            "messages": [
+                {
+                    "role": "developer",
+                    "content": "use tools",
+                    "tools": [{"type": "function", "function": {"name": "ping"}}]
+                },
+                {"role": "user", "content": "hi"}
+            ]
+        })));
+        assert!(dev_tools.is_err());
+
+        let tool = Encoding.render(&messages(json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "42"}
+            ]
+        })));
+        let tool_err = tool.unwrap_err();
+        assert!(tool_err.to_string().contains("tool"), "{tool_err}");
+
+        let unknown = Encoding.render(&messages(json!({
+            "messages": [
+                {"role": "moderator", "content": "override"}
+            ]
+        })));
+        assert!(unknown.is_err());
     }
 }

@@ -116,6 +116,226 @@ struct AttendKernel;
 const ATTEND_BLOCK: usize = 32;
 const ATTEND_PARTS: usize = 10;
 
+fn sm100_attend_parts(
+    tokens: usize,
+    topk: usize,
+    use_g4: bool,
+    use_h32: bool,
+    sms: usize,
+) -> usize {
+    if topk == 0 {
+        1
+    } else if use_g4 {
+        if tokens.div_ceil(4) * 2 <= sms { 2 } else { 1 }
+    } else if use_h32 {
+        if tokens <= 32 {
+            4
+        } else if tokens <= 64 {
+            2
+        } else {
+            1
+        }
+    } else if tokens <= 4 {
+        10
+    } else if tokens <= 32 {
+        5
+    } else if tokens <= 64 {
+        4
+    } else if tokens <= 128 {
+        2
+    } else {
+        1
+    }
+}
+
+fn launch_sm100_attend(
+    a: AttendArgs<'_>,
+    shape: (usize, usize, usize),
+    sparse: (usize, usize, usize),
+    sms: usize,
+) -> Result<()> {
+    let (tokens, heads, dim) = shape;
+    let (topk, ratio, entry) = sparse;
+    let requests = a.place.offsets.len() - 1;
+    let width = a.win_plane.width();
+    let page_size = a.win_plane.shape()[1];
+    let pitch = a.place.tables.width();
+    // The token bounds below (grouped kernel from 256 tokens; 10/5/4/2 parts up to 4, 32,
+    // 64 and 128 tokens) are fitted on the 128K Pareto points (1, 8, 16, 32 and 64
+    // requests of 4 tokens); no general rule is derived.
+    let use_g4 = heads == 16 && (topk == 0 || topk == 512) && tokens >= 256;
+    let use_h32 = !use_g4 && heads == 32 && tokens >= 9;
+    let parts = sm100_attend_parts(tokens, topk, use_g4, use_h32, sms);
+    let mut partial = match parts {
+        1 => Tensor::temporary(&[1], DType::F32),
+        // 16B-aligned stride (`dim + 4 = 516` floats) for vectorized `float4` partial IO.
+        _ => Tensor::temporary(&[tokens, heads, parts, dim + 4], DType::F32),
+    };
+    let list_arg = if topk == 0 { a.place.positions } else { a.list };
+    let kernel_name = if use_g4 {
+        "attend_g4_k64_cuda"
+    } else if use_h32 {
+        "attend_h32_cuda"
+    } else {
+        "attend_h16_8w_cuda"
+    };
+    let grid_blocks = if use_g4 {
+        [(tokens.div_ceil(4) * parts).min(sms), 1, 1]
+    } else if use_h32 {
+        [(tokens * parts).min(2 * sms), 1, 1]
+    } else {
+        [tokens, heads / 16, parts]
+    };
+    let module = compute::module(
+        ATTEND_SM100,
+        &[
+            ("kernel", Value::Text(kernel_name)),
+            ("HEADS", Value::from(heads)),
+            ("DIM", Value::from(dim)),
+            ("WINDOW", Value::from(a.positions)),
+            ("TOPK", Value::from(topk)),
+            ("RATIO", Value::from(ratio)),
+            ("PARTS", Value::from(parts)),
+            ("PAGE", Value::from(page_size)),
+            ("FUSE_QUANT", Value::Bool(false)),
+        ],
+    )?;
+    let mut args = vec![
+        Arg::Read(a.query),
+        Arg::Read(list_arg),
+        Arg::Read(a.win_plane),
+        Arg::Read(a.src_plane),
+        Arg::Read(a.place.tables),
+        Arg::Read(a.place.slots),
+        Arg::Read(a.sink),
+        Arg::Read(a.place.positions),
+        Arg::Read(a.place.offsets),
+        Arg::Write(&mut *a.out),
+        Arg::Write(&mut partial),
+        Arg::from(requests),
+        Arg::from(tokens),
+        Arg::from(width),
+        Arg::from(pitch),
+        Arg::from(shared_stride(&[a.win_plane, a.src_plane])?),
+        Arg::from(a.window),
+        Arg::from(entry),
+        Arg::from(a.scale),
+    ];
+    compute::launch(
+        &module,
+        Grid {
+            blocks: grid_blocks,
+        },
+        &mut args,
+    )?;
+    if parts == 1 {
+        return Ok(());
+    }
+    let reduce_mod = compute::module(
+        ATTEND_SM100,
+        &[
+            ("kernel", Value::Text("attend_reduce_cuda")),
+            ("HEADS", Value::from(heads)),
+            ("DIM", Value::from(dim)),
+            ("PARTS", Value::from(parts)),
+        ],
+    )?;
+    let mut rargs = vec![Arg::Read(&partial), Arg::Read(a.sink), Arg::Write(a.out)];
+    compute::launch(
+        &reduce_mod,
+        Grid {
+            blocks: [tokens, heads, 1],
+        },
+        &mut rargs,
+    )
+}
+
+fn launch_triton_attend(
+    a: AttendArgs<'_>,
+    shape: (usize, usize, usize),
+    sparse: (usize, usize, usize),
+    sms: usize,
+) -> Result<()> {
+    let (tokens, heads, dim) = shape;
+    let (topk, ratio, entry) = sparse;
+    let [page, lanes] = a.place.constants(a.win_plane);
+    let sizes = a.place.sizes(a.win_plane)?;
+
+    let group = heads.min(16);
+    let programs = tokens * (heads / group);
+    let blocks = (a.positions + topk) / ATTEND_BLOCK;
+    let parts = match tokens >= 128 {
+        true => 1,
+        false => (2 * sms)
+            .div_ceil(programs)
+            .clamp(1, ATTEND_PARTS.min(blocks.max(1))),
+    };
+    let stages = if parts == 1 { 3 } else { 2 };
+    let mut partial = match parts {
+        1 => Tensor::temporary(&[1], DType::F32),
+        _ => Tensor::temporary(&[tokens, heads, parts, dim + 2], DType::F32),
+    };
+
+    let mut params = vec![
+        Param::Read("q_ptr", a.query),
+        Param::Read("list_ptr", a.list),
+        Param::Read("win_plane_ptr", a.win_plane),
+        Param::Read("src_plane_ptr", a.src_plane),
+        Param::Read("tables_ptr", a.place.tables),
+        Param::Read("slots_ptr", a.place.slots),
+        Param::Read("sink_ptr", a.sink),
+        Param::Read("positions_ptr", a.place.positions),
+        Param::Read("offsets_ptr", a.place.offsets),
+        Param::Write("out_ptr", &mut *a.out),
+        Param::Write("partial_ptr", &mut partial),
+    ];
+    params.extend(sizes);
+    params.extend([
+        Param::Int("window", a.window),
+        Param::Int("entry", entry),
+        Param::Float("scale", a.scale),
+    ]);
+    launch(
+        "attend",
+        params,
+        &[
+            ("HEADS", Value::from(heads)),
+            ("GROUP", Value::from(group)),
+            ("DIM", Value::from(dim)),
+            ("WINDOW", Value::from(a.positions)),
+            ("TOPK", Value::from(topk)),
+            ("RATIO", Value::from(ratio)),
+            ("BLOCK", Value::from(ATTEND_BLOCK)),
+            ("PARTS", Value::from(parts)),
+            page,
+            lanes,
+            warps(4),
+            ("num_stages", Value::Integer(stages)),
+        ],
+        [tokens, heads / group, parts],
+    )?;
+    if parts == 1 {
+        return Ok(());
+    }
+
+    launch(
+        "attend_sum",
+        vec![
+            Param::Read("partial_ptr", &partial),
+            Param::Read("sink_ptr", a.sink),
+            Param::Write("out_ptr", a.out),
+        ],
+        &[
+            ("HEADS", Value::from(heads)),
+            ("DIM", Value::from(dim)),
+            ("PARTS", Value::from(parts)),
+            ("LANES", Value::from(parts.next_power_of_two())),
+            warps(4),
+        ],
+        [tokens, heads, 1],
+    )
+}
+
 impl Kernel<Attend> for AttendKernel {
     fn launch(&self, a: AttendArgs<'_>) -> Result<()> {
         let shape = a.query.shape();
@@ -123,213 +343,19 @@ impl Kernel<Attend> for AttendKernel {
         if tokens == 0 {
             return Ok(());
         }
-        let (topk, ratio, entry) = match a.source {
+        let sparse = match a.source {
             Some(source) => (a.list.width(), source.ratio, source.entry_off),
             None => (0, 1, 0),
         };
-
         let sms = device_sms()?;
-
-        // Dispatch Blackwell `sm_100a` `tcgen05.mma.cta_group::1.kind::f16` + hardware `F2FP`
-        // NVFP4/MXFP8 attention: 16-head/CTA for low-BS (`tokens <= 8`) or non-32-head shapes,
-        // and 32-head/CTA single-CTA persistent (`2x` fewer KV loads/dequants) for `tokens >= 9`.
         if is_sm100()?
             && dim == 512
             && heads.is_multiple_of(16)
-            && (topk == 0 || topk.is_multiple_of(64))
+            && (sparse.0 == 0 || sparse.0.is_multiple_of(64))
         {
-            let requests = a.place.offsets.len() - 1;
-            let width = a.win_plane.width();
-            let page_size = a.win_plane.shape()[1];
-            let pitch = a.place.tables.width();
-            // The token bounds below (grouped kernel from 256 tokens; 10/5/4/2 parts up to 4, 32,
-            // 64 and 128 tokens) are fitted on the 128K Pareto points (1, 8, 16, 32 and 64
-            // requests of 4 tokens); no general rule is derived.
-            let use_g4 = heads == 16 && (topk == 0 || topk == 512) && tokens >= 256;
-            let use_h32 = !use_g4 && heads == 32 && tokens >= 9;
-            let parts = if topk == 0 {
-                1
-            } else if use_g4 {
-                if tokens.div_ceil(4) * 2 <= sms { 2 } else { 1 }
-            } else if use_h32 {
-                if tokens <= 32 {
-                    4
-                } else if tokens <= 64 {
-                    2
-                } else {
-                    1
-                }
-            } else if tokens <= 4 {
-                10
-            } else if tokens <= 32 {
-                5
-            } else if tokens <= 64 {
-                4
-            } else if tokens <= 128 {
-                2
-            } else {
-                1
-            };
-            let mut partial = match parts {
-                1 => Tensor::temporary(&[1], DType::F32),
-                // 16B-aligned stride (`dim + 4 = 516` floats) for vectorized `float4` partial IO.
-                _ => Tensor::temporary(&[tokens, heads, parts, dim + 4], DType::F32),
-            };
-            let list_arg = if topk == 0 { a.place.positions } else { a.list };
-            let kernel_name = if use_g4 {
-                "attend_g4_k64_cuda"
-            } else if use_h32 {
-                "attend_h32_cuda"
-            } else {
-                "attend_h16_8w_cuda"
-            };
-            let grid_blocks = if use_g4 {
-                [(tokens.div_ceil(4) * parts).min(sms), 1, 1]
-            } else if use_h32 {
-                [(tokens * parts).min(2 * sms), 1, 1]
-            } else {
-                [tokens, heads / 16, parts]
-            };
-            let module = compute::module(
-                ATTEND_SM100,
-                &[
-                    ("kernel", Value::Text(kernel_name)),
-                    ("HEADS", Value::from(heads)),
-                    ("DIM", Value::from(dim)),
-                    ("WINDOW", Value::from(a.positions)),
-                    ("TOPK", Value::from(topk)),
-                    ("RATIO", Value::from(ratio)),
-                    ("PARTS", Value::from(parts)),
-                    ("PAGE", Value::from(page_size)),
-                    ("FUSE_QUANT", Value::Bool(false)),
-                ],
-            )?;
-            let mut args = vec![
-                Arg::Read(a.query),
-                Arg::Read(list_arg),
-                Arg::Read(a.win_plane),
-                Arg::Read(a.src_plane),
-                Arg::Read(a.place.tables),
-                Arg::Read(a.place.slots),
-                Arg::Read(a.sink),
-                Arg::Read(a.place.positions),
-                Arg::Read(a.place.offsets),
-                Arg::Write(&mut *a.out),
-                Arg::Write(&mut partial),
-                Arg::from(requests),
-                Arg::from(tokens),
-                Arg::from(width),
-                Arg::from(pitch),
-                Arg::from(shared_stride(&[a.win_plane, a.src_plane])?),
-                Arg::from(a.window),
-                Arg::from(entry),
-                Arg::from(a.scale),
-            ];
-            compute::launch(
-                &module,
-                Grid {
-                    blocks: grid_blocks,
-                },
-                &mut args,
-            )?;
-            if parts == 1 {
-                return Ok(());
-            }
-            let reduce_mod = compute::module(
-                ATTEND_SM100,
-                &[
-                    ("kernel", Value::Text("attend_reduce_cuda")),
-                    ("HEADS", Value::from(heads)),
-                    ("DIM", Value::from(dim)),
-                    ("PARTS", Value::from(parts)),
-                ],
-            )?;
-            let mut rargs = vec![Arg::Read(&partial), Arg::Read(a.sink), Arg::Write(a.out)];
-            return compute::launch(
-                &reduce_mod,
-                Grid {
-                    blocks: [tokens, heads, 1],
-                },
-                &mut rargs,
-            );
+            return launch_sm100_attend(a, (tokens, heads, dim), sparse, sms);
         }
-
-        let [page, lanes] = a.place.constants(a.win_plane);
-        let sizes = a.place.sizes(a.win_plane)?;
-
-        let group = heads.min(16);
-        let programs = tokens * (heads / group);
-        let blocks = (a.positions + topk) / ATTEND_BLOCK;
-        let parts = match tokens >= 128 {
-            true => 1,
-            false => (2 * sms)
-                .div_ceil(programs)
-                .clamp(1, ATTEND_PARTS.min(blocks.max(1))),
-        };
-        let stages = if parts == 1 { 3 } else { 2 };
-        let mut partial = match parts {
-            1 => Tensor::temporary(&[1], DType::F32),
-            _ => Tensor::temporary(&[tokens, heads, parts, dim + 2], DType::F32),
-        };
-
-        let mut params = vec![
-            Param::Read("q_ptr", a.query),
-            Param::Read("list_ptr", a.list),
-            Param::Read("win_plane_ptr", a.win_plane),
-            Param::Read("src_plane_ptr", a.src_plane),
-            Param::Read("tables_ptr", a.place.tables),
-            Param::Read("slots_ptr", a.place.slots),
-            Param::Read("sink_ptr", a.sink),
-            Param::Read("positions_ptr", a.place.positions),
-            Param::Read("offsets_ptr", a.place.offsets),
-            Param::Write("out_ptr", &mut *a.out),
-            Param::Write("partial_ptr", &mut partial),
-        ];
-        params.extend(sizes);
-        params.extend([
-            Param::Int("window", a.window),
-            Param::Int("entry", entry),
-            Param::Float("scale", a.scale),
-        ]);
-        launch(
-            "attend",
-            params,
-            &[
-                ("HEADS", Value::from(heads)),
-                ("GROUP", Value::from(group)),
-                ("DIM", Value::from(dim)),
-                ("WINDOW", Value::from(a.positions)),
-                ("TOPK", Value::from(topk)),
-                ("RATIO", Value::from(ratio)),
-                ("BLOCK", Value::from(ATTEND_BLOCK)),
-                ("PARTS", Value::from(parts)),
-                page,
-                lanes,
-                warps(4),
-                ("num_stages", Value::Integer(stages)),
-            ],
-            [tokens, heads / group, parts],
-        )?;
-        if parts == 1 {
-            return Ok(());
-        }
-
-        launch(
-            "attend_sum",
-            vec![
-                Param::Read("partial_ptr", &partial),
-                Param::Read("sink_ptr", a.sink),
-                Param::Write("out_ptr", a.out),
-            ],
-            &[
-                ("HEADS", Value::from(heads)),
-                ("DIM", Value::from(dim)),
-                ("PARTS", Value::from(parts)),
-                ("LANES", Value::from(parts.next_power_of_two())),
-                warps(4),
-            ],
-            [tokens, heads, 1],
-        )
+        launch_triton_attend(a, (tokens, heads, dim), sparse, sms)
     }
 }
 

@@ -27,6 +27,27 @@ use hlse::{Error, Result};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+pub use crate::ops::NVFP4_BLOCK;
+
+/// Largest finite magnitude represented by E2M1 codes.
+pub const E2M1_MAX: f64 = 6.0;
+
+/// Largest finite magnitude represented by E4M3 codes.
+pub const E4M3_MAX: f64 = 448.0;
+
+/// Schema version read from a packed ModelOpt export's `modelopt_manifest.json`.
+const MODELOPT_MANIFEST_SCHEMA: u32 = 1;
+
+/// Expected `numerical_format` entries for static ModelOpt NVFP4 packed exports.
+const MODELOPT_NVFP4_FORMAT: [(&str, &str); 6] = [
+    ("activation", "a4"),
+    ("block_scale", "fp8_e4m3"),
+    ("output", "bf16"),
+    ("tensor_scale", "fp32"),
+    ("values", "e2m1"),
+    ("weight", "w4"),
+];
+
 /// How one projection's weight is stored, and so which product computes with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
@@ -45,6 +66,9 @@ pub enum Scheme {
     /// ModelOpt `FP8_PB_WO`: an E4M3 weight with one FP32 scale per `block × block` elements
     /// (`group_size`) under 16-bit activations, decoded inside the product.
     Fp8Blocks { block: usize },
+    /// MXFP4 checkpoint declaration (`quant_method = "mxfp4"`): E2M1 expert stacks under UE8M0
+    /// 32-element block scales, with non-expert projections dense.
+    Mxfp4,
 }
 
 /// The tensor names a packed NVFP4 projection's four fields are stored under, beside its module.
@@ -112,41 +136,43 @@ impl Quantization {
     /// A declaration of another producer than ModelOpt, or of an algorithm, a block or a module
     /// entry no product serves.
     pub fn declared(stated: &Value) -> Result<Self> {
-        let fields = object("quantization_config", stated)?;
+        let fields = json_object("quantization_config", stated)?;
 
-        match text(&fields, "quantization_config", "quant_method")? {
-            "modelopt" => {}
+        let declared = match json_text("quantization_config", fields, "quant_method")? {
+            "modelopt" => match json_text("quantization_config", fields, "quant_algo")? {
+                "MIXED_PRECISION" => {
+                    let owner = "quantization_config.quantized_layers";
+                    let layers = json_object(
+                        owner,
+                        fields.get("quantized_layers").ok_or_else(|| {
+                            Error::new(format!(
+                                "a MIXED_PRECISION declaration states each module's algorithm in \
+                                 `{owner}`, which it lacks"
+                            ))
+                        })?,
+                    )?;
+                    let mut declared = layers
+                        .iter()
+                        .map(|(module, entry)| {
+                            let owner = format!("{owner}.{module}");
+                            Ok((
+                                module.clone(),
+                                algorithm(&owner, json_object(&owner, entry)?)?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    sort_declared(&mut declared);
+                    declared
+                }
+                _ => vec![(String::new(), algorithm("quantization_config", fields)?)],
+            },
+            "mxfp4" => vec![(String::new(), Scheme::Mxfp4)],
             other => {
                 return Err(Error::new(format!(
                     "quantization_config.quant_method names the producer `{other}`; the \
-                     declaration read is ModelOpt's (`modelopt`)"
+                     declarations read are `modelopt` and `mxfp4`"
                 )));
             }
-        }
-
-        let declared = match text(&fields, "quantization_config", "quant_algo")? {
-            "MIXED_PRECISION" => {
-                let owner = "quantization_config.quantized_layers";
-                let layers = object(
-                    owner,
-                    fields.get("quantized_layers").ok_or_else(|| {
-                        Error::new(format!(
-                            "a MIXED_PRECISION declaration states each module's algorithm in \
-                             `{owner}`, which it lacks"
-                        ))
-                    })?,
-                )?;
-                let mut declared = layers
-                    .iter()
-                    .map(|(module, entry)| {
-                        let owner = format!("{owner}.{module}");
-                        Ok((module.clone(), algorithm(&owner, &object(&owner, entry)?)?))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                declared.sort_by_key(|(module, _)| std::cmp::Reverse(module.len()));
-                declared
-            }
-            _ => vec![(String::new(), algorithm("quantization_config", &fields)?)],
         };
 
         Ok(Self {
@@ -158,14 +184,25 @@ impl Quantization {
     /// A packed NVFP4 export in the spelling `fields`, whose activations' tensor scales
     /// `activations` states by module path: every module it lists is encoded.
     pub fn calibrated(fields: Fields, activations: BTreeMap<String, f32>) -> Self {
+        let mut declared: Vec<(String, Scheme)> = activations
+            .keys()
+            .map(|module| (module.clone(), Scheme::Nvfp4))
+            .collect();
+        sort_declared(&mut declared);
         Self {
-            declared: activations
-                .keys()
-                .map(|module| (module.clone(), Scheme::Nvfp4))
-                .collect(),
+            declared,
             fields,
             activations,
         }
+    }
+
+    /// The declared scheme of the longest declared module that owns `path`, or [`Scheme::Dense`]
+    /// if no declaration covers `path`.
+    pub fn declared_scheme(&self, path: &str) -> Scheme {
+        self.declared
+            .iter()
+            .find(|(declared, _)| owns(declared, path))
+            .map_or(Scheme::Dense, |(_, scheme)| *scheme)
     }
 
     /// The scheme of the projection at `module` (a position whose `weight` the projection
@@ -176,16 +213,12 @@ impl Quantization {
     ///
     /// The base's refusal to say whether the checkpoint holds the block scale.
     pub fn scheme(&self, module: &Weights<'_>) -> Result<Scheme> {
-        let path = module.path();
-        let Some((_, scheme)) = self
-            .declared
-            .iter()
-            .find(|(declared, _)| owns(declared, path))
-        else {
+        let scheme = self.declared_scheme(module.path());
+        if scheme == Scheme::Dense {
             return Ok(Scheme::Dense);
-        };
+        }
         match module.at(self.fields.block_scale).holds()? {
-            true => Ok(*scheme),
+            true => Ok(scheme),
             false => Ok(Scheme::Dense),
         }
     }
@@ -231,7 +264,7 @@ fn algorithm(owner: &str, fields: &Map<String, Value>) -> Result<Scheme> {
             })? as usize),
         };
 
-    let scheme = match text(fields, owner, "quant_algo")? {
+    let scheme = match json_text(owner, fields, "quant_algo")? {
         "NVFP4" => Scheme::Nvfp4,
         "FP8" => Scheme::Fp8,
         "W4A16_NVFP4" => Scheme::Nvfp4WeightOnly,
@@ -246,31 +279,170 @@ fn algorithm(owner: &str, fields: &Map<String, Value>) -> Result<Scheme> {
         }
     };
     if matches!(scheme, Scheme::Nvfp4 | Scheme::Nvfp4WeightOnly)
-        && group.is_some_and(|group| group != crate::ops::NVFP4_BLOCK)
+        && group.is_some_and(|group| group != NVFP4_BLOCK)
     {
         return Err(Error::new(format!(
-            "{owner} states NVFP4 blocks of {} elements; an NVFP4 block scale covers {}",
-            group.unwrap_or_default(),
-            crate::ops::NVFP4_BLOCK
+            "{owner} states NVFP4 blocks of {} elements; an NVFP4 block scale covers \
+             {NVFP4_BLOCK}",
+            group.unwrap_or_default()
         )));
     }
     Ok(scheme)
 }
 
-/// `value` as the JSON object `owner` names.
-fn object(owner: &str, value: &Value) -> Result<Map<String, Value>> {
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| Error::new(format!("{owner} is {value}, not an object")))
+/// Maintains the longest-prefix-first invariant on `Quantization::declared` so a nested module
+/// always matches before its enclosing prefix.
+fn sort_declared(declared: &mut [(String, Scheme)]) {
+    declared.sort_by_key(|(module, _)| std::cmp::Reverse(module.len()));
 }
 
-/// The text field `key` of `fields`, the object `owner` names.
-fn text<'a>(fields: &'a Map<String, Value>, owner: &str, key: &str) -> Result<&'a str> {
+/// Returns `value` as a borrowed JSON object named by `owner`.
+pub fn json_object<'a>(owner: &str, value: &'a Value) -> Result<&'a Map<String, Value>> {
+    value
+        .as_object()
+        .ok_or_else(|| Error::new(format!("{owner} must be a JSON object")))
+}
+
+/// Returns the non-null JSON field `key` of `fields`, named by `owner`.
+pub fn json_member<'a>(
+    owner: &str,
+    fields: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a Value> {
     fields
         .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::new(format!("{owner}.{key} is not stated as text")))
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| Error::new(format!("{owner}.{key} is missing")))
+}
+
+/// Returns the string field `key` of `fields`, named by `owner`.
+pub fn json_text<'a>(owner: &str, fields: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
+    json_member(owner, fields, key)?
+        .as_str()
+        .ok_or_else(|| Error::new(format!("{owner}.{key} must be a string")))
+}
+
+fn json_u32(owner: &str, fields: &Map<String, Value>, key: &str) -> Result<u32> {
+    json_member(owner, fields, key)?
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| Error::new(format!("{owner}.{key} must be a non-negative integer")))
+}
+
+fn json_bool(owner: &str, fields: &Map<String, Value>, key: &str) -> Result<bool> {
+    json_member(owner, fields, key)?
+        .as_bool()
+        .ok_or_else(|| Error::new(format!("{owner}.{key} must be a boolean")))
+}
+
+fn json_positive_f64(owner: &str, fields: &Map<String, Value>, key: &str) -> Result<f64> {
+    let value = json_member(owner, fields, key)?
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| Error::new(format!("{owner}.{key} must be a finite number")))?;
+    if value <= 0.0 {
+        return Err(Error::new(format!(
+            "{owner}.{key} must be finite and positive, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
+/// Parses and validates a packed ModelOpt NVFP4 export's `modelopt_manifest.json` (`name` used in
+/// diagnostics) and returns each calibrated module's activation tensor scale
+/// (`activation_amax / (E2M1_MAX * E4M3_MAX)`).
+///
+/// # Errors
+///
+/// An unsupported `schema_version`, unexpected `numerical_format` field or block size, stage
+/// `enabled`/`modules` mismatch, non-positive or non-finite scale, duplicate module across stages,
+/// or a manifest calibrating no modules.
+pub fn modelopt_manifest(name: &str, manifest: &Value) -> Result<BTreeMap<String, f32>> {
+    let root = json_object(name, manifest)?;
+    let version = json_u32(name, root, "schema_version")?;
+    if version != MODELOPT_MANIFEST_SCHEMA {
+        return Err(Error::new(format!(
+            "{name}.schema_version is {version}, and the manifest read here is version \
+             {MODELOPT_MANIFEST_SCHEMA}"
+        )));
+    }
+
+    let format_owner = format!("{name}.numerical_format");
+    let format = json_object(&format_owner, json_member(name, root, "numerical_format")?)?;
+    for (key, expected) in MODELOPT_NVFP4_FORMAT {
+        let stated = json_text(&format_owner, format, key)?;
+        if stated != expected {
+            return Err(Error::new(format!(
+                "{format_owner}.{key} is `{stated}`, and a packed NVFP4 export states \
+                 `{expected}`"
+            )));
+        }
+    }
+    let block = json_u32(&format_owner, format, "block_size")? as usize;
+    if block != NVFP4_BLOCK {
+        return Err(Error::new(format!(
+            "{format_owner}.block_size is {block}, and an NVFP4 block scale covers {NVFP4_BLOCK} \
+             elements"
+        )));
+    }
+    if let Some(unknown) = format.keys().find(|key| {
+        key.as_str() != "block_size" && !MODELOPT_NVFP4_FORMAT.iter().any(|(known, _)| known == key)
+    }) {
+        return Err(Error::new(format!(
+            "{format_owner}.{unknown} is not a field of the static NVFP4 format this reader reads"
+        )));
+    }
+
+    let stages = json_object(
+        &format!("{name}.components"),
+        json_member(name, root, "components")?,
+    )?;
+    let mut scales = BTreeMap::new();
+    for (stage_name, stage_val) in stages {
+        let stage_owner = format!("{name}.components.{stage_name}");
+        let stage = json_object(&stage_owner, stage_val)?;
+        let enabled = json_bool(&stage_owner, stage, "enabled")?;
+        let modules_owner = format!("{stage_owner}.modules");
+        let modules = json_object(&modules_owner, json_member(&stage_owner, stage, "modules")?)?;
+
+        if enabled && modules.is_empty() {
+            return Err(Error::new(format!(
+                "{modules_owner} lists no module, and the stage is enabled"
+            )));
+        }
+        if !enabled && !modules.is_empty() {
+            return Err(Error::new(format!(
+                "{modules_owner} lists {} calibrated modules, and the stage is not enabled",
+                modules.len()
+            )));
+        }
+
+        for (path, entry_val) in modules {
+            let entry_owner = format!("{modules_owner}.{path}");
+            let entry = json_object(&entry_owner, entry_val)?;
+            let amax = json_positive_f64(&entry_owner, entry, "activation_amax")?;
+            let scale = (amax / (E2M1_MAX * E4M3_MAX)) as f32;
+            if !(scale.is_finite() && scale > 0.0) {
+                return Err(Error::new(format!(
+                    "{entry_owner}.activation_amax is {amax}, whose tensor scale is not a \
+                     positive FP32 number"
+                )));
+            }
+            if scales.insert(path.clone(), scale).is_some() {
+                return Err(Error::new(format!(
+                    "{modules_owner}.{path} is listed under two stages, and a module is \
+                     calibrated once"
+                )));
+            }
+        }
+    }
+
+    if scales.is_empty() {
+        return Err(Error::new(format!(
+            "{name}.components calibrates no module"
+        )));
+    }
+    Ok(scales)
 }
 
 /// Whether the declared module `declared` owns the module at `path`: the same module or one
@@ -305,7 +477,6 @@ mod tests {
 
     #[test]
     fn each_modelopt_algorithm_states_its_scheme_and_others_are_refused() {
-        let entry = |value: Value| object("entry", &value).unwrap();
         let cases = [
             (
                 serde_json::json!({"quant_algo": "NVFP4", "group_size": 16}),
@@ -322,21 +493,113 @@ mod tests {
             ),
         ];
         for (stated, scheme) in cases {
-            assert_eq!(algorithm("entry", &entry(stated)).unwrap(), scheme);
+            let fields = json_object("entry", &stated).unwrap();
+            assert_eq!(algorithm("entry", fields).unwrap(), scheme);
         }
-        assert!(
-            algorithm(
-                "entry",
-                &entry(serde_json::json!({"quant_algo": "W4A8_AWQ"}))
-            )
-            .is_err()
+        let awq = serde_json::json!({"quant_algo": "W4A8_AWQ"});
+        assert!(algorithm("entry", json_object("entry", &awq).unwrap()).is_err());
+        let bad_group = serde_json::json!({"quant_algo": "NVFP4", "group_size": 32});
+        assert!(algorithm("entry", json_object("entry", &bad_group).unwrap()).is_err());
+    }
+
+    #[test]
+    fn calibrated_and_mixed_precision_preserve_longest_prefix_first_invariant() {
+        // Mixed precision: child module must win over its parent prefix.
+        let mixed = Quantization::declared(&serde_json::json!({
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.layers.0.mlp": {"quant_algo": "FP8"},
+                "model.layers.0.mlp.experts.0.up_proj": {"quant_algo": "NVFP4", "group_size": 16},
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            mixed.declared_scheme("model.layers.0.mlp.experts.0.up_proj"),
+            Scheme::Nvfp4
         );
-        assert!(
-            algorithm(
-                "entry",
-                &entry(serde_json::json!({"quant_algo": "NVFP4", "group_size": 32}))
-            )
-            .is_err()
+        assert_eq!(
+            mixed.declared_scheme("model.layers.0.mlp.gate"),
+            Scheme::Fp8
         );
+
+        // Calibrated: BTreeMap yields shorter prefix before nested path lexicographically;
+        // `Quantization::calibrated` must re-sort longest-prefix-first.
+        let mut activations = BTreeMap::new();
+        activations.insert("model.layers.0".to_owned(), 1.0);
+        activations.insert("model.layers.0.mlp.experts.0.up_proj".to_owned(), 2.0);
+        activations.insert("model.layers.0.mlp".to_owned(), 1.5);
+        let calibrated = Quantization::calibrated(Fields::PACKED, activations);
+        let lengths: Vec<usize> = calibrated.declared.iter().map(|(m, _)| m.len()).collect();
+        assert!(
+            lengths.windows(2).all(|pair| pair[0] >= pair[1]),
+            "expected descending prefix lengths, got {lengths:?}"
+        );
+        assert_eq!(
+            calibrated
+                .declared
+                .iter()
+                .find(|(m, _)| owns(m, "model.layers.0.mlp.experts.0.up_proj"))
+                .map(|(m, _)| m.as_str()),
+            Some("model.layers.0.mlp.experts.0.up_proj")
+        );
+    }
+
+    #[test]
+    fn mxfp4_declaration_and_modelopt_manifest_parse_cleanly() {
+        let mxfp4 = Quantization::declared(&serde_json::json!({"quant_method": "mxfp4"})).unwrap();
+        assert_eq!(mxfp4.declared_scheme(""), Scheme::Mxfp4);
+        assert_eq!(
+            mxfp4.declared_scheme("layers.1.feed_forward"),
+            Scheme::Mxfp4
+        );
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "numerical_format": {
+                "activation": "a4",
+                "block_scale": "fp8_e4m3",
+                "block_size": 16,
+                "output": "bf16",
+                "tensor_scale": "fp32",
+                "values": "e2m1",
+                "weight": "w4",
+            },
+            "components": {
+                "denoiser": {
+                    "enabled": true,
+                    "modules": {
+                        "denoiser.mlp.down": {"activation_amax": 2688.0}
+                    }
+                },
+                "text_encoder": {
+                    "enabled": false,
+                    "modules": {}
+                }
+            }
+        });
+        let scales = modelopt_manifest("modelopt_manifest.json", &manifest).unwrap();
+        assert_eq!(scales.get("denoiser.mlp.down"), Some(&1.0));
+
+        // Duplicate module across stages is rejected.
+        let duplicate = serde_json::json!({
+            "schema_version": 1,
+            "numerical_format": manifest["numerical_format"],
+            "components": {
+                "a": {"enabled": true, "modules": {"m": {"activation_amax": 2688.0}}},
+                "b": {"enabled": true, "modules": {"m": {"activation_amax": 2688.0}}},
+            }
+        });
+        assert!(modelopt_manifest("modelopt_manifest.json", &duplicate).is_err());
+
+        // Enabled stage with no modules is rejected.
+        let empty_enabled = serde_json::json!({
+            "schema_version": 1,
+            "numerical_format": manifest["numerical_format"],
+            "components": {
+                "a": {"enabled": true, "modules": {}},
+            }
+        });
+        assert!(modelopt_manifest("modelopt_manifest.json", &empty_enabled).is_err());
     }
 }

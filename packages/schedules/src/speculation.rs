@@ -213,7 +213,68 @@ fn paid(budget: &Budget, certain: u32, survivals: &[f64]) -> Option<u32> {
         .map(|(drafts, _)| drafts as u32)
 }
 
-impl hlse::Checkpointable for Speculation {}
+/// Magic header and version tag for [`Speculation`] checkpoint snapshots.
+const CHECKPOINT_MAGIC: [u8; 4] = *b"SPEC";
+const CHECKPOINT_VERSION: u8 = 1;
+
+impl hlse::Checkpointable for Speculation {
+    fn save(&mut self) -> Vec<u8> {
+        // Persist learned per-request acceptance counts across reload/switchover; in-flight
+        // granted steps re-synchronize from host `computed()`/`in_flight()` on the next pick.
+        let mut entries: Vec<(u64, u32, u32, u32)> = self
+            .measured
+            .iter()
+            .map(|(id, acc)| (id.0, acc.accepted, acc.rejected, acc.computed))
+            .collect();
+        entries.sort_unstable_by_key(|(id, _, _, _)| *id);
+
+        let mut out = Vec::with_capacity(4 + 1 + 4 + entries.len() * 20);
+        out.extend_from_slice(&CHECKPOINT_MAGIC);
+        out.push(CHECKPOINT_VERSION);
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (id, accepted, rejected, computed) in entries {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&accepted.to_le_bytes());
+            out.extend_from_slice(&rejected.to_le_bytes());
+            out.extend_from_slice(&computed.to_le_bytes());
+        }
+        out
+    }
+
+    fn restore(&mut self, state: Vec<u8>) {
+        if state.len() < 9 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+            return;
+        }
+        let Ok(count) = state[5..9].try_into().map(u32::from_le_bytes) else {
+            return;
+        };
+        let rest = &state[9..];
+        if rest.len() != (count as usize).saturating_mul(20) {
+            return;
+        }
+        let mut measured = HashMap::with_capacity(count as usize);
+        for chunk in rest.as_chunks::<20>().0 {
+            let (Ok(id), Ok(accepted), Ok(rejected), Ok(computed)) = (
+                chunk[0..8].try_into().map(u64::from_le_bytes),
+                chunk[8..12].try_into().map(u32::from_le_bytes),
+                chunk[12..16].try_into().map(u32::from_le_bytes),
+                chunk[16..20].try_into().map(u32::from_le_bytes),
+            ) else {
+                return;
+            };
+            measured.insert(
+                RequestId(id),
+                Acceptance {
+                    accepted,
+                    rejected,
+                    granted: VecDeque::new(),
+                    computed,
+                },
+            );
+        }
+        self.measured = measured;
+    }
+}
 
 impl Schedule for Speculation {
     fn pick<'s>(
@@ -634,5 +695,26 @@ mod tests {
         let given = base.preempt(&mut Speculation::new(0.5), Shortage::new(0, 16), blocks);
 
         assert_eq!(given, ["block 6", "request 2", "request 1"]);
+    }
+
+    #[test]
+    fn speculation_checkpoint_roundtrip_preserves_measured_acceptance() {
+        use hlse::Checkpointable;
+
+        let mut sched = Speculation::new(0.5);
+        sched.measured.insert(
+            RequestId(7),
+            Acceptance {
+                accepted: 11,
+                rejected: 3,
+                granted: VecDeque::new(),
+                computed: 42,
+            },
+        );
+        let snap = sched.save();
+        let mut restored = Speculation::new(0.5);
+        restored.restore(snap);
+        let acc = restored.measured.get(&RequestId(7)).expect("restored req");
+        assert_eq!((acc.accepted, acc.rejected, acc.computed), (11, 3, 42));
     }
 }

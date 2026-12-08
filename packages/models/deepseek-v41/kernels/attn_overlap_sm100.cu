@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "device_state.cuh"
 #include "overlap_launch.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
@@ -2178,24 +2179,27 @@ __global__ void __launch_bounds__(kFtThreads, 1) select_topk_full_cluster_sm100(
 }
 
 /// Raises the dynamic shared memory of `indexer_weights_proj_sm100` (op 0) on the current device,
-/// once per device (`hlse_overlap::once_per_device`).
+/// once per device (`hlse_device::DeviceOnce`).
 cudaError_t raise_projection_attributes() {
-  static std::atomic<bool> done[hlse_overlap::kMaxDevices]{};
-  return hlse_overlap::once_per_device(done, [] {
-    return cudaFuncSetAttribute(indexer_weights_proj_sm100, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                static_cast<int>(kProjSmemBytes));
+  static hlse_device::DeviceOnce once;
+  return once.run_current([]() -> cudaError_t {
+    return cudaFuncSetAttribute(
+        indexer_weights_proj_sm100, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kProjSmemBytes));
   });
 }
 
 /// Raises the dynamic shared memory of `select_topk_full_cluster_sm100` (op 2 at up to
 /// `kFtMaxRows` rows) and allows its 16-CTA clusters on the current device, once per device.
 cudaError_t raise_select_cluster_attributes() {
-  static std::atomic<bool> done[hlse_overlap::kMaxDevices]{};
-  return hlse_overlap::once_per_device(done, [] {
+  static hlse_device::DeviceOnce once;
+  return once.run_current([]() -> cudaError_t {
     auto kernel = select_topk_full_cluster_sm100;
-    cudaError_t status =
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(FtSmem)));
-    if (status == cudaSuccess) status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    cudaError_t status = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(FtSmem)));
+    if (status == cudaSuccess) {
+      status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    }
     return status;
   });
 }

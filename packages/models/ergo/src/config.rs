@@ -1,6 +1,7 @@
 //! The fields of `config.json` the model reads, normalized once at the package's loading
 //! boundary.
 
+use layers::quantization::{Quantization, Scheme};
 use serde::{Deserialize, Deserializer};
 
 /// An Ergo checkpoint's configuration (`model_type = "ergo"`), as vLLM's `ErgoConfig` and
@@ -47,14 +48,8 @@ pub struct Config {
     pub tie_word_embeddings: bool,
     /// How the checkpoint stores its projections: `{"quant_method": "mxfp4"}`, the routed
     /// experts in MXFP4 and every other weight dense ([`Config::check`]).
-    #[serde(default)]
-    pub quantization_config: Option<QuantizationConfig>,
-}
-
-/// The checkpoint's `quantization_config`, of which the model reads the method alone.
-#[derive(Clone, Debug, Deserialize)]
-pub struct QuantizationConfig {
-    pub quant_method: String,
+    #[serde(default, rename = "quantization_config")]
+    pub quantization: Quantization,
 }
 
 fn unscaled() -> f32 {
@@ -90,15 +85,11 @@ impl Config {
                     .to_owned(),
             );
         }
-        let method = self
-            .quantization_config
-            .as_ref()
-            .map(|stated| stated.quant_method.as_str());
-        match method {
-            Some("mxfp4") => Ok(()),
+        match self.quantization.declared_scheme("") {
+            Scheme::Mxfp4 => Ok(()),
             other => Err(format!(
-                "quantization_config.quant_method {other:?}: the served checkpoint stores MXFP4 \
-                 experts (`mxfp4`)"
+                "quantization_config {other:?}: the served checkpoint stores MXFP4 experts \
+                 (`mxfp4`)"
             )),
         }
     }

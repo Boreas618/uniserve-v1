@@ -6,7 +6,7 @@
 pub mod engine;
 pub mod parser;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use hlse::handler::{Handler, Output, http};
@@ -14,8 +14,8 @@ use hlse::request::{Action, Request};
 use serde_json::{Map, Value, json};
 
 pub use engine::{
-    EventRow, Histogram, Rows, Snapshot, StatRow, TableProvider, event_columns, execute,
-    execute_at, execute_statement,
+    EventRow, Histogram, QueryError, Rows, Snapshot, StatRow, TableProvider, event_columns,
+    execute, execute_at, execute_statement,
 };
 use parser::{Expr, SelectItem, SelectStmt, Statement};
 
@@ -224,17 +224,6 @@ impl SqlQuery {
 struct Observation {
     /// The number the next scan gives its cursor.
     next_cursor: Cell<u32>,
-    /// Why the store's rows could not be read, once a read failed: the statement then fails as
-    /// the server's error, not the statement's.
-    failure: RefCell<Option<String>>,
-}
-
-impl Observation {
-    /// Records `error` as the read's failure and returns it.
-    fn failed(&self, error: String) -> String {
-        *self.failure.borrow_mut() = Some(error.clone());
-        error
-    }
 }
 
 impl TableProvider for Observation {
@@ -242,13 +231,13 @@ impl TableProvider for Observation {
         &self,
         table: &str,
         filter: &[String],
-        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
-    ) -> Result<(), String> {
+        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
         let table = table.to_ascii_lowercase();
         if table != "stats" && table != "events" {
-            return Err(format!(
+            return Err(QueryError::Query(format!(
                 "unknown table `{table}` (expected `stats` or `events`)"
-            ));
+            )));
         }
         let cursor = self.next_cursor.get();
         self.next_cursor.set(cursor.wrapping_add(1));
@@ -258,19 +247,26 @@ impl TableProvider for Observation {
             } else {
                 hlse::base::fetch_events(cursor, filter)
             }
-            .map_err(|err| self.failed(format!("failed to read {table}: {err}")))?;
+            .map_err(|err| QueryError::Storage(format!("failed to read {table}: {err}")))?;
 
             // Each row is visited as it is decoded. An error of the statement's over a row is
-            // the statement's; any other is the batch's, which the server failed to read.
+            // returned directly; any decoder error indicates corrupt storage output.
             let mut statement_error = None;
-            let read = engine::decode_rows(&table, &batch, &mut |row| {
-                visit(row).inspect_err(|error| statement_error = Some(error.clone()))
+            let read = engine::decode_rows(&table, &batch, &mut |row| match visit(row) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let message = error.to_string();
+                    statement_error = Some(error);
+                    Err(message)
+                }
             });
             let read = match (read, statement_error) {
                 (_, Some(error)) => return Err(error),
                 (Ok(read), None) => read,
                 (Err(error), None) => {
-                    return Err(self.failed(format!("failed to decode {table}: {error}")));
+                    return Err(QueryError::Storage(format!(
+                        "failed to decode {table}: {error}"
+                    )));
                 }
             };
 
@@ -411,10 +407,10 @@ impl Handler for SqlQuery {
                     let observation = Observation::default();
                     match execute_statement(&stmt, &observation) {
                         Ok(rows) => rows_response(rows),
-                        Err(error) => match observation.failure.into_inner() {
-                            Some(failure) => error_response(500, "snapshot_error", failure),
-                            None => error_response(400, "sql_error", error),
-                        },
+                        Err(QueryError::Storage(failure)) => {
+                            error_response(500, "snapshot_error", failure)
+                        }
+                        Err(QueryError::Query(error)) => error_response(400, "sql_error", error),
                     }
                 }
             },
@@ -1008,8 +1004,8 @@ mod tests {
             &self,
             table: &str,
             filter: &[String],
-            visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
-        ) -> Result<(), String> {
+            visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), QueryError>,
+        ) -> Result<(), QueryError> {
             let column = if table == "events" { "kind" } else { "name" };
             self.0.scan(table, &[], &mut |row| {
                 let kept = filter.is_empty()

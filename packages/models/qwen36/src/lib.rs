@@ -26,7 +26,6 @@ pub mod layer;
 mod model;
 pub mod moe;
 pub mod mtp;
-pub mod rope;
 mod route_lin;
 
 pub use config::{Config, LayerType, TextConfig};

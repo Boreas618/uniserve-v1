@@ -5,14 +5,13 @@
 //! `norm(layer(fc(cat(norm_e(embed(ids)), norm_h(hidden)))))` over the `mtp` KV cache.
 
 use hlse::compute::{self, Arg, Grid, Source, Value};
-use layers::nn::{Embedding, Head, Linear, MtpChain, MtpStep, Partial, Pass, RmsNorm};
+use layers::nn::{Embedding, Head, Linear, MtpChain, MtpStep, Partial, Pass, RmsNorm, Rotary};
 use layers::ops::{Cat, CatArgs};
 use layers::prelude::*;
 
 use crate::attention::AttentionCoords;
 use crate::config::{Config, LayerType};
 use crate::layer::DecoderLayer;
-use crate::rope::Rope;
 
 const DUAL_NORM_CAT: Source = Source::Cuda {
     files: &[
@@ -199,7 +198,7 @@ pub struct Drafting<'a> {
     pub mtp: &'a Mtp,
     pub embedding: &'a Embedding,
     pub head: &'a Head,
-    pub rope: &'a Rope,
+    pub rope: &'a Rotary,
 }
 
 impl MtpStep<Context> for Drafting<'_> {

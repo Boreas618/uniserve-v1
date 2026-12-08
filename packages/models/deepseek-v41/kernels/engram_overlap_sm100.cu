@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <mutex>
 #include <type_traits>
+#include "device_state.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
 
@@ -103,7 +104,6 @@ static_assert(offsetof(hlse_engram_overlap_call, error) == 344,
 
 namespace {
 
-static constexpr int kMaxDevices = 16;
 static constexpr int kMaxEngramLayers = 4;
 static constexpr int kControlStrideBytes = 64;
 static constexpr uint64_t kPollTimeoutNs = 5000000000ULL;  // 5 s fail-stop deadline
@@ -1206,54 +1206,14 @@ __global__ void __launch_bounds__(320, 3) engram_collect_gate_sm100(
 // Host launch helpers (cached dynamic SMEM attribute + PDL launch)
 // ---------------------------------------------------------------------------
 
-struct DeviceState {
-  std::mutex mu;
-  std::atomic<bool> ready[4];
-
-  DeviceState() {
-    for (int i = 0; i < 4; ++i) {
-      ready[i].store(false, std::memory_order_relaxed);
-    }
-  }
-};
-
-DeviceState& device_state(int device) {
-  static DeviceState states[kMaxDevices];
-  return states[device];
+hlse_device::KernelSmemCache<4>& smem_cache() {
+  static hlse_device::KernelSmemCache<4> cache;
+  return cache;
 }
 
 int32_t fail(hlse_engram_overlap_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
-}
-
-// Raises the dynamic shared memory (past 40 KiB) of the kernel instance in slot `kid` on the
-// state's device, once per device and slot. The plan entry reaches it for the slot the call
-// selects before any capture of a launch, so a launch finds the slot raised; a launch without a
-// plan before it raises it here with the thread's capture mode relaxed, so a capture open
-// elsewhere in the process does not refuse the call.
-template <typename KernelFn>
-cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t smem) {
-  if (smem <= 40u * 1024u || state.ready[kid].load(std::memory_order_acquire)) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> lock(state.mu);
-  if (state.ready[kid].load(std::memory_order_relaxed)) {
-    return cudaSuccess;
-  }
-  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  const cudaError_t err = cudaFuncSetAttribute(
-      reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize,
-      static_cast<int>(smem));
-  if (swapped) {
-    cudaStreamCaptureMode restore_mode = prev_mode;
-    (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
-  }
-  if (err == cudaSuccess) {
-    state.ready[kid].store(true, std::memory_order_release);
-  }
-  return err;
 }
 
 // Calls `use` with the tile height (`std::integral_constant<int, BM>`) and the per-device slot of
@@ -1307,10 +1267,9 @@ extern "C" int32_t hlse_launch(hlse_engram_overlap_call* call, void* raw_stream)
 
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(call, "engram_overlap_sm100: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
 
   if (call->op == 0) {
     // The step's hashes (`hashes_ptr`, written here), then the multi-layer MXFP8 table lookup
@@ -1429,7 +1388,7 @@ extern "C" int32_t hlse_launch(hlse_engram_overlap_call* call, void* raw_stream)
         }
       }
       const cudaError_t serr =
-          ensure_smem(state, kid, engram_wkv_publish_tcgen05_sm100<BM>, kSmem);
+          smem_cache().ensure(device, kid, engram_wkv_publish_tcgen05_sm100<BM>, kSmem);
       if (serr != cudaSuccess) {
         return serr;
       }
@@ -1525,13 +1484,13 @@ extern "C" int32_t hlse_plan(const hlse_engram_overlap_call* call, struct hlse_p
   // The call structure is the caller's writable one; only its message is written.
   auto* reported = const_cast<hlse_engram_overlap_call*>(call);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(reported, "engram_overlap_sm100: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
   const cudaError_t err = with_wkv_instance(call->tokens, [&](auto bm_tag, int kid) {
     constexpr int BM = decltype(bm_tag)::value;
-    return ensure_smem(state, kid, engram_wkv_publish_tcgen05_sm100<BM>, tcgen05_wkv_smem_bytes<BM>());
+    return smem_cache().ensure(
+        device, kid, engram_wkv_publish_tcgen05_sm100<BM>, tcgen05_wkv_smem_bytes<BM>());
   });
   return (err == cudaSuccess) ? 0 : fail(reported, cudaGetErrorString(err));
 }

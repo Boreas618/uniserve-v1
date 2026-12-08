@@ -95,6 +95,70 @@ pub use rope::*;
 pub use router::*;
 pub use shared::*;
 
+// ============================================================================
+// Single Rust-side source of truth for CUDA-mirrored layout and bound constants
+// ============================================================================
+// Verified against the CUDA headers and sources by `tests::cuda_layout_constants_match_sources`.
+
+const MIB: usize = 1024 * 1024;
+
+/// Lamport data ring slot size (`lamport_rings::kDataSlotBytes`).
+pub(super) const LAMPORT_DATA_SLOT_BYTES: usize = 8 * MIB;
+/// Per-rank input lanes at the start of each Lamport data slot (`lamport_rings::kBtInBytes`).
+pub(super) const LAMPORT_DATA_IN_BYTES: usize = 4 * MIB;
+/// Lamport argmax ring slot size (`lamport_rings::kArgmaxSlotBytes`).
+pub(super) const LAMPORT_ARGMAX_SLOT_BYTES: usize = 128 * 1024;
+/// Total symmetric byte reservation of `deepseek-v41/lamport_rings` (`lamport_rings::kRingsBytes`).
+pub(super) const LAMPORT_RINGS_BYTES: usize =
+    3 * LAMPORT_DATA_SLOT_BYTES + 3 * LAMPORT_ARGMAX_SLOT_BYTES;
+/// Local state reservation of `deepseek-v41/lamport_rings` (`lamport_rings::kRingsLocalBytes`).
+pub(super) const LAMPORT_RINGS_LOCAL_BYTES: usize = 512;
+/// BF16 `-0.0` empty sentinel packed in both halves of `lamport_rings::kNegZero2`.
+pub(super) const LAMPORT_EMPTY: u16 = 0x8000;
+/// Two-shot payload window (`lamport_rings::kTwoShotBytes`).
+pub(super) const LAMPORT_TWO_SHOT_WINDOW_BYTES: usize = 24 * MIB;
+/// Total symmetric byte reservation of `deepseek-v41/lamport_two_shot`
+/// (`lamport_rings::kTwoShotRegionBytes`).
+pub(super) const LAMPORT_TWO_SHOT_BYTES: usize = LAMPORT_TWO_SHOT_WINDOW_BYTES + 128;
+/// Local state reservation of `deepseek-v41/lamport_two_shot`
+/// (`lamport_rings::kTwoShotLocalBytes`).
+pub(super) const LAMPORT_TWO_SHOT_LOCAL_BYTES: usize = 256;
+
+/// Upper-bit op flags packed into `hlse_dsv41_lamport_call::op`
+/// (`hc_allreduce_lamport_sm100.cu`).
+pub(super) const LAMPORT_FLAG_SWIZZLE_SCALES: usize = 1 << 8;
+pub(super) const LAMPORT_FLAG_INPUT_F32: usize = 1 << 9;
+pub(super) const LAMPORT_FLAG_SKIP_PUBLISH: usize = 1 << 10;
+/// Maximum routed rows folded into an FP32 input (`hc_allreduce_lamport_sm100.cu::kMaxRoutes`).
+pub(super) const LAMPORT_MAX_ROUTES: usize = 6;
+
+/// Split-K partial buffer length in FP32 elements (`router_overlap_sm100.cu::kMaxPartialFloats`).
+pub(crate) const ROUTER_PARTIALS: usize = 1_048_576;
+/// Split-K CTA arrival counter words (`router_overlap_sm100.cu::kCounters`).
+pub(crate) const ROUTER_COUNTERS: usize = 64;
+/// Maximum tokens written by the router's one-cluster `gate_route` record (`routed_route.cuh`).
+pub(crate) const ROUTER_RECORD_TOKENS: usize = 8;
+
+/// Maximum Engram layers combined in one lookup / mailbox (`engram_overlap_sm100.cu::kMaxEngramLayers`).
+pub(crate) const ENGRAM_MAX_LAYERS: usize = 4;
+/// Maximum batch tokens for side-stream Engram WKV prefetch overlap.
+pub(crate) const ENGRAM_PREFETCH_MAX_ROWS: usize = 8;
+/// Maximum batch tokens using fused `tcgen05` `quant + wkv_quarter + multimem_publish`.
+pub(crate) const ENGRAM_FUSED_WKV_MAX_ROWS: usize = 64;
+/// Maximum batch tokens served by the TP-sharded symmetric Engram mailbox.
+pub(crate) const ENGRAM_SHARDED_MAX_ROWS: usize = 64;
+/// Layers ahead of a late Engram layer to fork its side-stream WKV quarter + publish.
+pub(crate) const ENGRAM_LATE_LEAD: usize = 4;
+/// Control state stride per Engram layer in `mailbox.local`
+/// (`engram_overlap_sm100.cu::kControlStrideBytes`).
+pub(super) const ENGRAM_CONTROL_STRIDE_BYTES: usize = 64;
+
+/// Maximum query rows per fused Level-2 reindex cluster launch (`reindex_select_sm100.cu::kMaxRows`).
+pub(crate) const REINDEX_MAX_ROWS: usize = 8;
+
+/// Maximum tokens served by the 8-row-tile routed-expert chain (`routed_moe_sm100.cu::kMaxRows`).
+pub(crate) const ROUTED_MAX_TOKENS: usize = 48;
+
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` Sparse Attention cubins.
 pub(super) const ATTEND_SM100: Source = Source::Cuda {
     files: &[
@@ -114,8 +178,9 @@ pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
         hlse::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
         hlse::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
         // The fused q-norm `wq_b` the split kernel's `after_query` variant follows, whose release
-        // after its wait the build verifies, and the header it includes.
+        // after its wait the build verifies, and the headers it includes.
         hlse::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
         hlse::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
     ],
     module: "hc_rope_quant_sm100_build",
@@ -128,6 +193,7 @@ pub(super) const HC_SPREAD_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("hc_spread_overlap_build.py", "hc_spread_overlap_build.py"),
         hlse::kernel_file!("hc_spread_overlap_sm100.cu", "hc_spread_overlap_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
         hlse::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "hc_spread_overlap_build",
@@ -145,6 +211,7 @@ pub(super) const HC_ALLREDUCE_LAMPORT_SM100: Source = Source::Cuda {
             "hc_allreduce_lamport_sm100.cu",
             "hc_allreduce_lamport_sm100.cu"
         ),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
         hlse::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
     ],
     module: "hc_allreduce_lamport_build",
@@ -366,4 +433,154 @@ pub fn register() {
     dspark::register();
     router::register();
     shared::register();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Extracts the right-hand side of a `constexpr <type> <name> = <expr>;` declaration from a
+    /// CUDA header/source file so byte-layout constants stay locked across Rust and CUDA.
+    fn cuda_constexpr_rhs<'a>(source: &'a str, name: &str) -> &'a str {
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if !trimmed.contains("constexpr") {
+                continue;
+            }
+            let Some((_, after_name)) = trimmed.split_once(name) else {
+                continue;
+            };
+            let rest = after_name.trim_start();
+            let Some(after_eq) = rest.strip_prefix('=') else {
+                continue;
+            };
+            let rhs = after_eq
+                .split(';')
+                .next()
+                .expect("constexpr line must end with ';'")
+                .trim();
+            return rhs;
+        }
+        panic!("missing constexpr `{name}` in CUDA source");
+    }
+
+    fn parse_cuda_int(token: &str) -> usize {
+        let cleaned = token
+            .trim()
+            .trim_end_matches("ULL")
+            .trim_end_matches("LL")
+            .trim_end_matches('u')
+            .trim_end_matches('U');
+        if let Some(hex) = cleaned
+            .strip_prefix("0x")
+            .or_else(|| cleaned.strip_prefix("0X"))
+        {
+            usize::from_str_radix(hex, 16).expect("valid hex CUDA integer")
+        } else {
+            cleaned
+                .parse::<usize>()
+                .expect("valid decimal CUDA integer")
+        }
+    }
+
+    fn eval_cuda_expr(expr: &str) -> usize {
+        if let Some((lhs, rhs)) = expr.split_once("<<") {
+            return parse_cuda_int(lhs) << parse_cuda_int(rhs);
+        }
+        expr.split('*').map(parse_cuda_int).product()
+    }
+
+    #[test]
+    fn cuda_layout_constants_match_sources() {
+        let rings = include_str!("../../kernels/lamport_rings.cuh");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(rings, "kDataSlotBytes")),
+            LAMPORT_DATA_SLOT_BYTES
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(rings, "kBtInBytes")),
+            LAMPORT_DATA_IN_BYTES
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(rings, "kArgmaxSlotBytes")),
+            LAMPORT_ARGMAX_SLOT_BYTES
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(rings, "kRingsLocalBytes")),
+            LAMPORT_RINGS_LOCAL_BYTES
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(rings, "kTwoShotBytes")),
+            LAMPORT_TWO_SHOT_WINDOW_BYTES
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(rings, "kTwoShotLocalBytes")),
+            LAMPORT_TWO_SHOT_LOCAL_BYTES
+        );
+        let neg_zero2 = eval_cuda_expr(cuda_constexpr_rhs(rings, "kNegZero2"));
+        let expected_sentinel = usize::from(LAMPORT_EMPTY) | (usize::from(LAMPORT_EMPTY) << 16);
+        assert_eq!(neg_zero2, expected_sentinel);
+
+        // Derived byte-layout invariants matching lamport_rings.cuh static_asserts.
+        assert_eq!(LAMPORT_DATA_IN_BYTES * 2, LAMPORT_DATA_SLOT_BYTES);
+        assert_eq!(
+            LAMPORT_RINGS_BYTES,
+            3 * LAMPORT_DATA_SLOT_BYTES + 3 * LAMPORT_ARGMAX_SLOT_BYTES
+        );
+        assert_eq!(LAMPORT_TWO_SHOT_BYTES, LAMPORT_TWO_SHOT_WINDOW_BYTES + 128);
+
+        let lamport = include_str!("../../kernels/hc_allreduce_lamport_sm100.cu");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(lamport, "kFlagSwizzleScales")),
+            LAMPORT_FLAG_SWIZZLE_SCALES
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(lamport, "kFlagInputF32")),
+            LAMPORT_FLAG_INPUT_F32
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(lamport, "kFlagSkipPublish")),
+            LAMPORT_FLAG_SKIP_PUBLISH
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(lamport, "kMaxRoutes")),
+            LAMPORT_MAX_ROUTES
+        );
+
+        let router = include_str!("../../kernels/router_overlap_sm100.cu");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(router, "kMaxPartialFloats")),
+            ROUTER_PARTIALS
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(router, "kCounters")),
+            ROUTER_COUNTERS
+        );
+
+        let engram = include_str!("../../kernels/engram_overlap_sm100.cu");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(engram, "kMaxEngramLayers")),
+            ENGRAM_MAX_LAYERS
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(engram, "kControlStrideBytes")),
+            ENGRAM_CONTROL_STRIDE_BYTES
+        );
+
+        let reindex = include_str!("../../kernels/reindex_select_sm100.cu");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(reindex, "kMaxRows")),
+            REINDEX_MAX_ROWS
+        );
+
+        let routed = include_str!("../../kernels/routed_moe_sm100.cu");
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(routed, "kMaxRows")),
+            ROUTED_MAX_TOKENS
+        );
+        assert_eq!(
+            eval_cuda_expr(cuda_constexpr_rhs(routed, "kRouteRows")),
+            ROUTER_RECORD_TOKENS
+        );
+    }
 }

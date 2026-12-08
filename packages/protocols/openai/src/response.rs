@@ -3,8 +3,6 @@
 //! framing of a response streamed step by step, and the protocol state a response keeps between
 //! its steps.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use hlse::handler::{Failure, Output, Stop, Usage, http};
 use hlse::request::{Action, Generate, Request};
 use hlse::time::Instant;
@@ -13,10 +11,6 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::{document, failure, method_not_allowed, refusal};
-
-/// Monotonic per-instance sequence mixed with the wall-clock timestamp so generated response IDs
-/// stay unique even when multiple requests arrive within the same nanosecond.
-static RESPONSE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Parses a `POST` JSON request body and validates that any named `model` is served.
 ///
@@ -96,7 +90,7 @@ pub(crate) fn immediate_reply(request: &Request) -> Option<hlse::handler::Respon
 
 /// Finishes a stateless [`Request::reply`] request, returning an empty finished response if no
 /// reply payload was stored.
-pub(crate) fn reply_only(request: &Request) -> hlse::handler::Response {
+pub fn reply_only(request: &Request) -> hlse::handler::Response {
     immediate_reply(request).unwrap_or_else(|| hlse::handler::Response::finished(Vec::new()))
 }
 
@@ -122,20 +116,43 @@ pub(crate) fn now_nanos() -> u64 {
     Instant::now().as_nanos()
 }
 
-/// The response identifier `<prefix>-<id>`: `id` is the first non-empty of `stated` (the
-/// request's `x-request-id` header, then the identifier its body states), else a unique one
-/// generated from `now_ns` and a sequence.
-pub(crate) fn response_id(prefix: &str, stated: &[Option<&str>], now_ns: u64) -> String {
-    if let Some(id) = stated
+/// Returns `<prefix>-<id>` when any entry of `stated` (e.g., `x-request-id` header or body
+/// `request_id`) is non-empty, else an empty string so [`resolve_response_id`] fills in the
+/// host-assigned monotonic [`hlse::request::RequestId`] at response time without process-global
+/// mutable state.
+pub(crate) fn stated_response_id(prefix: &str, stated: &[Option<&str>]) -> String {
+    stated
         .iter()
         .flatten()
         .map(|id| id.trim())
         .find(|id| !id.is_empty())
-    {
-        return format!("{prefix}-{id}");
+        .map_or_else(String::new, |id| format!("{prefix}-{id}"))
+}
+
+/// Fills an unstated response identifier from `created_ns` and the host-assigned monotonic
+/// `request_id` (unique across requests and preserved across dual-process switchover).
+pub(crate) fn resolve_response_id(prefix: &str, id: &mut String, created_ns: u64, request_id: u64) {
+    if id.is_empty() {
+        *id = format!("{prefix}-{created_ns:016x}{request_id:08x}");
     }
-    let seq = RESPONSE_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{now_ns:016x}{seq:08x}")
+}
+
+/// Wraps a JSON-serializable response document in a `200 OK` HTTP response.
+pub(crate) fn json_response<T: Serialize>(body: &T) -> http::Response {
+    http::Response::new(200)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(body).unwrap_or_default())
+}
+
+/// Appends a JSON-serializable payload as one SSE `data:` event to `out`.
+pub(crate) fn sse_json<T: Serialize>(out: &mut Vec<u8>, payload: &T) {
+    event(out, &serde_json::to_vec(payload).unwrap_or_default());
+}
+
+/// Appends a terminal error document and `[DONE]` sentinel to an SSE stream body `out`.
+pub(crate) fn sse_failure(out: &mut Vec<u8>, failed: &Failure) {
+    event(out, &document(failed));
+    out.extend_from_slice(DONE);
 }
 
 /// The log probability a response states for a token too unlikely to state: JSON has no

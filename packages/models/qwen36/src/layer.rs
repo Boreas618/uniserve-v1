@@ -10,7 +10,7 @@ use layers::quantization::Quantization;
 use crate::attention::{AttentionCoords, GatedAttention};
 use crate::config::{LayerType, TextConfig};
 use crate::moe::sparse_moe;
-use crate::route_lin::{self, RouteLin};
+use crate::route_lin::RouteLin;
 
 /// What a decoder layer mixes its tokens with.
 enum Mixer {
@@ -134,24 +134,17 @@ impl DecoderLayer {
             .as_mut()
             .ok_or_else(|| Error::new("the residual stream opens at the first layer"))?;
 
-        // Unconditionally reserve the dedicated symmetric Lamport buffer before checking
-        // `tokens <= route_lin::MAX_TOKENS` so every profile run reserves it before capture.
+        let tokens = normalized.len();
         let route_lin_sym = match &self.route_lin {
-            Some(rl) => rl.reserve_symmetric()?,
+            Some(rl) => rl.symmetric_for(tokens, normalized.dtype(), stream.dtype())?,
             None => None,
         };
-        let tokens = normalized.len();
         let out_proj_weight = match &self.mixer {
             Mixer::Attention(attention) => attention.output_weight(),
             Mixer::Linear(network) => network.out_proj_weight(),
         };
         if let (Some(rl), Some(sym), Some(w_out)) =
             (&self.route_lin, route_lin_sym, out_proj_weight)
-            && tokens > 0
-            && tokens <= route_lin::MAX_TOKENS
-            && sym.ranks == 4
-            && normalized.dtype() == DType::Bf16
-            && stream.dtype() == DType::Bf16
         {
             let z_r = match &self.mixer {
                 Mixer::Attention(attention) => {
@@ -173,8 +166,7 @@ impl DecoderLayer {
                 &z_r,
                 stream,
                 w_out,
-                self.post_attention_layernorm.weight(),
-                self.post_attention_layernorm.eps(),
+                &self.post_attention_layernorm,
                 sym,
                 routes.as_mut(),
             )?;

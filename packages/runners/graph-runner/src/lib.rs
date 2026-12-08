@@ -17,8 +17,9 @@
 //! (`hlse::schedule::Bucket::microbatches`), which the base runs interleaved so that one
 //! part's exchange overlaps the other's computation; every other shape runs whole. A small batch
 //! is not cut: halving it leaves too little computation to hide an exchange behind, and each
-//! part's kernels run at half the rows. The default is the threshold of vLLM's dual-batch overlap
-//! for a batch of decodes (`dbo_decode_token_threshold`, 32).
+//! part's kernels run at half the rows. By default [`SPLIT_ROWS`] is `u32::MAX` (microbatch
+//! splitting disabled); deployments enable splitting at an explicit row threshold (such as 32) via
+//! [`register_split`].
 
 use hlse::Result;
 use hlse::model::Batch;
