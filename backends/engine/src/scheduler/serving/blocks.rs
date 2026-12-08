@@ -110,6 +110,8 @@ impl Scheduler {
                 }
             }
         }
+        let group_index = usize::try_from(publish.group()).ok();
+        let slot = publish.slot();
         let mut blocks = Vec::new();
         for (context, index, key) in publish.blocks() {
             let Some(&class) = self.contexts.get(*context) else {
@@ -128,6 +130,22 @@ impl Scheduler {
                 let identity = self.blocks.identity(key, class);
                 if self.overwritten.contains(&class) {
                     self.checkpoint_published(owner, at, identity);
+                }
+                // When the block was already in the group's catalogue before this import commit,
+                // `core::contexts` keeps the cell as `Cell::Own` (duplicate) without incrementing
+                // `holder_count`, even though `Request::Take` holds a shared reference (`refs >=
+                // 2`) in the BufferPool. Track that reference here so eviction and unheld counts
+                // never treat an actively held shared prefix block as unheld.
+                let is_own_in_contexts = self
+                    .serving
+                    .contexts()
+                    .requests()
+                    .get(slot)
+                    .and_then(|req| req.tab.get(*context))
+                    .and_then(|row| row.get(*index))
+                    .is_some_and(|cell| matches!(cell, hlse_core::contexts::Cell::Own));
+                if is_own_in_contexts && let Some(group) = group_index {
+                    self.track_adopted_holder(id, group, *context, *index, key);
                 }
                 blocks.push((owner, class, at, key, Some(Some(identity))));
                 continue;
@@ -903,15 +921,21 @@ impl Scheduler {
             // a prefix hash chain when a request releases its full range together). `cells` stays
             // sorted ascending for coalesced span release below.
             for cell in cells.iter().rev() {
+                if let Some((adopted_group, adopted_key)) = entry.adopted_shared.remove(cell) {
+                    self.adopted_holders
+                        .decrement(adopted_group, cell.0, adopted_key);
+                }
                 // A shared block whose cell leaves may have lost its last holder: it enters the
                 // eviction order the reserve and the relief read.
                 if let Some(key) = entry.shared.remove(cell)
                     && let Some(block) = self.blocks.id_of(&key)
                 {
                     self.blocks.release(block);
-                    if home
-                        .is_some_and(|h| contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0)
-                    {
+                    if home.is_some_and(|h| {
+                        self.adopted_holders
+                            .effective_holder_count(contexts, h, &key)
+                            == 0
+                    }) {
                         unheld_shared = true;
                     }
                 }
@@ -1670,9 +1694,13 @@ impl Scheduler {
             .filter(|(class, at, _)| *at == 0 && self.overwritten.contains(class))
             .map(|(class, at, _)| (*class, *at))
             .collect();
-        if let Some(entry) = self.cache.get_mut(&RequestId(moving.migrate.request())) {
+        let moving_req = RequestId(moving.migrate.request());
+        if let Some(entry) = self.cache.get_mut(&moving_req) {
             entry.strays.extend(live);
         }
+        // The cross-group import released the old owner's lend on the source group; any in-place
+        // adopted shared references it held on that source group are now gone.
+        self.clear_adopted_holders_for_request(moving_req);
         let commits: Vec<(u8, u32, Key)> = self.moving[&owner]
             .commits
             .iter()
@@ -1707,6 +1735,7 @@ impl Scheduler {
             return false;
         };
         self.moving.remove(&new);
+        self.clear_adopted_holders_for_request(RequestId(request));
         if let Some(entry) = self.cache.get_mut(&RequestId(request)) {
             entry.moving = false;
         }

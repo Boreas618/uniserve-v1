@@ -114,8 +114,6 @@ impl Scheduler {
     /// within the room (every appended context there is windowed, or none is), and 0 when the
     /// fixed pages alone do not fit. See [`Scheduler::room_positions`].
     fn arena_blocks(&self, index: usize, group: &super::super::WorkerGroup, arena: u32) -> u64 {
-        let contexts = self.serving.contexts();
-
         // The arena's joint room (across `[rw, ro]` + unmapped shared pool when dual-arena) and
         // the pages its overwritten contexts take whatever the length.
         let (held, size) = self.joint_usage(arena);
@@ -128,7 +126,7 @@ impl Scheduler {
             if at != arena {
                 continue;
             }
-            let unheld = contexts.unheld_named_count(index, context) as u64;
+            let unheld = self.effective_unheld_named_count(index, context) as u64;
             room = room.saturating_add(unheld.saturating_mul(bytes));
             fixed = fixed.saturating_add(pages.saturating_mul(bytes));
         }
@@ -415,7 +413,7 @@ impl Scheduler {
             .iter()
             .enumerate()
             .filter_map(|(ctx, &class)| {
-                let count = self.serving.contexts().unheld_named_count(index, ctx) as u64;
+                let count = self.effective_unheld_named_count(index, ctx) as u64;
                 let shape = self.layout_classes.get(usize::from(class))?;
                 let bytes: u64 = shape.pages.iter().map(|(b, _)| *b).sum();
                 Some(count.saturating_mul(bytes))
@@ -665,12 +663,13 @@ impl Scheduler {
             if self.groups.len() <= 1 {
                 window = window.min(unheld_for_class);
             }
+            let adopted_holders = &self.adopted_holders;
             let eviction_demotes = &self.eviction_demotes;
             let storing = &self.storing;
             let oldest = self.blocks.oldest_unheld_skipping(
                 class,
                 window,
-                |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
+                |key| adopted_holders.effective_holder_count(contexts, index, key),
                 |key| {
                     eviction_demotes.contains(key)
                         || storing.get(key).is_some_and(|store| store.demotes())
@@ -1121,12 +1120,13 @@ impl Scheduler {
             } else {
                 usize::MAX
             };
+            let adopted_holders = &self.adopted_holders;
             let eviction_demotes = &self.eviction_demotes;
             let storing = &self.storing;
             let oldest = self.blocks.oldest_unheld_skipping(
                 class,
                 limit,
-                |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
+                |key| adopted_holders.effective_holder_count(contexts, index, key),
                 |key| {
                     eviction_demotes.contains(key)
                         || storing.get(key).is_some_and(|store| store.demotes())
@@ -1324,10 +1324,10 @@ impl Scheduler {
                 after_moves: after_moves.get(&size),
             })
             .collect();
-        // The machine counts the named blocks no running request holds per context.
-        let contexts = self.serving.contexts();
+        // Count named blocks with zero effective holders per context (excluding blocks held
+        // in-place by migrated continuations).
         let unheld: usize = (0..self.contexts.len())
-            .map(|context| contexts.unheld_named_count(index, context))
+            .map(|context| self.effective_unheld_named_count(index, context))
             .sum();
         let held_blocks = self.blocks.len().saturating_sub(unheld);
         if should_warn {

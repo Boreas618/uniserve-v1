@@ -187,7 +187,10 @@ impl Scheduler {
                 }
                 if unheld_set.contains(&key)
                     && !hosted_set.contains(&key)
-                    && contexts.holder_count(group, &digest) == 0
+                    && self
+                        .adopted_holders
+                        .effective_holder_count(contexts, group, &key)
+                        == 0
                     && seen_tail.insert(key)
                 {
                     if tail_by_class.len() <= idx {
@@ -346,8 +349,13 @@ impl Scheduler {
                 {
                     continue;
                 }
-                if contexts.holder_count(group_idx, &digest) > 0 {
-                    keys.insert(Key(digest.0));
+                let key = Key(digest.0);
+                if self
+                    .adopted_holders
+                    .effective_holder_count(contexts, group_idx, &key)
+                    > 0
+                {
+                    keys.insert(key);
                 }
             }
         }
@@ -582,7 +590,9 @@ impl Scheduler {
                 if !tracked.contains(&key) {
                     continue;
                 }
-                let holders = contexts.holder_count(group_idx, &digest);
+                let holders = self
+                    .adopted_holders
+                    .effective_holder_count(contexts, group_idx, &key);
                 resident
                     .entry(key)
                     .and_modify(|(_, count)| *count = count.saturating_add(holders))

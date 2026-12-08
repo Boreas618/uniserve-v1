@@ -285,13 +285,11 @@ impl Scheduler {
     /// bytes are: never more than the arena's used pages, and all of them when no running request
     /// holds any of its blocks.
     fn reclaimable_pages(&self, arenas: &[u32]) -> u64 {
-        let contexts = self.serving.contexts();
-
         // Bytes of the unheld blocks, per arena.
         let mut unheld_bytes: HashMap<u32, u64> = HashMap::new();
         for (index, group) in self.groups.iter().enumerate() {
             for (ctx, &class) in self.contexts.iter().enumerate() {
-                let unheld = contexts.unheld_named_count(index, ctx) as u64;
+                let unheld = self.effective_unheld_named_count(index, ctx) as u64;
                 if unheld == 0 {
                     continue;
                 }
