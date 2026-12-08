@@ -492,6 +492,53 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
     }
 }
 
+/// A block `k` in the untouched middle of a sliding window (`k < n / b`, still within the
+/// window after advancing to `kept`) is neither passed by the window nor newly filled nor
+/// dropped: it stays unchanged and adds nothing to the catalogue.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_window_mid(pre: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+    requires
+        pre.state_wf(),
+        commit_landing(pre, r),
+        0 <= c < pre.decls@.len(),
+        pre.decls@[c].kind == Kind::Append,
+        0 <= k < pre.num_indices as int,
+        k < (pre.reqs@[r].n as int) / (pre.block_size as int),
+        pre.decls@[c].window == 0
+            || (pre.reqs@[r].steps@[0].committed_pos as int) < pre.decls@[c].window as int
+            || k >= ((pre.reqs@[r].steps@[0].committed_pos as int) - pre.decls@[c].window as int)
+                / (pre.block_size as int),
+    ensures
+        !commit_full(pre, pre.reqs@[r], c, k),
+        commit_cell(pre, pre.reqs@[r], snaps, c, k, pre.reqs@[r].tab@[c]@[k]),
+{
+    let p = pre.reqs@[r];
+    assert(pre.reqs@[r] == p);
+    lemma_landing(pre, r);
+    let b = pre.block_size as int;
+    let n = p.n as int;
+    let w = pre.decls@[c].window as int;
+    let kept = p.steps@[0].committed_pos as int;
+
+    lemma_div_floor(n, b);
+    assert((k + 1) * b <= n) by (nonlinear_arith)
+        requires b >= 1, k < n / b, (n / b) * b <= n;
+    assert(k * b < (k + 1) * b) by (nonlinear_arith)
+        requires b >= 1;
+    assert(n < kept && kept <= commit_reserved(pre, p, c));
+
+    if w > 0 && kept >= w {
+        let y = kept - w;
+        lemma_div_floor(y, b);
+        assert((k + 1) * b > y) by (nonlinear_arith)
+            requires b >= 1, k >= y / b, y < (y / b) * b + b;
+    }
+    assert(!commit_passed(pre, p, c, k));
+    assert(!commit_dropped(pre, p, c, k));
+    assert(!commit_full(pre, p, c, k));
+    assert(!commit_unheld(pre, p, c, k));
+}
+
 // ---------------------------------------------------------------------------
 // The commit
 // ---------------------------------------------------------------------------
@@ -822,7 +869,6 @@ impl Contexts {
     /// crossed `boundary` (`commit_boundary`), `mask` flags the contexts that take a snapshot
     /// there, and `marks` holds each context's `unplaced_mark`.
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(80)]
     fn land(
         &mut self,
         r: usize,
@@ -1358,11 +1404,12 @@ impl Contexts {
         sum
     }
 
-    /// Walks the cells of appended context `c` the landing can change (`commit_lo ..
-    /// commit_hi`): drops what the window passed or the steps in flight no longer reserve,
-    /// publishes (or maps) the private blocks the kept positions fill, and leaves the others.
+    /// Walks the cells of appended context `c` across the two active sub-ranges inside
+    /// `commit_lo .. commit_hi`: for a sliding window (`w > 0`), the front range sliding out of
+    /// the window (`lo .. slide_hi`) and the back advancing range (`adv .. hi`), skipping the
+    /// untouched window interior (`slide_hi .. adv`) in O(1); for an unbounded context (`w == 0`),
+    /// `lo == slide_hi == adv` so only `adv .. hi` runs.
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(60)]
     fn land_row(
         decl: &ContextDecl,
         c: usize,
@@ -1445,22 +1492,17 @@ impl Contexts {
             forall|k: int| 0 <= k < pre.num_indices as int ==>
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
     {
-        // The walk passes the request's chain values and block keys on to `land_cell` and the
-        // catalogue lemmas as they are: their digest preimages, whose domain tags are byte
-        // literals the solver would expand byte by byte, play no part in this proof.
+        hide(crate::collections::seqs_to_map);
         hide(spec_chain);
         hide(spec_chain_root);
         hide(spec_final);
         let ghost p = pre.reqs@[r];
-        let ghost h0 = g_holders@;
         proof {
             lemma_landing(pre, r);
         }
         let w = decl.window;
         let ahead = decl.ahead;
 
-        // The cells the landing can change: from the committed positions less the window to
-        // the end of the old reservation (its `ahead` included, a step being in flight).
         let ghost bi = b as int;
         let ghost ni = pre.num_indices as int;
         proof {
@@ -1476,12 +1518,21 @@ impl Contexts {
                     x <= ni * bi + bi - 1;
         }
         let lo = (if n >= w { n - w } else { 0 }) / b;
+        let adv = n / b;
         let hi = (upper + ahead + b - 1) / b;
         let reserved = kept + rest_bound + if rest_len > 0 { ahead } else { 0 };
+        let slide_raw = if w > 0 && kept >= w { (kept - w) / b } else { lo };
+        let slide_hi = if slide_raw < adv { slide_raw } else { adv };
         proof {
             assert(reserved as int == commit_reserved(pre, p, c as int));
             assert(lo as int == commit_lo(pre, p, c as int));
             assert(hi as int == commit_hi(pre, p, c as int));
+            lemma_div_is_ordered(if n >= w { n - w } else { 0 }, n as int, bi);
+            lemma_div_is_ordered(n as int, upper as int + ahead as int + bi - 1, bi);
+            if w > 0 && kept >= w {
+                lemma_div_is_ordered(if n >= w { n - w } else { 0 }, (kept - w) as int, bi);
+            }
+            assert(lo <= slide_hi && slide_hi <= adv && adv <= hi && hi <= ni);
         }
 
         // The cells below `lo` add nothing to the catalogue.
@@ -1492,8 +1543,174 @@ impl Contexts {
             lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, 0, c as int, lo as int);
         }
 
-        let mut k: usize = lo;
-        while k < hi
+        // 1. Front sliding-out sub-range `[lo .. slide_hi)` (0–1 blocks per decode step).
+        Self::land_range(
+            decl, c, lo, slide_hi, row, map, held_map, unheld_map, g_holders, rec, inputs, chain,
+            ver, b, n, kept, no_write, reserved, published, released, inserted, Ghost(pre),
+            Ghost(r), Ghost(snaps),
+        );
+
+        // 2. Skip the untouched middle of the sliding window `[slide_hi .. adv)` in O(1).
+        proof {
+            assert forall|k2: int| slide_hi as int <= k2 < adv as int implies {
+                &&& !commit_full(pre, p, c as int, k2)
+                &&& commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
+            } by {
+                assert(row@[k2] == p.tab@[c as int]@[k2]);
+                lemma_commit_window_mid(pre, r, snaps, c as int, k2);
+            };
+            assert forall|c2: int, k2: int|
+                0 <= c2 < pre.decls@.len() && 0 <= k2 < ni
+                && !commit_before(c2, k2, c as int, slide_hi as int)
+                && commit_before(c2, k2, c as int, adv as int)
+                && #[trigger] commit_fresh(pre, p, c2, k2) implies
+                exists|y: Key| map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
+            by {
+                assert(c2 == c as int && slide_hi as int <= k2 < adv as int);
+                lemma_commit_window_mid(pre, r, snaps, c as int, k2);
+            };
+            lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, slide_hi as int, c as int, adv as int);
+        }
+
+        let ghost mid_row = row@;
+        // 3. Back advancing sub-range `[adv .. hi)` (1–step_blocks blocks).
+        Self::land_range(
+            decl, c, adv, hi, row, map, held_map, unheld_map, g_holders, rec, inputs, chain,
+            ver, b, n, kept, no_write, reserved, published, released, inserted, Ghost(pre),
+            Ghost(r), Ghost(snaps),
+        );
+
+        // The cells outside `[lo .. slide_hi) ∪ [adv .. hi)` stay unchanged and add nothing.
+        proof {
+            assert forall|k2: int| 0 <= k2 < ni implies commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2]) by {
+                if k2 < lo as int || k2 >= hi as int {
+                    assert(row@[k2] == p.tab@[c as int]@[k2]);
+                    lemma_commit_outside(pre, r, snaps, c as int, k2);
+                } else if k2 < slide_hi as int {
+                    assert(row@[k2] == mid_row[k2]);
+                } else if k2 < adv as int {
+                    assert(row@[k2] == mid_row[k2]);
+                }
+            };
+            assert forall|c2: int, k2: int|
+                0 <= c2 < pre.decls@.len() && 0 <= k2 < ni
+                && !commit_before(c2, k2, c as int, hi as int) && commit_before(c2, k2, c as int + 1, 0)
+                && #[trigger] commit_fresh(pre, p, c2, k2) implies
+                exists|y: Key| map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
+            by {
+                lemma_commit_outside(pre, r, snaps, c as int, k2);
+            };
+            lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, hi as int, c as int + 1, 0);
+        }
+    }
+
+    /// Walks `[start .. end)` of appended context `c` inside `commit_lo .. commit_hi`, calling
+    /// [`Self::land_cell`] on each cell and preserving every cell outside `[start .. end)`.
+    #[verifier::spinoff_prover]
+    fn land_range(
+        decl: &ContextDecl,
+        c: usize,
+        start: usize,
+        end: usize,
+        row: &mut Vec<Cell>,
+        map: &mut DenseMap<Key, Shared>,
+        held_map: &mut DenseMap<Key, usize>,
+        unheld_map: &mut DenseMap<(usize, usize), usize>,
+        g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
+        rec: &Vec<Token>,
+        inputs: &Vec<Placeholder>,
+        chain: &Vec<Key>,
+        ver: usize,
+        b: usize,
+        n: usize,
+        kept: usize,
+        no_write: bool,
+        reserved: usize,
+        published: &mut Vec<(usize, usize, BlockKey)>,
+        released: &mut Vec<(usize, usize)>,
+        inserted: &mut DenseMap<Key, ()>,
+        Ghost(pre): Ghost<Contexts>,
+        Ghost(r): Ghost<int>,
+        Ghost(snaps): Ghost<Seq<usize>>,
+    )
+        requires
+            pre.state_wf(),
+            commit_landing(pre, r),
+            0 <= c < pre.decls@.len(),
+            *decl == pre.decls@[c as int],
+            decl.kind == Kind::Append,
+            ver == pre.ver,
+            b == pre.block_size,
+            n == pre.reqs@[r].n,
+            kept == pre.reqs@[r].steps@[0].committed_pos,
+            no_write == pre.reqs@[r].no_write,
+            (kept as int) < rec@.len(),
+            reserved as int == commit_reserved(pre, pre.reqs@[r], c as int),
+            kept <= reserved,
+            commit_lo(pre, pre.reqs@[r], c as int) <= start,
+            start <= end,
+            end <= commit_hi(pre, pre.reqs@[r], c as int),
+            commit_hi(pre, pre.reqs@[r], c as int) <= pre.num_indices,
+            (pre.num_indices as int) * (b as int) <= usize::MAX,
+            decl.after <= 1,
+            decl.by_content ==> decl.after == 0,
+            rec@ == pre.reqs@[r].steps@[0].record@,
+            inputs@ == pre.reqs@[r].inputs@,
+            chain@.len() == (rec@.len() as int) / (b as int) + 1,
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
+            old(row)@.len() == pre.num_indices,
+            forall|k2: int| start as int <= k2 < end as int ==>
+                (#[trigger] old(row)@[k2]) == pre.reqs@[r].tab@[c as int]@[k2],
+            old(map).wf(),
+            old(inserted).wf(),
+            Contexts::group_held_ok(*old(held_map), old(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*old(unheld_map), old(map).map_view(), old(held_map).map_view()),
+            forall|d2: Key, cell: (int, int, int)|
+                #[trigger] has_holder(old(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
+                0 <= cell.2 < pre.num_indices as int && old(row)@[cell.2] == Cell::Shared(d2),
+            forall|kk: int| 0 <= kk < pre.num_indices as int ==>
+                match #[trigger] old(row)@[kk] {
+                    Cell::Shared(d2) => has_holder(old(g_holders)@, d2, (r, c as int, kk)),
+                    _ => true,
+                },
+            commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, start as int),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted).dom_spec()),
+        ensures
+            final(row)@.len() == old(row)@.len(),
+            forall|k2: int| 0 <= k2 < pre.num_indices as int ==> if start as int <= k2 < end as int {
+                commit_cell(pre, pre.reqs@[r], snaps, c as int, k2, #[trigger] final(row)@[k2])
+            } else {
+                final(row)@[k2] == old(row)@[k2]
+            },
+            final(map).wf(),
+            final(inserted).wf(),
+            Contexts::group_held_ok(*final(held_map), final(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
+            Contexts::group_unheld_ok(*final(unheld_map), final(map).map_view(), final(held_map).map_view()),
+            forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
+                has_holder(old(g_holders)@, d2, cell),
+            forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
+                has_holder(final(g_holders)@, d2, cell),
+            forall|d2: Key, cell: (int, int, int)|
+                #[trigger] has_holder(final(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
+                0 <= cell.2 < pre.num_indices as int && final(row)@[cell.2] == Cell::Shared(d2),
+            forall|kk: int| 0 <= kk < pre.num_indices as int ==>
+                match #[trigger] final(row)@[kk] {
+                    Cell::Shared(d2) => has_holder(final(g_holders)@, d2, (r, c as int, kk)),
+                    _ => true,
+                },
+            commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, end as int),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
+    {
+        hide(crate::collections::seqs_to_map);
+        hide(spec_chain);
+        hide(spec_chain_root);
+        hide(spec_final);
+        let ghost p = pre.reqs@[r];
+        let ghost h0 = g_holders@;
+        let ghost row0 = row@;
+        let ghost ni = pre.num_indices as int;
+        let mut k: usize = start;
+        while k < end
             invariant
                 pre.state_wf(),
                 commit_landing(pre, r),
@@ -1501,10 +1718,8 @@ impl Contexts {
                 0 <= c < pre.decls@.len(),
                 *decl == pre.decls@[c as int],
                 decl.kind == Kind::Append,
-                w == decl.window,
                 ver == pre.ver,
                 b == pre.block_size,
-                bi == b as int,
                 ni == pre.num_indices as int,
                 kept == p.steps@[0].committed_pos,
                 n == p.n,
@@ -1512,12 +1727,11 @@ impl Contexts {
                 (kept as int) < rec@.len(),
                 reserved as int == commit_reserved(pre, p, c as int),
                 kept <= reserved,
-                lo as int == commit_lo(pre, p, c as int),
-                hi as int == commit_hi(pre, p, c as int),
-                hi as int <= ni,
-                lo <= k,
-                k <= hi || k == lo,
-                (ni as int) * bi <= usize::MAX,
+                commit_lo(pre, p, c as int) <= start,
+                start <= k <= end,
+                end <= commit_hi(pre, p, c as int),
+                commit_hi(pre, p, c as int) <= ni,
+                (ni as int) * (b as int) <= usize::MAX,
                 decl.after <= 1,
                 decl.by_content ==> decl.after == 0,
                 rec@ == p.steps@[0].record@,
@@ -1525,10 +1739,12 @@ impl Contexts {
                 chain@.len() == (rec@.len() as int) / (b as int) + 1,
                 forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(p.salt@, rec@, inputs@, j as nat, b as nat),
                 row@.len() == ni,
-                forall|k2: int| 0 <= k2 < ni ==> if lo as int <= k2 < k as int {
+                row0.len() == ni,
+                forall|k2: int| start as int <= k2 < end as int ==> row0[k2] == p.tab@[c as int]@[k2],
+                forall|k2: int| 0 <= k2 < ni ==> if start as int <= k2 < k as int {
                     commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
                 } else {
-                    row@[k2] == p.tab@[c as int]@[k2]
+                    row@[k2] == row0[k2]
                 },
                 map.wf(),
                 Contexts::group_held_ok(*held_map, g_holders@, pre.reqs@.len() as int, pre.decls@.len() as int, ni),
@@ -1548,38 +1764,13 @@ impl Contexts {
                 commit_map_at(pre, p, snaps, map.map_view(), c as int, k as int),
                 inserted.wf(),
                 commit_inserted(pre, p.group as int, map.map_view(), inserted.dom_spec()),
-            decreases hi - k,
+            decreases end - k,
         {
             Self::land_cell(
                 decl, c, k, row, map, held_map, unheld_map, g_holders, rec, inputs, chain, ver, b, n,
                 kept, no_write, reserved, published, released, inserted, Ghost(pre), Ghost(r), Ghost(snaps),
             );
-            proof {
-                assert forall|k2: int| 0 <= k2 < ni implies if lo as int <= k2 < k as int + 1 {
-                    commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
-                } else {
-                    row@[k2] == p.tab@[c as int]@[k2]
-                } by {};
-            }
             k = k + 1;
-        }
-
-        // The cells past the walk (at or past `hi`) add nothing either.
-        proof {
-            assert forall|k2: int| 0 <= k2 < ni implies commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2]) by {
-                if !(lo as int <= k2 < k as int) {
-                    lemma_commit_outside(pre, r, snaps, c as int, k2);
-                }
-            };
-            assert forall|c2: int, k2: int|
-                0 <= c2 < pre.decls@.len() && 0 <= k2 < ni
-                && !commit_before(c2, k2, c as int, k as int) && commit_before(c2, k2, c as int + 1, 0)
-                && #[trigger] commit_fresh(pre, p, c2, k2) implies
-                exists|y: Key| map.map_view().contains_key(y) && y.0@ == commit_pub_bytes(pre, p, c2, k2)
-            by {
-                lemma_commit_outside(pre, r, snaps, c as int, k2);
-            };
-            lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, k as int, c as int + 1, 0);
         }
     }
 
