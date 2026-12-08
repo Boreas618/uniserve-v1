@@ -2496,3 +2496,634 @@ fn shortage_reclaims_unheld_imported_sources_without_disturbing_live_owners_or_p
     );
     assert!(pool.check().is_ok());
 }
+
+/// Cross-representation (`TP4 -> TP2`) imported blocks mounted as `Held::Shared` in
+/// `imported_sources` can be promoted atomically into `self.cache` via `Request::Commit { after: [] }`
+/// with zero duplicate HBM copies:
+/// - Both appended KV blocks (class 0) and overwritten recurrent checkpoints (class 1) promote
+///   directly from `imported_sources` into `self.cache` and publish to `kv_ro` under dual-arena;
+/// - Co-mounted precopy holders (`Held::Shared(bid)`) remain valid and share the promoted block;
+/// - Fresh target requests hit `Request::Pin` directly in `kv_ro` (zero recompute);
+/// - Duplicate keys answer `Completion::Duplicate` (R4), non-empty `after` and already-cached
+///   `Held::Shared` blocks answer `Refused { cause: Cause::Position }`;
+/// - An in-flight concurrent `Request::Import` waiting to mount the same `imported_sources` entry
+///   blocks promotion (`Cause::Position`) until the import finishes, then promotion succeeds;
+/// - Trial-session promotions stay isolated in `kv_rw` (R8) until `BufferPool::promote` publishes
+///   them into `kv_ro`.
+#[test]
+fn cross_repr_imported_prefix_commits_into_cache_and_publishes_to_dual_ro() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let mut free: std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>> =
+        std::collections::BTreeMap::new();
+    let mut seq = 0u64;
+
+    let open_epoch =
+        |pool: &mut BufferPool,
+         free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+         client: ClientId,
+         epoch: u64,
+         trial: bool,
+         repr_tag: u8|
+         -> (u8, u8) {
+            let regions = vec![
+                OpenRegion {
+                    name: format!("b2a-kv-rw-{client}"),
+                    tier: Medium::Device,
+                    space: format!("b2a-dev-rw-{client}"),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 16,
+                    limit: 16,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                OpenRegion {
+                    name: format!("b2a-slots-{client}"),
+                    tier: Medium::Device,
+                    space: format!("b2a-slot-{client}"),
+                    unit_bytes: 8,
+                    part_bytes: 8,
+                    reserved: 1,
+                    units: 8,
+                    limit: 9,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                OpenRegion {
+                    name: format!("b2a-kv-ro-{client}"),
+                    tier: Medium::Device,
+                    space: format!("b2a-dev-ro-{client}"),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 16,
+                    limit: 16,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ];
+            let open = Open {
+                oldest: VERSIONS.oldest(),
+                newest: Some(VERSIONS.newest()),
+                epoch,
+                trial,
+                regions,
+                classes: vec![
+                    Class {
+                        units: 1,
+                        host: None,
+                        tensors: [repr_tag; 32],
+                        encoding: [11u8; 32],
+                        context: Some(Context::Appended { positions: 64 }),
+                        pages: vec![(PAGE, PAGE)],
+                    },
+                    Class {
+                        units: 1,
+                        host: None,
+                        tensors: [repr_tag.wrapping_add(10); 32],
+                        encoding: [12u8; 32],
+                        context: Some(Context::Overwritten),
+                        pages: vec![(PAGE, PAGE)],
+                    },
+                ],
+                trajectory: 0,
+                groups: vec![crate::storage::Group {
+                    id: GroupId(0),
+                    memory: format!("b2a-gpu-{client}"),
+                    slots: 1,
+                    regions: vec![vec![0, 2], vec![0, 2]],
+                    receives: Vec::new(),
+                    parts: vec![vec![("host".to_owned(), 0)]],
+                }],
+                schedulers: vec![vec![GroupId(0)]],
+            };
+            let nums = pool.admit(client, &open).expect("admit dual epoch");
+            let rw = nums[0].0;
+            let ro = nums[2].0;
+            free.insert(u32::from(rw), (1..=15u64).map(|p| p * PAGE).collect());
+            free.insert(u32::from(ro), (1..=15u64).map(|p| p * PAGE).collect());
+            (rw, ro)
+        };
+
+    let answer = |pool: &mut BufferPool,
+                  free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+                  ro_watch: Option<u32>,
+                  ro_allocs: &mut usize| {
+        while let Some(out) = pool.next_asked() {
+            match out {
+                PoolOutput::Allocate(q) => {
+                    let arena = q.demands()[0].arena;
+                    if Some(arena) == ro_watch {
+                        *ro_allocs += q.demands().len();
+                    }
+                    let set = free.entry(arena).or_default();
+                    let ans: Vec<Option<u64>> =
+                        q.demands().iter().map(|_| set.pop_first()).collect();
+                    crate::machine::Machine::take(pool, q.answer(ans));
+                }
+                PoolOutput::Move(mv) => {
+                    crate::machine::Machine::take(pool, mv.finished(true, Vec::new()));
+                }
+                PoolOutput::Migrate(q) => {
+                    crate::machine::Machine::take(pool, q.answer(Vec::new()));
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let ask = |pool: &mut BufferPool,
+               free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+               seq: &mut u64,
+               q: (ClientId, u16),
+               req: Request,
+               ro_watch: Option<u32>,
+               ro_allocs: &mut usize|
+     -> (RequestId, Option<Completion>) {
+        *seq += 1;
+        let id = RequestId(*seq);
+        pool.take(q, id, req);
+        answer(pool, free, ro_watch, ro_allocs);
+        let mut got = None;
+        while let Some((cq, cid, comp)) = pool.next_completion() {
+            if cq == q && cid == id {
+                got = Some(comp);
+            }
+        }
+        (id, got)
+    };
+
+    // Epoch 1 (TP4 repr=1), Epoch 2 (TP2 repr=2, non-trial), Epoch 3 (TP2 repr=3, trial=true).
+    let (_rw1, _ro1) = open_epoch(&mut pool, &mut free, 1, 1, false, 1);
+    let (_rw2, ro2) = open_epoch(&mut pool, &mut free, 2, 2, false, 2);
+    let (_rw3, ro3) = open_epoch(&mut pool, &mut free, 3, 3, true, 3);
+    let q1 = (1, 0);
+    let q2 = (2, 0);
+    let q3 = (3, 0);
+    let mut ro2_publishes = 0usize;
+    let mut ro3_publishes = 0usize;
+
+    // Epoch 1 running owner 1 holds:
+    // - class 0 (Appended KV) pos 0 (`key(10)`) and pos 1 (`key(11)`),
+    // - class 1 (Overwritten checkpoint) pos 2 (`key(12)`), all committed & published to ro1.
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+        None,
+        &mut ro2_publishes,
+    );
+    assert!(matches!(c, Some(Completion::Attached { .. })));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 128), (1, 2)])],
+        },
+        None,
+        &mut ro2_publishes,
+    );
+    assert!(matches!(c, Some(Completion::Place { .. })));
+    for (cls, pos, k) in [(0u8, 0u32, 10u8), (0, 1, 11), (1, 2, 12)] {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q1,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: cls,
+                at: pos,
+                key: key(k),
+                tokens: 64,
+                after: Vec::new(),
+            },
+            None,
+            &mut ro2_publishes,
+        );
+        assert_eq!(c, Some(Completion::Committed));
+    }
+
+    // 1. Precopy holder Owner 10 on Epoch 2 imports cross-repr KV pos 0..2 + checkpoint pos 2:
+    //    all 3 blocks enter `imported_sources` and mount as `Held::Shared`.
+    for ow in [10u64, 11, 12, 13] {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Attach {
+                owner: OwnerId(ow),
+                group: GroupId(0),
+            },
+            Some(u32::from(ro2)),
+            &mut ro2_publishes,
+        );
+        assert!(matches!(c, Some(Completion::Attached { .. })));
+    }
+    let (imp10, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(0, 0, 2), (1, 2, 1)],
+            lender: lender(1, 1),
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert!(c.is_none());
+    assert_eq!(pool.next_started(), Some((q2, imp10)));
+    pool.ended((q2, imp10), true);
+    answer(
+        &mut pool,
+        &mut free,
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, id, Completion::Imported { .. })) if id == imp10
+    ));
+    assert_eq!(pool.imported_sources_for(2), 3);
+
+    // 2. Prefix-seed Owner 11 imports the exact same positions: 100% dedup hit in
+    //    `imported_sources` (zero copies started, zero extra HBM).
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(11),
+            tables: vec![(0, 0, 2), (1, 2, 1)],
+            lender: lender(1, 1),
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert!(matches!(c, Some(Completion::Imported { .. })));
+    assert!(pool.next_started().is_none());
+    assert_eq!(pool.imported_sources_for(2), 3);
+
+    // 3. Non-empty `after` on an `imported_sources` `Held::Shared` block is refused cleanly.
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Commit {
+            owner: OwnerId(11),
+            class: 0,
+            at: 0,
+            key: key(20),
+            tokens: 64,
+            after: vec![(GroupId(0), 1)],
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert_eq!(
+        c,
+        Some(Completion::Refused {
+            cause: Cause::Position
+        })
+    );
+    assert_eq!(pool.imported_sources_for(2), 3);
+
+    // 4. Concurrent in-flight `Import` waiting on `imported_sources` entry blocks promotion so
+    //    the concurrent import never fails spuriously.
+    //    Start a mixed import on Owner 13 that reuses class 0 pos 0 AND copies class 0 pos 2
+    //    (newly committed on Epoch 1) so the task stays in flight with a reused slot for pos 0.
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(1), vec![(0, 192)])],
+        },
+        None,
+        &mut ro2_publishes,
+    );
+    assert!(matches!(c, Some(Completion::Place { .. })));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 2,
+            key: key(13),
+            tokens: 64,
+            after: Vec::new(),
+        },
+        None,
+        &mut ro2_publishes,
+    );
+    assert_eq!(c, Some(Completion::Committed));
+
+    let (imp13, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(13),
+            tables: vec![(0, 0, 1), (0, 2, 1)],
+            lender: lender(1, 1),
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert!(c.is_none());
+    assert_eq!(pool.next_started(), Some((q2, imp13)));
+    // While `imp13` is in flight with a reused slot for (0, 0), committing (0, 0) refuses.
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Commit {
+            owner: OwnerId(11),
+            class: 0,
+            at: 0,
+            key: key(20),
+            tokens: 64,
+            after: Vec::new(),
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert_eq!(
+        c,
+        Some(Completion::Refused {
+            cause: Cause::Position
+        })
+    );
+    // Once `imp13` completes, it mounts both positions cleanly without failing!
+    pool.ended((q2, imp13), true);
+    answer(
+        &mut pool,
+        &mut free,
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, id, Completion::Imported { .. })) if id == imp13
+    ));
+    assert_eq!(pool.imported_sources_for(2), 4);
+
+    // 5. Now Owner 11 commits class 0 pos 0 (`key(20)`), class 0 pos 1 (`key(21)`), and class 1
+    //    checkpoint pos 2 (`key(22)`): all 3 atomically promote from `imported_sources` into
+    //    `self.cache` and publish to `ro2`, while Owner 10 and Owner 13 stay co-mounted!
+    for (cls, pos, k) in [(0u8, 0u32, 20u8), (0, 1, 21), (1, 2, 22)] {
+        let (_, c) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Commit {
+                owner: OwnerId(11),
+                class: cls,
+                at: pos,
+                key: key(k),
+                tokens: 64,
+                after: Vec::new(),
+            },
+            Some(u32::from(ro2)),
+            &mut ro2_publishes,
+        );
+        assert_eq!(c, Some(Completion::Committed));
+    }
+    assert_eq!(
+        pool.imported_sources_for(2),
+        1,
+        "only uncommitted pos 2 remains"
+    );
+    assert_eq!(
+        ro2_publishes, 3,
+        "all 3 promoted blocks (KV + overwritten checkpoint) must publish to kv_ro"
+    );
+
+    // 6. Re-committing an already-cached `Held::Shared` block returns `Cause::Position`, whereas
+    //    committing the remaining `imported_sources` block (pos 2) under an already-cached key
+    //    returns `Completion::Duplicate` (R4) without touching `imported_sources`.
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Commit {
+            owner: OwnerId(11),
+            class: 0,
+            at: 0,
+            key: key(29),
+            tokens: 64,
+            after: Vec::new(),
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert_eq!(
+        c,
+        Some(Completion::Refused {
+            cause: Cause::Position
+        })
+    );
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Commit {
+            owner: OwnerId(13),
+            class: 0,
+            at: 2,
+            key: key(20),
+            tokens: 64,
+            after: Vec::new(),
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert_eq!(c, Some(Completion::Duplicate));
+    assert_eq!(pool.imported_sources_for(2), 1);
+
+    // 7. Detach prefix-seed Owner 11; fresh Owner 12 hits `Request::Pin` on BOTH KV keys and the
+    //    overwritten checkpoint directly in `ro2` (zero recompute!).
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Detach {
+            owner: OwnerId(11),
+            after: Vec::new(),
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    assert_eq!(c, Some(Completion::Done));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Pin {
+            owner: OwnerId(12),
+            class: 0,
+            at: 0,
+            keys: vec![key(20), key(21)],
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    match c {
+        Some(Completion::Pinned { blocks, .. }) => {
+            assert_eq!(blocks.len(), 2);
+            assert!(blocks.iter().all(|b| b[0].arena == u32::from(ro2)));
+        }
+        other => panic!("expected 2 KV blocks pinned in ro2, got {other:?}"),
+    }
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Pin {
+            owner: OwnerId(12),
+            class: 1,
+            at: 2,
+            keys: vec![key(22)],
+        },
+        Some(u32::from(ro2)),
+        &mut ro2_publishes,
+    );
+    match c {
+        Some(Completion::Pinned { blocks, .. }) => {
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0][0].arena, u32::from(ro2));
+        }
+        other => panic!("expected overwritten checkpoint pinned in ro2, got {other:?}"),
+    }
+
+    // 8. Trial session (Epoch 3) promotes an imported block: stays isolated in `rw3` (0 publishes
+    //    to `ro3`) until `BufferPool::promote(3)` publishes it into `ro3`!
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q3,
+        Request::Attach {
+            owner: OwnerId(30),
+            group: GroupId(0),
+        },
+        Some(u32::from(ro3)),
+        &mut ro3_publishes,
+    );
+    assert!(matches!(c, Some(Completion::Attached { .. })));
+    let (imp30, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q3,
+        Request::Import {
+            owner: OwnerId(30),
+            tables: vec![(0, 0, 1)],
+            lender: lender(1, 1),
+            push: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+        Some(u32::from(ro3)),
+        &mut ro3_publishes,
+    );
+    assert!(c.is_none());
+    assert_eq!(pool.next_started(), Some((q3, imp30)));
+    pool.ended((q3, imp30), true);
+    answer(
+        &mut pool,
+        &mut free,
+        Some(u32::from(ro3)),
+        &mut ro3_publishes,
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, id, Completion::Imported { .. })) if id == imp30
+    ));
+    let (_, c) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q3,
+        Request::Commit {
+            owner: OwnerId(30),
+            class: 0,
+            at: 0,
+            key: key(30),
+            tokens: 64,
+            after: Vec::new(),
+        },
+        Some(u32::from(ro3)),
+        &mut ro3_publishes,
+    );
+    assert_eq!(c, Some(Completion::Committed));
+    assert_eq!(pool.imported_sources_for(3), 0);
+    assert_eq!(
+        ro3_publishes, 0,
+        "trial promotion must not publish into ro3 yet"
+    );
+
+    pool.commit_update(3);
+    answer(
+        &mut pool,
+        &mut free,
+        Some(u32::from(ro3)),
+        &mut ro3_publishes,
+    );
+    assert_eq!(
+        ro3_publishes, 1,
+        "commit_update(3) must publish trial-promoted block to ro3"
+    );
+
+    // 9. Snapshot / resume round-trip and invariant check.
+    let snap = pool
+        .snapshot()
+        .expect("snapshot after cross-repr prefix commit");
+    let (mut restored, outstanding) = BufferPool::resume(snap).expect("resume after commit");
+    assert!(outstanding.is_empty());
+    assert!(restored.check().is_ok());
+    restored.close(2);
+    assert_eq!(restored.imported_sources_for(2), 0);
+    assert!(restored.check().is_ok());
+}

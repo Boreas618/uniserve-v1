@@ -34,8 +34,10 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
-    lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_update, seq_sum,
+    lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_swap_remove,
+    lemma_seq_sum_update, seq_sum,
 };
+use crate::key::Key;
 use crate::storage::{
     Cause, Completion, GroupId, Lender, OwnerId, Page, RequestId, Stamps, TransportCode,
 };
@@ -43,17 +45,20 @@ use crate::storage::{
 use super::pages::{Continuation, Effect};
 use super::util::{bytes32_eq, clone_lender, devices_meet, sat_add_u32, sat_add_u64, str_eq};
 use super::{
-    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, ImportSourceKey,
-    ImportSourceTuple, QueueId, Taken, Target, Validity,
+    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Entry, Held, ImportSourceKey,
+    ImportSourceTuple, QueueId, Taken, Target, Validity, table_get,
 };
 #[cfg(verus_keep_ghost)]
 use super::{
-    bid_seq_count, block_roles_ok_fields, copy_is_priv_write, copy_list_priv_write_refs,
-    copy_list_refs, copy_priv_write_refs, f_bid_count, f_copy_priv_write_refs, f_copy_refs,
-    f_entry_device_refs, f_entry_host_refs, f_group_commit_refs, f_held_refs, f_owner_priv_refs,
+    bid_seq_count, block_refs_ok_fields, block_roles_ok_fields, cache_entries_wf,
+    copy_is_priv_write, copy_list_priv_write_refs, copy_list_refs, copy_priv_write_refs,
+    device_pins_visible, f_bid_count, f_copy_priv_write_refs, f_copy_refs, f_entry_device_refs,
+    f_entry_host_refs, f_entry_refs, f_group_commit_refs, f_held_refs, f_owner_priv_refs,
     f_owner_refs, f_owner_shared_refs, f_owner_slot_refs, f_owner_table_refs, f_vec_bid_refs,
-    held_at, held_dec, held_eq, keeps_pending_commits, lemma_bid_seq_count_suffix_step,
-    lemma_roles_ok_drop_ghost_priv,
+    fill_copies_cache_wf, held_at, held_dec, held_eq, imported_entry_wf, imported_sources_wf,
+    is_load_fill, keeps_pending_commits, lemma_bid_seq_count_suffix_step, lemma_cache_push_kept,
+    lemma_fills_visible_cache, lemma_load_fill_refs, lemma_pins_visible_push,
+    lemma_roles_ok_drop_ghost_priv, owner_pins, spec_visible_client,
 };
 
 verus! {
@@ -3211,6 +3216,544 @@ impl BufferPool {
             };
         }
         Some(Completion::Imported { pages: runs })
+    }
+
+    /// Whether any in-flight import task currently carries a reused deduplication slot
+    /// (`copy_opt == None`) waiting to mount `target` from `self.imported_sources` on finish.
+    fn has_inflight_import_reuse(&self, target: &ImportSourceKey) -> bool
+        requires
+            self.inv(),
+    {
+        let want = target.to_tuple();
+        let mut ii: usize = 0;
+        while ii < self.imports.len()
+            invariant
+                self.inv(),
+                0 <= ii <= self.imports.keys_spec().len(),
+            decreases self.imports.keys_spec().len() - ii,
+        {
+            let slots = &self.imports.val_at(ii).slots;
+            let mut si: usize = 0;
+            while si < slots.len()
+                invariant
+                    self.inv(),
+                    0 <= si <= slots@.len(),
+                decreases slots@.len() - si,
+            {
+                let (_c, _at, copy_opt, source_opt) = slots[si];
+                if copy_opt.is_none() {
+                    if let Some(tup) = source_opt {
+                        if tup.0 == want.0
+                            && tup.1 == want.1
+                            && tup.2 == want.2
+                            && tup.3 == want.3
+                            && tup.4 == want.4
+                        {
+                            return true;
+                        }
+                    }
+                }
+                si = si + 1;
+            }
+            ii = ii + 1;
+        }
+        false
+    }
+
+    /// Atomically transfers `block` from session-scoped `self.imported_sources[imp_key]` into
+    /// `self.cache[cidx].device` under `(block, maker)` with zero net refcount change and zero
+    /// owner-table mutation: every owner of `client` already mounting `Held::Shared(block)` stays
+    /// shared and visible under P5 (`pins_visible_wf`), while `imp: 1 -> 0` and `cd: 0 -> 1`
+    /// preserves `block_roles_ok_fields` and `refs_balanced_fields`.
+    #[verifier::spinoff_prover]
+    fn promote_imported_swap(
+        &mut self,
+        client: ClientId,
+        imp_key: ImportSourceKey,
+        block: BlockId,
+        cidx: usize,
+        maker: Option<u64>,
+    )
+        requires
+            old(self).inv(),
+            imp_key.client == client,
+            old(self).imported_sources.dom_spec().contains(imp_key),
+            old(self).imported_sources.map_view()[imp_key] == block,
+            cidx < old(self).cache.keys_spec().len(),
+            spec_visible_client(old(self).sessions.map_view(), maker, client),
+            forall|d: int|
+                0 <= d < old(self).cache.vals_spec()[cidx as int].device@.len() ==> {
+                    let ob = (#[trigger] old(self).cache.vals_spec()[cidx as int].device@[d]).0;
+                    old(self).blocks@[ob as int].unwrap().region_spec()
+                        != old(self).blocks@[block as int].unwrap().region_spec()
+                },
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let ghost pre_imp_keys = self.imported_sources.keys_spec();
+        let ghost pre_imp_vals = self.imported_sources.vals_spec();
+        let ghost pre_cache_vals = self.cache.vals_spec();
+        let ghost pre_cache_map = self.cache.map_view();
+        let ghost pre_entry = pre_cache_vals[cidx as int];
+        let ghost cache_key = self.cache.keys_spec()[cidx as int];
+
+        proof {
+            self.imported_sources.lemma_wf_lens();
+            self.cache.lemma_wf_lens();
+            self.cache.lemma_map_view_at(cidx as int);
+            let idx0 = choose|i: int|
+                0 <= i < pre_imp_keys.len() && pre_imp_keys[i] == imp_key;
+            self.imported_sources.lemma_map_view_at(idx0);
+            assert(pre_imp_vals[idx0] == block);
+            reveal(imported_sources_wf);
+            assert(imported_entry_wf(
+                pre_imp_keys[idx0],
+                pre_imp_vals[idx0],
+                self.blocks@,
+                self.owners.map_view(),
+                self.sessions.map_view(),
+            ));
+            lemma_seq_sum_at(pre_imp_vals, idx0, f_bid_count(block));
+            assert(block_roles_ok_fields(
+                pre_cache_vals,
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                pre_imp_vals,
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+                block,
+            ));
+        }
+
+        let removed = self.imported_sources.remove(&imp_key);
+        let _ = (client, removed);
+        let mut entry = Entry {
+            class: 0,
+            device: Vec::new(),
+            host: None,
+            tokens: 0,
+            remote: false,
+        };
+        self.cache.swap_val(cidx, &mut entry);
+        entry.device.push((block, maker));
+        let ghost new_entry = entry;
+        self.cache.swap_val(cidx, &mut entry);
+
+        proof {
+            assert(removed == Some(block));
+            reveal(crate::collections::dense_remove_vals_spec);
+            let rm_idx = choose|idx: int|
+                0 <= idx < pre_imp_vals.len()
+                    && pre_imp_keys[idx] == imp_key
+                    && pre_imp_vals[idx] == block
+                    && self.imported_sources.vals_spec() =~= if idx == pre_imp_vals.len() - 1 {
+                        pre_imp_vals.drop_last()
+                    } else {
+                        pre_imp_vals.update(idx, pre_imp_vals.last()).drop_last()
+                    };
+            assert(self.cache.vals_spec() =~= pre_cache_vals.update(cidx as int, new_entry));
+            assert(new_entry.device@ =~= pre_entry.device@.push((block, maker)));
+            assert(new_entry.host == pre_entry.host);
+            assert(self.cache.map_view() =~= pre_cache_map.insert(cache_key, new_entry));
+
+            assert forall|b: BlockId| #[trigger] seq_sum(self.imported_sources.vals_spec(), f_bid_count(b))
+                + (if b == block { 1nat } else { 0nat })
+                == seq_sum(pre_imp_vals, f_bid_count(b))
+            by {
+                lemma_seq_sum_swap_remove(pre_imp_vals, rm_idx, f_bid_count(b));
+            };
+            assert forall|b: BlockId| #[trigger] seq_sum(self.cache.vals_spec(), f_entry_refs(b))
+                == seq_sum(pre_cache_vals, f_entry_refs(b)) + (if b == block { 1nat } else { 0nat })
+            by {
+                lemma_seq_sum_push(pre_entry.device@, (block, maker), super::f_device_refs(b));
+                lemma_seq_sum_update(pre_cache_vals, cidx as int, new_entry, f_entry_refs(b));
+            };
+            assert forall|b: BlockId| #[trigger] seq_sum(self.cache.vals_spec(), f_entry_device_refs(b))
+                == seq_sum(pre_cache_vals, f_entry_device_refs(b))
+                    + (if b == block { 1nat } else { 0nat })
+            by {
+                lemma_seq_sum_push(pre_entry.device@, (block, maker), super::f_device_refs(b));
+                lemma_seq_sum_update(pre_cache_vals, cidx as int, new_entry, f_entry_device_refs(b));
+            };
+            assert forall|b: BlockId| #[trigger] seq_sum(self.cache.vals_spec(), f_entry_host_refs(b))
+                == seq_sum(pre_cache_vals, f_entry_host_refs(b))
+            by {
+                lemma_seq_sum_update(pre_cache_vals, cidx as int, new_entry, f_entry_host_refs(b));
+            };
+
+            // 1. Exact refcount balance (`imported_sources` -1, `cache.device` +1 => net 0).
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    self.ghost_held@,
+                    pre_cache_vals,
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    pre_imp_vals,
+                    b,
+                ));
+            };
+
+            // 2. Role exclusivity (`imp: 1 -> 0`, `cd: 0 -> 1`, `cr: 0 -> 1`).
+            assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+                b,
+            ) by {
+                assert(block_roles_ok_fields(
+                    pre_cache_vals,
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    pre_imp_vals,
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ));
+            };
+
+            // 3. `cache_entries_wf` and `fill_copies_cache_wf`.
+            assert(cache_entries_wf(self.cache.vals_spec(), self.blocks@)) by {
+                assert(cache_entries_wf(pre_cache_vals, self.blocks@));
+                assert forall|ci: int| 0 <= ci < self.cache.vals_spec().len() implies {
+                    let dev = (#[trigger] self.cache.vals_spec()[ci]).device@;
+                    &&& forall|d: int| 0 <= d < dev.len() ==> {
+                        let bid = (#[trigger] dev[d]).0;
+                        (bid as int) < self.blocks@.len()
+                            && self.blocks@[bid as int].is_some()
+                            && self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                            && self.blocks@[bid as int].unwrap().has_storage_spec()
+                    }
+                    &&& forall|d1: int, d2: int|
+                        #![trigger dev[d1], dev[d2]]
+                        0 <= d1 < d2 < dev.len() ==> {
+                            let b1 = dev[d1].0;
+                            let b2 = dev[d2].0;
+                            self.blocks@[b1 as int].unwrap().region_spec()
+                                != self.blocks@[b2 as int].unwrap().region_spec()
+                        }
+                } by {
+                    if ci != cidx as int {
+                        assert(self.cache.vals_spec()[ci] == pre_cache_vals[ci]);
+                    } else {
+                        let dev = new_entry.device@;
+                        assert forall|d: int| 0 <= d < dev.len() implies {
+                            let bid = (#[trigger] dev[d]).0;
+                            (bid as int) < self.blocks@.len()
+                                && self.blocks@[bid as int].is_some()
+                                && self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                                && self.blocks@[bid as int].unwrap().has_storage_spec()
+                        } by {
+                            if d < pre_entry.device@.len() {
+                                assert(dev[d] == pre_entry.device@[d]);
+                            } else {
+                                assert(dev[d].0 == block);
+                            }
+                        };
+                        assert forall|d1: int, d2: int|
+                            #![trigger dev[d1], dev[d2]]
+                            0 <= d1 < d2 < dev.len()
+                        implies {
+                            let b1 = dev[d1].0;
+                            let b2 = dev[d2].0;
+                            self.blocks@[b1 as int].unwrap().region_spec()
+                                != self.blocks@[b2 as int].unwrap().region_spec()
+                        } by {
+                            if d2 < pre_entry.device@.len() {
+                                assert(dev[d1] == pre_entry.device@[d1]);
+                                assert(dev[d2] == pre_entry.device@[d2]);
+                            } else {
+                                assert(dev[d1] == pre_entry.device@[d1]);
+                                assert(dev[d2].0 == block);
+                            }
+                        };
+                    }
+                };
+            };
+            assert(fill_copies_cache_wf(self.copies.vals_spec(), self.cache.vals_spec())) by {
+                assert(fill_copies_cache_wf(self.copies.vals_spec(), pre_cache_vals));
+                assert forall|ti: int, ci: int|
+                    0 <= ti < self.copies.vals_spec().len()
+                        && 0 <= ci < (#[trigger] self.copies.vals_spec()[ti])@.len()
+                implies {
+                    let cp = (#[trigger] self.copies.vals_spec()[ti]@[ci]);
+                    cp.fill ==> match cp.to {
+                        Target::Owner { key: Some(_), .. } =>
+                            seq_sum(self.cache.vals_spec(), f_entry_device_refs(cp.write)) == 1,
+                        Target::Entry { remote: false, .. } =>
+                            seq_sum(self.cache.vals_spec(), f_entry_host_refs(cp.write)) == 1
+                                && forall|k: int| 0 <= k < self.copies.vals_spec()[ti]@.len()
+                                    ==> (#[trigger] self.copies.vals_spec()[ti]@[k]).deadline.is_none(),
+                        Target::Memory { .. } => true,
+                        _ => false,
+                    }
+                } by {
+                    let cp = self.copies.vals_spec()[ti]@[ci];
+                    if cp.fill {
+                        match cp.to {
+                            Target::Owner { key: Some(_), .. } => {
+                                assert(seq_sum(pre_cache_vals, f_entry_device_refs(cp.write)) == 1);
+                                assert(cp.write != block);
+                            }
+                            Target::Entry { remote: false, .. } => {
+                                assert(seq_sum(pre_cache_vals, f_entry_host_refs(cp.write)) == 1);
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+            };
+
+            // 4. P5 (`pins_visible_wf`): every owner pinning `block` belongs to `client`, and
+            //    `client` sees `(block, maker)`.
+            assert(device_pins_visible(self.owners.map_view(), self.sessions.map_view(), (block, maker))) by {
+                assert forall|o: (ClientId, OwnerId)|
+                    #[trigger] owner_pins(self.owners.map_view(), o, block)
+                implies spec_visible_client(self.sessions.map_view(), maker, o.0) by {
+                    assert(o.0 == imp_key.client);
+                };
+            };
+            lemma_pins_visible_push(
+                self.owners.map_view(),
+                pre_cache_map,
+                self.sessions.map_view(),
+                cache_key,
+                new_entry,
+                block,
+                maker,
+            );
+
+            // 5. P5 (`fills_visible_wf`): `block` had `cd == 0`, so no load fill writes `block`.
+            lemma_cache_push_kept(pre_cache_map, cache_key, new_entry, block, maker);
+            assert forall|t: (QueueId, RequestId), j: int|
+                self.copies.map_view().dom().contains(t)
+                    && 0 <= j < self.copies.map_view()[t]@.len()
+                    && is_load_fill(#[trigger] self.copies.map_view()[t]@[j])
+            implies Some(self.copies.map_view()[t]@[j].write) != Some(block) by {
+                lemma_load_fill_refs(old(self).copies, pre_cache_vals, t, j);
+            };
+            lemma_fills_visible_cache(
+                self.copies.map_view(),
+                pre_cache_map,
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                Some(block),
+            );
+
+            // 6. `imported_sources_wf`: strict subsequence of pre-existing valid entries.
+            self.imported_sources.lemma_wf_lens();
+            reveal(imported_sources_wf);
+            assert forall|i: int| 0 <= i < self.imported_sources.keys_spec().len() implies
+                imported_entry_wf(
+                    #[trigger] self.imported_sources.keys_spec()[i],
+                    self.imported_sources.vals_spec()[i],
+                    self.blocks@,
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
+                )
+            by {
+                self.imported_sources.lemma_map_view_at(i);
+                let k2 = self.imported_sources.keys_spec()[i];
+                assert(old(self).imported_sources.dom_spec().contains(k2));
+                let src = choose|j: int| 0 <= j < pre_imp_keys.len() && pre_imp_keys[j] == k2;
+                old(self).imported_sources.lemma_map_view_at(src);
+                assert(imported_entry_wf(
+                    pre_imp_keys[src],
+                    pre_imp_vals[src],
+                    self.blocks@,
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
+                ));
+                assert(self.imported_sources.vals_spec()[i] == pre_imp_vals[src]);
+            };
+        }
+    }
+
+    /// Synchronous commit path for a cross-representation imported block mounted as
+    /// `Held::Shared(bid)` in `self.imported_sources` for `queue.0`.
+    ///
+    /// - Returns `Ok(None)` when `(queue.0, owner, class, at)` holds `Held::Private(_)`, deferring
+    ///   unchanged to the standard private-block `Deferred::Commit` path.
+    /// - Returns `Ok(Some(Completion::Committed))` after atomically promoting `bid` from
+    ///   `self.imported_sources` into `self.cache` under `key` (and triggering dual-arena
+    ///   `publish_block_if_dual` when non-trial), or `Ok(Some(Completion::Duplicate))` under R4
+    ///   when `key` is already cached in `bid`'s region (or with a mismatched class).
+    /// - Returns `Err(Cause)` on R1 violations, non-empty `after`, already-cached `Held::Shared`
+    ///   blocks, class/client mismatches, non-committable blocks, or concurrent in-flight imports
+    ///   waiting to mount the same `imported_sources` entry.
+    pub(crate) fn commit_imported(
+        &mut self,
+        queue: QueueId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        key: Key,
+        tokens: u16,
+        after: &Stamps,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let oidx = match self.settled(client, owner) {
+            Ok(i) => i,
+            Err(c) => return Err(c),
+        };
+        if let Err(c) = self.class(client, class) {
+            return Err(c);
+        }
+        if let Err(c) = self.stamped(client, after) {
+            return Err(c);
+        }
+        if (class as usize) >= self.owners.val_at(oidx).tables.len() {
+            return Err(Cause::Position);
+        }
+        let bid = match table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {
+            Some(Held::Private(_)) => return Ok(None),
+            Some(Held::Shared(id)) => id,
+            None => return Err(Cause::Position),
+        };
+        if !after.is_empty() {
+            return Err(Cause::Position);
+        }
+
+        // Locate the unique `imported_sources` entry backing `bid` (`imp <= 1`).
+        let mut found_imp: Option<ImportSourceKey> = None;
+        let mut ii: usize = 0;
+        while ii < self.imported_sources.len()
+            invariant
+                self.inv(),
+                *self == *old(self),
+                0 <= ii <= self.imported_sources.keys_spec().len(),
+                match found_imp {
+                    Some(k) => self.imported_sources.dom_spec().contains(k)
+                        && self.imported_sources.map_view()[k] == bid,
+                    None => true,
+                },
+            decreases self.imported_sources.keys_spec().len() - ii,
+        {
+            if *self.imported_sources.val_at(ii) == bid {
+                let k = *self.imported_sources.key_at(ii);
+                proof {
+                    self.imported_sources.lemma_map_view_at(ii as int);
+                }
+                found_imp = Some(k);
+                break;
+            }
+            ii = ii + 1;
+        }
+        let imp_key = match found_imp {
+            Some(k) if k.client == client && k.class == class => k,
+            _ => return Err(Cause::Position),
+        };
+        if !self.block_committable(bid) {
+            return Err(Cause::Class);
+        }
+        if self.has_inflight_import_reuse(&imp_key) {
+            return Err(Cause::Position);
+        }
+
+        let region = self.block_region(bid);
+        let found_cache = self.cache_find(&key);
+        let cached = match found_cache {
+            Some(cidx0) => {
+                self.cache.val_at(cidx0).class != class
+                    || self.entry_copy_in_at(cidx0, region).is_some()
+            }
+            None => false,
+        };
+        if cached {
+            return Ok(Some(Completion::Duplicate));
+        }
+
+        let maker = self.made_by(client);
+        let cidx = self.cache_ensure(key, class, tokens);
+        proof {
+            self.imported_sources.lemma_wf_lens();
+            let idx0 = choose|i: int|
+                0 <= i < self.imported_sources.keys_spec().len()
+                    && self.imported_sources.keys_spec()[i] == imp_key;
+            self.imported_sources.lemma_map_view_at(idx0);
+            reveal(imported_sources_wf);
+            assert(imported_entry_wf(
+                self.imported_sources.keys_spec()[idx0],
+                self.imported_sources.vals_spec()[idx0],
+                self.blocks@,
+                self.owners.map_view(),
+                self.sessions.map_view(),
+            ));
+            assert(self.sessions.dom_spec().contains(client));
+            assert(spec_visible_client(self.sessions.map_view(), maker, client));
+            assert forall|d: int|
+                0 <= d < self.cache.vals_spec()[cidx as int].device@.len()
+            implies {
+                let ob = (#[trigger] self.cache.vals_spec()[cidx as int].device@[d]).0;
+                self.blocks@[ob as int].unwrap().region_spec()
+                    != self.blocks@[bid as int].unwrap().region_spec()
+            } by {
+                if old(self).cache.dom_spec().contains(key) {
+                    let cidx0 = found_cache.unwrap();
+                    self.cache.lemma_wf_facts();
+                    old(self).cache.lemma_wf_facts();
+                    assert(self.cache.keys_spec() == old(self).cache.keys_spec());
+                    assert(self.cache.vals_spec() == old(self).cache.vals_spec());
+                    assert(cidx == cidx0);
+                    let ob = self.cache.vals_spec()[cidx as int].device@[d].0;
+                    assert(old(self).block_region_spec(ob) != region);
+                }
+            };
+        }
+        self.promote_imported_swap(client, imp_key, bid, cidx, maker);
+        self.set_block_cached(bid, Some(key));
+        if maker.is_none() {
+            self.publish_block_if_dual(owner, class, at, bid);
+        }
+        Ok(Some(Completion::Committed))
     }
 }
 

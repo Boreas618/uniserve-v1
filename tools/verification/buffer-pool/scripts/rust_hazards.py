@@ -576,6 +576,25 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
             ),
         ),
+        shared_hazards.HazardSpec(
+            name="CrossReprCommitRefusesImported",
+            expected_prop="CrossReprPrefixCommitToCache",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/lends.rs",
+                    old="        let bid = match table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {\n"
+                    "            Some(Held::Private(_)) => return Ok(None),\n"
+                    "            Some(Held::Shared(id)) => id,\n"
+                    "            None => return Err(Cause::Position),\n"
+                    "        };",
+                    new="        let bid = match table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {\n"
+                    "            Some(Held::Private(_)) => return Ok(None),\n"
+                    "            Some(Held::Shared(_)) => return Err(Cause::Position),\n"
+                    "            None => return Err(Cause::Position),\n"
+                    "        };",
+                ),
+            ),
+        ),
     ),
 )
 

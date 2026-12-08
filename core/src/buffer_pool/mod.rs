@@ -10242,6 +10242,7 @@ impl BufferPool {
             final(self).groups == old(self).groups,
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
+            final(self).imported_sources == old(self).imported_sources,
             final(self).blocks@ == old(self).blocks@,
             idx < final(self).cache.keys_spec().len(),
             old(self).cache.dom_spec().contains(key) ==> final(self).cache.keys_spec() == old(self).cache.keys_spec()
@@ -15527,23 +15528,27 @@ impl BufferPool {
                     key,
                     tokens,
                     after,
-                } => match self.committed(queue, owner, class, at, &after) {
+                } => match self.commit_imported(queue, owner, class, at, key, tokens, &after) {
+                    Ok(Some(completion)) => Ok(Some(completion)),
                     Err(cause) => Err(cause),
-                    Ok(block) => {
-                        let commit = Deferred::Commit {
-                            queue,
-                            request: id,
-                            owner,
-                            class,
-                            at,
-                            block,
-                            key,
-                            tokens,
-                            rest: Vec::new(),
-                        };
-                        self.defer(queue.0, after, commit);
-                        Ok(None)
-                    }
+                    Ok(None) => match self.committed(queue, owner, class, at, &after) {
+                        Err(cause) => Err(cause),
+                        Ok(block) => {
+                            let commit = Deferred::Commit {
+                                queue,
+                                request: id,
+                                owner,
+                                class,
+                                at,
+                                block,
+                                key,
+                                tokens,
+                                rest: Vec::new(),
+                            };
+                            self.defer(queue.0, after, commit);
+                            Ok(None)
+                        }
+                    },
                 },
                 Request::Evict { keys } => Ok(Some(self.evict(queue, keys.as_slice()))),
                 Request::List => Ok(Some(self.list(queue.0))),

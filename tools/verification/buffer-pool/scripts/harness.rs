@@ -3211,4 +3211,246 @@ fn main() {
         }
         assert!(pool.check().is_ok());
     }
+
+    // =========================================================================
+    // 20. `CrossReprPrefixCommitToCache` (CrossReprCommitRefusesImported):
+    //     A cross-representation imported block mounted as `Held::Shared` in
+    //     `imported_sources` must promote atomically via `Request::Commit`
+    //     (`after: []`) into `self.cache` and publish to dual-arena `kv_ro`,
+    //     leaving co-mounted `precopy` holders valid and clearing
+    //     `imported_sources` so fresh requests hit `Request::Pin` in `kv_ro`.
+    // =========================================================================
+    {
+        let mut pool = BufferPool::new((1_000_000, 1_000_000));
+        let make_epoch = |epoch: u64, repr_tag: u8| Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch,
+            trial: false,
+            regions: vec![
+                OpenRegion {
+                    name: format!("b2a-h-rw-{epoch}"),
+                    tier: Medium::Device,
+                    space: format!("b2a-h-dev-rw-{epoch}"),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 8,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                OpenRegion {
+                    name: format!("b2a-h-ro-{epoch}"),
+                    tier: Medium::Device,
+                    space: format!("b2a-h-dev-ro-{epoch}"),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 8,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                rows(
+                    format!("b2a-h-slots-{epoch}"),
+                    format!("b2a-h-slot-space-{epoch}"),
+                    4,
+                ),
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [repr_tag; 32],
+                encoding: [0x33u8; 32],
+                context: Some(Context::Appended { positions: 1 }),
+                pages: vec![(PAGE, PAGE)],
+            }],
+            trajectory: 0,
+            groups: vec![hlse_core::storage::Group {
+                id: GroupId(0),
+                memory: format!("b2a-h-m-{epoch}"),
+                slots: 2,
+                regions: vec![vec![0, 1]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+
+        let nums1 = pool.admit(1, &make_epoch(1, 1)).expect("admit epoch 1");
+        let nums2 = pool.admit(2, &make_epoch(2, 2)).expect("admit epoch 2");
+        let rw1 = nums1[0].0;
+        let ro1 = nums1[1].0;
+        let rw2 = nums2[0].0;
+        let ro2 = nums2[1].0;
+        let mut free: std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>> =
+            std::collections::BTreeMap::new();
+        for a in [rw1, ro1, rw2, ro2] {
+            free.insert(u32::from(a), (1..=7u64).map(|p| p * PAGE).collect());
+        }
+        let drain_asked = |pool: &mut BufferPool,
+                           free: &mut std::collections::BTreeMap<
+                               u32,
+                               std::collections::BTreeSet<u64>,
+                           >| {
+            while let Some(out) = pool.next_asked() {
+                match out {
+                    Output::Allocate(a) => {
+                        let arena = a.demands()[0].arena;
+                        let set = free.entry(arena).or_default();
+                        let ans: Vec<Option<u64>> =
+                            a.demands().iter().map(|_| set.pop_first()).collect();
+                        Machine::take(pool, a.answer(ans));
+                    }
+                    Output::Move(mv) => {
+                        Machine::take(pool, mv.finished(true, Vec::new()));
+                    }
+                    Output::Migrate(m) => {
+                        Machine::take(pool, m.answer(Vec::new()));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let q1 = (1u32, 0u16);
+        let q2 = (2u32, 0u16);
+        pool.take(
+            q1,
+            RequestId(1),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q1,
+            RequestId(2),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 1)])],
+            },
+        );
+        drain_asked(&mut pool, &mut free);
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q1,
+            RequestId(3),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: Key([0xC1u8; 32]),
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        drain_asked(&mut pool, &mut free);
+        while pool.next_completion().is_some() {}
+
+        // Epoch 2 Owners 10 (precopy) and 11 (prefix seed) import cross-repr block into `imported_sources`.
+        for (req, ow) in [(10u64, 10u64), (11, 11), (12, 12)] {
+            pool.take(
+                q2,
+                RequestId(req),
+                Request::Attach {
+                    owner: OwnerId(ow),
+                    group: GroupId(0),
+                },
+            );
+            while pool.next_completion().is_some() {}
+        }
+        pool.take(
+            q2,
+            RequestId(13),
+            Request::Import {
+                owner: OwnerId(10),
+                tables: vec![(0, 0, 1)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                push: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        drain_asked(&mut pool, &mut free);
+        assert_eq!(pool.next_started(), Some((q2, RequestId(13))));
+        pool.ended((q2, RequestId(13)), true);
+        drain_asked(&mut pool, &mut free);
+        while pool.next_completion().is_some() {}
+
+        pool.take(
+            q2,
+            RequestId(14),
+            Request::Import {
+                owner: OwnerId(11),
+                tables: vec![(0, 0, 1)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                push: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        drain_asked(&mut pool, &mut free);
+        while pool.next_completion().is_some() {}
+        assert_eq!(pool.imported_sources_for(2), 1);
+
+        // Promote imported block directly into Epoch 2's cache and `kv_ro`.
+        let k_target = Key([0xC2u8; 32]);
+        pool.take(
+            q2,
+            RequestId(15),
+            Request::Commit {
+                owner: OwnerId(11),
+                class: 0,
+                at: 0,
+                key: k_target,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        drain_asked(&mut pool, &mut free);
+        match pool.next_completion() {
+            Some((_, RequestId(15), Completion::Committed)) => {}
+            other => fail(
+                "CrossReprPrefixCommitToCache",
+                &format!("CrossReprCommitRefusesImported: expected Committed, got {other:?}"),
+            ),
+        }
+        if pool.imported_sources_for(2) != 0 {
+            fail(
+                "CrossReprPrefixCommitToCache",
+                "promoted block remained in imported_sources",
+            );
+        }
+        pool.take(
+            q2,
+            RequestId(16),
+            Request::Pin {
+                owner: OwnerId(12),
+                class: 0,
+                at: 0,
+                keys: vec![k_target],
+            },
+        );
+        match pool.next_completion() {
+            Some((_, RequestId(16), Completion::Pinned { blocks, .. }))
+                if blocks.len() == 1 && blocks[0][0].arena == u32::from(ro2) => {}
+            other => fail(
+                "CrossReprPrefixCommitToCache",
+                &format!("fresh Pin after cross-repr commit missed ro2: {other:?}"),
+            ),
+        }
+        assert!(pool.check().is_ok());
+    }
 }
