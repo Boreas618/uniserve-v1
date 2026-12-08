@@ -115,3 +115,23 @@ fn a_packed_weight_lies_at_an_aligned_free_offset_of_its_allocation() {
     assert_eq!(offset(&[[500, 600]], 64, Some(512)), None);
     assert_eq!(offset(&[], 64, Some(ALLOCATION - 32)), None);
 }
+
+#[test]
+fn pack_entries_forget_retained_records_without_freeing_and_free_empty_ephemeral_packs() {
+    let k1 = Key([1; 32]);
+    let k2 = Key([2; 32]);
+
+    let mut retained = PackEntries::Retained(vec![
+        byte_tensor(k1, weight_name(&k1), 0, 64, Sharing::Shared),
+        byte_tensor(k2, weight_name(&k2), 256, 64, Sharing::Shared),
+    ]);
+    assert!(!retained.retain_unforgotten(&BTreeSet::from([k1, k2])));
+    match retained {
+        PackEntries::Retained(tensors) => assert!(tensors.is_empty()),
+        PackEntries::Ephemeral(_) => panic!("expected Retained variant"),
+    }
+
+    let mut ephemeral = PackEntries::Ephemeral(BTreeSet::from([k1, k2]));
+    assert!(!ephemeral.retain_unforgotten(&BTreeSet::from([k1])));
+    assert!(ephemeral.retain_unforgotten(&BTreeSet::from([k2])));
+}
