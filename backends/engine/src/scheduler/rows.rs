@@ -287,9 +287,11 @@ impl Scheduler {
         };
 
         // The request's output so far: what it generated before it came to this engine (the tail
-        // of the machine's prompt), then what the machine committed here.
-        let mut generated = input.generated_token_ids.clone();
-        generated.extend_from_slice(&record.generated);
+        // of the machine's prompt), then what the machine committed here. Avoid cloning the full
+        // history on every decode step unless a new slot actually needs it for token penalties.
+        let prior_generated = &input.generated_token_ids;
+        let recent_generated = &record.generated;
+        let generated_len = prior_generated.len().saturating_add(recent_generated.len());
 
         // The tokens the row may not sample: the end-of-sequence tokens under the `min_tokens`
         // floor, counted with the positions past the record its steps in flight may commit, and
@@ -299,8 +301,9 @@ impl Scheduler {
             banned_tokens(
                 &input.sampling,
                 &capacity.eos_token_ids,
-                &generated,
-                generated.len().saturating_add(ahead),
+                prior_generated,
+                recent_generated,
+                generated_len.saturating_add(ahead),
             )
         } else {
             Vec::new()
@@ -330,13 +333,17 @@ impl Scheduler {
                 allowed.sort_unstable();
                 allowed.dedup();
             }
+            let penalty_history = if uses_penalties(&input.sampling) {
+                let mut history_tokens = Vec::with_capacity(generated_len);
+                history_tokens.extend_from_slice(prior_generated);
+                history_tokens.extend_from_slice(recent_generated);
+                history_tokens
+            } else {
+                Vec::new()
+            };
             Some(NewSlot {
                 slot,
-                history: if uses_penalties(&input.sampling) {
-                    generated
-                } else {
-                    Vec::new()
-                },
+                history: penalty_history,
                 bias: bias.into_iter().collect(),
                 allowed,
                 context,
@@ -514,15 +521,27 @@ impl Scheduler {
     }
 }
 
-/// The tokens a request sampling with `sampling` may not sample after its `generated` tokens,
-/// `count` of them generated in all (those in flight included): its end-of-sequence tokens `eos`
-/// while it is under its `min_tokens` floor, and the last token of every bad word whose prefix
-/// the generated tokens end with (vLLM's `apply_bad_words`, over the output alone). Sorted and
-/// deduplicated.
+/// Whether the logical concatenation `prior ++ recent` ends with `suffix`, without allocating.
+fn slices_end_with(prior: &[u32], recent: &[u32], suffix: &[u32]) -> bool {
+    if suffix.len() <= recent.len() {
+        return recent.ends_with(suffix);
+    }
+    let from_prior = suffix.len() - recent.len();
+    from_prior <= prior.len()
+        && recent == &suffix[from_prior..]
+        && prior.ends_with(&suffix[..from_prior])
+}
+
+/// The tokens a request sampling with `sampling` may not sample after its `prior ++ recent`
+/// generated tokens, `count` of them generated in all (those in flight included): its
+/// end-of-sequence tokens `eos` while it is under its `min_tokens` floor, and the last token of
+/// every bad word whose prefix the generated tokens end with (vLLM's `apply_bad_words`, over the
+/// output alone). Sorted and deduplicated.
 pub(super) fn banned_tokens(
     sampling: &SamplingParams,
     eos: &[u32],
-    generated: &[u32],
+    prior: &[u32],
+    recent: &[u32],
     count: usize,
 ) -> Vec<u32> {
     let mut banned = Vec::new();
@@ -533,7 +552,7 @@ pub(super) fn banned_tokens(
         let Some((&last, prefix)) = word.split_last() else {
             continue;
         };
-        if generated.ends_with(prefix) {
+        if slices_end_with(prior, recent, prefix) {
             banned.push(last);
         }
     }
@@ -599,5 +618,28 @@ fn rotary(images: &[ImageBlock], position: usize) -> Option<i32> {
         i32::try_from(position).ok()
     } else {
         i32::try_from(images::rotary(images, position)).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banned_tokens_matches_bad_words_across_prior_and_recent_slices() {
+        let sampling = SamplingParams {
+            min_tokens: 5,
+            bad_words_ids: vec![vec![10, 20, 30, 99], vec![30, 77], vec![88]],
+            ..Default::default()
+        };
+
+        let banned = banned_tokens(&sampling, &[2], &[10, 20], &[30], 3);
+        assert_eq!(banned, vec![2, 77, 88, 99]);
+
+        let after_min = banned_tokens(&sampling, &[2], &[10, 20], &[30], 5);
+        assert_eq!(after_min, vec![77, 88, 99]);
+
+        let mismatch = banned_tokens(&sampling, &[2], &[10, 21], &[30], 5);
+        assert_eq!(mismatch, vec![77, 88]);
     }
 }

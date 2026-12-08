@@ -317,9 +317,33 @@ impl Scheduler {
     /// the free cells per size, stopped once the watermark is counted. An allocator that does
     /// not count room is read by the free bytes of its arena ([`Scheduler::counted_room`]).
     pub(in crate::scheduler) fn refill(&mut self) {
-        self.blocks.seed();
         for index in 0..self.groups.len() {
             self.refill_group(index);
+        }
+    }
+
+    /// Adds a bounded sliding window of active `Message::Bound` tail pages past each bound to
+    /// `need` for every matching page size present in `classes`, keeping `Slabs::evacuate_tail`
+    /// continuously fed without dumping thousands of blocks into a single-step burst.
+    fn add_bound_tail_need(&self, need: &mut Places, classes: &[ClassRoom], horizon: u64) {
+        for (bound_arena, bound_bytes) in self.active_bounds() {
+            let tail_counts = self
+                .allocator
+                .tail_pages_past_bound(bound_arena, bound_bytes);
+            if tail_counts.is_empty() {
+                continue;
+            }
+            for (page_bytes, count) in tail_counts {
+                let target_size = classes
+                    .iter()
+                    .flat_map(|class| class.places.iter().map(|(&size, _)| size))
+                    .filter(|&(arena, bytes, _)| arena == bound_arena && bytes == page_bytes)
+                    .max_by_key(|&(_, _, align)| align);
+                if let Some(size) = target_size {
+                    let window = self.bound_tail_evac_window(page_bytes, horizon);
+                    need.add(size, count.min(window));
+                }
+            }
         }
     }
 
@@ -345,25 +369,7 @@ impl Scheduler {
         // in `need` so the page reserve keeps `Slabs::evacuate_tail` continuously fed below
         // `bound_bytes` without dumping thousands of blocks into a single-step eviction/offload
         // burst on multi-hundred-segment switch reclaims.
-        for (bound_arena, bound_bytes) in self.active_bounds() {
-            let tail_counts = self
-                .allocator
-                .tail_pages_past_bound(bound_arena, bound_bytes);
-            if tail_counts.is_empty() {
-                continue;
-            }
-            for (page_bytes, count) in tail_counts {
-                let target_size = classes
-                    .iter()
-                    .flat_map(|class| class.places.iter().map(|(&size, _)| size))
-                    .filter(|&(arena, bytes, _)| arena == bound_arena && bytes == page_bytes)
-                    .max_by_key(|&(_, _, align)| align);
-                if let Some(size) = target_size {
-                    let window = self.bound_tail_evac_window(page_bytes, horizon as u64);
-                    need.add(size, count.min(window));
-                }
-            }
-        }
+        self.add_bound_tail_need(&mut need, &classes, horizon as u64);
         let Some((room, _)) = self.ask_room(&need) else {
             return;
         };
@@ -472,25 +478,7 @@ impl Scheduler {
             .get(index)
             .map_or(2, |group| group.config.queue_depth.max(1) + 1) as u64;
         let active_bounds = self.active_bounds();
-        for &(bound_arena, bound_bytes) in &active_bounds {
-            let tail_counts = self
-                .allocator
-                .tail_pages_past_bound(bound_arena, bound_bytes);
-            if tail_counts.is_empty() {
-                continue;
-            }
-            for (page_bytes, count) in tail_counts {
-                let target_size = ro_classes
-                    .iter()
-                    .flat_map(|class| class.places.iter().map(|(&size, _)| size))
-                    .filter(|&(arena, bytes, _)| arena == bound_arena && bytes == page_bytes)
-                    .max_by_key(|&(_, _, align)| align);
-                if let Some(size) = target_size {
-                    let window = self.bound_tail_evac_window(page_bytes, horizon);
-                    ro_need.add(size, count.min(window));
-                }
-            }
-        }
+        self.add_bound_tail_need(&mut ro_need, &ro_classes, horizon);
         let Some((ro_room, _)) = self.ask_room(&ro_need) else {
             return;
         };
@@ -597,10 +585,7 @@ impl Scheduler {
             if count == 0 {
                 continue;
             }
-            let Some(shape) = self.layout_classes.get(usize::from(class)) else {
-                continue;
-            };
-            let bytes: u64 = shape.pages.iter().map(|(b, _)| *b).sum();
+            let bytes = self.class_block_bytes(class);
             if bytes > 0 {
                 min_block_bytes = min_block_bytes.min(bytes);
                 unheld_bytes = unheld_bytes.saturating_add(count.saturating_mul(bytes));
@@ -689,7 +674,6 @@ impl Scheduler {
                 return;
             }
         }
-        self.blocks.seed();
         let mut total_evicted: u64 = 0;
         let mut any_ro_reclaimable = false;
         for index in 0..self.groups.len() {
@@ -863,12 +847,12 @@ impl Scheduler {
         Some(key)
     }
 
-    /// Device places already covered by in-flight eviction-triggered host demotions on group
-    /// `index`, resolved against `class_places`.
-    fn in_flight_eviction_demote_places(
+    /// Sums device places covered by in-flight eviction-triggered host demotions on group `index`,
+    /// resolving each block's class to its [`Places`] via `resolve`.
+    fn sum_in_flight_eviction_demote_places(
         &self,
         index: usize,
-        class_places: &HashMap<u8, Places>,
+        resolve: impl Fn(u8) -> Option<Places>,
     ) -> Places {
         let mut total = Places::default();
         for key in &self.eviction_demotes {
@@ -881,32 +865,29 @@ impl Scheduler {
             let Some(class) = self.blocks.class_of(store.block()) else {
                 continue;
             };
-            if let Some(places) = class_places.get(&class) {
-                total.add_all(places, 1);
+            if let Some(places) = resolve(class) {
+                total.add_all(&places, 1);
             }
         }
         total
     }
 
     /// Device places already covered by in-flight eviction-triggered host demotions on group
+    /// `index`, resolved against `class_places`.
+    fn in_flight_eviction_demote_places(
+        &self,
+        index: usize,
+        class_places: &HashMap<u8, Places>,
+    ) -> Places {
+        self.sum_in_flight_eviction_demote_places(index, |class| class_places.get(&class).cloned())
+    }
+
+    /// Device places already covered by in-flight eviction-triggered host demotions on group
     /// `index`, using each class's eviction arena (`ro` when dual-arena, otherwise primary).
     pub(super) fn in_flight_eviction_demote_places_for_group(&self, index: usize) -> Places {
-        let mut total = Places::default();
-        for key in &self.eviction_demotes {
-            let Some(store) = self.storing.get(key) else {
-                continue;
-            };
-            if usize::try_from(store.group()).ok() != Some(index) {
-                continue;
-            }
-            let Some(class) = self.blocks.class_of(store.block()) else {
-                continue;
-            };
-            if let Some(places) = self.eviction_places_for_class(index, class) {
-                total.add_all(&places, 1);
-            }
-        }
-        total
+        self.sum_in_flight_eviction_demote_places(index, |class| {
+            self.eviction_places_for_class(index, class)
+        })
     }
 
     /// Offers unheld published block `block` for eviction: when its class has an attached host
@@ -915,11 +896,10 @@ impl Scheduler {
     /// device eviction (synchronously if the host already holds it, or asynchronously via
     /// `Output::Store` with automatic `Input::Reclaim` fallback if the host store fails).
     pub(super) fn evict_or_demote_block(&mut self, block: usize) -> EvictOutcome {
-        let granted_before = self.granted;
         let Some(key) = self.can_demote_on_evict(block) else {
             self.take(Input::Reclaim { block });
-            self.perform();
-            return if self.granted > granted_before {
+            let (granted, _) = self.perform();
+            return if granted > 0 {
                 EvictOutcome::Evicted
             } else {
                 EvictOutcome::Ignored
@@ -931,8 +911,8 @@ impl Scheduler {
         }
         self.offered.insert(key);
         self.take(Input::Demote { block });
-        self.perform();
-        if self.granted > granted_before {
+        let (granted, _) = self.perform();
+        if granted > 0 {
             EvictOutcome::Evicted
         } else if self.storing.contains_key(&key) {
             self.eviction_demotes.insert(key);
@@ -1044,7 +1024,6 @@ impl Scheduler {
             return u64::from(!in_flight_demoting.is_empty());
         }
 
-        let granted = self.granted;
         let mut demoted: u64 = 0;
         let mut demote_offered: Vec<(usize, Key, Places)> = Vec::new();
         let mut reclaim_offered: Vec<(usize, Places)> = Vec::new();
@@ -1063,8 +1042,7 @@ impl Scheduler {
                 reclaim_offered.push((block, places));
             }
         }
-        self.perform();
-        let evicted = self.granted - granted;
+        let (evicted, _) = self.perform();
 
         let mut returned = Places::default();
         for (block, places) in reclaim_offered {

@@ -55,8 +55,6 @@ pub(super) struct Blocks {
     snapshot_anchors: HashMap<Key, Key>,
     /// Count of currently published blocks per context class for O(1) residency checks.
     class_counts: HashMap<u8, usize>,
-    /// Whether the blocks published before the index kept order have entered it.
-    seeded: bool,
 }
 
 impl Blocks {
@@ -95,6 +93,11 @@ impl Blocks {
     /// The number of published blocks currently tracked.
     pub(super) fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Whether at least one published block is currently tracked (O(1)).
+    pub(super) fn has_published(&self) -> bool {
+        !self.keys.is_empty()
     }
 
     /// The context class recorded for block `id`, if still published.
@@ -236,25 +239,6 @@ impl Blocks {
         self.superseded.remove(&id);
     }
 
-    /// Enters every published block in the eviction order once, by publication: the blocks a
-    /// scheduler published before the order was first read, or imported from the epoch it took
-    /// over, whose releases it never saw.
-    pub(super) fn seed(&mut self) {
-        if std::mem::replace(&mut self.seeded, true) {
-            return;
-        }
-        let mut published: Vec<(Instant, usize)> = self
-            .keys
-            .iter()
-            .filter(|(id, _)| !self.released.contains_key(id))
-            .map(|(&id, &(_, _, at))| (at, id))
-            .collect();
-        published.sort_unstable();
-        for (_, id) in published {
-            self.release(id);
-        }
-    }
-
     /// Up to `limit` blocks of context class `class` that `holders` counts no holder of, least
     /// recently used first, each with the time of its last use: the eviction order a reserve
     /// refill or a shortage's relief reads. Stale entries leave the order as the read passes
@@ -388,8 +372,8 @@ impl AdoptedHolders {
         }
     }
 
-    /// Removes one in-place adopted holder of `key` in `(group, ctx)`, pruning zero-count entries.
-    pub(super) fn decrement(&mut self, group: usize, ctx: usize, key: Key) {
+    /// Removes one in-place adopted holder of `key` in `group`, pruning zero-count entries.
+    pub(super) fn decrement(&mut self, group: usize, key: Key) {
         let remove_ctx = match self.counts.get_mut(&(group, key)) {
             Some((recorded_ctx, count)) => {
                 *count = count.saturating_sub(1);
@@ -409,7 +393,6 @@ impl AdoptedHolders {
                 self.by_ctx.remove(&(group, recorded_ctx));
             }
         }
-        let _ = ctx;
     }
 
     /// Number of active in-place adopted `Cell::Own` holders of `key` on `group`.
@@ -841,9 +824,9 @@ pub(super) struct Entry {
     /// Whether its positions are being copied to another group of the scheduler (`Migrate`):
     /// it forms no step until the copy ends.
     pub(super) moving: bool,
-    /// The tokens `Requests` committed to its record on this engine, in order: with `prompt`,
-    /// its record, which a published block's event states.
-    pub(super) generated: Vec<u32>,
+    /// Whether this request's prompt tokens have already been counted in [`Committed::prompt`]
+    /// (initialized to `true` for continuations whose earlier life already counted the prompt).
+    pub(super) prompt_counted: bool,
     /// The runs of shared blocks its maps named that wait for their keys' commits, its
     /// admission map's pins the pool has not answered, and its clones not copied: it forms no
     /// step until none is left.
@@ -902,6 +885,7 @@ impl Entry {
         }
         let mut prompt = input.prompt_token_ids.clone();
         prompt.extend_from_slice(&input.generated_token_ids);
+        let prompt_counted = !input.generated_token_ids.is_empty();
         let writes = input.cache.write;
         Self {
             input,
@@ -934,7 +918,7 @@ impl Entry {
             shared: HashMap::new(),
             adopted_shared: HashMap::new(),
             moving: false,
-            generated: Vec::new(),
+            prompt_counted,
             pins: 0,
             missed: false,
             missing: Vec::new(),

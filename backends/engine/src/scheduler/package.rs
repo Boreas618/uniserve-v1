@@ -292,6 +292,12 @@ impl Schedule {
     /// model's refusal when it is opened again, or the mount point refuses; the serving schedule
     /// is then untouched.
     pub(crate) fn switch(&mut self, prepared: Prepared) -> Result<(), Fault> {
+        if self.binding.on_trial() {
+            crate::reaper::reap(prepared);
+            return Err(Fault::Illegal(
+                "a schedule switch is already on trial".into(),
+            ));
+        }
         let Prepared {
             served: mut next,
             checkpoint,
@@ -324,20 +330,18 @@ impl Schedule {
             called(&mut next.registry, |schedule| schedule.restore(state))
         })?;
 
-        // A binding on trial switches no further: the side is prepared and not mounted.
-        if !self.binding.on_trial() {
-            service::logging::timed("mount", || {
-                self.mount_table.mount(INTERFACE, KEY, next.side)
-            })
-            .map_err(refused)?;
-            tracing::info!(
-                side = next.side,
-                covered = self.binding.serving().side,
-                "the schedule's mount point mounts the switched schedule over the serving one"
-            );
-        }
+        service::logging::timed("mount", || {
+            self.mount_table.mount(INTERFACE, KEY, next.side)
+        })
+        .map_err(refused)?;
+        tracing::info!(
+            side = next.side,
+            covered = self.binding.serving().side,
+            "the schedule's mount point mounts the switched schedule over the serving one"
+        );
         self.binding.prepare(next);
-        self.binding.switch();
+        let switched = self.binding.switch();
+        debug_assert!(switched);
         self.recovering = false;
         self.restored = false;
         Ok(())
@@ -370,6 +374,7 @@ impl Schedule {
                 "a rollback unmounts the schedule on trial and reveals the one it covered"
             );
             self.ended(&ended);
+            crate::reaper::reap(ended);
         }
         self.recovering = false;
         Ok(())
@@ -383,23 +388,38 @@ impl Schedule {
     pub(crate) fn commit(&mut self) {
         if let Some(kept) = self.binding.kept().map(|kept| kept.side) {
             let serving = self.binding.serving().side;
-            let left = self
-                .mount_table
-                .unmount(INTERFACE, KEY)
-                .and_then(|_| self.mount_table.unmount(INTERFACE, KEY))
-                .and_then(|_| self.mount_table.mount(INTERFACE, KEY, serving));
-            match left {
+            let swapped = match self.mount_table.unmount(INTERFACE, KEY) {
+                Ok(_) => match self.mount_table.unmount(INTERFACE, KEY) {
+                    Ok(_) => match self.mount_table.mount(INTERFACE, KEY, serving) {
+                        Ok(()) => Ok(()),
+                        Err(refusal) => {
+                            let _ = self.mount_table.mount(INTERFACE, KEY, kept);
+                            let _ = self.mount_table.mount(INTERFACE, KEY, serving);
+                            Err(refusal)
+                        }
+                    },
+                    Err(refusal) => {
+                        let _ = self.mount_table.mount(INTERFACE, KEY, serving);
+                        Err(refusal)
+                    }
+                },
+                Err(refusal) => Err(refusal),
+            };
+            match swapped {
                 Ok(()) => tracing::info!(
                     side = serving,
                     released = kept,
                     "a commit releases the schedule the trial kept from its mount point"
                 ),
-                Err(refusal) => tracing::error!(
-                    kept,
-                    serving,
-                    ?refusal,
-                    "the kept schedule did not leave its mount point"
-                ),
+                Err(refusal) => {
+                    tracing::error!(
+                        kept,
+                        serving,
+                        ?refusal,
+                        "the kept schedule did not leave its mount point; retaining kept schedule"
+                    );
+                    return;
+                }
             }
         }
         if let Some(ended) = self.binding.commit() {
@@ -491,6 +511,7 @@ impl Schedule {
         if self.binding.on_trial() {
             if let Some(ended) = self.binding.rollback() {
                 self.ended(&ended);
+                crate::reaper::reap(ended);
             }
             self.restored = true;
         } else {
@@ -508,6 +529,7 @@ impl Schedule {
                 fresh.side = side;
                 let ended = std::mem::replace(serving, fresh);
                 self.ended(&ended);
+                crate::reaper::reap(ended);
             }
             let side = self.binding.serving().side;
             self.mount_table
@@ -559,9 +581,9 @@ impl Schedule {
             return;
         }
 
-        self.checkpoint = checkpoint.cloned();
-        self.drafts = drafts;
         let Some(checkpoint) = checkpoint else {
+            self.checkpoint = None;
+            self.drafts = drafts;
             self.binding.serving_mut().model = None;
             return;
         };
@@ -572,7 +594,11 @@ impl Schedule {
             checkpoint,
             drafts,
         ) {
-            Ok(model) => self.binding.serving_mut().model = model,
+            Ok(model) => {
+                self.binding.serving_mut().model = model;
+                self.checkpoint = Some(Arc::clone(checkpoint));
+                self.drafts = drafts;
+            }
             Err(error) => {
                 tracing::error!(
                     %error,
@@ -957,11 +983,11 @@ impl Scheduler {
         inputs
     }
 
-    /// The shapes the groups' runners serve, as the runners' warm-up returned them
-    /// (`Capacity::buckets`), each once, smallest first; their step times unmeasured.
-    fn served_shapes(&self) -> Vec<Bucket> {
+    /// Computes the deduplicated sorted shapes the groups' runners serve (`Capacity::buckets`),
+    /// cached on [`Scheduler::served_shapes`] and refreshed only when group buckets change.
+    pub(super) fn compute_served_shapes(groups: &[super::WorkerGroup]) -> Vec<Bucket> {
         let mut shapes: Vec<Bucket> = Vec::new();
-        for group in &self.groups {
+        for group in groups {
             for shape in &group.capacity.buckets {
                 let Some(shape) = crate::runner::policy::batch_shape(shape) else {
                     continue;
@@ -1005,7 +1031,7 @@ impl Scheduler {
             batch.columns.tokens() as u32,
         );
         let requests = u32::try_from(batch.requests.len()).unwrap_or(u32::MAX);
-        let Some(shape) = Bucket::fit(&self.served_shapes(), &call, requests) else {
+        let Some(shape) = Bucket::fit(&self.served_shapes, &call, requests) else {
             return;
         };
         let key = (shape.function.into_owned(), shape.tokens, shape.requests);
@@ -1043,13 +1069,13 @@ impl Scheduler {
     /// with the step time measured at it (zero for a shape no batch ran at yet).
     pub(super) fn step_budget(&self) -> Budget {
         let buckets = self
-            .served_shapes()
-            .into_iter()
+            .served_shapes
+            .iter()
             .map(|shape| {
                 let key = (shape.function.to_string(), shape.tokens, shape.requests);
                 Bucket {
                     micros: self.step_times.get(&key).copied().unwrap_or(0),
-                    ..shape
+                    ..shape.clone()
                 }
             })
             .collect();

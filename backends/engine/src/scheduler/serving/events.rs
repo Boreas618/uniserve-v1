@@ -351,7 +351,7 @@ impl Scheduler {
         // owner its arrival attached.
         if end == End::Refused {
             let home = self.homes.remove(&id);
-            match self.cache.remove(&id).and_then(|entry| entry.owner) {
+            match self.remove_entry(id).and_then(|entry| entry.owner) {
                 Some((owner, _)) => {
                     self.pair.submit(runtime::Request::Detach {
                         owner,
@@ -375,7 +375,8 @@ impl Scheduler {
     pub(in crate::scheduler) fn cancel(&mut self, id: RequestId, reason: FinishReason) {
         if self.waiting.contains(&id) {
             self.waiting.retain(|waiting| *waiting != id);
-            if let Some(entry) = self.cache.remove(&id) {
+            self.chains.cancel(id);
+            if let Some(entry) = self.remove_entry(id) {
                 let event = Event::Finished {
                     reason,
                     stop_reason: None,
@@ -383,7 +384,7 @@ impl Scheduler {
                     completion_tokens: entry.input.generated_token_ids.len(),
                 };
                 if !entry.warm_up {
-                    self.send_event(id, event);
+                    self.send_unheld(id, event);
                 }
             }
             return;
