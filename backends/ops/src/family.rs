@@ -72,8 +72,4 @@ impl SequenceSplit {
 }
 
 /// How the members of a sequence split reach their merged head projections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Projection {
-    Gather,
-    Exchange,
-}
+pub use hlse::mesh::Projection;
