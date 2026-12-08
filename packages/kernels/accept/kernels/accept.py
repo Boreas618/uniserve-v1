@@ -1,9 +1,9 @@
 """Verification acceptance over token trees and chains (``accept``).
 
-Each program owns one request ``r`` whose tokens occupy ``[offsets[r], offsets[r+1])``
-in the step's tensors. Position ``0`` of the row is its certain root token
-(``parents == -1``); any later position ``j`` carries a draft token when
-``0 <= parents[start + j] < count``.
+Each program owns one request ``r`` whose tokens occupy
+``[offsets[r], offsets[r+1])`` in the step's tensors. Position ``0`` of the row
+is its certain root token (``parents == -1``); any later position ``j`` carries
+a draft token when ``0 <= parents[start + j] < count``.
 
 The rule (``RULE``, ``AcceptArgs::rule``) decides which drafts stand:
 
@@ -85,14 +85,14 @@ def _draft_row(
 @triton.jit
 def _draft_probability(
     draft_ptr,
-    draft_stride,
+    vocabulary,
     draft_row,
     token,
     HAS_DRAFT: tl.constexpr,  # noqa: N803
 ):
     """``q(token)`` at ``draft_row``: one for a one-hot (argmax) drafter."""
     if HAS_DRAFT:
-        return tl.load(draft_ptr + draft_row * draft_stride + token).to(
+        return tl.load(draft_ptr + draft_row * vocabulary + token).to(
             tl.float32
         )
     return 1.0
@@ -101,9 +101,7 @@ def _draft_probability(
 @triton.jit
 def _residual_tile(
     target_ptr,
-    target_stride,
     draft_ptr,
-    draft_stride,
     position,
     draft_row,
     scale,
@@ -121,13 +119,13 @@ def _residual_tile(
     """
     inside = columns < vocabulary
     p = tl.load(
-        target_ptr + position * target_stride + columns, mask=inside, other=0.0
+        target_ptr + position * vocabulary + columns, mask=inside, other=0.0
     ).to(tl.float32)
     mass = scale * p
     if WITH_DRAFT:
         if HAS_DRAFT:
             q = tl.load(
-                draft_ptr + draft_row * draft_stride + columns,
+                draft_ptr + draft_row * vocabulary + columns,
                 mask=inside,
                 other=0.0,
             ).to(tl.float32)
@@ -140,9 +138,7 @@ def _residual_tile(
 @triton.jit
 def _residual_mass(
     target_ptr,
-    target_stride,
     draft_ptr,
-    draft_stride,
     position,
     draft_row,
     scale,
@@ -158,9 +154,7 @@ def _residual_mass(
         columns = first + tl.arange(0, TILE)
         total += _residual_tile(
             target_ptr,
-            target_stride,
             draft_ptr,
-            draft_stride,
             position,
             draft_row,
             scale,
@@ -176,9 +170,7 @@ def _residual_mass(
 @triton.jit
 def _residual_draw(
     target_ptr,
-    target_stride,
     draft_ptr,
-    draft_stride,
     position,
     draft_row,
     scale,
@@ -198,9 +190,7 @@ def _residual_draw(
     """
     total = _residual_mass(
         target_ptr,
-        target_stride,
         draft_ptr,
-        draft_stride,
         position,
         draft_row,
         scale,
@@ -220,9 +210,7 @@ def _residual_draw(
         columns = first.to(tl.int64) + tl.arange(0, TILE).to(tl.int64)
         mass = _residual_tile(
             target_ptr,
-            target_stride,
             draft_ptr,
-            draft_stride,
             position,
             draft_row,
             scale,
@@ -250,9 +238,7 @@ def _distribution_row(
     parents_ptr,
     draws_ptr,
     target_ptr,
-    target_stride,
     draft_ptr,
-    draft_stride,
     draft_rows_ptr,
     commit_ptr,
     committed_ptr,
@@ -269,18 +255,16 @@ def _distribution_row(
 
     The rules are the module docstring's.
     """
-    # The chain's drafts: positions 1.. whose parent is the position before
-    # and, given the drafter's distributions, that name the one they were
-    # drawn from.
+    # The chain's drafts: positions 1..count-1 whose parent is the position
+    # before and, given the drafter's distributions, that name the one they
+    # were drawn from.
     drafts = 0
     open_chain = count > 0
-    for j in range(1, BLOCK):
-        parent = tl.load(parents_ptr + start + j, mask=j < count, other=-1)
-        open_chain = open_chain & (j < count) & (parent == j - 1)
+    for j in range(1, count):
+        parent = tl.load(parents_ptr + start + j)
+        open_chain = open_chain & (parent == j - 1)
         if HAS_DRAFT:
-            drawn_from = tl.load(
-                draft_rows_ptr + start + j, mask=j < count, other=-1
-            )
+            drawn_from = tl.load(draft_rows_ptr + start + j)
             open_chain = open_chain & (drawn_from >= 0)
         drafts += open_chain.to(tl.int32)
 
@@ -290,57 +274,50 @@ def _distribution_row(
     scale = 1.0
     if RULE == BLOCK_VERIFICATION:
         joint = 1.0
-        for i in range(1, BLOCK):
-            if i <= drafts:
-                token = tl.load(ids_ptr + start + i).to(tl.int64)
-                p = tl.load(
-                    target_ptr + (start + i - 1) * target_stride + token
-                )
-                q = _draft_probability(
+        for i in range(1, drafts + 1):
+            token = tl.load(ids_ptr + start + i).to(tl.int64)
+            p = tl.load(target_ptr + (start + i - 1) * vocabulary + token)
+            q = _draft_probability(
+                draft_ptr,
+                vocabulary,
+                _draft_row(draft_rows_ptr, start + i, HAS_DRAFT),
+                token,
+                HAS_DRAFT,
+            )
+            ratio = tl.where(
+                q > 0.0, p / q, tl.where(p > 0.0, float("inf"), 0.0)
+            )
+            joint = tl.minimum(joint * ratio, 1.0)
+            h = joint
+            if i < drafts:
+                following = tl.load(ids_ptr + start + i + 1).to(tl.int64)
+                residual = _residual_mass(
+                    target_ptr,
                     draft_ptr,
-                    draft_stride,
-                    _draft_row(draft_rows_ptr, start + i, HAS_DRAFT),
-                    token,
+                    start + i,
+                    _draft_row(draft_rows_ptr, start + i + 1, HAS_DRAFT),
+                    joint,
+                    following,
+                    vocabulary,
+                    TILE,
+                    True,
                     HAS_DRAFT,
                 )
-                ratio = tl.where(
-                    q > 0.0, p / q, tl.where(p > 0.0, float("inf"), 0.0)
-                )
-                joint = tl.minimum(joint * ratio, 1.0)
-                h = joint
-                if i < drafts:
-                    following = tl.load(ids_ptr + start + i + 1).to(tl.int64)
-                    residual = _residual_mass(
-                        target_ptr,
-                        target_stride,
-                        draft_ptr,
-                        draft_stride,
-                        start + i,
-                        _draft_row(draft_rows_ptr, start + i + 1, HAS_DRAFT),
-                        joint,
-                        following,
-                        vocabulary,
-                        TILE,
-                        True,
-                        HAS_DRAFT,
-                    )
-                    denominator = residual + 1.0 - joint
-                    h = tl.where(denominator > 0.0, residual / denominator, 1.0)
-                eta = tl.load(draws_ptr + tokens + start + i - 1)
-                stands = eta <= h
-                kept = tl.where(stands, i, kept)
-                scale = tl.where(stands, joint, scale)
+                denominator = residual + 1.0 - joint
+                h = tl.where(denominator > 0.0, residual / denominator, 1.0)
+            eta = tl.load(draws_ptr + tokens + start + i - 1)
+            stands = eta <= h
+            kept = tl.where(stands, i, kept)
+            scale = tl.where(stands, joint, scale)
     else:
         walking = count > 0
-        for j in range(1, BLOCK):
-            if walking & (j <= drafts):
+        for j in range(1, drafts + 1):
+            if walking:
                 token = tl.load(ids_ptr + start + j).to(tl.int64)
-                p = tl.load(
-                    target_ptr + (start + j - 1) * target_stride + token
-                )
+                p = tl.load(target_ptr + (start + j - 1) * vocabulary + token)
                 q = _draft_probability(
                     draft_ptr,
-                    draft_stride,
+                    vocabulary,
                     _draft_row(draft_rows_ptr, start + j, HAS_DRAFT),
                     token,
                     HAS_DRAFT,
@@ -361,9 +338,7 @@ def _distribution_row(
     if rejected:
         token = _residual_draw(
             target_ptr,
-            target_stride,
             draft_ptr,
-            draft_stride,
             position,
             _draft_row(draft_rows_ptr, position + 1, HAS_DRAFT),
             scale,
@@ -377,9 +352,7 @@ def _distribution_row(
     else:
         token = _residual_draw(
             target_ptr,
-            target_stride,
             draft_ptr,
-            draft_stride,
             position,
             tl.full([], 0, dtype=tl.int64),
             1.0,
@@ -391,14 +364,27 @@ def _distribution_row(
             HAS_DRAFT,
         )
 
-    j = tl.arange(0, BLOCK)
-    in_row = j < count
-    child = tl.load(ids_ptr + start + j + 1, mask=in_row & (j < kept), other=0)
-    committed = tl.where(
-        j < kept, child, tl.where(j == kept, token, 0).to(tl.uint32)
-    )
-    tl.store(commit_ptr + start + j, (j <= kept).to(tl.uint32), mask=in_row)
-    tl.store(committed_ptr + start + j, committed.to(tl.uint32), mask=in_row)
+    for off in range(0, count, BLOCK):
+        cols = off + tl.arange(0, BLOCK)
+        in_row = cols < count
+        child = tl.load(
+            ids_ptr + start + cols + 1, mask=in_row & (cols < kept), other=0
+        )
+        committed = tl.where(
+            cols < kept,
+            child,
+            tl.where(cols == kept, token, 0).to(tl.uint32),
+        )
+        tl.store(
+            commit_ptr + start + cols,
+            (cols <= kept).to(tl.uint32),
+            mask=in_row,
+        )
+        tl.store(
+            committed_ptr + start + cols,
+            committed.to(tl.uint32),
+            mask=in_row,
+        )
 
 
 @triton.jit(do_not_specialize=["rows", "tokens", "vocabulary"])
@@ -417,15 +403,13 @@ def accept(
     rows,
     tokens,
     vocabulary,
-    target_stride,
-    draft_stride,
     RULE: tl.constexpr,  # noqa: N803
     RATES_LEN: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
     TILE: tl.constexpr,  # noqa: N803
     HAS_DRAFT: tl.constexpr,  # noqa: N803
 ):
-    """Per-token ``commit`` flags and ``committed`` tokens, one program per request."""
+    """Per-token ``commit`` flags and ``committed`` tokens per request."""
     row = tl.program_id(0)
     if row >= rows:
         return
@@ -433,7 +417,6 @@ def accept(
     start = tl.load(offsets_ptr + row).to(tl.int64)
     end = tl.load(offsets_ptr + row + 1).to(tl.int64)
     count = (end - start).to(tl.int32)
-    j = tl.arange(0, BLOCK)
 
     if (RULE == BLOCK_VERIFICATION) or ((RULE == STANDARD) and HAS_DRAFT):
         if count > 0:
@@ -442,9 +425,7 @@ def accept(
                 parents_ptr,
                 draws_ptr,
                 target_ptr,
-                target_stride,
                 draft_ptr,
-                draft_stride,
                 draft_rows_ptr,
                 commit_ptr,
                 committed_ptr,
@@ -458,95 +439,74 @@ def accept(
                 HAS_DRAFT,
             )
     elif count > 0:
-        in_row = j < count
-        pos = start + j
+        # Initialize every position in the row (root standing, others not) with
+        # its own chosen token, tiling over `BLOCK` so heterogeneous rows with
+        # `count > BLOCK` are never truncated or left unwritten.
+        for off in range(0, count, BLOCK):
+            j = off + tl.arange(0, BLOCK)
+            in_row = j < count
+            pos = start + j
+            chosen = tl.load(chosen_ptr + pos, mask=in_row, other=0)
+            tl.store(commit_ptr + pos, (j == 0).to(tl.uint32), mask=in_row)
+            tl.store(committed_ptr + pos, chosen, mask=in_row)
 
-        ids = tl.load(ids_ptr + pos, mask=in_row, other=0)
-        parents = tl.load(parents_ptr + pos, mask=in_row, other=-1)
-        chosen = tl.load(chosen_ptr + pos, mask=in_row, other=0)
-        synthetic = RULE == SYNTHETIC
-
-        is_root = (j == 0) & in_row
-        has_parent = (j > 0) & in_row & (parents >= 0) & (parents < count)
-
-        # Depth of each node along its parent pointers (root = 0, child of root = 1, ...).
-        depth = tl.zeros([BLOCK], dtype=tl.int32)
-        walk = tl.where(has_parent, parents, -1)
-        for _ in tl.static_range(BLOCK):
-            up = walk >= 0
-            depth += up.to(tl.int32)
-            safe_walk = tl.where(up, walk, 0)
-            above = tl.load(
-                parents_ptr + start + safe_walk,
-                mask=up & (walk > 0),
-                other=-1,
-            )
-            walk = tl.where(up, above, -1)
-
-        # Evaluate edge acceptance `parent -> j`.
-        safe_p = tl.where(has_parent, parents, 0)
-        p_chosen = tl.load(
-            chosen_ptr + start + safe_p, mask=has_parent, other=0
-        )
-        p_draw = tl.load(
-            draws_ptr + tokens + start + safe_p,
-            mask=has_parent & synthetic,
-            other=1.0,
-        )
-        p_depth = depth - 1
-        rate_ok = (p_depth >= 0) & (p_depth < RATES_LEN)
-        safe_d = tl.where(rate_ok, p_depth, 0)
-        rate = tl.load(
-            rates_ptr + safe_d,
-            mask=has_parent & synthetic & rate_ok,
-            other=0.0,
-        )
-        edge_ok = has_parent & tl.where(
-            synthetic,
-            rate_ok & (p_draw < rate),
-            p_chosen == ids,
-        )
-
-        # Propagate standing status top-down from root `j == 0`, breaking tree ties by
-        # lowest index.
-        standing = is_root
-        for _ in tl.static_range(BLOCK):
-            parent_stands = (
-                tl.sum(
-                    ((parents[:, None] == j[None, :]) & standing[None, :]).to(
-                        tl.int32
-                    ),
-                    axis=1,
+        # Because each parent has at most one standing child (the lowest-indexed
+        # accepted child), the standing set is always a single root-to-node
+        # path. Walking that path from root 0 avoids O(BLOCK^2) pairwise scans
+        # and supports arbitrary row lengths via tiled reductions.
+        cur = tl.full([], 0, dtype=tl.int32)
+        cur_depth = tl.full([], 0, dtype=tl.int32)
+        walking = count > 1
+        while walking:
+            next_cur = count
+            if RULE == SYNTHETIC:
+                rate_ok = cur_depth < RATES_LEN
+                safe_d = tl.where(rate_ok, cur_depth, 0)
+                rate = tl.load(rates_ptr + safe_d, mask=rate_ok, other=0.0)
+                p_draw = tl.load(
+                    draws_ptr + tokens + start + cur, mask=rate_ok, other=1.0
                 )
-                > 0
-            )
-            cand = edge_ok & parent_stands
-            same_parent = (parents[:, None] == parents[None, :]) & cand[None, :]
-            first_child = tl.min(
-                tl.where(same_parent, j[None, :], BLOCK), axis=1
-            )
-            standing = standing | (cand & (j == first_child))
+                if rate_ok & (p_draw < rate):
+                    for off in range(0, count, BLOCK):
+                        j = off + tl.arange(0, BLOCK)
+                        in_row = (j > 0) & (j < count)
+                        p = tl.load(
+                            parents_ptr + start + j, mask=in_row, other=-1
+                        )
+                        tile_min = tl.min(
+                            tl.where(in_row & (p == cur), j, count), axis=0
+                        )
+                        next_cur = tl.minimum(next_cur, tile_min)
+            else:
+                target_choice = tl.load(chosen_ptr + start + cur)
+                for off in range(0, count, BLOCK):
+                    j = off + tl.arange(0, BLOCK)
+                    in_row = (j > 0) & (j < count)
+                    p = tl.load(parents_ptr + start + j, mask=in_row, other=-1)
+                    is_child = in_row & (p == cur)
+                    tok = tl.load(ids_ptr + start + j, mask=is_child, other=0)
+                    tile_min = tl.min(
+                        tl.where(is_child & (tok == target_choice), j, count),
+                        axis=0,
+                    )
+                    next_cur = tl.minimum(next_cur, tile_min)
 
-        # Committed token at each position k: standing child's id if k has one, else
-        # chosen[k].
-        is_child_of_k = (parents[None, :] == j[:, None]) & standing[None, :]
-        has_standing_child = tl.sum(is_child_of_k.to(tl.int32), axis=1) > 0
-        child_id = tl.sum(
-            tl.where(is_child_of_k, ids[None, :].to(tl.int64), 0), axis=1
-        ).to(tl.uint32)
-        committed = tl.where(has_standing_child, child_id, chosen)
-
-        tl.store(
-            commit_ptr + pos,
-            tl.where(standing, 1, 0).to(tl.uint32),
-            mask=in_row,
-        )
-        tl.store(committed_ptr + pos, committed, mask=in_row)
+            found = next_cur < count
+            if found:
+                child_id = tl.load(ids_ptr + start + next_cur)
+                tl.store(
+                    commit_ptr + start + next_cur,
+                    tl.full([], 1, dtype=tl.uint32),
+                )
+                tl.store(committed_ptr + start + cur, child_id)
+                cur = next_cur
+                cur_depth = cur_depth + 1
+            walking = found & (cur_depth < count)
 
     # Zero any trailing padding tokens past `offsets[rows]`.
     if row == rows - 1:
         for off in range(end.to(tl.int32), tokens.to(tl.int32), BLOCK):
-            idx = off + j
+            idx = off + tl.arange(0, BLOCK)
             tail_mask = idx < tokens
             tl.store(
                 commit_ptr + idx,
