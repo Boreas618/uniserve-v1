@@ -207,7 +207,7 @@ impl WeightBinding {
     /// A peer's failure, or the Storage Server's refusal.
     pub(crate) fn place_peers(
         &self,
-        head: &mut StorageClient,
+        head: &StorageClient,
         groups: Option<&[GroupId]>,
     ) -> Result<()> {
         let responses = self.ask_peers(groups, || DataOperation::Places {

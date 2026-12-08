@@ -162,6 +162,27 @@ impl Client {
         self.version
     }
 
+    /// Unwraps this handshaked connection into its raw [`Connection`], agreed protocol version,
+    /// next request identifier, and any unsolicited events already buffered.
+    ///
+    /// # Errors
+    ///
+    /// Fails if requests are already in flight or responses have not been taken.
+    #[expect(
+        clippy::type_complexity,
+        reason = "raw connection handoff tuple avoids introducing a single-use wrapper struct"
+    )]
+    pub fn into_connection(
+        self,
+    ) -> Result<(Connection, u32, u64, VecDeque<(Event, Vec<OwnedFd>)>)> {
+        if !self.responses.is_empty() || !self.deadlines.is_empty() {
+            return Err(Error::Protocol(
+                "cannot unwrap a client with in-flight or untaken responses".into(),
+            ));
+        }
+        Ok((self.connection, self.version, self.next, self.events))
+    }
+
     /// Checkpoints the connection's socket into `fds` and returns `(fd_slot, next_request_id)`
     /// for restoration in the connection's agreed version.
     fn checkpoint_fd(self, fds: &mut service::FdTable) -> Result<(usize, u64)> {

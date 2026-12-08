@@ -25,7 +25,7 @@
 pub(crate) mod reclaim;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::executor::messages::{DataOperation, RankOperation, RankReports};
@@ -35,8 +35,6 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
 use proto::config::Tuning;
-
-use service::lock;
 
 use super::epoch::{self, PeerModules, ask, at_boundary, resume, stopped};
 use crate::process::sanitizer::SanitizerMember;
@@ -58,7 +56,7 @@ use crate::worker::Worker;
 /// [`wake`] undoes what was done.
 pub(crate) fn sleep(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<()> {
     let drained = epoch::drain(schedulers, Some(Instant::now()), true, false)?;
@@ -69,16 +67,13 @@ pub(crate) fn sleep(
     // Every segment of every device region of the KV planes leaves its
     // space's quota before any rank releases it: a segment the quota still held would be given
     // to a region with no memory behind it.
-    {
-        let mut head = lock(head);
-        let regions = epoch::kv_regions(epoch::session(&head)?.0);
-        for index in regions {
-            let (_, withdrawn) = epoch::withdraw_from(&mut head, index, 0);
-            withdrawn.context("withdrawing the KV cache's segments for the sleep")?;
-        }
+    let regions = epoch::kv_regions(&epoch::session(head)?.0);
+    for index in regions {
+        let (_, withdrawn) = epoch::withdraw_from(head, index, 0);
+        withdrawn.context("withdrawing the KV cache's segments for the sleep")?;
     }
     binding.sleep()?;
-    binding.place_peers(&mut lock(head), None)?;
+    binding.place_peers(head, None)?;
     Ok(())
 }
 
@@ -93,13 +88,13 @@ pub(crate) fn sleep(
 /// A rank's failure, the Storage Server's refusal of a grant, or a scheduler that stopped.
 pub(crate) fn wake(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
     binding
         .restore_graphs()
         .context("restoring the graph pools")?;
-    epoch::create_fitting(&mut lock(head), binding, None, None)?;
+    epoch::create_fitting(head, binding, None, None)?;
 
     // The regions are grown first, so the first request admitted finds its units.
     let reached = epoch::grow_regions(schedulers, head, binding)?;
@@ -128,7 +123,7 @@ pub(crate) fn wake(
 /// failure.
 pub(crate) fn shrink_for_limits(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     devices: &BTreeMap<[u8; 16], u64>,
     demote: bool,
@@ -146,18 +141,18 @@ pub(crate) fn shrink_for_limits(
     let mut freed_by_gpu: BTreeMap<[u8; 16], u64> = BTreeMap::new();
     let mut gpu_rooms = BTreeMap::new();
     {
-        let head = lock(head);
-        let (open, opened) = epoch::session(&head)?;
-        let dual_mutable = epoch::dual_mutable_regions(open);
-        for index in epoch::kv_regions(open) {
+        let (open, opened) = epoch::session(head)?;
+        let dual_mutable = epoch::dual_mutable_regions(&open);
+        for index in epoch::kv_regions(&open) {
             let (Some(stated), Some(&(number, _))) =
                 (open.regions.get(index), opened.regions.get(index))
             else {
                 continue;
             };
             let unsegmented = dual_mutable.contains(&index);
-            let groups = epoch::groups_of(open, index);
-            let table = epoch::region_segment_table(open, opened, binding, index, number, &groups)?;
+            let groups = epoch::groups_of(&open, index);
+            let table =
+                epoch::region_segment_table(&open, &opened, binding, index, number, &groups)?;
             let rooms = binding.device_rooms(&groups, number)?;
             for (gpu, room, _) in &rooms {
                 gpu_rooms.entry(*gpu).or_insert(*room);
@@ -199,7 +194,7 @@ pub(crate) fn shrink_for_limits(
                 *entry = entry.saturating_add(released_units.saturating_mul(*unit_bytes));
             }
 
-            let scheduler = epoch::scheduler_of(open, opened, number)?;
+            let scheduler = epoch::scheduler_of(&open, &opened, number)?;
             let kept = start.saturating_sub(stated.reserved);
             releases.push((
                 index,
@@ -239,10 +234,9 @@ pub(crate) fn shrink_for_limits(
             && info.seg_units > 0
         {
             let (peer_scheduler, peer_reserved) = {
-                let head = lock(head);
-                let (open, opened) = epoch::session(&head)?;
+                let (open, opened) = epoch::session(head)?;
                 let peer_sched =
-                    epoch::scheduler_of(open, opened, info.peer_region).unwrap_or(scheduler);
+                    epoch::scheduler_of(&open, &opened, info.peer_region).unwrap_or(scheduler);
                 let peer_res = opened
                     .regions
                     .iter()
@@ -279,7 +273,7 @@ pub(crate) fn shrink_for_limits(
                     if park_count > 0 {
                         binding.park_dual_segments(&groups, info.peer_region, park_count)?;
                     }
-                    binding.place_peers(&mut lock(head), Some(&groups))?;
+                    binding.place_peers(head, Some(&groups))?;
                     dual_info = binding.dual_reclaim_info(&groups, number)?;
                 }
                 Some(Bounded::Held {
@@ -359,13 +353,10 @@ pub(crate) fn shrink_for_limits(
         // detaches the segments on each rank's worker in <1 ms and performs the CUDA VMM unmaps
         // and Storage Server retention release off the worker thread, so serving batches keep
         // running without paying per-chunk RPC/unmap overhead.
-        let (from, withdrawn) = {
-            let mut head = lock(head);
-            if unsegmented {
-                (first, Ok(()))
-            } else {
-                epoch::withdraw_from(&mut head, index, first)
-            }
+        let (from, withdrawn) = if unsegmented {
+            (first, Ok(()))
+        } else {
+            epoch::withdraw_from(head, index, first)
         };
         // What the head withdrew is released whatever stopped the withdrawals.
         binding.release_segments_bounded(
@@ -374,7 +365,7 @@ pub(crate) fn shrink_for_limits(
             u32::try_from(from).unwrap_or(u32::MAX),
             bounded_mapped,
         )?;
-        binding.place_peers(&mut lock(head), Some(&groups))?;
+        binding.place_peers(head, Some(&groups))?;
         if let Some(info) = dual_info
             && let Some((_, _, free_u, _)) = binding.dual_pool_units(&groups, number)?
         {
@@ -403,7 +394,7 @@ pub(crate) fn shrink_for_limits(
 /// quota's refusal of the new limit.
 pub(crate) fn set_shares(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     fractions: &BTreeMap<u32, f64>,
     demote: bool,
@@ -518,11 +509,7 @@ fn read_spans(since: u64) -> Vec<service::span::Span> {
 /// process's, with `tuning`, the peer's step values, which a relayed `Tune` replaces.
 pub(crate) fn operator(
     (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
-    (peer_modules, sanitizer, hosts): (
-        Arc<PeerModules>,
-        Arc<SanitizerMember>,
-        Arc<Mutex<StorageClient>>,
-    ),
+    (peer_modules, sanitizer, hosts): (Arc<PeerModules>, Arc<SanitizerMember>, StorageClient),
     tuning: Arc<ArcSwap<Tuning>>,
 ) -> Operate {
     Box::new(move |operation| {
@@ -546,7 +533,7 @@ fn operate(
     (peer_modules, sanitizer, hosts, tuning): (
         &Arc<PeerModules>,
         &SanitizerMember,
-        &Mutex<StorageClient>,
+        &StorageClient,
         &ArcSwap<Tuning>,
     ),
     operation: DataOperation,
@@ -591,34 +578,30 @@ fn operate(
             attachments,
             entries,
         } => {
-            {
-                let mut hosts = lock(hosts);
-                for attach in &attachments {
-                    // Peer Storage Server holds a host-only session (`open_hosts`) that preserves
-                    // the deployment's class table without scheduler groups, so forward class
-                    // bindings and omit group parts.
-                    let peer_attach = storage::runtime::HostAttachment {
-                        region: attach.region.clone(),
-                        bindings: attach.bindings.clone(),
-                        parts: Vec::new(),
-                    };
-                    hosts.attach_host(peer_attach)?;
-                }
+            for attach in &attachments {
+                // Peer Storage Server holds a host-only session (`open_hosts`) that preserves
+                // the deployment's class table without scheduler groups, so forward class
+                // bindings and omit group parts.
+                let peer_attach = storage::runtime::HostAttachment {
+                    region: attach.region.clone(),
+                    bindings: attach.bindings.clone(),
+                    parts: Vec::new(),
+                };
+                hosts.attach_host(peer_attach)?;
             }
             binding.attach_temporary_host_parts_here(&attachments, &entries)?;
             encoded(&())
         }
         Operation::DetachHost { names } => {
             binding.detach_temporary_host_parts_here(&names)?;
-            let mut hosts = lock(hosts);
             for name in names {
                 let _ = hosts.detach_host(name);
             }
             encoded(&())
         }
-        Operation::ReclaimGpuInfo { gpu } => encoded(&lock(hosts).reclaim_gpu_info(gpu)),
+        Operation::ReclaimGpuInfo { gpu } => encoded(&hosts.reclaim_gpu_info(gpu)),
         Operation::ReportReclaimed { gpu, exhausted } => {
-            lock(hosts).reclaimed(gpu, exhausted)?;
+            hosts.reclaimed(gpu, exhausted)?;
             encoded(&())
         }
         Operation::Rank(operation) => encoded(&here(binding, &operation)?),

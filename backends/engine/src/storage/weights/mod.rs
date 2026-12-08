@@ -313,9 +313,7 @@ impl WeightStore {
         let mut store = Self::new(client, device)?;
         let listing = store
             .client
-            .call("listing the weights the shadow sandbox maps", |client| {
-                client.list()
-            })?;
+            .list("listing the weights the shadow sandbox maps")?;
         store.readonly = Some(listing.tensors.iter().map(|tensor| tensor.key).collect());
         Ok(store)
     }
@@ -404,7 +402,7 @@ impl WeightStore {
             .sum();
         match self
             .client
-            .call_within_quota(what, |client| client.derive(tensors, spans, rounds))?
+            .derive_within_quota(what, tensors, spans, rounds)?
         {
             Ok(derived) => Ok(Ok(derived)),
             Err(refused) => Ok(Err(format!(
@@ -420,38 +418,35 @@ impl WeightStore {
         what: &str,
         spans: Vec<storage::protocol::Span>,
     ) -> Result<u64> {
-        self.client.call(what, |client| {
-            let task = client.copy(spans, storage::protocol::Priority::Background, 0)?;
-            match client.wait_task(task, None, None)? {
-                storage::client::Wait::Done((bytes, status)) => match status {
-                    storage::protocol::TaskStatus::Complete => Ok(bytes),
-                    storage::protocol::TaskStatus::Cancelled => Err(storage::Error::Server {
-                        kind: storage::protocol::ErrorKind::Invalid,
-                        message: format!("transfer task {task} was cancelled"),
-                    }),
-                    storage::protocol::TaskStatus::Failed { failure, message } => {
-                        Err(storage::Error::Server {
-                            kind: storage::protocol::ErrorKind::Unavailable,
-                            message: format!(
-                                "transfer task {task} failed ({failure:?}): {message}"
-                            ),
-                        })
-                    }
-                    storage::protocol::TaskStatus::Lost { message } => {
-                        Err(storage::Error::Server {
-                            kind: storage::protocol::ErrorKind::Unavailable,
-                            message: format!("transfer task {task} lost: {message}"),
-                        })
-                    }
+        let (task, bytes, status) =
+            self.client
+                .copy_and_wait(what, spans, storage::protocol::Priority::Background, 0)?;
+        match status {
+            storage::protocol::TaskStatus::Complete => Ok(bytes),
+            storage::protocol::TaskStatus::Cancelled => Err(Error::transport_source(
+                what,
+                storage::Error::Server {
+                    kind: storage::protocol::ErrorKind::Invalid,
+                    message: format!("transfer task {task} was cancelled"),
                 },
-                storage::client::Wait::Interrupted | storage::client::Wait::TimedOut => {
-                    Err(storage::Error::Server {
+            )),
+            storage::protocol::TaskStatus::Failed { failure, message } => {
+                Err(Error::transport_source(
+                    what,
+                    storage::Error::Server {
                         kind: storage::protocol::ErrorKind::Unavailable,
-                        message: format!("waiting for transfer task {task} was interrupted"),
-                    })
-                }
+                        message: format!("transfer task {task} failed ({failure:?}): {message}"),
+                    },
+                ))
             }
-        })
+            storage::protocol::TaskStatus::Lost { message } => Err(Error::transport_source(
+                what,
+                storage::Error::Server {
+                    kind: storage::protocol::ErrorKind::Unavailable,
+                    message: format!("transfer task {task} lost: {message}"),
+                },
+            )),
+        }
     }
 
     /// The device bytes the GPU's quota counts for a storage of `length` bytes of its own: its
@@ -506,8 +501,7 @@ impl WeightStore {
     /// The server's refusal or connection failure.
     fn allocate(&self, what: &str, bytes: u64) -> Result<(u64, StorageRecord, OwnedFd)> {
         let location = Location::Device { gpu: self.gpu };
-        self.client
-            .call(what, |client| client.allocate(location, bytes, None))
+        self.client.allocate(what, location, bytes, None)
     }
 
     /// The device this store's weights are mapped on.
@@ -542,9 +536,10 @@ impl WeightStore {
     ) -> Result<std::result::Result<Vec<BatchEntry>, String>> {
         let total: u64 = sizes.iter().copied().fold(0_u64, u64::saturating_add);
         let location = Location::Device { gpu: self.gpu };
-        match self.client.call_within_quota(what, |client| {
-            client.allocate_batch(location, sizes.to_vec())
-        })? {
+        match self
+            .client
+            .allocate_batch_within_quota(what, location, sizes.to_vec())?
+        {
             Ok(granted) => Ok(Ok(granted)),
             Err(refused) => Ok(Err(format!(
                 "{what}: the GPU's quota refused {total} bytes ({refused})"
@@ -566,8 +561,7 @@ impl WeightStore {
         tensors: Vec<TensorRecord>,
     ) -> Result<()> {
         let keys: Vec<Key> = tensors.iter().map(|tensor| tensor.key).collect();
-        self.client
-            .call(what, |client| client.put(storages, tensors))?;
+        self.client.put(what, storages, tensors)?;
         self.client.record_retained(keys);
         Ok(())
     }
@@ -578,9 +572,7 @@ impl WeightStore {
             return Ok(());
         }
         self.client
-            .call("freeing unpublished weight storages", |client| {
-                client.put(storages, Vec::new())
-            })
+            .put("freeing unpublished weight storages", storages, Vec::new())
     }
     /// Ends the load: publishes the shared allocations of the weights packed since the last
     /// call and returns the weights the load reached, in its order, each with whether the
@@ -604,10 +596,11 @@ impl WeightStore {
         // ([`Self::pack`]); the put names it, and one that holds no weight is given back by it.
         for pack in std::mem::take(&mut state.packs) {
             let keys: Vec<Key> = pack.tensors.iter().map(|tensor| tensor.key).collect();
-            self.client
-                .call("publishing an allocation of packed weights", |client| {
-                    client.put(vec![pack.storage], pack.tensors)
-                })?;
+            self.client.put(
+                "publishing an allocation of packed weights",
+                vec![pack.storage],
+                pack.tensors,
+            )?;
             self.client.record_retained(keys);
         }
 
@@ -669,11 +662,12 @@ impl WeightStore {
             return Ok(());
         }
         let host = Location::Host { numa_node: None };
-        let (found, _) = self
-            .client
-            .call("retaining an earlier epoch's weights manifest", |client| {
-                client.get(vec![key], Mode::Read, vec![host])
-            })?;
+        let (found, _) = self.client.get(
+            "retaining an earlier epoch's weights manifest",
+            vec![key],
+            Mode::Read,
+            vec![host],
+        )?;
         if found.tensors.iter().any(|tensor| tensor.key == key) {
             self.client.record_retained([key]);
         } else {
@@ -705,9 +699,11 @@ impl WeightStore {
         let text = manifest::text(&storages)?;
 
         let length = text.len() as u64;
-        let (storage, _, descriptor) = self.client.call(
+        let (storage, _, descriptor) = self.client.allocate(
             "creating the host storage of the weights manifest",
-            |client| client.allocate(Location::Host { numa_node: None }, length, None),
+            Location::Host { numa_node: None },
+            length,
+            None,
         )?;
         std::fs::File::from(descriptor)
             .write_all_at(text.as_bytes(), 0)
@@ -719,10 +715,11 @@ impl WeightStore {
             length,
             Sharing::Shared,
         );
-        self.client
-            .call("publishing the weights manifest", |client| {
-                client.put(vec![storage], vec![record])
-            })?;
+        self.client.put(
+            "publishing the weights manifest",
+            vec![storage],
+            vec![record],
+        )?;
         self.client.record_retained([key]);
         Ok(())
     }
@@ -1230,9 +1227,12 @@ impl WeightStore {
         {
             return Ok(None);
         }
-        let (got, descriptors) = self.client.call("taking a retained weight", |client| {
-            client.get(vec![key], Mode::Read, Vec::new())
-        })?;
+        let (got, descriptors) = self.client.get(
+            "taking a retained weight",
+            vec![key],
+            Mode::Read,
+            Vec::new(),
+        )?;
         let Some(tensor) = got.tensors.iter().find(|tensor| tensor.key == key) else {
             return Ok(None);
         };
@@ -1451,9 +1451,8 @@ impl WeightStore {
         self.stream.synchronize()?;
 
         let tensor = byte_tensor(key, weight_name(&key), 0, length as u64, Sharing::Shared);
-        self.client.call("publishing a retained weight", |client| {
-            client.put(vec![storage], vec![tensor])
-        })?;
+        self.client
+            .put("publishing a retained weight", vec![storage], vec![tensor])?;
         self.client.record_retained([key]);
         drop(written);
 
@@ -2034,9 +2033,7 @@ impl WeightStore {
                     Sharing::Shared,
                 );
                 self.client
-                    .call("publishing a retained weight", |client| {
-                        client.put(vec![*storage], vec![tensor])
-                    })
+                    .put("publishing a retained weight", vec![*storage], vec![tensor])
                     .map_err(|error| refusal(key, error))?;
                 self.client.record_retained([*storage_key]);
             }

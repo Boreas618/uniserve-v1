@@ -357,11 +357,12 @@ impl HostLayers {
             .collect();
         if !missing.is_empty() {
             let (offsets, bytes) = layers.plan.host_layout(&missing);
-            let (storage, record, descriptor) = layers
-                .client
-                .call("creating host storage of offloaded weights", |client| {
-                    client.allocate(Location::Host { numa_node: None }, bytes, None)
-                })?;
+            let (storage, record, descriptor) = layers.client.allocate(
+                "creating host storage of offloaded weights",
+                Location::Host { numa_node: None },
+                bytes,
+                None,
+            )?;
             let mapping = Storage::map_host(descriptor, record.bytes as usize, device, true)?;
             let index = state.storages.len();
             state.storages.push(Arc::clone(&mapping));
@@ -423,13 +424,12 @@ impl HostLayers {
         let stored: Vec<Key> = keys.iter().map(|key| storage_key(key)).collect();
         let by_key: HashMap<Key, &WeightKey> =
             stored.iter().copied().zip(keys.iter().copied()).collect();
-        let (got, descriptors) = self.client.call("taking offloaded weights", |client| {
-            client.get(
-                stored.clone(),
-                Mode::Read,
-                vec![Location::Host { numa_node: None }],
-            )
-        })?;
+        let (got, descriptors) = self.client.get(
+            "taking offloaded weights",
+            stored.clone(),
+            Mode::Read,
+            vec![Location::Host { numa_node: None }],
+        )?;
 
         let mut mapped: HashMap<u32, usize> = HashMap::new();
         let mut descriptors: Vec<Option<std::os::fd::OwnedFd>> =
@@ -646,9 +646,11 @@ impl HostLayers {
                 )
             })
             .collect();
-        self.client.call("publishing offloaded weights", |client| {
-            client.put(vec![region.storage], tensors)
-        })?;
+        self.client.put(
+            "publishing offloaded weights",
+            vec![region.storage],
+            tensors,
+        )?;
 
         // The server keeps one copy of each key on the host: this rank's, or one another rank
         // put first, which this rank's launches copy from from here on.
