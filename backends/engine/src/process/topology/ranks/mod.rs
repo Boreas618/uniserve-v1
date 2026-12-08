@@ -12,7 +12,9 @@ mod text;
 
 pub(crate) use self::blocks::Partitioning;
 pub use self::layout::text_layout;
-pub(crate) use self::layout::{group_numbers, layout, switch_host_attachments};
+pub(crate) use self::layout::{
+    SwitchHostAttachment, group_numbers, layout, switch_host_attachments,
+};
 pub(crate) use self::load::{
     Backing, FIRST_GENERATION, Loaded, LoadedRank, Meeting, load_model_weights, load_ranks,
     load_ranks_with_hook,
