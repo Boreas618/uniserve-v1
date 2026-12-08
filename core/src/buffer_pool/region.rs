@@ -727,12 +727,11 @@ proof fn lemma_insert_joined_set(
 
 /// Inserts a run disjoint from `runs` into a sorted, non-adjacent list of runs, joining
 /// immediate neighbours.
-#[allow(unused_variables)]
 fn insert_joined(
     runs: &mut Vec<Run>,
     run: Run,
-    span_lo: u32,
-    span_hi: u32,
+    Ghost(span_lo): Ghost<u32>,
+    Ghost(span_hi): Ghost<u32>,
 )
     requires
         runs_wf(old(runs)@, run.region, span_lo, span_hi),
@@ -873,6 +872,62 @@ fn insert_joined(
     }
 
     *runs = out;
+}
+
+/// Combined post-step proof for carving a sub-run `taken` out of `old_s[idx]`.
+proof fn lemma_carve_run_post(
+    old_s: Seq<Run>,
+    new_s: Seq<Run>,
+    outside: Seq<Run>,
+    idx: int,
+    taken: Run,
+    id: u8,
+    lo: u32,
+    hi: u32,
+)
+    requires
+        runs_wf(old_s, id, lo, hi),
+        runs_unit_set(old_s).disjoint(runs_unit_set(outside)),
+        0 <= idx < old_s.len(),
+        taken.region == id,
+        taken.count > 0,
+        old_s[idx].first <= taken.first,
+        taken.end_spec() <= old_s[idx].end_spec(),
+        ({
+            let orig = old_s[idx];
+            let has_left = taken.first > orig.first;
+            let has_right = taken.end_spec() < orig.end_spec();
+            let added: int = (if has_left { 1int } else { 0int }) + (if has_right { 1int } else { 0int });
+            &&& new_s.len() == old_s.len() - 1 + added
+            &&& forall|k: int| 0 <= k < idx ==> new_s[k] == old_s[k]
+            &&& forall|k: int| idx + 1 <= k < old_s.len() ==> new_s[k - 1 + added] == old_s[k]
+            &&& (has_left ==> new_s[idx] == Run { region: orig.region, first: orig.first, count: (taken.first - orig.first) as u32 })
+            &&& (has_right ==> new_s[idx + (if has_left { 1int } else { 0int })] == Run {
+                region: orig.region,
+                first: (taken.first + taken.count) as u32,
+                count: (orig.end_spec() - taken.end_spec()) as u32,
+            })
+        }),
+    ensures
+        runs_sum(new_s) == runs_sum(old_s) - taken.count as int,
+        runs_wf(new_s, id, lo, hi),
+        taken.wf(id, lo, hi),
+        taken.unit_set().subset_of(runs_unit_set(old_s)),
+        runs_unit_set(new_s) =~= runs_unit_set(old_s).difference(taken.unit_set()),
+        0 <= runs_sum(new_s) <= hi as int - lo as int,
+        runs_unit_set(new_s).disjoint(runs_unit_set(outside)),
+{
+    lemma_carve_run_sum(old_s, new_s, idx, taken);
+    lemma_carve_run_wf(old_s, new_s, idx, taken, id, lo, hi);
+    lemma_carve_run_set(old_s, new_s, idx, taken, id, lo, hi);
+    lemma_runs_sum_bounds(new_s, id, lo, hi);
+    assert(runs_unit_set(new_s).disjoint(runs_unit_set(outside))) by {
+        assert forall|u: int| !(runs_unit_set(new_s).contains(u) && runs_unit_set(outside).contains(u)) by {
+            if runs_unit_set(new_s).contains(u) {
+                assert(runs_unit_set(old_s).contains(u));
+            }
+        };
+    };
 }
 
 /// Proof helper 1 for carving sub-run `taken` out of `old_s[idx]`: `runs_sum`.
@@ -1281,6 +1336,10 @@ pub(crate) struct Region {
     pub(crate) returned: Vec<u32>,
     /// Cached sum of units in `free`.
     pub(crate) free_units: u32,
+    /// Paired immutable (`kv_ro`) region when this region is the mutable (`kv_rw`) half of an
+    /// open group's `[rw, ro]` dual-arena pair; derived from open groups and maintained in `inv()`.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub(crate) immutable_partner: Option<u8>,
 }
 
 impl Region {
@@ -1388,6 +1447,7 @@ impl Region {
             res.part_bytes == part_bytes,
             res.memory == memory,
             !res.closed,
+            res.immutable_partner == None::<u8>,
             res.free_set() =~= unit_interval(reserved as int, units as int),
             res.outside_set() =~= unit_interval(reserved as int + units as int, (limit - reserved - units) as int),
     {
@@ -1423,6 +1483,7 @@ impl Region {
             span: (reserved, limit),
             returned: Vec::new(),
             free_units: units,
+            immutable_partner: None,
         };
         proof {
             if units > 0 {
@@ -1504,6 +1565,7 @@ impl Region {
                     &&& region.units == units
                     &&& region.span == span
                     &&& region.returned@ == returned@
+                    &&& region.immutable_partner == None::<u8>
                 },
                 None => true,
             },
@@ -1557,6 +1619,7 @@ impl Region {
             span,
             returned,
             free_units,
+            immutable_partner: None,
         })
     }
 
@@ -1584,6 +1647,25 @@ impl Region {
         self.closed
     }
 
+    /// Updates the derived paired immutable region (`kv_ro`) cached on this region.
+    pub(crate) fn set_immutable_partner(&mut self, partner: Option<u8>)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
+            final(self).free@ == old(self).free@,
+            final(self).outside@ == old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).memory == old(self).memory,
+            final(self).closed == old(self).closed,
+            final(self).immutable_partner == partner,
+    {
+        self.immutable_partner = partner;
+    }
+
     /// Reopens a previously closed region under its existing number and layout.
     pub(crate) fn reopen(&mut self)
         requires
@@ -1597,6 +1679,7 @@ impl Region {
             final(self).free_units == old(self).free_units,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
     {
         self.closed = false;
     }
@@ -1616,6 +1699,7 @@ impl Region {
             final(self).units as int - final(self).free_units as int == old(self).units as int - old(self).free_units as int,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
             forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
     {
         let left = self.shrink_from(0);
@@ -1647,41 +1731,7 @@ impl Region {
             res as int == runs_sum(self.free@),
             res == self.free_units,
     {
-        let mut sum: u32 = 0;
-        let mut i: usize = 0;
-        while i < self.free.len()
-            invariant
-                self.wf(self.id),
-                0 <= i <= self.free@.len(),
-                sum as int == runs_sum(self.free@.subrange(0, i as int)),
-                sum as int <= self.span.1 as int - self.span.0 as int,
-            decreases self.free@.len() - i,
-        {
-            let ghost prefix = self.free@.subrange(0, i as int);
-            let ghost next_prefix = self.free@.subrange(0, (i + 1) as int);
-            proof {
-                assert(next_prefix.drop_last() =~= prefix);
-                assert(next_prefix.last() == self.free@[i as int]);
-                assert(runs_wf(next_prefix, self.id, self.span.0, self.span.1)) by {
-                    assert forall|a: int| 0 <= a < next_prefix.len() implies (#[trigger] next_prefix[a]).wf(self.id, self.span.0, self.span.1) by {
-                        assert(next_prefix[a] == self.free@[a]);
-                    };
-                    assert forall|a: int, b: int|
-                        #![trigger next_prefix[a], next_prefix[b]]
-                        0 <= a < b < next_prefix.len() implies next_prefix[a].end_spec() < next_prefix[b].first as int
-                    by {
-                        assert(next_prefix[a] == self.free@[a] && next_prefix[b] == self.free@[b]);
-                    };
-                };
-                lemma_runs_sum_bounds(next_prefix, self.id, self.span.0, self.span.1);
-            }
-            sum = sum + self.free[i].count;
-            i = i + 1;
-        }
-        proof {
-            assert(self.free@.subrange(0, self.free@.len() as int) =~= self.free@);
-        }
-        sum
+        runs_total(&self.free, Ghost(self.id), Ghost(self.span.0), Ghost(self.span.1))
     }
 
     /// Recounts the free units from the free runs (for image assembly).
@@ -1697,43 +1747,10 @@ impl Region {
             final(self).memory == old(self).memory,
             final(self).units == old(self).units,
             final(self).free_units as int == runs_sum(final(self).free@),
+            final(self).immutable_partner == old(self).immutable_partner,
     {
-        let mut sum: u32 = 0;
-        let mut i: usize = 0;
-        while i < self.free.len()
-            invariant
-                self.span.0 <= self.span.1,
-                runs_wf(self.free@, self.id, self.span.0, self.span.1),
-                0 <= i <= self.free@.len(),
-                sum as int == runs_sum(self.free@.subrange(0, i as int)),
-                sum as int <= self.span.1 as int - self.span.0 as int,
-            decreases self.free@.len() - i,
-        {
-            let ghost prefix = self.free@.subrange(0, i as int);
-            let ghost next_prefix = self.free@.subrange(0, (i + 1) as int);
-            proof {
-                assert(next_prefix.drop_last() =~= prefix);
-                assert(next_prefix.last() == self.free@[i as int]);
-                assert(runs_wf(next_prefix, self.id, self.span.0, self.span.1)) by {
-                    assert forall|a: int| 0 <= a < next_prefix.len() implies (#[trigger] next_prefix[a]).wf(self.id, self.span.0, self.span.1) by {
-                        assert(next_prefix[a] == self.free@[a]);
-                    };
-                    assert forall|a: int, b: int|
-                        #![trigger next_prefix[a], next_prefix[b]]
-                        0 <= a < b < next_prefix.len() implies next_prefix[a].end_spec() < next_prefix[b].first as int
-                    by {
-                        assert(next_prefix[a] == self.free@[a] && next_prefix[b] == self.free@[b]);
-                    };
-                };
-                lemma_runs_sum_bounds(next_prefix, self.id, self.span.0, self.span.1);
-            }
-            sum = sum + self.free[i].count;
-            i = i + 1;
-        }
-        proof {
-            assert(self.free@.subrange(0, self.free@.len() as int) =~= self.free@);
-        }
-        self.free_units = sum;
+        self.free_units =
+            runs_total(&self.free, Ghost(self.id), Ghost(self.span.0), Ghost(self.span.1));
     }
 
     /// Whether a free run holds `count` units: a run of `count` can be taken.
@@ -1779,6 +1796,7 @@ impl Region {
             final(self).units == old(self).units,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
             match res {
                 None => {
                     &&& final(self).free@ =~= old(self).free@
@@ -1819,6 +1837,7 @@ impl Region {
             None => return None,
         };
 
+        let _ = self.free.len();
         let ghost old_s = self.free@;
 
         if self.free[idx].count == count {
@@ -1861,7 +1880,6 @@ impl Region {
     }
 
     /// Carves a single unit `unit` out of `self.free[idx]` and decrements `self.free_units`.
-    #[verifier::rlimit(25)]
     fn carve_free_unit(&mut self, idx: usize, unit: u32) -> (row: Run)
         requires
             old(self).wf(old(self).id),
@@ -1874,6 +1892,7 @@ impl Region {
             final(self).units == old(self).units,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
             row.wf(old(self).id, old(self).span.0, old(self).span.1),
             row.count == 1,
             row.first == unit,
@@ -1881,8 +1900,7 @@ impl Region {
             final(self).free_set() =~= old(self).free_set().difference(row.unit_set()),
             final(self).free_units as int == old(self).free_units as int - 1,
     {
-        let old_len = self.free.len();
-        let _ = old_len;
+        let _ = self.free.len();
         let ghost old_s = self.free@;
         let orig = self.free[idx];
         let first = orig.first;
@@ -1902,6 +1920,7 @@ impl Region {
                 assert(new_s.len() == old_s.len() - 1);
                 assert forall|k: int| 0 <= k < idx as int implies new_s[k] == old_s[k] by {};
                 assert forall|k: int| idx as int + 1 <= k < old_s.len() implies new_s[k - 1] == old_s[k] by {};
+                lemma_carve_run_post(old_s, new_s, self.outside@, idx as int, row, self.id, self.span.0, self.span.1);
             }
         } else if has_left && !has_right {
             self.free.set(
@@ -1917,6 +1936,7 @@ impl Region {
                 assert(new_s.len() == old_s.len());
                 assert forall|k: int| 0 <= k < idx as int implies new_s[k] == old_s[k] by {};
                 assert forall|k: int| idx as int + 1 <= k < old_s.len() implies new_s[k] == old_s[k] by {};
+                lemma_carve_run_post(old_s, new_s, self.outside@, idx as int, row, self.id, self.span.0, self.span.1);
             }
         } else if !has_left && has_right {
             self.free.set(
@@ -1932,6 +1952,7 @@ impl Region {
                 assert(new_s.len() == old_s.len());
                 assert forall|k: int| 0 <= k < idx as int implies new_s[k] == old_s[k] by {};
                 assert forall|k: int| idx as int + 1 <= k < old_s.len() implies new_s[k] == old_s[k] by {};
+                lemma_carve_run_post(old_s, new_s, self.outside@, idx as int, row, self.id, self.span.0, self.span.1);
             }
         } else {
             self.free.set(
@@ -1955,22 +1976,8 @@ impl Region {
                 assert(new_s.len() == old_s.len() + 1);
                 assert forall|k: int| 0 <= k < idx as int implies new_s[k] == old_s[k] by {};
                 assert forall|k: int| idx as int + 1 <= k < old_s.len() implies new_s[k + 1] == old_s[k] by {};
+                lemma_carve_run_post(old_s, new_s, self.outside@, idx as int, row, self.id, self.span.0, self.span.1);
             }
-        }
-
-        proof {
-            let new_s = self.free@;
-            lemma_carve_run_sum(old_s, new_s, idx as int, row);
-            lemma_carve_run_wf(old_s, new_s, idx as int, row, self.id, self.span.0, self.span.1);
-            lemma_carve_run_set(old_s, new_s, idx as int, row, self.id, self.span.0, self.span.1);
-            lemma_runs_sum_bounds(new_s, self.id, self.span.0, self.span.1);
-            assert(runs_unit_set(new_s).disjoint(runs_unit_set(self.outside@))) by {
-                assert forall|u: int| !(runs_unit_set(new_s).contains(u) && runs_unit_set(self.outside@).contains(u)) by {
-                    if runs_unit_set(new_s).contains(u) {
-                        assert(runs_unit_set(old_s).contains(u));
-                    }
-                };
-            };
         }
         self.free_units = self.free_units - 1;
         row
@@ -1986,6 +1993,7 @@ impl Region {
             final(self).units == old(self).units,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
             match res {
                 None => {
                     &&& final(self).free@ =~= old(self).free@
@@ -2009,6 +2017,7 @@ impl Region {
                 self.free_units == old(self).free_units,
                 self.span == old(self).span,
                 self.memory == old(self).memory,
+                self.immutable_partner == old(self).immutable_partner,
             decreases self.returned@.len(),
         {
             let unit = match self.returned.pop() {
@@ -2064,6 +2073,7 @@ impl Region {
             final(self).units == old(self).units,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
             final(self).free_set() =~= old(self).free_set().union(run.unit_set()),
             final(self).free_units as int == old(self).free_units as int + run.count as int,
     {
@@ -2071,7 +2081,7 @@ impl Region {
         let ghost id = self.id;
         let ghost lo = self.span.0;
         let ghost hi = self.span.1;
-        insert_joined(&mut self.free, run, self.span.0, self.span.1);
+        insert_joined(&mut self.free, run, Ghost(self.span.0), Ghost(self.span.1));
         proof {
             assert(runs_unit_set(self.free@).disjoint(runs_unit_set(self.outside@)));
             lemma_disjoint_runs_sum_bound(self.free@, self.outside@, id, lo, hi);
@@ -2092,6 +2102,7 @@ impl Region {
             final(self).units == old(self).units,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
             final(self).free_set() =~= old(self).free_set().union(run.unit_set()),
             final(self).free_units as int == old(self).free_units as int + run.count as int,
     {
@@ -2128,6 +2139,7 @@ impl Region {
             final(self).wf(old(self).id),
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
             final(self).units <= old(self).units,
             final(self).units as int - final(self).free_units as int == old(self).units as int - old(self).free_units as int,
@@ -2232,7 +2244,7 @@ impl Region {
                     (run.first as u64) * self.unit_bytes,
                     (run.count as u64) * self.unit_bytes,
                 ));
-                insert_joined(&mut self.outside, run, self.span.0, self.span.1);
+                insert_joined(&mut self.outside, run, Ghost(self.span.0), Ghost(self.span.1));
             }
             proof {
                 if kept@.len() > 0 && i + 1 < n {
@@ -2316,6 +2328,7 @@ impl Region {
             grown <= count,
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
             final(self).units as int == old(self).units as int + grown as int,
             final(self).free_units as int == old(self).free_units as int + grown as int,
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
@@ -2416,10 +2429,10 @@ impl Region {
             }
 
             if joined == run.count {
-                insert_joined(&mut self.free, run, self.span.0, self.span.1);
+                insert_joined(&mut self.free, run, Ghost(self.span.0), Ghost(self.span.1));
             } else if joined > 0 {
                 let head = run.split(joined);
-                insert_joined(&mut self.free, head, self.span.0, self.span.1);
+                insert_joined(&mut self.free, head, Ghost(self.span.0), Ghost(self.span.1));
                 let ghost old_rem = remaining_outside@;
                 remaining_outside.push(run);
                 proof {

@@ -19,7 +19,7 @@ use crate::collections::{
 use crate::key::Key;
 use crate::storage::{Cause, Completion, GroupId, OwnerId, RequestId, Stamps};
 
-use super::util::{clone_vec_u8, contains_u8, div_ceil_u64, sat_add_u64, sort_deadline_tasks};
+use super::util::{contains_u8, div_ceil_u64, sat_add_u64, sort_deadline_tasks};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Encoding, Held, Memories, QueueId,
     Taken, Target, Validity,
@@ -342,12 +342,12 @@ impl BufferPool {
             return Err(Cause::Position);
         }
         let regions = if (class as usize) < self.groups.val_at(ridx).regions.len() {
-            clone_vec_u8(&self.groups.val_at(ridx).regions[class as usize])
+            crate::collections::copy_vec(&self.groups.val_at(ridx).regions[class as usize])
         } else {
             Vec::new()
         };
         let receives = if (class as usize) < self.groups.val_at(ridx).receives.len() {
-            clone_vec_u8(&self.groups.val_at(ridx).receives[class as usize])
+            crate::collections::copy_vec(&self.groups.val_at(ridx).receives[class as usize])
         } else {
             Vec::new()
         };
@@ -391,7 +391,7 @@ impl BufferPool {
         let own = self.memory(client, writer);
         let written = match self.groups_find(client, writer) {
             Some(widx) if (class as usize) < self.groups.val_at(widx).regions.len() => {
-                clone_vec_u8(&self.groups.val_at(widx).regions[class as usize])
+                crate::collections::copy_vec(&self.groups.val_at(widx).regions[class as usize])
             }
             _ => Vec::new(),
         };
@@ -1143,7 +1143,6 @@ impl BufferPool {
         let parts = self.parts(queue.0, group, class);
 
         let mut found: Vec<Key> = Vec::new();
-        let mut skip: Vec<BlockId> = Vec::new();
         let mut wanted: Vec<Key> = Vec::new();
         let mut ki: usize = 0;
         while ki < keys.len()
@@ -1169,7 +1168,6 @@ impl BufferPool {
                         should_break = true;
                     } else {
                         found.push(key);
-                        skip.push(host_id);
                         matched_host = true;
                     }
                 }
@@ -1200,17 +1198,13 @@ impl BufferPool {
         let ghost after_obt_gp = self.ghost_priv@;
 
         let mut copies: Vec<Copy> = Vec::new();
-        let n = if wanted.len() < blocks.len() {
-            wanted.len()
-        } else {
-            blocks.len()
-        };
+        let n = blocks.len();
         let mut ci: usize = 0;
         while ci < n
             invariant
                 0 <= ci <= n,
+                n == blocks@.len(),
                 n <= wanted@.len(),
-                n <= blocks@.len(),
                 copies@.len() == ci,
                 forall|c: int| 0 <= c < copies@.len() ==> {
                     let cp = #[trigger] copies@[c];
@@ -1269,110 +1263,6 @@ impl BufferPool {
                 };
             }
             ci = ci + 1;
-        }
-        // Reclaim any extra blocks beyond `n` (impossible in practice, safe in proof).
-        proof {
-            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
-            by {
-                assert(block_roles_ok_fields(
-                    old(self).cache.vals_spec(),
-                    old(self).owners.vals_spec(),
-                    old(self).groups.vals_spec(),
-                    old(self).holds.vals_spec(),
-                    old(self).copies.vals_spec(),
-                    old(self).imported_sources.vals_spec(),
-                    old(self).ghost_held@,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
-                    b,
-                ));
-            };
-            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
-            by {
-                assert(block_roles_ok_fields(
-                    old(self).cache.vals_spec(),
-                    old(self).owners.vals_spec(),
-                    old(self).groups.vals_spec(),
-                    old(self).holds.vals_spec(),
-                    old(self).copies.vals_spec(),
-                    old(self).imported_sources.vals_spec(),
-                    old(self).ghost_held@,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
-                    b,
-                ));
-            };
-        }
-        let mut extra = n;
-        while extra < blocks.len()
-            invariant
-                self.inv(),
-                self.ghost_commit@ == old(self).ghost_commit@,
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.copies == old(self).copies,
-                n <= extra <= blocks@.len(),
-                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
-                forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
-                forall|b: BlockId| copy_list_refs(copies@, b) == bid_seq_count(blocks@.subrange(0, n as int), b),
-                forall|b: BlockId| copy_list_priv_write_refs(copies@, b) == bid_seq_count(blocks@.subrange(0, n as int), b),
-                forall|b: BlockId| #[trigger] held_at(after_obt, b)
-                    == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
-                forall|b: BlockId| #[trigger] held_at(after_obt_gp, b)
-                    == held_at(old(self).ghost_priv@, b) + bid_seq_count(blocks@, b),
-                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                    + bid_seq_count(blocks@.subrange(0, extra as int), b)
-                    == held_at(after_obt, b) + copy_list_refs(copies@, b),
-                forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
-                    + bid_seq_count(blocks@.subrange(0, extra as int), b)
-                    == held_at(after_obt_gp, b) + copy_list_priv_write_refs(copies@, b),
-            decreases blocks@.len() - extra,
-        {
-            proof {
-                let bx = blocks@[extra as int];
-                assert(blocks@ =~= blocks@.subrange(0, extra as int) + blocks@.subrange(extra as int, blocks@.len() as int));
-                lemma_seq_sum_concat(
-                    blocks@.subrange(0, extra as int),
-                    blocks@.subrange(extra as int, blocks@.len() as int),
-                    f_bid_count(bx),
-                );
-                lemma_bid_seq_count_suffix_step(blocks@, extra as int);
-                assert(held_at(self.ghost_held@, bx) >= 1);
-                assert(held_at(self.ghost_priv@, bx) >= 1);
-                let pre_gp = self.ghost_priv@;
-                self.ghost_priv = Ghost(held_dec(pre_gp, bx, 1));
-                lemma_roles_ok_drop_ghost_priv(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    pre_gp,
-                    self.ghost_commit@,
-                    bx,
-                );
-                assert(copy_list_priv_write_refs(copies@, bx) == copy_list_refs(copies@, bx));
-                assert(held_at(self.ghost_priv@, bx) < held_at(self.ghost_held@, bx));
-                assert(held_at(self.ghost_commit@, bx) < held_at(self.ghost_held@, bx));
-            }
-            self.reclaim(blocks[extra]);
-            proof {
-                assert(blocks@.subrange(0, extra + 1).drop_last() =~= blocks@.subrange(0, extra as int));
-                assert(blocks@.subrange(0, extra + 1).last() == blocks@[extra as int]);
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                    + bid_seq_count(blocks@.subrange(0, extra + 1), b)
-                    == held_at(after_obt, b) + copy_list_refs(copies@, b)
-                    && held_at(self.ghost_priv@, b)
-                        + bid_seq_count(blocks@.subrange(0, extra + 1), b)
-                        == held_at(after_obt_gp, b) + copy_list_priv_write_refs(copies@, b)
-                by {
-                    lemma_seq_sum_push(blocks@.subrange(0, extra as int), blocks@[extra as int], f_bid_count(b));
-                };
-            }
-            extra = extra + 1;
         }
         proof {
             assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);

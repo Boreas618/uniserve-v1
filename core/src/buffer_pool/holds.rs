@@ -1,5 +1,5 @@
-//! What the KV program's moves hold: a move of host copies into Mooncake Store
-//! (`crate::programs`) holds the copies it reads while its connector tasks run. A hold is a
+//! Host-copy holds for off-pool moves (e.g. remote-store connectors): a hold keeps the host
+//! copies it reads while its connector tasks run. A hold is a
 //! reference to the block like a pin: eviction skips the block, and no reclaim returns its runs
 //! while the hold stands. The holds of one holder end together, with its release.
 
@@ -9,7 +9,7 @@ use vstd::prelude::*;
 use crate::collections::{lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push};
 use crate::key::Key;
 
-use super::{BlockId, BufferPool, Memories};
+use super::{BlockId, BufferPool};
 #[cfg(verus_keep_ghost)]
 use super::{
     bid_seq_count, block_roles_ok_fields, f_bid_count, f_entry_host_refs, f_entry_refs, held_at,
@@ -97,40 +97,6 @@ impl BufferPool {
             i = i + 1;
         }
         held
-    }
-
-    /// The host parts that hold the host copy of `key`, by host and part index: none for a key
-    /// without one, and for a copy of groups that state no host parts.
-    pub fn held_on(&self, key: &Key) -> Vec<(&str, u32)>
-        requires
-            self.inv(),
-    {
-        let mut out: Vec<(&str, u32)> = Vec::new();
-        let block_id = match self.cache_get(key) {
-            Some(entry) => match entry.host {
-                Some((id, _, _)) => id,
-                None => return out,
-            },
-            None => return out,
-        };
-        let valid = match self.block_valid(block_id).memories() {
-            Some(m) => m,
-            None => Memories::NONE,
-        };
-        let parts = valid.to_vec();
-        let mut i: usize = 0;
-        while i < parts.len()
-            invariant
-                self.inv(),
-                0 <= i <= parts@.len(),
-            decreases parts@.len() - i,
-        {
-            if let Some(found) = self.host_part(parts[i]) {
-                out.push(found);
-            }
-            i = i + 1;
-        }
-        out
     }
 
     /// Ends every hold of `holder`; a block whose last holder this was is

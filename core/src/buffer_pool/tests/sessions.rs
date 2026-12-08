@@ -6246,3 +6246,106 @@ fn dual_arena_same_layout_owners_partitions_published_ro_from_private_rw() {
 
     assert!(pool.check().is_ok());
 }
+
+/// Regression for `S9-008`: `Snapshot` persists deferred dual-arena `unpublished` publish retry
+/// entries across `snapshot()` -> `resume()` so growing `kv_ro` after restart retries the parked
+/// publish instead of stranding blocks in `kv_rw`, and guarantees deterministic canonical order.
+#[test]
+fn snapshot_persists_unpublished_retries_and_canonical_order() {
+    let (mut pool, _rw_num, ro_num) = dual_arena_pool(2, 0, 2, false);
+    let q = (SERVING, 0);
+
+    pool.take(
+        q,
+        RequestId(10),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q,
+        RequestId(11),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
+        },
+    );
+    let Some(Output::Allocate(a)) = pool.next_asked() else {
+        panic!("grow asks allocate");
+    };
+    crate::machine::Machine::take(&mut pool, a.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+
+    pool.take(
+        q,
+        RequestId(12),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(77),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(12), Completion::Committed))
+    );
+    let pub_ask = next_allocate(&mut pool).expect("initial publish allocate in kv_ro");
+    crate::machine::Machine::take(&mut pool, pub_ask.answer(vec![None]));
+    while pool.next_asked().is_some() {}
+
+    let snap1 = pool.snapshot().expect("snapshot with parked unpublished");
+    let snap2 = pool.snapshot().expect("second snapshot");
+    assert_eq!(
+        snap1.unpublished.len(),
+        1,
+        "unpublished retry must be persisted"
+    );
+    assert_eq!(snap1.unpublished, snap2.unpublished);
+    assert_eq!(snap1.sessions, snap2.sessions);
+    assert_eq!(snap1.mapped, snap2.mapped);
+
+    let (mut resumed, outstanding) = BufferPool::resume(snap1).expect("resume");
+    assert!(outstanding.is_empty());
+    assert!(resumed.check().is_ok());
+
+    resumed.take(
+        q,
+        RequestId(13),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: PAGE,
+        },
+    );
+    assert_eq!(
+        resumed.next_completion(),
+        Some((q, RequestId(13), Completion::Resized { bytes: PAGE }))
+    );
+    let retry_alloc = next_allocate(&mut resumed)
+        .expect("growing kv_ro after resume must retry persisted unpublished block");
+    assert_eq!(retry_alloc.demands()[0].arena, u32::from(ro_num));
+}
+
+/// Regression for `S9-011`: verified `composed()` merges chained moves, cancels round-trips,
+/// and reports every vacated transit page without duplicates.
+#[test]
+fn verified_composed_merges_chains_and_cancels_cycles() {
+    let p = |offset: u64| Page {
+        arena: 0,
+        offset,
+        bytes: 1024,
+    };
+    let (copies, vacated) = crate::buffer_pool::pages::composed(vec![
+        (p(0), Location::Page(p(1024))),
+        (p(1024), Location::Page(p(2048))),
+        (p(4096), Location::Page(p(8192))),
+        (p(8192), Location::Page(p(4096))),
+    ]);
+    assert_eq!(copies, vec![(p(0), Location::Page(p(2048)))]);
+    assert_eq!(vacated, vec![p(1024), p(8192)]);
+}

@@ -76,10 +76,7 @@ use pages::{PageTable, Placing, UnpublishedItem, UnpublishedKey};
 use region::{Region, Run};
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
-use util::{
-    Queue, bytes32_eq, clone_stamps, clone_vec_usize, sat_add_u32, sat_add_u64, sat_sub_u32,
-    take_quota_from_high,
-};
+use util::{bytes32_eq, sat_add_u32, sat_add_u64, sat_sub_u32, take_quota_from_high};
 
 verus! {
 
@@ -2102,7 +2099,7 @@ proof fn lemma_groups_weight_update(
 }
 
 // ============================================================================
-// Exact 7-table principal reference counting (`principal_refs`) and `ghost_held`
+// Exact 8-table principal reference counting (`principal_refs`) and `ghost_held`
 // ============================================================================
 
 /// Weight function counting occurrences of `bid` in a `Seq<BlockId>`.
@@ -3803,6 +3800,355 @@ pub(crate) open spec fn imported_by_block_wf(
 #[verifier::opaque]
 pub(crate) open spec fn pending_maintenance_wf(q: FifoQueue<maintenance::Maintenance>) -> bool {
     q.wf()
+}
+
+/// Opaque well-formedness predicate for [`BufferPool::dirty_ledgers`] so unrelated `BufferPool`
+/// proofs pay zero SMT overhead for its map well-formedness (`S9-006`).
+#[verifier::opaque]
+pub(crate) open spec fn dirty_ledgers_wf(m: DenseMap<LedgerId, ()>) -> bool {
+    m.wf()
+}
+
+/// Whether some open group in `groups` pairs mutable region `rw` with immutable partner `ro`.
+pub(crate) open spec fn group_pairs_immutable(groups: Seq<Group>, rw: u8, ro: u8) -> bool {
+    exists|g: int, c: int|
+        0 <= g < groups.len()
+        && 0 <= c < (#[trigger] groups[g]).regions@.len()
+        && (#[trigger] groups[g].regions@[c])@.len() == 2
+        && groups[g].regions@[c]@[0] == rw
+        && groups[g].regions@[c]@[1] == ro
+        && ro != rw
+}
+
+/// Opaque invariant binding each region's O(1) cached `immutable_partner` to the open groups'
+/// `[rw, ro]` dual-arena declarations (`S9-005`).
+#[verifier::opaque]
+pub(crate) open spec fn immutable_partners_wf(regions: Seq<Region>, groups: Seq<Group>) -> bool {
+    forall|r: int| 0 <= r < regions.len() ==> match (#[trigger] regions[r]).immutable_partner {
+        Some(ro) => group_pairs_immutable(groups, r as u8, ro),
+        None => forall|ro: u8| !(#[trigger] group_pairs_immutable(groups, r as u8, ro)),
+    }
+}
+
+/// Frame lemma: [`immutable_partners_wf`] is preserved when every region keeps its
+/// `immutable_partner` and every group keeps its `regions` layout.
+pub(crate) proof fn lemma_immutable_partners_wf_frame(
+    pre_r: Seq<Region>,
+    post_r: Seq<Region>,
+    pre_g: Seq<Group>,
+    post_g: Seq<Group>,
+)
+    requires
+        immutable_partners_wf(pre_r, pre_g),
+        post_r.len() == pre_r.len(),
+        forall|i: int| 0 <= i < pre_r.len() ==> (#[trigger] post_r[i]).immutable_partner == pre_r[i].immutable_partner,
+        post_g.len() == pre_g.len(),
+        forall|i: int| 0 <= i < pre_g.len() ==> (#[trigger] post_g[i]).regions@ == pre_g[i].regions@,
+    ensures
+        immutable_partners_wf(post_r, post_g),
+{
+    reveal(immutable_partners_wf);
+    assert forall|r: int| 0 <= r < post_r.len() implies match (#[trigger] post_r[r]).immutable_partner {
+        Some(ro) => group_pairs_immutable(post_g, r as u8, ro),
+        None => forall|ro: u8| !(#[trigger] group_pairs_immutable(post_g, r as u8, ro)),
+    } by {
+        assert(post_r[r].immutable_partner == pre_r[r].immutable_partner);
+        match pre_r[r].immutable_partner {
+            Some(ro) => {
+                let (g, c) = choose|g: int, c: int|
+                    0 <= g < pre_g.len()
+                    && 0 <= c < pre_g[g].regions@.len()
+                    && pre_g[g].regions@[c]@.len() == 2
+                    && pre_g[g].regions@[c]@[0] == r as u8
+                    && pre_g[g].regions@[c]@[1] == ro
+                    && ro != r as u8;
+                assert(post_g[g].regions@ == pre_g[g].regions@);
+                assert(post_g[g].regions@[c]@ == pre_g[g].regions@[c]@);
+            }
+            None => {
+                assert forall|ro: u8| !(#[trigger] group_pairs_immutable(post_g, r as u8, ro)) by {
+                    if group_pairs_immutable(post_g, r as u8, ro) {
+                        let (g, c) = choose|g: int, c: int|
+                            0 <= g < post_g.len()
+                            && 0 <= c < post_g[g].regions@.len()
+                            && post_g[g].regions@[c]@.len() == 2
+                            && post_g[g].regions@[c]@[0] == r as u8
+                            && post_g[g].regions@[c]@[1] == ro
+                            && ro != r as u8;
+                        assert(pre_g[g].regions@ == post_g[g].regions@);
+                        assert(pre_g[g].regions@[c]@ == post_g[g].regions@[c]@);
+                        assert(group_pairs_immutable(pre_g, r as u8, ro));
+                    }
+                };
+            }
+        }
+    };
+}
+
+/// Updating only `Region::immutable_partner` preserves block well-formedness, region coverage,
+/// and memory index bounds.
+pub(crate) proof fn lemma_regions_partner_only_preserves(
+    pre: Seq<Region>,
+    post: Seq<Region>,
+    blocks: Seq<Option<Block>>,
+    groups: Seq<Group>,
+)
+    requires
+        post.len() == pre.len(),
+        forall|i: int| 0 <= i < pre.len() ==> {
+            let a = pre[i];
+            let b = #[trigger] post[i];
+            &&& b.free_set() == a.free_set()
+            &&& b.outside_set() == a.outside_set()
+            &&& b.span_spec() == a.span_spec()
+            &&& b.memory_spec() == a.memory_spec()
+        },
+    ensures
+        (forall|bid: int| 0 <= bid < blocks.len() ==> match #[trigger] blocks[bid] {
+            None => true,
+            Some(b) => b.wf(pre),
+        }) ==> (forall|bid: int| 0 <= bid < blocks.len() ==> match #[trigger] blocks[bid] {
+            None => true,
+            Some(b) => b.wf(post),
+        }),
+        regions_covered(pre, blocks) ==> regions_covered(post, blocks),
+        memories_indices_wf(groups, pre) ==> memories_indices_wf(groups, post),
+{
+    if forall|bid: int| 0 <= bid < blocks.len() ==> match #[trigger] blocks[bid] {
+        None => true,
+        Some(b) => b.wf(pre),
+    } {
+        assert forall|bid: int| 0 <= bid < blocks.len() implies match #[trigger] blocks[bid] {
+            None => true,
+            Some(b) => b.wf(post),
+        } by {
+            if let Some(b) = blocks[bid] {
+                assert forall|k: int| 0 <= k < b.runs@.len() implies {
+                    let run = #[trigger] b.runs@[k];
+                    &&& (run.region as int) < post.len()
+                    &&& run.wf(
+                        run.region,
+                        post[run.region as int].span_spec().0,
+                        post[run.region as int].span_spec().1,
+                    )
+                    &&& post[run.region as int].free_set().disjoint(run.unit_set())
+                    &&& post[run.region as int].outside_set().disjoint(run.unit_set())
+                } by {
+                    let run = b.runs@[k];
+                    assert(post[run.region as int].span_spec() == pre[run.region as int].span_spec());
+                    assert(post[run.region as int].free_set() == pre[run.region as int].free_set());
+                    assert(post[run.region as int].outside_set() == pre[run.region as int].outside_set());
+                };
+            }
+        };
+    }
+    if regions_covered(pre, blocks) {
+        assert forall|r: int, u: int|
+            0 <= r < post.len()
+                && (#[trigger] post[r].member_set().contains(u))
+                && !post[r].free_set().contains(u)
+            implies (
+                runs_hold_unit(Seq::empty(), r as u8, u)
+                || exists|bid: int|
+                    0 <= bid < blocks.len()
+                        && (#[trigger] blocks[bid]).is_some()
+                        && runs_hold_unit(blocks[bid].unwrap().runs@, r as u8, u)
+            )
+        by {
+            assert(post[r].span_set() =~= pre[r].span_set());
+            assert(post[r].member_set() =~= pre[r].member_set());
+            assert(pre[r].member_set().contains(u));
+            assert(!pre[r].free_set().contains(u));
+        };
+    }
+    if memories_indices_wf(groups, pre) {
+        assert forall|r: int| 0 <= r < post.len() implies match (#[trigger] post[r]).memory_spec() {
+            Some(m) => m < 64,
+            None => true,
+        } by {
+            assert(post[r].memory_spec() == pre[r].memory_spec());
+        };
+    }
+}
+
+/// Recomputes every region's cached O(1) `immutable_partner` from the open groups (`S9-005`).
+pub(crate) fn sync_immutable_partners(
+    regions: &mut Vec<Region>,
+    groups: &DenseMap<(ClientId, GroupId), Group>,
+)
+    requires
+        old(regions)@.len() <= 255,
+        forall|i: int| 0 <= i < old(regions)@.len() ==> (#[trigger] old(regions)@[i]).wf(i as u8),
+        groups.wf(),
+    ensures
+        final(regions)@.len() == old(regions)@.len(),
+        forall|i: int| 0 <= i < final(regions)@.len() ==> {
+            let pre = old(regions)@[i];
+            let post = #[trigger] final(regions)@[i];
+            &&& post.wf(i as u8)
+            &&& post.state() == pre.state()
+            &&& post.free_set() == pre.free_set()
+            &&& post.outside_set() == pre.outside_set()
+            &&& post.span_spec() == pre.span_spec()
+            &&& post.units_spec() == pre.units_spec()
+            &&& post.free_units_spec() == pre.free_units_spec()
+            &&& post.memory_spec() == pre.memory_spec()
+            &&& post.closed_spec() == pre.closed_spec()
+        },
+        immutable_partners_wf(final(regions)@, groups.vals_spec()),
+{
+    let mut r: usize = 0;
+    while r < regions.len()
+        invariant
+            regions@.len() == old(regions)@.len(),
+            regions@.len() <= 255,
+            0 <= r <= regions@.len(),
+            forall|i: int| 0 <= i < regions@.len() ==> {
+                let pre = old(regions)@[i];
+                let cur = #[trigger] regions@[i];
+                &&& cur.wf(i as u8)
+                &&& cur.state() == pre.state()
+                &&& cur.free_set() == pre.free_set()
+                &&& cur.outside_set() == pre.outside_set()
+                &&& cur.span_spec() == pre.span_spec()
+                &&& cur.units_spec() == pre.units_spec()
+                &&& cur.free_units_spec() == pre.free_units_spec()
+                &&& cur.memory_spec() == pre.memory_spec()
+                &&& cur.closed_spec() == pre.closed_spec()
+            },
+            forall|i: int| 0 <= i < r ==> (#[trigger] regions@[i]).immutable_partner is None,
+        decreases regions@.len() - r,
+    {
+        regions[r].set_immutable_partner(None);
+        r = r + 1;
+    }
+
+    let g_len = groups.len();
+    proof {
+        groups.lemma_wf_lens();
+    }
+    let mut g: usize = 0;
+    while g < g_len
+        invariant
+            regions@.len() == old(regions)@.len(),
+            regions@.len() <= 255,
+            groups.wf(),
+            g_len == groups.keys_spec().len(),
+            g_len == groups.vals_spec().len(),
+            0 <= g <= g_len,
+            forall|i: int| 0 <= i < regions@.len() ==> {
+                let pre = old(regions)@[i];
+                let cur = #[trigger] regions@[i];
+                &&& cur.wf(i as u8)
+                &&& cur.state() == pre.state()
+                &&& cur.free_set() == pre.free_set()
+                &&& cur.outside_set() == pre.outside_set()
+                &&& cur.span_spec() == pre.span_spec()
+                &&& cur.units_spec() == pre.units_spec()
+                &&& cur.free_units_spec() == pre.free_units_spec()
+                &&& cur.memory_spec() == pre.memory_spec()
+                &&& cur.closed_spec() == pre.closed_spec()
+            },
+            forall|ri: int| 0 <= ri < regions@.len() ==> match (#[trigger] regions@[ri]).immutable_partner {
+                Some(ro) => group_pairs_immutable(groups.vals_spec(), ri as u8, ro),
+                None => forall|gp: int, cp: int|
+                    0 <= gp < g
+                    && 0 <= cp < (#[trigger] groups.vals_spec()[gp]).regions@.len()
+                    ==> !(
+                        (#[trigger] groups.vals_spec()[gp].regions@[cp])@.len() == 2
+                        && groups.vals_spec()[gp].regions@[cp]@[0] == ri as u8
+                        && groups.vals_spec()[gp].regions@[cp]@[1] != ri as u8
+                    ),
+            },
+        decreases groups.vals_spec().len() - g,
+    {
+        let group = groups.val_at(g);
+        let mut c: usize = 0;
+        while c < group.regions.len()
+            invariant
+                regions@.len() == old(regions)@.len(),
+                regions@.len() <= 255,
+                groups.wf(),
+                0 <= g < groups.vals_spec().len(),
+                group == groups.vals_spec()[g as int],
+                0 <= c <= group.regions@.len(),
+                forall|i: int| 0 <= i < regions@.len() ==> {
+                    let pre = old(regions)@[i];
+                    let cur = #[trigger] regions@[i];
+                    &&& cur.wf(i as u8)
+                    &&& cur.state() == pre.state()
+                    &&& cur.free_set() == pre.free_set()
+                    &&& cur.outside_set() == pre.outside_set()
+                    &&& cur.span_spec() == pre.span_spec()
+                    &&& cur.units_spec() == pre.units_spec()
+                    &&& cur.free_units_spec() == pre.free_units_spec()
+                    &&& cur.memory_spec() == pre.memory_spec()
+                    &&& cur.closed_spec() == pre.closed_spec()
+                },
+                forall|ri: int| 0 <= ri < regions@.len() ==> match (#[trigger] regions@[ri]).immutable_partner {
+                    Some(ro) => group_pairs_immutable(groups.vals_spec(), ri as u8, ro),
+                    None => (
+                        forall|gp: int, cp: int|
+                            0 <= gp < g
+                            && 0 <= cp < (#[trigger] groups.vals_spec()[gp]).regions@.len()
+                            ==> !(
+                                (#[trigger] groups.vals_spec()[gp].regions@[cp])@.len() == 2
+                                && groups.vals_spec()[gp].regions@[cp]@[0] == ri as u8
+                                && groups.vals_spec()[gp].regions@[cp]@[1] != ri as u8
+                            )
+                    ) && (
+                        forall|cp: int|
+                            0 <= cp < c
+                            ==> !(
+                                (#[trigger] groups.vals_spec()[g as int].regions@[cp])@.len() == 2
+                                && groups.vals_spec()[g as int].regions@[cp]@[0] == ri as u8
+                                && groups.vals_spec()[g as int].regions@[cp]@[1] != ri as u8
+                            )
+                    ),
+                },
+            decreases group.regions@.len() - c,
+        {
+            let regs = &group.regions[c];
+            if regs.len() == 2 && regs[0] != regs[1] && (regs[0] as usize) < regions.len() {
+                let rw = regs[0] as usize;
+                let ro = regs[1];
+                if regions[rw].immutable_partner.is_none() {
+                    regions[rw].set_immutable_partner(Some(ro));
+                    proof {
+                        assert(groups.vals_spec()[g as int].regions@[c as int]@.len() == 2);
+                        assert(groups.vals_spec()[g as int].regions@[c as int]@[0] == rw as u8);
+                        assert(groups.vals_spec()[g as int].regions@[c as int]@[1] == ro);
+                        assert(group_pairs_immutable(groups.vals_spec(), rw as u8, ro));
+                    }
+                }
+            }
+            c = c + 1;
+        }
+        g = g + 1;
+    }
+    proof {
+        reveal(immutable_partners_wf);
+        assert forall|ri: int| 0 <= ri < regions@.len() implies match (#[trigger] regions@[ri]).immutable_partner {
+            Some(ro) => group_pairs_immutable(groups.vals_spec(), ri as u8, ro),
+            None => forall|ro: u8| !(#[trigger] group_pairs_immutable(groups.vals_spec(), ri as u8, ro)),
+        } by {
+            if regions@[ri].immutable_partner is None {
+                assert forall|ro: u8| !(#[trigger] group_pairs_immutable(groups.vals_spec(), ri as u8, ro)) by {
+                    if group_pairs_immutable(groups.vals_spec(), ri as u8, ro) {
+                        assert(g == g_len && g_len == groups.vals_spec().len());
+                        let (gp, cp) = choose|gp: int, cp: int|
+                            0 <= gp < groups.vals_spec().len()
+                            && 0 <= cp < groups.vals_spec()[gp].regions@.len()
+                            && groups.vals_spec()[gp].regions@[cp]@.len() == 2
+                            && groups.vals_spec()[gp].regions@[cp]@[0] == ri as u8
+                            && groups.vals_spec()[gp].regions@[cp]@[1] == ro
+                            && ro != ri as u8;
+                        assert(0 <= gp < g);
+                    }
+                };
+            }
+        };
+    }
 }
 
 /// [`imported_sources_wf`] carries over an owner-map change when any newly added pin `(o, b)` is
@@ -5661,7 +6007,7 @@ pub(crate) proof fn lemma_blocks_meta_preserves_roles_inv(
     };
 }
 
-/// Clearing a block slot `id` whose 7-table `principal_refs` is 0 preserves all block-dependent
+/// Clearing a block slot `id` whose 8-table `principal_refs` is 0 preserves all block-dependent
 /// role invariants.
 pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
     old_blocks: Seq<Option<Block>>,
@@ -6214,10 +6560,10 @@ pub struct BufferPool {
     /// The host's monotonic clock as last told, in nanoseconds.
     pub(crate) now: u64,
     /// The completions produced and not yet written to their queue pairs.
-    pub(crate) completions: Queue<(QueueId, RequestId, Completion)>,
+    pub(crate) completions: FifoQueue<(QueueId, RequestId, Completion)>,
     /// The tasks to start and the tasks to stop.
-    pub(crate) started: Queue<(QueueId, RequestId)>,
-    pub(crate) stopped: Queue<(QueueId, RequestId)>,
+    pub(crate) started: FifoQueue<(QueueId, RequestId)>,
+    pub(crate) stopped: FifoQueue<(QueueId, RequestId)>,
     /// The host copies each move of the KV program holds while it reads them.
     pub(crate) holds: DenseMap<u64, Vec<BlockId>>,
     /// The lent owners, each with the end of its lease and the number, in its session, of the
@@ -6242,6 +6588,8 @@ pub struct BufferPool {
     pub(crate) spans: FifoQueue<SpanEvent>,
     /// Per ledger identity `(owner_queue, tag)`, the ledger of its arenas and allocator questions.
     pub(crate) ledgers: DenseMap<LedgerId, Arenas>,
+    /// Ledgers that recorded a retirement since the last [`Self::return_due`] flush (`S9-006`).
+    pub(crate) dirty_ledgers: DenseMap<LedgerId, ()>,
     /// The page sets asked of a ledger and not yet placed or short, by number.
     pub(crate) placing: DenseMap<u64, Placing>,
     /// The paged block that holds each place `(arena, offset)` placed for it.
@@ -6376,6 +6724,8 @@ impl BufferPool {
         &&& self.responses_out.wf()
         &&& self.ledgers.wf()
         &&& forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) ==> self.ledgers.map_view()[q].wf()
+        &&& dirty_ledgers_wf(self.dirty_ledgers)
+        &&& immutable_partners_wf(self.regions@, self.groups.vals_spec())
         &&& self.placing.wf()
         &&& self.places.wf()
         &&& self.mapped.wf()
@@ -6475,7 +6825,7 @@ impl BufferPool {
     }
 
     /// Core verified inductive invariant of [`BufferPool`]: structural well-formedness, exact
-    /// 7-table refcount balance, full region unit coverage (`free ∪ held == member`), and P1/P2
+    /// 8-table refcount balance, full region unit coverage (`free ∪ held == member`), and P1/P2
     /// role isolation and integrity.
     pub open(crate) spec fn inv(&self) -> bool {
         &&& self.struct_inv()
@@ -6578,9 +6928,9 @@ impl BufferPool {
             numbers: DenseMap::new(),
             limits,
             now: 0,
-            completions: Queue::new(),
-            started: Queue::new(),
-            stopped: Queue::new(),
+            completions: FifoQueue::new(),
+            started: FifoQueue::new(),
+            stopped: FifoQueue::new(),
             holds: DenseMap::new(),
             lends: DenseMap::new(),
             imports: DenseMap::new(),
@@ -6592,6 +6942,7 @@ impl BufferPool {
             responses_out: FifoQueue::new(),
             traces: DenseMap::new(),
             ledgers: DenseMap::new(),
+            dirty_ledgers: DenseMap::new(),
             placing: DenseMap::new(),
             places: DenseMap::new(),
             next_set: 0,
@@ -6613,6 +6964,8 @@ impl BufferPool {
             reveal(imported_sources_wf);
             reveal(imported_by_block_wf);
             reveal(pending_maintenance_wf);
+            reveal(dirty_ledgers_wf);
+            reveal(immutable_partners_wf);
             res.lemma_new_refines_spec_safety();
         }
         res
@@ -6629,7 +6982,6 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).spec_view() == old(self).spec_view(),
-            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.limits = (transfer_ns, put_ns);
     }
@@ -6664,7 +7016,6 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).spec_view() == old(self).spec_view(),
-            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.completions.pop_front()
     }
@@ -6679,7 +7030,6 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).spec_view() == old(self).spec_view(),
-            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.started.pop_front()
     }
@@ -6694,7 +7044,6 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).spec_view() == old(self).spec_view(),
-            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.stopped.pop_front()
     }
@@ -6717,7 +7066,6 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).spec_view() == old(self).spec_view(),
-            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.spans.pop_front()
     }
@@ -6733,7 +7081,6 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).spec_view() == old(self).spec_view(),
-            spec::spec_next(old(self).spec_view(), final(self).spec_view()),
     {
         self.asked.pop_front()
     }
@@ -8370,11 +8717,13 @@ impl BufferPool {
             None => {
                 proof {
                     lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
+                    lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
                 }
                 return None;
             }
         };
         proof {
+            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
             // Prove every existing block remains well-formed and disjoint from `run`.
             assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
                 match #[trigger] self.blocks@[bid] {
@@ -8492,12 +8841,14 @@ impl BufferPool {
             None => {
                 proof {
                     lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
+                    lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
                 }
                 return None;
             }
         };
         let slot_unit = run.first();
         proof {
+            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
             assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
                 match #[trigger] self.blocks@[bid] {
                     None => true,
@@ -8606,6 +8957,7 @@ impl BufferPool {
             None => {
                 proof {
                     lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
+                    lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
                 }
                 return false;
             }
@@ -8617,6 +8969,7 @@ impl BufferPool {
         }
         self.blocks.set(id, slot);
         proof {
+            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
             assert(run.unit_set().subset_of(old_regions[r_idx as int].free_set()));
             assert(regions_covered(self.regions@, self.blocks@)) by {
                 assert forall|r: int, u: int|
@@ -9036,8 +9389,7 @@ impl BufferPool {
             assert(pre_blocks[id as int].is_some() && pre_blocks[id as int].unwrap().refs == 1);
             assert(self.principal_refs(id) == 0 && held_at(pre_gh, id) == 1);
         }
-        let mut taken: Option<Block> = None;
-        self.blocks.set_and_swap(id, &mut taken);
+        let taken = crate::collections::vec_replace(&mut self.blocks, id, None);
         self.free_blocks.push(id);
         proof {
             self.ghost_held = Ghost(held_dec(pre_gh, id, 1));
@@ -9208,6 +9560,7 @@ impl BufferPool {
                 self.regions[r_idx].give(run);
             }
             proof {
+                lemma_immutable_partners_wf_frame(prev_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
                 assert(self.regions@[r_idx as int].free_set()
                     =~= prev_regions[r_idx as int].free_set().union(run.unit_set()));
                 assert(self.regions@[r_idx as int].outside_set()
@@ -9647,6 +10000,7 @@ impl BufferPool {
         let grown = self.regions[r_idx].grow_from_quota(count, &mut ranges);
         self.quota.set_and_swap(space, &mut ranges);
         proof {
+            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
             assert(self.regions@[r_idx as int].free_set().union(self.regions@[r_idx as int].outside_set())
                 =~= old_regions[r_idx as int].free_set().union(old_regions[r_idx as int].outside_set()));
             lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
@@ -9757,6 +10111,7 @@ impl BufferPool {
         let ghost old_regions = self.regions@;
         let grown = self.regions[r_idx].grow_from_quota(borrowed, &mut temp_quota);
         proof {
+            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
             assert(self.regions@[r_idx as int].free_set().union(self.regions@[r_idx as int].outside_set())
                 =~= old_regions[r_idx as int].free_set().union(old_regions[r_idx as int].outside_set()));
             lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
@@ -10017,6 +10372,7 @@ impl BufferPool {
         let ghost old_regions = self.regions@;
         let left = self.regions[r_idx].shrink_from(end);
         proof {
+            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
             assert(self.regions@[r_idx as int].free_set().union(self.regions@[r_idx as int].outside_set())
                 =~= old_regions[r_idx as int].free_set().union(old_regions[r_idx as int].outside_set()));
             lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
@@ -10108,6 +10464,7 @@ impl BufferPool {
         let ghost old_regions = self.regions@;
         let left = self.regions[r_idx].close();
         proof {
+            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
             assert(self.regions@[r_idx as int].free_set().union(self.regions@[r_idx as int].outside_set())
                 =~= old_regions[r_idx as int].free_set().union(old_regions[r_idx as int].outside_set()));
             lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
@@ -10174,6 +10531,7 @@ impl BufferPool {
         self.regions[idx].reopen();
         proof {
             lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, idx as int);
+            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
         }
     }
 
@@ -10231,6 +10589,7 @@ impl BufferPool {
             let ghost prev_regions = self.regions@;
             self.regions[i].recount();
             proof {
+                lemma_immutable_partners_wf_frame(prev_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
                 assert(regions_state(self.regions@) =~= regions_state(old(self).regions@));
                 if regions_covered(prev_regions, self.blocks@) {
                     lemma_regions_covered_same_nonfree(prev_regions, self.regions@, self.blocks@, i as int);
@@ -12149,8 +12508,16 @@ impl BufferPool {
         let ghost pre_gc = self.ghost_commit@;
         let ghost new_g = found;
         let prev = self.groups.insert((client, group), found);
+        let ghost pre_sync_regions = self.regions@;
+        sync_immutable_partners(&mut self.regions, &self.groups);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
+            lemma_regions_partner_only_preserves(
+                pre_sync_regions,
+                self.regions@,
+                self.blocks@,
+                pre_groups,
+            );
         }
         match prev {
             None => {
@@ -12420,7 +12787,7 @@ impl BufferPool {
             final(self).ghost_priv@ == old(self).ghost_priv@,
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
+            final(self).regions@.len() == old(self).regions@.len(),
             final(self).sessions == old(self).sessions,
             final(self).trial == old(self).trial,
             final(self).owners == old(self).owners,
@@ -12432,9 +12799,19 @@ impl BufferPool {
         let ghost pre_gh = self.ghost_held@;
         let ghost pre_gc = self.ghost_commit@;
         let res = self.groups.remove(&(client, group));
+        let ghost pre_sync_regions = self.regions@;
+        if res.is_some() {
+            sync_immutable_partners(&mut self.regions, &self.groups);
+        }
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
             if res.is_some() {
+                lemma_regions_partner_only_preserves(
+                    pre_sync_regions,
+                    self.regions@,
+                    self.blocks@,
+                    pre_groups,
+                );
                 let g = res.unwrap();
                 let idx = choose|idx: int|
                     0 <= idx < pre_groups.len()
@@ -12591,6 +12968,7 @@ impl BufferPool {
             invariant
                 grp.deferred@ == pre_groups[gidx as int].deferred@,
                 grp.memory == pre_groups[gidx as int].memory,
+                grp.regions@ == pre_groups[gidx as int].regions@,
             decreases (class + 1) - grp.parts@.len(),
         {
             grp.parts.push(Memories::NONE);
@@ -12599,6 +12977,8 @@ impl BufferPool {
         let ghost new_grp = grp;
         self.groups.swap_val(gidx, &mut grp);
         proof {
+            assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+            lemma_immutable_partners_wf_frame(self.regions@, self.regions@, pre_groups, self.groups.vals_spec());
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.blocks@,
                 self.ghost_held@,
@@ -13034,7 +13414,7 @@ impl BufferPool {
             final(self).responses_out.view() == old(self).responses_out.view(),
     {
         let ghost all = self.completions.view();
-        let mut kept: Queue<(QueueId, RequestId, Completion)> = Queue::new();
+        let mut kept: FifoQueue<(QueueId, RequestId, Completion)> = FifoQueue::new();
         while !self.completions.is_empty()
             invariant
                 self.completions.wf(),
@@ -15799,20 +16179,8 @@ impl BufferPool {
         }
     }
 
-    /// The owner a request names, which is its session's (R1).
-    #[allow(dead_code)]
-    pub(crate) fn owner(&self, client: ClientId, owner: OwnerId) -> Result<&Owner, Cause>
-        requires
-            self.owners.wf(),
-    {
-        match self.owners_find(client, owner) {
-            Some(idx) => Ok(self.owners.val_at(idx)),
-            None => Err(Cause::Owner),
-        }
-    }
-
-    /// As [`Self::owner`], for a request that a lent or importing owner refuses; returns the
-    /// owner's index in `self.owners`.
+    /// Looks up the owner named by a request (scoped to its session, R1), refusing lent or
+    /// importing owners; returns the owner's index in `self.owners`.
     pub(crate) fn settled(&self, client: ClientId, owner: OwnerId) -> (res: Result<usize, Cause>)
         requires
             self.owners.wf(),
@@ -16758,7 +17126,7 @@ impl BufferPool {
                     proof {
                         assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
                     }
-                    let cloned = clone_vec_usize(&blocks);
+                    let cloned = crate::collections::copy_vec(&blocks);
                     let mut at: usize = 0;
                     let def_len = self.groups.val_at(gidx).deferred.len();
                     while at < def_len && self.groups.val_at(gidx).deferred[at].0 <= stamp
@@ -16789,6 +17157,8 @@ impl BufferPool {
                     let ghost new_grp = grp;
                     self.groups.swap_val(gidx, &mut grp);
                     proof {
+                        assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                        lemma_immutable_partners_wf_frame(self.regions@, self.regions@, pre_groups, self.groups.vals_spec());
                         self.ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| bid_seq_count(blocks@, b)));
                         assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                             self.blocks@,
@@ -17374,10 +17744,8 @@ impl BufferPool {
         true
     }
 
-    /// Takes `count` blocks of `size` units from a region, evicting `keys`
-    /// first: what [`Self::room`] found to make them fit.
-    /// Up to `count` new blocks of `size` units each of `region`, as long as its free runs hold
-    /// them: a region's blocks take its free units and evict nothing.
+    /// Allocates up to `count` new blocks of `size` units each from `region`, as long as its free
+    /// runs hold them: a region's blocks take its free units and evict nothing.
     pub(crate) fn obtain(
         &mut self,
         region: u8,
@@ -19202,6 +19570,7 @@ impl BufferPool {
                             self.ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| deferred_refs(orig_work, b)));
                             self.ghost_commit = Ghost(held_map_sub(pre_gc, |b: BlockId| deferred_commit_refs(orig_work, b)));
                             assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                            lemma_immutable_partners_wf_frame(self.regions@, self.regions@, pre_groups, self.groups.vals_spec());
                             assert(new_grp.deferred@ =~= pre_def.insert(at as int, (stamp, ins_work)));
                             lemma_deferred_list_weight_insert(pre_def, at as int, (stamp, ins_work));
                             assert(deferred_list_weight(new_grp.deferred@)
@@ -19459,6 +19828,7 @@ impl BufferPool {
             proof {
                 self.ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| deferred_refs(ins_work, b)));
                 assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                lemma_immutable_partners_wf_frame(self.regions@, self.regions@, pre_groups, self.groups.vals_spec());
                 assert(new_grp.deferred@ =~= pre_def.insert(0, (0u64, ins_work)));
                 lemma_deferred_list_weight_insert(pre_def, 0, (0u64, ins_work));
                 lemma_groups_weight_update(pre_groups, gidx as int, new_grp);
@@ -19594,6 +19964,8 @@ impl BufferPool {
                 let ghost new_grp = grp;
                 self.groups.swap_val(gidx, &mut grp);
                 proof {
+                    assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                    lemma_immutable_partners_wf_frame(self.regions@, self.regions@, pre_groups, self.groups.vals_spec());
                     assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                         self.blocks@,
                         self.ghost_held@,
@@ -19777,29 +20149,30 @@ impl BufferPool {
                     ));
                 };
             }
-            let mut due: Vec<(ClientId, Deferred)> = Vec::new();
+            let mut due: FifoQueue<(ClientId, Deferred)> = FifoQueue::new();
             let mut gi: usize = 0;
             while gi < self.groups.len()
                 invariant
                     self.inv(),
+                    due.wf(),
                     keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     self.groups.keys_spec().len() == n_groups,
                     0 <= gi <= n_groups,
-                    groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) == start_weight,
+                    groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due.view()) == start_weight,
                     held_eq(self.ghost_priv@, orig_gp),
                     forall|b: BlockId| #[trigger] held_at(orig_gp, b) <= held_at(orig_gh, b),
                     forall|b: BlockId| #[trigger] held_at(orig_gc, b) <= held_at(orig_gh, b),
                     forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                        == held_at(orig_gh, b) + seq_sum(due@, f_due_pair_refs(b)),
+                        == held_at(orig_gh, b) + seq_sum(due.view(), f_due_pair_refs(b)),
                     forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b)
-                        == held_at(orig_gc, b) + seq_sum(due@, f_due_pair_commit_refs(b)),
-                    forall|k: int| 0 <= k < due@.len() ==> deferred_item_wf(
+                        == held_at(orig_gc, b) + seq_sum(due.view(), f_due_pair_commit_refs(b)),
+                    forall|k: int| 0 <= k < due.view().len() ==> deferred_item_wf(
                         self.owners.vals_spec(),
                         self.owners.map_view(),
                         self.blocks@,
-                        (#[trigger] due@[k]).1,
+                        (#[trigger] due.view()[k]).1,
                     ),
                 decreases n_groups - gi,
             {
@@ -19809,31 +20182,32 @@ impl BufferPool {
                     && self.groups.val_at(gi).deferred[0].0 <= completed
                     invariant
                         self.inv(),
+                        due.wf(),
                         keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
                         self.groups.keys_spec().len() == n_groups,
                         self.groups.vals_spec().len() == n_groups,
                         gi < n_groups,
-                        groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) == start_weight,
+                        groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due.view()) == start_weight,
                         held_eq(self.ghost_priv@, orig_gp),
                         forall|b: BlockId| #[trigger] held_at(orig_gp, b) <= held_at(orig_gh, b),
                         forall|b: BlockId| #[trigger] held_at(orig_gc, b) <= held_at(orig_gh, b),
                         forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                            == held_at(orig_gh, b) + seq_sum(due@, f_due_pair_refs(b)),
+                            == held_at(orig_gh, b) + seq_sum(due.view(), f_due_pair_refs(b)),
                         forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b)
-                            == held_at(orig_gc, b) + seq_sum(due@, f_due_pair_commit_refs(b)),
-                        forall|k: int| 0 <= k < due@.len() ==> deferred_item_wf(
+                            == held_at(orig_gc, b) + seq_sum(due.view(), f_due_pair_commit_refs(b)),
+                        forall|k: int| 0 <= k < due.view().len() ==> deferred_item_wf(
                             self.owners.vals_spec(),
                             self.owners.map_view(),
                             self.blocks@,
-                            (#[trigger] due@[k]).1,
+                            (#[trigger] due.view()[k]).1,
                         ),
                     decreases self.groups.vals_spec()[gi as int].deferred@.len(),
                 {
                     let ghost pre_groups = self.groups.vals_spec();
                     let ghost pre_def = self.groups.vals_spec()[gi as int].deferred@;
-                    let ghost pre_due = due@;
+                    let ghost pre_due = due.view();
                     let ghost pre_gh = self.ghost_held@;
                     let ghost pre_gc = self.ghost_commit@;
                     let mut grp = Group::new(0, 0, Vec::new());
@@ -19842,16 +20216,17 @@ impl BufferPool {
                     let ghost new_grp = grp;
                     self.groups.swap_val(gi, &mut grp);
                     let ghost pop_w = popped.1;
-                    due.push((client, popped.1));
+                    due.push_back((client, popped.1));
                     proof {
                         self.ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| deferred_refs(pop_w, b)));
                         self.ghost_commit = Ghost(held_map_add(pre_gc, |b: BlockId| deferred_commit_refs(pop_w, b)));
                         assert(self.groups.vals_spec() =~= pre_groups.update(gi as int, new_grp));
+                        lemma_immutable_partners_wf_frame(self.regions@, self.regions@, pre_groups, self.groups.vals_spec());
                         assert(new_grp.deferred@ =~= pre_def.remove(0));
                         lemma_deferred_list_weight_remove(pre_def, 0);
                         lemma_groups_weight_update(pre_groups, gi as int, new_grp);
-                        assert(due@.drop_last() =~= pre_due);
-                        assert(due@.last().1 == pop_w);
+                        assert(due.view().drop_last() =~= pre_due);
+                        assert(due.view().last().1 == pop_w);
                         assert(deferred_item_wf(
                             self.owners.vals_spec(),
                             self.owners.map_view(),
@@ -19962,12 +20337,12 @@ impl BufferPool {
                             };
                         };
                         assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                            == held_at(orig_gh, b) + seq_sum(due@, f_due_pair_refs(b))
+                            == held_at(orig_gh, b) + seq_sum(due.view(), f_due_pair_refs(b))
                         by {
                             lemma_seq_sum_push(pre_due, (client, pop_w), f_due_pair_refs(b));
                         };
                         assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b)
-                            == held_at(orig_gc, b) + seq_sum(due@, f_due_pair_commit_refs(b))
+                            == held_at(orig_gc, b) + seq_sum(due.view(), f_due_pair_commit_refs(b))
                         by {
                             lemma_seq_sum_push(pre_due, (client, pop_w), f_due_pair_commit_refs(b));
                         };
@@ -19980,118 +20355,121 @@ impl BufferPool {
             while due.len() > 0
                 invariant
                     self.inv(),
+                    due.wf(),
                     keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
-                    groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) <= start_weight,
-                    progress ==> groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due@) < start_weight,
+                    groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due.view()) <= start_weight,
+                    progress ==> groups_deferred_weight(self.groups.vals_spec()) + due_list_weight(due.view()) < start_weight,
                     held_eq(self.ghost_priv@, orig_gp),
                     forall|b: BlockId| #[trigger] held_at(orig_gp, b) <= held_at(orig_gh, b),
                     forall|b: BlockId| #[trigger] held_at(orig_gc, b) <= held_at(orig_gh, b),
                     forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                        == held_at(orig_gh, b) + seq_sum(due@, f_due_pair_refs(b)),
+                        == held_at(orig_gh, b) + seq_sum(due.view(), f_due_pair_refs(b)),
                     forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b)
-                        == held_at(orig_gc, b) + seq_sum(due@, f_due_pair_commit_refs(b)),
-                    forall|k: int| 0 <= k < due@.len() ==> deferred_item_wf(
+                        == held_at(orig_gc, b) + seq_sum(due.view(), f_due_pair_commit_refs(b)),
+                    forall|k: int| 0 <= k < due.view().len() ==> deferred_item_wf(
                         self.owners.vals_spec(),
                         self.owners.map_view(),
                         self.blocks@,
-                        (#[trigger] due@[k]).1,
+                        (#[trigger] due.view()[k]).1,
                     ),
-                decreases due@.len(),
+                decreases due.view().len(),
             {
-                let ghost pre_due = due@;
+                let ghost pre_due = due.view();
                 let ghost pre_w = groups_deferred_weight(self.groups.vals_spec());
-                let (client, work) = due.remove(0);
-                proof {
-                    lemma_due_list_weight_remove_zero(pre_due);
-                    assert(pre_due[0].1 == work);
-                    assert(deferred_item_wf(
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.blocks@,
-                        work,
-                    ));
-                    assert forall|k: int| 0 <= k < due@.len() implies deferred_item_wf(
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.blocks@,
-                        (#[trigger] due@[k]).1,
-                    ) by {
-                        assert(due@[k] == pre_due[k + 1]);
+                if let Some((client, work)) = due.pop_front() {
+                    proof {
+                        assert(due.view() =~= pre_due.remove(0));
+                        lemma_due_list_weight_remove_zero(pre_due);
+                        assert(pre_due[0].1 == work);
+                        assert(deferred_item_wf(
+                            self.owners.vals_spec(),
+                            self.owners.map_view(),
+                            self.blocks@,
+                            work,
+                        ));
+                        assert forall|k: int| 0 <= k < due.view().len() implies deferred_item_wf(
+                            self.owners.vals_spec(),
+                            self.owners.map_view(),
+                            self.blocks@,
+                            (#[trigger] due.view()[k]).1,
+                        ) by {
+                            assert(due.view()[k] == pre_due[k + 1]);
+                        };
+                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            == held_at(orig_gh, b) + seq_sum(due.view(), f_due_pair_refs(b)) + deferred_refs(work, b)
+                        by {
+                            lemma_seq_sum_remove(pre_due, 0, f_due_pair_refs(b));
+                        };
+                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b)
+                            == held_at(orig_gc, b) + seq_sum(due.view(), f_due_pair_commit_refs(b))
+                                + deferred_commit_refs(work, b)
+                        by {
+                            lemma_seq_sum_remove(pre_due, 0, f_due_pair_commit_refs(b));
+                        };
+                        assert forall|b: BlockId|
+                            seq_sum(due.view(), f_due_pair_commit_refs(b)) <= seq_sum(due.view(), f_due_pair_refs(b))
+                        by {
+                            crate::collections::lemma_seq_sum_le(
+                                due.view(),
+                                f_due_pair_commit_refs(b),
+                                f_due_pair_refs(b),
+                            );
+                        };
+                    }
+                    let rest: Stamps = match &work {
+                        Deferred::Commit { rest, .. }
+                        | Deferred::Lend { rest, .. }
+                        | Deferred::Finish { rest, .. }
+                        | Deferred::Replicate { rest, .. } => crate::collections::copy_vec(rest),
+                        Deferred::Release { .. } => Vec::new(),
                     };
-                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                        == held_at(orig_gh, b) + seq_sum(due@, f_due_pair_refs(b)) + deferred_refs(work, b)
-                    by {
-                        lemma_seq_sum_remove(pre_due, 0, f_due_pair_refs(b));
-                    };
-                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b)
-                        == held_at(orig_gc, b) + seq_sum(due@, f_due_pair_commit_refs(b))
-                            + deferred_commit_refs(work, b)
-                    by {
-                        lemma_seq_sum_remove(pre_due, 0, f_due_pair_commit_refs(b));
-                    };
-                    assert forall|b: BlockId|
-                        seq_sum(due@, f_due_pair_commit_refs(b)) <= seq_sum(due@, f_due_pair_refs(b))
-                    by {
-                        crate::collections::lemma_seq_sum_le(
-                            due@,
-                            f_due_pair_commit_refs(b),
-                            f_due_pair_refs(b),
-                        );
-                    };
-                }
-                let rest: Stamps = match &work {
-                    Deferred::Commit { rest, .. }
-                    | Deferred::Lend { rest, .. }
-                    | Deferred::Finish { rest, .. }
-                    | Deferred::Replicate { rest, .. } => clone_stamps(rest),
-                    Deferred::Release { .. } => Vec::new(),
-                };
-                let ghost before_step = *self;
-                if rest.len() > 0 {
-                    // The stamp of one group is reached: on to the next.
-                    self.defer(client, rest, work);
-                    progress = true;
-                } else {
-                    match self.effect(client, work) {
-                        Some(waits) => {
-                            let ghost mid_step = *self;
-                            self.wait(client, waits);
-                            proof {
-                                assert(keeps_pending_commits(before_step, *self)) by {
-                                    assert(keeps_pending_commits(before_step, mid_step));
-                                    assert(keeps_pending_commits(mid_step, *self));
-                                };
+                    let ghost before_step = *self;
+                    if rest.len() > 0 {
+                        // The stamp of one group is reached: on to the next.
+                        self.defer(client, rest, work);
+                        progress = true;
+                    } else {
+                        match self.effect(client, work) {
+                            Some(waits) => {
+                                let ghost mid_step = *self;
+                                self.wait(client, waits);
+                                proof {
+                                    assert(keeps_pending_commits(before_step, *self)) by {
+                                        assert(keeps_pending_commits(before_step, mid_step));
+                                        assert(keeps_pending_commits(mid_step, *self));
+                                    };
+                                }
                             }
-                        }
-                        None => {
-                            progress = true;
+                            None => {
+                                progress = true;
+                            }
                         }
                     }
-                }
-                proof {
-                    assert forall|k: int| 0 <= k < due@.len() implies deferred_item_wf(
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.blocks@,
-                        (#[trigger] due@[k]).1,
-                    ) by {
-                        let dk = due@[k].1;
-                        assert(deferred_item_wf(
-                            before_step.owners.vals_spec(),
-                            before_step.owners.map_view(),
-                            before_step.blocks@,
-                            dk,
-                        ));
-                        match dk {
-                            Deferred::Commit { block: bk, .. } => {
-                                lemma_seq_sum_at(due@, k, f_due_pair_commit_refs(bk));
-                                assert(held_at(self.ghost_commit@, bk) >= 1);
+                    proof {
+                        assert forall|k: int| 0 <= k < due.view().len() implies deferred_item_wf(
+                            self.owners.vals_spec(),
+                            self.owners.map_view(),
+                            self.blocks@,
+                            (#[trigger] due.view()[k]).1,
+                        ) by {
+                            let dk = due.view()[k].1;
+                            assert(deferred_item_wf(
+                                before_step.owners.vals_spec(),
+                                before_step.owners.map_view(),
+                                before_step.blocks@,
+                                dk,
+                            ));
+                            match dk {
+                                Deferred::Commit { block: bk, .. } => {
+                                    lemma_seq_sum_at(due.view(), k, f_due_pair_commit_refs(bk));
+                                    assert(held_at(self.ghost_commit@, bk) >= 1);
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        }
-                    };
+                        };
+                    }
                 }
             }
             keep_going = progress;
@@ -20807,16 +21185,11 @@ impl Default for Memories {
     }
 }
 
+#[cfg(any(test, feature = "verification"))]
 impl Memories {
     /// The memories in the set, by ascending number.
     pub(crate) fn iter(self) -> impl Iterator<Item = u8> {
         (0..u64::BITS as u8).filter(move |memory| self.0 & (1 << memory) != 0)
-    }
-
-    /// Each memory of the set as a set of its own, by ascending number.
-    #[allow(dead_code)]
-    pub(crate) fn each(self) -> impl Iterator<Item = Self> {
-        self.iter().map(Self::one)
     }
 }
 
