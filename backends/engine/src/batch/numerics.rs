@@ -90,7 +90,7 @@ impl Numerics {
 
     /// What a trial of `next` beside `kept` computes with: during a generation's trial a batch
     /// replays the trial's graphs for the buckets that switched and the kept generation's for
-    /// the others (`crate::process::generation::Switching`), so what it writes follows from
+    /// the others, so what it writes follows from
     /// either generation's kernels. The trial's numerics are neither generation's, so nothing a
     /// trial writes is found once it commits or rolls back. `kept` itself when the two compute
     /// alike.

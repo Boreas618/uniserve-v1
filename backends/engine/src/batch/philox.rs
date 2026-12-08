@@ -1,5 +1,4 @@
-//! Counter-based random draws of the rank's token sampler and of the engine
-//! simulator.
+//! Counter-based random draws of the rank's token sampler.
 //!
 //! Philox4x32-10 maps request lineage and semantic draw coordinates to stable
 //! uniforms. This addressing makes a draw independent of batching, execution
@@ -7,8 +6,7 @@
 //!
 //! This module is the one implementation of a token draw: the causal-LM
 //! runner (`crate::runner::step`) computes each sampled row's uniform
-//! from the row's [`DrawAddress`], which the scheduler writes into the batch,
-//! and the engine simulator draws the same values for the same coordinates.
+//! from the row's [`DrawAddress`], which the scheduler writes into the batch.
 //! The scheme is sglang's seeded sampling (`multinomial_with_seed`: a hash of
 //! the request seed and the sampled token's position) with Philox as the hash,
 //! so a sampled token is a function of its request's seed, its position and its
@@ -218,8 +216,7 @@ mod tests {
     }
 
     /// A seeded request draws the same values whenever it is sent, by any
-    /// build: its keys are fixed values of its coordinates (the cases of
-    /// `tests/python/generated/sampling_rng_parity.json`).
+    /// build: its keys are fixed values of its coordinates.
     #[test]
     fn a_request_key_is_a_fixed_function_of_its_coordinates() {
         for (coordinates, key) in [
