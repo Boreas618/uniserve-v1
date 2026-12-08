@@ -1041,12 +1041,14 @@ pub(crate) fn trim_row_to_cap(row: &ReplayRow, cap: usize) -> ReplayRow {
 /// Per-row real prefix cap applied when selecting a fresh `GoldenRef` batch from `ReplayBuffer`.
 ///
 /// Bounding newly-selected long prompts (e.g. 2K–128K traffic) to a contiguous trailing window
-/// of `128` real tokens (preserving exact `step_tokens` and `D = 4` real `followup_tokens`, never
-/// synthesizing tokens) keeps `GoldenRef` portable across cross-layout successors whose per-rank
-/// baseline leaves a tighter `PoisonPool` budget under `sanitizer_config.memory_limit = 2GiB`
-/// (such as cross-host 8-rank `TP4 -> TP8`), while preserving per-row suffix diversity and chat
-/// turn boundaries and leaving short prompts (`<= 128` tokens/row) completely untouched.
-pub(crate) const PORTABLE_GOLDEN_ROW_TOKENS: usize = 128;
+/// of `48` real tokens (preserving exact `step_tokens` and `D = 4` real `followup_tokens`, never
+/// synthesizing tokens) keeps a 4-row (`B = 4 -> B/2 = 2`) `GoldenRef` portable across tighter
+/// cross-layout successors under `sanitizer_config.memory_limit = 2GiB` (such as cross-host
+/// 8-rank `TP4 -> TP8`, where a `4 x 128` batched-prefill activation region overflows the
+/// ~355 MiB post-NCCL budget and would force `B = 4 -> B = 2` calibration collapse), while
+/// preserving per-row suffix diversity and chat turn boundaries and leaving short prompts
+/// (`<= 48` tokens/row) completely untouched.
+pub(crate) const PORTABLE_GOLDEN_ROW_TOKENS: usize = 48;
 
 fn trim_rows_to_cap(rows: &[ReplayRow], cap: usize) -> Vec<ReplayRow> {
     rows.iter().map(|row| trim_row_to_cap(row, cap)).collect()
@@ -1194,11 +1196,16 @@ where
         let slots = plan.full.slots + 1;
         let non_arena = non_arena_bytes_for_plan(slots, &plan.all_buckets);
         let arena_budget = avail_bytes.checked_sub(non_arena)?;
-        let placed = poison::build_poison_layout(layout, &plan.full.pages, Some(arena_budget));
+        // Evaluate feasibility and rank candidates by their strictly monotonic compact minimum
+        // GPU footprint: `build_poison_layout` opportunistically upgrades to dense per-slot
+        // guards when `arena_budget` permits, so comparing dense-or-compact `placed.total_bytes`
+        // would penalize a lighter batch for affording dense guards over a heavier batch that
+        // fell back to compact guards.
+        let compact = poison::build_compact_poison_layout(layout, &plan.full.pages);
         let unit = crate::storage::pool::layout::MAX_ALIGN;
-        let units = placed.total_bytes.div_ceil(unit);
-        let arena_bytes = units.saturating_mul(unit);
-        (arena_bytes <= arena_budget).then(|| non_arena.saturating_add(arena_bytes))
+        let units = compact.total_bytes.div_ceil(unit);
+        let compact_arena_bytes = units.saturating_mul(unit);
+        (compact_arena_bytes <= arena_budget).then(|| non_arena.saturating_add(compact_arena_bytes))
     };
 
     // Track `(batch, trimmed, total_bytes)`:
