@@ -35,7 +35,12 @@ echo "ok    source release $release"
 rm -rf "$work/unpacked" "$environment" "$work/moved"
 mkdir -p "$work/unpacked"
 tar -xzf "$release" -C "$work/unpacked"
-source_dir=$(echo "$work"/unpacked/*)
+unpacked=("$work"/unpacked/*)
+if ((${#unpacked[@]} != 1)) || [[ ! -d ${unpacked[0]} ]]; then
+    echo "FAIL: expected one unpacked directory under $work/unpacked, got ${#unpacked[@]}" >&2
+    exit 1
+fi
+source_dir=${unpacked[0]}
 
 # Every crate the build uses is vendored in the release, and the FFmpeg and libx264 archives lie
 # beside sources.toml, so the build reads no registry and fetches no archive: Cargo is offline,
@@ -80,7 +85,7 @@ loads() {
         return 1
     fi
     for library in libavcodec libavformat libavfilter libavutil libswscale libswresample libx264; do
-        path=$(sed -n "s/^[[:space:]]*$library\.so\.[0-9]* => \(.*\) (0x[0-9a-f]*)$/\1/p" <<<"$resolved")
+        path=$(sed -nE "s/^[[:space:]]*$library\.so(\.[0-9]+)* => (.*) \(0x[0-9a-f]+\)$/\2/p" <<<"$resolved")
         if [[ -z $path || $(dirname "$(realpath "$path")") != "$libraries" ]]; then
             printf '%s\n' "$resolved" >&2
             echo "FAIL: $program does not load $library from $libraries" >&2

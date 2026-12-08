@@ -36,10 +36,13 @@ name, and runs in the repository's environment, which provides ``packaging``
 
 import email.message
 import email.parser
+import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.request
@@ -113,64 +116,76 @@ def _sysroot_packages() -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
-PROGRAMS = (
-    Program(
-        name="rust-hlse",
-        title="hlse",
-        description=(
-            "The `hlse` executable of the `hlse` distribution "
-            "(Apache-2.0), built as an installation builds it: without its "
-            "default `live-source` feature."
+def _programs() -> tuple[Program, ...]:
+    """Programs whose Rust dependency license inventories are maintained."""
+    return (
+        Program(
+            name="rust-hlse",
+            title="hlse",
+            description=(
+                "The `hlse` executable of the `hlse` distribution "
+                "(Apache-2.0), built as an installation builds it: without its "
+                "default `live-source` feature."
+            ),
+            packages=("hlse-cli",),
+            features=("--no-default-features",),
         ),
-        packages=("hlse-cli",),
-        features=("--no-default-features",),
-    ),
-    Program(
-        name="rust-hlse-download",
-        title="hlse-download",
-        description=(
-            "The `hlse-download` executable of the `hlse` "
-            "distribution (Apache-2.0)."
+        Program(
+            name="rust-hlse-download",
+            title="hlse-download",
+            description=(
+                "The `hlse-download` executable of the `hlse` "
+                "distribution (Apache-2.0)."
+            ),
+            packages=("download",),
         ),
-        packages=("download",),
-    ),
-    Program(
-        name="rust-hlse-eval",
-        title="hlse-eval",
-        description=(
-            "The `hlse-eval` measurement tool (Apache-2.0), built from "
-            "the source release."
+        Program(
+            name="rust-hlse-eval",
+            title="hlse-eval",
+            description=(
+                "The `hlse-eval` measurement tool (Apache-2.0), built from "
+                "the source release."
+            ),
+            packages=("eval",),
         ),
-        packages=("eval",),
-    ),
-    Program(
-        name="rust-hlse-media",
-        title="hlse-media",
-        description=(
-            "The `hlse-media` executable of the `hlse-media` "
-            "distribution, built with the `vendored` feature that links the "
-            "FFmpeg and libx264 it builds; the component as a whole is "
-            "GPL-3.0-or-later (`backends/media/package/NOTICE`). FFmpeg and "
-            "libx264 are C libraries, not crates: `docs/licenses.md` lists "
-            "them."
+        Program(
+            name="rust-hlse-profile",
+            title="hlse-profile",
+            description=(
+                "The `hlse-profile` profiling tool (Apache-2.0), built from "
+                "the source release."
+            ),
+            packages=("profile",),
         ),
-        packages=("media",),
-        features=("--features", "vendored"),
-    ),
-    Program(
-        name="rust-packages",
-        title="Sysroot packages",
-        description=(
-            "The crates the packages of the installed sysroot "
-            "(`<prefix>/share/hlse/packages`) build into a deployment's "
-            "WebAssembly module. The sysroot holds these packages' sources "
-            "and the lockfile; a deployment's build fetches the crates.io "
-            "crates below on the host that builds it."
+        Program(
+            name="rust-hlse-media",
+            title="hlse-media",
+            description=(
+                "The `hlse-media` executable of the `hlse-media` "
+                "distribution, built with the `vendored` feature that links "
+                "the FFmpeg and libx264 it builds; the component as a whole is "
+                "GPL-3.0-or-later (`backends/media/package/NOTICE`). FFmpeg "
+                "and libx264 are C libraries, not crates: `docs/licenses.md` "
+                "lists them."
+            ),
+            packages=("media",),
+            features=("--features", "vendored"),
         ),
-        packages=_sysroot_packages(),
-        targets=(MODULE_TARGET,),
-    ),
-)
+        Program(
+            name="rust-packages",
+            title="Sysroot packages",
+            description=(
+                "The crates the packages of the installed sysroot "
+                "(`<prefix>/share/hlse/packages`) build into a deployment's "
+                "WebAssembly module. The sysroot holds these packages' sources "
+                "and the lockfile; a deployment's build fetches the crates.io "
+                "crates below on the host that builds it."
+            ),
+            packages=_sysroot_packages(),
+            targets=(MODULE_TARGET,),
+        ),
+    )
+
 
 ENVIRONMENTS = (
     Environment(
@@ -246,8 +261,8 @@ def _crates(
     """The ``(name, version)`` of every crate ``cargo tree`` reaches from the
     program's packages along ``edges``, for its targets.
     """  # noqa: D205
-    # A member is named with its version: a crates.io crate may share its
-    # name (the `slab` allocator package and the `slab` crate).
+    # A member is named with its version: a crates.io crate may share a
+    # workspace member's package name.
     members = {
         package["name"]: package["version"]
         for package in metadata["packages"]
@@ -413,7 +428,22 @@ def _wheel(lock: dict, distribution: Distribution) -> str:
 
 
 def _metadata(url: str) -> email.message.Message:
-    """The core metadata of the wheel at ``url`` (PEP 658)."""
+    """The core metadata of the wheel at ``url`` (PEP 658).
+
+    When ``HLSE_LICENSE_CACHE`` names a directory, fetched ``.metadata`` files
+    are cached there by URL SHA-256 so repeated or offline runs avoid redundant
+    package-index requests.
+    """
+    cache_file: Path | None = None
+    cache_dir = os.environ.get("HLSE_LICENSE_CACHE")
+    if cache_dir:
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        cache_file = Path(cache_dir) / f"{digest}.metadata"
+        if cache_file.is_file():
+            return email.parser.Parser().parsestr(
+                cache_file.read_text(encoding="utf-8"), headersonly=True
+            )
+
     request = urllib.request.Request(
         url + ".metadata", headers={"User-Agent": "hlse-licenses"}
     )
@@ -421,12 +451,34 @@ def _metadata(url: str) -> email.message.Message:
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 text = response.read().decode("utf-8")
+            if cache_file is not None:
+                _write_atomic(cache_file, text)
             return email.parser.Parser().parsestr(text, headersonly=True)
         except OSError as error:
             if attempt == 2:
                 sys.exit(f"FAIL reading {url}.metadata: {error}")
             time.sleep(2**attempt)
     raise AssertionError("unreachable")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Writes ``text`` to ``path`` via a sibling temp file and `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _license(metadata: email.message.Message) -> tuple[str, str]:
@@ -484,8 +536,11 @@ def python_inventory(environment: Environment) -> str:
 
 
 def main() -> None:
-    write = sys.argv[1:] == ["--write"]
-    if sys.argv[1:] not in ([], ["--write"]):
+    args = sys.argv[1:]
+    write = "--write" in args
+    rust_only = "--rust-only" in args
+    unknown = [arg for arg in args if arg not in ("--write", "--rust-only")]
+    if unknown:
         sys.exit(__doc__)
 
     metadata = json.loads(
@@ -501,21 +556,21 @@ def main() -> None:
     )
     documents = {
         f"{program.name}.md": rust_inventory(program, metadata)
-        for program in PROGRAMS
+        for program in _programs()
     }
-    documents.update(
-        {
-            f"{environment.name}.md": python_inventory(environment)
-            for environment in ENVIRONMENTS
-        }
-    )
+    if not rust_only:
+        documents.update(
+            {
+                f"{environment.name}.md": python_inventory(environment)
+                for environment in ENVIRONMENTS
+            }
+        )
 
     stale = []
     for name, text in documents.items():
         path = INVENTORY / name
         if write:
-            INVENTORY.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
+            _write_atomic(path, text)
         elif not path.is_file() or path.read_text() != text:
             stale.append(path.relative_to(ROOT).as_posix())
 
