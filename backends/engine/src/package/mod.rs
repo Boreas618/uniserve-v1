@@ -964,7 +964,6 @@ pub struct PackageModel {
     acceptance: hlse::progress::Acceptance,
     /// What backs each context the model declares, by name, in its order.
     backings: Vec<ContextLayout>,
-    /// The image processor of a model that encodes images (one that declares a context keyed by
     /// Kernel keys recorded during a meta `Model::open` (e.g. `load/dummy`'s `fill` kernel) so
     /// the rank compiles them ahead of its device load.
     open_keys: crate::modules::kernels::Keys,
@@ -1141,11 +1140,15 @@ impl PackageModel {
     ///
     /// # Errors
     ///
-    /// The model's refusal, or a plan longer than `u32::MAX` calls.
+    /// The model's refusal, or a plan exceeding `MAX_MEDIA_PLAN_STEPS` calls.
     pub fn plan(
         &self,
         media: &Arc<hlse::request::Media>,
     ) -> weights::Result<Vec<hlse::model::Forward>> {
+        /// Upper bound on planned steps for one media request so a buggy model cannot spin
+        /// indefinitely on a worker thread.
+        const MAX_MEDIA_PLAN_STEPS: usize = 65_536;
+
         self.guarded(|model, loaded| {
             let handle = loaded.model;
             let mut plan = Vec::new();
@@ -1171,8 +1174,10 @@ impl PackageModel {
                     Some(forward) => plan.push(forward),
                     None => return Ok(plan),
                 }
-                if plan.len() > u32::MAX as usize {
-                    return Err(refused("a media request of more than u32::MAX calls"));
+                if plan.len() > MAX_MEDIA_PLAN_STEPS {
+                    return Err(refused(format!(
+                        "a media request plan exceeded {MAX_MEDIA_PLAN_STEPS} calls"
+                    )));
                 }
             }
         })
@@ -1274,22 +1279,19 @@ impl PackageModel {
         })
     }
 
-    /// Recovers after a deployment model trap by reloading a fresh instance of `self.module` over
-    /// the cached device weights from `open` without rereading any checkpoint files.
-    fn reload(&self, loaded: &mut LoadedState) -> weights::Result<()> {
-        let (builtins, module) = (&self.builtins, self.module.as_ref());
-        let (objects, host) = host::tensor_objects(lock(&loaded.host).reopened_from(
-            self.files.clone(),
-            self.bracketed.clone(),
-            self.mesh,
-            self.order.clone(),
-        ));
+    /// Opens a fresh Wasm instance for `self` over a pre-populated `host` (holding already-cached
+    /// device weights from `open`), carrying forward any `taken_down` kernels.
+    fn open_cached_instance(
+        &self,
+        host: TensorHost,
+        taken_down: &[(String, String)],
+    ) -> weights::Result<LoadedState> {
+        let (objects, host) = host::tensor_objects(host);
         let mut registry =
-            Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
-        // A kernel the trapped registry took down after its fault stays down in the one that
-        // replaces it.
-        for (interface, key) in loaded.registry.taken_down().to_vec() {
-            registry.take_down(&interface, &key);
+            Registry::with_builtins(&self.builtins, self.module.as_ref(), objects, Budget::MODEL)
+                .map_err(refused)?;
+        for (interface, key) in taken_down {
+            registry.take_down(interface, key);
         }
         // Isolate `Model::open` from any enclosing `examine` / `capture` context so reopening
         // over cached tensors never records `open`'s weight-loading operator calls into the
@@ -1308,11 +1310,24 @@ impl PackageModel {
         drop(open_guard);
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);
         let model = model?;
-        *loaded = LoadedState {
+        Ok(LoadedState {
             registry,
             host,
             model,
-        };
+        })
+    }
+
+    /// Recovers after a deployment model trap by reloading a fresh instance of `self.module` over
+    /// the cached device weights from `open` without rereading any checkpoint files.
+    fn reload(&self, loaded: &mut LoadedState) -> weights::Result<()> {
+        let host = lock(&loaded.host).reopened_from(
+            self.files.clone(),
+            self.bracketed.clone(),
+            self.mesh,
+            self.order.clone(),
+        );
+        let taken_down = loaded.registry.taken_down().to_vec();
+        *loaded = self.open_cached_instance(host, &taken_down)?;
         Ok(())
     }
 
@@ -1320,44 +1335,19 @@ impl PackageModel {
     /// model's already-cached device weights (zero checkpoint I/O), enabling parallel CUDA graph
     /// capture across threads on the same device without contending on a single Wasm store mutex.
     pub fn clone_instance(&self) -> weights::Result<Arc<Self>> {
-        let ((objects, host), taken_down) = {
+        let (host, taken_down) = {
             let loaded = lock(&self.instance.0);
-            let host = lock(&loaded.host);
-            let cloned = host::tensor_objects(host.cloned_from(
+            let host = lock(&loaded.host).cloned_from(
                 self.files.clone(),
                 self.bracketed.clone(),
                 self.mesh,
                 self.order.clone(),
-            ));
-            (cloned, loaded.registry.taken_down().to_vec())
+            );
+            (host, loaded.registry.taken_down().to_vec())
         };
-        let mut registry =
-            Registry::with_builtins(&self.builtins, self.module.as_ref(), objects, Budget::MODEL)
-                .map_err(refused)?;
-        // The clone serves what this instance serves: what its registry took down stays down.
-        for (interface, key) in taken_down {
-            registry.take_down(&interface, &key);
-        }
-        let open_ctx = ops::Context::meta(None);
-        open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
-        let open_guard = open_ctx.enter();
-        let entered = ops::packages::enter(self.packages());
-        let model = TensorHost::with_lending(&host, &mut registry, |registry| {
-            let checkpoint = lend_checkpoint(registry, &self.architecture)?;
-            registry
-                .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
-                .map_err(refused)
-        });
-        drop(entered);
-        drop(open_guard);
-        registry.downgrade_owned(Objects::TENSOR_INTERFACE);
-        let model = model?;
+        let state = self.open_cached_instance(host, &taken_down)?;
         Ok(Arc::new(Self {
-            instance: Arc::new(Loaded(Mutex::new(LoadedState {
-                registry,
-                host,
-                model,
-            }))),
+            instance: Arc::new(Loaded(Mutex::new(state))),
             kernels: Arc::clone(&self.kernels),
             builtins: self.builtins.clone(),
             module: self.module.clone(),
