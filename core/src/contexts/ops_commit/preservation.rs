@@ -753,10 +753,158 @@ pub(super) proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int,
     };
 }
 
+/// Private positions through the device's progress keep their recorded content across a commit:
+/// every position cleared lies past the device's progress, and any block still private after
+/// the commit was already private before it.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_content_own(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+        post.reqs@[r].state == RequestState::Running,
+    ensures
+        ({
+            let q = post.reqs@[r];
+            let dn = spec_dev_n(q);
+            let drec = spec_dev_rec(q);
+            let b = post.block_size as int;
+            forall|c: int, i: int|
+                0 <= c < post.decls@.len()
+                && post.decls@[c].kind == Kind::Append
+                && 0 <= i < dn
+                && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own ==>
+                q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+                    post.ver as nat,
+                    c as nat,
+                    post.decls@[c].by_content,
+                    post.decls@[c].after as nat,
+                    drec,
+                    i,
+                ))
+        }),
+{
+    reveal(spec_commit);
+    reveal(Contexts::content_inv);
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    let s = p.steps@[0];
+    let m = s.committed_pos as int;
+    let b = pre.block_size as int;
+    lemma_landing(pre, r);
+    assert(pre.reqs@[r] == p);
+    lemma_commit_dev(pre, r, q);
+    let dn = spec_dev_n(p);
+    let drec = spec_dev_rec(p);
+    assert(spec_dev_n(q) == dn && spec_dev_rec(q) == drec);
+
+    assert forall|c: int, i: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= i < dn
+        && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
+        q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
+            pre.ver as nat,
+            c as nat,
+            pre.decls@[c].by_content,
+            pre.decls@[c].after as nat,
+            drec,
+            i,
+        ))
+    by {
+        let k = block_of(i, b);
+        let j = slot_of(i, b);
+        assert(i < pre.max_len as int);
+        lemma_div_mod_bounds(i, b, pre.max_len as int, ((pre.max_len as int) + b - 1) / b);
+        assert(k < pre.num_indices as int) by (nonlinear_arith)
+            requires k * b <= i, i < pre.max_len as int, pre.max_len as int <= pre.num_indices as int * b, b >= 1;
+        lemma_commit_cell(pre, post, r, snaps, c, k);
+        assert(p.tab@[c]@[k] == Cell::Own);
+        let ahead = pre.decls@[c].ahead as nat;
+        assert(spec_written_max(m, commit_rest(p), ahead) >= dn);
+        assert(!commit_clear(pre, p, c, k, j));
+        assert(q.pval@[c][k][j] == p.pval@[c][k][j]);
+    };
+}
+
+/// Every shared block held by the landing request after the commit is keyed over `q.rec@` (`r2`),
+/// either newly published over `r2` or previously held over `p.rec@` which `r2` extends.
+#[verifier::spinoff_prover]
+proof fn lemma_commit_content_shared(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+    requires
+        pre.state_wf(),
+        0 <= r <= usize::MAX,
+        spec_commit(pre, post, r as usize, snaps),
+        post.reqs@[r].state == RequestState::Running,
+    ensures
+        ({
+            let q = post.reqs@[r];
+            forall|c: int, k: int|
+                0 <= c < post.decls@.len()
+                && post.decls@[c].kind == Kind::Append
+                && 0 <= k < post.num_indices as int ==>
+                match #[trigger] q.tab@[c]@[k] {
+                    Cell::Shared(d) => d.0@ == spec_block_digest(
+                        post.ver as nat,
+                        c as nat,
+                        post.decls@[c].by_content,
+                        post.decls@[c].after as nat,
+                        q.salt@,
+                        q.rec@, q.inputs@,
+                        k,
+                        post.block_size as nat,
+                    ),
+                    _ => true,
+                }
+        }),
+{
+    reveal(spec_commit);
+    reveal(Contexts::content_inv);
+    let p = pre.reqs@[r];
+    let q = post.reqs@[r];
+    let r2 = p.steps@[0].record@;
+    let b = pre.block_size as int;
+    lemma_landing(pre, r);
+    assert(pre.reqs@[r] == p);
+
+    assert forall|c: int, k: int|
+        0 <= c < post.decls@.len()
+        && post.decls@[c].kind == Kind::Append
+        && 0 <= k < post.num_indices as int implies
+        match #[trigger] q.tab@[c]@[k] {
+            Cell::Shared(d) => d.0@ == spec_block_digest(
+                pre.ver as nat,
+                c as nat,
+                pre.decls@[c].by_content,
+                pre.decls@[c].after as nat,
+                q.salt@,
+                r2,
+                p.inputs@,
+                k,
+                pre.block_size as nat,
+            ),
+            _ => true,
+        }
+    by {
+        lemma_commit_cell(pre, post, r, snaps, c, k);
+        if let Cell::Shared(d) = q.tab@[c]@[k] {
+            if p.tab@[c]@[k] == q.tab@[c]@[k] {
+                // A block it held: keyed over the old record, which `r2` extends past it.
+                let decl = pre.decls@[c];
+                assert(pre.decl_ok(decl));
+                assert((k + 1) * b <= p.n as int);
+                assert(k >= 0);
+                lemma_block_digest_prefix(
+                    pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
+                assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
+            }
+        }
+    };
+}
+
 /// The commit keeps `content_inv`: the request it keeps running has the same device progress,
 /// the positions it clears lie past it, and a block it maps is keyed over `r2`.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(40)]
 pub(super) proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
     requires
         pre.state_wf(),
@@ -813,75 +961,9 @@ pub(super) proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: i
             assert(post.reqs@[rr] == pre.reqs@[rr]);
         } else {
             let q = post.reqs@[r];
-            let s = p.steps@[0];
-            let r2 = s.record@;
-            let m = s.committed_pos as int;
-            let b = pre.block_size as int;
             lemma_commit_dev(pre, r, q);
-            let dn = spec_dev_n(p);
-            let drec = spec_dev_rec(p);
-            assert(spec_dev_n(q) == dn && spec_dev_rec(q) == drec);
-
-            assert forall|c: int, i: int|
-                0 <= c < post.decls@.len()
-                && post.decls@[c].kind == Kind::Append
-                && 0 <= i < dn
-                && #[trigger] q.tab@[c]@[block_of(i, b)] == Cell::Own implies
-                q.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-                    pre.ver as nat,
-                    c as nat,
-                    pre.decls@[c].by_content,
-                    pre.decls@[c].after as nat,
-                    drec,
-                    i,
-                ))
-            by {
-                let k = block_of(i, b);
-                let j = slot_of(i, b);
-                assert(i < pre.max_len as int);
-                lemma_div_mod_bounds(i, b, pre.max_len as int, ((pre.max_len as int) + b - 1) / b);
-                assert(k < pre.num_indices as int) by (nonlinear_arith)
-                    requires k * b <= i, i < pre.max_len as int, pre.max_len as int <= pre.num_indices as int * b, b >= 1;
-                lemma_commit_cell(pre, post, r, snaps, c, k);
-                assert(p.tab@[c]@[k] == Cell::Own);
-                let ahead = pre.decls@[c].ahead as nat;
-                assert(spec_written_max(m, commit_rest(p), ahead) >= dn);
-                assert(!commit_clear(pre, p, c, k, j));
-                assert(q.pval@[c][k][j] == p.pval@[c][k][j]);
-            };
-            assert forall|c: int, k: int|
-                0 <= c < post.decls@.len()
-                && post.decls@[c].kind == Kind::Append
-                && 0 <= k < post.num_indices as int implies
-                match #[trigger] q.tab@[c]@[k] {
-                    Cell::Shared(d) => d.0@ == spec_block_digest(
-                        pre.ver as nat,
-                        c as nat,
-                        pre.decls@[c].by_content,
-                        pre.decls@[c].after as nat,
-                        q.salt@,
-                        r2,
-                        p.inputs@,
-                        k,
-                        pre.block_size as nat,
-                    ),
-                    _ => true,
-                }
-            by {
-                lemma_commit_cell(pre, post, r, snaps, c, k);
-                if let Cell::Shared(d) = q.tab@[c]@[k] {
-                    if p.tab@[c]@[k] == q.tab@[c]@[k] {
-                        // A block it held: keyed over the old record, which `r2` extends past it.
-                        let decl = pre.decls@[c];
-                        assert(pre.decl_ok(decl));
-                        assert((k + 1) * b <= p.n as int);
-                        assert(k >= 0);
-                        lemma_block_digest_prefix(
-                            pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
-                        assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
-                    }
-                }
-            };
+            lemma_commit_content_own(pre, post, r, snaps);
+            lemma_commit_content_shared(pre, post, r, snaps);
         }
     };
 }
