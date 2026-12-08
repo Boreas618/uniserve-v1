@@ -264,6 +264,10 @@ struct WalEntry {
     num_computed_tokens: u32,
     /// Authoritative recovery cursor (`committed_len`, `emitted_cursor`, trial/termination state).
     cursor: RecoveryCursor,
+    /// Wakes [`RequestEvents::next_event`] immediately when soft-fault or hard-fault recovery
+    /// marks `cursor.terminated_reason`, so blocked streams terminate without waiting for another
+    /// engine frame.
+    terminated: Arc<tokio::sync::Notify>,
 }
 
 impl WalEntry {
@@ -278,6 +282,7 @@ impl WalEntry {
             request,
             num_computed_tokens,
             cursor,
+            terminated: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -577,6 +582,7 @@ impl Wal {
                     guard.cursor.emitted_cursor
                 );
                 guard.cursor.terminated_reason = Some(msg.clone());
+                guard.terminated.notify_waiters();
                 actions.push(RecoveryAction::TerminateStream {
                     request_id: guard.request_id,
                     emitted_cursor: guard.cursor.emitted_cursor,
@@ -632,7 +638,9 @@ impl Wal {
         );
         let mut terminated_requests = Vec::with_capacity(state.entries.len());
         for (&id, entry) in &state.entries {
-            lock_entry(entry).cursor.terminated_reason = Some(msg.clone());
+            let mut guard = lock_entry(entry);
+            guard.cursor.terminated_reason = Some(msg.clone());
+            guard.terminated.notify_waiters();
             terminated_requests.push(id);
         }
         HardFaultRecovery {
@@ -839,13 +847,16 @@ impl Migrator {
             trial_tainted: false,
             terminated_reason: None,
         };
-        let entry = Arc::new(Mutex::new(WalEntry::new(wal_id, Some(record), 0, cursor)));
+        let wal_entry = WalEntry::new(wal_id, Some(record), 0, cursor);
+        let terminated = Arc::clone(&wal_entry.terminated);
+        let entry = Arc::new(Mutex::new(wal_entry));
         if let (Some(wal), true) = (&self.wal, is_generation) {
             wal.register_entry(wal_id, Arc::clone(&entry));
         }
         let events = RequestEvents {
             stream: Some(stream),
             entry,
+            terminated,
             hold: Some(Arc::clone(&self.hold)),
             routes: self.routes.clone(),
             decode: decode.map(|next| (next.replica, next.scheduler)),
@@ -938,18 +949,16 @@ impl Migrator {
                 cursor.advance_committed(num_computed_tokens, total);
             }
         }
-        let entry = Arc::new(Mutex::new(WalEntry::new(
-            wal_id,
-            record,
-            num_computed_tokens,
-            cursor,
-        )));
+        let wal_entry = WalEntry::new(wal_id, record, num_computed_tokens, cursor);
+        let terminated = Arc::clone(&wal_entry.terminated);
+        let entry = Arc::new(Mutex::new(wal_entry));
         if let (Some(wal), true) = (&self.wal, is_generation) {
             wal.register_entry(wal_id, Arc::clone(&entry));
         }
         Ok(RequestEvents {
             stream,
             entry,
+            terminated,
             hold: has_record.then(|| Arc::clone(&self.hold)),
             routes: self.routes.clone(),
             decode: continuity.decode,
@@ -1191,6 +1200,8 @@ pub struct RequestEvents {
     stream: Option<EventStream>,
     /// Single authoritative host-RAM record and [`RecoveryCursor`] shared with [`Wal`].
     entry: Arc<Mutex<WalEntry>>,
+    /// Notification fired by [`Wal`] whenever `entry.cursor.terminated_reason` is populated.
+    terminated: Arc<tokio::sync::Notify>,
     /// The hold of the replica that serves the request now, through which a drain or a failed
     /// transfer continues it; `None` for a request this process took over without its record,
     /// which the engine that serves it admitted.
@@ -1250,6 +1261,13 @@ impl RequestEvents {
     /// `None` once the request ended.
     async fn next_event(&mut self) -> Option<Event> {
         loop {
+            // Register the termination waiter before reading `terminated_reason` so a concurrent
+            // soft-fault or hard-fault rollback notification can never be missed.
+            let notify = Arc::clone(&self.terminated);
+            let terminated = notify.notified();
+            tokio::pin!(terminated);
+            terminated.as_mut().enable();
+
             if let Some(error) = self.take_wal_termination() {
                 return Some(error);
             }
@@ -1262,16 +1280,29 @@ impl RequestEvents {
             let Some(stream) = self.stream.as_mut() else {
                 return self.deliver(None);
             };
-            match stream.recv().await {
-                Some(event) => {
+            tokio::select! {
+                biased;
+                () = &mut terminated => {
                     if let Some(error) = self.take_wal_termination() {
                         return Some(error);
                     }
-                    if let Some(event) = self.pends(event) {
-                        return self.deliver(Some(event));
+                }
+                received = stream.recv() => match received {
+                    Some(event) => {
+                        if let Some(error) = self.take_wal_termination() {
+                            return Some(error);
+                        }
+                        if let Some(event) = self.pends(event) {
+                            return self.deliver(Some(event));
+                        }
+                    }
+                    None => {
+                        if let Some(error) = self.take_wal_termination() {
+                            return Some(error);
+                        }
+                        return self.deliver(None);
                     }
                 }
-                None => return self.deliver(None),
             }
         }
     }

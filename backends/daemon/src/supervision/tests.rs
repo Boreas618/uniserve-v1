@@ -230,6 +230,7 @@ fn a_leader_of_one_node_leads_several_after_its_exec() {
             fds,
             storage: None,
             previous: None,
+            window: VersionWindow::new(),
         },
         lease::DEFAULT_NODE_LEASE,
         Some(network),
@@ -481,6 +482,7 @@ fn resumed_service(network: bool, resumption: Resumption) {
                     fds,
                     storage: None,
                     previous: None,
+                    window: VersionWindow::new(),
                 },
                 lease::DEFAULT_NODE_LEASE,
                 None,
@@ -1140,7 +1142,15 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
             .map_err(|failure| failure.error)
             .unwrap();
         let mut adopted =
-            MemberState::restore("member".to_owned(), snap, &mut fds, None, None).unwrap();
+            MemberState::restore(
+                "member".to_owned(),
+                snap,
+                &mut fds,
+                None,
+                None,
+                VersionWindow::new(),
+            )
+            .unwrap();
         adopted.reply_member_exec(id, true, String::new()).unwrap();
         let member = Daemon::resume_member_state(adopted).unwrap();
 

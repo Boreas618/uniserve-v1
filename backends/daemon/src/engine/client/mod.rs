@@ -20,10 +20,10 @@
 //! only once the stop reported the process gone, or once the engine itself reported that it
 //! stopped before its link closed.
 
-use std::collections::HashMap;
-use std::os::fd::BorrowedFd;
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use proto::report::SchedulerStats;
 use proto::request::wire::{self, from_engine, to_engine};
@@ -91,10 +91,181 @@ struct Requests {
     closed: Option<String>,
 }
 
+/// Delivery notification for an outbound frame processed by the dedicated `engine-writer` thread.
+enum WriteReply {
+    /// Async Tokio caller awaiting the frame write without blocking any Tokio worker thread.
+    Async(oneshot::Sender<std::io::Result<()>>),
+    /// Synchronous caller (e.g. `attach_to` during live daemon exec) awaiting socket delivery.
+    Sync(std::sync::mpsc::SyncSender<std::io::Result<()>>),
+}
+
+impl WriteReply {
+    fn send(self, result: std::io::Result<()>) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(result);
+            }
+        }
+    }
+}
+
+/// One outbound engine frame queued for the dedicated `engine-writer` thread.
+struct Outbound {
+    frame: wire::ToEngine,
+    media: Vec<Arc<MappedMedia>>,
+    reply: Option<WriteReply>,
+}
+
+/// Two-lane outbound queue feeding the dedicated `engine-writer` thread so control commands,
+/// cancellations, and non-media submissions never block behind bulk `ConditionPart` streaming
+/// and no Tokio worker thread ever performs blocking socket I/O inside a `std::sync::Mutex`.
+#[derive(Default)]
+struct PendingWrites {
+    /// Control commands, cancellations, and non-media requests (always drained first).
+    priority: VecDeque<Outbound>,
+    /// Media-bearing submissions / `MediaFetched` payloads carrying multi-chunk `ConditionPart`s.
+    bulk: VecDeque<Outbound>,
+    /// Set on graceful close: refuse new enqueues, drain already-queued frames, then exit.
+    closing: bool,
+    /// Set on forced termination/abort: drop queued frames immediately and exit.
+    aborted: bool,
+}
+
+/// Shared handle to the engine connection's dedicated OS writer thread.
+struct WriteQueue {
+    state: Mutex<PendingWrites>,
+    wake: Condvar,
+}
+
+impl WriteQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PendingWrites::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, outbound: Outbound) -> bool {
+        let mut state = lock(&self.state);
+        if state.closing || state.aborted {
+            return false;
+        }
+        if outbound.media.is_empty() {
+            state.priority.push_back(outbound);
+        } else {
+            state.bulk.push_back(outbound);
+        }
+        drop(state);
+        self.wake.notify_one();
+        true
+    }
+
+    /// Gracefully stops accepting new frames while letting the writer thread flush any frames
+    /// already queued (such as trailing `Consumed`/`Cancel` reports before `detach`).
+    fn finish(&self) {
+        let mut state = lock(&self.state);
+        state.closing = true;
+        drop(state);
+        self.wake.notify_all();
+    }
+
+    /// Aborts the queue immediately, failing all pending writers without waiting for socket flush.
+    fn abort(&self) {
+        let mut state = lock(&self.state);
+        state.closing = true;
+        state.aborted = true;
+        let mut dropped = Vec::with_capacity(state.priority.len() + state.bulk.len());
+        dropped.extend(state.priority.drain(..));
+        dropped.extend(state.bulk.drain(..));
+        drop(state);
+        self.wake.notify_all();
+        for outbound in dropped {
+            if let Some(reply) = outbound.reply {
+                reply.send(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the engine's write queue closed",
+                )));
+            }
+        }
+    }
+
+    fn next(&self) -> Option<Outbound> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.aborted {
+                return None;
+            }
+            if let Some(outbound) = state.priority.pop_front() {
+                return Some(outbound);
+            }
+            if let Some(outbound) = state.bulk.pop_front() {
+                return Some(outbound);
+            }
+            if state.closing {
+                return None;
+            }
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Runs on the dedicated `engine-writer` thread, performing all blocking socket framing/flushing
+/// off Tokio worker threads.
+fn write_frames(mut writer: Connection, queue: Arc<WriteQueue>) {
+    while let Some(outbound) = queue.next() {
+        let result = write_outbound(&mut writer, &outbound.frame, &outbound.media);
+        if let Some(reply) = outbound.reply {
+            reply.send(result);
+        } else if let Err(error) = result {
+            tracing::debug!(%error, "the engine's connection refused a frame");
+        }
+    }
+}
+
+/// Writes one frame with `media` directly onto `writer` on the dedicated writer thread.
+fn write_outbound(
+    writer: &mut Connection,
+    frame: &wire::ToEngine,
+    media: &[Arc<MappedMedia>],
+) -> std::io::Result<()> {
+    let sent = if writer.peer_addr().is_none() {
+        let descriptors: Vec<BorrowedFd<'_>> = media
+            .iter()
+            .filter_map(|medium| medium.descriptor())
+            .collect();
+        writer.send_with(frame, &descriptors)
+    } else {
+        media
+            .iter()
+            .try_for_each(|medium| {
+                let bytes = medium.bytes();
+                bytes.chunks(proto::media::PART_BYTES).try_for_each(|data| {
+                    writer.deliver(&wire::ToEngine {
+                        kind: Some(to_engine::Kind::ConditionPart(wire::MediaPart {
+                            size: bytes.len() as u64,
+                            data: data.to_vec(),
+                        })),
+                    })
+                })
+            })
+            .and_then(|()| writer.send(frame))
+    };
+    sent.and_then(|()| writer.flush())
+}
+
 /// The connection's state shared between the client, its streams and its
-/// reader.
+/// reader/writer threads.
 struct Shared {
-    writer: Mutex<Connection>,
+    writer: Arc<WriteQueue>,
+    /// Duplicated socket descriptor used solely by [`EngineClient::detach`] to call
+    /// `shutdown(SHUT_RDWR)` without acquiring a lock held across blocking socket writes.
+    socket_fd: OwnedFd,
     requests: Mutex<Requests>,
     /// Notified whenever the last request in flight ends ([`EngineClient::drained`]).
     drained: tokio::sync::Notify,
@@ -127,70 +298,84 @@ type Responder = oneshot::Sender<Result<Response, String>>;
 pub(super) type Response = Option<wire::operated::Reports>;
 
 impl Shared {
-    /// Sends one frame to the engine, waiting until the socket took all of it,
-    /// and says whether it was taken; a closed connection is ordinarily the
-    /// reader's to report, so a caller that has nowhere else to learn of it
-    /// reads the result instead.
-    fn write(&self, kind: to_engine::Kind) -> std::io::Result<()> {
-        self.write_with(kind, &[])
+    /// Enqueues one frame synchronously on the dedicated `engine-writer` thread and waits for its
+    /// write result (used by synchronous live-exec `attach_to`).
+    fn write_blocking(&self, kind: to_engine::Kind) -> std::io::Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let outbound = Outbound {
+            frame: wire::ToEngine { kind: Some(kind) },
+            media: Vec::new(),
+            reply: Some(WriteReply::Sync(tx)),
+        };
+        if !self.writer.enqueue(outbound) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the engine's write queue closed",
+            ));
+        }
+        rx.recv().unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the engine's writer thread ended",
+            ))
+        })
     }
 
-    /// Writes one frame with `media`, waiting until the socket took all of it. An engine on this
-    /// host maps each medium's memory file, whose descriptors ride the frame itself in order; an
-    /// engine on another host takes each medium as bounded parts ahead of the frame, each part
-    /// written whole before the next is encoded, so a medium is never held twice. The writer's
-    /// lock is held throughout, so no other frame comes between the parts and their frame.
+    /// Enqueues one frame with `media` onto the dedicated `engine-writer` thread and awaits
+    /// completion without blocking any Tokio worker thread.
     ///
     /// # Errors
     ///
     /// `InvalidInput` when the connection refused the frame whole and goes on carrying the next
     /// one (a frame longer than a message of the interface takes, `Connection::send`); any other
     /// error is the connection's failure, which its reader reports to every request in flight.
-    fn write_with(&self, kind: to_engine::Kind, media: &[Arc<MappedMedia>]) -> std::io::Result<()> {
-        let frame = wire::ToEngine { kind: Some(kind) };
-        let mut writer = lock(&self.writer);
-        let sent = if writer.peer_addr().is_none() {
-            let descriptors: Vec<BorrowedFd<'_>> = media
-                .iter()
-                .filter_map(|medium| medium.descriptor())
-                .collect();
-            writer.send_with(&frame, &descriptors)
-        } else {
-            media
-                .iter()
-                .try_for_each(|medium| {
-                    let bytes = medium.bytes();
-                    bytes.chunks(proto::media::PART_BYTES).try_for_each(|data| {
-                        writer.deliver(&wire::ToEngine {
-                            kind: Some(to_engine::Kind::ConditionPart(wire::MediaPart {
-                                size: bytes.len() as u64,
-                                data: data.to_vec(),
-                            })),
-                        })
-                    })
-                })
-                .and_then(|()| writer.send(&frame))
+    async fn write_with(
+        &self,
+        kind: to_engine::Kind,
+        media: &[Arc<MappedMedia>],
+    ) -> std::io::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        let outbound = Outbound {
+            frame: wire::ToEngine { kind: Some(kind) },
+            media: media.to_vec(),
+            reply: Some(WriteReply::Async(tx)),
         };
-        sent.and_then(|()| writer.flush())
+        if !self.writer.enqueue(outbound) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the engine's write queue closed",
+            ));
+        }
+        rx.await.unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "the engine's writer thread ended",
+            ))
+        })
     }
 
-    /// Sends one frame to the engine; a closed connection is the reader's to
-    /// report.
+    /// Enqueues one fire-and-forget frame to the engine's priority lane without blocking; a closed
+    /// connection is the reader's to report.
     fn send(&self, kind: to_engine::Kind) {
-        if let Err(error) = self.write(kind) {
-            tracing::debug!(%error, "the engine's connection refused a frame");
+        let outbound = Outbound {
+            frame: wire::ToEngine { kind: Some(kind) },
+            media: Vec::new(),
+            reply: None,
+        };
+        if !self.writer.enqueue(outbound) {
+            tracing::debug!("the engine's write queue closed before sending a frame");
         }
     }
 
     /// Submits `request` with the containers of its conditions (a media request's
-    /// `MediaRequest::containers`, in condition order), waiting until the socket took all of it,
-    /// and says whether it was taken ([`Self::write_with`]). `scheduler` is the engine's
-    /// scheduler the request names, the one the leader's routing program chose.
+    /// `MediaRequest::containers`, in condition order), awaiting completion on the dedicated
+    /// writer thread without blocking Tokio workers. `scheduler` is the engine's scheduler the
+    /// request names, the one the leader's routing program chose.
     ///
     /// # Errors
     ///
     /// As [`Self::write_with`].
-    fn submit(&self, request: &Request, scheduler: Option<u32>) -> std::io::Result<()> {
+    async fn submit(&self, request: &Request, scheduler: Option<u32>) -> std::io::Result<()> {
         let media: &[Arc<MappedMedia>] = match request {
             Request::Media(media) => &media.containers,
             Request::Generation(_) => &[],
@@ -201,7 +386,7 @@ impl Shared {
                 ..request.to_wire()
             }],
         });
-        self.write_with(submit, media)
+        self.write_with(submit, media).await
     }
 
     /// Sends `command`, built with the identity its response matches, and awaits the response.
@@ -229,12 +414,14 @@ impl Shared {
         let (responder, response) = oneshot::channel();
         // Registered before the frame is written, so a response that arrives at once finds it.
         lock(&self.responses).insert(id, responder);
-        let sent = self.write_with(
-            to_engine::Kind::Engine(wire::EngineCommand {
-                kind: Some(command(id)),
-            }),
-            media,
-        );
+        let sent = self
+            .write_with(
+                to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(command(id)),
+                }),
+                media,
+            )
+            .await;
         if let Err(error) = sent {
             lock(&self.responses).remove(&id);
             return Err(format!(
@@ -255,6 +442,13 @@ impl Shared {
             .unwrap_or_else(|_| Err("the engine ended before it responded".to_owned()))
     }
 
+    /// Aborts the outbound queue and shuts the underlying socket down both ways without acquiring
+    /// any lock held across blocking socket writes.
+    fn shutdown_link(&self) {
+        self.writer.abort();
+        let _ = rustix::net::shutdown(&self.socket_fd, rustix::net::Shutdown::Both);
+    }
+
     /// Sends a command for one request.
     fn command(&self, request: RequestId, kind: wire::command::Kind) {
         self.send(to_engine::Kind::Command(wire::Command {
@@ -268,6 +462,7 @@ impl Shared {
 pub struct EngineClient {
     shared: Arc<Shared>,
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The daemon connection the engine's process lives under, which reports
     /// its exit; `None` for an engine whose process another connection
     /// supervises (an update's target), or once passed to a daemon's next image
@@ -317,9 +512,12 @@ impl EngineClient {
             processes,
             control,
         } = process;
+        let socket_fd = writer.as_fd().try_clone_to_owned()?;
+        let write_queue = Arc::new(WriteQueue::new());
         let (state, _) = watch::channel(state);
         let shared = Arc::new(Shared {
-            writer: Mutex::new(writer),
+            writer: Arc::clone(&write_queue),
+            socket_fd,
             requests: Mutex::default(),
             drained: tokio::sync::Notify::new(),
             state,
@@ -330,6 +528,9 @@ impl EngineClient {
             detached: std::sync::atomic::AtomicBool::new(false),
             ended: watch::channel(None).0,
         });
+        let writer_thread = std::thread::Builder::new()
+            .name("engine-writer".into())
+            .spawn(move || write_frames(writer, write_queue))?;
         let (reports, reported) = std::sync::mpsc::channel();
         let recorder = std::thread::Builder::new()
             .name("engine-stats".into())
@@ -350,6 +551,7 @@ impl EngineClient {
         Ok(Self {
             shared,
             reader: Mutex::new(Some(thread)),
+            writer: Mutex::new(Some(writer_thread)),
             control: Mutex::new(control),
             engine,
             host: None,
@@ -520,7 +722,7 @@ impl EngineClient {
     pub async fn terminate(&self) -> Ended {
         let mut ends = self.ends();
         if ends.borrow_and_update().is_none() {
-            lock(&self.shared.writer).shutdown();
+            self.shared.shutdown_link();
         }
         loop {
             if let Some(ended) = ends.borrow_and_update().clone() {
@@ -575,7 +777,7 @@ impl EngineClient {
             reported: 0,
             open: true,
         };
-        match self.shared.submit(&request, scheduler) {
+        match self.shared.submit(&request, scheduler).await {
             Ok(()) => {}
             // The connection refused the frame whole and goes on: the engine never receives the
             // request, so nothing would ever accept or end it. It ends here, at its submission,
@@ -869,7 +1071,7 @@ impl EngineClient {
                 process: process.unwrap_or_default().to_owned(),
             })),
         });
-        match self.shared.write(command) {
+        match self.shared.write_blocking(command) {
             Ok(()) => tracing::info!(
                 engine = self.engine,
                 daemon = requests,
@@ -917,7 +1119,15 @@ impl EngineClient {
     /// ended.
     pub fn detach(&self) {
         self.shared.detached.store(true, Ordering::Release);
-        lock(&self.shared.writer).shutdown();
+        // Drain already-queued frames (such as final `Consumed` / `Cancel` notices) before
+        // shutting down the socket so the peer observes them cleanly.
+        self.shared.writer.finish();
+        if let Some(writer) = lock(&self.writer).take()
+            && writer.join().is_err()
+        {
+            tracing::warn!("the engine's writer panicked");
+        }
+        let _ = rustix::net::shutdown(&self.shared.socket_fd, rustix::net::Shutdown::Both);
         let reader = lock(&self.reader).take();
         if let Some(reader) = reader
             && reader.join().is_err()
@@ -941,6 +1151,12 @@ impl EngineClient {
             && reader.join().is_err()
         {
             tracing::warn!("the engine's reader panicked");
+        }
+        self.shared.writer.abort();
+        if let Some(writer) = lock(&self.writer).take()
+            && writer.join().is_err()
+        {
+            tracing::warn!("the engine's writer panicked");
         }
     }
 
@@ -1017,7 +1233,7 @@ impl EngineClient {
                     Err(_) => {
                         // Detach before abandoning the reader so `Drop` never re-blocks on join.
                         client.shared.detached.store(true, Ordering::Release);
-                        lock(&client.shared.writer).shutdown();
+                        client.shared.shutdown_link();
                         (
                             format!(
                                 "engine {} did not stop within {:?} and termination timed out after {:?}",

@@ -120,6 +120,8 @@ pub struct EngineControl {
     closing: Cancel,
     /// What every wait for a dial polls of [`Self::closing`].
     closed: Cancellation,
+    /// Instance-scoped engine-interface version window spoken by this control.
+    window: super::VersionWindow,
 }
 
 /// An engine's request link as its dial left it: its read half, its write half and its hello.
@@ -265,7 +267,16 @@ impl EngineControl {
             incoming: std::sync::Mutex::new(Incoming::default()),
             closing,
             closed,
+            window: super::VersionWindow::new(),
         })
+    }
+
+    /// Binds this control and its process socket handle to the owning daemon's [`VersionWindow`].
+    #[must_use]
+    pub(crate) fn with_window(mut self, window: super::VersionWindow) -> Self {
+        self.processes = self.processes.with_window(window.clone());
+        self.window = window;
+        self
     }
 
     /// Takes no engine's connection any more: every wait for a dial in progress fails, and so
@@ -482,7 +493,7 @@ impl EngineControl {
         control: &mut Connection,
     ) -> anyhow::Result<(Connection, Connection, u32, String)> {
         let (reader, mut writer, hello) = self.accept(engine, Exits::Owned(control), None)?;
-        let version = welcome(&mut writer, &hello, engine)?;
+        let version = welcome(&mut writer, &hello, engine, self.window.current())?;
         tracing::info!(engine, build = %hello.build, version, "the engine process connected; awaiting its start");
         Ok((reader, writer, version, hello.abi_identity))
     }
@@ -564,7 +575,7 @@ impl EngineControl {
         for (_, engine) in processes {
             let (reader, mut writer, hello) =
                 self.accept(*engine, Exits::Unreported, Some(abandoned))?;
-            let version = welcome(&mut writer, &hello, *engine)?;
+            let version = welcome(&mut writer, &hello, *engine, self.window.current())?;
             links.push((reader, writer, hello, version));
         }
 
@@ -627,7 +638,7 @@ impl EngineControl {
     ) -> anyhow::Result<EngineClient> {
         let exits = control.as_mut().map_or(Exits::Unreported, Exits::Passed);
         let (mut reader, mut writer, hello) = self.accept(engine, exits, abandoned)?;
-        let version = welcome(&mut writer, &hello, engine)?;
+        let version = welcome(&mut writer, &hello, engine, self.window.current())?;
         loop {
             // An attaching engine states its state right after the welcome.
             let message: wire::FromEngine = reader.recv_next()?;
@@ -1339,9 +1350,9 @@ impl Drop for Awaiting<'_> {
 /// welcome, written on `writer`, the link's write half: the daemon's half of the request
 /// interface's handshake, wherever the link was made (this control's request socket, or a pair a
 /// test made). The engine is served in the newest version of the engine interface both windows
-/// hold (this daemon's, [`crate::supervision::engine_window`]), which the welcome states; an
-/// engine whose window shares none with this daemon's, or one that states another number, is
-/// refused in the welcome with the typed refusal. Returns the version agreed on.
+/// hold (`window`), which the welcome states; an engine whose window shares none with `window`,
+/// or one that states another number, is refused in the welcome with the typed refusal. Returns
+/// the version agreed on.
 ///
 /// # Errors
 ///
@@ -1350,8 +1361,9 @@ pub(crate) fn welcome(
     writer: &mut Connection,
     hello: &wire::Hello,
     engine: u64,
+    window: service::Versions,
 ) -> anyhow::Result<u32> {
-    let agreed = proto::agree(hello.oldest, hello.newest, super::engine_window())
+    let agreed = proto::agree(hello.oldest, hello.newest, window)
         .map_err(wire::Refusal::of_versions)
         .and_then(|version| {
             if hello.engine == engine {
