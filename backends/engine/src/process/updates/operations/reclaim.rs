@@ -400,6 +400,7 @@ impl Drop for ReclaimWatch {
 struct TemporaryHost {
     class: u8,
     name: String,
+    region_number: u8,
     limit_units: u32,
     active_units: u32,
     limit_bytes: u64,
@@ -472,6 +473,14 @@ impl SwitchHostState {
         self.attached
             .iter()
             .map(|entry| (entry.class, (entry.active_units, entry.limit_units)))
+            .collect()
+    }
+
+    /// Per attached class: Storage Server region number assigned on initial attach/adopt.
+    fn attached_region_numbers(&self) -> BTreeMap<u8, u8> {
+        self.attached
+            .iter()
+            .map(|entry| (entry.class, entry.region_number))
             .collect()
     }
 
@@ -2447,9 +2456,13 @@ fn ensure_switch_host_attached(
                 .saturating_add(tail)
         })
         .collect();
-    let (attached_units, already_bytes) = {
+    let (attached_units, attached_regions, already_bytes) = {
         let state = lock(switch_host);
-        (state.attached_units(), state.attached_bytes())
+        (
+            state.attached_units(),
+            state.attached_region_numbers(),
+            state.attached_bytes(),
+        )
     };
     let host_available = platform::host::available_memory().unwrap_or(0);
     let reserve = storage::ServerSettings::default().host_reserve_bytes();
@@ -2477,20 +2490,137 @@ fn ensure_switch_host_attached(
         return Ok(());
     }
 
-    let mut entries: Vec<(u8, String, u64, u8)> = Vec::with_capacity(plans.len());
-    let mut raw_attachments = Vec::with_capacity(plans.len());
+    apply_switch_host_plans(
+        plans,
+        &attached_regions,
+        switch_host,
+        |attachment| lock(head).attach_host(attachment),
+        |names| {
+            let mut head = lock(head);
+            for name in names {
+                let _ = head.detach_host(name.clone());
+            }
+        },
+        |attachments, entries| {
+            binding
+                .attach_temporary_host_parts(attachments, entries)
+                .map_err(Into::into)
+        },
+        |names| {
+            let _ = binding.detach_temporary_host_parts(names);
+        },
+        |new_classes| {
+            ask(schedulers, |reply| {
+                Message::AttachHost(new_classes.clone(), host_link_bps, reply)
+            })
+            .map(drop)
+        },
+    )
+}
+
+/// Applies temporary switch-time host attachment and in-place growth plans while upholding the
+/// strict registration-before-publication invariant:
+/// - **In-place growth (`plan.is_growth == true`)**: extends CUDA host mapping registration on
+///   every local and peer worker BEFORE calling `attach_server` (`Request::AttachHost`) so the
+///   Storage Server never exposes newly grown units to concurrent `Store`/`Demote` copies while
+///   any rank's `HostMapping::registered_bytes` still reflects the smaller prefix. If another
+///   epoch concurrently extended the same shared canonical region beyond `target_units`, a
+///   follow-up registration covers the extra suffix.
+/// - **Initial attach (`plan.is_growth == false`)**: creates the region on the Storage Server
+///   first (while schedulers do not yet know the class has a host tier), maps and registers it on
+///   every local and peer worker, and only then opens the class on schedulers via
+///   `Message::AttachHost`.
+#[expect(clippy::too_many_arguments)]
+fn apply_switch_host_plans(
+    plans: Vec<crate::process::topology::ranks::SwitchHostAttachment>,
+    attached_regions: &BTreeMap<u8, u8>,
+    switch_host: &Mutex<SwitchHostState>,
+    mut attach_server: impl FnMut(storage::runtime::HostAttachment) -> Result<(u8, u32)>,
+    mut detach_server: impl FnMut(&[String]),
+    mut register_workers: impl FnMut(
+        &[storage::runtime::HostAttachment],
+        &[(u8, String, u64, u8)],
+    ) -> Result<()>,
+    mut detach_workers: impl FnMut(&[String]),
+    mut open_schedulers: impl FnMut(Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut growth_plans = Vec::new();
+    let mut new_plans = Vec::new();
+    for plan in plans {
+        if plan.is_growth
+            && let Some(&region_number) = attached_regions.get(&plan.class)
+        {
+            growth_plans.push((plan, region_number));
+        } else {
+            new_plans.push(plan);
+        }
+    }
+
+    // Phase 1: pre-register the target grown prefix on every local and peer worker before the
+    // Storage Server expands the live host region.
+    if !growth_plans.is_empty() {
+        let pre_attachments: Vec<storage::runtime::HostAttachment> = growth_plans
+            .iter()
+            .map(|(plan, _)| plan.attachment.clone())
+            .collect();
+        let pre_entries: Vec<(u8, String, u64, u8)> = growth_plans
+            .iter()
+            .map(|(plan, region_number)| {
+                (
+                    plan.class,
+                    plan.attachment.region.name.clone(),
+                    plan.attachment.region.part_bytes,
+                    *region_number,
+                )
+            })
+            .collect();
+        register_workers(&pre_attachments, &pre_entries)?;
+    }
+
+    // Phase 2: commit growth and initial-attach plans on the Storage Server.
+    let mut post_entries: Vec<(u8, String, u64, u8)> = Vec::new();
+    let mut post_attachments: Vec<storage::runtime::HostAttachment> = Vec::new();
     let mut new_classes = Vec::new();
     let mut newly_recorded = Vec::new();
-    let mut grown_updates: Vec<(u8, u32)> = Vec::new();
-    {
-        let mut head = lock(head);
-        for mut plan in plans {
+    let mut grown_updates: Vec<(u8, u8, u32)> = Vec::new();
+
+    let server_result: Result<()> = (|| {
+        for (mut plan, existing_region) in growth_plans {
             let class = plan.class;
             let name = plan.attachment.region.name.clone();
             let part_bytes = plan.attachment.region.part_bytes;
             let limit_units = plan.attachment.region.limit;
             let unit_bytes = plan.attachment.region.unit_bytes;
-            let (region_number, actual_units) = head.attach_host(plan.attachment.clone())?;
+            let pre_registered_units = plan.attachment.region.units;
+            let (region_number, actual_units) = attach_server(plan.attachment.clone())?;
+            plan.attachment.region.units = actual_units;
+            let pinned_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            tracing::info!(
+                class,
+                region = %name,
+                region_number,
+                active_units = actual_units,
+                limit_units,
+                part_bytes,
+                pinned_bytes,
+                limit_bytes = plan.limit_bytes,
+                is_growth = true,
+                "attached temporary switch-time host region for KV offload"
+            );
+            grown_updates.push((class, region_number, actual_units));
+            if actual_units > pre_registered_units || region_number != existing_region {
+                post_entries.push((class, name, part_bytes, region_number));
+                post_attachments.push(plan.attachment);
+            }
+        }
+
+        for mut plan in new_plans {
+            let class = plan.class;
+            let name = plan.attachment.region.name.clone();
+            let part_bytes = plan.attachment.region.part_bytes;
+            let limit_units = plan.attachment.region.limit;
+            let unit_bytes = plan.attachment.region.unit_bytes;
+            let (region_number, actual_units) = attach_server(plan.attachment.clone())?;
             plan.attachment.region.units = actual_units;
             let pinned_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
             tracing::info!(
@@ -2505,50 +2635,70 @@ fn ensure_switch_host_attached(
                 is_growth = plan.is_growth,
                 "attached temporary switch-time host region for KV offload"
             );
-            entries.push((class, name.clone(), part_bytes, region_number));
-            raw_attachments.push(plan.attachment);
+            post_entries.push((class, name.clone(), part_bytes, region_number));
+            post_attachments.push(plan.attachment);
             if plan.is_growth {
-                grown_updates.push((class, actual_units));
+                grown_updates.push((class, region_number, actual_units));
             } else {
                 new_classes.push(class);
                 newly_recorded.push(TemporaryHost {
                     class,
                     name,
+                    region_number,
                     limit_units,
                     active_units: actual_units,
                     limit_bytes: plan.limit_bytes,
                 });
             }
         }
+        Ok(())
+    })();
+
+    // Persist any already-committed growth before propagating errors from later plans.
+    if !grown_updates.is_empty() {
+        let mut state = lock(switch_host);
+        for &(class, region_number, active_units) in &grown_updates {
+            if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
+                entry.region_number = region_number;
+                entry.active_units = entry.active_units.max(active_units);
+            }
+        }
     }
 
-    let attach_result = binding.attach_temporary_host_parts(&raw_attachments, &entries);
-    if let Err(error) = attach_result {
+    if let Err(error) = server_result {
         if !newly_recorded.is_empty() {
             let names: Vec<String> = newly_recorded
                 .iter()
                 .map(|entry| entry.name.clone())
                 .collect();
-            let _ = binding.detach_temporary_host_parts(&names);
-            let mut head = lock(head);
-            for name in names {
-                let _ = head.detach_host(name);
-            }
+            detach_server(&names);
         }
-        return Err(error.into());
+        return Err(error);
     }
+
+    // Phase 3: map and register newly attached classes (plus any externally extended suffix) on
+    // every local and peer worker before opening new classes to schedulers.
+    if !post_entries.is_empty()
+        && let Err(error) = register_workers(&post_attachments, &post_entries)
+    {
+        if !newly_recorded.is_empty() {
+            let names: Vec<String> = newly_recorded
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            detach_workers(&names);
+            detach_server(&names);
+        }
+        return Err(error);
+    }
+
+    // Phase 4: open newly attached classes on schedulers and record them in `SwitchHostState`.
     if !new_classes.is_empty() {
-        ask(schedulers, |reply| {
-            Message::AttachHost(new_classes.clone(), host_link_bps, reply)
-        })?;
+        open_schedulers(new_classes)?;
     }
-    let mut state = lock(switch_host);
-    for (class, active_units) in grown_updates {
-        if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
-            entry.active_units = entry.active_units.max(active_units);
-        }
+    if !newly_recorded.is_empty() {
+        lock(switch_host).attached.extend(newly_recorded);
     }
-    state.attached.extend(newly_recorded);
     Ok(())
 }
 
@@ -2608,7 +2758,7 @@ pub(crate) fn adopt_existing_switch_host(
     let mut raw_attachments = Vec::new();
     let mut new_classes = Vec::new();
     let mut newly_recorded = Vec::new();
-    let mut grown_updates: Vec<(u8, u32, u64)> = Vec::new();
+    let mut grown_updates: Vec<(u8, u8, u32, u64)> = Vec::new();
     {
         let mut head = lock(head);
         for mut plan in plans {
@@ -2654,7 +2804,7 @@ pub(crate) fn adopt_existing_switch_host(
                 let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
                 entries.push((class, name, part_bytes, region_number));
                 raw_attachments.push(plan.attachment);
-                grown_updates.push((class, actual_units, limit_bytes));
+                grown_updates.push((class, region_number, actual_units, limit_bytes));
             } else {
                 plan.attachment.region.units = actual_units;
                 plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
@@ -2674,6 +2824,7 @@ pub(crate) fn adopt_existing_switch_host(
                 newly_recorded.push(TemporaryHost {
                     class,
                     name,
+                    region_number,
                     limit_units: actual_units,
                     active_units: actual_units,
                     limit_bytes,
@@ -2704,8 +2855,9 @@ pub(crate) fn adopt_existing_switch_host(
             })?;
         }
         let mut state = lock(switch_host);
-        for (class, active_units, limit_bytes) in grown_updates {
+        for (class, region_number, active_units, limit_bytes) in grown_updates {
             if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
+                entry.region_number = region_number;
                 entry.active_units = entry.active_units.max(active_units);
                 entry.limit_units = entry.limit_units.max(active_units);
                 entry.limit_bytes = entry.limit_bytes.max(limit_bytes);
@@ -3211,5 +3363,155 @@ mod tests {
         // Every 2D strided span stayed a single native 2D CopyOp (6 ops, not 12 unrolled rows).
         assert_eq!(rt.copy_engine().stats().ops_submitted, 6);
         assert_eq!(rt.copy_engine().stats().strided_ops_submitted, 6);
+    }
+
+    #[test]
+    fn switch_host_growth_registers_workers_before_expanding_storage_server() {
+        use crate::process::topology::ranks::SwitchHostAttachment;
+
+        let make_plan =
+            |class: u8, name: &str, units: u32, limit: u32, is_growth: bool| SwitchHostAttachment {
+                class,
+                attachment: storage::runtime::HostAttachment {
+                    region: storage::runtime::Region {
+                        name: name.to_owned(),
+                        tier: storage::runtime::Medium::Host,
+                        space: name.to_owned(),
+                        unit_bytes: 4 * 655360,
+                        part_bytes: 655360,
+                        reserved: 0,
+                        units,
+                        limit,
+                        memory: String::new(),
+                        segments: Vec::new(),
+                    },
+                    bindings: vec![(class, 1)],
+                    parts: Vec::new(),
+                },
+                limit_bytes: if is_growth {
+                    0
+                } else {
+                    u64::from(limit) * 4 * 655360
+                },
+                is_growth,
+            };
+
+        // Case 1: Mixed batch — class 0 grows in place (already attached as region 3) while class
+        // 2 is brand-new (assigned region 7 by Storage Server). Growth MUST register on workers
+        // strictly BEFORE Storage Server opens the expanded units, and brand-new class 2 MUST
+        // register on workers strictly BEFORE schedulers open it.
+        let switch_host = Mutex::new(SwitchHostState {
+            attached: vec![TemporaryHost {
+                class: 0,
+                name: "host kv 0 abc".to_owned(),
+                region_number: 3,
+                limit_units: 9388,
+                active_units: 368,
+                limit_bytes: 9388 * 4 * 655360,
+            }],
+            ..SwitchHostState::default()
+        });
+        let attached_regions = lock(&switch_host).attached_region_numbers();
+        let events: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        apply_switch_host_plans(
+            vec![
+                make_plan(0, "host kv 0 abc", 647, 9388, true),
+                make_plan(2, "host kv 2 def", 992, 14154, false),
+            ],
+            &attached_regions,
+            &switch_host,
+            |attach| {
+                let name = attach.region.name.clone();
+                let units = attach.region.units;
+                events
+                    .borrow_mut()
+                    .push(format!("server_attach:{name}:{units}"));
+                let num = if name.contains("kv 0") { 3 } else { 7 };
+                Ok((num, units))
+            },
+            |names| events.borrow_mut().push(format!("server_detach:{names:?}")),
+            |attachments, entries| {
+                for (attach, (class, name, _, num)) in attachments.iter().zip(entries) {
+                    events.borrow_mut().push(format!(
+                        "worker_reg:c{class}:{name}:r{num}:u{}",
+                        attach.region.units
+                    ));
+                }
+                Ok(())
+            },
+            |names| events.borrow_mut().push(format!("worker_detach:{names:?}")),
+            |classes| {
+                events.borrow_mut().push(format!("sched_open:{classes:?}"));
+                Ok(())
+            },
+        )
+        .expect("mixed growth + new attach succeeds");
+
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "worker_reg:c0:host kv 0 abc:r3:u647",
+                "server_attach:host kv 0 abc:647",
+                "server_attach:host kv 2 def:992",
+                "worker_reg:c2:host kv 2 def:r7:u992",
+                "sched_open:[2]",
+            ]
+        );
+        let state = lock(&switch_host);
+        assert_eq!(state.attached_units().get(&0), Some(&(647, 9388)));
+        assert_eq!(state.attached_units().get(&2), Some(&(992, 14154)));
+        assert_eq!(state.attached_region_numbers().get(&2), Some(&7));
+        drop(state);
+
+        // Case 2: If worker pre-registration fails during growth, Storage Server MUST NOT be
+        // called at all (zero unmapped units exposed).
+        let mut server_called = false;
+        let attached_regions = lock(&switch_host).attached_region_numbers();
+        let failed = apply_switch_host_plans(
+            vec![make_plan(0, "host kv 0 abc", 700, 9388, true)],
+            &attached_regions,
+            &switch_host,
+            |_| {
+                server_called = true;
+                Ok((3, 700))
+            },
+            |_| {},
+            |_, _| Err(anyhow::anyhow!("cuMemHostRegister failed")),
+            |_| {},
+            |_| Ok(()),
+        );
+        assert!(failed.is_err());
+        assert!(
+            !server_called,
+            "Storage Server must not expand host region when worker pre-registration fails"
+        );
+        assert_eq!(
+            lock(&switch_host).attached_units().get(&0),
+            Some(&(647, 9388))
+        );
+
+        // Case 3: If another epoch concurrently grew the shared canonical region further on
+        // Storage Server (`actual_units = 768 > target = 700`), a follow-up worker registration
+        // covers the extra suffix `768`.
+        let mut reg_units = Vec::new();
+        apply_switch_host_plans(
+            vec![make_plan(0, "host kv 0 abc", 700, 9388, true)],
+            &attached_regions,
+            &switch_host,
+            |_| Ok((3, 768)),
+            |_| {},
+            |attachments, _| {
+                reg_units.extend(attachments.iter().map(|a| a.region.units));
+                Ok(())
+            },
+            |_| {},
+            |_| Ok(()),
+        )
+        .expect("external concurrent growth follows up registration");
+        assert_eq!(reg_units, vec![700, 768]);
+        assert_eq!(
+            lock(&switch_host).attached_units().get(&0),
+            Some(&(768, 9388))
+        );
     }
 }
