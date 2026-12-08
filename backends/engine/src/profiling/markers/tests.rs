@@ -114,6 +114,149 @@ fn a_class_is_entered_as_its_forward() {
     );
 }
 
+/// Repeated `Markers::install` calls in co-resident epoch slots return the same process-wide
+/// `Markers` singleton without failing on the second slot.
+#[test]
+fn markers_install_is_idempotent_across_co_resident_slots() {
+    let first = Markers::install(Vec::new(), collect).expect("first slot install succeeds");
+    let second = Markers::install(Vec::new(), collect).expect("second slot install succeeds");
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(
+        Markers::installed().is_some_and(|installed| Arc::ptr_eq(installed, &first)),
+        "Markers::installed() must expose the shared process singleton"
+    );
+}
+
+/// Multi-slot device installation reuses existing per-device resources across same-layout and
+/// shrunken slots, expands incrementally when a successor slot adds GPUs (e.g. TP4 -> TP8),
+/// deduplicates repeated device ids, and preserves already-installed devices across a transient
+/// failure on a new device.
+#[test]
+fn install_missing_reuses_existing_devices_and_expands_incrementally() {
+    let devices: RwLock<BTreeMap<DeviceId, Arc<u32>>> = RwLock::new(BTreeMap::new());
+    let gate = Mutex::new(());
+    let mut allocations = 0u32;
+
+    // Slot 1: TP4 on GPUs 0..4 (with a duplicate DeviceId in the batch to verify deduplication).
+    install_missing(
+        &devices,
+        &gate,
+        vec![
+            (DeviceId(0), ()),
+            (DeviceId(1), ()),
+            (DeviceId(2), ()),
+            (DeviceId(3), ()),
+            (DeviceId(1), ()),
+        ],
+        |dev, _| {
+            allocations += 1;
+            Ok(dev.0 as u32 * 100 + allocations)
+        },
+    )
+    .expect("initial TP4 install succeeds");
+    assert_eq!(allocations, 4);
+    let slot1_ptrs: Vec<Arc<u32>> = (0..4)
+        .map(|i| Arc::clone(&devices.read().unwrap()[&DeviceId(i)]))
+        .collect();
+
+    // Slot 2: same-layout TP4 on GPUs 0..4 must allocate nothing and preserve existing entries.
+    install_missing(
+        &devices,
+        &gate,
+        (0..4).map(|i| (DeviceId(i), ())).collect(),
+        |_, _| {
+            allocations += 1;
+            Err(Error::State("existing device must not be re-allocated"))
+        },
+    )
+    .expect("same-layout second slot reuses installed devices");
+    assert_eq!(allocations, 4);
+
+    // Slot 3: shrunken TP2 on GPUs 0..2 reuses 0..2 and leaves 2..4 intact for draining slots.
+    install_missing(
+        &devices,
+        &gate,
+        vec![(DeviceId(0), ()), (DeviceId(1), ())],
+        |_, _| Err(Error::State("shrunken slot must reuse installed devices")),
+    )
+    .expect("shrunken slot succeeds");
+    assert_eq!(devices.read().unwrap().len(), 4);
+
+    // Slot 4: expansion TP4 -> TP8 fails transiently on GPU 5 after installing GPU 4.
+    let err = install_missing(
+        &devices,
+        &gate,
+        (0..8).map(|i| (DeviceId(i), ())).collect(),
+        |dev, _| {
+            if dev == DeviceId(5) {
+                return Err(Error::State("transient allocation failure on GPU 5"));
+            }
+            allocations += 1;
+            Ok(dev.0 as u32 * 100 + allocations)
+        },
+    )
+    .expect_err("transient error on new device must propagate");
+    assert!(err.to_string().contains("GPU 5"));
+    assert_eq!(
+        allocations, 5,
+        "only GPU 4 should have been allocated before failure"
+    );
+    let gpu4_ptr = Arc::clone(&devices.read().unwrap()[&DeviceId(4)]);
+
+    // Retry TP8 expansion: GPUs 0..5 are reused and only GPUs 5..8 are newly allocated.
+    install_missing(
+        &devices,
+        &gate,
+        (0..8).map(|i| (DeviceId(i), ())).collect(),
+        |dev, _| {
+            allocations += 1;
+            Ok(dev.0 as u32 * 100 + allocations)
+        },
+    )
+    .expect("retry completes remaining new devices");
+    assert_eq!(allocations, 8);
+    let table = devices.read().unwrap();
+    assert_eq!(table.len(), 8);
+    for (i, original) in slot1_ptrs.iter().enumerate() {
+        assert!(Arc::ptr_eq(&table[&DeviceId(i as i32)], original));
+    }
+    assert!(Arc::ptr_eq(&table[&DeviceId(4)], &gpu4_ptr));
+}
+
+/// Concurrent `install_missing` calls from overlapping co-resident slots build each device at
+/// most once.
+#[test]
+fn install_missing_serializes_concurrent_slots_without_duplicate_allocations() {
+    use std::sync::atomic::AtomicUsize;
+
+    let devices: Arc<RwLock<BTreeMap<DeviceId, Arc<i32>>>> = Arc::new(RwLock::new(BTreeMap::new()));
+    let gate = Arc::new(Mutex::new(()));
+    let builds = Arc::new(AtomicUsize::new(0));
+
+    std::thread::scope(|scope| {
+        for range in [0..4, 2..6] {
+            let devices = Arc::clone(&devices);
+            let gate = Arc::clone(&gate);
+            let builds = Arc::clone(&builds);
+            scope.spawn(move || {
+                install_missing(
+                    &devices,
+                    &gate,
+                    range.map(|i| (DeviceId(i), ())).collect(),
+                    |dev, _| {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        Ok(dev.0)
+                    },
+                )
+                .expect("concurrent slot install succeeds");
+            });
+        }
+    });
+
+    assert_eq!(builds.load(Ordering::Relaxed), 6);
+    assert_eq!(devices.read().unwrap().len(), 6);
+}
+
 /// The spans the device tests' markers passed on.
 static SPANS: Mutex<Vec<Closed>> = Mutex::new(Vec::new());
 
