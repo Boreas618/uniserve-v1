@@ -53,6 +53,133 @@ fn a_frame_carries_its_descriptor_and_the_receiver_maps_the_bytes() {
 }
 
 #[test]
+fn host_control_spawn_epoch_carries_sealed_launch_memfd_and_acks() {
+    use std::io::Read as _;
+
+    use proto::process::{self, from_host, to_host};
+
+    let (daemon_end, host_end) = UnixStream::pair().unwrap();
+    let mut daemon = Connection::new(daemon_end).unwrap();
+    let mut host = Connection::new(host_end).unwrap();
+
+    // Host announces itself with `HostHello`.
+    host.deliver(&process::FromHost {
+        kind: Some(from_host::Kind::Hello(process::HostHello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: proto::ENGINE_BUILD.to_owned(),
+            initial_engine: 1,
+        })),
+    })
+    .unwrap();
+    let hello: process::FromHost = daemon.recv(Duration::from_secs(5)).unwrap().unwrap();
+    match hello.kind {
+        Some(from_host::Kind::Hello(hello)) => {
+            assert_eq!(hello.newest, proto::EPOCH_SLOTS);
+            assert_eq!(hello.initial_engine, 1);
+            assert_eq!(hello.build, proto::ENGINE_BUILD);
+        }
+        other => panic!("expected HostHello, got {other:?}"),
+    }
+
+    // Daemon sends `SpawnEpoch` with a sealed launch memfd over SCM_RIGHTS.
+    let payload = br#"{"engine":2,"epoch":2}"#;
+    let memfd = service::sealed_memfd(c"hlse-launch-test", payload).unwrap();
+    daemon
+        .send_with(
+            &process::ToHost {
+                kind: Some(to_host::Kind::SpawnEpoch(process::SpawnEpoch {
+                    request_id: 7,
+                    engine: 2,
+                    inherited_count: 0,
+                    has_req_fd: false,
+                    has_proc_fd: false,
+                    launch: Vec::new(),
+                })),
+            },
+            &[memfd.as_fd()],
+        )
+        .unwrap();
+    drop(memfd);
+
+    let (cmd, mut fds): (process::ToHost, _) =
+        host.recv_with(Duration::from_secs(5)).unwrap().unwrap();
+    match cmd.kind {
+        Some(to_host::Kind::SpawnEpoch(spawn)) => {
+            assert_eq!(spawn.request_id, 7);
+            assert_eq!(spawn.engine, 2);
+            assert_eq!(spawn.inherited_count, 0);
+            assert!(!spawn.has_req_fd);
+            assert!(!spawn.has_proc_fd);
+            assert!(spawn.launch.is_empty());
+        }
+        other => panic!("expected SpawnEpoch, got {other:?}"),
+    }
+    assert_eq!(fds.len(), 1);
+    let mut read = Vec::new();
+    std::fs::File::from(fds.remove(0))
+        .read_to_end(&mut read)
+        .unwrap();
+    assert_eq!(read, payload);
+
+    // Host replies with `EpochSpawned`, then daemon sends `StopEpoch` and host replies `EpochExited`.
+    host.deliver(&process::FromHost {
+        kind: Some(from_host::Kind::EpochSpawned(process::EpochSpawned {
+            request_id: 7,
+            engine: 2,
+            error: String::new(),
+        })),
+    })
+    .unwrap();
+    let ack: process::FromHost = daemon.recv(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(matches!(
+        ack.kind,
+        Some(from_host::Kind::EpochSpawned(process::EpochSpawned {
+            request_id: 7,
+            engine: 2,
+            ref error,
+        })) if error.is_empty()
+    ));
+
+    daemon
+        .deliver(&process::ToHost {
+            kind: Some(to_host::Kind::StopEpoch(process::StopEpoch {
+                engine: 2,
+                reason: String::new(),
+            })),
+        })
+        .unwrap();
+    let stop: process::ToHost = host.recv(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(matches!(
+        stop.kind,
+        Some(to_host::Kind::StopEpoch(process::StopEpoch {
+            engine: 2,
+            ..
+        }))
+    ));
+
+    host.deliver(&process::FromHost {
+        kind: Some(from_host::Kind::EpochExited(process::EpochExited {
+            engine: 2,
+            code: 0,
+            reason: String::new(),
+            sticky_fault: false,
+        })),
+    })
+    .unwrap();
+    let exited: process::FromHost = daemon.recv(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(matches!(
+        exited.kind,
+        Some(from_host::Kind::EpochExited(process::EpochExited {
+            engine: 2,
+            code: 0,
+            sticky_fault: false,
+            ..
+        }))
+    ));
+}
+
+#[test]
 fn a_network_artifact_preserves_its_bytes_across_parts() {
     let listener = Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let mut sender = Connection::connect(listener.endpoint()).unwrap();

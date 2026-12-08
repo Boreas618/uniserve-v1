@@ -1333,3 +1333,101 @@ message Exited {
   optional uint64 connection = 1;
   Exit exit = 2;
 }
+
+// ============================================================================
+// Resident EngineHost control channel (`--host-control FD`, local Unix socketpair)
+// ============================================================================
+//
+// Each node's supervisor spawns at most one resident `hlse engine` host process per
+// `(deployment, build)` and hands it one end of a Unix socketpair (`proto::HOST_CONTROL_OPTION`).
+// Same-build epochs on that node run as logical `EpochSlot`s inside that resident process via
+// `ToHost::SpawnEpoch` / `ToHost::StopEpoch`; cross-build upgrades still start a separate OS
+// process for the new build.
+
+// First frame sent by a newly spawned `hlse engine` host over `--host-control`, advertising
+// that it supports in-process `EpochSlot` multiplexing for `build`.
+message HostHello {
+  // Engine interface version window spoken by this host (`proto::ENGINE_INTERFACE`).
+  uint32 oldest = 1;
+  uint32 newest = 2;
+  // Engine build digest (`builder::sysroot::engine_build()`).
+  string build = 3;
+  // Launch generation (`EngineArgs.engine`) of the initial slot started via `--launch`.
+  uint64 initial_engine = 4;
+}
+
+// Supervisor -> resident `hlse engine` host over `--host-control`.
+message ToHost {
+  oneof kind {
+    SpawnEpoch spawn_epoch = 1;
+    StopEpoch stop_epoch = 2;
+  }
+}
+
+// Start a new logical `EpochSlot` inside this resident `hlse engine` host.
+//
+// Attached `SCM_RIGHTS` descriptors (in strict order on the local Unix socketpair):
+//   - fd[0]: sealed `memfd` containing JSON-encoded `proto::config::EngineArgs`
+//   - fd[1..1+inherited_count]: optional reserved world TCP listener sockets
+//     (`[channel, store]` when `world.inherited` is present; 0 on single-node worlds)
+//   - optional `req_fd` when `has_req_fd` is true
+//   - optional `proc_fd` when `has_proc_fd` is true
+//
+// When `has_req_fd` and `has_proc_fd` are false (the default), the new slot dials
+// `launch.requests` and `launch.processes` identically to the initial slot.
+message SpawnEpoch {
+  // Correlates with `FromHost.epoch_spawned`.
+  uint64 request_id = 1;
+  // Engine launch generation (`EngineArgs.engine`), unique per slot.
+  uint64 engine = 2;
+  // Number of reserved world TCP listener descriptors attached after fd[0].
+  uint32 inherited_count = 3;
+  // Whether a pre-connected request-interface socket fd is attached after inherited listeners.
+  bool has_req_fd = 4;
+  // Whether a pre-connected process-interface socket fd is attached after `req_fd`.
+  bool has_proc_fd = 5;
+  // Optional JSON-encoded `proto::config::EngineArgs` fallback when no `SCM_RIGHTS` memfd is
+  // attached (empty on normal Unix socketpair sends where fd[0] carries the sealed memfd).
+  bytes launch = 6;
+}
+
+// Gracefully stop one logical `EpochSlot` inside this host without disturbing sibling slots
+// or resetting the hardware runtime while other slots live. When the last active slot exits,
+// the host resets its hardware runtime and exits cleanly.
+message StopEpoch {
+  // Engine launch generation (`EngineArgs.engine`) of the slot to stop.
+  uint64 engine = 1;
+  // Optional reason for stopping the slot (empty on planned stop).
+  string reason = 2;
+}
+
+// Resident `hlse engine` host -> Supervisor over `--host-control`.
+message FromHost {
+  oneof kind {
+    HostHello hello = 1;
+    EpochSpawned epoch_spawned = 2;
+    EpochExited epoch_exited = 3;
+  }
+}
+
+// Acknowledgement of `ToHost.spawn_epoch`.
+message EpochSpawned {
+  uint64 request_id = 1;
+  uint64 engine = 2;
+  // Empty on success; non-empty when the host refused the spawn (e.g. host is exiting or
+  // observed a sticky device fault), telling the supervisor to mark the host draining and
+  // start a fresh host process.
+  string error = 3;
+}
+
+// Notification that one logical `EpochSlot` inside this host exited.
+message EpochExited {
+  uint64 engine = 1;
+  // Exit code (`0` on clean slot shutdown, non-zero on failure).
+  int32 code = 2;
+  // Failure or exit reason (empty on clean shutdown).
+  string reason = 3;
+  // True when the slot ended due to an unrecoverable device sticky fault and the host OS
+  // process itself is terminating so no further `SpawnEpoch` may target it.
+  bool sticky_fault = 4;
+}
