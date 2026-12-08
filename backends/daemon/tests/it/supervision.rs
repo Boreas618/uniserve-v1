@@ -422,3 +422,360 @@ fn a_gpu_of_another_deployment_refuses_the_engine_naming_it() {
     let started = other.start(on_gpus(2, vec![1]));
     assert!(started.runs());
 }
+
+/// Builds a stand-in `Spawn` naming `processes` so the stand-in writes `started.<generation>`
+/// beside the Unix socket once ready (after `HostHello` for host models).
+fn host_launch(
+    node_address: &str,
+    host: &str,
+    group: &str,
+    rank: u32,
+    generation: u64,
+    model_name: &str,
+) -> proto::process::Spawn {
+    let mut args = engine_args(model_name);
+    args.engine = generation;
+    args.processes = node_address.to_owned();
+    proto::process::Spawn {
+        host: host.into(),
+        group: group.into(),
+        rank,
+        generation,
+        inherit: Vec::new(),
+        launch: serde_json::to_vec(&args).unwrap(),
+    }
+}
+
+/// Waits until the stand-in wrote `started.<generation>` in `directory`, then round-trips two
+/// `Nodes` requests so the leader service loop has definitely polled the `--host-control` channel
+/// and processed `HostHello`.
+fn await_host_ready(directory: &std::path::Path, engine: &mut Engine, generation: u64) {
+    let marker = directory.join(format!("started.{generation}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stand-in never wrote {}",
+            marker.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    engine.request(request::Kind::Nodes(Default::default()));
+    engine.request(request::Kind::Nodes(Default::default()));
+}
+
+/// Same-build launches multiplex into one resident OS process over `--host-control`: a launch
+/// pipelined while the first host is still in `HostPhase::Starting` defers and shares that host
+/// once `HostHello` arrives, and a subsequent launch on the `HostPhase::Ready` host receives both
+/// its sealed `EngineArgs` memfd and reserved TCP store listener via `SCM_RIGHTS`.
+#[test]
+fn same_build_spawns_multiplex_into_one_resident_host_and_pass_reserved_sockets() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = Node::start(&directory, "node");
+    let mut engine = Engine::connect(node.address());
+
+    // Pipeline slot 1 and slot 2 back-to-back so slot 2 exercises `HostPhase::Starting` deferral.
+    let req1 = engine.send(request::Kind::Spawn(host_launch(
+        node.address(),
+        "node",
+        "group",
+        0,
+        1,
+        model::HOST,
+    )));
+    let req2 = engine.send(request::Kind::Spawn(host_launch(
+        node.address(),
+        "node",
+        "group",
+        1,
+        2,
+        model::HOST,
+    )));
+    let pid1 = match engine.reply(req1).kind {
+        Some(reply::Kind::Spawned(spawned)) => spawned.pid,
+        other => panic!("slot 1 spawn failed: {other:?}"),
+    };
+    let pid2 = match engine.reply(req2).kind {
+        Some(reply::Kind::Spawned(spawned)) => spawned.pid,
+        other => panic!("slot 2 deferred spawn failed: {other:?}"),
+    };
+    assert_eq!(
+        pid1, pid2,
+        "same-build slots must share one resident OS PID"
+    );
+
+    // Reserve a store socket and spawn slot 3 onto the already-Ready resident host.
+    let store = engine.reserve("node", "group", false);
+    let mut spawn3 = host_launch(
+        node.address(),
+        "node",
+        "group",
+        0,
+        3,
+        model::HOST_SERVES_STORE,
+    );
+    spawn3.inherit = vec![store.reservation];
+    let pid3 = engine.spawn(spawn3);
+    assert_eq!(
+        pid3, pid1,
+        "slot 3 must multiplex into the same resident host"
+    );
+
+    // Connecting to slot 3's reserved store proves the listener fd crossed SCM_RIGHTS intact.
+    let peer = TcpStream::connect(&store.address).unwrap();
+    let mut served = String::new();
+    std::io::BufReader::new(peer)
+        .read_line(&mut served)
+        .unwrap();
+    assert_eq!(served, "served 3\n");
+
+    for gen_id in [1, 2, 3] {
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join(format!("started.{gen_id}"))).unwrap(),
+            gen_id.to_string()
+        );
+    }
+}
+
+/// Stopping one generation or closing one client connection inside a shared resident host sends
+/// `ToHost::StopEpoch` only for the targeted slot while keeping sibling slots and the shared OS
+/// process alive; stopping the final remaining slot cleanly drains and reaps the OS process.
+#[test]
+fn stopping_one_slot_or_closing_its_connection_preserves_sibling_slots_in_shared_host() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = Node::start(&directory, "node");
+    let mut conn_a = Engine::connect(node.address());
+    let mut conn_b = Engine::connect(node.address());
+
+    let pid1 = conn_a.spawn(host_launch(
+        node.address(),
+        "node",
+        "group-a",
+        0,
+        1,
+        model::HOST,
+    ));
+    let host_proc = crate::support::Process::of(pid1);
+    let pid2 = conn_b.spawn(host_launch(
+        node.address(),
+        "node",
+        "group-b",
+        0,
+        2,
+        model::HOST,
+    ));
+    let pid3 = conn_b.spawn(host_launch(
+        node.address(),
+        "node",
+        "group-b",
+        1,
+        3,
+        model::HOST,
+    ));
+    assert_eq!(pid1, pid2);
+    assert_eq!(pid1, pid3);
+
+    // 1. Stop only generation 2 on conn_b: slot 2 exits cleanly while the shared host keeps running.
+    let stop2 = conn_b.request(request::Kind::Stop(proto::process::Stop {
+        group: "group-b".into(),
+        generation: Some(2),
+    }));
+    assert_eq!(stop2.error, "");
+    assert_eq!(
+        stop2.kind,
+        Some(reply::Kind::Stopped(proto::process::Stopped {
+            exited: vec![2],
+        }))
+    );
+    let exit2 = conn_b.exit();
+    assert_eq!(
+        (exit2.generation, exit2.status.as_str()),
+        (2, "exit status: 0")
+    );
+    assert!(
+        host_proc.runs(),
+        "stopping one slot must not terminate sibling slots in the resident host"
+    );
+
+    // 2. Drop conn_a: releases slot 1 via StopEpoch while slot 3 still keeps the host alive.
+    drop(conn_a);
+    conn_b.request(request::Kind::Nodes(Default::default()));
+    conn_b.request(request::Kind::Nodes(Default::default()));
+    assert!(
+        host_proc.runs(),
+        "closing one connection must not kill sibling slots owned by another connection"
+    );
+    assert_eq!(
+        conn_b.reported_exits(),
+        0,
+        "slot 3 must not exit when conn_a closes"
+    );
+
+    // 3. Stop the final slot (generation 3): resident host exits cleanly and is reaped.
+    let stop3 = conn_b.request(request::Kind::Stop(proto::process::Stop {
+        group: "group-b".into(),
+        generation: Some(3),
+    }));
+    assert_eq!(stop3.error, "");
+    assert_eq!(
+        stop3.kind,
+        Some(reply::Kind::Stopped(proto::process::Stopped {
+            exited: vec![3],
+        }))
+    );
+    let exit3 = conn_b.exit();
+    assert_eq!(
+        (exit3.generation, exit3.status.as_str()),
+        (3, "exit status: 0")
+    );
+    assert!(
+        !host_proc.runs(),
+        "resident host must exit and be reaped once its final slot stops"
+    );
+}
+
+/// If a resident host declines `SpawnEpoch` with `"host is exiting"` (last-slot exit race),
+/// `Supervisor` restores the launch's reserved listener sockets and seamlessly starts a fresh OS
+/// host process that inherits them.
+#[test]
+fn last_slot_exit_race_falls_back_to_fresh_host_and_preserves_reserved_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = Node::start(&directory, "node");
+    let mut engine = Engine::connect(node.address());
+
+    let pid1 = engine.spawn(host_launch(
+        node.address(),
+        "node",
+        "group",
+        0,
+        1,
+        model::HOST_EXITING_RACE,
+    ));
+    await_host_ready(directory.path(), &mut engine, 1);
+
+    let store = engine.reserve("node", "group", false);
+    let mut args2 = engine_args(model::HOST_SERVES_STORE);
+    args2.engine = 2;
+    args2.processes = node.address().to_owned();
+    args2.world = Some(proto::config::World {
+        scheduler: 2,
+        channel: store.address.clone(),
+        store: store.address.clone(),
+        peers: 0,
+        inherited: Some(proto::config::Sockets {
+            channel: store.descriptor,
+            store: store.descriptor,
+        }),
+    });
+    let spawn2 = proto::process::Spawn {
+        host: "node".into(),
+        group: "group".into(),
+        rank: 0,
+        generation: 2,
+        inherit: vec![store.reservation],
+        launch: serde_json::to_vec(&args2).unwrap(),
+    };
+
+    // Host 1 declines with "host is exiting"; Supervisor transparently restores `store` and
+    // starts a fresh OS host process for slot 2.
+    let pid2 = engine.spawn(spawn2);
+    assert_ne!(
+        pid2, pid1,
+        "declined SpawnEpoch must fall back to a fresh OS host process"
+    );
+
+    let peer = TcpStream::connect(&store.address).unwrap();
+    let mut served = String::new();
+    std::io::BufReader::new(peer)
+        .read_line(&mut served)
+        .unwrap();
+    assert_eq!(served, "served 2\n");
+}
+
+/// When one slot inside a multi-slot resident host suffers a sticky GPU fault and the host exits,
+/// `Supervisor` deregisters the dead host, fans out `Exit` reports carrying the hard GPU fault
+/// reason to EVERY connection hosting a slot in that process, unblocks `Stop` immediately, and
+/// launches subsequent relaunches inside a fresh OS host process.
+#[test]
+fn shared_host_sticky_fault_fans_out_exits_to_every_connection_and_relaunches_fresh_host() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = Node::start(&directory, "node");
+    let mut conn_a = Engine::connect(node.address());
+    let mut conn_b = Engine::connect(node.address());
+    let mut conn_c = Engine::connect(node.address());
+
+    let pid1 = conn_a.spawn(host_launch(
+        node.address(),
+        "node",
+        "replica-a",
+        0,
+        1,
+        model::HOST,
+    ));
+    let dead_host = crate::support::Process::of(pid1);
+    let pid2 = conn_b.spawn(host_launch(
+        node.address(),
+        "node",
+        "replica-b",
+        0,
+        2,
+        model::HOST,
+    ));
+    assert_eq!(pid1, pid2);
+
+    // Slot 3 multiplexes onto the same host and immediately triggers a sticky CUDA fault.
+    let pid3 = conn_c.spawn(host_launch(
+        node.address(),
+        "node",
+        "replica-c",
+        0,
+        3,
+        model::HOST_STICKY_FAULT,
+    ));
+    assert_eq!(pid3, pid1);
+
+    // Every connection receives an Exit report naming its own slot and carrying the sticky fault.
+    let exit_a = conn_a.exit();
+    let exit_b = conn_b.exit();
+    let exit_c = conn_c.exit();
+    assert_eq!((exit_a.group.as_str(), exit_a.generation), ("replica-a", 1));
+    assert_eq!((exit_b.group.as_str(), exit_b.generation), ("replica-b", 2));
+    assert_eq!((exit_c.group.as_str(), exit_c.generation), ("replica-c", 3));
+    for exit in [&exit_a, &exit_b, &exit_c] {
+        assert!(
+            daemon::wal::is_hard_gpu_fault(&exit.reason),
+            "expected hard GPU fault reason on fanned-out exit: {exit:?}"
+        );
+    }
+    dead_host.wait();
+
+    // `Stop` (as `EngineClient::stop_process` sends on EOF) succeeds immediately on dead slots.
+    let stop_a = conn_a.request(request::Kind::Stop(proto::process::Stop {
+        group: "replica-a".into(),
+        generation: Some(1),
+    }));
+    assert_eq!(stop_a.error, "");
+
+    // Relaunching after the crash starts a brand-new OS host process and multiplexes onto it.
+    let pid4 = conn_a.spawn(host_launch(
+        node.address(),
+        "node",
+        "replica-a",
+        0,
+        4,
+        model::HOST,
+    ));
+    assert_ne!(pid4, pid1, "relaunch must start a fresh OS host process");
+    let pid5 = conn_b.spawn(host_launch(
+        node.address(),
+        "node",
+        "replica-b",
+        0,
+        5,
+        model::HOST,
+    ));
+    assert_eq!(
+        pid5, pid4,
+        "subsequent relaunched slots must multiplex into the new resident host"
+    );
+}

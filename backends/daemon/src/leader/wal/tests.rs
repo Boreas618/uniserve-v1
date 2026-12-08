@@ -1300,3 +1300,118 @@ fn cancel_trial_clears_trial_state_without_terminating_healthy_streams() {
     assert!(!after.trial_tainted);
     assert_eq!(after.terminated_reason, None);
 }
+
+/// When two replicas sharing a resident host suffer simultaneous engine loss
+/// (`MigrationCause::Loss`), host-RAM WAL replay resumes every in-flight request across both
+/// replicas onto freshly launched replacement engines without dropping tokens or re-emitting
+/// scheduling events.
+#[tokio::test]
+async fn simultaneous_shared_host_loss_recovers_all_in_flight_requests_losslessly() {
+    let (lost_a, _) = scripted_client(1, |_| {
+        let mut out = vec![scheduling()];
+        for i in 0..4u32 {
+            out.push(Event::TextToken {
+                id: u32::from(b'a') + i,
+                logprob: None,
+            });
+        }
+        out.push(migratable(MigrationCause::Loss, 0, &[]));
+        out
+    });
+    let (lost_b, _) = scripted_client(1, |_| {
+        let mut out = vec![scheduling()];
+        for i in 0..6u32 {
+            out.push(Event::TextToken {
+                id: u32::from(b'k') + i,
+                logprob: None,
+            });
+        }
+        out.push(migratable(MigrationCause::Loss, 0, &[]));
+        out
+    });
+    let lost_a = Arc::new(lost_a);
+    let lost_b = Arc::new(lost_b);
+    let leader = crate::test_support::leader_over(
+        "sim-model".into(),
+        vec![Arc::clone(&lost_a), Arc::clone(&lost_b)],
+    );
+    let hold_a = Arc::clone(&leader.replicas()[0].hold);
+    let hold_b = Arc::clone(&leader.replicas()[1].hold);
+
+    let (mut events_a, _) = leader
+        .submit(Request::Generation(Box::new(request(120))))
+        .await
+        .unwrap();
+    let (mut events_b, _) = leader
+        .submit(Request::Generation(Box::new(request(150))))
+        .await
+        .unwrap();
+
+    // Simultaneous shared-host crash holds both replicas while the fresh host restarts.
+    hold_a.set_target(HoldTarget::Holding);
+    hold_b.set_target(HoldTarget::Holding);
+
+    // Drain the tokens emitted before the shared host crashed.
+    let (mut tokens_a, mut sched_a) = (0, 0);
+    while tokens_a < 4 {
+        match events_a.recv().await {
+            Some(Event::TextToken { .. }) => tokens_a += 1,
+            Some(Event::Scheduled { .. }) => sched_a += 1,
+            Some(_) => {}
+            None => panic!("replica A stream closed before shared host loss"),
+        }
+    }
+    let (mut tokens_b, mut sched_b) = (0, 0);
+    while tokens_b < 4 {
+        match events_b.recv().await {
+            Some(Event::TextToken { .. }) => tokens_b += 1,
+            Some(Event::Scheduled { .. }) => sched_b += 1,
+            Some(_) => {}
+            None => panic!("replica B stream closed before shared host loss"),
+        }
+    }
+
+    // Both replicas recover onto fresh replacement engines (epoch 2).
+    hold_a.set_target(HoldTarget::Engine(client()));
+    hold_b.set_target(HoldTarget::Engine(client()));
+
+    let finish_a = loop {
+        match events_a.recv().await {
+            Some(Event::TextToken { .. }) => tokens_a += 1,
+            Some(Event::Scheduled { .. }) => sched_a += 1,
+            Some(event @ Event::Finished { .. }) => break event,
+            Some(event) if event.is_terminal() => panic!("replica A failed: {event:?}"),
+            Some(_) => {}
+            None => panic!("replica A ended without finish"),
+        }
+    };
+    let finish_b = loop {
+        match events_b.recv().await {
+            Some(Event::TextToken { .. }) => tokens_b += 1,
+            Some(Event::Scheduled { .. }) => sched_b += 1,
+            Some(event @ Event::Finished { .. }) => break event,
+            Some(event) if event.is_terminal() => panic!("replica B failed: {event:?}"),
+            Some(_) => {}
+            None => panic!("replica B ended without finish"),
+        }
+    };
+
+    assert_eq!((tokens_a, sched_a), (120, 1));
+    assert_eq!((tokens_b, sched_b), (150, 1));
+    assert!(matches!(
+        finish_a,
+        Event::Finished {
+            prompt_tokens: 4,
+            completion_tokens: 120,
+            ..
+        }
+    ));
+    assert!(matches!(
+        finish_b,
+        Event::Finished {
+            prompt_tokens: 4,
+            completion_tokens: 150,
+            ..
+        }
+    ));
+}

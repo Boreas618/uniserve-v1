@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -56,7 +56,7 @@ use service::{Checkpointable as _, Connection, FdTable, Listener, ListenerSnapsh
 use crate::supervision::claims::{self, ClaimHolder};
 use crate::supervision::lease::Lease;
 use crate::supervision::supervisor::{
-    Asker, LiveProcess, Owner, PreviousImage, Reaped, Supervisor, SupervisorSnapshot,
+    Asker, LiveProcess, Owner, PreviousImage, Reaped, SpawnOutcome, Supervisor, SupervisorSnapshot,
 };
 use crate::supervision::{Greeting, Start};
 
@@ -200,10 +200,18 @@ impl Local {
             ..Reply::default()
         };
         match &request.kind {
-            Some(request::Kind::Spawn(spawn)) => match self.supervisor.spawn(owner, asker, spawn) {
-                Ok(pid) => reply.kind = Some(reply::Kind::Spawned(Spawned { pid })),
-                Err(error) => reply.error = error,
-            },
+            Some(request::Kind::Spawn(spawn)) => {
+                match self
+                    .supervisor
+                    .spawn_or_defer(owner, asker, request.id, spawn)
+                {
+                    Ok(SpawnOutcome::Spawned(pid)) => {
+                        reply.kind = Some(reply::Kind::Spawned(Spawned { pid }));
+                    }
+                    Ok(SpawnOutcome::Pending) => return None,
+                    Err(error) => reply.error = error,
+                }
+            }
             Some(request::Kind::Stop(stop)) => {
                 self.supervisor
                     .stop(owner, asker, (&stop.group, stop.generation), request.id);
@@ -441,14 +449,17 @@ impl Local {
             .collect()
     }
 
-    /// The descriptors whose readiness this node's part acts on: one per supervised process,
-    /// readable once it exited, the Storage Server's start, readable once it ended, and the
-    /// descriptions' wake, readable once one ended.
-    fn descriptors(&self) -> impl Iterator<Item = RawFd> + '_ {
-        self.supervisor
-            .exit_descriptors()
-            .chain(self.claims.descriptor())
-            .chain(self.descriptions.descriptor())
+    /// The poll descriptors whose readiness this node's part acts on: supervised host pidfds and
+    /// `--host-control` channels, the Storage Server's start, and the descriptions' wake.
+    fn poll_fds(&self) -> Vec<libc::pollfd> {
+        let mut fds = self.supervisor.poll_fds();
+        if let Some(fd) = self.claims.descriptor() {
+            fds.push(::service::readable_fd(fd));
+        }
+        if let Some(fd) = self.descriptions.descriptor() {
+            fds.push(::service::readable_fd(fd));
+        }
+        fds
     }
 }
 
@@ -1105,10 +1116,12 @@ impl MemberState {
         mut self,
         fds: &mut FdTable,
     ) -> Result<ServiceSnapshot, MemberCheckpointError> {
-        if !self.leader.can_checkpoint() {
+        if !self.leader.can_checkpoint() || !self.local.supervisor.can_checkpoint() {
             return Err(MemberCheckpointError {
                 state: Some(Box::new(self)),
-                error: anyhow::anyhow!("the leader connection still has frames to write"),
+                error: anyhow::anyhow!(
+                    "the leader connection or a supervised host still has frames or spawns in flight"
+                ),
             });
         }
         let local = match self.local.checkpoint_in_place(fds) {
@@ -1335,6 +1348,7 @@ pub(crate) fn serve_member(
     let mut pending_exec: Option<PendingMemberExec> = None;
     loop {
         if leader.can_checkpoint()
+            && local.supervisor.can_checkpoint()
             && let Some(pending) = pending_exec.take()
         {
             let state = MemberState {
@@ -1355,7 +1369,7 @@ pub(crate) fn serve_member(
         }
         // The service checkpoints between two rounds at which the leader's connection can
         // checkpoint: a round writes what it still had to write.
-        if stop.checkpoint() && leader.can_checkpoint() {
+        if stop.checkpoint() && leader.can_checkpoint() && local.supervisor.can_checkpoint() {
             let mut fds = FdTable::new();
             let local = match local.checkpoint_in_place(&mut fds) {
                 Ok(snap) => snap,
@@ -1524,7 +1538,7 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::MemberExec(request)),
                 })) => {
-                    if leader.can_checkpoint() {
+                    if leader.can_checkpoint() && local.supervisor.can_checkpoint() {
                         return Ok(Ended::MemberExec(Box::new(IncomingMemberExec {
                             request,
                             state: MemberState {
@@ -1551,7 +1565,7 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::MemberExecRollback(rollback)),
                 })) => {
-                    if leader.can_checkpoint() {
+                    if leader.can_checkpoint() && local.supervisor.can_checkpoint() {
                         return Ok(Ended::MemberExecRollback {
                             id: rollback.id,
                             state: Box::new(MemberState {
@@ -1590,6 +1604,7 @@ pub(crate) fn serve_member(
             .supervisor
             .stopped()
             .into_iter()
+            .chain(local.supervisor.spawned())
             .chain(local.settled())
             .chain(local.described())
         {
@@ -1625,7 +1640,7 @@ pub(crate) fn serve_member(
         // sessions that are ending again, or the lease's next heartbeat or end end the wait.
         let mut descriptors = leader.poll_fds().to_vec();
         descriptors.push(stop.waker.poll_fd());
-        descriptors.extend(local.descriptors().map(::service::readable_fd));
+        descriptors.extend(local.poll_fds());
         service::wait_ready(&mut descriptors, wake)?;
         stop.waker.drain();
     }
