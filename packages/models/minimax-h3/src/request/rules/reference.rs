@@ -1,7 +1,7 @@
 //! Reference validation, task selection, sizing options, and image/video reference preparation
 //! rules for MiniMax-H3 requests.
 
-use qwen3_vl::{ProcessorConfig, sample_frames};
+use layers::vision::{ProcessorConfig, sample_frames};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 

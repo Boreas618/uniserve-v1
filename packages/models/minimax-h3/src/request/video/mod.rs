@@ -7,7 +7,7 @@ pub mod resolution;
 
 use std::fmt;
 
-use qwen3_vl::VisionGrid;
+use layers::vision::VisionGrid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 

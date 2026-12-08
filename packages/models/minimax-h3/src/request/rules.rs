@@ -1,10 +1,10 @@
 //! MiniMax-H3 request rules: what a request generates and how every condition is prepared.
 //!
-//! [`H3Processor::prepare`] resolves everything a request implies before any pixel is decoded: the
+//! [`crate::request::H3Processor::prepare`] resolves everything a request implies before any pixel is decoded: the
 //! generated resolution and frame count, how every condition is prepared (keyframe fit, reference image
 //! size, reference clip at the output frame rate, 32 kHz soundtrack), what the Qwen3-VL conditioner
 //! sees of it (vision grids, 2 fps samples and block timestamps), and the denoiser rows of each
-//! condition's encoder units. [`H3Processor::check`] applies the rules that need no media, so a
+//! condition's encoder units. [`crate::request::H3Processor::check`] applies the rules that need no media, so a
 //! malformed request is refused before its media are fetched.
 //!
 //! The arithmetic reproduces the diffusers MiniMax-H3 pipeline and the checkpoint's Qwen3-VL
@@ -30,7 +30,7 @@ pub(super) mod tests;
 
 use std::num::NonZeroU32;
 
-use qwen3_vl::{ProcessorConfig, VisionGrid};
+use layers::vision::{ProcessorConfig, VisionGrid};
 use serde::Serialize;
 
 pub use self::duration::{AudioClip, audio_clip, frame_count};

@@ -22,7 +22,7 @@ pub mod video;
 
 use std::num::NonZeroU32;
 
-use qwen3_vl::ProcessorConfig;
+use layers::vision::ProcessorConfig;
 use serde::{Deserialize, Serialize};
 
 use self::video::Resolution;

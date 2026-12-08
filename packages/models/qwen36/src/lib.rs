@@ -18,7 +18,7 @@
 //! time, row and column. A request keeps three contexts: the attention layers' keys and values,
 //! a position a token, never changed once written; the gated delta layers' state, a fixed size,
 //! overwritten by every step; and its images' rows, which the Qwen3-VL vision tower encodes
-//! (`encode`), a position an image token, keyed by the image alone (`qwen3_vl`).
+//! (`encode`), a position an image token, keyed by the image alone (`layers::vision`).
 
 pub mod attention;
 pub mod config;
