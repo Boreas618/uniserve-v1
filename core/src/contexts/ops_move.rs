@@ -16,8 +16,8 @@ use super::ops_fault::{
 use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
-    lemma_snap_slot_frame, spec_snaps_kept,
+    has_holder, lemma_group_unheld_insert_unnamed, lemma_held_inv_frame, lemma_id_index_frame,
+    lemma_snap_frame, lemma_snap_slot_frame, spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -534,11 +534,23 @@ impl Contexts {
                 let nc = self.decls@.len();
                 let ni = self.num_indices as int;
                 assert forall|gg: int| 0 <= gg < self.shared@.len() implies {
-                    &&& Contexts::group_held_ok(#[trigger] self.held@[gg], self.holders@[gg])
+                    &&& Contexts::group_held_ok(
+                        #[trigger] self.held@[gg],
+                        self.holders@[gg],
+                        self.reqs@.len() as int,
+                        self.decls@.len() as int,
+                        self.num_indices as int,
+                    )
                     &&& self.group_holders_match(gg, self.holders@[gg])
                 } by {
                     assert(pre.held_inv());
-                    assert(Contexts::group_held_ok(pre.held@[gg], pre.holders@[gg]));
+                    assert(Contexts::group_held_ok(
+                        pre.held@[gg],
+                        pre.holders@[gg],
+                        pre.reqs@.len() as int,
+                        pre.decls@.len() as int,
+                        pre.num_indices as int,
+                    ));
                     assert(pre.group_holders_match(gg, pre.holders@[gg]));
                     if gg == g1 {
                         assert forall|rr: int, c: int, k: int|
@@ -638,11 +650,20 @@ impl Contexts {
                         };
                     }
                 };
-                assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
+                assert forall|gg: int| 0 <= gg < self.shared@.len() implies Contexts::group_unheld_ok(
+                    #[trigger] self.unheld_named@[gg],
+                    self.shared@[gg].map_view(),
+                    self.held@[gg].map_view(),
+                ) by {
                     if gg != g1 && gg != g2 {
                         assert(cur.held@[gg] == pre.held@[gg]);
                         assert(self.unheld_named@[gg] == pre.unheld_named@[gg]);
-                        assert(pre.unheld_named@[gg].wf());
+                        assert(self.shared@[gg] == pre.shared@[gg]);
+                        assert(Contexts::group_unheld_ok(
+                            pre.unheld_named@[gg],
+                            pre.shared@[gg].map_view(),
+                            pre.held@[gg].map_view(),
+                        ));
                     }
                 };
             } else {
@@ -722,10 +743,30 @@ impl Contexts {
                 &&& final(self).holders@[gg] == pre.holders@[gg]
                 &&& final(self).unheld_named@[gg] == pre.unheld_named@[gg]
             },
-            Contexts::group_held_ok(final(self).held@[pre.reqs@[r as int].group as int], final(self).holders@[pre.reqs@[r as int].group as int]),
-            final(self).unheld_named@[pre.reqs@[r as int].group as int].wf(),
-            Contexts::group_held_ok(final(self).held@[g2 as int], final(self).holders@[g2 as int]),
-            final(self).unheld_named@[g2 as int].wf(),
+            Contexts::group_held_ok(
+                final(self).held@[pre.reqs@[r as int].group as int],
+                final(self).holders@[pre.reqs@[r as int].group as int],
+                pre.reqs@.len() as int,
+                pre.decls@.len() as int,
+                pre.num_indices as int,
+            ),
+            Contexts::group_unheld_ok(
+                final(self).unheld_named@[pre.reqs@[r as int].group as int],
+                final(self).shared@[pre.reqs@[r as int].group as int].map_view(),
+                final(self).held@[pre.reqs@[r as int].group as int].map_view(),
+            ),
+            Contexts::group_held_ok(
+                final(self).held@[g2 as int],
+                final(self).holders@[g2 as int],
+                pre.reqs@.len() as int,
+                pre.decls@.len() as int,
+                pre.num_indices as int,
+            ),
+            Contexts::group_unheld_ok(
+                final(self).unheld_named@[g2 as int],
+                final(self).shared@[g2 as int].map_view(),
+                final(self).held@[g2 as int].map_view(),
+            ),
             forall|dx: Key, cell: (int, int, int)|
                 #[trigger] has_holder(final(self).holders@[pre.reqs@[r as int].group as int], dx, cell) ==>
                 cell.0 != r as int && has_holder(pre.holders@[pre.reqs@[r as int].group as int], dx, cell),
@@ -759,13 +800,13 @@ impl Contexts {
         }
         let mut held_g1: DenseMap<Key, usize> = DenseMap::new();
         self.held.set_and_swap(g1, &mut held_g1);
-        let mut unheld_g1: DenseMap<usize, usize> = DenseMap::new();
+        let mut unheld_g1: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g1, &mut unheld_g1);
         let mut holders_g1: Ghost<Map<Key, Set<(int, int, int)>>> = Ghost(self.holders@[g1 as int]);
 
         let mut held_g2: DenseMap<Key, usize> = DenseMap::new();
         self.held.set_and_swap(g2, &mut held_g2);
-        let mut unheld_g2: DenseMap<usize, usize> = DenseMap::new();
+        let mut unheld_g2: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g2, &mut unheld_g2);
         let mut holders_g2: Ghost<Map<Key, Set<(int, int, int)>>> = Ghost(self.holders@[g2 as int]);
         let ghost mid_held = self.held@;
@@ -774,10 +815,12 @@ impl Contexts {
         proof {
             lemma_req_inv(pre);
             assert(req_body(pre, p));
-            assert(Contexts::group_held_ok(held_g1, holders_g1@));
+            assert(Contexts::group_held_ok(held_g1, holders_g1@, pre.reqs@.len() as int, nc as int, ni as int));
             assert(pre.group_holders_match(g1 as int, holders_g1@));
-            assert(Contexts::group_held_ok(held_g2, holders_g2@));
+            assert(Contexts::group_unheld_ok(unheld_g1, self.shared@[g1 as int].map_view(), held_g1.map_view()));
+            assert(Contexts::group_held_ok(held_g2, holders_g2@, pre.reqs@.len() as int, nc as int, ni as int));
             assert(pre.group_holders_match(g2 as int, holders_g2@));
+            assert(Contexts::group_unheld_ok(unheld_g2, self.shared@[g2 as int].map_view(), held_g2.map_view()));
             assert forall|dx: Key, cell: (int, int, int)|
                 #[trigger] has_holder(holders_g1@, dx, cell) && cell.0 == r as int implies
                 0 <= cell.1 < nc && 0 <= cell.2 < ni && p.tab@[cell.1]@[cell.2] == Cell::Shared(dx)
@@ -823,10 +866,10 @@ impl Contexts {
                 self.held@ == mid_held,
                 self.holders@ == pre.holders@,
                 self.unheld_named@ == mid_unheld,
-                Contexts::group_held_ok(held_g1, holders_g1@),
-                unheld_g1.wf(),
-                Contexts::group_held_ok(held_g2, holders_g2@),
-                unheld_g2.wf(),
+                Contexts::group_held_ok(held_g1, holders_g1@, pre.reqs@.len() as int, nc as int, ni as int),
+                Contexts::group_unheld_ok(unheld_g1, self.shared@[g1 as int].map_view(), held_g1.map_view()),
+                Contexts::group_held_ok(held_g2, holders_g2@, pre.reqs@.len() as int, nc as int, ni as int),
+                Contexts::group_unheld_ok(unheld_g2, self.shared@[g2 as int].map_view(), held_g2.map_view()),
                 forall|dx: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(holders_g1@, dx, cell) ==>
                     has_holder(pre.holders@[g1 as int], dx, cell),
                 forall|dx: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(pre.holders@[g1 as int], dx, cell) ==>
@@ -887,10 +930,10 @@ impl Contexts {
                     self.held@ == mid_held,
                     self.holders@ == pre.holders@,
                     self.unheld_named@ == mid_unheld,
-                    Contexts::group_held_ok(held_g1, holders_g1@),
-                    unheld_g1.wf(),
-                    Contexts::group_held_ok(held_g2, holders_g2@),
-                    unheld_g2.wf(),
+                    Contexts::group_held_ok(held_g1, holders_g1@, pre.reqs@.len() as int, nc as int, ni as int),
+                    Contexts::group_unheld_ok(unheld_g1, self.shared@[g1 as int].map_view(), held_g1.map_view()),
+                    Contexts::group_held_ok(held_g2, holders_g2@, pre.reqs@.len() as int, nc as int, ni as int),
+                    Contexts::group_unheld_ok(unheld_g2, self.shared@[g2 as int].map_view(), held_g2.map_view()),
                     forall|dx: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(holders_g1@, dx, cell) ==>
                         has_holder(pre.holders@[g1 as int], dx, cell),
                     forall|dx: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(pre.holders@[g1 as int], dx, cell) ==>
@@ -958,6 +1001,14 @@ impl Contexts {
                             self.shared[g2].insert(d, f);
                             copied.push(d);
                             proof {
+                                lemma_group_unheld_insert_unnamed(
+                                    unheld_g2,
+                                    before.shared@[g2 as int].map_view(),
+                                    self.shared@[g2 as int].map_view(),
+                                    held_g2.map_view(),
+                                    d,
+                                    copy,
+                                );
                                 assert forall|x: Key| #[trigger] self.has(g2 as int, x)
                                     <==> (before.has(g2 as int, x) || x == d) by {};
                                 assert forall|x: Key| x != d implies #[trigger] self.entry(g2 as int, x)
@@ -977,6 +1028,7 @@ impl Contexts {
                         &mut holders_g1,
                         d,
                         Ghost((r as int, c as int, k as int)),
+                        Ghost((pre.reqs@.len() as int, nc as int, ni as int)),
                     );
                     inc_held_cell(
                         &mut held_g2,
@@ -985,6 +1037,7 @@ impl Contexts {
                         &mut holders_g2,
                         d,
                         Ghost((r as int, c as int, k as int)),
+                        Ghost((pre.reqs@.len() as int, nc as int, ni as int)),
                     );
                 }
                 k = k + 1;

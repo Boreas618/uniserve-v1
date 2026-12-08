@@ -516,13 +516,13 @@ pub struct Contexts {
     /// Reverse index from buffer-pool block identity to `(group, digest)` for every shared block
     /// whose `id` is `Some(block)` (O(1) lookup for `Learned`, `Reclaim`, `Store`, `Load`, `Demote`).
     pub(crate) by_id: DenseMap<usize, (usize, Key)>,
-    /// Per group, reference count of running-request table cells holding each shared digest
-    /// (saturated at `usize::MAX`, exact below it; O(1) `Reclaim`/`Demote` holder checks and
-    /// scheduler queries).
+    /// Per group, exact reference count of running-request table cells holding each shared digest
+    /// (O(1) `Reclaim`/`Demote` holder checks and scheduler queries; never saturates under
+    /// `cells_fit`).
     pub(crate) held: Vec<DenseMap<Key, usize>>,
-    /// Per group, count of named (`id.is_some()`) shared blocks with zero holders, keyed by
-    /// `Shared::ctx` (O(1) unheld-block accounting for scheduler admission and reporting).
-    pub(crate) unheld_named: Vec<DenseMap<usize, usize>>,
+    /// Per group, exact count of named (`id.is_some()`) shared blocks with zero holders, keyed by
+    /// `(Shared::ver, Shared::ctx)` (O(1) version-isolated unheld-block accounting).
+    pub(crate) unheld_named: Vec<DenseMap<(usize, usize), usize>>,
     /// Ghost witness of the exact set of `(request, ctx, block_index)` cells holding each shared
     /// digest in each group, tying `held` to `reqs[*].tab`.
     pub(crate) holders: Ghost<Seq<Map<Key, Set<(int, int, int)>>>>,

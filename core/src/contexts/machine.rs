@@ -256,31 +256,20 @@ impl Contexts {
     }
 
     /// Number of running-request table cells in `group` holding the shared block under `digest`
-    /// (O(1) lookup against the verified holder index).
+    /// (O(1) lookup against the verified exact holder index).
     pub fn holder_count(&self, group: usize, digest: &crate::key::Key) -> usize {
-        let Some(map) = self.held.get(group) else {
-            return 0;
-        };
-        match map.get(digest) {
-            None => 0,
-            Some(&cnt) if cnt < usize::MAX => cnt,
-            // Saturated counter (unreachable in practice): fall back to counting cells directly.
-            Some(_) => self
-                .reqs
-                .iter()
-                .filter(|req| req.state == RequestState::Running && req.group == group)
-                .flat_map(|req| req.tab.iter().flatten())
-                .filter(|cell| matches!(cell, Cell::Shared(k) if k == digest))
-                .count(),
-        }
+        self.held
+            .get(group)
+            .and_then(|map| map.get(digest).copied())
+            .unwrap_or(0)
     }
 
-    /// Number of named (`id.is_some()`) shared blocks of context `ctx` in `group` with zero
-    /// running-request holders (O(1) lookup).
+    /// Number of named (`id.is_some()`) shared blocks of the current declaration version and
+    /// context `ctx` in `group` with zero running-request holders (O(1) lookup).
     pub fn unheld_named_count(&self, group: usize, ctx: usize) -> usize {
         self.unheld_named
             .get(group)
-            .and_then(|map| map.get(&ctx).copied())
+            .and_then(|map| map.get(&(self.ver, ctx)).copied())
             .unwrap_or(0)
     }
 
@@ -569,24 +558,35 @@ impl Contexts {
                     return Err(format!("group {g} holder count mismatch for {d:?}"));
                 }
             }
-            let mut expected_unheld: std::collections::HashMap<usize, usize> =
+            let mut expected_unheld: std::collections::HashMap<(usize, usize), usize> =
                 std::collections::HashMap::new();
             for (d, entry) in self.shared[g].iter() {
                 if entry.id.is_some() && !expected.contains_key(d) {
-                    *expected_unheld.entry(entry.ctx).or_default() += 1;
+                    *expected_unheld.entry((entry.ver, entry.ctx)).or_default() += 1;
                 }
             }
-            for (ctx, &cnt) in &expected_unheld {
-                if self.unheld_named_count(g, *ctx) != cnt {
+            for (&(ver, ctx), &cnt) in &expected_unheld {
+                let got = self.unheld_named[g].get(&(ver, ctx)).copied().unwrap_or(0);
+                if got != cnt {
                     return Err(format!(
-                        "group {g} ctx {ctx} unheld_named {} != expected {cnt}",
-                        self.unheld_named_count(g, *ctx)
+                        "group {g} ver {ver} ctx {ctx} unheld_named {got} != expected {cnt}"
                     ));
                 }
             }
-            for (ctx, &cnt) in self.unheld_named[g].iter() {
-                if cnt != expected_unheld.get(ctx).copied().unwrap_or(0) {
-                    return Err(format!("group {g} ctx {ctx} extra unheld_named {cnt}"));
+            for (&(ver, ctx), &cnt) in self.unheld_named[g].iter() {
+                if cnt == 0 || cnt != expected_unheld.get(&(ver, ctx)).copied().unwrap_or(0) {
+                    return Err(format!(
+                        "group {g} ver {ver} ctx {ctx} extra unheld_named {cnt}"
+                    ));
+                }
+            }
+            for ctx in 0..self.decls.len() {
+                let expected_cur = expected_unheld.get(&(self.ver, ctx)).copied().unwrap_or(0);
+                if self.unheld_named_count(g, ctx) != expected_cur {
+                    return Err(format!(
+                        "group {g} ctx {ctx} unheld_named_count {} != expected {expected_cur}",
+                        self.unheld_named_count(g, ctx)
+                    ));
                 }
             }
         }

@@ -306,14 +306,10 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_basic.rs",
-                old="""        let emptied = self.release_cells(request);
-        let ghost after_release = *self;
-
-        // The request ends; none of its steps commits.""",
+                old="""        let emptied = if running { self.release_cells(request) } else { Vec::new() };
+        let ghost after_release = *self;""",
                 new="""        let emptied: Vec<(usize, usize)> = Vec::new();
-        let ghost after_release = *self;
-
-        // The request ends; none of its steps commits.""",
+        let ghost after_release = *self;""",
             ),
         ),
         workload="discard",
@@ -326,13 +322,11 @@ HAZARDS: tuple[Hazard, ...] = (
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_basic.rs",
                 old="""            if self.reqs[r].steps.len() > 0 {
-                proof {
-                    assert(old(self).reqs@[r as int].steps@.len() > 0);
-                }""",
+                return Some("replace: steps in flight");
+            }""",
                 new="""            if false && self.reqs[r].steps.len() > 0 {
-                proof {
-                    assert(old(self).reqs@[r as int].steps@.len() > 0);
-                }""",
+                return Some("replace: steps in flight");
+            }""",
             ),
         ),
         workload="replace_in_flight",
