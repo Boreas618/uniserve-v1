@@ -22,6 +22,7 @@ fn request(max_tokens: usize) -> GenerationRequest {
         adapter: 0,
         transfer: false,
         lend: None,
+        extras: Default::default(),
     }
 }
 
@@ -774,9 +775,15 @@ async fn a_handoff_continues_on_the_decode_replica_with_the_lend() {
         vec![Arc::new(first), Arc::new(second)],
     );
 
+    let expected_extras = std::collections::BTreeMap::from([
+        ("mode".to_owned(), "burst".to_owned()),
+        ("tenant".to_owned(), "gold".to_owned()),
+    ]);
+    let mut initial = request(3);
+    initial.extras = expected_extras.clone();
     let (mut events, _) = leader
         .submit_routed(
-            Request::Generation(Box::new(request(3))),
+            Request::Generation(Box::new(initial)),
             Some((0, 0)),
             Some((1, 0)),
         )
@@ -804,6 +811,7 @@ async fn a_handoff_continues_on_the_decode_replica_with_the_lend() {
     assert!(!continued.transfer);
     assert_eq!(continued.lend, Some(lend()));
     assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+    assert_eq!(continued.extras, expected_extras);
 }
 
 #[tokio::test]
@@ -875,9 +883,15 @@ async fn an_exec_after_a_handoff_step_continues_on_the_decode_replica() {
         "sim-model".into(),
         vec![Arc::new(first), Arc::new(second)],
     );
+    let expected_extras = std::collections::BTreeMap::from([
+        ("mode".to_owned(), "burst".to_owned()),
+        ("tenant".to_owned(), "gold".to_owned()),
+    ]);
+    let mut initial = request(3);
+    initial.extras = expected_extras.clone();
     let (mut events, _) = leader
         .submit_routed(
-            Request::Generation(Box::new(request(3))),
+            Request::Generation(Box::new(initial)),
             Some((0, 0)),
             Some((1, 0)),
         )
@@ -906,6 +920,7 @@ async fn an_exec_after_a_handoff_step_continues_on_the_decode_replica() {
     };
     assert_eq!(continued.lend, Some(lend()));
     assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
+    assert_eq!(continued.extras, expected_extras);
 }
 
 #[tokio::test]

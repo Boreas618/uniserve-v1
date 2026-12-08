@@ -1019,6 +1019,7 @@ pub(crate) mod video_jobs {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         }))
     }
 

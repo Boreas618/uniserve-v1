@@ -452,6 +452,7 @@ fn an_engine_started_on_the_meta_device_serves_and_shuts_down() {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         }));
     requests
         .deliver(&wire::ToEngine {
@@ -1117,6 +1118,7 @@ fn an_epoch_of_two_processes_of_one_host_standing_for_two_hosts_serves_and_shuts
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         }));
     a.requests
         .deliver(&wire::ToEngine {

@@ -452,6 +452,7 @@ impl Wal {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         }));
         let cursor = RecoveryCursor {
             block_size: block_size.max(1),
