@@ -58,16 +58,22 @@ pub struct Rgb24Frames<'a> {
 }
 
 impl Rgb24Frames<'_> {
-    /// Bytes of one frame.
+    /// Bytes of one frame, or `None` if `height * width * 3` overflows `usize`.
+    pub(crate) fn checked_frame_bytes(&self) -> Option<usize> {
+        (self.height as usize)
+            .checked_mul(self.width as usize)?
+            .checked_mul(3)
+    }
+
+    /// Bytes of one frame, saturating on overflow.
     pub fn frame_bytes(&self) -> usize {
-        self.height as usize * self.width as usize * 3
+        self.checked_frame_bytes().unwrap_or(usize::MAX)
     }
 
     /// Number of frames the pixels hold.
     pub fn frames(&self) -> usize {
-        self.pixels
-            .len()
-            .checked_div(self.frame_bytes())
+        self.checked_frame_bytes()
+            .and_then(|bytes| self.pixels.len().checked_div(bytes))
             .unwrap_or(0)
     }
 }
@@ -141,6 +147,11 @@ impl VideoStream {
             return Err(Error::invalid("the video stream has no size"));
         }
         let (sample_width, sample_height) = self.sample_aspect.unwrap_or((1, 1));
+        if sample_width == 0 || sample_height == 0 {
+            return Err(Error::invalid(
+                "the video stream has a zero sample aspect ratio",
+            ));
+        }
         let (width, height) = (
             u64::from(self.width) * u64::from(sample_width),
             u64::from(self.height) * u64::from(sample_height),
@@ -149,9 +160,19 @@ impl VideoStream {
         let mut aspect = (width / divisor, height / divisor);
         // Coded sizes stay far below 2^53, so the arithmetic is exact up to the rounding.
         let scaled = f64::from(self.width) * f64::from(sample_width) / f64::from(sample_height);
+        if !scaled.is_finite() || scaled < 1.0 || scaled > f64::from(u32::MAX) {
+            return Err(Error::invalid(
+                "the video stream's displayed width is out of range",
+            ));
+        }
         let mut size = (scaled.round_ties_even() as u32, self.height);
 
         if let Some(rotation) = self.rotation {
+            if !rotation.is_finite() {
+                return Err(Error::Invalid(format!(
+                    "a video rotation must be finite, got {rotation}"
+                )));
+            }
             let turns = rotation / 90.0;
             if (turns - turns.round()).abs() > 1e-6 {
                 return Err(Error::Invalid(format!(

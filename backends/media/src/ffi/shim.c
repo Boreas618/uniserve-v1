@@ -58,6 +58,7 @@
 #include <libswscale/swscale.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -78,6 +79,43 @@
 
 /* The buffer of every custom I/O context: FFmpeg's own default I/O block. */
 #define IO_BLOCK 32768
+
+/* The maximum byte size one shim output/decode buffer may grow to, matching
+ * `limits::OUTPUT_BYTES` (4 GiB) on the Rust side. */
+#define USV_MAX_OUTPUT_BYTES ((size_t)4ULL << 30)
+
+/* Stereo interleaved int16 PCM channels, matching `codec::PCM_CHANNELS`. */
+#define USV_PCM_CHANNELS 2
+
+/* Minimal probe parameters used by `usv_require_codecs` to verify encoder availability. */
+#define USV_PROBE_WIDTH 16
+#define USV_PROBE_HEIGHT 16
+#define USV_PROBE_FPS 25
+#define USV_PROBE_AUDIO_RATE 48000
+
+static int checked_add_size(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) {
+        return 0;
+    }
+    *out = a + b;
+    return 1;
+}
+
+static int checked_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > SIZE_MAX / a) {
+        return 0;
+    }
+    *out = a * b;
+    return 1;
+}
+
+static int checked_add_i64(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        return 0;
+    }
+    *out = a + b;
+    return 1;
+}
 
 /* One encoder as the crate declares it (`codec::VIDEO_ENCODER` and
  * `codec::AUDIO_ENCODER` on the Rust side, which lays out the same struct). */
@@ -147,12 +185,20 @@ static void buffer_free(Buffer *buffer) {
 }
 
 static int buffer_reserve(Buffer *buffer, size_t extra) {
-    size_t wanted = buffer->size + extra;
+    size_t wanted = 0;
+    if (!checked_add_size(buffer->size, extra, &wanted) || wanted > USV_MAX_OUTPUT_BYTES) {
+        return fail("media buffer would exceed the %zu-byte output limit",
+                    (size_t)USV_MAX_OUTPUT_BYTES);
+    }
     if (wanted <= buffer->capacity) {
         return USV_OK;
     }
     size_t capacity = buffer->capacity ? buffer->capacity : 65536;
     while (capacity < wanted) {
+        if (capacity > USV_MAX_OUTPUT_BYTES / 2) {
+            capacity = USV_MAX_OUTPUT_BYTES;
+            break;
+        }
         capacity *= 2;
     }
     uint8_t *grown = av_realloc(buffer->data, capacity);
@@ -184,7 +230,10 @@ static int write_packet(void *opaque, const uint8_t *data, int size) {
     if (size <= 0) {
         return 0;
     }
-    size_t end = buffer->position + (size_t)size;
+    size_t end = 0;
+    if (!checked_add_size(buffer->position, (size_t)size, &end) || end > USV_MAX_OUTPUT_BYTES) {
+        return AVERROR(ENOMEM);
+    }
     if (end > buffer->size) {
         if (buffer_reserve(buffer, end - buffer->size) != USV_OK) {
             return AVERROR(ENOMEM);
@@ -219,8 +268,9 @@ static int64_t seek_output(void *opaque, int64_t offset, int whence) {
         default:
             return AVERROR(EINVAL);
     }
-    int64_t wanted = base + offset;
-    if (wanted < 0) {
+    int64_t wanted = 0;
+    if (!checked_add_i64(base, offset, &wanted) || wanted < 0 ||
+        (uint64_t)wanted > USV_MAX_OUTPUT_BYTES) {
         return AVERROR(EINVAL);
     }
     buffer->position = (size_t)wanted;
@@ -311,6 +361,9 @@ typedef struct {
 
 static int read_packet(void *opaque, uint8_t *target, int size) {
     MemoryReader *reader = opaque;
+    if (size <= 0) {
+        return 0;
+    }
     if (past(&reader->deadline)) {
         return AVERROR_EXIT;
     }
@@ -342,8 +395,9 @@ static int64_t seek_memory(void *opaque, int64_t offset, int whence) {
         default:
             return AVERROR(EINVAL);
     }
-    int64_t wanted = base + offset;
-    if (wanted < 0 || (uint64_t)wanted > reader->size) {
+    int64_t wanted = 0;
+    if (!checked_add_i64(base, offset, &wanted) || wanted < 0 ||
+        (uint64_t)wanted > reader->size) {
         return AVERROR(EINVAL);
     }
     reader->position = (size_t)wanted;
@@ -362,6 +416,9 @@ typedef struct {
 
 static int read_file(void *opaque, uint8_t *target, int size) {
     FileReader *reader = opaque;
+    if (size <= 0) {
+        return 0;
+    }
     if (past(&reader->deadline)) {
         return AVERROR_EXIT;
     }
@@ -369,6 +426,9 @@ static int read_file(void *opaque, uint8_t *target, int size) {
         return AVERROR_EOF;
     }
     for (;;) {
+        if (past(&reader->deadline)) {
+            return AVERROR_EXIT;
+        }
         ssize_t count = pread(reader->fd, target, (size_t)size, (off_t)reader->position);
         if (count < 0 && errno == EINTR) {
             continue;
@@ -402,8 +462,8 @@ static int64_t seek_file(void *opaque, int64_t offset, int whence) {
         default:
             return AVERROR(EINVAL);
     }
-    int64_t wanted = base + offset;
-    if (wanted < 0 || wanted > reader->size) {
+    int64_t wanted = 0;
+    if (!checked_add_i64(base, offset, &wanted) || wanted < 0 || wanted > reader->size) {
         return AVERROR(EINVAL);
     }
     reader->position = wanted;
@@ -602,7 +662,7 @@ static int open_audio_encoder(const UsvEncoder *settings, int rate, int global_h
     }
     (*context)->sample_fmt = AV_SAMPLE_FMT_FLTP;
     (*context)->sample_rate = rate;
-    av_channel_layout_default(&(*context)->ch_layout, 2);
+    av_channel_layout_default(&(*context)->ch_layout, USV_PCM_CHANNELS);
     (*context)->time_base = (AVRational){1, rate};
     return encoder_open(settings, *codec, *context, global_header);
 }
@@ -613,12 +673,13 @@ static int open_audio_encoder(const UsvEncoder *settings, int rate, int global_h
 int usv_require_codecs(const UsvEncoder *video, const UsvEncoder *audio) {
     const AVCodec *codec = NULL;
     AVCodecContext *context = NULL;
-    int code = open_video_encoder(video, 16, 16, 25, 1, &codec, &context);
+    int code = open_video_encoder(video, USV_PROBE_WIDTH, USV_PROBE_HEIGHT,
+                                  USV_PROBE_FPS, 1, &codec, &context);
     avcodec_free_context(&context);
     if (code != USV_OK) {
         return code;
     }
-    code = open_audio_encoder(audio, 48000, 1, &codec, &context);
+    code = open_audio_encoder(audio, USV_PROBE_AUDIO_RATE, 1, &codec, &context);
     avcodec_free_context(&context);
     return code;
 }
@@ -735,8 +796,11 @@ static int video_encoder_open(VideoEncoder *encoder, const UsvEncoder *settings,
     return USV_OK;
 }
 
-static int video_encoder_write_packets(VideoEncoder *encoder) {
+static int video_encoder_write_packets(VideoEncoder *encoder, const int64_t *deadline) {
     for (;;) {
+        if (past(deadline)) {
+            return fail_deadline("encoding a video unit");
+        }
         int code = avcodec_receive_packet(encoder->context, encoder->packet);
         if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) {
             return USV_OK;
@@ -759,7 +823,7 @@ static int video_encoder_write_packets(VideoEncoder *encoder) {
 }
 
 static int video_encoder_send(VideoEncoder *encoder, const uint8_t *rgb24,
-                              int64_t index) {
+                              int64_t index, const int64_t *deadline) {
     int code = av_frame_make_writable(encoder->frame);
     if (code < 0) {
         return fail_averror("making a video frame writable", code);
@@ -777,15 +841,25 @@ static int video_encoder_send(VideoEncoder *encoder, const uint8_t *rgb24,
     if (code < 0) {
         return fail_averror("sending a video frame to libx264", code);
     }
-    return video_encoder_write_packets(encoder);
+    return video_encoder_write_packets(encoder, deadline);
 }
 
 int usv_encode_video_unit(const UsvEncoder *settings, const uint8_t *rgb24,
                           int frames, int width, int height, int frame_rate,
-                          uint8_t **data, size_t *size) {
-    if (!rgb24 || frames < 1) {
-        return fail("a media unit needs at least one frame");
+                          int64_t timeout_ms, uint8_t **data, size_t *size) {
+    *data = NULL;
+    *size = 0;
+    if (!rgb24 || frames < 1 || width <= 0 || height <= 0 || frame_rate <= 0 ||
+        width > INT_MAX / 3) {
+        return fail_invalid("video capture has invalid RGB24 dimensions");
     }
+    size_t row_bytes = 0;
+    size_t frame_bytes = 0;
+    if (!checked_mul_size((size_t)width, 3, &row_bytes) ||
+        !checked_mul_size(row_bytes, (size_t)height, &frame_bytes)) {
+        return fail_invalid("video capture frame byte size overflows");
+    }
+    int64_t deadline = deadline_after(timeout_ms);
     VideoEncoder encoder;
     memset(&encoder, 0, sizeof(encoder));
     int code = video_encoder_open(&encoder, settings, width, height, frame_rate);
@@ -793,10 +867,13 @@ int usv_encode_video_unit(const UsvEncoder *settings, const uint8_t *rgb24,
         video_encoder_free(&encoder);
         return code;
     }
-    size_t frame_bytes = (size_t)width * (size_t)height * 3;
     for (int index = 0; index < frames; index++) {
+        if (past(&deadline)) {
+            video_encoder_free(&encoder);
+            return fail_deadline("encoding a video unit");
+        }
         if (video_encoder_send(&encoder, rgb24 + (size_t)index * frame_bytes,
-                               index) != USV_OK) {
+                               index, &deadline) != USV_OK) {
             video_encoder_free(&encoder);
             return USV_ERROR;
         }
@@ -806,7 +883,7 @@ int usv_encode_video_unit(const UsvEncoder *settings, const uint8_t *rgb24,
         video_encoder_free(&encoder);
         return fail_averror("flushing libx264", code);
     }
-    if (video_encoder_write_packets(&encoder) != USV_OK) {
+    if (video_encoder_write_packets(&encoder, &deadline) != USV_OK) {
         video_encoder_free(&encoder);
         return USV_ERROR;
     }
@@ -816,15 +893,16 @@ int usv_encode_video_unit(const UsvEncoder *settings, const uint8_t *rgb24,
         return fail_averror("writing the MP4 trailer", code);
     }
     avio_flush(encoder.output->pb);
+    if (encoder.buffer.size == 0) {
+        video_encoder_free(&encoder);
+        return fail("the video encoder wrote no MP4 bytes");
+    }
     *data = encoder.buffer.data;
     *size = encoder.buffer.size;
     encoder.buffer.data = NULL;
     encoder.buffer.size = 0;
     encoder.buffer.capacity = 0;
     video_encoder_free(&encoder);
-    if (*size == 0) {
-        return fail("the video encoder wrote no MP4 bytes");
-    }
     return USV_OK;
 }
 
@@ -886,7 +964,7 @@ static int audio_encoder_open(AudioEncoder *encoder, const UsvEncoder *settings,
     }
     encoder->frame->format = AV_SAMPLE_FMT_FLTP;
     encoder->frame->sample_rate = rate;
-    av_channel_layout_default(&encoder->frame->ch_layout, 2);
+    av_channel_layout_default(&encoder->frame->ch_layout, USV_PCM_CHANNELS);
     encoder->frame->nb_samples = context->frame_size;
     code = av_frame_get_buffer(encoder->frame, 0);
     if (code < 0) {
@@ -899,8 +977,11 @@ static int audio_encoder_open(AudioEncoder *encoder, const UsvEncoder *settings,
     return USV_OK;
 }
 
-static int audio_encoder_write_packets(AudioEncoder *encoder) {
+static int audio_encoder_write_packets(AudioEncoder *encoder, const int64_t *deadline) {
     for (;;) {
+        if (past(deadline)) {
+            return fail_deadline("encoding an audio track");
+        }
         int code = avcodec_receive_packet(encoder->context, encoder->packet);
         if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) {
             return USV_OK;
@@ -925,7 +1006,7 @@ static int audio_encoder_write_packets(AudioEncoder *encoder) {
  * frames hold `frame_size` samples; each int16 sample becomes the encoder's
  * planar float by the factor 1/32768, which is exact. */
 static int audio_encoder_send(AudioEncoder *encoder, const int16_t *pcm,
-                              int64_t offset, int samples) {
+                              int64_t offset, int samples, const int64_t *deadline) {
     int code = av_frame_make_writable(encoder->frame);
     if (code < 0) {
         return fail_averror("making an audio frame writable", code);
@@ -949,14 +1030,18 @@ static int audio_encoder_send(AudioEncoder *encoder, const int16_t *pcm,
     if (code < 0) {
         return fail_averror("sending an audio frame to the AAC encoder", code);
     }
-    return audio_encoder_write_packets(encoder);
+    return audio_encoder_write_packets(encoder, deadline);
 }
 
 int usv_encode_audio_track(const UsvEncoder *settings, const int16_t *pcm,
-                           int samples, int rate, uint8_t **data, size_t *size) {
+                           int samples, int rate, int64_t timeout_ms,
+                           uint8_t **data, size_t *size) {
+    *data = NULL;
+    *size = 0;
     if (samples < 1 || !pcm) {
-        return fail("an audio track needs at least one sample");
+        return fail_invalid("an audio track needs at least one sample");
     }
+    int64_t deadline = deadline_after(timeout_ms);
     AudioEncoder encoder;
     memset(&encoder, 0, sizeof(encoder));
     int code = audio_encoder_open(&encoder, settings, rate);
@@ -966,7 +1051,11 @@ int usv_encode_audio_track(const UsvEncoder *settings, const int16_t *pcm,
     }
     int frame_samples = encoder.context->frame_size;
     for (int64_t offset = 0; offset < samples; offset += frame_samples) {
-        if (audio_encoder_send(&encoder, pcm, offset, samples) != USV_OK) {
+        if (past(&deadline)) {
+            audio_encoder_free(&encoder);
+            return fail_deadline("encoding an audio track");
+        }
+        if (audio_encoder_send(&encoder, pcm, offset, samples, &deadline) != USV_OK) {
             audio_encoder_free(&encoder);
             return USV_ERROR;
         }
@@ -976,7 +1065,7 @@ int usv_encode_audio_track(const UsvEncoder *settings, const int16_t *pcm,
         audio_encoder_free(&encoder);
         return fail_averror("flushing the AAC encoder", code);
     }
-    if (audio_encoder_write_packets(&encoder) != USV_OK) {
+    if (audio_encoder_write_packets(&encoder, &deadline) != USV_OK) {
         audio_encoder_free(&encoder);
         return USV_ERROR;
     }
@@ -986,15 +1075,16 @@ int usv_encode_audio_track(const UsvEncoder *settings, const int16_t *pcm,
         return fail_averror("writing the AAC MP4 trailer", code);
     }
     avio_flush(encoder.output->pb);
+    if (encoder.buffer.size == 0) {
+        audio_encoder_free(&encoder);
+        return fail("the audio encoder wrote no MP4 bytes");
+    }
     *data = encoder.buffer.data;
     *size = encoder.buffer.size;
     encoder.buffer.data = NULL;
     encoder.buffer.size = 0;
     encoder.buffer.capacity = 0;
     audio_encoder_free(&encoder);
-    if (*size == 0) {
-        return fail("the audio encoder wrote no MP4 bytes");
-    }
     return USV_OK;
 }
 
@@ -1173,13 +1263,28 @@ static int mux_stream(UsvMuxer *muxer, AVFormatContext *input, int index,
             av_packet_unref(packet);
             continue;
         }
-        packet->pts = (packet->pts == AV_NOPTS_VALUE ? 0 : packet->pts) + offset;
-        packet->dts = packet->dts + offset;
+        int64_t raw_pts = packet->pts == AV_NOPTS_VALUE ? 0 : packet->pts;
+        int64_t shifted_pts = 0;
+        int64_t shifted_dts = 0;
+        if (!checked_add_i64(raw_pts, offset, &shifted_pts) ||
+            !checked_add_i64(packet->dts, offset, &shifted_dts)) {
+            av_packet_unref(packet);
+            code = fail_invalid("assembled packet timestamp overflows");
+            break;
+        }
+        packet->pts = shifted_pts;
+        packet->dts = shifted_dts;
         packet->stream_index = target->index;
         if (last) {
             int64_t duration = packet->duration ? packet->duration : 1;
-            if (packet->dts + duration > end) {
-                end = packet->dts + duration;
+            int64_t packet_end = 0;
+            if (!checked_add_i64(packet->dts, duration, &packet_end)) {
+                av_packet_unref(packet);
+                code = fail_invalid("assembled packet end timestamp overflows");
+                break;
+            }
+            if (packet_end > end) {
+                end = packet_end;
             }
         }
         status = av_interleaved_write_frame(muxer->output, packet);
@@ -1274,38 +1379,149 @@ void usv_mux_close(UsvMuxer *muxer) {
 /* ---- audio decoding ------------------------------------------------------ */
 
 /* Appends one converted chunk of every output channel to that channel's
- * plane. The decoder hands out frames, so a stream's samples arrive in frame
- * order; appending each channel on its own turns that into the plane-major
- * layout the caller reads, whatever the frames' sizes are. A track that would
- * hold more than `max_samples` samples per channel fails as invalid media
- * before its planes grow past it. */
-static int append_channel_planes(Buffer *planes, int channels,
-                                 uint8_t **converted, int samples, int64_t max_samples) {
-    int64_t held = (int64_t)(planes[0].size / sizeof(float));
-    if (samples > max_samples - held) {
+ * plane, or only increments `*counted` when `planes == NULL` (count-only probe).
+ * A track that would hold more than `max_samples` samples per channel fails as
+ * invalid media before its planes grow past it. */
+static int record_audio_samples(Buffer *planes, int channels, uint8_t **converted,
+                                int samples, int64_t max_samples, int64_t *counted) {
+    if (samples <= 0) {
+        return USV_OK;
+    }
+    if (samples > max_samples - *counted) {
         return fail_invalid("an audio track decodes to more than %lld samples per channel",
                             (long long)max_samples);
     }
-    for (int channel = 0; channel < channels; channel++) {
-        if (buffer_append(&planes[channel], converted[channel],
-                          (size_t)samples * sizeof(float)) != USV_OK) {
-            return USV_ERROR;
+    if (planes) {
+        size_t bytes = 0;
+        if (!checked_mul_size((size_t)samples, sizeof(float), &bytes)) {
+            return fail("converted audio sample byte count overflows");
+        }
+        for (int channel = 0; channel < channels; channel++) {
+            if (buffer_append(&planes[channel], converted[channel], bytes) != USV_OK) {
+                return USV_ERROR;
+            }
         }
     }
+    *counted += samples;
     return USV_OK;
 }
 
-/* Decodes the first audio stream of `data`, read through the demuxers
- * `formats` names, to planar float at the stream's declared rate and channel
- * layout: the output is the decoder context's rate and layout (from the
- * stream's codecpar), and every decoded frame is converted from that frame's
- * own rate, format and layout. The distinction matters for HE-AAC, whose
- * frames decode at twice the declared rate while the track keeps the declared
- * one. A track of more than `max_samples` samples per channel is refused as
- * invalid. */
-int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
-                     int64_t max_samples, int64_t timeout_ms, int *rate, int *channels,
-                     float **planar, int64_t *samples) {
+/* Drains all buffered delay samples from `resampler` before it is freed or
+ * replaced on a mid-stream format change. */
+static int flush_resampler(SwrContext *resampler, Buffer *planes, int out_channels,
+                           int64_t max_samples, int64_t *counted, const int64_t *deadline) {
+    if (!resampler) {
+        return USV_OK;
+    }
+    for (;;) {
+        if (past(deadline)) {
+            return fail_deadline("flushing an audio converter");
+        }
+        int capacity = swr_get_out_samples(resampler, 0);
+        if (capacity <= 0) {
+            return USV_OK;
+        }
+        uint8_t **scratch = NULL;
+        int status = av_samples_alloc_array_and_samples(
+            &scratch, NULL, out_channels, capacity, AV_SAMPLE_FMT_FLTP, 0);
+        if (status < 0) {
+            return fail_averror("allocating flushed audio samples", status);
+        }
+        int converted = swr_convert(resampler, scratch, capacity, NULL, 0);
+        if (converted < 0) {
+            av_freep(&scratch[0]);
+            av_freep(&scratch);
+            return fail_averror("flushing the audio converter", converted);
+        }
+        int recorded = record_audio_samples(planes, out_channels, scratch, converted,
+                                            max_samples, counted);
+        av_freep(&scratch[0]);
+        av_freep(&scratch);
+        if (recorded != USV_OK) {
+            return recorded;
+        }
+        if (converted <= 0) {
+            return USV_OK;
+        }
+    }
+}
+
+/* Converts one decoded audio frame, lazily recreating `resampler` (after
+ * flushing any delayed samples from the previous configuration) when a
+ * mid-stream format change occurs (e.g., HE-AAC enabling SBR). */
+static int convert_audio_frame(const AVFrame *frame, SwrContext **resampler,
+                               const AVChannelLayout *out_layout, int out_rate,
+                               int out_channels, AVChannelLayout *in_layout,
+                               int *in_rate, enum AVSampleFormat *in_format,
+                               Buffer *planes, int64_t max_samples, int64_t *counted,
+                               const int64_t *deadline) {
+    if (frame->ch_layout.nb_channels < 1) {
+        return USV_OK;
+    }
+    int frame_rate = frame->sample_rate > 0 ? frame->sample_rate : out_rate;
+    if (!*resampler || frame_rate != *in_rate || frame->format != *in_format ||
+        av_channel_layout_compare(&frame->ch_layout, in_layout) != 0) {
+        if (*resampler) {
+            int flushed = flush_resampler(*resampler, planes, out_channels, max_samples,
+                                          counted, deadline);
+            if (flushed != USV_OK) {
+                return flushed;
+            }
+            swr_free(resampler);
+        }
+        av_channel_layout_uninit(in_layout);
+        int status = av_channel_layout_copy(in_layout, &frame->ch_layout);
+        if (status < 0) {
+            return fail_averror("copying audio input channel layout", status);
+        }
+        *in_rate = frame_rate;
+        *in_format = frame->format;
+        status = swr_alloc_set_opts2(resampler, out_layout, AV_SAMPLE_FMT_FLTP, out_rate,
+                                     in_layout, *in_format, *in_rate, 0, NULL);
+        if (status < 0 || !*resampler) {
+            return fail_averror("creating the audio sample converter",
+                                status < 0 ? status : AVERROR(ENOMEM));
+        }
+        status = swr_init(*resampler);
+        if (status < 0) {
+            return fail_averror("initializing the audio sample converter", status);
+        }
+    }
+    int capacity = swr_get_out_samples(*resampler, frame->nb_samples);
+    if (capacity <= 0) {
+        return fail("the audio converter allocated no samples");
+    }
+    uint8_t **scratch = NULL;
+    int status = av_samples_alloc_array_and_samples(
+        &scratch, NULL, out_channels, capacity, AV_SAMPLE_FMT_FLTP, 0);
+    if (status < 0) {
+        return fail_averror("allocating converted audio samples", status);
+    }
+    int converted = swr_convert(*resampler, scratch, capacity,
+                                (const uint8_t **)frame->extended_data, frame->nb_samples);
+    if (converted < 0) {
+        av_freep(&scratch[0]);
+        av_freep(&scratch);
+        return fail_averror("converting decoded audio", converted);
+    }
+    int recorded = record_audio_samples(planes, out_channels, scratch, converted,
+                                        max_samples, counted);
+    av_freep(&scratch[0]);
+    av_freep(&scratch);
+    return recorded;
+}
+
+/* Shared implementation for `usv_decode_audio` (when `planar != NULL`) and
+ * `usv_count_audio_samples` (when `planar == NULL`, skipping PCM accumulation). */
+static int decode_audio_inner(const uint8_t *data, size_t size, const char *formats,
+                              int64_t max_samples, int64_t timeout_ms, int *rate,
+                              int *channels, float **planar, int64_t *samples) {
+    *rate = 0;
+    *channels = 0;
+    *samples = 0;
+    if (planar) {
+        *planar = NULL;
+    }
     MemoryReader reader;
     AVFormatContext *input = NULL;
     int code = open_input_memory(data, size, &input, &reader, formats, deadline_after(timeout_ms));
@@ -1325,12 +1541,11 @@ int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
     AVFrame *frame = av_frame_alloc();
     AVPacket *packet = av_packet_alloc();
     SwrContext *resampler = NULL;
-    /* One plane per output channel while the stream is converted, and the
-     * plane-major buffer the caller receives. */
-    Buffer channel_planes[2];
+    Buffer channel_planes[USV_PCM_CHANNELS];
     Buffer concatenated;
     memset(channel_planes, 0, sizeof(channel_planes));
     memset(&concatenated, 0, sizeof(concatenated));
+    Buffer *target_planes = planar ? channel_planes : NULL;
     AVChannelLayout out_layout;
     memset(&out_layout, 0, sizeof(out_layout));
     AVChannelLayout in_layout;
@@ -1339,6 +1554,7 @@ int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
     enum AVSampleFormat in_format = AV_SAMPLE_FMT_NONE;
     int out_rate = 0;
     int out_channels = 0;
+    int64_t total_samples = 0;
     int input_open = 0;
 
     if (!context || !frame || !packet) {
@@ -1360,9 +1576,13 @@ int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
     /* The output parameters are the stream's declared ones, which is what
      * read_audio expects. */
     out_rate = context->sample_rate;
-    av_channel_layout_copy(&out_layout, &context->ch_layout);
+    code = av_channel_layout_copy(&out_layout, &context->ch_layout);
+    if (code < 0) {
+        code = fail_averror("copying audio output channel layout", code);
+        goto done;
+    }
     out_channels = out_layout.nb_channels;
-    if (out_rate <= 0 || out_channels < 1 || out_channels > 2) {
+    if (out_rate <= 0 || out_channels < 1 || out_channels > USV_PCM_CHANNELS) {
         code = fail_invalid(
             "an audio condition's stream declares %d channels at %d Hz, "
             "which a condition track cannot carry",
@@ -1387,88 +1607,57 @@ int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
             av_packet_unref(packet);
             continue;
         }
-        status = avcodec_send_packet(context, packet);
-        av_packet_unref(packet);
-        if (status < 0 && status != AVERROR(EAGAIN)) {
-            code = fail_averror("decoding an audio packet", status);
-            goto done;
-        }
         for (;;) {
-            status = avcodec_receive_frame(context, frame);
-            if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) {
-                break;
-            }
-            if (status < 0) {
-                code = fail_averror("receiving a decoded audio frame", status);
+            if (past(&reader.deadline)) {
+                av_packet_unref(packet);
+                code = fail_deadline("decoding an audio stream");
                 goto done;
             }
-            if (frame->ch_layout.nb_channels < 1) {
-                av_frame_unref(frame);
-                continue;
+            int sent = avcodec_send_packet(context, packet);
+            if (sent < 0 && sent != AVERROR(EAGAIN)) {
+                av_packet_unref(packet);
+                code = fail_averror("decoding an audio packet", sent);
+                goto done;
             }
-            /* A frame's own input parameters; a decoder may change them
-             * mid-stream (HE-AAC switches SBR on after the first frames), so
-             * the converter follows the frame without changing its output. */
-            int frame_rate = frame->sample_rate > 0 ? frame->sample_rate : out_rate;
-            if (!resampler || frame_rate != in_rate ||
-                frame->format != in_format ||
-                av_channel_layout_compare(&frame->ch_layout, &in_layout) != 0) {
-                swr_free(&resampler);
-                av_channel_layout_uninit(&in_layout);
-                av_channel_layout_copy(&in_layout, &frame->ch_layout);
-                in_rate = frame_rate;
-                in_format = frame->format;
-                status = swr_alloc_set_opts2(
-                    &resampler, &out_layout, AV_SAMPLE_FMT_FLTP, out_rate,
-                    &in_layout, in_format, in_rate, 0, NULL);
-                if (status < 0 || !resampler || swr_init(resampler) < 0) {
-                    code = fail_averror(
-                        "creating the audio sample converter", status);
+            for (;;) {
+                if (past(&reader.deadline)) {
+                    av_packet_unref(packet);
+                    code = fail_deadline("decoding an audio stream");
+                    goto done;
+                }
+                status = avcodec_receive_frame(context, frame);
+                if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) {
+                    break;
+                }
+                if (status < 0) {
+                    av_packet_unref(packet);
+                    code = fail_averror("receiving a decoded audio frame", status);
+                    goto done;
+                }
+                int converted = convert_audio_frame(
+                    frame, &resampler, &out_layout, out_rate, out_channels,
+                    &in_layout, &in_rate, &in_format, target_planes, max_samples,
+                    &total_samples, &reader.deadline);
+                av_frame_unref(frame);
+                if (converted != USV_OK) {
+                    av_packet_unref(packet);
+                    code = converted;
                     goto done;
                 }
             }
-            uint8_t **planes = NULL;
-            int capacity = swr_get_out_samples(resampler, frame->nb_samples);
-            if (capacity <= 0) {
-                code = fail("the audio converter allocated no samples");
-                goto done;
+            if (sent != AVERROR(EAGAIN)) {
+                break;
             }
-            status = av_samples_alloc_array_and_samples(
-                &planes, NULL, out_channels, capacity, AV_SAMPLE_FMT_FLTP, 0);
-            if (status < 0) {
-                code = fail_averror("allocating converted audio samples", status);
-                goto done;
-            }
-            int converted = swr_convert(resampler, planes, capacity,
-                                        (const uint8_t **)frame->extended_data,
-                                        frame->nb_samples);
-            if (converted < 0) {
-                av_freep(&planes[0]);
-                av_freep(&planes);
-                code = fail_averror("converting decoded audio", converted);
-                goto done;
-            }
-            /* The planes' failure keeps its own code: a track past the
-             * bound is invalid media, not a codec failure. */
-            int appended = converted > 0 ? append_channel_planes(channel_planes, out_channels,
-                                                                 planes, converted, max_samples)
-                                         : USV_OK;
-            if (appended != USV_OK) {
-                av_freep(&planes[0]);
-                av_freep(&planes);
-                code = appended;
-                goto done;
-            }
-            av_freep(&planes[0]);
-            av_freep(&planes);
-            av_frame_unref(frame);
         }
+        av_packet_unref(packet);
     }
 
-    /* Flush the decoder's remaining frames, then the converter's delay. The
-     * input parameters of a flushed frame are the last one's, so the
-     * converter is reused. */
-    avcodec_send_packet(context, NULL);
+    /* Flush the decoder's remaining frames, then the converter's delay. */
+    int flush_sent = avcodec_send_packet(context, NULL);
+    if (flush_sent < 0 && flush_sent != AVERROR_EOF) {
+        code = fail_averror("flushing the audio decoder", flush_sent);
+        goto done;
+    }
     for (;;) {
         if (past(&reader.deadline)) {
             code = fail_deadline("flushing an audio decoder");
@@ -1482,111 +1671,57 @@ int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
             code = fail_averror("flushing the audio decoder", status);
             goto done;
         }
-        if (!resampler || frame->ch_layout.nb_channels < 1) {
-            av_frame_unref(frame);
-            continue;
-        }
-        uint8_t **planes = NULL;
-        int capacity = swr_get_out_samples(resampler, frame->nb_samples);
-        if (capacity > 0 && av_samples_alloc_array_and_samples(
-                                &planes, NULL, out_channels, capacity,
-                                AV_SAMPLE_FMT_FLTP, 0) >= 0) {
-            int converted = swr_convert(resampler, planes, capacity,
-                                        (const uint8_t **)frame->extended_data,
-                                        frame->nb_samples);
-            if (converted < 0) {
-                av_freep(&planes[0]);
-                av_freep(&planes);
-                code = fail_averror("converting a flushed audio frame", converted);
-                goto done;
-            }
-            /* The planes' failure keeps its own code: a track past the
-             * bound is invalid media, not a codec failure. */
-            int appended = converted > 0 ? append_channel_planes(channel_planes, out_channels,
-                                                                 planes, converted, max_samples)
-                                         : USV_OK;
-            if (appended != USV_OK) {
-                av_freep(&planes[0]);
-                av_freep(&planes);
-                code = appended;
-                goto done;
-            }
-            av_freep(&planes[0]);
-            av_freep(&planes);
-        }
+        int converted = convert_audio_frame(
+            frame, &resampler, &out_layout, out_rate, out_channels,
+            &in_layout, &in_rate, &in_format, target_planes, max_samples,
+            &total_samples, &reader.deadline);
         av_frame_unref(frame);
-    }
-    if (resampler) {
-        for (;;) {
-            uint8_t **planes = NULL;
-            int capacity = swr_get_out_samples(resampler, 0);
-            if (capacity <= 0) {
-                break;
-            }
-            if (av_samples_alloc_array_and_samples(&planes, NULL, out_channels,
-                                                   capacity, AV_SAMPLE_FMT_FLTP,
-                                                   0) < 0) {
-                break;
-            }
-            int converted = swr_convert(resampler, planes, capacity, NULL, 0);
-            if (converted < 0) {
-                av_freep(&planes[0]);
-                av_freep(&planes);
-                code = fail_averror("flushing the audio converter", converted);
-                goto done;
-            }
-            /* The planes' failure keeps its own code: a track past the
-             * bound is invalid media, not a codec failure. */
-            int appended = converted > 0 ? append_channel_planes(channel_planes, out_channels,
-                                                                 planes, converted, max_samples)
-                                         : USV_OK;
-            if (appended != USV_OK) {
-                av_freep(&planes[0]);
-                av_freep(&planes);
-                code = appended;
-                goto done;
-            }
-            av_freep(&planes[0]);
-            av_freep(&planes);
-            if (converted <= 0) {
-                break;
-            }
+        if (converted != USV_OK) {
+            code = converted;
+            goto done;
         }
+    }
+    code = flush_resampler(resampler, target_planes, out_channels, max_samples,
+                           &total_samples, &reader.deadline);
+    if (code != USV_OK) {
+        goto done;
     }
 
-    if (!input_open || out_channels < 1 || out_rate <= 0) {
+    if (!input_open || out_channels < 1 || out_rate <= 0 || total_samples == 0) {
         code = fail_invalid("an audio stream decoded to no samples");
         goto done;
     }
-    size_t plane_samples = channel_planes[0].size / sizeof(float);
-    if (plane_samples == 0) {
-        code = fail_invalid("an audio stream decoded to no samples");
-        goto done;
-    }
-    for (int channel = 1; channel < out_channels; channel++) {
-        if (channel_planes[channel].size / sizeof(float) != plane_samples) {
-            code = fail("the audio channels decoded to different lengths");
+    if (planar) {
+        size_t plane_samples = channel_planes[0].size / sizeof(float);
+        if (plane_samples == 0) {
+            code = fail_invalid("an audio stream decoded to no samples");
             goto done;
         }
-    }
-    for (int channel = 0; channel < out_channels; channel++) {
-        if (buffer_append(&concatenated, channel_planes[channel].data,
-                          channel_planes[channel].size) != USV_OK) {
-            code = USV_ERROR;
-            goto done;
+        for (int channel = 1; channel < out_channels; channel++) {
+            if (channel_planes[channel].size / sizeof(float) != plane_samples) {
+                code = fail("the audio channels decoded to different lengths");
+                goto done;
+            }
         }
+        for (int channel = 0; channel < out_channels; channel++) {
+            if (buffer_append(&concatenated, channel_planes[channel].data,
+                              channel_planes[channel].size) != USV_OK) {
+                code = USV_ERROR;
+                goto done;
+            }
+        }
+        *planar = (float *)concatenated.data;
+        concatenated.data = NULL;
+        concatenated.size = 0;
+        concatenated.capacity = 0;
     }
     *rate = out_rate;
     *channels = out_channels;
-    *samples = (int64_t)plane_samples;
-    *planar = (float *)concatenated.data;
-    concatenated.data = NULL;
-    concatenated.size = 0;
-    concatenated.capacity = 0;
+    *samples = total_samples;
     code = USV_OK;
 
 done:
-    for (int channel = 0; channel < 2; channel++) {
+    for (int channel = 0; channel < USV_PCM_CHANNELS; channel++) {
         buffer_free(&channel_planes[channel]);
     }
     buffer_free(&concatenated);
@@ -1600,6 +1735,20 @@ done:
     avcodec_free_context(&context);
     close_input(&input);
     return code;
+}
+
+int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
+                     int64_t max_samples, int64_t timeout_ms, int *rate, int *channels,
+                     float **planar, int64_t *samples) {
+    return decode_audio_inner(data, size, formats, max_samples, timeout_ms,
+                              rate, channels, planar, samples);
+}
+
+int usv_count_audio_samples(const uint8_t *data, size_t size, const char *formats,
+                            int64_t max_samples, int64_t timeout_ms, int *rate,
+                            int *channels, int64_t *samples) {
+    return decode_audio_inner(data, size, formats, max_samples, timeout_ms,
+                              rate, channels, NULL, samples);
 }
 
 /* ---- media probing ------------------------------------------------------- */
@@ -1897,6 +2046,12 @@ static int video_reader_open_graph(VideoReader *reader, const AVFrame *frame) {
     inputs->filter_ctx = reader->sink;
     inputs->pad_idx = 0;
     inputs->next = NULL;
+    if (!outputs->name || !inputs->name) {
+        avfilter_inout_free(&outputs);
+        avfilter_inout_free(&inputs);
+        av_bprint_finalize(&chain, NULL);
+        return fail("out of memory naming filter graph pads");
+    }
     code = avfilter_graph_parse_ptr(reader->graph, chain.str, &inputs, &outputs, NULL);
     avfilter_inout_free(&outputs);
     avfilter_inout_free(&inputs);
@@ -1922,6 +2077,9 @@ static int video_reader_drain(VideoReader *reader) {
     size_t row_bytes = (size_t)reader->clip_width * 3;
     size_t frame_bytes = row_bytes * (size_t)reader->clip_height;
     while (reader->decoded < reader->frames) {
+        if (past(&reader->file.deadline)) {
+            return fail_deadline("filtering a reference video");
+        }
         int code = av_buffersink_get_frame(reader->sink, reader->filtered);
         if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) {
             return USV_OK;
@@ -1995,8 +2153,12 @@ static int video_reader_push(VideoReader *reader) {
     AVFrame *frame = reader->frame;
     frame->pts = frame->best_effort_timestamp;
     if (frame->pts == AV_NOPTS_VALUE) {
-        frame->pts = reader->last_pts == AV_NOPTS_VALUE ? 0
-                                                        : reader->last_pts + reader->last_duration;
+        if (reader->last_pts == AV_NOPTS_VALUE) {
+            frame->pts = 0;
+        } else if (!checked_add_i64(reader->last_pts, reader->last_duration, &frame->pts)) {
+            av_frame_unref(frame);
+            return fail_invalid("a reference video's frame timestamp overflows");
+        }
     }
     reader->last_duration = frame_duration(reader, frame);
     reader->last_pts = frame->pts;
@@ -2025,11 +2187,17 @@ static int video_reader_push(VideoReader *reader) {
  * decoder returns, until the clip is full. */
 static int video_reader_decode(VideoReader *reader, AVPacket *packet) {
     for (;;) {
+        if (past(&reader->file.deadline)) {
+            return fail_deadline("decoding a reference video");
+        }
         int sent = avcodec_send_packet(reader->decoder, packet);
         if (sent < 0 && sent != AVERROR(EAGAIN) && sent != AVERROR_EOF) {
             return fail_averror("decoding a reference video's packet", sent);
         }
         for (;;) {
+            if (past(&reader->file.deadline)) {
+                return fail_deadline("decoding a reference video");
+            }
             int code = avcodec_receive_frame(reader->decoder, reader->frame);
             if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) {
                 break;
@@ -2147,11 +2315,17 @@ int usv_decode_video(int fd, const char *formats, int frame_rate, int start_fram
             reader.packet->pts = AV_NOPTS_VALUE;
             reader.packet->dts = AV_NOPTS_VALUE;
         } else {
-            if (reader.packet->pts != AV_NOPTS_VALUE) {
-                reader.packet->pts += reader.offset;
+            if (reader.packet->pts != AV_NOPTS_VALUE &&
+                !checked_add_i64(reader.packet->pts, reader.offset, &reader.packet->pts)) {
+                av_packet_unref(reader.packet);
+                video_reader_free(&reader);
+                return fail_invalid("a reference video's packet pts overflows");
             }
-            if (reader.packet->dts != AV_NOPTS_VALUE) {
-                reader.packet->dts += reader.offset;
+            if (reader.packet->dts != AV_NOPTS_VALUE &&
+                !checked_add_i64(reader.packet->dts, reader.offset, &reader.packet->dts)) {
+                av_packet_unref(reader.packet);
+                video_reader_free(&reader);
+                return fail_invalid("a reference video's packet dts overflows");
             }
         }
         code = video_reader_decode(&reader, reader.packet);
@@ -2167,7 +2341,14 @@ int usv_decode_video(int fd, const char *formats, int frame_rate, int start_fram
         if (code == USV_OK && reader.graph && reader.decoded < reader.frames) {
             /* The stream ends one estimated duration after its last frame,
              * which is where `fps` emits its last frames. */
-            int closed = av_buffersrc_close(reader.source, reader.last_pts + reader.last_duration,
+            int64_t end_pts = 0;
+            if (reader.last_pts == AV_NOPTS_VALUE) {
+                end_pts = 0;
+            } else if (!checked_add_i64(reader.last_pts, reader.last_duration, &end_pts)) {
+                video_reader_free(&reader);
+                return fail_invalid("a reference video's end timestamp overflows");
+            }
+            int closed = av_buffersrc_close(reader.source, end_pts,
                                             AV_BUFFERSRC_FLAG_PUSH);
             code = closed < 0 ? fail_averror("ending a reference video's filters", closed)
                               : video_reader_drain(&reader);

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use media::read::{AudioTransform, VideoClip};
 use media::subprocess::{Client, SupervisedClient};
-use media::{Error, Rgb24Frames, audio_samples};
+use media::{Error, Rgb24Frames};
 use proto::media::ArtifactMedia as _;
 
 const FRAME_RATE: u32 = 24;
@@ -30,7 +30,7 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     client.require_codecs().expect("require_codecs");
 
     // 1. Encode two video units and an audio track into sealed MappedMedia memfds, then mux them
-    //    back through the same long-lived process with zero extra byte copies.
+    //    back through the same long-lived process.
     let (width, height, unit_frames) = (64_u32, 48_u32, 5_usize);
     let shade_a = vec![50_u8; unit_frames * width as usize * height as usize * 3];
     let shade_b = vec![190_u8; unit_frames * width as usize * height as usize * 3];
@@ -56,33 +56,37 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
         .expect("encode unit B");
 
     let total_frames = 2 * unit_frames;
-    let samples = audio_samples(total_frames, FRAME_RATE, AUDIO_RATE);
+    let samples = (total_frames * AUDIO_RATE as usize) / FRAME_RATE as usize;
     let silence = vec![0_i16; samples * 2];
     let audio = client
         .encode_audio_track(&silence, samples, AUDIO_RATE)
         .expect("encode audio");
 
     client
-        .open_mux(
-            42,
-            width,
-            height,
-            FRAME_RATE,
-            AUDIO_RATE,
-            &[unit_frames as u32, unit_frames as u32],
-        )
-        .expect("open_mux");
-    client
-        .append_units(42, &[&unit_a, &unit_b])
-        .expect("append_units");
-    client.set_audio(42, &audio).expect("set_audio");
-    let mp4 = client.finish_mux(42).expect("finish_mux");
+        .open_container(42, unit_a.bytes(), FRAME_RATE, AUDIO_RATE)
+        .expect("open_container");
+    // Duplicate container ID is refused before re-opening FFmpeg.
+    assert!(matches!(
+        client.open_container(42, unit_a.bytes(), FRAME_RATE, AUDIO_RATE),
+        Err(Error::Invalid(_))
+    ));
+    let offset = client
+        .append_container(42, unit_a.bytes(), 0)
+        .expect("append unit A");
+    assert!(offset > 0);
+    let offset = client
+        .append_container(42, unit_b.bytes(), offset)
+        .expect("append unit B");
+    assert!(offset > 0);
+    let mp4 = client
+        .finish_container(42, audio.bytes())
+        .expect("finish_container");
     assert!(!mp4.bytes().is_empty());
 
-    // 3. Probe and decode the finalized MappedMedia MP4 over SCM_RIGHTS without copying.
+    // 2. Probe and decode the finalized MappedMedia MP4 over SCM_RIGHTS.
     let container = client
-        .probe_container_media(&mp4, &["mov"], Duration::from_secs(10))
-        .expect("probe_container_media");
+        .probe_container(mp4.bytes(), &["mov"], Duration::from_secs(10))
+        .expect("probe_container");
     let video = container.video.expect("video stream");
     assert_eq!(video.codec, "h264");
     assert_eq!((video.width, video.height), (width, height));
@@ -93,9 +97,7 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     assert_eq!(audio_stream.rate, AUDIO_RATE);
     assert_eq!(audio_stream.channels, 2);
 
-    let track = client
-        .decoded_track_media(&mp4)
-        .expect("decoded_track_media");
+    let track = client.decoded_track(mp4.bytes()).expect("decoded_track");
     assert_eq!(track.rate, AUDIO_RATE);
     assert_eq!(track.channels, 2);
     assert!(track.samples >= samples);
@@ -127,7 +129,7 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
     assert!(first_avg.abs_diff(50) <= 4, "first frame avg {first_avg}");
     assert!(last_avg.abs_diff(190) <= 4, "last frame avg {last_avg}");
 
-    // 3b. Read audio over SCM_RIGHTS memfd and exercise low-level Mp4Muxer RPCs.
+    // 3. Read audio over SCM_RIGHTS memfd.
     let audio_pcm = client
         .read_audio(
             mp4.bytes(),
@@ -142,20 +144,11 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
         .expect("read_audio");
     assert_eq!(audio_pcm.bytes().len(), samples * 2 * size_of::<f32>());
 
-    client
-        .open_container(77, unit_a.bytes(), FRAME_RATE, AUDIO_RATE)
-        .expect("open_container");
-    let next_offset = client
-        .append_container(77, unit_a.bytes(), 0)
-        .expect("append_container");
-    assert!(next_offset > 0);
-    let standalone_mp4 = client
-        .finish_container(77, audio.bytes())
-        .expect("finish_container");
-    assert!(!standalone_mp4.bytes().is_empty());
-
     // 4. Error kinds survive the subprocess boundary without crashing the reusable child.
-    assert!(matches!(client.finish_mux(999), Err(Error::Invalid(_))));
+    assert!(matches!(
+        client.finish_container(999, &[]),
+        Err(Error::Invalid(_))
+    ));
     assert!(matches!(
         client.probe_container(&[], &["mov"], Duration::from_secs(1)),
         Err(Error::Codec(_) | Error::Invalid(_))
