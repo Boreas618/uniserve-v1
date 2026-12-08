@@ -1464,12 +1464,25 @@ fn kernels(device: &Device) -> Library {
     Library::load(device, KERNELS).unwrap()
 }
 
-/// NVRTC of the CUDA 13 packages, by the soname its package installs on the
-/// loader's default search path.
-const LIBNVRTC: &str = "libnvrtc.so.13";
+/// Candidate NVRTC shared-library names probed in order so tests do not break across CUDA major
+/// upgrades (unversioned symlink first, then CUDA 13 and CUDA 12 sonames).
+const NVRTC_CANDIDATES: &[&str] = &["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12"];
 
 /// `nvrtcResult`'s `NVRTC_SUCCESS`.
 const NVRTC_SUCCESS: c_int = 0;
+
+/// Loads NVRTC from the first available candidate library name on the dynamic loader's search path.
+fn load_nvrtc() -> libloading::Library {
+    let mut errors = Vec::with_capacity(NVRTC_CANDIDATES.len());
+    for &soname in NVRTC_CANDIDATES {
+        // SAFETY: loading NVRTC runs only its own initializers.
+        match unsafe { libloading::Library::new(soname) } {
+            Ok(library) => return library,
+            Err(error) => errors.push(format!("{soname}: {error}")),
+        }
+    }
+    panic!("NVRTC could not be loaded from any candidate ({errors:?})");
+}
 
 /// [`ADD_CONSTANT`] compiled by NVRTC into a cubin for `device`'s compute
 /// capability: a binary image, NUL bytes included.
@@ -1494,9 +1507,7 @@ fn cubin(device: &Device, source: &str, name: &std::ffi::CStr) -> Vec<u8> {
     type Read = unsafe extern "C" fn(Program, *mut c_char) -> c_int;
     type Destroy = unsafe extern "C" fn(*mut Program) -> c_int;
 
-    // SAFETY: loading NVRTC runs only its own initializers.
-    let nvrtc = unsafe { libloading::Library::new(LIBNVRTC) }
-        .expect("NVRTC of the CUDA 13 packages is on the loader's search path");
+    let nvrtc = load_nvrtc();
     // SAFETY: each signature is the `nvrtc.h` prototype of the symbol.
     let (create, compile, log_size, log, cubin_size, cubin, destroy) = unsafe {
         (
@@ -1981,6 +1992,7 @@ fn instantiation_and_update_costs_by_node_count() {
     for nodes in [64, 256, 1024, 4096, 8192] {
         let first = captured(nodes, 1);
         let second = captured(nodes, 2);
+        assert_eq!(first.node_count().unwrap(), nodes);
         assert_eq!(second.node_count().unwrap(), nodes);
 
         let free = DEVICE.memory_info().unwrap().free;
@@ -1989,12 +2001,40 @@ fn instantiation_and_update_costs_by_node_count() {
         let instantiate = began.elapsed();
         let bytes = free.saturating_sub(DEVICE.memory_info().unwrap().free);
 
+        // Verify the initial executable writes `1` before the in-place update replaces it with `2`.
+        exec.launch(&stream).unwrap();
+        let mut initial = [0u8; 32];
+        // SAFETY: `storage` holds 32 bytes and outlives `copy_to_host`'s synchronization.
+        platform::copy_to_host(&mut initial, &unsafe { at(&storage, 0, 32) }, &stream).unwrap();
+        assert_eq!(
+            initial
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .collect::<Vec<_>>(),
+            vec![1u32; 8],
+            "initial {nodes}-node graph must write 1"
+        );
+
         let began = std::time::Instant::now();
         exec.update(&second).unwrap();
         let update = began.elapsed();
 
         exec.launch(&stream).unwrap();
-        stream.synchronize().unwrap();
+        let mut updated = [0u8; 32];
+        // SAFETY: `storage` holds 32 bytes and outlives `copy_to_host`'s synchronization.
+        platform::copy_to_host(&mut updated, &unsafe { at(&storage, 0, 32) }, &stream).unwrap();
+        assert_eq!(
+            updated
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .collect::<Vec<_>>(),
+            vec![2u32; 8],
+            "in-place cuGraphExecUpdate on {nodes}-node graph must write updated value 2"
+        );
         println!(
             "{{\"nodes\":{nodes},\"instantiate_us\":{},\"update_us\":{},\"bytes\":{bytes}}}",
             instantiate.as_micros(),
@@ -2150,9 +2190,9 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
 
     let rank_sum: f32 = (0..size).map(|r| (r + 1) as f32 * 0.25).sum();
 
-    // 1. Mixed-size eager sequence crossing the 1-shot / 2-shot threshold (2.5 MiB)
-    //    without resetting any state between calls; tests both out-of-place (F32)
-    //    and in-place (BF16).
+    // 1. Mixed-size eager `ncclAllReduce` sequence spanning small and multi-megabyte messages
+    //    without resetting communicator state between calls; tests both out-of-place (F32) and
+    //    in-place (BF16) reductions.
     for &rows in &[4usize, 16, 64, 128, 192, 512, 768, 32, 4] {
         let count = rows * HIDDEN;
         let f32_bytes = count * 4;
@@ -2210,14 +2250,14 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         // SAFETY: pinned buffers are synchronized below before reading.
         unsafe {
             platform::copy(
-                &at(&h_f32, 0, f32_bytes),
+                &locked(&h_f32, 0, f32_bytes),
                 &at(&d_dst_f32, 0, f32_bytes),
                 &stream,
             )
             .map(drop)
             .map_err(|e| e.to_string())?;
             platform::copy(
-                &at(&h_bf16, 0, bf16_bytes),
+                &locked(&h_bf16, 0, bf16_bytes),
                 &at(&d_bf16, 0, bf16_bytes),
                 &stream,
             )
@@ -2244,7 +2284,8 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         }
     }
 
-    // 2. Fallback paths (non-Sum op, unaligned count) on the same communicator.
+    // 2. Non-Sum reduction (`ReduceOp::Max`) with an unaligned element count on the same
+    //    communicator.
     {
         let fallback_vals = [(rank + 1) as f32, (rank + 10) as f32, (rank + 20) as f32];
         let fallback_bytes: Vec<u8> = fallback_vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
@@ -2267,7 +2308,7 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         .map_err(|e| e.to_string())?;
         // SAFETY: pinned buffer synchronized below.
         unsafe {
-            platform::copy(&at(&h_f32, 0, 12), &at(&d_dst_f32, 0, 12), &stream)
+            platform::copy(&locked(&h_f32, 0, 12), &at(&d_dst_f32, 0, 12), &stream)
                 .map(drop)
                 .map_err(|e| e.to_string())?;
         }
@@ -2285,7 +2326,8 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         }
     }
 
-    // 3. CUDA graph capture & multi-replay mixing 1-shot (64*5120) and 2-shot (512*5120).
+    // 3. CUDA graph capture & multi-replay interleaving medium (64*5120) and large (512*5120)
+    //    `ncclAllReduce` launches.
     {
         let c1 = 64 * HIDDEN;
         let c2 = 512 * HIDDEN;
@@ -2341,7 +2383,7 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
             exec.launch(&stream).map_err(|e| e.to_string())?;
             // SAFETY: pinned buffer synchronized below.
             unsafe {
-                platform::copy(&at(&h_f32, 0, b2), &at(&d_dst_f32, 0, b2), &stream).map(drop)
+                platform::copy(&locked(&h_f32, 0, b2), &at(&d_dst_f32, 0, b2), &stream).map(drop)
             }
             .map_err(|e| e.to_string())?;
             stream.synchronize().map_err(|e| e.to_string())?;
@@ -2365,8 +2407,8 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
 }
 
 /// Local multi-GPU communicator (`Communicator::init_local`) verifying exact
-/// mixed-size FP32/BF16 All-Reduce (eager + 80-call CUDA graph replay) and
-/// NCCL fallback paths on up to 4 GPUs.
+/// mixed-size FP32/BF16 `ncclAllReduce` (eager, non-Sum/unaligned, and 80-call CUDA graph replay)
+/// on up to 4 GPUs.
 #[test]
 #[ignore = "requires at least two CUDA devices and NCCL"]
 fn local_communicator_reduces_mixed_sizes_eager_and_captured() {
@@ -2713,12 +2755,23 @@ fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
     issued.hold(lease);
     drop(issued);
 
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(
-        lender.leases(),
-        1,
-        "the lease is held while the stream waits"
-    );
+    // Synchronize deterministically with the single reclaimer thread via FIFO sentinel releases
+    // (each triggering a non-blocking `poll_parked` pass) rather than sleeping on wall-clock time.
+    for _ in 0..4 {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        reclaim::defer(move || {
+            let _ = done_tx.send(());
+            Ok(())
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reclaimer processed sentinel");
+        assert_eq!(
+            lender.leases(),
+            1,
+            "the lease is held while the stream waits"
+        );
+    }
 
     side.write_value32(&flag_word, 1).unwrap().wait().unwrap();
     stream.synchronize().unwrap();
@@ -2914,16 +2967,28 @@ fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
     let point = Point::record(&held).unwrap();
     drop(Event::pending((), vec![lease], vec![point]));
 
-    // The device has not passed the point: the lease stays held.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
-    while std::time::Instant::now() < deadline {
+    // Synchronize deterministically with the single reclaimer thread across multiple non-blocking
+    // poll passes and confirm both that the stream is still blocked and that the lease stays held.
+    let probe = Point::record(&held).unwrap();
+    for _ in 0..4 {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        reclaim::defer(move || {
+            let _ = done_tx.send(());
+            Ok(())
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reclaimer processed sentinel");
         assert_eq!(
             lender.leases(),
             1,
             "a lease returned before its point was passed"
         );
-        thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(
+        probe.poll().unwrap().is_err(),
+        "held stream must still be waiting on flag_word"
+    );
 
     // Once the device passed it, the reclaimer returns the lease.
     writing
@@ -3159,13 +3224,88 @@ fn fabric_communicator_carves_multicast_and_peer_buffers() {
     reclaim::flush().unwrap();
 }
 
+/// Waits without sleeping until `path` contains a 256-character hex `UniqueId`, using Linux
+/// `inotify` + `poll` on `path`'s parent directory with a hard `timeout`.
+fn wait_for_hex_id_file(path: &str, timeout: std::time::Duration) -> String {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    let try_read = || {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.len() == 256)
+    };
+    if let Some(hex) = try_read() {
+        return hex;
+    }
+
+    let parent = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_c = CString::new(parent.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `inotify_init1` takes flags only and returns a fresh fd or -1.
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    assert!(
+        raw_fd >= 0,
+        "inotify_init1 failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `raw_fd` is a freshly opened valid descriptor owned exclusively here.
+    let inotify = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: `inotify` is a valid inotify fd and `parent_c` is NUL-terminated.
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            inotify.as_raw_fd(),
+            parent_c.as_ptr(),
+            libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_CREATE,
+        )
+    };
+    assert!(
+        wd >= 0,
+        "inotify_add_watch failed on {}: {}",
+        parent.display(),
+        std::io::Error::last_os_error()
+    );
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(hex) = try_read() {
+            return hex;
+        }
+        let now = std::time::Instant::now();
+        assert!(now < deadline, "timed out waiting for {path}");
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: inotify.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` for the live `inotify` descriptor.
+        let ready = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+        if ready > 0 {
+            // Drain pending inotify records so the descriptor stays edge-clean.
+            // SAFETY: `buf` is writable for `buf.len()` bytes and `inotify` is `O_NONBLOCK`.
+            while unsafe { libc::read(inotify.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0
+            {
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "child helper invoked by fabric_communicator_works_across_processes"]
 fn fabric_communicator_child_worker() {
-    let rank: i32 = std::env::var("HLSE_FABRIC_TEST_RANK")
-        .expect("missing HLSE_FABRIC_TEST_RANK")
-        .parse()
-        .unwrap();
+    let Ok(rank_raw) = std::env::var("HLSE_FABRIC_TEST_RANK") else {
+        return;
+    };
+    let rank: i32 = rank_raw.parse().unwrap();
     let size: i32 = std::env::var("HLSE_FABRIC_TEST_SIZE")
         .expect("missing HLSE_FABRIC_TEST_SIZE")
         .parse()
@@ -3183,19 +3323,7 @@ fn fabric_communicator_child_worker() {
             std::fs::rename(&tmp, &path).unwrap();
             id
         } else {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            let hex = loop {
-                if let Ok(s) = std::fs::read_to_string(&path)
-                    && s.trim().len() == 256
-                {
-                    break s.trim().to_owned();
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for {path}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            };
+            let hex = wait_for_hex_id_file(&path, std::time::Duration::from_secs(20));
             let mut raw = [0_u8; 128];
             for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                 let s = std::str::from_utf8(chunk).unwrap();
