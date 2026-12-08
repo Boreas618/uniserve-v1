@@ -1102,14 +1102,17 @@ impl Contexts {
             return;
         }
 
-        // The slot keeps its (released) tables for the next request; the record and its chain
-        // go now.
+        // The slot keeps its (released) tables for the next request; the record, its inputs,
+        // chain, isolation key and any digests hashed beforehand go now, so a free slot retains
+        // nothing of the request it held.
         let mut req = vacant_request();
         self.reqs.set_and_swap(request, &mut req);
         req.state = RequestState::Free;
         req.rec = Vec::new();
         req.inputs = Vec::new();
+        req.salt = Ghost(Seq::empty());
         req.chain = Vec::new();
+        req.digests = None;
         self.reqs.set_and_swap(request, &mut req);
 
         proof {
@@ -1760,15 +1763,24 @@ impl Contexts {
             Vec::new()
         };
 
-        let emptied = self.release_cells(request);
+        // Only a running request holds cells: a waiting one's tables are empty (`req_inv`), so
+        // its discard releases nothing and skips the walk over every cell.
+        let emptied = if running { self.release_cells(request) } else { Vec::new() };
         let ghost after_release = *self;
+        proof {
+            if !running {
+                assert(spec_cells_released(old(self).reqs@[request as int], old(self).block_size as nat));
+            }
+        }
 
-        // The request ends; none of its steps commits.
+        // The request ends; none of its steps commits, and the digests a waiting request kept
+        // for its admission serve no admission now.
         let mut req = vacant_request();
         self.reqs.set_and_swap(request, &mut req);
         req.state = RequestState::Done;
         req.n = 0;
         req.steps = Vec::new();
+        req.digests = None;
         self.reqs.set_and_swap(request, &mut req);
 
         proof {

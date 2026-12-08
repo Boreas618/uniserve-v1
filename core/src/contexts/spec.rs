@@ -2783,6 +2783,8 @@ pub open(crate) spec fn spec_forget(pre: Contexts, post: Contexts, r: usize) -> 
         &&& q.n == 0
         &&& q.group == p.group
         &&& q.rec@.len() == 0
+        &&& q.inputs@.len() == 0
+        &&& q.salt@.len() == 0
         &&& q.chain@.len() == 0
         &&& q.steps@.len() == 0
         &&& spec_same_cells(q, p)
