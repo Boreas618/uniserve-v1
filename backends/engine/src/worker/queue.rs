@@ -31,8 +31,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use crate::batch::{BatchId, BatchOutput};
-use storage::runtime::Request;
+use crate::batch::{BatchId, BatchOutput, ScheduleOutput};
+use crate::runner::buckets::Bucket;
+use arc_swap::ArcSwap;
+use storage::runtime::{Request, RequestId};
 
 use super::Job;
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
@@ -45,8 +47,8 @@ pub(crate) struct Queue {
     /// kernel generation whose shapes serve other functions adds theirs from its preparation until
     /// its commit or rollback leaves the functions of the shapes that serve
     /// ([`Queue::set_functions`]): the batches of either shape reach the worker in order around
-    /// the switch.
-    functions: Mutex<Vec<String>>,
+    /// the switch. Stored in an [`ArcSwap`] for lock-free reads on `submit`.
+    functions: ArcSwap<Vec<String>>,
     state: Mutex<State>,
     /// Signalled when a job is queued or the queue closes: what an idle worker blocks on.
     ready: Condvar,
@@ -76,15 +78,120 @@ pub(super) struct Entry {
     pub(super) number: u64,
 }
 
-/// What the worker is performing.
+/// What the worker is performing, captured without hot-path string formatting and formatted lazily
+/// only on stall inspection or error reporting.
 struct InFlight {
     /// When the worker took the job's current turn.
     since: Instant,
     /// The batch the job belongs to, when it executes or shadows one.
     batch: Option<BatchId>,
-    /// The work in flight, in words: the job, and once the worker stated it, the bucket,
-    /// generation or operator the job is at.
-    activity: String,
+    /// Lightweight structured description of the job (or an explicit note from [`Queue::note`]).
+    activity: Activity,
+    /// Whether this batch was parked waiting for off-thread work to end.
+    waiting: bool,
+}
+
+enum Activity {
+    Execute(Arc<ScheduleOutput>),
+    Resume(Arc<ScheduleOutput>),
+    Pass(u64),
+    Map(RequestId),
+    Stamp(usize),
+    AttachHostRegions(usize),
+    DetachHostRegions(usize),
+    Capture,
+    CaptureCold,
+    Prepare(u64),
+    Captured(u64, usize, Bucket),
+    SwitchBuckets(u64, usize),
+    Switch(u64),
+    Commit(u64),
+    Rollback(u64),
+    Control(String),
+    Note(String),
+}
+
+impl Activity {
+    fn from_job(job: &Job) -> Self {
+        match job {
+            Job::Execute { batch, .. } => Self::Execute(Arc::clone(batch)),
+            Job::Resume { batch, .. } => Self::Resume(Arc::clone(batch)),
+            Job::Pass { sequence, .. } => Self::Pass(*sequence),
+            Job::Map { id, .. } => Self::Map(*id),
+            Job::Stamp(requests) => Self::Stamp(requests.len()),
+            Job::AttachHostRegions { regions, .. } => Self::AttachHostRegions(regions.len()),
+            Job::DetachHostRegions(regions) => Self::DetachHostRegions(regions.len()),
+            Job::Capture { .. } => Self::Capture,
+            Job::CaptureCold => Self::CaptureCold,
+            Job::Prepare(next, _) => Self::Prepare(next.number()),
+            Job::Captured { generation, key } => Self::Captured(*generation, key.0, key.1.clone()),
+            Job::SwitchBuckets(number, keys) => Self::SwitchBuckets(*number, keys.len()),
+            Job::Switch(number) => Self::Switch(*number),
+            Job::Commit(number) => Self::Commit(*number),
+            Job::Rollback(number) => Self::Rollback(*number),
+            Job::Control { label, .. } => Self::Control(label.clone()),
+        }
+    }
+
+    fn describe(&self, waiting: bool) -> String {
+        let base = match self {
+            Self::Execute(batch) => format!(
+                "executing batch {} of function {:?} ({})",
+                batch.id.0, batch.function, batch.shape
+            ),
+            Self::Resume(batch) => format!(
+                "ending batch {} of function {:?} ({}) after its host work",
+                batch.id.0, batch.function, batch.shape
+            ),
+            Self::Pass(sequence) => {
+                format!("passing job {sequence}, which another rank runs alone")
+            }
+            Self::Map(id) => format!(
+                "mapping the completion of request {} into the block tables",
+                id.0
+            ),
+            Self::Stamp(count) => format!("applying and stamping {count} requests"),
+            Self::AttachHostRegions(count) => {
+                format!("registering {count} temporary host regions on the block tables")
+            }
+            Self::DetachHostRegions(count) => {
+                format!("removing {count} temporary host regions from the block tables")
+            }
+            Self::Capture => "warming up: capturing the runners' hot buckets".to_owned(),
+            Self::CaptureCold => "warming up: queuing background cold bucket captures".to_owned(),
+            Self::Prepare(number) => format!("preparing generation {number}"),
+            Self::Captured(generation, runner, bucket) => {
+                format!("installing bucket {bucket} of runner {runner} for generation {generation}")
+            }
+            Self::SwitchBuckets(number, count) => {
+                format!("switching {count} buckets to generation {number}")
+            }
+            Self::Switch(number) => format!("switching to generation {number}"),
+            Self::Commit(number) => format!("committing generation {number}"),
+            Self::Rollback(number) => format!("rolling back generation {number}"),
+            Self::Control(label) | Self::Note(label) => label.clone(),
+        };
+        if waiting {
+            format!("{base}, waiting for the work it started to end")
+        } else {
+            base
+        }
+    }
+}
+
+impl InFlight {
+    fn from_job(job: &Job) -> Self {
+        Self {
+            since: Instant::now(),
+            batch: job.batch().map(|batch| batch.id),
+            activity: Activity::from_job(job),
+            waiting: false,
+        }
+    }
+
+    fn describe(&self) -> String {
+        self.activity.describe(self.waiting)
+    }
 }
 
 impl State {
@@ -104,7 +211,7 @@ impl Queue {
     /// An open queue for a worker whose runners serve `functions`.
     pub(super) fn new(functions: Vec<String>) -> Arc<Self> {
         Arc::new(Self {
-            functions: Mutex::new(functions),
+            functions: ArcSwap::from_pointee(functions),
             state: Mutex::new(State {
                 next: 0,
                 pending: VecDeque::new(),
@@ -119,13 +226,13 @@ impl Queue {
 
     /// The function names the worker's runners serve, in the runners' order.
     pub(crate) fn functions(&self) -> Vec<String> {
-        lock(&self.functions).clone()
+        self.functions.load().as_ref().clone()
     }
 
     /// States the function names the worker's runners serve from here on: what a batch submitted
     /// after this returns is checked against.
     pub(super) fn set_functions(&self, functions: Vec<String>) {
-        *lock(&self.functions) = functions;
+        self.functions.store(Arc::new(functions));
     }
 
     /// Queues `job` behind every job submitted before it and returns the submission that
@@ -138,7 +245,7 @@ impl Queue {
     /// [`Error::State`] once the queue is closed.
     pub(super) fn submit(&self, job: Job) -> Result<Submission> {
         if let Some(batch) = job.batch() {
-            let functions = lock(&self.functions);
+            let functions = self.functions.load();
             if !functions
                 .iter()
                 .any(|served| served == batch.function.as_ref())
@@ -146,7 +253,7 @@ impl Queue {
                 return Err(Error::Invalid(format!(
                     "no runner of this worker serves function {:?} of batch {}; its runners serve \
                      {:?}",
-                    batch.function, batch.id.0, *functions
+                    batch.function, batch.id.0, **functions
                 )));
             }
         }
@@ -178,11 +285,7 @@ impl Queue {
 
         loop {
             if let Some(entry) = state.pending.pop_front() {
-                state.in_flight = Some(InFlight {
-                    since: Instant::now(),
-                    batch: entry.job.batch().map(|batch| batch.id),
-                    activity: entry.job.to_string(),
-                });
+                state.in_flight = Some(InFlight::from_job(&entry.job));
                 return Some(entry);
             }
             if state.closed {
@@ -196,7 +299,8 @@ impl Queue {
     /// States what the job in flight is at: the bucket it captures, the operator it compares.
     pub(super) fn note(&self, activity: String) {
         if let Some(in_flight) = lock(&self.state).in_flight.as_mut() {
-            in_flight.activity = activity;
+            in_flight.activity = Activity::Note(activity);
+            in_flight.waiting = false;
         }
     }
 
@@ -248,15 +352,8 @@ impl Queue {
             None => {
                 // The worker took the batch's first turn, so its statement exists; the instant
                 // stands in only for a park no turn preceded.
-                let work = turn.unwrap_or_else(|| InFlight {
-                    since: Instant::now(),
-                    batch: entry.job.batch().map(|batch| batch.id),
-                    activity: entry.job.to_string(),
-                });
-                let work = InFlight {
-                    activity: format!("{}, waiting for the work it started to end", work.activity),
-                    ..work
-                };
+                let mut work = turn.unwrap_or_else(|| InFlight::from_job(&entry.job));
+                work.waiting = true;
                 state.parked.push((sequence, entry, work));
             }
         }
@@ -293,16 +390,13 @@ impl Queue {
         submission: Arc<SubmissionState>,
         result: Result<(BatchOutput, Vec<Request>)>,
     ) {
-        let activity = lock(&self.state)
-            .in_flight
-            .take()
-            .map(|in_flight| in_flight.activity);
+        let in_flight = lock(&self.state).in_flight.take();
 
         let status = match result {
             Ok(returned) => Status::Success(returned),
             Err(error) => {
-                let error = match activity {
-                    Some(activity) => Error::in_flight(activity, error),
+                let error = match in_flight {
+                    Some(in_flight) => Error::in_flight(in_flight.describe(), error),
                     None => error,
                 };
                 let fault: Arc<Fault> = Arc::new(error);
@@ -325,15 +419,12 @@ impl Queue {
     /// is in flight. The worker cannot say what it stopped in, so whoever reports a stall reads
     /// it here.
     pub(crate) fn performing(&self) -> Option<String> {
-        longest(&lock(&self.state)).map(|in_flight| in_flight.activity.clone())
+        longest(&lock(&self.state)).map(InFlight::describe)
     }
 
     /// What the worker's current turn is performing, in words; `None` between two turns.
     pub(super) fn turn(&self) -> Option<String> {
-        lock(&self.state)
-            .in_flight
-            .as_ref()
-            .map(|in_flight| in_flight.activity.clone())
+        lock(&self.state).in_flight.as_ref().map(InFlight::describe)
     }
 
     /// Closes the queue: no further job is taken, the queued jobs and the batches held aside for
