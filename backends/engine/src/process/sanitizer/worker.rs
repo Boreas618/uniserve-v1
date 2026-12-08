@@ -1299,6 +1299,9 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
         }
     };
 
+    let source_scope = ops::SourceScope::new();
+    let _source_guard = source_scope.enter();
+
     let mut session = match Session::load(&spec, &progress, &peers) {
         Ok(session) => session,
         Err(error) => {

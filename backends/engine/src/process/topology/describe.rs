@@ -166,9 +166,13 @@ struct DescribePlan {
 fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
     let launch = &describing.launch;
     let mut phases = Phases::new();
+    // Each describe call owns its own SourceScope so concurrent describes or tests never share
+    // mutable kernel source state.
+    let source_scope = ops::SourceScope::new();
+    let _source_guard = source_scope.enter();
     // The model's opening keys its packages' kernels by the sources the launch records, as a
     // start does before it opens anything; CUDA initialises here, for the GPUs' properties.
-    crate::modules::kernels::serve(launch)?;
+    crate::modules::kernels::serve_in(&source_scope, launch)?;
     phases.ended("kernels");
     let runners = ModelRunner::of(launch, None)
         .and_then(|base| base.ranks())
@@ -194,7 +198,13 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
     let ranks = std::thread::scope(|scope| {
         let planning: Vec<_> = runners
             .iter()
-            .map(|runner| scope.spawn(move || rank_storages(runner)))
+            .map(|runner| {
+                let source_scope = source_scope.clone();
+                scope.spawn(move || {
+                    let _guard = source_scope.enter();
+                    rank_storages(runner)
+                })
+            })
             .collect();
         planning
             .into_iter()

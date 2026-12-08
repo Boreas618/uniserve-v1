@@ -879,9 +879,13 @@ impl Worker {
             Some(device) => format!("worker-{}", device.0),
             None => "worker-host".to_owned(),
         };
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         let thread = std::thread::Builder::new()
             .name(name)
-            .spawn(move || state.run())
+            .spawn(move || {
+                let _ctx = slot_ctx.enter();
+                state.run()
+            })
             .map_err(|error| Error::transport_source("starting a worker thread", error))?;
 
         Ok(Self {
