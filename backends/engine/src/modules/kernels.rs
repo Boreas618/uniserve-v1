@@ -504,17 +504,35 @@ pub(crate) fn set_slot_sources(sources: Arc<ops::compute::Sources>) {
     active_scope().set_sources(sources);
 }
 
+/// Ensures `scope` holds a build (`meta_build` when none was configured).
+fn ensure_build_in(scope: &ops::SourceScope) {
+    if !scope.has_build() {
+        scope.set_build(meta_build());
+    }
+}
+
 /// Makes the built-in kernels the active scope's base with modules keyed for no device, unless
 /// the scope already holds a build: what a forward on the meta backend outside a serving start
 /// resolves in.
 pub(crate) fn ensure_base() {
     let scope = active_scope();
-    if !scope.has_build() {
-        scope.set_build(meta_build());
-    }
-    if ops::current_scope().is_none() {
+    ensure_build_in(&scope);
+    if ops::current_scope().is_none() && scope.sources().files().next().is_none() {
         serve_built_sources(&scope);
     }
+}
+
+/// Loads `launch`'s kernel sources explicitly into `scope` without consulting any global fallback.
+///
+/// # Errors
+///
+/// A kernel source the host does not hold by the digest the launch records.
+pub(crate) fn serve_in(scope: &ops::SourceScope, launch: &EngineArgs) -> Result<()> {
+    let config = &launch.engine_config;
+    let sources = super::sources(&config.builtins, config.package.as_ref(), None)
+        .context("reading the kernel sources of the epoch's packages")?;
+    scope.set_sources(Arc::new(sources));
+    Ok(())
 }
 
 /// Loads `launch`'s kernel sources into the calling thread's active [`ops::SourceScope`].
@@ -523,26 +541,15 @@ pub(crate) fn ensure_base() {
 ///
 /// A kernel source the host does not hold by the digest the launch records.
 pub(crate) fn serve(launch: &EngineArgs) -> Result<()> {
-    let config = &launch.engine_config;
-    let sources = super::sources(&config.builtins, config.package.as_ref(), None)
-        .context("reading the kernel sources of the epoch's packages")?;
-    active_scope().set_sources(Arc::new(sources));
-    Ok(())
+    serve_in(&active_scope(), launch)
 }
 
-/// The kernel directories whose sources the standalone fallback scope serves outside a start.
-static SERVED: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
-
 /// Outside a slot start (a test, a tool), populates `scope` with the kernel sources of the
-/// modules the process built ([`registry::built_kernel_directories`]), read again whenever it
-/// built a module of other path packages.
+/// tree's built-in module and any modules loaded in [`super::MODULES`] without consulting
+/// `registry`'s global `BUILT` table or a module-level `SERVED` cache.
 fn serve_built_sources(scope: &ops::SourceScope) {
-    if let Err(error) = registry::tree_builtins() {
-        tracing::warn!(%error, "the tree's built-in packages did not build");
-    }
-    let built = registry::built_kernel_directories();
-    let mut served = service::lock(&SERVED);
-    if *served == built {
+    let built = super::kernel_directories();
+    if built.is_empty() {
         return;
     }
     let mut files = Vec::new();
@@ -556,7 +563,6 @@ fn serve_built_sources(scope: &ops::SourceScope) {
     scope.set_sources(Arc::new(ops::compute::Sources::of(files.iter().map(
         |(package, file, text)| (package.as_str(), file.as_str(), text.as_str()),
     ))));
-    *served = built;
 }
 
 /// Calls `found` with each file under `directory`, by its path relative to `root`, and its text.
@@ -583,40 +589,32 @@ fn read_directory(
     Ok(())
 }
 
+/// Generation `number` constructed explicitly from `scope`, defaulting to [`meta_build`] when
+/// `scope` has not yet configured a device build.
+pub(crate) fn generation_in(scope: &ops::SourceScope, number: u64) -> ops::Generation {
+    ensure_build_in(scope);
+    scope.generation(number)
+}
+
 /// Generation `number` of the process's base: the base a start set, or the built-in kernels keyed
 /// for no device when no start set one ([`ensure_base`]). Every generation of the engine is made
 /// here, so none resolves its calls in an empty registry.
 pub fn generation(number: u64) -> ops::Generation {
     ensure_base();
-    active_scope().generation(number)
+    generation_in(&active_scope(), number)
 }
 
-/// Sets the process's base for the epoch `launch` starts, and returns the compiler of its
-/// devices; `None` for a start onto the meta device, which compiles nothing.
-///
-/// The devices' architecture and model key every module, so a start's devices are of one model.
-/// The cache's roots and its jobs' bounds are the deployment's `builder_config`: its read-only
-/// roots are searched first, in order, then its writable root, the deployment's in the user's
-/// cache directory (`deployments/<name>/modules`) unless the options state one. The pinned
-/// third-party sources lie in the deployment's cache directory (`pins`).
-///
-/// The launch's `module_keys` are the revision's record, which the compiler finds modules by.
-/// `environment` yields the compile environment the jobs compile with ([`environment`]), which a
-/// caller may have begun earlier; a start onto the meta device does not call it.
-///
-/// # Errors
-///
-/// Devices of several models, a device the driver does not describe, a cache root that cannot
-/// be created, a host with neither a compile environment nor a root that records one, or a
-/// recorded key that does not read.
-pub(crate) fn start(
+/// Sets `scope`'s base for the epoch `launch` starts and returns the compiler of its devices;
+/// `None` for a start onto the meta device, which compiles nothing.
+pub(crate) fn start_in(
+    scope: &ops::SourceScope,
     launch: &EngineArgs,
     meta: bool,
     environment: impl FnOnce() -> builder::Result<(builder::Environment, builder::Toolchain)>,
 ) -> Result<Option<Arc<Compiler>>> {
-    serve(launch)?;
+    serve_in(scope, launch)?;
     if meta || launch.devices.is_empty() {
-        active_scope().set_build(meta_build());
+        scope.set_build(meta_build());
         return Ok(None);
     }
 
@@ -633,7 +631,7 @@ pub(crate) fn start(
             guard.extend(recorded);
             guard.len() - before
         };
-        active_scope().set_build(Arc::new(existing.jobs.build().clone()));
+        scope.set_build(Arc::new(existing.jobs.build().clone()));
         tracing::info!(
             added,
             cached_images = service::lock(&existing.images).1.len(),
@@ -700,7 +698,7 @@ pub(crate) fn start(
         "the revision's record names the modules its engines loaded"
     );
 
-    active_scope().set_build(Arc::new(jobs.build().clone()));
+    scope.set_build(Arc::new(jobs.build().clone()));
     // A process starts one epoch over devices of one model: their properties are every kernel's.
     let _ = PROPERTIES.set(Properties {
         capability,
@@ -716,6 +714,16 @@ pub(crate) fn start(
     // A process starts one epoch: its compiler is the one every later step of the start reads.
     let _ = COMPILER.set(Arc::clone(&compiler));
     Ok(Some(compiler))
+}
+
+/// Sets the active scope's base for the epoch `launch` starts, and returns the compiler of its
+/// devices; `None` for a start onto the meta device, which compiles nothing.
+pub(crate) fn start(
+    launch: &EngineArgs,
+    meta: bool,
+    environment: impl FnOnce() -> builder::Result<(builder::Environment, builder::Toolchain)>,
+) -> Result<Option<Arc<Compiler>>> {
+    start_in(&active_scope(), launch, meta, environment)
 }
 
 /// The compiler of the process's devices, once its start made one.
@@ -1469,5 +1477,24 @@ mod tests {
         assert_eq!(cache.len(), 3);
         cache.evict_ready_to(3);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn generation_in_isolates_explicit_source_scopes() {
+        let scope_a = ops::SourceScope::new();
+        let scope_b = ops::SourceScope::new();
+        scope_a.set_sources(Arc::new(ops::compute::Sources::of([(
+            "pkg-a", "op/a.cu", "// a",
+        )])));
+        scope_b.set_sources(Arc::new(ops::compute::Sources::of([(
+            "pkg-b", "op/b.cu", "// b",
+        )])));
+
+        let gen_a = super::generation_in(&scope_a, 1);
+        let gen_b = super::generation_in(&scope_b, 2);
+        assert!(gen_a.sources().file("pkg-a", "op/a.cu").is_ok());
+        assert!(gen_a.sources().file("pkg-b", "op/b.cu").is_err());
+        assert!(gen_b.sources().file("pkg-b", "op/b.cu").is_ok());
+        assert!(gen_b.sources().file("pkg-a", "op/a.cu").is_err());
     }
 }

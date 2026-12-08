@@ -121,15 +121,7 @@ fn next_cell_reuses_released_slots_before_falling_back_to_shared_cell() {
 /// when no active generation attaches to device functions.
 #[test]
 fn retiring_superseded_generations_disables_recording_when_active_has_no_points() {
-    let markers = Markers {
-        devices: RwLock::new(BTreeMap::new()),
-        install_gate: Mutex::new(()),
-        points: Mutex::new(BTreeMap::new()),
-        instances: Mutex::default(),
-        recording: AtomicBool::new(false),
-        sink: RwLock::new(collect),
-        calibrator: OnceLock::new(),
-    };
+    let markers = Markers::new(Vec::new(), Arc::new(collect)).expect("empty owned markers");
 
     markers.place(
         1,
@@ -147,6 +139,60 @@ fn retiring_superseded_generations_disables_recording_when_active_has_no_points(
         "recording must drop back to false once active generations place no points"
     );
     assert!(markers.points(2).is_empty());
+}
+
+/// Owned [`Markers::new`] instances keep independent probe points and sinks without interfering
+/// with sibling slots.
+#[test]
+fn owned_markers_isolate_points_and_unregister_stream_clears_abandoned_state() {
+    let a = Markers::new(Vec::new(), Arc::new(|_| {})).unwrap();
+    let b = Markers::new(Vec::new(), Arc::new(|_| {})).unwrap();
+    a.place(1, Arc::new(BTreeSet::from(["op::a".to_owned()])));
+    assert!(a.recording.load(Ordering::Acquire));
+    assert!(!b.recording.load(Ordering::Acquire));
+    assert!(b.points(1).is_empty());
+
+    // Stream teardown releases the dedicated cell and purges only that stream's unclosed steps.
+    let mut cells = HashMap::from([(0x100usize, 1usize), (0x200usize, 2usize)]);
+    let mut launched = VecDeque::from([
+        Launched {
+            stream: 0x100,
+            step: 11,
+            batch: 7,
+        },
+        Launched {
+            stream: 0x200,
+            step: 12,
+            batch: 7,
+        },
+    ]);
+    let mut open_steps = BTreeMap::from([
+        (
+            11u32,
+            vec![Stamp {
+                time: 1,
+                marker: STEP_BEGIN,
+                step: 11,
+            }],
+        ),
+        (
+            12u32,
+            vec![Stamp {
+                time: 2,
+                marker: STEP_BEGIN,
+                step: 12,
+            }],
+        ),
+    ]);
+
+    unregister_stream_state(&mut cells, &mut launched, &mut open_steps, 0x100);
+    assert!(!cells.contains_key(&0x100));
+    assert_eq!(cells.get(&0x200), Some(&2));
+    assert_eq!(next_cell(&cells), 1, "freed cell 1 must be reusable");
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0].step, 12);
+    assert!(!open_steps.contains_key(&11));
+    assert!(open_steps.contains_key(&12));
 }
 
 /// Repeated `Markers::install` calls in co-resident epoch slots return the same process-wide

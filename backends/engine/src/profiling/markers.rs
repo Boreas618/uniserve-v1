@@ -56,8 +56,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error as StdError;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::thread::JoinHandle;
 
 use hlse::probe::Function;
 use ops::{Arguments, Image, LaunchGrid, Operand};
@@ -178,8 +179,16 @@ pub(crate) struct Clock {
 
 /// A device's marker resources: the kernels, the master word, the counter, the step cells and
 /// the double buffer, and the reader's position in it.
+///
+/// Field declaration order enforces drop safety for owned per-slot [`Markers`]: `views` (which
+/// hold [`Lender`] leases) drop before `_lender`, which drops before the backing device/pinned
+/// allocations.
 struct DeviceMarkers {
     kernels: Kernels,
+    /// The views the stamp and clock kernels are launched over, each leased from `_lender`.
+    views: Views,
+    /// What the views are leased from. Dropped after `views` and before the backing buffers.
+    _lender: Lender,
     /// The stamp kernel's `u32` master word, on. Kept for the views over it.
     _switches: PrivateAllocation,
     /// The `u64` counter, then `u32[2]` written counts. Kept for the views over it.
@@ -192,14 +201,12 @@ struct DeviceMarkers {
     filled: PinnedBuffer,
     /// `u64`, the clock kernel's output.
     clock_out: PinnedBuffer,
-    /// The views the stamp and clock kernels are launched over, each leased from `lender`.
-    views: Views,
-    /// What the views are leased from. The markers live as long as the process (`MARKERS`), so
-    /// no release of their memory ever waits for it.
-    _lender: Lender,
     /// The stream calibrations go on, of the device's greatest priority so that none queues
     /// behind the device's computation.
     control: Stream,
+    /// Monotonic per-device 32-bit wire step token written into device stamps so concurrent groups
+    /// or co-resident epoch slots sharing one GPU never collide on overlapping low-32 `BatchId`s.
+    next_token: AtomicU32,
     /// The step cell of each stream that carried a marker, by the stream's handle.
     stream_cells: Mutex<HashMap<usize, usize>>,
     reader: Mutex<Reader>,
@@ -246,11 +253,23 @@ struct Instances {
 /// Where the spans of the process's stamps go: the probe runtime's queue.
 pub(crate) type Sink = fn(Closed);
 
-/// The range markers of this process's devices and the points each generation places.
+/// Shared callable span sink supporting both per-slot closures (e.g. `Arc<Probing>::close`) and
+/// legacy function-pointer sinks.
+type DynSink = Arc<dyn Fn(Closed) + Send + Sync>;
+
+type CalibratorWorker = (
+    crossbeam_channel::Sender<Arc<DeviceMarkers>>,
+    JoinHandle<()>,
+);
+
+/// Range markers for a set of devices and the probe points each generation places.
+///
+/// Can be owned explicitly per `EpochSlot` via [`Markers::new`] or shared through the
+/// process-default [`Markers::install`] / [`Markers::installed`] singleton during staged
+/// migration. Dropping an owned [`Markers`] stops and joins its background calibration thread.
 pub(crate) struct Markers {
-    /// Per-device marker resources, retained for the process lifetime so co-resident and
-    /// successor epoch slots reuse existing buffers without duplicating GPU allocations while
-    /// newly added devices (such as layout expansions) install incrementally.
+    /// Per-device marker resources; newly added devices (such as layout expansions) install
+    /// incrementally.
     devices: RwLock<BTreeMap<DeviceId, Arc<DeviceMarkers>>>,
     /// Serializes incremental device installation so concurrent epoch slots never allocate
     /// duplicate marker buffers for the same device while keeping `devices` readable on the hot
@@ -261,10 +280,19 @@ pub(crate) struct Markers {
     instances: Mutex<Instances>,
     /// Whether some generation places points: only then does a step carry its step markers.
     recording: AtomicBool,
-    sink: RwLock<Sink>,
-    /// Lazy background recalibration worker channel; worker threads submit non-blocking
-    /// `try_send` requests here when a device's clock sample reaches [`CALIBRATION`] age.
-    calibrator: OnceLock<crossbeam_channel::Sender<Arc<DeviceMarkers>>>,
+    sink: RwLock<DynSink>,
+    /// Lazy background recalibration worker; worker threads submit non-blocking `try_send`
+    /// requests here when a device's clock sample reaches [`CALIBRATION`] age.
+    calibrator: Mutex<Option<CalibratorWorker>>,
+}
+
+impl Drop for Markers {
+    fn drop(&mut self) {
+        if let Some((tx, handle)) = lock(&self.calibrator).take() {
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
 }
 
 static MARKERS: OnceLock<Arc<Markers>> = OnceLock::new();
@@ -281,20 +309,7 @@ pub(crate) fn profiler(
     replay: &Stream,
     generation: u64,
 ) -> Option<Arc<dyn ops::Profiler>> {
-    let markers = MARKERS.get()?;
-    let capturing = stream
-        .capture_status()
-        .is_ok_and(|status| status != platform::CaptureStatus::None);
-    let points = markers.points(generation);
-    if !capturing || points.is_empty() {
-        return None;
-    }
-
-    Some(Arc::new(Capture {
-        markers: Arc::clone(markers),
-        replay: replay.raw(),
-        points,
-    }))
+    MARKERS.get()?.profiler(stream, replay, generation)
 }
 
 /// The profiler of one capture: the process's markers, with the capture's generation's points.
@@ -387,6 +402,41 @@ fn install_missing<I, T>(
 }
 
 impl Markers {
+    /// Creates an isolated [`Markers`] instance owning per-device buffers for `kernels` and
+    /// delivering completed spans to `sink`, without touching the process-global singleton.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a device cannot allocate its marker buffers.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to per-slot EpochSlot ownership in post-Wave-2 convergence"
+        )
+    )]
+    pub(crate) fn new(
+        kernels: Vec<(DeviceId, Kernels)>,
+        sink: Arc<dyn Fn(Closed) + Send + Sync>,
+    ) -> Result<Arc<Self>> {
+        let markers = Arc::new(Self {
+            devices: RwLock::new(BTreeMap::new()),
+            install_gate: Mutex::new(()),
+            points: Mutex::new(BTreeMap::new()),
+            instances: Mutex::default(),
+            recording: AtomicBool::new(false),
+            sink: RwLock::new(sink),
+            calibrator: Mutex::new(None),
+        });
+        install_missing(
+            &markers.devices,
+            &markers.install_gate,
+            kernels,
+            DeviceMarkers::new,
+        )?;
+        Ok(markers)
+    }
+
     /// Installs or extends the process's markers on every device of `kernels`, each with its
     /// loaded stamp and clock modules (`sequence/range_marker` of `builtin-kernels`), handing the
     /// spans of their stamps to `sink`. Devices already installed in this process reuse their
@@ -398,6 +448,7 @@ impl Markers {
     ///
     /// Fails when a newly installed device cannot allocate its buffers.
     pub(crate) fn install(kernels: Vec<(DeviceId, Kernels)>, sink: Sink) -> Result<Arc<Self>> {
+        let dyn_sink: DynSink = Arc::new(sink);
         let markers = Arc::clone(MARKERS.get_or_init(|| {
             Arc::new(Self {
                 devices: RwLock::new(BTreeMap::new()),
@@ -405,11 +456,11 @@ impl Markers {
                 points: Mutex::new(BTreeMap::new()),
                 instances: Mutex::default(),
                 recording: AtomicBool::new(false),
-                sink: RwLock::new(sink),
-                calibrator: OnceLock::new(),
+                sink: RwLock::new(Arc::clone(&dyn_sink)),
+                calibrator: Mutex::new(None),
             })
         }));
-        *markers.sink.write().unwrap_or_else(PoisonError::into_inner) = sink;
+        *markers.sink.write().unwrap_or_else(PoisonError::into_inner) = dyn_sink;
         install_missing(
             &markers.devices,
             &markers.install_gate,
@@ -422,6 +473,43 @@ impl Markers {
     /// The process's markers, once installed.
     pub(crate) fn installed() -> Option<&'static Arc<Self>> {
         MARKERS.get()
+    }
+
+    /// Returns an [`ops::Profiler`] bound to this [`Markers`] instance for a capture on `stream`
+    /// replayed on `replay` at `generation`, or `None` if `stream` is not capturing or
+    /// `generation` places no device points.
+    pub(crate) fn profiler(
+        self: &Arc<Self>,
+        stream: &Stream,
+        replay: &Stream,
+        generation: u64,
+    ) -> Option<Arc<dyn ops::Profiler>> {
+        let capturing = stream
+            .capture_status()
+            .is_ok_and(|status| status != platform::CaptureStatus::None);
+        let points = self.points(generation);
+        if !capturing || points.is_empty() {
+            return None;
+        }
+
+        Some(Arc::new(Capture {
+            markers: Arc::clone(self),
+            replay: replay.raw(),
+            points,
+        }))
+    }
+
+    /// Releases the dedicated step cell and any unclosed step state tracked for `stream` on
+    /// `device` when a runner stream is destroyed, preventing cell exhaustion and `CUstream`
+    /// handle ABA reuse.
+    #[expect(
+        dead_code,
+        reason = "wired to Cuda::drop in runner/graphs/update.rs in post-Wave-2 convergence"
+    )]
+    pub(crate) fn unregister_stream(&self, device: DeviceId, stream: usize) {
+        if let Ok(markers) = self.device(device) {
+            markers.unregister_stream(stream);
+        }
     }
 
     /// Places the device functions `points` in generation `generation`'s graphs: what every
@@ -539,7 +627,7 @@ impl Markers {
         if read.is_empty() {
             return;
         }
-        let sink = *self.sink.read().unwrap_or_else(PoisonError::into_inner);
+        let sink = Arc::clone(&self.sink.read().unwrap_or_else(PoisonError::into_inner));
         for closed in self.spans(&markers, &read) {
             sink(closed);
         }
@@ -568,21 +656,32 @@ impl Markers {
     /// Queues `device` for non-blocking background clock recalibration, clearing `calibrating`
     /// immediately if the background queue is full or the thread could not be spawned.
     fn schedule_calibration(&self, device: Arc<DeviceMarkers>) {
-        let sender = self.calibrator.get_or_init(|| {
-            let (tx, rx) = crossbeam_channel::bounded::<Arc<DeviceMarkers>>(CALIBRATION_QUEUE);
-            if let Err(error) = std::thread::Builder::new()
-                .name("marker-clock".to_owned())
-                .spawn(move || {
-                    for target in rx {
-                        target.recalibrate();
+        let sender = {
+            let mut slot = lock(&self.calibrator);
+            if slot.is_none() {
+                let (tx, rx) = crossbeam_channel::bounded::<Arc<DeviceMarkers>>(CALIBRATION_QUEUE);
+                match std::thread::Builder::new()
+                    .name("marker-clock".to_owned())
+                    .spawn(move || {
+                        for target in rx {
+                            target.recalibrate();
+                        }
+                    }) {
+                    Ok(handle) => *slot = Some((tx, handle)),
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to spawn marker-clock calibration thread");
+                        device.calibrating.store(false, Ordering::Release);
+                        return;
                     }
-                })
-            {
-                tracing::warn!(%error, "failed to spawn marker-clock calibration thread");
+                }
             }
-            tx
-        });
-        if sender.try_send(Arc::clone(&device)).is_err() {
+            slot.as_ref().map(|(tx, _)| tx.clone())
+        };
+        if let Some(sender) = sender {
+            if sender.try_send(Arc::clone(&device)).is_err() {
+                device.calibrating.store(false, Ordering::Release);
+            }
+        } else {
             device.calibrating.store(false, Ordering::Release);
         }
     }
@@ -614,6 +713,29 @@ impl Markers {
             }
         }
         spans
+    }
+}
+
+/// Removes `stream` from `cells` and discards any unclosed step state launched on `stream` so a
+/// recycled `CUstream` handle never collides with abandoned steps or permanently consumes a cell.
+fn unregister_stream_state(
+    cells: &mut HashMap<usize, usize>,
+    launched: &mut VecDeque<Launched>,
+    open_steps: &mut BTreeMap<u32, Vec<Stamp>>,
+    stream: usize,
+) {
+    cells.remove(&stream);
+    let mut dropped_tokens = Vec::new();
+    launched.retain(|entry| {
+        if entry.stream == stream {
+            dropped_tokens.push(entry.step);
+            false
+        } else {
+            true
+        }
+    });
+    for token in dropped_tokens {
+        open_steps.remove(&token);
     }
 }
 
@@ -779,15 +901,16 @@ impl DeviceMarkers {
 
         let device_markers = Self {
             kernels,
+            views,
+            _lender: lender,
             _switches: switches,
             _counters: counters,
             _cells: cells,
             stamps,
             filled,
             clock_out,
-            views,
-            _lender: lender,
             control,
+            next_token: AtomicU32::new(1),
             stream_cells: Mutex::new(HashMap::new()),
             reader: Mutex::new(Reader::default()),
             launched: Mutex::new(VecDeque::new()),
@@ -814,6 +937,14 @@ impl DeviceMarkers {
         cell
     }
 
+    /// Releases `stream`'s step cell and purges any unclosed step state owned by `stream`.
+    fn unregister_stream(&self, stream: usize) {
+        let mut cells = lock(&self.stream_cells);
+        let mut launched = lock(&self.launched);
+        let mut reader = lock(&self.reader);
+        unregister_stream_state(&mut cells, &mut launched, &mut reader.steps, stream);
+    }
+
     /// Runs `run` between step `step`'s begin and end markers on `stream`, recording the launched
     /// step so its stamps pair with its batch id. Uses an RAII guard so `STEP_END` is still
     /// emitted if `run` unwinds.
@@ -822,7 +953,7 @@ impl DeviceMarkers {
             markers: &'a DeviceMarkers,
             stream: &'a Stream,
             cell: usize,
-            step: u32,
+            token: u32,
             armed: bool,
         }
 
@@ -831,16 +962,18 @@ impl DeviceMarkers {
                 if self.armed {
                     let _ = self
                         .markers
-                        .launch(self.stream, STEP_END, self.cell, Some(self.step));
+                        .launch(self.stream, STEP_END, self.cell, Some(self.token));
                 }
             }
         }
 
         let cell = self.cell(stream.raw());
-        let step_low = step as u32;
+        // Allocate a device-unique 32-bit wire token instead of truncating `step` (`batch_id`), so
+        // concurrent groups or co-resident epoch slots running the same `BatchId` on one GPU never
+        // collide in `launched` or `reader.steps`.
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
 
-        // A stamp carries the low 32 bits of the batch id.
-        self.launch(stream, STEP_BEGIN, cell, Some(step_low))?;
+        self.launch(stream, STEP_BEGIN, cell, Some(token))?;
         let evicted = {
             let mut launched = lock(&self.launched);
             let mut evicted = Vec::new();
@@ -851,7 +984,7 @@ impl DeviceMarkers {
             }
             launched.push_back(Launched {
                 stream: stream.raw(),
-                step: step_low,
+                step: token,
                 batch: step,
             });
             evicted
@@ -867,12 +1000,12 @@ impl DeviceMarkers {
             markers: self,
             stream,
             cell,
-            step: step_low,
+            token,
             armed: true,
         };
         let ran = run();
         guard.armed = false;
-        self.launch(stream, STEP_END, cell, Some(step_low))?;
+        self.launch(stream, STEP_END, cell, Some(token))?;
         Ok(ran)
     }
 

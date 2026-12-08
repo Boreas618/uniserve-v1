@@ -32,6 +32,27 @@ pub(crate) fn set_enabled(value: bool) -> bool {
     ENABLED.swap(value, Ordering::AcqRel)
 }
 
+/// Marks a synchronous phase on its executing thread when `enabled` is true, using the caller's
+/// explicit per-slot toggle rather than the process-wide flag. The range closes when the returned
+/// guard drops.
+pub(crate) fn range_if(
+    enabled: bool,
+    name: &'static CStr,
+    batch: Option<u64>,
+) -> Option<LocalRange<'static>> {
+    static DOMAIN: OnceLock<Domain> = OnceLock::new();
+
+    if !enabled {
+        return None;
+    }
+    let domain = DOMAIN.get_or_init(|| Domain::new(c"hlse.worker"));
+    let mut attributes = domain.event_attributes_builder().message(name);
+    if let Some(batch) = batch {
+        attributes = attributes.payload(batch);
+    }
+    Some(domain.local_range(attributes.build()))
+}
+
 /// Marks a synchronous phase on its executing thread: a turn of a worker's job, which prepares a
 /// batch's inputs and launches it, installs or switches a captured bucket, begins a generation or
 /// runs a control operation; a scheduler's application of a batch's output or step; the control
@@ -41,15 +62,5 @@ pub(crate) fn set_enabled(value: bool) -> bool {
 /// with the scheduler's steps, or for an event the request it is of; a phase with neither passes
 /// `None`.
 pub(crate) fn range(name: &'static CStr, batch: Option<u64>) -> Option<LocalRange<'static>> {
-    static DOMAIN: OnceLock<Domain> = OnceLock::new();
-
-    if !enabled() {
-        return None;
-    }
-    let domain = DOMAIN.get_or_init(|| Domain::new(c"hlse.worker"));
-    let mut attributes = domain.event_attributes_builder().message(name);
-    if let Some(batch) = batch {
-        attributes = attributes.payload(batch);
-    }
-    Some(domain.local_range(attributes.build()))
+    range_if(enabled(), name, batch)
 }
