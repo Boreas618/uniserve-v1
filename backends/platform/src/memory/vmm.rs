@@ -976,6 +976,20 @@ impl PhysicalAllocation {
         self.len() == 0
     }
 
+    /// Exports a POSIX file descriptor referencing this physical allocation while its creating
+    /// handle is still held.
+    pub fn export_descriptor(&self) -> Result<OwnedFd> {
+        let handle = self
+            .handle
+            .ok_or_else(|| Error::invalid("physical allocation handle was already released"))?;
+        match ShareableHandle::export(handle, HandleType::Descriptor)? {
+            ShareableHandle::Descriptor(descriptor) => Ok(descriptor),
+            ShareableHandle::Fabric(_) => Err(Error::invalid(
+                "a descriptor export returned a fabric handle",
+            )),
+        }
+    }
+
     /// The fabric handle the allocation exported, when it is
     /// fabric-exportable: another host of the NVLink fabric imports it while
     /// this value lives.
@@ -1469,14 +1483,15 @@ impl SegmentedMapping {
             });
         }
 
-        let runs = coalesce_unmap_runs(spans, active_unmap_chunk_bytes());
+        let runs = coalesce_unmap_runs(spans, UNMAP_CHUNK_BYTES);
         let run_count = runs.len();
         let mut unmap_result = Ok(());
         for (idx, (address, bytes)) in runs.into_iter().enumerate() {
-            let unmapped = run_paced_vmm_op(|| {
+            let unmapped = {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
                 driver.check(unsafe { (driver.mem_unmap)(address, bytes) }, "cuMemUnmap")
-            });
+            };
             unmap_result = unmap_result.and(unmapped);
             if idx + 1 < run_count {
                 std::thread::yield_now();
@@ -1753,17 +1768,110 @@ enum SegmentBacking {
     /// Exportable physical allocation created by this mapping (`PhysicalAllocation::create`),
     /// mapped directly through its single creating `CUmemGenericAllocationHandle`.
     Created(Arc<PhysicalAllocation>),
+    /// One or more resident [`PhysicalAllocation`] slabs from [`crate::runtime::SlabPool`] mapped
+    /// back-to-back at `offset = 0` inside this segment (zero `cuMemCreate` / `cuMemRelease` while
+    /// the pool retains its `Arc`s).
+    Slabs(Vec<Arc<PhysicalAllocation>>),
 }
 
 impl SegmentBacking {
-    fn raw(&self) -> Result<u64> {
+    /// Resolves `(raw_handle, sub_bytes)` pairs to map contiguously back-to-back starting at
+    /// `offset = 0` within a segment of length `bytes`.
+    fn map_spans(&self, bytes: usize) -> Result<Vec<(u64, usize)>> {
         match self {
-            Self::Owned(owned) => Ok(owned.raw()),
-            Self::Created(created) => created
-                .raw_handle()
-                .ok_or_else(|| Error::invalid("physical allocation handle was already released")),
+            Self::Owned(owned) => Ok(vec![(owned.raw(), bytes)]),
+            Self::Created(created) => {
+                let raw = created.raw_handle().ok_or_else(|| {
+                    Error::invalid("physical allocation handle was already released")
+                })?;
+                Ok(vec![(raw, bytes)])
+            }
+            Self::Slabs(slabs) => {
+                if slabs.is_empty() {
+                    return Err(Error::invalid("slab backing requires at least one slab"));
+                }
+                let mut spans = Vec::with_capacity(slabs.len());
+                let mut total = 0usize;
+                for alloc in slabs {
+                    let raw = alloc.raw_handle().ok_or_else(|| {
+                        Error::invalid("slab physical allocation handle was already released")
+                    })?;
+                    let len = alloc.len();
+                    total = total
+                        .checked_add(len)
+                        .ok_or_else(|| Error::invalid("slab backing byte length overflows"))?;
+                    spans.push((raw, len));
+                }
+                if total != bytes {
+                    return Err(Error::invalid(format!(
+                        "slab backing totals {total} bytes, expected {bytes} bytes"
+                    )));
+                }
+                Ok(spans)
+            }
         }
     }
+}
+
+/// Validates that `slabs` is non-empty, every slab belongs to `device`, every slab is live, and
+/// their combined lengths equal `expected_bytes`.
+fn validate_slab_spans(
+    device: DeviceId,
+    expected_bytes: usize,
+    slab_meta: &[(DeviceId, usize, bool)],
+) -> Result<()> {
+    if slab_meta.is_empty() {
+        return Err(Error::invalid(
+            "map_allocation_segment requires at least one physical slab",
+        ));
+    }
+    let mut total = 0usize;
+    for &(slab_device, len, live) in slab_meta {
+        if slab_device != device {
+            return Err(Error::invalid(format!(
+                "slab on {slab_device} cannot map into dual mapping on {device}"
+            )));
+        }
+        if !live {
+            return Err(Error::invalid(
+                "slab physical allocation handle was already released",
+            ));
+        }
+        if len == 0 {
+            return Err(Error::invalid("slab length must be positive"));
+        }
+        total = total
+            .checked_add(len)
+            .ok_or_else(|| Error::invalid("slab lengths overflow"))?;
+    }
+    if total != expected_bytes {
+        return Err(Error::invalid(format!(
+            "slab lengths total {total} bytes, expected {expected_bytes} bytes for segment"
+        )));
+    }
+    Ok(())
+}
+
+/// Maps `spans` (`(raw_handle, len)`) contiguously starting at `base_addr` with `offset = 0`
+/// (satisfying CUDA VMM's `offset == 0` contract). Unwinds any already-mapped prefix on failure.
+fn map_contiguous_spans(driver: &Driver, base_addr: u64, spans: &[(u64, usize)]) -> Result<()> {
+    let mut mapped_bytes = 0usize;
+    for &(raw, len) in spans {
+        let addr = base_addr + mapped_bytes as u64;
+        if let Err(error) = driver.check(
+            // SAFETY: `[addr, addr + len)` lies inside the reserved unmapped range; `offset == 0`.
+            unsafe { (driver.mem_map)(addr, len, 0, raw, 0) },
+            "cuMemMap",
+        ) {
+            if mapped_bytes > 0 {
+                // SAFETY: unwind the fresh prefix mapped above before returning the error.
+                let _ = unsafe { (driver.mem_unmap)(base_addr, mapped_bytes) };
+            }
+            return Err(error);
+        }
+        mapped_bytes += len;
+    }
+    Ok(())
 }
 
 /// Pure planned layout of one segment inside a [`DualMapping`], separated from driver calls so
@@ -2279,7 +2387,8 @@ impl DualMapping {
     pub fn fabric_handle(&self, index: usize) -> Option<[u8; 64]> {
         match self.segments.get(index)?.backing.as_ref()? {
             SegmentBacking::Created(created) => created.fabric_handle(),
-            SegmentBacking::Owned(_) => None,
+            SegmentBacking::Slabs(slabs) if slabs.len() == 1 => slabs[0].fabric_handle(),
+            SegmentBacking::Owned(_) | SegmentBacking::Slabs(_) => None,
         }
     }
 
@@ -2287,8 +2396,206 @@ impl DualMapping {
     pub fn allocation(&self, index: usize) -> Option<Arc<PhysicalAllocation>> {
         match self.segments.get(index)?.backing.as_ref()? {
             SegmentBacking::Created(created) => Some(Arc::clone(created)),
-            SegmentBacking::Owned(_) => None,
+            SegmentBacking::Slabs(slabs) if slabs.len() == 1 => Some(Arc::clone(&slabs[0])),
+            SegmentBacking::Owned(_) | SegmentBacking::Slabs(_) => None,
         }
+    }
+
+    /// Maps one or more resident [`PhysicalAllocation`] slabs back-to-back at `offset = 0` into
+    /// unmapped segment `index`, issuing zero `cuMemCreate` / `cuMemImport` calls and adding no
+    /// duplicate `StorageTag::Private` booking (the slabs are already counted in
+    /// [`created_bytes`]).
+    ///
+    /// When the segment is later unmapped while [`crate::runtime::SlabPool`] still retains its
+    /// `Arc<PhysicalAllocation>` clones, zero `cuMemRelease` calls run.
+    pub fn map_allocation_segment(
+        &mut self,
+        index: usize,
+        slabs: &[Arc<PhysicalAllocation>],
+    ) -> Result<()> {
+        let bytes = self.require_unmapped_mappable(index)?;
+        let meta: Vec<(DeviceId, usize, bool)> = slabs
+            .iter()
+            .map(|alloc| (alloc.device(), alloc.len(), alloc.raw_handle().is_some()))
+            .collect();
+        validate_slab_spans(self.device, bytes, &meta)?;
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        self.map_segment(index, bytes, SegmentBacking::Slabs(slabs.to_vec()))
+    }
+
+    /// Maps a batch of `(index, slabs)` entries in one context entry, coalescing contiguous
+    /// `cuMemSetAccess` grants on both `kernel_range` and `rw_range`, with zero `cuMemCreate` /
+    /// `cuMemImport` calls and `offset = 0` per slab.
+    pub fn map_allocation_segments(
+        &mut self,
+        entries: &[(usize, Vec<Arc<PhysicalAllocation>>)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut placed = Vec::with_capacity(entries.len());
+        for (index, slabs) in entries {
+            let bytes = self.require_unmapped_mappable(*index)?;
+            let meta: Vec<(DeviceId, usize, bool)> = slabs
+                .iter()
+                .map(|alloc| (alloc.device(), alloc.len(), alloc.raw_handle().is_some()))
+                .collect();
+            validate_slab_spans(self.device, bytes, &meta)?;
+            let seg = &self.segments[*index];
+            let rw_target = if seg.kind == SegmentKind::DualReadOnly {
+                let rw_base = self.rw_address.ok_or_else(|| {
+                    Error::invalid("DualReadOnly segment missing base-private rw reservation")
+                })?;
+                let rw_off = seg
+                    .rw_offset
+                    .ok_or_else(|| Error::invalid("DualReadOnly segment missing rw offset"))?;
+                Some((rw_off, rw_base + rw_off as u64))
+            } else {
+                None
+            };
+            placed.push((
+                *index,
+                seg.kernel_offset,
+                rw_target,
+                bytes,
+                seg.kernel_protection,
+                slabs.clone(),
+            ));
+        }
+        placed.sort_by_key(|&(_, kernel_offset, ..)| kernel_offset);
+        if let Some(dup) = placed.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::invalid(format!(
+                "duplicate segment index {} in map_allocation_segments",
+                dup[0].0
+            )));
+        }
+
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+
+        let mut kernel_mapped: Vec<(usize, usize, Protection)> = Vec::with_capacity(placed.len());
+        let mut rw_mapped: Vec<(usize, usize)> = Vec::new();
+        let mut result = Ok(());
+
+        for (index, kernel_offset, rw_target, bytes, protection, slabs) in placed {
+            let backing = SegmentBacking::Slabs(slabs);
+            let spans = match backing.map_spans(bytes) {
+                Ok(spans) => spans,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            let kernel_addr = self.kernel_address + kernel_offset as u64;
+
+            let kernel_region = match Region::map(self.device, kernel_addr, bytes) {
+                Ok(region) => region,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            };
+            let rw_region = match rw_target {
+                Some((_, rw_addr)) => match Region::map(self.device, rw_addr, bytes) {
+                    Ok(region) => Some(region),
+                    Err(error) => {
+                        let _ = kernel_region.release_owned();
+                        result = Err(error);
+                        break;
+                    }
+                },
+                None => None,
+            };
+
+            if let Err(error) = {
+                let _gate = crate::driver_gate::enter_driver_op();
+                map_contiguous_spans(driver, kernel_addr, &spans)
+            } {
+                if let Some(region) = rw_region {
+                    let _ = region.release_owned();
+                }
+                let _ = kernel_region.release_owned();
+                result = Err(error);
+                break;
+            }
+
+            if let Some((rw_off, rw_addr)) = rw_target {
+                if let Err(error) = {
+                    let _gate = crate::driver_gate::enter_driver_op();
+                    map_contiguous_spans(driver, rw_addr, &spans)
+                } {
+                    {
+                        let _gate = crate::driver_gate::enter_driver_op();
+                        // SAFETY: unwind kernel mapping made immediately above.
+                        let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
+                    }
+                    if let Some(region) = rw_region {
+                        let _ = region.release_owned();
+                    }
+                    let _ = kernel_region.release_owned();
+                    result = Err(error);
+                    break;
+                }
+                crate::trace::map(crate::trace::Range::Address(rw_addr));
+                rw_mapped.push((rw_off, bytes));
+            }
+
+            let seg = &mut self.segments[index];
+            seg.mapped = bytes;
+            seg.backing = Some(backing);
+            seg.reservation = None;
+            seg.kernel_region = Some(kernel_region);
+            seg.rw_region = rw_region;
+            crate::trace::map(crate::trace::Range::Address(kernel_addr));
+            kernel_mapped.push((kernel_offset, bytes, protection));
+        }
+
+        // Coalesce contiguous runs with matching protection on `kernel_range`.
+        let mut kernel_runs: Vec<(usize, usize, Protection)> = Vec::new();
+        for (offset, bytes, protection) in kernel_mapped {
+            match kernel_runs.last_mut() {
+                Some((start, len, prot)) if *start + *len == offset && *prot == protection => {
+                    *len += bytes;
+                }
+                _ => kernel_runs.push((offset, bytes, protection)),
+            }
+        }
+        for (offset, bytes, protection) in kernel_runs {
+            let _gate = crate::driver_gate::enter_driver_op();
+            let granted = grant_devices(
+                self.kernel_address + offset as u64,
+                bytes,
+                &self.access,
+                protection,
+            );
+            result = result.and(granted);
+        }
+
+        // Coalesce contiguous runs on `rw_range` (`ReadWrite` for `self.device` alone).
+        if let Some(rw_base) = self.rw_address {
+            rw_mapped.sort_by_key(|&(offset, _)| offset);
+            let mut rw_runs: Vec<(usize, usize)> = Vec::new();
+            for (offset, bytes) in rw_mapped {
+                match rw_runs.last_mut() {
+                    Some((start, len)) if *start + *len == offset => *len += bytes,
+                    _ => rw_runs.push((offset, bytes)),
+                }
+            }
+            for (offset, bytes) in rw_runs {
+                let _gate = crate::driver_gate::enter_driver_op();
+                let granted = grant_devices(
+                    rw_base + offset as u64,
+                    bytes,
+                    &[self.device],
+                    Protection::ReadWrite,
+                );
+                result = result.and(granted);
+            }
+        }
+
+        result
     }
 
     /// Creates exportable physical storage for segment `index`, maps its single handle into
@@ -2632,17 +2939,17 @@ impl DualMapping {
             });
         }
 
-        let chunk = active_unmap_chunk_bytes();
-        let rw_runs = coalesce_unmap_runs(rw_spans, chunk);
-        let kernel_runs = coalesce_unmap_runs(kernel_spans, chunk);
+        let rw_runs = coalesce_unmap_runs(rw_spans, UNMAP_CHUNK_BYTES);
+        let kernel_runs = coalesce_unmap_runs(kernel_spans, UNMAP_CHUNK_BYTES);
         let rw_count = rw_runs.len();
         let kernel_count = kernel_runs.len();
         let mut rw_ok = true;
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
-            let unmapped_rw = run_paced_vmm_op(|| {
+            let unmapped_rw = {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
                 driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")
-            });
+            };
             if unmapped_rw.is_err() {
                 rw_ok = false;
             }
@@ -2659,13 +2966,14 @@ impl DualMapping {
         }
         let mut kernel_ok = true;
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
-            let unmapped_kernel = run_paced_vmm_op(|| {
+            let unmapped_kernel = {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                 driver.check(
                     unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
                     "cuMemUnmap",
                 )
-            });
+            };
             if unmapped_kernel.is_err() {
                 kernel_ok = false;
             }
@@ -2788,28 +3096,29 @@ impl DualMapping {
 
         // Coalesced `cuMemUnmap` in <= `UNMAP_CHUNK_BYTES` runs, releasing `driver_gate` between
         // chunks so live collective graph launches interleave without multi-hundred-ms stalls.
-        let chunk = active_unmap_chunk_bytes();
-        let rw_runs = coalesce_unmap_runs(rw_spans, chunk);
-        let kernel_runs = coalesce_unmap_runs(kernel_spans, chunk);
+        let rw_runs = coalesce_unmap_runs(rw_spans, UNMAP_CHUNK_BYTES);
+        let kernel_runs = coalesce_unmap_runs(kernel_spans, UNMAP_CHUNK_BYTES);
         let rw_count = rw_runs.len();
         let kernel_count = kernel_runs.len();
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
-            run_paced_vmm_op(|| {
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
-                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")
-            })?;
+                driver.check(unsafe { (driver.mem_unmap)(rw_addr, bytes) }, "cuMemUnmap")?;
+            }
             if idx + 1 < rw_count || kernel_count > 0 {
                 std::thread::yield_now();
             }
         }
         for (idx, (kernel_addr, bytes)) in kernel_runs.into_iter().enumerate() {
-            run_paced_vmm_op(|| {
+            {
+                let _gate = crate::driver_gate::enter_driver_op();
                 driver.check(
                     // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                     unsafe { (driver.mem_unmap)(kernel_addr, bytes) },
                     "cuMemUnmap",
-                )
-            })?;
+                )?;
+            }
             if idx + 1 < kernel_count {
                 std::thread::yield_now();
             }
@@ -2875,8 +3184,8 @@ impl DualMapping {
                 None => None,
             };
 
-            let raw = match item.backing.raw() {
-                Ok(raw) => raw,
+            let spans = match item.backing.map_spans(bytes) {
+                Ok(spans) => spans,
                 Err(error) => {
                     if let Some(region) = rw_region {
                         let _ = region.release_owned();
@@ -2886,11 +3195,7 @@ impl DualMapping {
                     return Err(error);
                 }
             };
-            if let Err(error) = driver.check(
-                // SAFETY: `kernel_addr` lies inside `kernel_range`, unmapped, for `bytes`.
-                unsafe { (driver.mem_map)(kernel_addr, bytes, 0, raw, 0) },
-                "cuMemMap",
-            ) {
+            if let Err(error) = map_contiguous_spans(driver, kernel_addr, &spans) {
                 if let Some(region) = rw_region {
                     let _ = region.release_owned();
                 }
@@ -2899,11 +3204,7 @@ impl DualMapping {
                 return Err(error);
             }
             if let Some((rw_off, rw_addr)) = rw_target {
-                if let Err(error) = driver.check(
-                    // SAFETY: `rw_addr` lies inside `rw_range`, unmapped, backed by the same handle.
-                    unsafe { (driver.mem_map)(rw_addr, bytes, 0, raw, 0) },
-                    "cuMemMap",
-                ) {
+                if let Err(error) = map_contiguous_spans(driver, rw_addr, &spans) {
                     {
                         let _gate = crate::driver_gate::enter_driver_op();
                         // SAFETY: unwind kernel mapping made immediately above.
@@ -3517,7 +3818,7 @@ impl DualMapping {
     /// ungranted VA remains mapped.
     fn map_segment(&mut self, index: usize, bytes: usize, backing: SegmentBacking) -> Result<()> {
         let driver = driver()?;
-        let raw = backing.raw()?;
+        let spans = backing.map_spans(bytes)?;
         let (kernel_offset, rw_offset, kind, kernel_protection) = {
             let seg = &self.segments[index];
             (
@@ -3558,15 +3859,18 @@ impl DualMapping {
             let _ = k.release_owned();
         };
 
-        if let Err(error) = driver.check(
-            // SAFETY: `kernel_addr` lies inside `kernel_range`, currently unmapped, for `bytes`.
-            unsafe { (driver.mem_map)(kernel_addr, bytes, 0, raw, 0) },
-            "cuMemMap",
-        ) {
+        if let Err(error) = {
+            let _gate = crate::driver_gate::enter_driver_op();
+            map_contiguous_spans(driver, kernel_addr, &spans)
+        } {
             unwind_regions(kernel_region, rw_region);
             return Err(error);
         }
-        if let Err(error) = grant_devices(kernel_addr, bytes, &self.access, kernel_protection) {
+        if let Err(error) = {
+            let _gate = crate::driver_gate::enter_driver_op();
+            grant_devices(kernel_addr, bytes, &self.access, kernel_protection)
+        } {
+            let _gate = crate::driver_gate::enter_driver_op();
             // SAFETY: unwind the fresh mapping before `backing` drops.
             let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
             unwind_regions(kernel_region, rw_region);
@@ -3574,18 +3878,21 @@ impl DualMapping {
         }
 
         if let Some(rw_addr) = rw_addr {
-            if let Err(error) = driver.check(
-                // SAFETY: `rw_addr` lies inside `rw_range`, unmapped, backed by the same handle.
-                unsafe { (driver.mem_map)(rw_addr, bytes, 0, raw, 0) },
-                "cuMemMap",
-            ) {
+            if let Err(error) = {
+                let _gate = crate::driver_gate::enter_driver_op();
+                map_contiguous_spans(driver, rw_addr, &spans)
+            } {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: unwind kernel mapping before `backing` drops.
                 let _ = unsafe { (driver.mem_unmap)(kernel_addr, bytes) };
                 unwind_regions(kernel_region, rw_region);
                 return Err(error);
             }
-            if let Err(error) = grant_devices(rw_addr, bytes, &[self.device], Protection::ReadWrite)
-            {
+            if let Err(error) = {
+                let _gate = crate::driver_gate::enter_driver_op();
+                grant_devices(rw_addr, bytes, &[self.device], Protection::ReadWrite)
+            } {
+                let _gate = crate::driver_gate::enter_driver_op();
                 // SAFETY: unwind the fresh `rw_addr` mapping before `backing` drops.
                 let _ = unsafe { (driver.mem_unmap)(rw_addr, bytes) };
                 // SAFETY: unwind the fresh `kernel_addr` mapping before `backing` drops.
@@ -3684,121 +3991,11 @@ impl Drop for DualMapping {
     }
 }
 
-/// Process-local serializer acquired strictly OUTSIDE [`crate::driver_gate::enter_driver_op`]
-/// around each bounded `cuMemUnmap` chunk and `cuMemRelease` call.
-///
-/// Multi-rank `SplitRelease::run` spawns one thread per local GPU simultaneously. Serializing
-/// VMM release chunks here AND tracking the process-wide `next_allowed` timestamp caps the true
-/// aggregate duty cycle of background VMM unmap/release across all local ranks combined at
-/// `<= 20%` (`4 * dt` cooldown, capped at [`MAX_LIVE_RELEASE_PACE`]) while live serving is active
-/// ([`enter_live_release_pacing`]), and runs at 100% full speed (0 sleep) during cold start,
-/// sleep, or process exit.
-///
-/// Lock order: `mapping < VMM_RELEASE_GATE < driver_gate < CUDA driver locks` (strictly acyclic).
-static VMM_RELEASE_GATE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Maximum bytes unmapped in a single `cuMemUnmap` call (32 MiB), bounding each
+/// [`crate::driver_gate::enter_driver_op`] hold so collective graph launches interleave promptly.
+const UNMAP_CHUNK_BYTES: usize = 32 << 20;
 
-/// Active depth of live-serving VMM/host-registration duty-cycle pacing in this process.
-static LIVE_RELEASE_PACING_DEPTH: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Maximum closed-loop cooldown sleep after a single VMM release or host-registration slice.
-const MAX_LIVE_RELEASE_PACE: std::time::Duration = std::time::Duration::from_millis(60);
-
-/// Minimum active duration below which a slice is treated as a no-op with zero sleep.
-const MIN_LIVE_RELEASE_WORK: std::time::Duration = std::time::Duration::from_micros(20);
-
-/// Floor cooldown between consecutive live VMM/RM slices (>= 2 ms ensures at least one full
-/// decode step executes uncontended between sub-millisecond kernel RM lock acquisitions).
-const MIN_LIVE_RELEASE_SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
-
-/// RAII guard enabling closed-loop `<= 20%` duty-cycle pacing for live-serving VMM releases and
-/// switch-time host registrations/unregistrations until dropped.
-pub struct LiveReleasePacingGuard {
-    _private: (),
-}
-
-impl Drop for LiveReleasePacingGuard {
-    fn drop(&mut self) {
-        LIVE_RELEASE_PACING_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Enables process-wide closed-loop duty-cycle pacing (`4 * dt`, capped at 40 ms) for VMM release
-/// and host registration/unregistration slices while the returned guard is held. Cold start,
-/// sleep, and shutdown without an active guard run at full speed with zero pacing delay.
-pub fn enter_live_release_pacing() -> LiveReleasePacingGuard {
-    LIVE_RELEASE_PACING_DEPTH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    LiveReleasePacingGuard { _private: () }
-}
-
-/// Whether live-serving closed-loop VMM/host-registration pacing is currently active in this
-/// process.
-pub fn live_release_pacing_active() -> bool {
-    LIVE_RELEASE_PACING_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0
-}
-
-/// Computes the closed-loop cooldown delay (`(6 * elapsed).clamp(2 ms, 60 ms)`; zero below 20 us)
-/// targeting `<= 14%` background duty cycle for a slice that ran for `elapsed`.
-pub fn live_release_pace_delay(elapsed: std::time::Duration) -> std::time::Duration {
-    if elapsed < MIN_LIVE_RELEASE_WORK {
-        std::time::Duration::ZERO
-    } else {
-        elapsed
-            .saturating_mul(6)
-            .clamp(MIN_LIVE_RELEASE_SLEEP, MAX_LIVE_RELEASE_PACE)
-    }
-}
-
-/// Executes one VMM release slice under `VMM_RELEASE_GATE` and `driver_gate`, enforcing the
-/// process-wide `<= 20%` aggregate duty cycle (`4 * dt`, cap 40 ms) across all local rank threads
-/// whenever [`live_release_pacing_active`] is true. Never holds any lock while sleeping.
-fn run_paced_vmm_op<R>(op: impl FnOnce() -> R) -> R {
-    let mut next_allowed = loop {
-        let guard = lock(&VMM_RELEASE_GATE);
-        if live_release_pacing_active()
-            && let Some(until) = *guard
-        {
-            let now = std::time::Instant::now();
-            if until > now {
-                let wait = until - now;
-                drop(guard);
-                std::thread::sleep(wait);
-                continue;
-            }
-        }
-        break guard;
-    };
-    let started = std::time::Instant::now();
-    let out = {
-        let _gate = crate::driver_gate::enter_driver_op();
-        op()
-    };
-    if live_release_pacing_active() {
-        let delay = live_release_pace_delay(started.elapsed());
-        *next_allowed = (!delay.is_zero()).then(|| std::time::Instant::now() + delay);
-    } else {
-        *next_allowed = None;
-    }
-    out
-}
-
-/// Maximum bytes unmapped in a single `cuMemUnmap` call during non-live teardown.
-const UNMAP_CHUNK_BYTES: usize = 64 << 20;
-
-/// Maximum bytes unmapped in a single `cuMemUnmap` call while live serving is active (`32 MiB`,
-/// keeping every GPU TLB shootdown micro-sliced so live collective decode stays flat).
-const LIVE_UNMAP_CHUNK_BYTES: usize = 32 << 20;
-
-fn active_unmap_chunk_bytes() -> usize {
-    if live_release_pacing_active() {
-        LIVE_UNMAP_CHUNK_BYTES
-    } else {
-        UNMAP_CHUNK_BYTES
-    }
-}
-
-/// Number of `cuMemRelease` operations batched per `VMM_RELEASE_GATE` + `driver_gate` acquisition
-/// (~0.3 ms per batch) before releasing both gates and pacing live releases.
+/// Number of `cuMemRelease` operations batched per [`crate::driver_gate::enter_driver_op`] entry.
 const RELEASE_DRIVER_BATCH: usize = 16;
 
 /// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into sorted contiguous
@@ -3859,8 +4056,8 @@ impl ReleasedSegments {
     }
 
     /// Runs `cuMemRelease` on every detached handle in batches of [`RELEASE_DRIVER_BATCH`] per
-    /// `VMM_RELEASE_GATE` + `driver_gate` entry (yielding cooperatively between batches) and drops
-    /// each private reservation only after its handle returns to the driver.
+    /// `driver_gate` entry (yielding cooperatively between batches) and drops each private
+    /// reservation only after its handle returns to the driver.
     pub fn release(mut self) -> Result<()> {
         self.release_in_place()
     }
@@ -3879,7 +4076,8 @@ impl ReleasedSegments {
         let mut reservations = Vec::with_capacity(RELEASE_DRIVER_BATCH);
         loop {
             let mut batch_count = 0usize;
-            let batch_result = run_paced_vmm_op(|| {
+            let batch_result = {
+                let _gate = crate::driver_gate::enter_driver_op();
                 let mut batch_res = Ok(());
                 for item in drained.by_ref().take(RELEASE_DRIVER_BATCH) {
                     batch_count += 1;
@@ -3935,10 +4133,10 @@ impl ReleasedSegments {
                     }
                 }
                 batch_res
-            });
+            };
             result = result.and(batch_result);
-            // Drop reservations strictly after `cuMemRelease` completes and outside both gates so
-            // `Item::Private` lowers only once physical HBM has returned to the driver.
+            // Drop reservations strictly after `cuMemRelease` completes and outside `driver_gate`
+            // so `Item::Private` lowers only once physical HBM has returned to the driver.
             reservations.clear();
             if batch_count < RELEASE_DRIVER_BATCH {
                 break;
@@ -3958,7 +4156,8 @@ impl Drop for ReleasedSegments {
 }
 
 /// Immediately releases an already-unmapped physical handle (`cuMemRelease` + `count_created`)
-/// while the caller already holds `VMM_RELEASE_GATE` and `driver_gate`.
+/// while the caller already holds `driver_gate`. Shared slab handles whose [`crate::runtime::SlabPool`]
+/// retains an `Arc` execute zero `cuMemRelease` calls.
 fn release_backing_locked(
     device: DeviceId,
     driver: &Driver,
@@ -3976,26 +4175,38 @@ fn release_backing_locked(
                 Ok(())
             }
         }
-        SegmentBacking::Created(created) => {
-            if let Some(mut unique) = Arc::into_inner(created) {
-                let (creating, created_bytes) = unique.take_created();
-                let res = if let Some(creating) = creating {
-                    // SAFETY: sole owner of creating handle after all aliases unmapped.
-                    let released =
-                        driver.check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
-                    if released.is_ok() && created_bytes > 0 {
-                        count_created(device, created_bytes, false);
-                    }
-                    released
-                } else {
-                    Ok(())
-                };
-                drop(unique);
-                res
-            } else {
-                Ok(())
+        SegmentBacking::Created(created) => release_physical_arc_locked(device, driver, created),
+        SegmentBacking::Slabs(slabs) => {
+            let mut result = Ok(());
+            for slab in slabs {
+                result = result.and(release_physical_arc_locked(device, driver, slab));
             }
+            result
         }
+    }
+}
+
+fn release_physical_arc_locked(
+    device: DeviceId,
+    driver: &Driver,
+    created: Arc<PhysicalAllocation>,
+) -> Result<()> {
+    if let Some(mut unique) = Arc::into_inner(created) {
+        let (creating, created_bytes) = unique.take_created();
+        let res = if let Some(creating) = creating {
+            // SAFETY: sole owner of creating handle after all aliases unmapped.
+            let released = driver.check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+            if released.is_ok() && created_bytes > 0 {
+                count_created(device, created_bytes, false);
+            }
+            released
+        } else {
+            Ok(())
+        };
+        drop(unique);
+        res
+    } else {
+        Ok(())
     }
 }
 
@@ -4011,20 +4222,27 @@ fn defer_backing(
                 range.adopt(owned.into_raw());
             }
         }
-        SegmentBacking::Created(created) => {
-            if let Some(mut unique) = Arc::into_inner(created) {
-                let (creating, created_bytes) = unique.take_created();
-                if let Some(creating) = creating {
-                    range.adopt(creating);
-                }
-                if created_bytes > 0 {
-                    range.track_created(created_bytes);
-                }
+        SegmentBacking::Created(created) => defer_physical_arc(range, created),
+        SegmentBacking::Slabs(slabs) => {
+            for slab in slabs {
+                defer_physical_arc(range, slab);
             }
         }
     }
     if let Some(reservation) = reservation {
         range.defer_private_reservation(reservation);
+    }
+}
+
+fn defer_physical_arc(range: &mut VirtualRange, created: Arc<PhysicalAllocation>) {
+    if let Some(mut unique) = Arc::into_inner(created) {
+        let (creating, created_bytes) = unique.take_created();
+        if let Some(creating) = creating {
+            range.adopt(creating);
+        }
+        if created_bytes > 0 {
+            range.track_created(created_bytes);
+        }
     }
 }
 
@@ -4295,39 +4513,32 @@ mod tests {
     }
 
     #[test]
-    fn live_release_pace_delay_caps_duty_cycle_at_twenty_percent_and_guards_depth() {
-        use std::time::Duration;
+    fn validate_slab_spans_accepts_back_to_back_slabs_and_rejects_mismatches() {
+        let dev0 = DeviceId(0);
+        let dev1 = DeviceId(1);
+        let slab = 128usize << 20;
 
-        assert_eq!(
-            live_release_pace_delay(Duration::from_micros(10)),
-            Duration::ZERO
-        );
-        assert_eq!(
-            live_release_pace_delay(Duration::from_micros(100)),
-            Duration::from_millis(2)
-        );
-        assert_eq!(
-            live_release_pace_delay(Duration::from_millis(2)),
-            Duration::from_millis(12)
-        );
-        assert_eq!(
-            live_release_pace_delay(Duration::from_millis(25)),
-            Duration::from_millis(60)
+        // Single uniform slab and multi-slab odd-multiple segment (e.g., 5 x 128 MiB).
+        assert!(validate_slab_spans(dev0, slab, &[(dev0, slab, true)]).is_ok());
+        assert!(
+            validate_slab_spans(
+                dev0,
+                5 * slab,
+                &[
+                    (dev0, slab, true),
+                    (dev0, slab, true),
+                    (dev0, slab, true),
+                    (dev0, slab, true),
+                    (dev0, slab, true),
+                ],
+            )
+            .is_ok()
         );
 
-        assert!(!live_release_pacing_active());
-        assert_eq!(active_unmap_chunk_bytes(), UNMAP_CHUNK_BYTES);
-        {
-            let _outer = enter_live_release_pacing();
-            assert!(live_release_pacing_active());
-            assert_eq!(active_unmap_chunk_bytes(), LIVE_UNMAP_CHUNK_BYTES);
-            {
-                let _inner = enter_live_release_pacing();
-                assert!(live_release_pacing_active());
-            }
-            assert!(live_release_pacing_active());
-        }
-        assert!(!live_release_pacing_active());
-        assert_eq!(active_unmap_chunk_bytes(), UNMAP_CHUNK_BYTES);
+        // Empty list, wrong total length, wrong device, and released handle are all rejected.
+        assert!(validate_slab_spans(dev0, slab, &[]).is_err());
+        assert!(validate_slab_spans(dev0, 2 * slab, &[(dev0, slab, true)]).is_err());
+        assert!(validate_slab_spans(dev0, slab, &[(dev1, slab, true)]).is_err());
+        assert!(validate_slab_spans(dev0, slab, &[(dev0, slab, false)]).is_err());
     }
 }

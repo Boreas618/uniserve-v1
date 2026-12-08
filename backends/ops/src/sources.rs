@@ -10,7 +10,9 @@
 //! every launch table and every other key the same ([`crate::Generation::replaced`]).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use builder::{Build, File, Key, Source, Value};
@@ -332,32 +334,166 @@ pub(crate) fn forget_requests(keys: &[Key]) -> usize {
     removed
 }
 
-/// The process's device build, once set ([`set_build`]).
-static BUILD: Mutex<Option<Arc<Build>>> = Mutex::new(None);
-
-/// The kernel sources every generation made from now on starts from ([`set_sources`]).
-static SOURCES: Mutex<Option<Arc<Sources>>> = Mutex::new(None);
-
-/// Sets the kernel sources every generation made from now on starts from
-/// ([`Generation::new`]): those of the packages the process serves. A generation already made
-/// keeps its own, and a generation of other kernel sources is made with them
-/// ([`Generation::with_sources`]).
-pub fn set_sources(sources: Arc<Sources>) {
-    *SOURCES.lock().unwrap_or_else(PoisonError::into_inner) = Some(sources);
+/// Per-slot isolated device build and kernel sources shared by `Arc` across all threads belonging
+/// to one logical epoch slot inside a resident `hlse engine`.
+struct ScopeState {
+    build: Mutex<Option<Arc<Build>>>,
+    sources: Mutex<Option<Arc<Sources>>>,
 }
 
-/// Sets the build every generation made from now on starts from ([`Generation::new`]); a
-/// generation already made keeps its own.
-pub fn set_build(build: Arc<Build>) {
-    *BUILD.lock().unwrap_or_else(PoisonError::into_inner) = Some(build);
+/// Slot-scoped holder for a logical epoch's device [`Build`] and kernel [`Sources`].
+///
+/// Cloning a `SourceScope` shares the same underlying slot state across that epoch's control,
+/// scheduler, worker, and update threads without touching any sibling epoch slot. Entering a scope
+/// on a thread via [`Self::enter`] binds [`Generation::new`] and [`current_scope`] for that thread
+/// until the returned [`ScopeGuard`] drops.
+#[derive(Clone)]
+pub struct SourceScope {
+    state: Arc<ScopeState>,
 }
 
-/// Whether a build was set ([`set_build`]).
-pub fn has_build() -> bool {
-    BUILD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some()
+impl Default for SourceScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SourceScope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SourceScope")
+            .field("has_build", &self.has_build())
+            .field(
+                "has_sources",
+                &self
+                    .state
+                    .sources
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some(),
+            )
+            .finish()
+    }
+}
+
+impl SourceScope {
+    /// Creates an empty isolated slot scope with no build or kernel sources set yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_build_and_sources(None, None)
+    }
+
+    /// Creates an isolated slot scope pre-populated with `build` and `sources`.
+    #[must_use]
+    pub fn with_build_and_sources(
+        build: Option<Arc<Build>>,
+        sources: Option<Arc<Sources>>,
+    ) -> Self {
+        Self {
+            state: Arc::new(ScopeState {
+                build: Mutex::new(build),
+                sources: Mutex::new(sources),
+            }),
+        }
+    }
+
+    /// Sets the kernel sources this slot's new generations start from. Existing generations keep
+    /// their own sources, and sibling slots are unaffected.
+    pub fn set_sources(&self, sources: Arc<Sources>) {
+        *self
+            .state
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sources);
+    }
+
+    /// Sets the device build this slot's new generations start from. Sibling slots are unaffected.
+    pub fn set_build(&self, build: Arc<Build>) {
+        *self
+            .state
+            .build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(build);
+    }
+
+    /// Whether a device build has been configured on this slot scope.
+    pub fn has_build(&self) -> bool {
+        self.state
+            .build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// The device build configured on this slot scope, if any.
+    pub fn build(&self) -> Option<Arc<Build>> {
+        self.state
+            .build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The kernel sources configured on this slot scope, or empty sources if none were set.
+    pub fn sources(&self) -> Arc<Sources> {
+        self.state
+            .sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Constructs a [`Generation`] numbered `number` using this slot scope's current build and
+    /// kernel sources.
+    #[must_use]
+    pub fn generation(&self, number: u64) -> Generation {
+        Generation {
+            number,
+            modules: HashMap::new(),
+            build: self.build(),
+            sources: self.sources(),
+            message_keys: MessageKeys::default(),
+        }
+    }
+
+    /// Binds this slot scope on the calling thread until the returned [`ScopeGuard`] drops.
+    ///
+    /// While entered, [`current_scope`] returns this scope and [`Generation::new`] reads this
+    /// scope's build and kernel sources. Re-entrant: nesting restores the previous scope on drop.
+    #[must_use = "the scope remains active only while the returned ScopeGuard is held"]
+    pub fn enter(&self) -> ScopeGuard {
+        let previous = ACTIVE_SCOPE.with(|cell| cell.borrow_mut().replace(self.clone()));
+        ScopeGuard {
+            previous,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+thread_local! {
+    /// Active epoch slot's [`SourceScope`] bound on the current thread via [`SourceScope::enter`].
+    static ACTIVE_SCOPE: RefCell<Option<SourceScope>> = const { RefCell::new(None) };
+}
+
+/// RAII guard restoring the calling thread's previous [`SourceScope`] on drop.
+pub struct ScopeGuard {
+    previous: Option<SourceScope>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ACTIVE_SCOPE.with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
+
+/// Returns a clone of the [`SourceScope`] currently entered on the calling thread, if any.
+pub fn current_scope() -> Option<SourceScope> {
+    ACTIVE_SCOPE.with(|cell| cell.borrow().clone())
 }
 
 /// The kernels one runner may launch: the compiled modules and sources its package calls reach.
@@ -397,22 +533,27 @@ pub(crate) struct MessageKey {
 }
 
 impl Generation {
-    /// The generation numbered `number`, keying its packages' kernels by the process's build
-    /// ([`set_build`]) and kernel sources ([`set_sources`]) and holding no module yet.
+    /// The generation numbered `number`, keying its packages' kernels by the calling thread's
+    /// active [`SourceScope`] (if entered via [`SourceScope::enter`]) or empty defaults otherwise,
+    /// holding no module yet.
     pub fn new(number: u64) -> Self {
-        let build = BUILD.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let sources = SOURCES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .unwrap_or_default();
-        Self {
-            number,
-            modules: HashMap::new(),
-            build,
-            sources,
-            message_keys: MessageKeys::default(),
+        match current_scope() {
+            Some(scope) => scope.generation(number),
+            None => Self {
+                number,
+                modules: HashMap::new(),
+                build: None,
+                sources: Arc::new(Sources::default()),
+                message_keys: MessageKeys::default(),
+            },
         }
+    }
+
+    /// The generation numbered `number` initialized explicitly from `scope` without requiring a
+    /// thread-local binding.
+    #[must_use]
+    pub fn in_scope(number: u64, scope: &SourceScope) -> Self {
+        scope.generation(number)
     }
 
     /// This generation with its modules' keys computed against `build`.
@@ -862,5 +1003,153 @@ mod generation_tests {
         assert!(!generation.contains(&format!("launch module {unloaded}")));
         assert!(!generation.contains("hc_expand built-in"));
         assert!(generation.images("hc_expand package").is_empty());
+    }
+
+    /// Two concurrent epoch slots holding distinct `Build` and `Sources` scopes never overwrite
+    /// each other when updating sources or creating generations on their own threads.
+    #[test]
+    fn source_scopes_isolate_build_and_sources_across_concurrent_slots() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        use super::{SourceScope, current_scope};
+
+        let slot_a = SourceScope::new();
+        let slot_b = SourceScope::new();
+        slot_a.set_build(Arc::new(builder::Build::new("t1", "sm_100a", "GPU-A")));
+        slot_b.set_build(Arc::new(builder::Build::new("t2", "sm_90a", "GPU-B")));
+        slot_a.set_sources(Arc::new(Sources::of([("kernels", "k.py", "slot_a_v1")])));
+        slot_b.set_sources(Arc::new(Sources::of([("kernels", "k.py", "slot_b_v1")])));
+
+        let named = Named {
+            kind: builder::Kind::Triton,
+            module: "m".to_owned(),
+            kernel: Some("k".to_owned()),
+            files: vec![NamedFile {
+                path: "m.py".to_owned(),
+                package: "kernels".to_owned(),
+                file: "k.py".to_owned(),
+            }],
+        };
+
+        let barrier = Arc::new(Barrier::new(2));
+        let (sa, sb, ba, bb, na, nb) = (
+            slot_a.clone(),
+            slot_b.clone(),
+            Arc::clone(&barrier),
+            Arc::clone(&barrier),
+            named.clone(),
+            named,
+        );
+
+        let thread_a = thread::spawn(move || {
+            let _guard = sa.enter();
+            assert!(current_scope().is_some());
+            ba.wait();
+            let g1 = Generation::new(1);
+            assert_eq!(
+                g1.sources().file("kernels", "k.py").ok().map(|t| &*t.text),
+                Some("slot_a_v1")
+            );
+            let k1 = g1.named_key(&na, &[]).ok();
+            // Mutate slot A's sources while slot B is active; must stay isolated to slot A.
+            sa.set_sources(Arc::new(Sources::of([("kernels", "k.py", "slot_a_v2")])));
+            ba.wait();
+            let g2 = Generation::new(2);
+            assert_eq!(
+                g2.sources().file("kernels", "k.py").ok().map(|t| &*t.text),
+                Some("slot_a_v2")
+            );
+            let k2 = g2.named_key(&na, &[]).ok();
+            assert_ne!(k1, k2);
+            (k1, k2)
+        });
+
+        let thread_b = thread::spawn(move || {
+            let _guard = sb.enter();
+            assert!(current_scope().is_some());
+            bb.wait();
+            let g1 = Generation::new(1);
+            assert_eq!(
+                g1.sources().file("kernels", "k.py").ok().map(|t| &*t.text),
+                Some("slot_b_v1")
+            );
+            let kb1 = g1.named_key(&nb, &[]).ok();
+            bb.wait();
+            // Even after slot A updated its sources, slot B still sees strictly `slot_b_v1`.
+            let g2 = Generation::new(2);
+            assert_eq!(
+                g2.sources().file("kernels", "k.py").ok().map(|t| &*t.text),
+                Some("slot_b_v1")
+            );
+            let kb2 = g2.named_key(&nb, &[]).ok();
+            assert_eq!(kb1, kb2);
+            kb1
+        });
+
+        let (ka1, ka2) = match thread_a.join() {
+            Ok(pair) => pair,
+            Err(_) => return,
+        };
+        let kb = match thread_b.join() {
+            Ok(key) => key,
+            Err(_) => return,
+        };
+        assert!(ka1.is_some());
+        assert!(ka2.is_some());
+        assert!(kb.is_some());
+        assert_ne!(ka1, kb);
+        assert_ne!(ka2, kb);
+        assert!(current_scope().is_none());
+    }
+
+    /// Nested `SourceScope::enter` guards restore the enclosing slot on drop and leave no active
+    /// scope once the outermost guard exits.
+    #[test]
+    fn nested_source_scope_guard_restores_enclosing_slot() {
+        use super::{SourceScope, current_scope};
+
+        assert!(current_scope().is_none());
+        let outer = SourceScope::with_build_and_sources(
+            None,
+            Some(Arc::new(Sources::of([("p", "f.py", "outer")]))),
+        );
+        let inner = SourceScope::with_build_and_sources(
+            None,
+            Some(Arc::new(Sources::of([("p", "f.py", "inner")]))),
+        );
+
+        {
+            let _g1 = outer.enter();
+            assert_eq!(
+                Generation::new(1)
+                    .sources()
+                    .file("p", "f.py")
+                    .ok()
+                    .map(|t| &*t.text),
+                Some("outer")
+            );
+            {
+                let _g2 = inner.enter();
+                assert_eq!(
+                    Generation::new(1)
+                        .sources()
+                        .file("p", "f.py")
+                        .ok()
+                        .map(|t| &*t.text),
+                    Some("inner")
+                );
+            }
+            assert_eq!(
+                Generation::new(1)
+                    .sources()
+                    .file("p", "f.py")
+                    .ok()
+                    .map(|t| &*t.text),
+                Some("outer")
+            );
+        }
+        assert!(current_scope().is_none());
+        assert!(Generation::new(1).sources().file("p", "f.py").is_err());
     }
 }

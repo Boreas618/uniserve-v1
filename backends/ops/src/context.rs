@@ -1,7 +1,7 @@
 //! Execution context, input buffer, and CUDA graph capture.
 
 pub use crate::base::{BRANCH_STREAMS, Group, StepBarrier};
-pub use crate::sources::{Generation, has_build, set_build, set_sources};
+pub use crate::sources::{Generation, ScopeGuard, SourceScope, current_scope};
 
 use std::any::Any;
 use std::borrow::Cow;
