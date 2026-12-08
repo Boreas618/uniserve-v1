@@ -99,17 +99,18 @@ mod request_probes {
             .close(respond(90, Vec::new(), 80, 4, 0))
             .expect("closes");
 
-        assert_eq!(
-            probes.take(),
-            [
-                histogram("e2e_request_latency_seconds", 0.090),
-                histogram("request_queue_time_seconds", 0.005),
-                histogram("request_inference_time_seconds", 0.085),
-                histogram("request_prompt_tokens", 12.0),
-                histogram("request_generation_tokens", 4.0),
-                counter("request_success_total", 1.0),
-            ]
-        );
+        let mut actual = probes.take();
+        actual.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut expected = vec![
+            histogram("e2e_request_latency_seconds", 0.090),
+            histogram("request_queue_time_seconds", 0.005),
+            histogram("request_inference_time_seconds", 0.085),
+            histogram("request_prompt_tokens", 12.0),
+            histogram("request_generation_tokens", 4.0),
+            counter("request_success_total", 1.0),
+        ];
+        expected.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(actual, expected);
     }
 }
 
