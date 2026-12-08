@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use platform::{DeviceAttribute, DeviceId};
 
 use crate::error::{Error, Result};
-use crate::storage::allocation::Storage;
+use crate::storage::allocation::{Storage, gcd_u64};
 use crate::storage::client::StorageClient;
 
 /// The host NUMA node closest to `device`, on which a part the device copies to and from lies,
@@ -47,15 +47,6 @@ pub(crate) fn os_page_size() -> u64 {
     u64::try_from(size).ok().filter(|&n| n > 0).unwrap_or(4096)
 }
 
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
 /// Smallest unit count `>= active_units` (clamped to `limit`) whose byte boundary
 /// `units * part_bytes` lands on an OS page boundary, ensuring every single block `u < units`
 /// sits strictly inside one `cuMemHostRegister_v2` slice without crossing a registration boundary.
@@ -72,11 +63,21 @@ pub(crate) fn page_aligned_units(
     if clamped == limit || part_bytes == 0 || page_size <= 1 {
         return clamped;
     }
-    let stride = page_size / gcd(part_bytes, page_size);
+    let stride = page_size / gcd_u64(part_bytes, page_size);
     let rounded = u64::from(clamped)
         .checked_next_multiple_of(stride)
         .unwrap_or(u64::from(limit));
     u32::try_from(rounded.min(u64::from(limit))).unwrap_or(limit)
+}
+
+/// Target unit count to register on an already-mapped [`HostPart`]: `Some(active)` extends
+/// registration through `active`, whereas `None` (full-part [`HostParts::map`]) extends through
+/// every unit of the part so a prior prefix mapping never leaves suffix units unregistered.
+const fn target_register_units(active_units: Option<u32>, total_units: u32) -> u32 {
+    match active_units {
+        Some(active) => active,
+        None => total_units,
+    }
 }
 
 /// The rank's part of one host region, mapped into the rank and registered with its device.
@@ -202,6 +203,10 @@ type Slot = Arc<Mutex<Option<Arc<HostPart>>>>;
 /// The parts of host regions one process maps, by region name and part index, each mapped and
 /// registered once (module documentation).
 ///
+/// Ownership is explicit (not a process-global static): callers within the same process that share
+/// host-region mappings across startup rank opening and live host-tier attachment must pass a
+/// shared `Arc<HostParts>` so each `(region, part)` is mapped and page-locked once.
+///
 /// Ranks map their parts on threads of their own: the first to ask for a part maps it while
 /// later askers of that part wait for it, and parts of other names or indices map at the same
 /// time. A part whose mapping failed is mapped again by its next asker. A part stays mapped while
@@ -215,12 +220,12 @@ pub(crate) struct HostParts {
 
 impl HostParts {
     /// The process's mapping of part `part` of host region `region`, `bytes` of every unit,
-    /// mapped through `client` and registered with `device` by [`HostPart::map`] when no rank of
-    /// the process mapped it before.
+    /// mapped through `client` and registered with `device` by [`HostPart::map_prefix`] when no
+    /// rank of the process mapped it before.
     ///
     /// # Errors
     ///
-    /// A part the process mapped with other bytes of a unit, or [`HostPart::map`]'s errors.
+    /// A part the process mapped with other bytes of a unit, or [`HostPart::map_prefix`]'s errors.
     pub(crate) fn map(
         &self,
         client: &StorageClient,
@@ -233,7 +238,8 @@ impl HostParts {
     }
 
     /// Maps `(region, part)` registering only `active_units` (`Some`) or the full region (`None`);
-    /// if already mapped by this process, extends its page-locked prefix through `active_units`.
+    /// if already mapped by this process, extends its page-locked prefix through `active_units`
+    /// (or the full part when `active_units` is `None`).
     pub(crate) fn map_prefix(
         &self,
         client: &StorageClient,
@@ -257,9 +263,7 @@ impl HostParts {
                     held.bytes
                 )));
             }
-            if let Some(active) = active_units {
-                held.register_through(active)?;
-            }
+            held.register_through(target_register_units(active_units, held.units))?;
             return Ok(Arc::clone(held));
         }
 
@@ -283,5 +287,30 @@ impl HostParts {
         if let Some(slot) = slot {
             service::lock(&slot).take();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_aligned_units_rounds_up_to_os_page_boundary_and_clamps() {
+        assert_eq!(page_aligned_units(0, 64, 6144, 4096), 0);
+        assert_eq!(page_aligned_units(5, 0, 6144, 4096), 0);
+        // 6 KiB unit with 4 KiB OS page -> stride = 4096 / gcd(6144, 4096) = 2 units (12 KiB).
+        assert_eq!(page_aligned_units(1, 64, 6144, 4096), 2);
+        assert_eq!(page_aligned_units(2, 64, 6144, 4096), 2);
+        assert_eq!(page_aligned_units(3, 64, 6144, 4096), 4);
+        // Rounding past `limit` clamps cleanly to `limit`.
+        assert_eq!(page_aligned_units(3, 3, 6144, 4096), 3);
+        assert_eq!(page_aligned_units(5, 5, 1024, 4096), 5);
+        assert_eq!(page_aligned_units(1, 3, 1024, 4096), 3);
+    }
+
+    #[test]
+    fn target_register_units_extends_prefix_cache_hits_to_full_part_when_unbounded() {
+        assert_eq!(target_register_units(Some(8), 128), 8);
+        assert_eq!(target_register_units(None, 128), 128);
     }
 }
