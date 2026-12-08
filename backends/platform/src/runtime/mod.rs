@@ -1,25 +1,23 @@
-//! Pluggable hardware device runtime layer (`DeviceRuntime`).
+//! Hardware device runtime layer (`DeviceRuntime`).
 //!
-//! Decouples the resident `hlse engine` host and logical epoch slots from any vendor-specific GPU
-//! driver:
+//! Decouples the resident `hlse engine` host and logical epoch slots from backend initialization:
 //!
-//! - [`DeviceRuntime`] exposes vendor-neutral capabilities: device health / sticky-fault
-//!   detection, [`SlabPool`], and [`CopyEngine`].
-//! - [`RuntimeRegistry`] dispatches runtime construction by [`DeviceKind`] (`Cuda`, `Cpu`, `Meta`,
-//!   with explicit registration slots for future `Rocm` and `Metal` backends).
+//! - [`DeviceRuntime`] exposes device health / sticky-fault detection, [`SlabPool`], and
+//!   [`CopyEngine`].
+//! - [`open_runtime`] constructs a [`DeviceRuntime`] directly for [`DeviceKind`] (`Cuda`, `Cpu`,
+//!   `Meta`).
 //! - [`CudaRuntime`] implements the CUDA backend over resident primary contexts, pre-allocated VMM
 //!   slabs, and same-context P2P copy streams.
-//! - [`MockRuntime`] implements a complete pure-CPU in-memory backend backing `DeviceKind::Cpu`
-//!   and `DeviceKind::Meta` as well as deterministic fault-injection and pluggability tests.
+//! - [`MockRuntime`] implements a pure-CPU in-memory backend backing `DeviceKind::Cpu` /
+//!   `DeviceKind::Meta` (without recording unbounded copy logs) and deterministic unit tests.
 
 mod cuda;
 mod slab;
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub use cuda::CudaRuntime;
 pub use slab::{
@@ -29,16 +27,12 @@ pub use slab::{
 
 use crate::{DeviceId, Error, Result, lock};
 
-/// Hardware execution backend family registered in [`RuntimeRegistry`].
+/// Hardware execution backend family selected by [`open_runtime`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DeviceKind {
     Cuda,
     Cpu,
     Meta,
-    /// Open extension slot for future AMD ROCm backend plugins.
-    Rocm,
-    /// Open extension slot for future Apple Metal backend plugins.
-    Metal,
 }
 
 impl DeviceKind {
@@ -47,8 +41,6 @@ impl DeviceKind {
             Self::Cuda => "cuda",
             Self::Cpu => "cpu",
             Self::Meta => "meta",
-            Self::Rocm => "rocm",
-            Self::Metal => "metal",
         }
     }
 }
@@ -67,8 +59,6 @@ impl FromStr for DeviceKind {
             "cuda" => Ok(Self::Cuda),
             "cpu" => Ok(Self::Cpu),
             "meta" => Ok(Self::Meta),
-            "rocm" => Ok(Self::Rocm),
-            "metal" => Ok(Self::Metal),
             other => Err(Error::invalid(format!("unknown device kind `{other}`"))),
         }
     }
@@ -473,7 +463,7 @@ pub trait CopyEngine: Send + Sync {
     fn stats(&self) -> CopyStats;
 }
 
-/// Configuration passed to [`RuntimeRegistry::create`] / [`open_runtime`].
+/// Configuration passed to [`open_runtime`] / [`CudaRuntime::open`].
 #[derive(Clone, Debug, Default)]
 pub struct RuntimeConfig {
     /// Physical devices managed by this resident runtime.
@@ -484,9 +474,9 @@ pub struct RuntimeConfig {
     pub preallocate_bytes: Vec<(DeviceId, usize)>,
 }
 
-/// Layer 1 pluggable hardware device runtime owned once per resident `hlse engine` process.
+/// Hardware device runtime owned once per resident `hlse engine` process.
 pub trait DeviceRuntime: Send + Sync {
-    /// Backend kind (`Cuda`, `Cpu`, `Meta`, `Rocm`, `Metal`).
+    /// Backend kind (`Cuda`, `Cpu`, `Meta`).
     fn kind(&self) -> DeviceKind;
 
     /// Ordered physical devices managed by this runtime.
@@ -520,85 +510,15 @@ pub trait DeviceRuntime: Send + Sync {
     unsafe fn reset_devices_on_exit(&self) -> Result<Vec<DeviceId>>;
 }
 
-/// Factory function constructing a [`DeviceRuntime`] for one [`DeviceKind`].
-pub type RuntimeFactory =
-    Arc<dyn Fn(&RuntimeConfig) -> Result<Arc<dyn DeviceRuntime>> + Send + Sync>;
-
-/// Registry mapping [`DeviceKind`] values to pluggable [`DeviceRuntime`] factories.
-pub struct RuntimeRegistry {
-    factories: Mutex<BTreeMap<DeviceKind, RuntimeFactory>>,
-}
-
-impl RuntimeRegistry {
-    /// Creates an empty registry with no backends registered.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            factories: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// Creates a registry pre-populated with built-in `Cuda`, `Cpu`, and `Meta` backends, leaving
-    /// `Rocm` and `Metal` as open plugin slots via [`Self::register`].
-    #[must_use]
-    pub fn with_defaults() -> Self {
-        let registry = Self::empty();
-        registry.register(
-            DeviceKind::Cuda,
-            Arc::new(|config| Ok(Arc::new(CudaRuntime::open(config)?))),
-        );
-        registry.register(
-            DeviceKind::Cpu,
-            Arc::new(|config| Ok(Arc::new(MockRuntime::open(DeviceKind::Cpu, config)?))),
-        );
-        registry.register(
-            DeviceKind::Meta,
-            Arc::new(|config| Ok(Arc::new(MockRuntime::open(DeviceKind::Meta, config)?))),
-        );
-        registry
-    }
-
-    /// Registers or replaces the factory for `kind` (e.g., plugging in a `Rocm` or `Metal`
-    /// backend).
-    pub fn register(&self, kind: DeviceKind, factory: RuntimeFactory) {
-        lock(&self.factories).insert(kind, factory);
-    }
-
-    /// Returns whether a factory is registered for `kind`.
-    pub fn supports(&self, kind: DeviceKind) -> bool {
-        lock(&self.factories).contains_key(&kind)
-    }
-
-    /// Constructs a [`DeviceRuntime`] of `kind` using `config`.
-    pub fn create(
-        &self,
-        kind: DeviceKind,
-        config: &RuntimeConfig,
-    ) -> Result<Arc<dyn DeviceRuntime>> {
-        let factory = lock(&self.factories).get(&kind).cloned().ok_or_else(|| {
-            Error::invalid(format!(
-                "no DeviceRuntime backend registered for `{kind}`; register one via \
-                 platform::runtime::register_runtime"
-            ))
-        })?;
-        factory(config)
-    }
-}
-
-fn default_registry() -> &'static RuntimeRegistry {
-    static REGISTRY: OnceLock<RuntimeRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(RuntimeRegistry::with_defaults)
-}
-
-/// Registers a custom [`DeviceRuntime`] factory in the process-wide default registry (for example,
-/// a `Rocm` or `Metal` backend plugin).
-pub fn register_runtime(kind: DeviceKind, factory: RuntimeFactory) {
-    default_registry().register(kind, factory);
-}
-
-/// Opens a [`DeviceRuntime`] for `kind` using the process-wide default registry.
+/// Opens a [`DeviceRuntime`] for `kind` using `config`.
+///
+/// `DeviceKind::Cpu` and `DeviceKind::Meta` open a non-recording host stub so production CPU/Meta
+/// processes never accumulate unbounded copy logs in memory.
 pub fn open_runtime(kind: DeviceKind, config: &RuntimeConfig) -> Result<Arc<dyn DeviceRuntime>> {
-    default_registry().create(kind, config)
+    match kind {
+        DeviceKind::Cuda => Ok(Arc::new(CudaRuntime::open(config)?)),
+        DeviceKind::Cpu | DeviceKind::Meta => Ok(Arc::new(MockRuntime::open_host(kind, config)?)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,17 +581,21 @@ struct MockCopyEngine {
     strided_ops_submitted: AtomicU64,
     background_chunks: AtomicU64,
     bytes_submitted: AtomicU64,
+    /// Only enabled for direct unit-test `MockRuntime::open` instances; disabled for production
+    /// `open_runtime(Cpu | Meta)` so submitted copy descriptors never leak unboundedly.
+    record_ops: bool,
     recorded_ops: Mutex<Vec<(CopyPriority, CopyOp)>>,
 }
 
 impl MockCopyEngine {
-    fn new() -> Self {
+    fn new(record_ops: bool) -> Self {
         Self {
             batches_submitted: AtomicU64::new(0),
             ops_submitted: AtomicU64::new(0),
             strided_ops_submitted: AtomicU64::new(0),
             background_chunks: AtomicU64::new(0),
             bytes_submitted: AtomicU64::new(0),
+            record_ops,
             recorded_ops: Mutex::new(Vec::new()),
         }
     }
@@ -702,9 +626,11 @@ impl CopyEngine for MockCopyEngine {
         for chunk in chunks {
             let _bg = (priority == CopyPriority::Background)
                 .then(|| crate::driver_gate::enter_background("runtime_bg_copy"));
-            let mut log = lock(&self.recorded_ops);
+            let mut log = self.record_ops.then(|| lock(&self.recorded_ops));
             for op in chunk {
-                log.push((priority, op));
+                if let Some(log) = log.as_deref_mut() {
+                    log.push((priority, op));
+                }
                 count += 1;
                 if !op.is_linear() {
                     strided += 1;
@@ -737,8 +663,8 @@ impl CopyEngine for MockCopyEngine {
     }
 }
 
-/// Complete pure-CPU [`DeviceRuntime`] backing `DeviceKind::Cpu`, `DeviceKind::Meta`, and
-/// deterministic multi-backend / sticky-fault tests.
+/// Pure-CPU [`DeviceRuntime`] backing `DeviceKind::Cpu`, `DeviceKind::Meta`, and deterministic
+/// sticky-fault unit tests.
 pub struct MockRuntime {
     kind: DeviceKind,
     devices: Vec<DeviceId>,
@@ -751,23 +677,21 @@ pub struct MockRuntime {
 }
 
 impl MockRuntime {
-    /// Opens a pure-CPU runtime of `kind` with default simulated 192 GiB / 2 MiB device geometry.
+    /// Opens a recording pure-CPU runtime of `kind` for unit tests (192 GiB / 2 MiB simulated
+    /// device capacity).
     pub fn open(kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
-        Self::open_with_memory(
-            kind,
-            config,
-            MOCK_DEFAULT_TOTAL_MEMORY,
-            MOCK_DEFAULT_GRANULARITY,
-        )
+        Self::open_inner(kind, config, true)
     }
 
-    /// Opens a pure-CPU runtime with explicit simulated `total_memory` and VMM `granularity`.
-    pub fn open_with_memory(
-        kind: DeviceKind,
-        config: &RuntimeConfig,
-        total_memory: u64,
-        granularity: usize,
-    ) -> Result<Self> {
+    /// Opens a non-recording pure-CPU host stub for production `DeviceKind::Cpu` / `Meta` paths so
+    /// copy submissions never accumulate in memory.
+    fn open_host(kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
+        Self::open_inner(kind, config, false)
+    }
+
+    fn open_inner(kind: DeviceKind, config: &RuntimeConfig, record_ops: bool) -> Result<Self> {
+        let total_memory = MOCK_DEFAULT_TOTAL_MEMORY;
+        let granularity = MOCK_DEFAULT_GRANULARITY;
         let allocator = Arc::new(MockSlabAllocator {
             total_memory,
             granularity,
@@ -782,7 +706,7 @@ impl MockRuntime {
             total_memory,
             granularity,
             slabs,
-            copies: MockCopyEngine::new(),
+            copies: MockCopyEngine::new(record_ops),
             fault: Mutex::new(None),
             reset_called: AtomicBool::new(false),
         })
@@ -907,7 +831,7 @@ mod tests {
         assert_eq!(cold.driver_releases, 0);
 
         // Epoch 1 acquires 3 coarse slabs (384 MiB) from preallocated free list -> 0 new allocs.
-        let mut e1_lease = match pool.acquire_slabs(EpochId(1), dev0, 3) {
+        let e1_lease = match pool.acquire_slabs(EpochId(1), dev0, 3) {
             Ok(lease) => lease,
             Err(_) => return,
         };
@@ -917,16 +841,15 @@ mod tests {
         assert_eq!(pool.stats(dev0).reuse_hits, 3);
         assert_eq!(pool.stats(dev0).free_bytes, slab as u64);
 
-        // Epoch 1 shrinks 1 tail slab during cross-layout handoff; Epoch 2 immediately reuses it.
-        let freed = e1_lease.split_tail(1);
-        assert_eq!(freed, slab as u64);
-        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), (2 * slab) as u64);
+        // Epoch 1 releases its lease; Epoch 2 immediately reuses slabs with zero driver allocs.
+        drop(e1_lease);
+        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), 0);
 
-        let e2_lease = match pool.acquire_slabs(EpochId(2), dev0, 2) {
+        let e2_lease = match pool.acquire_slabs(EpochId(2), dev0, 4) {
             Ok(lease) => lease,
             Err(_) => return,
         };
-        assert_eq!(pool.epoch_bytes(EpochId(2), dev0), (2 * slab) as u64);
+        assert_eq!(pool.epoch_bytes(EpochId(2), dev0), (4 * slab) as u64);
         assert_eq!(pool.stats(dev0).driver_allocs, 4);
         assert_eq!(pool.stats(dev0).driver_releases, 0);
         assert_eq!(pool.stats(dev0).free_slabs, 0);
@@ -937,10 +860,7 @@ mod tests {
             Ok(lease) => lease,
             Err(_) => return,
         };
-        assert_eq!(
-            pool.epoch_bytes(EpochId(1), dev0),
-            (2 * slab + 2 * 16 * mib) as u64
-        );
+        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), (2 * 16 * mib) as u64);
         drop(seg_e1);
         let allocs_before_e3 = pool.stats(dev0).driver_allocs;
         let seg_e3 = match pool.acquire_sized(EpochId(3), dev0, 16 * mib, 2) {
@@ -951,7 +871,6 @@ mod tests {
         assert_eq!(pool.epoch_bytes(EpochId(3), dev0), (2 * 16 * mib) as u64);
 
         // Retiring all epoch leases returns every byte cleanly with zero `cuMemRelease`.
-        drop(e1_lease);
         drop(e2_lease);
         drop(seg_e3);
         assert_eq!(pool.epoch_total_bytes(EpochId(1)), 0);
@@ -1110,43 +1029,44 @@ mod tests {
     }
 
     #[test]
-    fn runtime_registry_supports_pluggable_non_cuda_backends_and_sticky_faults() {
-        let registry = RuntimeRegistry::with_defaults();
-        assert!(registry.supports(DeviceKind::Cuda));
-        assert!(registry.supports(DeviceKind::Cpu));
-        assert!(registry.supports(DeviceKind::Meta));
-        assert!(!registry.supports(DeviceKind::Rocm));
-        assert!(!registry.supports(DeviceKind::Metal));
-
+    fn open_runtime_dispatches_host_stubs_without_unbounded_copy_log_and_supports_faults() {
         let config = RuntimeConfig {
             devices: vec![DeviceId(0), DeviceId(1)],
             slab_bytes: None,
             preallocate_bytes: Vec::new(),
         };
-        // Unregistered plugin slot refuses cleanly with a descriptive error.
-        assert!(registry.create(DeviceKind::Rocm, &config).is_err());
-
-        // Plugging in a custom `DeviceKind::Rocm` backend requires zero CUDA types.
-        registry.register(
-            DeviceKind::Rocm,
-            Arc::new(|cfg| Ok(Arc::new(MockRuntime::open(DeviceKind::Rocm, cfg)?))),
+        // Production `Cpu` / `Meta` host stubs do not retain submitted copy descriptors in memory.
+        let host_stub = MockRuntime::open_host(DeviceKind::Cpu, &config).expect("open host stub");
+        let op = [CopyOp::linear(
+            DeviceId(0),
+            0x1000,
+            DeviceId(0),
+            0x2000,
+            4096,
+        )];
+        // SAFETY: host stub does not dereference device pointers.
+        let ticket = unsafe {
+            host_stub
+                .copy_engine()
+                .submit_ops(&op, CopyPriority::Critical)
+        }
+        .expect("submit");
+        assert!(ticket.wait().is_ok());
+        assert_eq!(host_stub.copy_engine().stats().ops_submitted, 1);
+        assert!(
+            host_stub.recorded_copy_ops().is_empty(),
+            "production host stub must not retain unbounded copy logs"
         );
-        assert!(registry.supports(DeviceKind::Rocm));
 
-        let rocm = match registry.create(DeviceKind::Rocm, &config) {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
-        assert_eq!(rocm.kind(), DeviceKind::Rocm);
-        assert_eq!(rocm.devices(), &[DeviceId(0), DeviceId(1)]);
-        assert_eq!(rocm.health(), DeviceHealth::Healthy);
+        let meta = open_runtime(DeviceKind::Meta, &config).expect("open meta runtime");
+        assert_eq!(meta.kind(), DeviceKind::Meta);
+        assert_eq!(meta.devices(), &[DeviceId(0), DeviceId(1)]);
+        assert_eq!(meta.health(), DeviceHealth::Healthy);
+        assert!("rocm".parse::<DeviceKind>().is_err());
 
         // Sticky fault detection transitions runtime health so the host exits cleanly for WAL
         // recovery.
-        let faultable = match MockRuntime::open(DeviceKind::Metal, &config) {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
+        let faultable = MockRuntime::open(DeviceKind::Cpu, &config).expect("open mock");
         assert!(faultable.health().is_healthy());
         faultable.inject_fault(DeviceId(1), "synthetic illegal address");
         assert_eq!(
@@ -1161,5 +1081,55 @@ mod tests {
         let reset = unsafe { faultable.reset_devices_on_exit() };
         assert_eq!(reset.ok(), Some(vec![DeviceId(0), DeviceId(1)]));
         assert!(faultable.was_reset());
+    }
+
+    #[test]
+    fn slab_pool_drops_stale_leases_after_clear_and_prevents_concurrent_prealloc_overcommit() {
+        let dev0 = DeviceId(0);
+        let mib = 1usize << 20;
+        let slab = 128 * mib;
+        let rt = MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()).expect("open mock");
+        let pool = rt.slab_pool();
+
+        // Acquire a lease, then clear the pool while the lease is still in flight.
+        let lease = pool
+            .acquire_slabs(EpochId(1), dev0, 2)
+            .expect("acquire slabs");
+        assert_eq!(pool.stats(dev0).total_slabs, 2);
+        pool.clear();
+        assert_eq!(pool.stats(dev0).free_slabs, 0);
+        assert_eq!(pool.stats(dev0).total_slabs, 2);
+
+        // Dropping the pre-clear lease must release its slabs directly rather than re-populating
+        // `bucket.free`, and account them in `driver_releases`.
+        drop(lease);
+        let after = pool.stats(dev0);
+        assert_eq!(after.free_slabs, 0);
+        assert_eq!(after.total_slabs, 0);
+        assert_eq!(after.driver_releases, 2);
+        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), 0);
+
+        // Concurrent `preallocate` calls targeting the same bucket must never double-allocate.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let rt = Arc::new(rt);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let rt = Arc::clone(&rt);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                rt.slab_pool()
+                    .preallocate(dev0, 6 * slab)
+                    .expect("concurrent preallocate")
+            }));
+        }
+        let created_total: usize = handles
+            .into_iter()
+            .map(|h| h.join().expect("join thread"))
+            .sum();
+        assert_eq!(created_total, 6);
+        let stats = rt.slab_pool().stats(dev0);
+        assert_eq!(stats.total_slabs, 6);
+        assert_eq!(stats.free_slabs, 6);
     }
 }

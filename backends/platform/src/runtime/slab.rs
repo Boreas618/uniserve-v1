@@ -165,6 +165,9 @@ pub trait SlabPool: Send + Sync {
 /// One exact-size recycling bucket on a single device.
 struct SizeBucket {
     total_slabs: usize,
+    /// Slabs currently being allocated outside the pool lock by an in-flight `preallocate_sized`,
+    /// counted against `target_slabs` so concurrent preallocations never double-allocate.
+    pending_prealloc: usize,
     free: Vec<Arc<dyn PhysicalSlab>>,
 }
 
@@ -172,6 +175,7 @@ impl SizeBucket {
     const fn new() -> Self {
         Self {
             total_slabs: 0,
+            pending_prealloc: 0,
             free: Vec::new(),
         }
     }
@@ -231,6 +235,9 @@ impl DevicePoolState {
 }
 
 struct SlabPoolState {
+    /// Incremented on every [`ManagedSlabPool::clear`] so leases minted before `clear` release
+    /// their slabs directly on drop rather than repopulating the cleared free list.
+    generation: u64,
     devices: BTreeMap<DeviceId, DevicePoolState>,
     epoch_bytes: BTreeMap<(EpochId, DeviceId), u64>,
 }
@@ -281,39 +288,68 @@ impl ManagedSlabPoolInner {
         Ok((entry.granularity, entry.default_slab_bytes))
     }
 
-    fn return_slabs(&self, epoch: EpochId, device: DeviceId, slabs: Vec<Arc<dyn PhysicalSlab>>) {
+    fn return_slabs(
+        &self,
+        epoch: EpochId,
+        device: DeviceId,
+        generation: u64,
+        slabs: Vec<Arc<dyn PhysicalSlab>>,
+    ) {
         if slabs.is_empty() {
             return;
         }
         let returned_bytes: u64 = slabs.iter().map(|slab| slab.bytes() as u64).sum();
-        let mut state = lock(&self.state);
-        if let Some(bytes) = state.epoch_bytes.get_mut(&(epoch, device)) {
-            *bytes = bytes.saturating_sub(returned_bytes);
-            if *bytes == 0 {
-                state.epoch_bytes.remove(&(epoch, device));
+        let mut stale_to_drop = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            if let Some(bytes) = state.epoch_bytes.get_mut(&(epoch, device)) {
+                *bytes = bytes.saturating_sub(returned_bytes);
+                if *bytes == 0 {
+                    state.epoch_bytes.remove(&(epoch, device));
+                }
+            }
+            let stale = generation != state.generation;
+            if let Some(pool) = state.devices.get_mut(&device) {
+                if stale {
+                    // Lease predates `clear()`: release the physical handles outside the lock and
+                    // account the releases so the cleared pool remains monotonically empty.
+                    for slab in slabs {
+                        let size = slab.bytes();
+                        if let Some(bucket) = pool.buckets.get_mut(&size) {
+                            bucket.total_slabs = bucket.total_slabs.saturating_sub(1);
+                        }
+                        pool.driver_releases += 1;
+                        stale_to_drop.push(slab);
+                    }
+                } else {
+                    for slab in slabs {
+                        let size = slab.bytes();
+                        // LIFO push keeps the most recently active physical slabs warm for the next
+                        // epoch.
+                        pool.buckets
+                            .entry(size)
+                            .or_insert_with(SizeBucket::new)
+                            .free
+                            .push(slab);
+                    }
+                }
+            } else {
+                stale_to_drop = slabs;
             }
         }
-        if let Some(pool) = state.devices.get_mut(&device) {
-            for slab in slabs {
-                let size = slab.bytes();
-                // LIFO push keeps the most recently active physical slabs warm for the next epoch.
-                pool.buckets
-                    .entry(size)
-                    .or_insert_with(SizeBucket::new)
-                    .free
-                    .push(slab);
-            }
-        }
+        drop(stale_to_drop);
     }
 }
 
 /// RAII lease of physical slabs assigned to one [`EpochId`] on one [`DeviceId`].
 ///
 /// Dropping this lease returns every held slab to the [`SlabPool`] free list with zero driver
-/// deallocation calls and deducts the leased bytes from the epoch's ledger.
+/// deallocation calls (or releases them directly if the pool was cleared in the meantime) and
+/// deducts the leased bytes from the epoch's ledger.
 pub struct SlabLease {
     epoch: EpochId,
     device: DeviceId,
+    generation: u64,
     slabs: Vec<Arc<dyn PhysicalSlab>>,
     pool: Weak<ManagedSlabPoolInner>,
 }
@@ -343,22 +379,6 @@ impl SlabLease {
         self.slabs.iter().map(|slab| slab.bytes() as u64).sum()
     }
 
-    /// Returns up to `return_count` trailing slabs to the pool's free list immediately (used when
-    /// an epoch shrinks its KV tail during a cross-layout switch), returning the freed byte count.
-    pub fn split_tail(&mut self, return_count: usize) -> u64 {
-        let count = return_count.min(self.slabs.len());
-        if count == 0 {
-            return 0;
-        }
-        let split_at = self.slabs.len() - count;
-        let tail = self.slabs.split_off(split_at);
-        let freed_bytes: u64 = tail.iter().map(|slab| slab.bytes() as u64).sum();
-        if let Some(pool) = self.pool.upgrade() {
-            pool.return_slabs(self.epoch, self.device, tail);
-        }
-        freed_bytes
-    }
-
     /// Explicitly returns every slab in this lease to the pool's free list.
     pub fn release(self) {
         drop(self);
@@ -372,7 +392,7 @@ impl Drop for SlabLease {
             return;
         }
         if let Some(pool) = self.pool.upgrade() {
-            pool.return_slabs(self.epoch, self.device, slabs);
+            pool.return_slabs(self.epoch, self.device, self.generation, slabs);
         }
     }
 }
@@ -404,6 +424,7 @@ impl ManagedSlabPool {
                 slab_bytes_override,
                 next_slab_id: AtomicU64::new(1),
                 state: Mutex::new(SlabPoolState {
+                    generation: 0,
                     devices: BTreeMap::new(),
                     epoch_bytes: BTreeMap::new(),
                 }),
@@ -436,18 +457,55 @@ impl ManagedSlabPool {
             return Ok(0);
         }
         let (granularity, default_slab_bytes) = self.validate_bucket_size(device, slab_bytes)?;
-        let existing = {
-            let state = lock(&self.inner.state);
-            state
+        // Reserve the deficit under `state` so concurrent `preallocate_sized` calls targeting the
+        // same `(device, slab_bytes)` never double-allocate while still performing driver calls
+        // outside the mutex.
+        let (to_create, generation) = {
+            let mut state = lock(&self.inner.state);
+            let generation = state.generation;
+            let pool = state
                 .devices
-                .get(&device)
-                .and_then(|pool| pool.buckets.get(&slab_bytes))
-                .map_or(0, |bucket| bucket.total_slabs)
+                .entry(device)
+                .or_insert_with(|| DevicePoolState::new(granularity, default_slab_bytes));
+            let bucket = pool
+                .buckets
+                .entry(slab_bytes)
+                .or_insert_with(SizeBucket::new);
+            let existing = bucket.total_slabs.saturating_add(bucket.pending_prealloc);
+            let deficit = target_slabs.saturating_sub(existing);
+            if deficit == 0 {
+                return Ok(0);
+            }
+            bucket.pending_prealloc += deficit;
+            (deficit, generation)
         };
-        let to_create = target_slabs.saturating_sub(existing);
-        if to_create == 0 {
-            return Ok(0);
+
+        // Ensures `pending_prealloc` is released on allocation error or panic.
+        struct PendingReservation<'a> {
+            inner: &'a ManagedSlabPoolInner,
+            device: DeviceId,
+            slab_bytes: usize,
+            reserved: usize,
         }
+        impl Drop for PendingReservation<'_> {
+            fn drop(&mut self) {
+                if self.reserved == 0 {
+                    return;
+                }
+                let mut state = lock(&self.inner.state);
+                if let Some(pool) = state.devices.get_mut(&self.device)
+                    && let Some(bucket) = pool.buckets.get_mut(&self.slab_bytes)
+                {
+                    bucket.pending_prealloc = bucket.pending_prealloc.saturating_sub(self.reserved);
+                }
+            }
+        }
+        let mut reservation = PendingReservation {
+            inner: &self.inner,
+            device,
+            slab_bytes,
+            reserved: to_create,
+        };
 
         // Allocate outside the pool lock so concurrent epochs on other devices never stall on
         // cold-start driver calls.
@@ -457,19 +515,35 @@ impl ManagedSlabPool {
         }
 
         let count = created.len();
-        let mut state = lock(&self.inner.state);
-        let pool = state
-            .devices
-            .entry(device)
-            .or_insert_with(|| DevicePoolState::new(granularity, default_slab_bytes));
-        pool.driver_allocs += count as u64;
-        let bucket = pool
-            .buckets
-            .entry(slab_bytes)
-            .or_insert_with(SizeBucket::new);
-        bucket.total_slabs += count;
-        bucket.free.extend(created);
-        Ok(count)
+        let mut stale_to_drop = Vec::new();
+        let installed = {
+            let mut state = lock(&self.inner.state);
+            let stale = state.generation != generation;
+            let pool = state
+                .devices
+                .entry(device)
+                .or_insert_with(|| DevicePoolState::new(granularity, default_slab_bytes));
+            pool.driver_allocs += count as u64;
+            let bucket = pool
+                .buckets
+                .entry(slab_bytes)
+                .or_insert_with(SizeBucket::new);
+            bucket.pending_prealloc = bucket.pending_prealloc.saturating_sub(reservation.reserved);
+            reservation.reserved = 0;
+            if stale {
+                // Pool was cleared while preallocating: drop the freshly allocated slabs outside
+                // the lock rather than repopulating the cleared pool.
+                pool.driver_releases += count as u64;
+                stale_to_drop = created;
+                0
+            } else {
+                bucket.total_slabs += count;
+                bucket.free.extend(created);
+                count
+            }
+        };
+        drop(stale_to_drop);
+        Ok(installed)
     }
 }
 
@@ -489,9 +563,11 @@ impl SlabPool for ManagedSlabPool {
 
     fn acquire_slabs(&self, epoch: EpochId, device: DeviceId, count: usize) -> Result<SlabLease> {
         if count == 0 {
+            let generation = lock(&self.inner.state).generation;
             return Ok(SlabLease {
                 epoch,
                 device,
+                generation,
                 slabs: Vec::new(),
                 pool: Arc::downgrade(&self.inner),
             });
@@ -508,9 +584,11 @@ impl SlabPool for ManagedSlabPool {
         count: usize,
     ) -> Result<SlabLease> {
         if count == 0 {
+            let generation = lock(&self.inner.state).generation;
             return Ok(SlabLease {
                 epoch,
                 device,
+                generation,
                 slabs: Vec::new(),
                 pool: Arc::downgrade(&self.inner),
             });
@@ -519,8 +597,9 @@ impl SlabPool for ManagedSlabPool {
 
         // Phase 1: satisfy as much as possible from the matching size bucket's free list with zero
         // driver calls.
-        let (mut taken, missing) = {
+        let (mut taken, missing, generation) = {
             let mut state = lock(&self.inner.state);
+            let generation = state.generation;
             let pool = state
                 .devices
                 .entry(device)
@@ -537,7 +616,7 @@ impl SlabPool for ManagedSlabPool {
             if reused_bytes > 0 {
                 *state.epoch_bytes.entry((epoch, device)).or_insert(0) += reused_bytes;
             }
-            (reused, count - reuse)
+            (reused, count - reuse, generation)
         };
 
         // Phase 2: allocate only the deficit outside the lock. If any allocation fails, return
@@ -546,6 +625,7 @@ impl SlabPool for ManagedSlabPool {
             let mut guard = SlabLease {
                 epoch,
                 device,
+                generation,
                 slabs: std::mem::take(&mut taken),
                 pool: Arc::downgrade(&self.inner),
             };
@@ -576,6 +656,7 @@ impl SlabPool for ManagedSlabPool {
         Ok(SlabLease {
             epoch,
             device,
+            generation,
             slabs: taken,
             pool: Arc::downgrade(&self.inner),
         })
@@ -608,6 +689,7 @@ impl SlabPool for ManagedSlabPool {
     fn clear(&self) {
         let dropped_slabs = {
             let mut state = lock(&self.inner.state);
+            state.generation = state.generation.wrapping_add(1);
             let mut slabs = Vec::new();
             for pool in state.devices.values_mut() {
                 for bucket in pool.buckets.values_mut() {

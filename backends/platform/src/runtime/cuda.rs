@@ -5,10 +5,8 @@
 //! for intra-process weight derivation, precopy, and switchover.
 
 use std::collections::BTreeMap;
-use std::ffi::c_void;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use super::slab::{ManagedSlabPool, PhysicalSlab, SlabAllocator, SlabId, SlabPool};
 use super::{
@@ -16,97 +14,14 @@ use super::{
     DeviceRuntime, MAX_BACKGROUND_CHUNK_BYTES, MAX_BACKGROUND_CHUNK_OPS, RuntimeConfig,
     chunk_background_ops, coalesce_copy_ops,
 };
-use crate::driver::{CuResult, Handle, driver};
+use crate::driver::driver;
 use crate::sys::cuda as sys;
 use crate::{DeviceId, PhysicalAllocation, Point, PrimaryContext, Result, Stream, lock, reclaim};
-
-/// `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED` (`cuda.h`): returned when two contexts already have
-/// peer access enabled; treated as success during idempotent runtime startup.
-const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: CuResult = 704;
 
 /// `CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE` (`cuda.h`): hints that batched background copies
 /// should route through asynchronous copy engines rather than competing with SMs running live
 /// decode compute.
 const CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE: u32 = 1;
-
-/// C ABI layout of `CUDA_MEMCPY3D_PEER` (`cuda.h`) for cross-context 2D/3D strided P2P copies via
-/// `cuMemcpy3DPeerAsync`.
-#[repr(C)]
-struct CudaMemcpy3dPeer {
-    src_x_in_bytes: usize,
-    src_y: usize,
-    src_z: usize,
-    src_lod: usize,
-    src_memory_type: sys::CUmemorytype,
-    src_host: *const c_void,
-    src_device: u64,
-    src_array: Handle,
-    src_context: Handle,
-    src_pitch: usize,
-    src_height: usize,
-    dst_x_in_bytes: usize,
-    dst_y: usize,
-    dst_z: usize,
-    dst_lod: usize,
-    dst_memory_type: sys::CUmemorytype,
-    dst_host: *mut c_void,
-    dst_device: u64,
-    dst_array: Handle,
-    dst_context: Handle,
-    dst_pitch: usize,
-    dst_height: usize,
-    width_in_bytes: usize,
-    height: usize,
-    depth: usize,
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<CudaMemcpy3dPeer>() == 200);
-    assert!(std::mem::align_of::<CudaMemcpy3dPeer>() == 8);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, src_memory_type) == 32);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, src_device) == 48);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, src_context) == 64);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, src_pitch) == 72);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, dst_memory_type) == 120);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, dst_device) == 136);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, dst_context) == 152);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, dst_pitch) == 160);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, width_in_bytes) == 176);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, height) == 184);
-    assert!(std::mem::offset_of!(CudaMemcpy3dPeer, depth) == 192);
-};
-
-/// Optional peer-access and peer-copy entry points resolved dynamically from `libcuda.so.1`.
-struct PeerCopyApi {
-    ctx_enable_peer_access: Option<unsafe extern "C" fn(Handle, u32) -> CuResult>,
-    memcpy_peer_async:
-        Option<unsafe extern "C" fn(u64, Handle, u64, Handle, usize, Handle) -> CuResult>,
-    memcpy_3d_peer_async: Option<unsafe extern "C" fn(*const CudaMemcpy3dPeer, Handle) -> CuResult>,
-}
-
-// SAFETY: driver function pointers are immutable symbols backed by the `'static` driver handle.
-unsafe impl Send for PeerCopyApi {}
-// SAFETY: driver symbols are thread-safe to read and invoke.
-unsafe impl Sync for PeerCopyApi {}
-
-impl PeerCopyApi {
-    fn get() -> Option<&'static Self> {
-        static API: OnceLock<Option<PeerCopyApi>> = OnceLock::new();
-        API.get_or_init(|| {
-            let drv = driver().ok()?;
-            // SAFETY: prototypes match `<cuda.h>` `cuCtxEnablePeerAccess`, `cuMemcpyPeerAsync`,
-            // and `cuMemcpy3DPeerAsync`.
-            unsafe {
-                Some(Self {
-                    ctx_enable_peer_access: drv.optional_symbol(b"cuCtxEnablePeerAccess\0"),
-                    memcpy_peer_async: drv.optional_symbol(b"cuMemcpyPeerAsync\0"),
-                    memcpy_3d_peer_async: drv.optional_symbol(b"cuMemcpy3DPeerAsync\0"),
-                })
-            }
-        })
-        .as_ref()
-    }
-}
 
 /// One CUDA VMM physical slab backed by a resident [`PhysicalAllocation`].
 struct CudaPhysicalSlab {
@@ -221,12 +136,53 @@ fn ptr_3d_operand(
     }
 }
 
+/// RAII guard that synchronizes every CUDA stream that already received asynchronous DMA in the
+/// current [`CudaCopyEngine::submit_ops`] call if a later device or chunk fails before a
+/// [`CopyTicket`] can be returned. Prevents GPU use-after-free when the caller tears down source
+/// or destination buffers on error.
+struct DrainOnError {
+    streams: Vec<Stream>,
+    armed: bool,
+}
+
+impl DrainOnError {
+    fn new() -> Self {
+        Self {
+            streams: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn track(&mut self, stream: &Stream) {
+        let handle = stream.raw();
+        if self.streams.iter().all(|s| s.raw() != handle) {
+            self.streams.push(stream.clone());
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.streams.clear();
+    }
+}
+
+impl Drop for DrainOnError {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for stream in &self.streams {
+            let _ = stream.synchronize();
+        }
+    }
+}
+
 /// Intra-process same-context CUDA copy engine reusing one least-priority background stream and
 /// one normal-priority critical copy stream per device, supporting native 1D & 2D strided
 /// same-device batched copies (`cuMemcpyBatchAsync_v2` / `cuMemcpy3DBatchAsync_v2`) and
 /// cross-device P2P copies (`cuMemcpyPeerAsync` / `cuMemcpy3DPeerAsync`).
 struct CudaCopyEngine {
-    contexts: Arc<BTreeMap<DeviceId, PrimaryContext>>,
+    contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>,
     streams: Mutex<BTreeMap<DeviceId, DeviceCopyStreams>>,
     batches_submitted: AtomicU64,
     ops_submitted: AtomicU64,
@@ -236,7 +192,7 @@ struct CudaCopyEngine {
 }
 
 impl CudaCopyEngine {
-    fn new(contexts: Arc<BTreeMap<DeviceId, PrimaryContext>>) -> Self {
+    fn new(contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>) -> Self {
         Self {
             contexts,
             streams: Mutex::new(BTreeMap::new()),
@@ -249,18 +205,20 @@ impl CudaCopyEngine {
     }
 
     fn stream_for(&self, device: DeviceId, priority: CopyPriority) -> Result<Stream> {
-        {
-            let streams = lock(&self.streams);
-            if let Some(pair) = streams.get(&device) {
-                return Ok(match priority {
-                    CopyPriority::Background => pair.background.clone(),
-                    CopyPriority::Critical => pair.critical.clone(),
-                });
-            }
+        let mut streams = lock(&self.streams);
+        if let Some(pair) = streams.get(&device) {
+            return Ok(match priority {
+                CopyPriority::Background => pair.background.clone(),
+                CopyPriority::Critical => pair.critical.clone(),
+            });
         }
+        // Hold `self.streams` across first-time stream creation for `device` so concurrent callers
+        // never create and discard duplicate CUDA streams, and ensure `device`'s context is
+        // recorded in `self.contexts` so `CudaRuntime::health()` monitors it even when opened with
+        // an initially empty device list.
+        let _ctx = self.context_for(device)?;
         let background = Stream::with_least_priority(device)?;
         let critical = Stream::with_serving_priority(device)?;
-        let mut streams = lock(&self.streams);
         let pair = streams.entry(device).or_insert(DeviceCopyStreams {
             background,
             critical,
@@ -272,10 +230,13 @@ impl CudaCopyEngine {
     }
 
     fn context_for(&self, device: DeviceId) -> Result<PrimaryContext> {
-        if let Some(ctx) = self.contexts.get(&device) {
+        let mut contexts = lock(&self.contexts);
+        if let Some(ctx) = contexts.get(&device) {
             return Ok(ctx.clone());
         }
-        PrimaryContext::retain(device)
+        let ctx = PrimaryContext::retain(device)?;
+        contexts.insert(device, ctx.clone());
+        Ok(ctx)
     }
 
     fn clear(&self) {
@@ -285,10 +246,18 @@ impl CudaCopyEngine {
     /// Submits one already-validated, coalesced chunk of [`CopyOp`]s fanned out by destination
     /// device stream and returns one blocking completion [`Point`] per touched destination stream.
     ///
+    /// Every stream that receives asynchronous DMA is registered with `drain` before submission so
+    /// any partial failure drains already-queued DMA after releasing any background driver gate.
+    ///
     /// # Safety
     ///
     /// Same device-address lifetime and non-overlap requirements as [`CopyEngine::submit_ops`].
-    unsafe fn submit_chunk(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<Vec<Point>> {
+    unsafe fn submit_chunk(
+        &self,
+        ops: &[CopyOp],
+        priority: CopyPriority,
+        drain: &mut DrainOnError,
+    ) -> Result<Vec<Point>> {
         let mut by_dst: BTreeMap<DeviceId, Vec<CopyOp>> = BTreeMap::new();
         for &op in ops {
             if op.total_bytes() == 0 {
@@ -301,19 +270,38 @@ impl CudaCopyEngine {
         }
 
         let drv = driver()?;
-        let peer_api = PeerCopyApi::get();
-        let peer_fn = peer_api.and_then(|api| api.memcpy_peer_async);
-        let peer_3d_fn = peer_api.and_then(|api| api.memcpy_3d_peer_async);
         let batch_flags = match priority {
             CopyPriority::Background => CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,
             CopyPriority::Critical => 0,
         };
+        let trace_issue = crate::trace::wants("issue");
         let mut points = Vec::with_capacity(by_dst.len());
 
         for (dst_device, device_ops) in by_dst {
             let stream = self.stream_for(dst_device, priority)?;
             let _scope = stream.enter()?;
             let dst_ctx = self.context_for(dst_device)?;
+
+            if trace_issue {
+                let mut issue_ops = Vec::with_capacity(device_ops.len() * 2);
+                for op in &device_ops {
+                    issue_ops.push(crate::trace::IssueOp {
+                        range: crate::trace::Range::Address(op.src_ptr),
+                        write: false,
+                        fill: false,
+                        moved: false,
+                        lease: 0,
+                    });
+                    issue_ops.push(crate::trace::IssueOp {
+                        range: crate::trace::Range::Address(op.dst_ptr),
+                        write: true,
+                        fill: true,
+                        moved: false,
+                        lease: 0,
+                    });
+                }
+                crate::trace::try_issue_batch(stream.raw(), &issue_ops)?;
+            }
 
             let mut same_linear: Vec<CopyOp> = Vec::new();
             let mut same_strided: Vec<CopyOp> = Vec::new();
@@ -327,6 +315,10 @@ impl CudaCopyEngine {
                     (false, false) => peer_strided.push(op),
                 }
             }
+
+            // Register `stream` before the first driver copy so any mid-batch or later-device
+            // error synchronizes every already-enqueued asynchronous transfer.
+            drain.track(&stream);
 
             // Same-device contiguous 1D copies: `cuMemcpyBatchAsync_v2` in bounded chunks.
             for chunk in same_linear.chunks(MAX_RAW_BATCH_OPS) {
@@ -394,109 +386,50 @@ impl CudaCopyEngine {
             // (VMM mappings may restrict per-device access rights to their owning context).
             for op in peer_linear {
                 let bytes = op.total_bytes();
-                if let Some(copy_peer) = peer_fn {
-                    let src_ctx = self.context_for(op.src_device)?;
-                    drv.check(
-                        // SAFETY: caller guarantees both peer ranges stay valid until `CopyTicket`
-                        // completes; both contexts are retained for the call.
-                        unsafe {
-                            copy_peer(
-                                op.dst_ptr,
-                                dst_ctx.raw(),
-                                op.src_ptr,
-                                src_ctx.raw(),
-                                bytes,
-                                stream.handle(),
-                            )
-                        },
-                        "cuMemcpyPeerAsync",
-                    )?;
-                } else {
-                    drv.check(
-                        // SAFETY: caller guarantees unified device ranges stay valid until
-                        // completion.
-                        unsafe { drv.memcpy_async(op.dst_ptr, op.src_ptr, bytes, stream.handle()) },
-                        "cuMemcpyAsync",
-                    )?;
-                }
+                let src_ctx = self.context_for(op.src_device)?;
+                drv.check(
+                    // SAFETY: caller guarantees both peer ranges stay valid until `CopyTicket`
+                    // completes; both contexts are retained for the call.
+                    unsafe {
+                        drv.memcpy_peer_async(
+                            op.dst_ptr,
+                            dst_ctx.raw(),
+                            op.src_ptr,
+                            src_ctx.raw(),
+                            bytes,
+                            stream.handle(),
+                        )
+                    },
+                    "cuMemcpyPeerAsync",
+                )?;
             }
 
             // Cross-device 2D strided copies: native `cuMemcpy3DPeerAsync` (single driver call per
             // 2D tensor/KV shard instead of unrolling thousands of row copies).
             for op in peer_strided {
-                if let Some(copy_3d_peer) = peer_3d_fn {
-                    let src_ctx = self.context_for(op.src_device)?;
-                    let params = CudaMemcpy3dPeer {
-                        src_x_in_bytes: 0,
-                        src_y: 0,
-                        src_z: 0,
-                        src_lod: 0,
-                        src_memory_type: sys::CU_MEMORYTYPE_DEVICE,
-                        src_host: ptr::null(),
-                        src_device: op.src_ptr,
-                        src_array: ptr::null_mut(),
-                        src_context: src_ctx.raw(),
-                        src_pitch: op.src_pitch,
-                        src_height: op.rows,
-                        dst_x_in_bytes: 0,
-                        dst_y: 0,
-                        dst_z: 0,
-                        dst_lod: 0,
-                        dst_memory_type: sys::CU_MEMORYTYPE_DEVICE,
-                        dst_host: ptr::null_mut(),
-                        dst_device: op.dst_ptr,
-                        dst_array: ptr::null_mut(),
-                        dst_context: dst_ctx.raw(),
-                        dst_pitch: op.dst_pitch,
-                        dst_height: op.rows,
-                        width_in_bytes: op.row_bytes,
-                        height: op.rows,
-                        depth: 1,
-                    };
-                    drv.check(
-                        // SAFETY: caller guarantees both strided peer ranges stay valid until
-                        // completion; both contexts are retained for the call.
-                        unsafe { copy_3d_peer(&params, stream.handle()) },
-                        "cuMemcpy3DPeerAsync",
-                    )?;
-                } else if let Some(copy_peer) = peer_fn {
-                    let src_ctx = self.context_for(op.src_device)?;
-                    for row in 0..op.rows {
-                        let s_ptr = op.src_ptr + (row as u64) * (op.src_pitch as u64);
-                        let d_ptr = op.dst_ptr + (row as u64) * (op.dst_pitch as u64);
-                        drv.check(
-                            // SAFETY: caller guarantees every row stays valid until completion.
-                            unsafe {
-                                copy_peer(
-                                    d_ptr,
-                                    dst_ctx.raw(),
-                                    s_ptr,
-                                    src_ctx.raw(),
-                                    op.row_bytes,
-                                    stream.handle(),
-                                )
-                            },
-                            "cuMemcpyPeerAsync",
-                        )?;
-                    }
-                } else {
-                    let params = sys::CUDA_MEMCPY2D {
-                        srcMemoryType: sys::CU_MEMORYTYPE_UNIFIED,
-                        srcDevice: op.src_ptr,
-                        srcPitch: op.src_pitch,
-                        dstMemoryType: sys::CU_MEMORYTYPE_UNIFIED,
-                        dstDevice: op.dst_ptr,
-                        dstPitch: op.dst_pitch,
-                        WidthInBytes: op.row_bytes,
-                        Height: op.rows,
-                        ..Default::default()
-                    };
-                    drv.check(
-                        // SAFETY: caller guarantees unified ranges stay valid until completion.
-                        unsafe { drv.memcpy_2d_async(&params, stream.handle()) },
-                        "cuMemcpy2DAsync_v2",
-                    )?;
-                }
+                let src_ctx = self.context_for(op.src_device)?;
+                let params = sys::CUDA_MEMCPY3D_PEER {
+                    srcMemoryType: sys::CU_MEMORYTYPE_DEVICE,
+                    srcDevice: op.src_ptr,
+                    srcContext: src_ctx.raw().cast(),
+                    srcPitch: op.src_pitch,
+                    srcHeight: op.rows,
+                    dstMemoryType: sys::CU_MEMORYTYPE_DEVICE,
+                    dstDevice: op.dst_ptr,
+                    dstContext: dst_ctx.raw().cast(),
+                    dstPitch: op.dst_pitch,
+                    dstHeight: op.rows,
+                    WidthInBytes: op.row_bytes,
+                    Height: op.rows,
+                    Depth: 1,
+                    ..Default::default()
+                };
+                drv.check(
+                    // SAFETY: caller guarantees both strided peer ranges stay valid until
+                    // completion; both contexts are retained for the call.
+                    unsafe { drv.memcpy_3d_peer_async(&params, stream.handle()) },
+                    "cuMemcpy3DPeerAsync",
+                )?;
             }
 
             points.push(Point::record_blocking(&stream)?);
@@ -528,6 +461,9 @@ impl CopyEngine for CudaCopyEngine {
         let mut total_strided = 0u64;
         let mut total_bytes = 0u64;
         let mut final_points = Vec::new();
+        // Declared outside any `driver_gate::enter_background` guard so an error drops the
+        // background gate first and then synchronizes every stream that received asynchronous DMA.
+        let mut drain = DrainOnError::new();
 
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let chunk_ops = chunk.len() as u64;
@@ -542,7 +478,7 @@ impl CopyEngine for CudaCopyEngine {
             let bg_guard = (priority == CopyPriority::Background)
                 .then(|| crate::driver_gate::enter_background("cuda_bg_copy"));
             // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
-            let points = unsafe { self.submit_chunk(&chunk, priority) }?;
+            let points = unsafe { self.submit_chunk(&chunk, priority, &mut drain) }?;
             drop(bg_guard);
 
             total_ops += chunk_ops;
@@ -550,13 +486,23 @@ impl CopyEngine for CudaCopyEngine {
             total_bytes = total_bytes.saturating_add(chunk_bytes);
 
             if idx < last_idx {
+                let mut wait_err = None;
                 for point in points {
-                    point.wait()?;
+                    if let Err(err) = point.wait()
+                        && wait_err.is_none()
+                    {
+                        wait_err = Some(err);
+                    }
+                }
+                if let Some(err) = wait_err {
+                    return Err(err);
                 }
             } else {
                 final_points = points;
             }
         }
+
+        drain.disarm();
 
         self.batches_submitted.fetch_add(1, Ordering::Relaxed);
         self.ops_submitted.fetch_add(total_ops, Ordering::Relaxed);
@@ -592,9 +538,6 @@ impl CopyEngine for CudaCopyEngine {
 /// Enables symmetric peer access (`cuCtxEnablePeerAccess`) once between every ordered pair of
 /// local devices that report `can_access_peer == true`.
 fn enable_local_peer_access(contexts: &BTreeMap<DeviceId, PrimaryContext>) -> Result<()> {
-    let Some(enable_peer) = PeerCopyApi::get().and_then(|api| api.ctx_enable_peer_access) else {
-        return Ok(());
-    };
     let drv = driver()?;
     let entries: Vec<(DeviceId, &PrimaryContext)> =
         contexts.iter().map(|(&dev, ctx)| (dev, ctx)).collect();
@@ -608,8 +551,8 @@ fn enable_local_peer_access(contexts: &BTreeMap<DeviceId, PrimaryContext>) -> Re
                 continue;
             }
             // SAFETY: `dst_ctx` is current on this thread and `src_ctx` is retained for the call.
-            let status = unsafe { enable_peer(src_ctx.raw(), 0) };
-            if status != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+            let status = unsafe { drv.ctx_enable_peer_access(src_ctx.raw(), 0) };
+            if status != sys::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED {
                 drv.check(status, "cuCtxEnablePeerAccess")?;
             }
         }
@@ -620,7 +563,7 @@ fn enable_local_peer_access(contexts: &BTreeMap<DeviceId, PrimaryContext>) -> Re
 /// Resident single-process CUDA backend implementing [`DeviceRuntime`].
 pub struct CudaRuntime {
     devices: Vec<DeviceId>,
-    contexts: Arc<BTreeMap<DeviceId, PrimaryContext>>,
+    contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>,
     slabs: ManagedSlabPool,
     copies: CudaCopyEngine,
     latched_fault: Mutex<Option<(DeviceId, String)>>,
@@ -643,7 +586,7 @@ impl CudaRuntime {
             devices.push(device);
         }
         enable_local_peer_access(&contexts)?;
-        let contexts = Arc::new(contexts);
+        let contexts = Arc::new(Mutex::new(contexts));
 
         let slabs = ManagedSlabPool::new(Arc::new(CudaSlabAllocator), config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
@@ -660,11 +603,6 @@ impl CudaRuntime {
             latched_fault: Mutex::new(None),
             shut_down: AtomicBool::new(false),
         })
-    }
-
-    /// Borrowed reference to a device's permanently retained [`PrimaryContext`].
-    pub fn primary_context(&self, device: DeviceId) -> Option<&PrimaryContext> {
-        self.contexts.get(&device)
     }
 }
 
@@ -688,7 +626,13 @@ impl DeviceRuntime for CudaRuntime {
                 message: "CUDA primary contexts have already been reset".to_owned(),
             };
         }
-        for (&device, context) in self.contexts.iter() {
+        // Snapshot both startup-retained and lazily touched contexts so `devices: []` openings
+        // still detect sticky device faults on any GPU used by the copy engine.
+        let contexts: Vec<(DeviceId, PrimaryContext)> = lock(&self.contexts)
+            .iter()
+            .map(|(&device, ctx)| (device, ctx.clone()))
+            .collect();
+        for (device, context) in contexts {
             match context.sticky_error() {
                 Ok(None) => {}
                 Ok(Some(error)) | Err(error) => {
