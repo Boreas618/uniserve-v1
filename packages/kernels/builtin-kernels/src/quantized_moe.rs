@@ -1048,7 +1048,7 @@ fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<(
         && x.strides().last() == Some(&1)
         && codes.strides() == [columns, 1]
         && scales.strides() == [columns / MX_BLOCK, 1]
-        && compute::properties()?.capability >= (10, 0)
+        && crate::triton::capability_at_least(10, 0)
     {
         let program = compute::module(
             MXFP8_ROWS_CUDA,
@@ -1194,7 +1194,7 @@ fn combine_normed(
         && products.strides() == [hidden, 1]
         && out.strides() == [hidden, 1]
         && norm.strides() == [hidden, 1]
-        && compute::properties()?.capability >= (9, 0)
+        && crate::triton::capability_at_least(9, 0)
     {
         let kernel = if hidden <= 2048 {
             "hlse_combine_normed_w8_bf16"

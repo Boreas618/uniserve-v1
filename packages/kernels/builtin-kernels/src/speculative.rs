@@ -764,7 +764,7 @@ impl Kernel<MarkovChain> for Chain {
 
         // The buffer is reserved whenever the device could run the fused chain, whatever the
         // call's rows, so every forward of the model reserves alike.
-        let fused = is_sm100()? && multicast_capable()? && CHAIN_RANKS.contains(&a.ranks);
+        let fused = is_sm100()? && multicast_capable() && CHAIN_RANKS.contains(&a.ranks);
         let buffer = match fused {
             true => MARKOV_CHAIN_BUFFER.reserve(axis)?,
             false => None,

@@ -270,7 +270,7 @@ impl Kernel<CausalConv1d> for BuiltinCausalConv1d {
         // A history that fits in registers takes the CUDA programs: a long prefill runs its
         // outputs token-parallel, the tile of each request's first token also advancing its
         // window; every other step runs one pass a request.
-        if history <= 16 && crate::triton::capability_at_least(9, 0)? {
+        if history <= 16 && crate::triton::capability_at_least(9, 0) {
             let constants = |kernel: &'static str| {
                 [
                     ("dtype", Value::Text(element)),
@@ -509,7 +509,7 @@ impl Kernel<GatedDeltaRule> for BuiltinGatedDeltaRule {
 
         if key_dim == 128
             && value_dim.is_multiple_of(32)
-            && crate::triton::capability_at_least(9, 0)?
+            && crate::triton::capability_at_least(9, 0)
         {
             // Size TILE_V in {32, 16, 8} so the grid `(value_dim / tile) * rows * value_heads`
             // covers SMs while keeping register usage <= 66 regs/thread (avoiding TILE_V=64's
@@ -981,7 +981,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             && key_dim == 128
             && value_dim == 128
             && conv_width == 4
-            && crate::triton::capability_at_least(9, 0)?
+            && crate::triton::capability_at_least(9, 0)
         {
             addressable(
                 NAME,
@@ -1197,7 +1197,7 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
             && !value_rows
             && key_dim == 128
             && value_dim == 128
-            && crate::triton::capability_at_least(9, 0)?
+            && crate::triton::capability_at_least(9, 0)
         {
             addressable(
                 NAME,

@@ -852,7 +852,7 @@ fn write_scaled_pair(
     if tokens == 0 {
         return Ok(());
     }
-    if !crate::triton::capability_at_least(9, 0)? {
+    if !crate::triton::capability_at_least(9, 0) {
         return Err(Error::new(format!(
             "{operator}: scaled E4M3 KV cache writes require compute capability >= 9.0"
         )));
@@ -1140,7 +1140,7 @@ fn stage(
         && span > 1
         && source.strides().last() == Some(&1)
         && target.strides().last() == Some(&1)
-        && crate::triton::capability_at_least(9, 0)?
+        && crate::triton::capability_at_least(9, 0)
     {
         let (kernel_name, grid) = if slots >= 128 && width >= 1024 {
             (
