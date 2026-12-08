@@ -12,10 +12,9 @@ use layers::ops::{
     AddNoise, AddNoiseArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, EulerStep, EulerStepArgs,
     GatedResidual, GatedResidualArgs, LayerNorm, LayerNormArgs, Linear, LinearArgs,
     ModulatedRmsNorm, ModulatedRmsNormArgs, ModulatedRmsNormResidual, ModulatedRmsNormResidualArgs,
-    QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, RopeFrequencies, RopeFrequenciesArgs,
-    RotaryFactors, RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs, ScaledResidualLayerNorm,
-    ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, Sinusoidal,
-    SinusoidalArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
+    RmsNormAs, RmsNormAsArgs, RotaryFactors, RotaryFactorsArgs, ScaleNoise, ScaleNoiseArgs,
+    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualRmsNorm,
+    ScaledResidualRmsNormArgs, Sinusoidal, SinusoidalArgs, ValueFirstSwiglu, ValueFirstSwigluArgs,
 };
 
 use crate::gemm::launch_gemm;
@@ -363,14 +362,6 @@ impl Kernel<ModulatedRmsNormResidual> for BuiltinModulatedRmsNormResidual {
         }
         *a.residual = residual;
         *a.normalized = normalized;
-        Ok(())
-    }
-}
-
-struct BuiltinRopeFrequencies;
-impl Kernel<RopeFrequencies> for BuiltinRopeFrequencies {
-    fn launch(&self, a: RopeFrequenciesArgs<'_>) -> Result<()> {
-        *a.out = crate::core::rope_inv_freq(a.dim, a.theta, a.axes.max(1))?;
         Ok(())
     }
 }
@@ -816,20 +807,6 @@ impl Kernel<ValueFirstSwiglu> for BuiltinValueFirstSwiglu {
     }
 }
 
-struct BuiltinQkRmsRope;
-impl Kernel<QkRmsRope> for BuiltinQkRmsRope {
-    fn launch(&self, a: QkRmsRopeArgs<'_>) -> Result<()> {
-        crate::core::launch_qk_norm_rope(
-            "qk_rms_rope",
-            (Some(a.query), a.key),
-            None,
-            (a.cos, a.sin),
-            a.eps,
-            (false, false, false),
-        )
-    }
-}
-
 struct BuiltinApplyRotaryEmb;
 impl Kernel<ApplyRotaryEmb> for BuiltinApplyRotaryEmb {
     fn launch(&self, a: ApplyRotaryEmbArgs<'_>) -> Result<()> {
@@ -913,7 +890,6 @@ pub(crate) fn register() {
     register::kernel::<ModulatedRmsNormResidual>("", BuiltinModulatedRmsNormResidual);
     register::kernel::<GatedResidual>("", BuiltinGatedResidual);
     attention::register();
-    register::kernel::<RopeFrequencies>("", BuiltinRopeFrequencies);
     register::kernel::<RotaryFactors>("", BuiltinRotaryFactors);
     register::kernel::<Sinusoidal>("", BuiltinSinusoidal);
     register::kernel::<EulerStep>("", BuiltinEulerStep);
@@ -923,7 +899,6 @@ pub(crate) fn register() {
     register::kernel::<ScaledResidualRmsNorm>("", BuiltinScaledResidualRmsNorm);
     register::kernel::<ScaledResidualLayerNorm>("", BuiltinScaledResidualLayerNorm);
     register::kernel::<ValueFirstSwiglu>("", BuiltinValueFirstSwiglu);
-    register::kernel::<QkRmsRope>("", BuiltinQkRmsRope);
     media::register();
     register::kernel::<LayerNorm>("", BuiltinLayerNorm);
     register::kernel::<ApplyRotaryEmb>("", BuiltinApplyRotaryEmb);

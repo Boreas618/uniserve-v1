@@ -351,10 +351,12 @@ operator! {
 }
 
 operator! {
-    /// Inverse frequencies of a rotary embedding over `dim` channels of base `theta`, FP32 `[dim / 2]`.
+    /// Inverse frequencies of a rotary embedding over `dim` channels of base `theta`, repeated
+    /// over `axes` axes (`axes.max(1)`), FP32 `[axes * (dim / axes / 2)]`.
     InvFreq, InvFreqArgs = "inv_freq" {
         theta: float,
         dim: integer,
+        axes: integer,
         out: output,
     }
 }
@@ -371,16 +373,19 @@ operator! {
 
 operator! {
     /// Each head of `query` and `key`, `[tokens, heads, head_dim]`, RMS-normalized over the whole
-    /// head with one `[head_dim]` weight per side, then rotated in place by the token's rotary
-    /// factors: the leading `2 · cos.width()` channels of every head turn.
+    /// head (optionally scaled by one `[head_dim]` weight per side when `key_weight` is bound, or
+    /// unweighted when both `query_weight` and `key_weight` are unbound), then rotated in place by
+    /// the token's rotary factors: the leading `2 · cos.width()` channels of every head turn.
     QkNormRope, QkNormRopeArgs = "qk_norm_rope" {
         /// `[tokens, q_heads, head_dim]` queries to normalize and rotate in place; `None` normalizes
         /// and rotates `key` alone.
         query: opt_write,
         key: write,
-        /// `[head_dim]` query RMSNorm weight; unbound when `query` is `None`.
+        /// `[head_dim]` query RMSNorm weight; unbound when `query` is `None` or unweighted.
         query_weight: read,
-        key_weight: req,
+        /// `[head_dim]` key RMSNorm weight; unbound together with `query_weight` for unweighted
+        /// RMS normalization + RoPE.
+        key_weight: read,
         /// `[tokens, pairs]` cosine factors, one per turned channel pair; unbound for a layer with
         /// no position encoding (NoPE), whose heads are normalized and not rotated. Bound exactly
         /// when `sin` is.

@@ -81,52 +81,14 @@ operator! {
 }
 
 operator! {
-    /// Inverse frequencies repeated once per axis, `[dim / 2]` FP32.
-    RopeFrequencies, RopeFrequenciesArgs = "rope_frequencies" {
-        theta: float,
-        dim: integer,
-        axes: integer,
-        out: output,
-    }
-}
-
-/// Rotation factor tables of `positions`, `[axes, tokens]` coordinates.
-pub struct RotaryFactors;
-
-pub struct RotaryFactorsArgs<'a> {
-    pub positions: &'a Tensor,
-    pub inv_freq: &'a Tensor,
-    pub sections: &'a str,
-    pub interleaved: usize,
-    pub cos: &'a mut Tensor,
-    pub sin: &'a mut Tensor,
-}
-
-impl Op for RotaryFactors {
-    const NAME: &'static str = "rotary_factors";
-    type Args<'a> = RotaryFactorsArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut RotaryFactorsArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.positions),
-            Arg::Read(arguments.inv_freq),
-            Arg::Text(arguments.sections),
-            Arg::from(arguments.interleaved),
-            Arg::Output(arguments.cos),
-            Arg::Output(arguments.sin),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<RotaryFactorsArgs<'a>> {
-        let [positions, inv_freq, sections, interleaved, cos, sin] = listed(Self::NAME, arguments)?;
-        Ok(RotaryFactorsArgs {
-            positions: positions.read()?,
-            inv_freq: inv_freq.read()?,
-            sections: sections.text()?,
-            interleaved: interleaved.integer()?,
-            cos: cos.output()?,
-            sin: sin.output()?,
-        })
+    /// Rotation factor tables of `positions`, `[axes, tokens]` coordinates.
+    RotaryFactors, RotaryFactorsArgs = "rotary_factors" {
+        positions: req,
+        inv_freq: req,
+        sections: text,
+        interleaved: integer,
+        cos: output,
+        sin: output,
     }
 }
 
@@ -297,17 +259,6 @@ operator! {
 }
 
 operator! {
-    /// RMS normalization and RoPE on query and key heads in place.
-    QkRmsRope, QkRmsRopeArgs = "qk_rms_rope" {
-        query: write,
-        key: write,
-        cos: read,
-        sin: read,
-        eps: float,
-    }
-}
-
-operator! {
     /// Cell coordinates of a `[frames, height, width]` grid, `[3, cells]` FP32 on the host: row
     /// `a` holds axis `a`'s coordinate of every cell in raster order, each the cell's centre
     /// normalized to `[-1, 1)` along its axis (`2 · (i + 0.5) / n − 1`) and multiplied by `scale`.
@@ -358,37 +309,13 @@ operator! {
     }
 }
 
-/// Joins a grid of overlapping raster tiles.
-pub struct StitchTiles;
-
-pub struct StitchTilesArgs<'a> {
-    pub rasters: &'a Tensor,
-    pub rows: &'a str,
-    pub columns: &'a str,
-    pub out: &'a mut Tensor,
-}
-
-impl Op for StitchTiles {
-    const NAME: &'static str = "stitch_tiles";
-    type Args<'a> = StitchTilesArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut StitchTilesArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.rasters),
-            Arg::Text(arguments.rows),
-            Arg::Text(arguments.columns),
-            Arg::Output(arguments.out),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<StitchTilesArgs<'a>> {
-        let [rasters, rows, columns, out] = listed(Self::NAME, arguments)?;
-        Ok(StitchTilesArgs {
-            rasters: rasters.read()?,
-            rows: rows.text()?,
-            columns: columns.text()?,
-            out: out.output()?,
-        })
+operator! {
+    /// Joins a grid of overlapping raster tiles.
+    StitchTiles, StitchTilesArgs = "stitch_tiles" {
+        rasters: req,
+        rows: text,
+        columns: text,
+        out: output,
     }
 }
 

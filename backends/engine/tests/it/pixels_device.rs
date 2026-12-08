@@ -1,9 +1,9 @@
 //! The preparation of a decoded image for Qwen3-VL's tower on a device: the built-in kernels
 //! `resize_bicubic` and `patchify` (`packages/kernels/builtin-kernels/src/pixels.rs`), composed as
-//! the tower's `encode` composes them (`packages/models/qwen3-vl`: the frame `[height, width, 3]`
+//! the tower's `encode` composes them (`packages/layers/src/vision`: the frame `[height, width, 3]`
 //! viewed channels first, resized to its grid's pixels, normalized and patched into BF16 rows),
 //! against the `pixel_values` transformers' Qwen2-VL image processor computes of the same frames
-//! (`packages/models/qwen3-vl/tests/fixtures/pixels`, written by its `generate.py`).
+//! (`packages/layers/tests/fixtures/pixels`, written by its `generate.py`).
 //!
 //! The kernels compute where a served model's `encode` computes them, in an instance of the
 //! model's modules ([`instance`]) apart from the one the forward enters for the base's calls
@@ -76,8 +76,7 @@ fn instance() -> Arc<dyn ops::Packages> {
 
 /// The directory of the fixtures.
 fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/models/qwen3-vl/tests/fixtures/pixels")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/layers/tests/fixtures/pixels")
 }
 
 /// One fixture image and what the reference made of it.

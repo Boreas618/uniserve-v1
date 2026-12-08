@@ -26,7 +26,7 @@
 //! | `splice` | a decoded clip's runs on the timeline, its head faded against its predecessor |
 //!
 //! The base lends every call the request's contexts whole: its latents' pages, which each
-//! function views at the request's extents ([`steps::latent_view`]), and the rows of its prompt's
+//! function views at the request's extents (`steps::latent_view`), and the rows of its prompt's
 //! features and conditioning. What one call writes and a later one reads beyond them, a clip's
 //! latent block and raster, the tail a splice fades its successor against, and the video and
 //! soundtrack the base muxes, are the request's buffers ([`Model::workspace`]): `text` and
@@ -56,7 +56,7 @@ mod text;
 mod vae;
 
 use layers::prelude::*;
-use qwen3_vl::VisionConfig;
+use layers::vision::VisionConfig;
 
 use crate::audio::{AudioDecoder, AudioVaeConfig};
 use crate::audio_encoder::AudioEncoder;
@@ -149,9 +149,9 @@ const AUDIO_DECODER: &str = "audio_decoder";
 
 /// The conditioner's image processor, which prepares the frames of a condition the prompt
 /// presents: the checkpoint's processor files ([`request::PROCESSOR_FILES`]).
-fn image_rules(checkpoint: &Checkpoint) -> Result<qwen3_vl::ImageRules> {
+fn image_rules(checkpoint: &Checkpoint) -> Result<layers::vision::ImageRules> {
     let [preprocessor, video_preprocessor] = request::processor_texts(checkpoint)?;
-    qwen3_vl::ImageRules::parse(&preprocessor, &video_preprocessor).map_err(Error::new)
+    layers::vision::ImageRules::parse(&preprocessor, &video_preprocessor).map_err(Error::new)
 }
 
 /// The checkpoint components of the video and audio VAEs.
