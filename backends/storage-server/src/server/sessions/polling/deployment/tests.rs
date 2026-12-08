@@ -405,3 +405,142 @@ fn a_log_closes_only_after_a_snapshot() {
     // A closed log records no more: the next boundary needs a snapshot of its own.
     assert!(hosted.close_log(DEPLOYMENT).is_err());
 }
+
+/// Generates `count` distinct deterministic keys for batch maintenance tests.
+fn keys(count: usize, seed: u8) -> Vec<Key> {
+    (0..count)
+        .map(|i| {
+            let mut bytes = [0_u8; 32];
+            bytes[0] = seed;
+            bytes[1..9].copy_from_slice(&(i as u64).to_le_bytes());
+            Key(bytes)
+        })
+        .collect()
+}
+
+/// A large maintenance request (`Request::Evict` exceeding `MAINTENANCE_BUDGET_PER_TURN`) spans
+/// multiple turns, keeps the polling loop busy (`busy == true`, `arm_queues() == false`,
+/// `is_quiet() == false`), and lets interleaved online requests (`Attach`, `Detach`) complete in
+/// O(1) on earlier turns before the maintenance sweep finishes.
+#[test]
+fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
+    let mut engine = open(&mut hosted);
+
+    // Submit a batch Evict requiring 3 budgeted maintenance slices, followed by an online Attach.
+    engine.submit(
+        1,
+        Request::Evict {
+            keys: keys(MAINTENANCE_BUDGET_PER_TURN * 2 + 17, 1),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+
+    // Turn 1: online Attach finishes immediately; Evict advances one slice and yields.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy, "pending maintenance must keep polling thread awake");
+    assert!(hosted.pool.has_pending_maintenance());
+    assert!(!hosted.arm_queues());
+    assert!(!hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+    assert_eq!(
+        engine.completion(),
+        (RequestId(2), Completion::Attached { slot: 1 })
+    );
+    let mut probe = Vec::new();
+    assert!(
+        !engine.pair.next_completion(&mut probe).unwrap(),
+        "Evict must not finish in a single bounded slice"
+    );
+
+    // Turn 2: a newly arriving online Detach still interleaves ahead of Evict's final slice.
+    engine.submit(
+        3,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    assert_eq!(engine.completion(), (RequestId(3), Completion::Done));
+
+    // Turn 3: final 17 keys complete Evict, quiesce maintenance, and emit Completion::Evicted.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(!busy);
+    assert!(!hosted.pool.has_pending_maintenance());
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+    assert_eq!(
+        engine.completion(),
+        (RequestId(1), Completion::Evicted { keys: Vec::new() })
+    );
+}
+
+/// Taking a switchover snapshot drains any mid-flight bounded maintenance first so `snapshot()`
+/// succeeds cleanly, and while the switchover log records (`watching() == true`), subsequent
+/// maintenance executes synchronously so `log::replay` reaches the exact predecessor image.
+#[test]
+fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
+    let mut engine = open(&mut hosted);
+
+    engine.submit(
+        1,
+        Request::Evict {
+            keys: keys(MAINTENANCE_BUDGET_PER_TURN + 32, 2),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+
+    // Snapshot drains the remaining slice before serializing and starting the switchover log.
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    assert!(!hosted.pool.has_pending_maintenance());
+    let (busy, _) = hosted.turn(DEPLOYMENT, 15);
+    assert!(!busy);
+    assert_eq!(
+        engine.completion(),
+        (RequestId(1), Completion::Evicted { keys: Vec::new() })
+    );
+
+    // While the switchover log is recording, a large Evict executes synchronously so replay
+    // reproduces the exact same state and completion order.
+    engine.submit(
+        2,
+        Request::Evict {
+            keys: keys(MAINTENANCE_BUDGET_PER_TURN + 48, 3),
+        },
+    );
+    engine.submit(
+        3,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 25);
+    assert!(!hosted.pool.has_pending_maintenance());
+    assert_eq!(
+        engine.completion(),
+        (RequestId(2), Completion::Evicted { keys: Vec::new() })
+    );
+    assert_eq!(
+        engine.completion(),
+        (RequestId(3), Completion::Attached { slot: 1 })
+    );
+
+    let rest = hosted.close_log(DEPLOYMENT).unwrap();
+    let (mut pool, mut held) = log::restore(&snapshot, LIMITS).unwrap();
+    log::replay(&mut pool, &mut held, &rest).unwrap();
+    assert!(
+        image(&pool) == image(&hosted.pool),
+        "replayed pool after maintenance differs from predecessor"
+    );
+}
