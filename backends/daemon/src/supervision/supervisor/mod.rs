@@ -1303,7 +1303,12 @@ impl Supervisor {
         while !self.hosts.is_empty() && Instant::now() < deadline {
             let _ = self.exits();
             if !self.hosts.is_empty() {
-                std::thread::sleep(ENDING_POLL);
+                let wait = ENDING_POLL.min(deadline.saturating_duration_since(Instant::now()));
+                let mut fds = self.poll_fds();
+                if fds.is_empty() {
+                    break;
+                }
+                let _ = ::service::wait_ready(&mut fds, Some(wait));
             }
         }
         if !self.hosts.is_empty() {

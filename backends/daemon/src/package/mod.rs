@@ -578,15 +578,22 @@ fn build_id(image: &[u8]) -> Option<&[u8]> {
     })
 }
 
-/// The digest of this process's own executable, read once.
+/// The digest of this process's own executable, cached once read successfully.
+///
+/// Transient failures reading `/proc/self/exe` are logged and return an empty string without
+/// poisoning the cache, so subsequent calls can retry.
 pub fn own_image() -> &'static str {
     static OWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    OWN.get_or_init(|| {
-        image_digest(Path::new("/proc/self/exe")).unwrap_or_else(|error| {
+    if let Some(digest) = OWN.get() {
+        return digest.as_str();
+    }
+    match image_digest(Path::new("/proc/self/exe")) {
+        Ok(digest) => OWN.get_or_init(|| digest).as_str(),
+        Err(error) => {
             tracing::warn!("reading this process's executable failed: {error:#}");
-            String::new()
-        })
-    })
+            ""
+        }
+    }
 }
 
 /// The version of `hlse` a revision records: the release and the digest of the executable.
