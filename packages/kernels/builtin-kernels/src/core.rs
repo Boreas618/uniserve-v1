@@ -1818,8 +1818,8 @@ impl Kernel<SiluAndMul> for BuiltinSiluAndMul {
 }
 
 /// Computes inverse RoPE frequencies `1 / theta^(2*i / axis_dim)` repeated over `axes`
-/// (`[axes * (dim / axes / 2)]` FP32 on device). Shared by `InvFreq` and `RopeFrequencies`.
-pub(crate) fn rope_inv_freq(dim: usize, theta: f32, axes: usize) -> Result<Tensor> {
+/// (`[axes * (dim / axes / 2)]` FP32 on device).
+fn rope_inv_freq(dim: usize, theta: f32, axes: usize) -> Result<Tensor> {
     let axes = axes.max(1);
     let axis_dim = dim / axes;
     let pairs_per_axis = axis_dim / 2;
@@ -1841,7 +1841,7 @@ pub(crate) fn rope_inv_freq(dim: usize, theta: f32, axes: usize) -> Result<Tenso
 struct BuiltinInvFreq;
 impl Kernel<InvFreq> for BuiltinInvFreq {
     fn launch(&self, a: InvFreqArgs<'_>) -> Result<()> {
-        *a.out = rope_inv_freq(a.dim, a.theta, 1)?;
+        *a.out = rope_inv_freq(a.dim, a.theta, a.axes.max(1))?;
         Ok(())
     }
 }
@@ -1920,11 +1920,10 @@ impl Kernel<Rotary> for BuiltinRotary {
     }
 }
 
-/// Shared in-place per-head Q/K RMS normalization and RoPE launcher (`qk_norm_rope.py`).
+/// In-place per-head Q/K RMS normalization and RoPE launcher (`qk_norm_rope.py`).
 ///
-/// Serves both weighted [`BuiltinQkNormRope`] (`weights = Some((q_weight, k_weight))`) and
-/// unweighted [`crate::functional::BuiltinQkRmsRope`] (`weights = None`), avoiding duplicate
-/// Triton kernels and out-of-place copies.
+/// Serves both weighted (`weights = Some((q_weight, k_weight))`) and unweighted
+/// (`weights = None`) invocations of [`BuiltinQkNormRope`] as well as fused attention kernels.
 pub(crate) fn launch_qk_norm_rope(
     operator: &str,
     (query, key): (Option<&mut Tensor>, &mut Tensor),
@@ -2129,13 +2128,23 @@ pub(crate) fn launch_qk_norm_rope(
 struct BuiltinQkNormRope;
 impl Kernel<QkNormRope> for BuiltinQkNormRope {
     fn launch(&self, a: QkNormRopeArgs<'_>) -> Result<()> {
+        let weights = if a.key_weight.is_bound() {
+            Some((a.query_weight, a.key_weight))
+        } else if a.query_weight.is_bound() {
+            return Err(Error::new(
+                "qk_norm_rope: query_weight cannot be bound without key_weight",
+            ));
+        } else {
+            None
+        };
+        let pdl = weights.is_some();
         launch_qk_norm_rope(
             "qk_norm_rope",
             (a.query, a.key),
-            Some((a.query_weight, a.key_weight)),
+            weights,
             (a.cos, a.sin),
             a.eps,
-            (a.centred, a.interleaved, true),
+            (a.centred, a.interleaved, pdl),
         )
     }
 }
