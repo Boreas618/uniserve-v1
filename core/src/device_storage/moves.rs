@@ -562,7 +562,6 @@ proof fn lemma_do_move_step(
         post == (DeviceStorageSpec { storages: post.storages, ..pre }),
         post.storages == pre.storages.union_prefer_right(target_storages(
             pre, d, plan_targets(plan, numbered(next0, plan.len() as int), next0))),
-        post.storages.dom().finite(),
         forall|g: LocationId| #[trigger] post.storage_bytes(d, g)
             == pre.storage_bytes(d, g) + added_at(plan, plan.len() as int, g),
         forall|dd: DeploymentId, g: LocationId| dd != d ==>
@@ -596,7 +595,6 @@ proof fn lemma_do_move_step(
         },
     )));
     assert(targets.dom() =~= made.to_set());
-    assert(targets.dom().finite());
     assert forall|g: LocationId| spec_fits_at(post, d, g) by {
         lemma_usage_storages(pre, post, d, g);
         assert(admitted(pre, d, g, added_at(plan, n, g)));
@@ -654,7 +652,7 @@ impl DeviceStorage {
         }
         let (loc, origin) = match host {
             Some(h) => {
-                if rec.location == h || !set_u32_contains(&self.gpu_locations, rec.location) {
+                if rec.location == h || !vec_set_contains(&self.gpu_locations, rec.location) {
                     return None;
                 }
                 (h, Some(rec.location))
@@ -720,7 +718,8 @@ impl DeviceStorage {
     }
 
     /// The copies a move of `epoch` of `d` makes: one per storage of a read-only tensor the
-    /// epoch retains that the move moves (`move_source`), found through the `retained` index.
+    /// epoch retains that the move moves (`move_source`), found via O(1) lookup in the
+    /// `(deployment, epoch)` bucket of `self.retained`.
     pub(crate) fn plan_move(&self, d: DeploymentId, epoch: EpochId, host: Option<LocationId>) -> (plan: Vec<Planned>)
         requires
             self.wf_struct(),
@@ -729,24 +728,34 @@ impl DeviceStorage {
     {
         let mut plan: Vec<Planned> = Vec::new();
         let mut seen: DenseMap<StorageId, ()> = DenseMap::new();
-        let mut i: usize = 0;
         proof {
-            self.retained.lemma_wf_facts();
+            assert(self.retained.map_view().dom() =~= self.retained.dom_spec());
         }
-        while i < self.retained.len()
+        let ep_map = match self.retained.get(&(d, epoch)) {
+            Some(m) => m,
+            None => return plan,
+        };
+        proof {
+            ep_map.lemma_wf_facts();
+        }
+        let mut i: usize = 0;
+        while i < ep_map.len()
             invariant
                 self.wf_struct(),
-                0 <= i <= self.retained.keys_spec().len(),
+                self.retained.dom_spec().contains((d, epoch)),
+                *ep_map == self.retained.map_view()[(d, epoch)],
+                index_wf(*ep_map),
+                0 <= i <= ep_map.keys_spec().len(),
                 seen.wf(),
                 forall|j: int| 0 <= j < plan@.len() ==> planned_ok(self.spec_view(), d, #[trigger] plan@[j]),
-            decreases self.retained.keys_spec().len() - i,
+            decreases ep_map.keys_spec().len() - i,
         {
-            let key = *self.retained.key_at(i);
-            if key.0.0 == d && key.0.2 == epoch && key.1 == 0 {
+            let sa = *ep_map.key_at(i);
+            if sa.1 == 0 {
                 proof {
-                    self.retained.lemma_map_view_at(i as int);
+                    ep_map.lemma_map_view_at(i as int);
                 }
-                let inner = self.retained.val_at(i);
+                let inner = ep_map.val_at(i);
                 let mut j: usize = 0;
                 while j < inner.len()
                     invariant
@@ -1336,7 +1345,7 @@ impl DeviceStorage {
                 }),
             decreases other.retainers@.len() - r,
         {
-            set_ret_insert(&mut t.retainers, other.retainers[r]);
+            vec_set_insert(&mut t.retainers, other.retainers[r]);
             proof {
                 assert(other.retainers@.subrange(0, r + 1) =~= other.retainers@.subrange(0, r as int).push(other.retainers@[r as int]));
                 assert(t.spec_view().retainers =~= t0.retainers.union(other.retainers@.subrange(0, r + 1).to_set()));

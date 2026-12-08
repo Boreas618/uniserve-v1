@@ -15,11 +15,10 @@
 //!   and update deadline expiry (`Expire` / `ExpireOne`), every pending request reaches either
 //!   [`ReclaimOutput::PendingGranted`] or [`ReclaimOutput::PendingRefused`].
 
-use std::collections::VecDeque;
-
 use vstd::prelude::*;
 
 use super::types::{DeploymentId, EpochId, ItemId, LocationId, ProcId};
+use crate::collections::{FifoQueue, copy_vec};
 use crate::machine::Machine;
 
 verus! {
@@ -254,7 +253,7 @@ pub struct ReclaimQueue {
     overruns: Vec<OverrunEntry>,
     reclaimable_epochs: Vec<(DeploymentId, EpochId)>,
     demands: Vec<ReclaimDemand>,
-    outputs: VecDeque<ReclaimOutput>,
+    outputs: FifoQueue<ReclaimOutput>,
 }
 
 // ---------------------------------------------------------------------------
@@ -286,9 +285,10 @@ pub open spec fn targets_unique(targets: Seq<(DeploymentId, EpochId)>) -> bool {
 
 /// Same-deployment epoch monotonicity for one reclaim target:
 /// - Pending admissions (`allow_self == false`) may only target strictly older epochs of the same
-///   deployment (`tgt.0 == d ==> tgt.1 < e`), never self or a starting successor.
+///   deployment when `e > 0` (`tgt.0 == d ==> tgt.1 < e`), and when `e == 0` may never target
+///   `(d, 0)` (self-targeting is unconditionally forbidden even at epoch 0).
 /// - Physical driver overruns (`allow_self == true`) may target self or older epochs of the same
-///   deployment (`tgt.0 == d ==> tgt.1 <= e`), never a starting successor.
+///   deployment (`e > 0 && tgt.0 == d ==> tgt.1 <= e`), never a starting successor.
 /// - Targets in other deployments (`tgt.0 != d`) are unrestricted.
 pub open spec fn target_monotone(
     self_dep: Option<DeploymentId>,
@@ -298,11 +298,15 @@ pub open spec fn target_monotone(
 ) -> bool {
     match (self_dep, self_ep) {
         (Some(d), Some(e)) => {
-            if e > 0 && tgt.0 == d {
-                if allow_self {
-                    tgt.1 <= e
+            if tgt.0 == d {
+                if e > 0 {
+                    if allow_self {
+                        tgt.1 <= e
+                    } else {
+                        tgt.1 < e
+                    }
                 } else {
-                    tgt.1 < e
+                    allow_self || tgt.1 > 0
                 }
             } else {
                 true
@@ -359,6 +363,301 @@ pub open spec fn demand_covers(
         && demands[di].deployment == d
         && demands[di].epoch == e
         && demands[di].bytes >= bytes
+}
+
+spec fn demands_unique(demands: Seq<ReclaimDemand>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < j < demands.len() ==>
+            (demands[i].gpu, demands[i].deployment, demands[i].epoch)
+                != (demands[j].gpu, demands[j].deployment, demands[j].epoch)
+}
+
+spec fn demand_backed_exact(
+    pending: Seq<PendingEntry>,
+    overruns: Seq<OverrunEntry>,
+    gpu: LocationId,
+    d: DeploymentId,
+    e: EpochId,
+    bytes: u64,
+) -> bool {
+    ||| (exists|pi: int|
+        0 <= pi < pending.len()
+        && pending[pi].gpu == gpu
+        && pending[pi].bytes == bytes
+        && targets_has(pending[pi].targets@, d, e))
+    ||| (exists|oi: int|
+        0 <= oi < overruns.len()
+        && overruns[oi].gpu == gpu
+        && overruns[oi].bytes == bytes
+        && targets_has(overruns[oi].targets@, d, e))
+}
+
+spec fn demand_exhausted_preserved(
+    prev_d: Seq<ReclaimDemand>,
+    post_d: Seq<ReclaimDemand>,
+) -> bool {
+    forall|i: int| 0 <= i < post_d.len() ==> {
+        let dem = #[trigger] post_d[i];
+        dem.exhausted <==> (exists|oi: int|
+            0 <= oi < prev_d.len()
+            && (#[trigger] prev_d[oi]).gpu == dem.gpu
+            && prev_d[oi].deployment == dem.deployment
+            && prev_d[oi].epoch == dem.epoch
+            && prev_d[oi].exhausted
+            && dem.bytes <= prev_d[oi].bytes)
+    }
+}
+
+spec fn target_already_exhausted(
+    demands: Seq<ReclaimDemand>,
+    gpu: LocationId,
+    d: DeploymentId,
+    e: EpochId,
+    bytes: u64,
+) -> bool {
+    exists|di: int|
+        0 <= di < demands.len()
+        && (#[trigger] demands[di]).gpu == gpu
+        && demands[di].deployment == d
+        && demands[di].epoch == e
+        && demands[di].exhausted
+        && bytes <= demands[di].bytes
+}
+
+spec fn all_targets_already_exhausted_spec(
+    demands: Seq<ReclaimDemand>,
+    gpu: LocationId,
+    bytes: u64,
+    targets: Seq<(DeploymentId, EpochId)>,
+) -> bool {
+    forall|ti: int| 0 <= ti < targets.len() ==> {
+        let tgt = #[trigger] targets[ti];
+        target_already_exhausted(demands, gpu, tgt.0, tgt.1, bytes)
+    }
+}
+
+spec fn pending_targeted(demands: Seq<ReclaimDemand>, pe: PendingEntry) -> bool {
+    match (pe.deployment, pe.epoch) {
+        (Some(d), Some(e)) => demands_has(demands, pe.gpu, d, e),
+        _ => false,
+    }
+}
+
+spec fn pending_has(pending: Seq<PendingEntry>, id: PendingId) -> bool {
+    exists|i: int| 0 <= i < pending.len() && pending[i].id == id
+}
+
+spec fn reclaimable_has(
+    reclaimable: Seq<(DeploymentId, EpochId)>,
+    d: DeploymentId,
+    e: EpochId,
+) -> bool {
+    exists|i: int| 0 <= i < reclaimable.len() && reclaimable[i] == (d, e)
+}
+
+spec fn overruns_has(
+    overruns: Seq<OverrunEntry>,
+    owner: WindowOwner,
+    gpu: LocationId,
+    item: ItemId,
+) -> bool {
+    exists|i: int|
+        0 <= i < overruns.len()
+        && overruns[i].owner == owner
+        && overruns[i].gpu == gpu
+        && overruns[i].item == item
+}
+
+spec fn overruns_target(
+    overruns: Seq<OverrunEntry>,
+    gpu: LocationId,
+    d: DeploymentId,
+    e: EpochId,
+) -> bool {
+    exists|i: int|
+        0 <= i < overruns.len()
+        && overruns[i].gpu == gpu
+        && targets_has(overruns[i].targets@, d, e)
+}
+
+spec fn outputs_grew(pre: Seq<ReclaimOutput>, post: Seq<ReclaimOutput>) -> bool {
+    pre.len() <= post.len() && post.take(pre.len() as int) =~= pre
+}
+
+spec fn emitted_outputs(
+    pre: Seq<ReclaimOutput>,
+    post: Seq<ReclaimOutput>,
+) -> Seq<ReclaimOutput> {
+    post.subrange(pre.len() as int, post.len() as int)
+}
+
+proof fn lemma_outputs_grew_push(
+    pre: Seq<ReclaimOutput>,
+    mid: Seq<ReclaimOutput>,
+    out: ReclaimOutput,
+)
+    requires
+        outputs_grew(pre, mid),
+    ensures
+        outputs_grew(pre, mid.push(out)),
+        emitted_outputs(pre, mid.push(out)) =~= emitted_outputs(pre, mid).push(out),
+{
+    let post = mid.push(out);
+    assert(post.take(pre.len() as int) =~= pre);
+    assert(emitted_outputs(pre, post) =~= emitted_outputs(pre, mid).push(out));
+}
+
+proof fn lemma_outputs_grew_trans(
+    a: Seq<ReclaimOutput>,
+    b: Seq<ReclaimOutput>,
+    c: Seq<ReclaimOutput>,
+)
+    requires
+        outputs_grew(a, b),
+        outputs_grew(b, c),
+    ensures
+        outputs_grew(a, c),
+        emitted_outputs(a, c) =~= emitted_outputs(a, b) + emitted_outputs(b, c),
+        forall|x: ReclaimOutput| emitted_outputs(a, b).contains(x) ==> emitted_outputs(a, c).contains(x),
+        forall|x: ReclaimOutput| emitted_outputs(b, c).contains(x) ==> emitted_outputs(a, c).contains(x),
+{
+    assert(c.take(a.len() as int) =~= a);
+    let eab = emitted_outputs(a, b);
+    let ebc = emitted_outputs(b, c);
+    let eac = emitted_outputs(a, c);
+    assert(eac =~= eab + ebc);
+    assert forall|x: ReclaimOutput| eab.contains(x) implies eac.contains(x) by {
+        let i = choose|i: int| 0 <= i < eab.len() && eab[i] == x;
+        assert(eac[i] == x);
+    };
+    assert forall|x: ReclaimOutput| ebc.contains(x) implies eac.contains(x) by {
+        let i = choose|i: int| 0 <= i < ebc.len() && ebc[i] == x;
+        assert(eac[eab.len() + i] == x);
+    };
+}
+
+proof fn lemma_lifted_demands_trans(
+    pre_d: Seq<ReclaimDemand>,
+    mid_d: Seq<ReclaimDemand>,
+    post_d: Seq<ReclaimDemand>,
+    em1: Seq<ReclaimOutput>,
+    em2: Seq<ReclaimOutput>,
+    em_all: Seq<ReclaimOutput>,
+)
+    requires
+        lifted_demands_emitted(pre_d, mid_d, em1),
+        lifted_demands_emitted(mid_d, post_d, em2),
+        forall|x: ReclaimOutput| em1.contains(x) ==> em_all.contains(x),
+        forall|x: ReclaimOutput| em2.contains(x) ==> em_all.contains(x),
+    ensures
+        lifted_demands_emitted(pre_d, post_d, em_all),
+{
+    assert forall|i: int|
+        0 <= i < pre_d.len()
+        && !demands_has(post_d, pre_d[i].gpu, pre_d[i].deployment, pre_d[i].epoch)
+    implies em_all.contains(ReclaimOutput::LiftReclaim {
+        gpu: pre_d[i].gpu,
+        deployment: pre_d[i].deployment,
+        epoch: pre_d[i].epoch,
+    }) by {
+        let g = pre_d[i].gpu;
+        let d = pre_d[i].deployment;
+        let e = pre_d[i].epoch;
+        if !demands_has(mid_d, g, d, e) {
+            assert(em1.contains(ReclaimOutput::LiftReclaim { gpu: g, deployment: d, epoch: e }));
+        } else {
+            let j = choose|j: int|
+                0 <= j < mid_d.len()
+                && mid_d[j].gpu == g
+                && mid_d[j].deployment == d
+                && mid_d[j].epoch == e;
+            assert(!demands_has(post_d, mid_d[j].gpu, mid_d[j].deployment, mid_d[j].epoch));
+            assert(em2.contains(ReclaimOutput::LiftReclaim { gpu: g, deployment: d, epoch: e }));
+        }
+    };
+}
+
+spec fn lifted_demands_emitted(
+    prev_d: Seq<ReclaimDemand>,
+    post_d: Seq<ReclaimDemand>,
+    emitted: Seq<ReclaimOutput>,
+) -> bool {
+    forall|i: int|
+        0 <= i < prev_d.len()
+        && !demands_has(post_d, prev_d[i].gpu, prev_d[i].deployment, prev_d[i].epoch) ==>
+            emitted.contains(ReclaimOutput::LiftReclaim {
+                gpu: prev_d[i].gpu,
+                deployment: prev_d[i].deployment,
+                epoch: prev_d[i].epoch,
+            })
+}
+
+spec fn demand_changed(prev_d: Seq<ReclaimDemand>, dem: ReclaimDemand) -> bool {
+    !demands_has(prev_d, dem.gpu, dem.deployment, dem.epoch)
+        || exists|oi: int|
+            0 <= oi < prev_d.len()
+            && (#[trigger] prev_d[oi]).gpu == dem.gpu
+            && prev_d[oi].deployment == dem.deployment
+            && prev_d[oi].epoch == dem.epoch
+            && prev_d[oi].bytes != dem.bytes
+}
+
+spec fn changed_demands_notified(
+    live: Seq<(ProcId, DeploymentId, EpochId)>,
+    prev_d: Seq<ReclaimDemand>,
+    post_d: Seq<ReclaimDemand>,
+    emitted: Seq<ReclaimOutput>,
+) -> bool {
+    forall|di: int, li: int|
+        0 <= di < post_d.len()
+        && 0 <= li < live.len()
+        && !post_d[di].exhausted
+        && demand_changed(prev_d, post_d[di])
+        && live[li].1 == post_d[di].deployment
+        && live[li].2 == post_d[di].epoch ==>
+            emitted.contains(ReclaimOutput::SendReclaim {
+                proc_id: live[li].0,
+                gpu: post_d[di].gpu,
+                deployment: post_d[di].deployment,
+                epoch: post_d[di].epoch,
+                bytes: post_d[di].bytes,
+            })
+}
+
+spec fn output_refuses_id(out: ReclaimOutput, id: PendingId) -> bool {
+    match out {
+        ReclaimOutput::PendingRefused { id: rid, .. } => rid == id,
+        _ => false,
+    }
+}
+
+spec fn pending_is_head(pending: Seq<PendingEntry>, idx: int) -> bool {
+    0 <= idx < pending.len()
+        && forall|k: int| 0 <= k < idx ==> pending[k].gpu != pending[idx].gpu
+}
+
+spec fn owner_purged(
+    pre: ReclaimQueue,
+    post: ReclaimQueue,
+    owner: WindowOwner,
+    emitted: Seq<ReclaimOutput>,
+) -> bool {
+    &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+    &&& (forall|w: int| 0 <= w < post.windows@.len() ==> post.windows@[w].1 != owner)
+    &&& (forall|q: int, u: int|
+        0 <= q < post.window_waiters@.len() && 0 <= u < post.window_waiters@[q].1@.len()
+            ==> post.window_waiters@[q].1@[u].0 != owner)
+    &&& (forall|p: int| 0 <= p < post.pending@.len() ==> post.pending@[p].requester != owner)
+    &&& (forall|o: int| 0 <= o < post.overruns@.len() ==> post.overruns@[o].owner != owner)
+    &&& (forall|p: int|
+        0 <= p < pre.pending@.len() && pre.pending@[p].requester == owner ==>
+            emitted.contains(ReclaimOutput::PendingRefused {
+                id: pre.pending@[p].id,
+                requester: owner,
+                gpu: pre.pending@[p].gpu,
+                reason: ReclaimRefusal::RequesterGone,
+            }))
+    &&& lifted_demands_emitted(pre.demands@, post.demands@, emitted)
 }
 
 proof fn lemma_demand_covers_monotone(
@@ -703,6 +1002,7 @@ impl ReclaimQueue {
         &&& spec_wf_reclaimable(self.reclaimable_epochs@)
         &&& spec_wf_demands(self.pending@, self.overruns@, self.demands@)
         &&& spec_wf_no_self_demand(self.pending@, self.demands@)
+        &&& self.outputs.wf()
     }
 
     /// Creates an empty [`ReclaimQueue`].
@@ -718,7 +1018,7 @@ impl ReclaimQueue {
             overruns: Vec::new(),
             reclaimable_epochs: Vec::new(),
             demands: Vec::new(),
-            outputs: VecDeque::new(),
+            outputs: FifoQueue::new(),
         }
     }
 
@@ -814,16 +1114,58 @@ impl ReclaimQueue {
         None
     }
 
-    fn has_pending_on(&self, gpu: LocationId) -> bool {
+    fn has_pending_on(&self, gpu: LocationId) -> (res: bool)
+        ensures
+            res <==> exists|i: int| 0 <= i < self.pending@.len() && self.pending@[i].gpu == gpu,
+    {
         let mut i: usize = 0;
         while i < self.pending.len()
-            invariant 0 <= i <= self.pending@.len(),
+            invariant
+                0 <= i <= self.pending@.len(),
+                forall|j: int| 0 <= j < i ==> self.pending@[j].gpu != gpu,
             decreases self.pending@.len() - i,
         {
             if self.pending[i].gpu == gpu {
                 return true;
             }
             i += 1;
+        }
+        false
+    }
+
+    fn overrun_targets(&self, gpu: LocationId, d: DeploymentId, e: EpochId) -> (res: bool)
+        ensures
+            res == overruns_target(self.overruns@, gpu, d, e),
+    {
+        let mut oi: usize = 0;
+        while oi < self.overruns.len()
+            invariant
+                0 <= oi <= self.overruns@.len(),
+                forall|k: int|
+                    0 <= k < oi ==> !(self.overruns@[k].gpu == gpu && targets_has(self.overruns@[k].targets@, d, e)),
+            decreases self.overruns@.len() - oi,
+        {
+            if self.overruns[oi].gpu == gpu {
+                let mut ti: usize = 0;
+                while ti < self.overruns[oi].targets.len()
+                    invariant
+                        0 <= oi < self.overruns@.len(),
+                        self.overruns@[oi as int].gpu == gpu,
+                        0 <= ti <= self.overruns@[oi as int].targets@.len(),
+                        forall|k: int| 0 <= k < ti ==> self.overruns@[oi as int].targets@[k] != (d, e),
+                    decreases self.overruns@[oi as int].targets@.len() - ti,
+                {
+                    let pair = self.overruns[oi].targets[ti];
+                    if pair.0 == d && pair.1 == e {
+                        proof {
+                            assert(targets_has(self.overruns@[oi as int].targets@, d, e));
+                        }
+                        return true;
+                    }
+                    ti += 1;
+                }
+            }
+            oi += 1;
         }
         false
     }
@@ -854,6 +1196,10 @@ impl ReclaimQueue {
             final(self).overruns@ == old(self).overruns@,
             final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
             final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            forall|k: int|
+                0 <= k < emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).len() ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view())[k] is RetryPending,
     {
         let mut i: usize = 0;
         while i < gpus.len()
@@ -867,11 +1213,20 @@ impl ReclaimQueue {
                 self.overruns@ == old(self).overruns@,
                 self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
                 self.demands@ == old(self).demands@,
+                outputs_grew(old(self).outputs.view(), self.outputs.view()),
+                forall|k: int|
+                    0 <= k < emitted_outputs(old(self).outputs.view(), self.outputs.view()).len() ==>
+                        emitted_outputs(old(self).outputs.view(), self.outputs.view())[k] is RetryPending,
             decreases gpus@.len() - i,
         {
             let gpu = gpus[i];
             if self.has_pending_on(gpu) {
-                self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
+                let ghost mid = self.outputs.view();
+                let out = ReclaimOutput::RetryPending { gpu };
+                self.outputs.push_back(out);
+                proof {
+                    lemma_outputs_grew_push(old(self).outputs.view(), mid, out);
+                }
             }
             i += 1;
         }
@@ -1090,6 +1445,23 @@ impl ReclaimQueue {
             final(self).overruns@ == old(self).overruns@,
             final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
             final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            forall|k: int|
+                0 <= k < emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).len() ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view())[k] is SendReclaim,
+            forall|li: int|
+                0 <= li < final(self).live_procs@.len()
+                && final(self).live_procs@[li].1 == d
+                && final(self).live_procs@[li].2 == e ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).contains(
+                        ReclaimOutput::SendReclaim {
+                            proc_id: final(self).live_procs@[li].0,
+                            gpu,
+                            deployment: d,
+                            epoch: e,
+                            bytes,
+                        },
+                    ),
     {
         let mut i: usize = 0;
         while i < self.live_procs.len()
@@ -1103,30 +1475,238 @@ impl ReclaimQueue {
                 self.overruns@ == old(self).overruns@,
                 self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
                 self.demands@ == old(self).demands@,
+                outputs_grew(old(self).outputs.view(), self.outputs.view()),
+                forall|k: int|
+                    0 <= k < emitted_outputs(old(self).outputs.view(), self.outputs.view()).len() ==>
+                        emitted_outputs(old(self).outputs.view(), self.outputs.view())[k] is SendReclaim,
+                forall|li: int|
+                    0 <= li < i
+                    && self.live_procs@[li].1 == d
+                    && self.live_procs@[li].2 == e ==>
+                        emitted_outputs(old(self).outputs.view(), self.outputs.view()).contains(
+                            ReclaimOutput::SendReclaim {
+                                proc_id: self.live_procs@[li].0,
+                                gpu,
+                                deployment: d,
+                                epoch: e,
+                                bytes,
+                            },
+                        ),
             decreases self.live_procs@.len() - i,
         {
             let (p, pd, pe) = self.live_procs[i];
             if pd == d && pe == e {
-                self.outputs.push_back(ReclaimOutput::SendReclaim {
+                let ghost mid = self.outputs.view();
+                let out = ReclaimOutput::SendReclaim {
                     proc_id: p,
                     gpu,
                     deployment: d,
                     epoch: e,
                     bytes,
-                });
+                };
+                self.outputs.push_back(out);
+                proof {
+                    lemma_outputs_grew_push(old(self).outputs.view(), mid, out);
+                    let em = emitted_outputs(old(self).outputs.view(), self.outputs.view());
+                    assert(em[em.len() - 1] == out);
+                    assert forall|li: int|
+                        0 <= li < i + 1
+                        && self.live_procs@[li].1 == d
+                        && self.live_procs@[li].2 == e
+                    implies em.contains(ReclaimOutput::SendReclaim {
+                        proc_id: self.live_procs@[li].0,
+                        gpu,
+                        deployment: d,
+                        epoch: e,
+                        bytes,
+                    }) by {
+                        if li < i {
+                            let prev_em = emitted_outputs(old(self).outputs.view(), mid);
+                            let idx = choose|idx: int|
+                                0 <= idx < prev_em.len()
+                                && prev_em[idx] == ReclaimOutput::SendReclaim {
+                                    proc_id: self.live_procs@[li].0,
+                                    gpu,
+                                    deployment: d,
+                                    epoch: e,
+                                    bytes,
+                                };
+                            assert(em[idx] == prev_em[idx]);
+                        }
+                    };
+                }
             }
             i += 1;
         }
     }
 
-    /// Recomputes `self.demands` strictly from `self.pending`, preserving `exhausted` on surviving
-    /// demands whose byte requirement did not grow, and emitting `LiftReclaim` for every removed
-    /// demand.
-    /// Inserts or raises one `(gpu, td, te) -> bytes` demand in `next`, preserving `exhausted` from
-    /// `prev_demands` when the demand did not grow.
+    /// Notifies live processes for every non-exhausted standing demand in `self.demands` that was
+    /// newly created or whose required `bytes` changed relative to `prev_demands`.
+    fn emit_changed_demands(&mut self, prev_demands: &Vec<ReclaimDemand>)
+        requires
+            old(self).wf(),
+            demands_unique(prev_demands@),
+        ensures
+            final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).pending@ == old(self).pending@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            forall|k: int|
+                0 <= k < emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).len() ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view())[k] is SendReclaim,
+            changed_demands_notified(
+                final(self).live_procs@,
+                prev_demands@,
+                final(self).demands@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
+    {
+        let mut di: usize = 0;
+        while di < self.demands.len()
+            invariant
+                0 <= di <= self.demands@.len(),
+                self.wf(),
+                demands_unique(prev_demands@),
+                self.live_procs@ == old(self).live_procs@,
+                self.windows@ == old(self).windows@,
+                self.window_waiters@ == old(self).window_waiters@,
+                self.pending@ == old(self).pending@,
+                self.overruns@ == old(self).overruns@,
+                self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
+                self.demands@ == old(self).demands@,
+                outputs_grew(old(self).outputs.view(), self.outputs.view()),
+                forall|k: int|
+                    0 <= k < emitted_outputs(old(self).outputs.view(), self.outputs.view()).len() ==>
+                        emitted_outputs(old(self).outputs.view(), self.outputs.view())[k] is SendReclaim,
+                forall|dj: int, li: int|
+                    0 <= dj < di
+                    && 0 <= li < self.live_procs@.len()
+                    && !self.demands@[dj].exhausted
+                    && demand_changed(prev_demands@, self.demands@[dj])
+                    && self.live_procs@[li].1 == self.demands@[dj].deployment
+                    && self.live_procs@[li].2 == self.demands@[dj].epoch ==>
+                        emitted_outputs(old(self).outputs.view(), self.outputs.view()).contains(
+                            ReclaimOutput::SendReclaim {
+                                proc_id: self.live_procs@[li].0,
+                                gpu: self.demands@[dj].gpu,
+                                deployment: self.demands@[dj].deployment,
+                                epoch: self.demands@[dj].epoch,
+                                bytes: self.demands@[dj].bytes,
+                            },
+                        ),
+            decreases self.demands@.len() - di,
+        {
+            let dem = self.demands[di];
+            if !dem.exhausted {
+                let mut changed = true;
+                let mut oi: usize = 0;
+                while oi < prev_demands.len() && changed
+                    invariant
+                        0 <= oi <= prev_demands@.len(),
+                        demands_unique(prev_demands@),
+                        changed ==> forall|k: int|
+                            0 <= k < oi ==> !(prev_demands@[k].gpu == dem.gpu
+                                && prev_demands@[k].deployment == dem.deployment
+                                && prev_demands@[k].epoch == dem.epoch
+                                && prev_demands@[k].bytes == dem.bytes),
+                        !changed ==> exists|k: int|
+                            0 <= k < prev_demands@.len()
+                            && prev_demands@[k].gpu == dem.gpu
+                            && prev_demands@[k].deployment == dem.deployment
+                            && prev_demands@[k].epoch == dem.epoch
+                            && prev_demands@[k].bytes == dem.bytes,
+                    decreases prev_demands@.len() - oi,
+                {
+                    let old_d = prev_demands[oi];
+                    if old_d.gpu == dem.gpu
+                        && old_d.deployment == dem.deployment
+                        && old_d.epoch == dem.epoch
+                        && old_d.bytes == dem.bytes
+                    {
+                        changed = false;
+                    }
+                    oi += 1;
+                }
+                if changed {
+                    let ghost mid = self.outputs.view();
+                    self.emit_reclaim_to_epoch(dem.gpu, dem.deployment, dem.epoch, dem.bytes);
+                    proof {
+                        lemma_outputs_grew_trans(old(self).outputs.view(), mid, self.outputs.view());
+                        let em = emitted_outputs(old(self).outputs.view(), self.outputs.view());
+                        let prev_em = emitted_outputs(old(self).outputs.view(), mid);
+                        let step_em = emitted_outputs(mid, self.outputs.view());
+                        assert forall|dj: int, li: int|
+                            0 <= dj < di + 1
+                            && 0 <= li < self.live_procs@.len()
+                            && !self.demands@[dj].exhausted
+                            && demand_changed(prev_demands@, self.demands@[dj])
+                            && self.live_procs@[li].1 == self.demands@[dj].deployment
+                            && self.live_procs@[li].2 == self.demands@[dj].epoch
+                        implies em.contains(ReclaimOutput::SendReclaim {
+                            proc_id: self.live_procs@[li].0,
+                            gpu: self.demands@[dj].gpu,
+                            deployment: self.demands@[dj].deployment,
+                            epoch: self.demands@[dj].epoch,
+                            bytes: self.demands@[dj].bytes,
+                        }) by {
+                            let target = ReclaimOutput::SendReclaim {
+                                proc_id: self.live_procs@[li].0,
+                                gpu: self.demands@[dj].gpu,
+                                deployment: self.demands@[dj].deployment,
+                                epoch: self.demands@[dj].epoch,
+                                bytes: self.demands@[dj].bytes,
+                            };
+                            if dj < di {
+                                let idx = choose|idx: int| 0 <= idx < prev_em.len() && prev_em[idx] == target;
+                                assert(em[idx] == target);
+                            } else {
+                                let idx = choose|idx: int| 0 <= idx < step_em.len() && step_em[idx] == target;
+                                assert(em[prev_em.len() + idx] == target);
+                            }
+                        };
+                    }
+                } else {
+                    proof {
+                        let k = choose|k: int|
+                            0 <= k < prev_demands@.len()
+                            && prev_demands@[k].gpu == dem.gpu
+                            && prev_demands@[k].deployment == dem.deployment
+                            && prev_demands@[k].epoch == dem.epoch
+                            && prev_demands@[k].bytes == dem.bytes;
+                        assert(demands_has(prev_demands@, dem.gpu, dem.deployment, dem.epoch));
+                        assert(!demand_changed(prev_demands@, dem)) by {
+                            if exists|oj: int|
+                                0 <= oj < prev_demands@.len()
+                                && (#[trigger] prev_demands@[oj]).gpu == dem.gpu
+                                && prev_demands@[oj].deployment == dem.deployment
+                                && prev_demands@[oj].epoch == dem.epoch
+                                && prev_demands@[oj].bytes != dem.bytes
+                            {
+                                let oj = choose|oj: int|
+                                    0 <= oj < prev_demands@.len()
+                                    && prev_demands@[oj].gpu == dem.gpu
+                                    && prev_demands@[oj].deployment == dem.deployment
+                                    && prev_demands@[oj].epoch == dem.epoch
+                                    && prev_demands@[oj].bytes != dem.bytes;
+                                assert(oj == k);
+                            }
+                        };
+                    }
+                }
+            }
+            di += 1;
+        }
+    }
+
+    /// Inserts or raises one `(gpu, td, te) -> bytes` demand in `next` (with `exhausted: false`;
+    /// exhaustion preservation runs once exact maxima are known in `rebuild_demands`).
     fn upsert_demand(
         next: &mut Vec<ReclaimDemand>,
-        prev_demands: &Vec<ReclaimDemand>,
         gpu: LocationId,
         td: DeploymentId,
         te: EpochId,
@@ -1134,31 +1714,31 @@ impl ReclaimQueue {
     )
         requires
             bytes > 0,
-            forall|a: int, b: int|
-                0 <= a < b < old(next)@.len() ==>
-                    (old(next)@[a].gpu, old(next)@[a].deployment, old(next)@[a].epoch)
-                        != (old(next)@[b].gpu, old(next)@[b].deployment, old(next)@[b].epoch),
-            forall|a: int| 0 <= a < old(next)@.len() ==> (#[trigger] old(next)@[a]).bytes > 0,
+            demands_unique(old(next)@),
+            forall|a: int| 0 <= a < old(next)@.len() ==> (#[trigger] old(next)@[a]).bytes > 0 && !old(next)@[a].exhausted,
         ensures
-            forall|a: int, b: int|
-                0 <= a < b < final(next)@.len() ==>
-                    (final(next)@[a].gpu, final(next)@[a].deployment, final(next)@[a].epoch)
-                        != (final(next)@[b].gpu, final(next)@[b].deployment, final(next)@[b].epoch),
-            forall|a: int| 0 <= a < final(next)@.len() ==> (#[trigger] final(next)@[a]).bytes > 0,
-            // Every prior demand stays at the same index with same key and `>=` bytes.
+            demands_unique(final(next)@),
+            forall|a: int| 0 <= a < final(next)@.len() ==> (#[trigger] final(next)@[a]).bytes > 0 && !final(next)@[a].exhausted,
+            // Every prior demand stays at the same index with same key and either unchanged or raised to `bytes`.
             final(next)@.len() >= old(next)@.len(),
             forall|a: int| 0 <= a < old(next)@.len() ==> {
                 &&& final(next)@[a].gpu == old(next)@[a].gpu
                 &&& final(next)@[a].deployment == old(next)@[a].deployment
                 &&& final(next)@[a].epoch == old(next)@[a].epoch
                 &&& final(next)@[a].bytes >= old(next)@[a].bytes
+                &&& (final(next)@[a].bytes == old(next)@[a].bytes
+                    || (final(next)@[a].gpu == gpu
+                        && final(next)@[a].deployment == td
+                        && final(next)@[a].epoch == te
+                        && final(next)@[a].bytes == bytes))
             },
-            // Any newly pushed demand is `(gpu, td, te, bytes)`.
+            // Any newly pushed demand is `(gpu, td, te, bytes, false)`.
             forall|a: int| old(next)@.len() <= a < final(next)@.len() ==> {
                 &&& final(next)@[a].gpu == gpu
                 &&& final(next)@[a].deployment == td
                 &&& final(next)@[a].epoch == te
                 &&& final(next)@[a].bytes == bytes
+                &&& !final(next)@[a].exhausted
             },
             // `(gpu, td, te)` is now present with `>= bytes`.
             demand_covers(final(next)@, gpu, td, te, bytes),
@@ -1189,7 +1769,7 @@ impl ReclaimQueue {
             Some(idx) => {
                 if bytes > next[idx].bytes {
                     let old_dem = next[idx];
-                    next.set(idx, ReclaimDemand { bytes, ..old_dem });
+                    next.set(idx, ReclaimDemand { bytes, exhausted: false, ..old_dem });
                 }
                 proof {
                     assert(next@[idx as int].gpu == gpu);
@@ -1199,27 +1779,12 @@ impl ReclaimQueue {
                 }
             }
             None => {
-                let mut was_exhausted = false;
-                let mut oi: usize = 0;
-                while oi < prev_demands.len()
-                    invariant 0 <= oi <= prev_demands@.len(),
-                    decreases prev_demands@.len() - oi,
-                {
-                    let old_d = prev_demands[oi];
-                    if old_d.gpu == gpu && old_d.deployment == td && old_d.epoch == te {
-                        if old_d.exhausted && bytes <= old_d.bytes {
-                            was_exhausted = true;
-                        }
-                        break;
-                    }
-                    oi += 1;
-                }
                 next.push(ReclaimDemand {
                     gpu,
                     deployment: td,
                     epoch: te,
                     bytes,
-                    exhausted: was_exhausted,
+                    exhausted: false,
                 });
                 proof {
                     let last = (next@.len() - 1) as int;
@@ -1235,34 +1800,33 @@ impl ReclaimQueue {
     /// Merges every target of one pending or overrun entry into `next`.
     fn add_targets_demands(
         next: &mut Vec<ReclaimDemand>,
-        prev_demands: &Vec<ReclaimDemand>,
         gpu: LocationId,
         bytes: u64,
         targets: &Vec<(DeploymentId, EpochId)>,
     )
         requires
             bytes > 0,
-            forall|a: int, b: int|
-                0 <= a < b < old(next)@.len() ==>
-                    (old(next)@[a].gpu, old(next)@[a].deployment, old(next)@[a].epoch)
-                        != (old(next)@[b].gpu, old(next)@[b].deployment, old(next)@[b].epoch),
-            forall|a: int| 0 <= a < old(next)@.len() ==> (#[trigger] old(next)@[a]).bytes > 0,
+            demands_unique(old(next)@),
+            forall|a: int| 0 <= a < old(next)@.len() ==> (#[trigger] old(next)@[a]).bytes > 0 && !old(next)@[a].exhausted,
         ensures
-            forall|a: int, b: int|
-                0 <= a < b < final(next)@.len() ==>
-                    (final(next)@[a].gpu, final(next)@[a].deployment, final(next)@[a].epoch)
-                        != (final(next)@[b].gpu, final(next)@[b].deployment, final(next)@[b].epoch),
-            forall|a: int| 0 <= a < final(next)@.len() ==> (#[trigger] final(next)@[a]).bytes > 0,
+            demands_unique(final(next)@),
+            forall|a: int| 0 <= a < final(next)@.len() ==> (#[trigger] final(next)@[a]).bytes > 0 && !final(next)@[a].exhausted,
             final(next)@.len() >= old(next)@.len(),
             forall|a: int| 0 <= a < old(next)@.len() ==> {
                 &&& final(next)@[a].gpu == old(next)@[a].gpu
                 &&& final(next)@[a].deployment == old(next)@[a].deployment
                 &&& final(next)@[a].epoch == old(next)@[a].epoch
                 &&& final(next)@[a].bytes >= old(next)@[a].bytes
+                &&& (final(next)@[a].bytes == old(next)@[a].bytes
+                    || (final(next)@[a].gpu == gpu
+                        && targets_has(targets@, final(next)@[a].deployment, final(next)@[a].epoch)
+                        && final(next)@[a].bytes == bytes))
             },
             forall|a: int| old(next)@.len() <= a < final(next)@.len() ==> {
                 let dem = #[trigger] final(next)@[a];
                 &&& dem.gpu == gpu
+                &&& dem.bytes == bytes
+                &&& !dem.exhausted
                 &&& targets_has(targets@, dem.deployment, dem.epoch)
             },
             forall|tj: int| 0 <= tj < targets@.len() ==> {
@@ -1275,21 +1839,24 @@ impl ReclaimQueue {
             invariant
                 0 <= ti <= targets@.len(),
                 bytes > 0,
-                forall|a: int, b: int|
-                    0 <= a < b < next@.len() ==>
-                        (next@[a].gpu, next@[a].deployment, next@[a].epoch)
-                            != (next@[b].gpu, next@[b].deployment, next@[b].epoch),
-                forall|a: int| 0 <= a < next@.len() ==> (#[trigger] next@[a]).bytes > 0,
+                demands_unique(next@),
+                forall|a: int| 0 <= a < next@.len() ==> (#[trigger] next@[a]).bytes > 0 && !next@[a].exhausted,
                 next@.len() >= old(next)@.len(),
                 forall|a: int| 0 <= a < old(next)@.len() ==> {
                     &&& (#[trigger] next@[a]).gpu == old(next)@[a].gpu
                     &&& next@[a].deployment == old(next)@[a].deployment
                     &&& next@[a].epoch == old(next)@[a].epoch
                     &&& next@[a].bytes >= old(next)@[a].bytes
+                    &&& (next@[a].bytes == old(next)@[a].bytes
+                        || (next@[a].gpu == gpu
+                            && targets_has(targets@, next@[a].deployment, next@[a].epoch)
+                            && next@[a].bytes == bytes))
                 },
                 forall|a: int| old(next)@.len() <= a < next@.len() ==> {
                     let dem = #[trigger] next@[a];
                     &&& dem.gpu == gpu
+                    &&& dem.bytes == bytes
+                    &&& !dem.exhausted
                     &&& targets_has(targets@, dem.deployment, dem.epoch)
                 },
                 forall|tj: int| 0 <= tj < ti ==> {
@@ -1300,7 +1867,7 @@ impl ReclaimQueue {
         {
             let (td, te) = targets[ti];
             let ghost prev_next = next@;
-            Self::upsert_demand(next, prev_demands, gpu, td, te, bytes);
+            Self::upsert_demand(next, gpu, td, te, bytes);
             proof {
                 assert(targets_has(targets@, td, te)) by {
                     assert(targets@[ti as int] == (td, te));
@@ -1321,6 +1888,9 @@ impl ReclaimQueue {
         }
     }
 
+    /// Recomputes `self.demands` from `self.pending` and `self.overruns`, preserving `exhausted`
+    /// only when the finalized maximum byte demand did not grow past the previously exhausted
+    /// bound, and emits `LiftReclaim` for every removed demand.
     fn rebuild_demands(&mut self)
         requires
             spec_wf_core(
@@ -1331,6 +1901,8 @@ impl ReclaimQueue {
             ),
             spec_wf_overruns(old(self).live_procs@, old(self).overruns@),
             spec_wf_reclaimable(old(self).reclaimable_epochs@),
+            demands_unique(old(self).demands@),
+            old(self).outputs.wf(),
         ensures
             spec_wf_core(
                 final(self).live_procs@,
@@ -1341,12 +1913,34 @@ impl ReclaimQueue {
             spec_wf_overruns(final(self).live_procs@, final(self).overruns@),
             spec_wf_reclaimable(final(self).reclaimable_epochs@),
             spec_wf_demands(final(self).pending@, final(self).overruns@, final(self).demands@),
+            final(self).outputs.wf(),
             final(self).live_procs@ == old(self).live_procs@,
             final(self).windows@ == old(self).windows@,
             final(self).window_waiters@ == old(self).window_waiters@,
             final(self).pending@ == old(self).pending@,
             final(self).overruns@ == old(self).overruns@,
             final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            forall|k: int|
+                0 <= k < emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).len() ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view())[k] is LiftReclaim,
+            lifted_demands_emitted(
+                old(self).demands@,
+                final(self).demands@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
+            demand_exhausted_preserved(old(self).demands@, final(self).demands@),
+            forall|a: int| 0 <= a < final(self).demands@.len() ==> {
+                let dem = #[trigger] final(self).demands@[a];
+                demand_backed_exact(
+                    final(self).pending@,
+                    final(self).overruns@,
+                    dem.gpu,
+                    dem.deployment,
+                    dem.epoch,
+                    dem.bytes,
+                )
+            },
     {
         // Step 1a: scan every pending entry's targets to compute exact max bytes per `(gpu, d, e)`.
         let mut next: Vec<ReclaimDemand> = Vec::new();
@@ -1362,6 +1956,8 @@ impl ReclaimQueue {
                 ),
                 spec_wf_overruns(self.live_procs@, self.overruns@),
                 spec_wf_reclaimable(self.reclaimable_epochs@),
+                demands_unique(self.demands@),
+                self.outputs.wf(),
                 self.live_procs@ == old(self).live_procs@,
                 self.windows@ == old(self).windows@,
                 self.window_waiters@ == old(self).window_waiters@,
@@ -1369,16 +1965,16 @@ impl ReclaimQueue {
                 self.overruns@ == old(self).overruns@,
                 self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
                 self.demands@ == old(self).demands@,
-                forall|a: int, b: int|
-                    0 <= a < b < next@.len() ==>
-                        (next@[a].gpu, next@[a].deployment, next@[a].epoch)
-                            != (next@[b].gpu, next@[b].deployment, next@[b].epoch),
+                self.outputs.view() == old(self).outputs.view(),
+                demands_unique(next@),
                 forall|a: int| 0 <= a < next@.len() ==> {
                     let dem = #[trigger] next@[a];
                     &&& dem.bytes > 0
+                    &&& !dem.exhausted
                     &&& exists|k: int|
                         0 <= k < pi
                         && self.pending@[k].gpu == dem.gpu
+                        && self.pending@[k].bytes == dem.bytes
                         && targets_has(self.pending@[k].targets@, dem.deployment, dem.epoch)
                 },
                 forall|k: int, ti: int|
@@ -1392,7 +1988,6 @@ impl ReclaimQueue {
             if self.pending[pi].bytes > 0 {
                 Self::add_targets_demands(
                     &mut next,
-                    &self.demands,
                     self.pending[pi].gpu,
                     self.pending[pi].bytes,
                     &self.pending[pi].targets,
@@ -1402,21 +1997,30 @@ impl ReclaimQueue {
                 assert forall|a: int| 0 <= a < next@.len() implies {
                     let dem = #[trigger] next@[a];
                     &&& dem.bytes > 0
+                    &&& !dem.exhausted
                     &&& exists|k: int|
                         0 <= k < pi + 1
                         && self.pending@[k].gpu == dem.gpu
+                        && self.pending@[k].bytes == dem.bytes
                         && targets_has(self.pending@[k].targets@, dem.deployment, dem.epoch)
                 } by {
                     if a < prev_next.len() {
-                        let old_d = prev_next[a];
-                        let k = choose|k: int|
-                            0 <= k < pi
-                            && self.pending@[k].gpu == old_d.gpu
-                            && targets_has(self.pending@[k].targets@, old_d.deployment, old_d.epoch);
-                        assert(self.pending@[k].gpu == next@[a].gpu);
+                        if next@[a].bytes == prev_next[a].bytes {
+                            let old_d = prev_next[a];
+                            let k = choose|k: int|
+                                0 <= k < pi
+                                && self.pending@[k].gpu == old_d.gpu
+                                && self.pending@[k].bytes == old_d.bytes
+                                && targets_has(self.pending@[k].targets@, old_d.deployment, old_d.epoch);
+                            assert(self.pending@[k].gpu == next@[a].gpu);
+                        } else {
+                            assert(self.pending@[pi as int].gpu == next@[a].gpu);
+                            assert(self.pending@[pi as int].bytes == next@[a].bytes);
+                        }
                     } else {
                         let dem = next@[a];
                         assert(self.pending@[pi as int].gpu == dem.gpu);
+                        assert(self.pending@[pi as int].bytes == dem.bytes);
                     }
                 };
                 assert forall|k: int, ti: int|
@@ -1458,6 +2062,8 @@ impl ReclaimQueue {
                 ),
                 spec_wf_overruns(self.live_procs@, self.overruns@),
                 spec_wf_reclaimable(self.reclaimable_epochs@),
+                demands_unique(self.demands@),
+                self.outputs.wf(),
                 self.live_procs@ == old(self).live_procs@,
                 self.windows@ == old(self).windows@,
                 self.window_waiters@ == old(self).window_waiters@,
@@ -1465,14 +2071,21 @@ impl ReclaimQueue {
                 self.overruns@ == old(self).overruns@,
                 self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
                 self.demands@ == old(self).demands@,
-                forall|a: int, b: int|
-                    0 <= a < b < next@.len() ==>
-                        (next@[a].gpu, next@[a].deployment, next@[a].epoch)
-                            != (next@[b].gpu, next@[b].deployment, next@[b].epoch),
+                self.outputs.view() == old(self).outputs.view(),
+                demands_unique(next@),
                 forall|a: int| 0 <= a < next@.len() ==> {
                     let dem = #[trigger] next@[a];
                     &&& dem.bytes > 0
+                    &&& !dem.exhausted
                     &&& demand_backed(self.pending@, self.overruns@, dem.gpu, dem.deployment, dem.epoch)
+                    &&& demand_backed_exact(
+                        self.pending@,
+                        self.overruns@,
+                        dem.gpu,
+                        dem.deployment,
+                        dem.epoch,
+                        dem.bytes,
+                    )
                 },
                 forall|k: int, ti: int|
                     0 <= k < self.pending@.len() && 0 <= ti < self.pending@[k].targets@.len() ==> {
@@ -1489,7 +2102,6 @@ impl ReclaimQueue {
             let ghost prev_next = next@;
             Self::add_targets_demands(
                 &mut next,
-                &self.demands,
                 self.overruns[oi].gpu,
                 self.overruns[oi].bytes,
                 &self.overruns[oi].targets,
@@ -1498,23 +2110,52 @@ impl ReclaimQueue {
                 assert forall|a: int| 0 <= a < next@.len() implies {
                     let dem = #[trigger] next@[a];
                     &&& dem.bytes > 0
+                    &&& !dem.exhausted
                     &&& demand_backed(self.pending@, self.overruns@, dem.gpu, dem.deployment, dem.epoch)
+                    &&& demand_backed_exact(
+                        self.pending@,
+                        self.overruns@,
+                        dem.gpu,
+                        dem.deployment,
+                        dem.epoch,
+                        dem.bytes,
+                    )
                 } by {
                     if a < prev_next.len() {
-                        let old_d = prev_next[a];
-                        assert(demand_backed(
-                            self.pending@,
-                            self.overruns@,
-                            old_d.gpu,
-                            old_d.deployment,
-                            old_d.epoch,
-                        ));
-                        assert(next@[a].gpu == old_d.gpu);
-                        assert(next@[a].deployment == old_d.deployment);
-                        assert(next@[a].epoch == old_d.epoch);
+                        if next@[a].bytes == prev_next[a].bytes {
+                            let old_d = prev_next[a];
+                            assert(demand_backed(
+                                self.pending@,
+                                self.overruns@,
+                                old_d.gpu,
+                                old_d.deployment,
+                                old_d.epoch,
+                            ));
+                            assert(demand_backed_exact(
+                                self.pending@,
+                                self.overruns@,
+                                old_d.gpu,
+                                old_d.deployment,
+                                old_d.epoch,
+                                old_d.bytes,
+                            ));
+                            assert(next@[a].gpu == old_d.gpu);
+                            assert(next@[a].deployment == old_d.deployment);
+                            assert(next@[a].epoch == old_d.epoch);
+                        } else {
+                            let dem = next@[a];
+                            assert(self.overruns@[oi as int].gpu == dem.gpu);
+                            assert(self.overruns@[oi as int].bytes == dem.bytes);
+                            assert(targets_has(
+                                self.overruns@[oi as int].targets@,
+                                dem.deployment,
+                                dem.epoch,
+                            ));
+                        }
                     } else {
                         let dem = next@[a];
                         assert(self.overruns@[oi as int].gpu == dem.gpu);
+                        assert(self.overruns@[oi as int].bytes == dem.bytes);
                         assert(targets_has(
                             self.overruns@[oi as int].targets@,
                             dem.deployment,
@@ -1560,6 +2201,130 @@ impl ReclaimQueue {
             oi += 1;
         }
 
+        // Step 1c: preserve `exhausted` from `self.demands` strictly after final max `bytes` are
+        // computed, clearing `exhausted` whenever the finalized demand grew past the old bound.
+        let ghost pre_ex_next = next@;
+        let mut ni: usize = 0;
+        while ni < next.len()
+            invariant
+                0 <= ni <= next@.len(),
+                next@.len() == pre_ex_next.len(),
+                demands_unique(self.demands@),
+                spec_wf_demands(self.pending@, self.overruns@, pre_ex_next),
+                forall|a: int| 0 <= a < pre_ex_next.len() ==> {
+                    let pd = #[trigger] pre_ex_next[a];
+                    demand_backed_exact(
+                        self.pending@,
+                        self.overruns@,
+                        pd.gpu,
+                        pd.deployment,
+                        pd.epoch,
+                        pd.bytes,
+                    )
+                },
+                forall|a: int| 0 <= a < pre_ex_next.len() ==> {
+                    &&& (#[trigger] next@[a]).gpu == pre_ex_next[a].gpu
+                    &&& next@[a].deployment == pre_ex_next[a].deployment
+                    &&& next@[a].epoch == pre_ex_next[a].epoch
+                    &&& next@[a].bytes == pre_ex_next[a].bytes
+                },
+                forall|a: int| ni <= a < next@.len() ==> !(#[trigger] next@[a]).exhausted,
+                forall|a: int| 0 <= a < ni ==> {
+                    let dem = #[trigger] next@[a];
+                    dem.exhausted <==> (exists|oj: int|
+                        0 <= oj < self.demands@.len()
+                        && (#[trigger] self.demands@[oj]).gpu == dem.gpu
+                        && self.demands@[oj].deployment == dem.deployment
+                        && self.demands@[oj].epoch == dem.epoch
+                        && self.demands@[oj].exhausted
+                        && dem.bytes <= self.demands@[oj].bytes)
+                },
+            decreases next@.len() - ni,
+        {
+            let cur = next[ni];
+            if let Some(oj) = self.find_demand(cur.gpu, cur.deployment, cur.epoch) {
+                let old_d = self.demands[oj];
+                if old_d.exhausted && cur.bytes <= old_d.bytes {
+                    next.set(ni, ReclaimDemand { exhausted: true, ..cur });
+                } else {
+                    proof {
+                        if exists|ok: int|
+                            0 <= ok < self.demands@.len()
+                            && (#[trigger] self.demands@[ok]).gpu == cur.gpu
+                            && self.demands@[ok].deployment == cur.deployment
+                            && self.demands@[ok].epoch == cur.epoch
+                            && self.demands@[ok].exhausted
+                            && cur.bytes <= self.demands@[ok].bytes
+                        {
+                            let ok = choose|ok: int|
+                                0 <= ok < self.demands@.len()
+                                && self.demands@[ok].gpu == cur.gpu
+                                && self.demands@[ok].deployment == cur.deployment
+                                && self.demands@[ok].epoch == cur.epoch
+                                && self.demands@[ok].exhausted
+                                && cur.bytes <= self.demands@[ok].bytes;
+                            assert(ok == oj as int);
+                        }
+                    }
+                }
+            }
+            ni += 1;
+        }
+        proof {
+            assert forall|a: int, b: int| 0 <= a < b < next@.len() implies
+                (next@[a].gpu, next@[a].deployment, next@[a].epoch)
+                    != (next@[b].gpu, next@[b].deployment, next@[b].epoch) by {
+                assert(next@[a].gpu == pre_ex_next[a].gpu);
+                assert(next@[b].gpu == pre_ex_next[b].gpu);
+            };
+            assert forall|a: int| 0 <= a < next@.len() implies {
+                let dem = #[trigger] next@[a];
+                &&& dem.bytes > 0
+                &&& demand_backed(self.pending@, self.overruns@, dem.gpu, dem.deployment, dem.epoch)
+                &&& demand_backed_exact(
+                    self.pending@,
+                    self.overruns@,
+                    dem.gpu,
+                    dem.deployment,
+                    dem.epoch,
+                    dem.bytes,
+                )
+            } by {
+                assert(next@[a].gpu == pre_ex_next[a].gpu);
+                assert(next@[a].bytes == pre_ex_next[a].bytes);
+            };
+            assert forall|k: int, ti: int|
+                0 <= k < self.pending@.len() && 0 <= ti < self.pending@[k].targets@.len() implies {
+                    let tgt = #[trigger] self.pending@[k].targets@[ti];
+                    demand_covers(next@, self.pending@[k].gpu, tgt.0, tgt.1, self.pending@[k].bytes)
+                } by {
+                let tgt = self.pending@[k].targets@[ti];
+                lemma_demand_covers_monotone(
+                    pre_ex_next,
+                    next@,
+                    self.pending@[k].gpu,
+                    tgt.0,
+                    tgt.1,
+                    self.pending@[k].bytes,
+                );
+            };
+            assert forall|k: int, ti: int|
+                0 <= k < self.overruns@.len() && 0 <= ti < self.overruns@[k].targets@.len() implies {
+                    let tgt = #[trigger] self.overruns@[k].targets@[ti];
+                    demand_covers(next@, self.overruns@[k].gpu, tgt.0, tgt.1, self.overruns@[k].bytes)
+                } by {
+                let tgt = self.overruns@[k].targets@[ti];
+                lemma_demand_covers_monotone(
+                    pre_ex_next,
+                    next@,
+                    self.overruns@[k].gpu,
+                    tgt.0,
+                    tgt.1,
+                    self.overruns@[k].bytes,
+                );
+            };
+        }
+
         // Step 2: emit `LiftReclaim` for any prior demand no longer present in `next`.
         self.emit_lifted_demands(&next);
         self.demands = next;
@@ -1578,6 +2343,7 @@ impl ReclaimQueue {
             spec_wf_overruns(old(self).live_procs@, old(self).overruns@),
             spec_wf_reclaimable(old(self).reclaimable_epochs@),
             spec_wf_demands(old(self).pending@, old(self).overruns@, old(self).demands@),
+            old(self).outputs.wf(),
         ensures
             final(self).wf(),
             final(self).live_procs@ == old(self).live_procs@,
@@ -1585,9 +2351,31 @@ impl ReclaimQueue {
             final(self).window_waiters@ == old(self).window_waiters@,
             final(self).overruns@ == old(self).overruns@,
             final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            lifted_demands_emitted(
+                old(self).demands@,
+                final(self).demands@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
+            forall|pi: int|
+                0 <= pi < old(self).pending@.len()
+                && !pending_targeted(old(self).demands@, old(self).pending@[pi]) ==>
+                    exists|ki: int| 0 <= ki < final(self).pending@.len()
+                        && final(self).pending@[ki].id == old(self).pending@[pi].id
+                        && final(self).pending@[ki].bytes == old(self).pending@[pi].bytes,
+            forall|k: int|
+                0 <= k < emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).len() ==>
+                    match #[trigger] emitted_outputs(old(self).outputs.view(), final(self).outputs.view())[k] {
+                        ReclaimOutput::PendingRefused { id, .. } => exists|s: int|
+                            0 <= s < old(self).pending@.len()
+                            && old(self).pending@[s].id == id
+                            && pending_targeted(old(self).demands@, old(self).pending@[s]),
+                        _ => true,
+                    },
     {
         let ghost prev_pending = self.pending@;
         let ghost prev_demands = self.demands@;
+        let ghost prev_out = self.outputs.view();
         let mut kept: Vec<PendingEntry> = Vec::new();
         let mut touched_gpus: Vec<LocationId> = Vec::new();
         let mut evicted_any = false;
@@ -1604,6 +2392,7 @@ impl ReclaimQueue {
                 spec_wf_overruns(self.live_procs@, self.overruns@),
                 spec_wf_reclaimable(self.reclaimable_epochs@),
                 spec_wf_demands(self.pending@, self.overruns@, self.demands@),
+                self.outputs.wf(),
                 self.live_procs@ == old(self).live_procs@,
                 self.windows@ == old(self).windows@,
                 self.window_waiters@ == old(self).window_waiters@,
@@ -1611,6 +2400,16 @@ impl ReclaimQueue {
                 self.overruns@ == old(self).overruns@,
                 self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
                 self.demands@ == prev_demands,
+                outputs_grew(prev_out, self.outputs.view()),
+                forall|k: int|
+                    0 <= k < emitted_outputs(prev_out, self.outputs.view()).len() ==>
+                        match #[trigger] emitted_outputs(prev_out, self.outputs.view())[k] {
+                            ReclaimOutput::PendingRefused { id, .. } => exists|s: int|
+                                0 <= s < prev_pending.len()
+                                && prev_pending[s].id == id
+                                && pending_targeted(prev_demands, prev_pending[s]),
+                            _ => true,
+                        },
                 forall|a: int, b: int| 0 <= a < b < kept@.len() ==> kept@[a].id != kept@[b].id,
                 forall|a: int| 0 <= a < kept@.len() ==> {
                     let pe = #[trigger] kept@[a];
@@ -1628,6 +2427,11 @@ impl ReclaimQueue {
                     })
                     &&& exists|s: int| 0 <= s < pi && self.pending@[s].id == pe.id
                 },
+                forall|s: int|
+                    0 <= s < pi && !pending_targeted(prev_demands, prev_pending[s]) ==>
+                        exists|ki: int| 0 <= ki < kept@.len()
+                            && kept@[ki].id == prev_pending[s].id
+                            && kept@[ki].bytes == prev_pending[s].bytes,
                 !evicted_any ==> forall|s: int| 0 <= s < pi ==> {
                     let pe = #[trigger] self.pending@[s];
                     match (pe.deployment, pe.epoch) {
@@ -1645,15 +2449,21 @@ impl ReclaimQueue {
             if targeted {
                 evicted_any = true;
                 Self::push_unique_gpu(&mut touched_gpus, entry.gpu);
-                self.outputs.push_back(ReclaimOutput::PendingRefused {
+                let ghost mid_out = self.outputs.view();
+                let out = ReclaimOutput::PendingRefused {
                     id: entry.id,
                     requester: entry.requester,
                     gpu: entry.gpu,
                     reason: ReclaimRefusal::NothingToReclaim,
-                });
+                };
+                self.outputs.push_back(out);
+                proof {
+                    lemma_outputs_grew_push(prev_out, mid_out, out);
+                    assert(pending_targeted(prev_demands, prev_pending[pi as int]));
+                }
             } else {
                 let ghost prev_kept = kept@;
-                let entry_targets = Self::clone_targets(&entry.targets);
+                let entry_targets = copy_vec(&entry.targets);
                 kept.push(PendingEntry {
                     id: entry.id,
                     requester: entry.requester,
@@ -1703,6 +2513,24 @@ impl ReclaimQueue {
                             assert(self.pending@[pi as int].id == kept@[a].id);
                         }
                     };
+                    assert forall|s: int|
+                        0 <= s < pi + 1 && !pending_targeted(prev_demands, prev_pending[s])
+                    implies exists|ki: int| 0 <= ki < kept@.len()
+                        && kept@[ki].id == prev_pending[s].id
+                        && kept@[ki].bytes == prev_pending[s].bytes
+                    by {
+                        if s < pi {
+                            let ki = choose|ki: int|
+                                0 <= ki < prev_kept.len()
+                                && prev_kept[ki].id == prev_pending[s].id
+                                && prev_kept[ki].bytes == prev_pending[s].bytes;
+                            assert(kept@[ki].id == prev_pending[s].id);
+                        } else {
+                            let last = (kept@.len() - 1) as int;
+                            assert(kept@[last].id == prev_pending[s].id);
+                            assert(kept@[last].bytes == prev_pending[s].bytes);
+                        }
+                    };
                 }
             }
             pi += 1;
@@ -1723,12 +2551,23 @@ impl ReclaimQueue {
                         assert(demands_has(prev_demands, pe.gpu, dem.deployment, dem.epoch));
                     }
                 };
+                assert forall|s: int|
+                    0 <= s < prev_pending.len() && !pending_targeted(prev_demands, prev_pending[s])
+                implies exists|ki: int| 0 <= ki < self.pending@.len()
+                    && self.pending@[ki].id == prev_pending[s].id
+                    && self.pending@[ki].bytes == prev_pending[s].bytes
+                by {
+                    assert(self.pending@[s].id == prev_pending[s].id);
+                };
             }
             return;
         }
+        let ghost after_evict_out = self.outputs.view();
         self.pending = kept;
         self.rebuild_demands();
+        let ghost after_rebuild_out = self.outputs.view();
         proof {
+            lemma_outputs_grew_trans(prev_out, after_evict_out, after_rebuild_out);
             assert forall|oi: int, ti: int|
                 0 <= oi < self.overruns@.len() && 0 <= ti < self.overruns@[oi].targets@.len() implies {
                     let tgt = #[trigger] self.overruns@[oi].targets@[ti];
@@ -1751,10 +2590,54 @@ impl ReclaimQueue {
             );
         }
         self.emit_retry_for_nonempty(&touched_gpus);
+        proof {
+            lemma_outputs_grew_trans(prev_out, after_rebuild_out, self.outputs.view());
+            let em_all = emitted_outputs(prev_out, self.outputs.view());
+            let em_ev = emitted_outputs(prev_out, after_evict_out);
+            let em_rb = emitted_outputs(after_evict_out, after_rebuild_out);
+            let em_rt = emitted_outputs(after_rebuild_out, self.outputs.view());
+            assert(em_all =~= (em_ev + em_rb) + em_rt);
+            assert forall|i: int|
+                0 <= i < prev_demands.len()
+                && !demands_has(self.demands@, prev_demands[i].gpu, prev_demands[i].deployment, prev_demands[i].epoch)
+            implies em_all.contains(ReclaimOutput::LiftReclaim {
+                gpu: prev_demands[i].gpu,
+                deployment: prev_demands[i].deployment,
+                epoch: prev_demands[i].epoch,
+            }) by {
+                let target = ReclaimOutput::LiftReclaim {
+                    gpu: prev_demands[i].gpu,
+                    deployment: prev_demands[i].deployment,
+                    epoch: prev_demands[i].epoch,
+                };
+                let idx = choose|idx: int| 0 <= idx < em_rb.len() && em_rb[idx] == target;
+                assert(em_all[em_ev.len() + idx] == target);
+            };
+            assert forall|k: int| 0 <= k < em_all.len() implies
+                match #[trigger] em_all[k] {
+                    ReclaimOutput::PendingRefused { id, .. } => exists|s: int|
+                        0 <= s < prev_pending.len()
+                        && prev_pending[s].id == id
+                        && pending_targeted(prev_demands, prev_pending[s]),
+                    _ => true,
+                }
+            by {
+                if k < em_ev.len() {
+                    assert(em_all[k] == em_ev[k]);
+                } else if k < em_ev.len() + em_rb.len() {
+                    assert(em_all[k] == em_rb[k - em_ev.len()]);
+                } else {
+                    assert(em_all[k] == em_rt[k - em_ev.len() - em_rb.len()]);
+                }
+            };
+        }
     }
 
     fn emit_lifted_demands(&mut self, next: &Vec<ReclaimDemand>)
+        requires
+            old(self).outputs.wf(),
         ensures
+            final(self).outputs.wf(),
             final(self).live_procs@ == old(self).live_procs@,
             final(self).windows@ == old(self).windows@,
             final(self).window_waiters@ == old(self).window_waiters@,
@@ -1762,11 +2645,21 @@ impl ReclaimQueue {
             final(self).overruns@ == old(self).overruns@,
             final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
             final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            forall|k: int|
+                0 <= k < emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).len() ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view())[k] is LiftReclaim,
+            lifted_demands_emitted(
+                old(self).demands@,
+                next@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
     {
         let mut oi: usize = 0;
         while oi < self.demands.len()
             invariant
                 0 <= oi <= self.demands@.len(),
+                self.outputs.wf(),
                 self.live_procs@ == old(self).live_procs@,
                 self.windows@ == old(self).windows@,
                 self.window_waiters@ == old(self).window_waiters@,
@@ -1774,13 +2667,33 @@ impl ReclaimQueue {
                 self.overruns@ == old(self).overruns@,
                 self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
                 self.demands@ == old(self).demands@,
+                outputs_grew(old(self).outputs.view(), self.outputs.view()),
+                forall|k: int|
+                    0 <= k < emitted_outputs(old(self).outputs.view(), self.outputs.view()).len() ==>
+                        emitted_outputs(old(self).outputs.view(), self.outputs.view())[k] is LiftReclaim,
+                forall|i: int|
+                    0 <= i < oi
+                    && !demands_has(next@, self.demands@[i].gpu, self.demands@[i].deployment, self.demands@[i].epoch) ==>
+                        emitted_outputs(old(self).outputs.view(), self.outputs.view()).contains(
+                            ReclaimOutput::LiftReclaim {
+                                gpu: self.demands@[i].gpu,
+                                deployment: self.demands@[i].deployment,
+                                epoch: self.demands@[i].epoch,
+                            },
+                        ),
             decreases self.demands@.len() - oi,
         {
             let old_d = self.demands[oi];
             let mut still = false;
             let mut ni: usize = 0;
-            while ni < next.len()
-                invariant 0 <= ni <= next@.len(),
+            while ni < next.len() && !still
+                invariant
+                    0 <= ni <= next@.len(),
+                    !still ==> forall|j: int| 0 <= j < ni ==>
+                        !(next@[j].gpu == old_d.gpu
+                            && next@[j].deployment == old_d.deployment
+                            && next@[j].epoch == old_d.epoch),
+                    still ==> demands_has(next@, old_d.gpu, old_d.deployment, old_d.epoch),
                 decreases next@.len() - ni,
             {
                 if next[ni].gpu == old_d.gpu
@@ -1788,16 +2701,41 @@ impl ReclaimQueue {
                     && next[ni].epoch == old_d.epoch
                 {
                     still = true;
-                    break;
                 }
                 ni += 1;
             }
             if !still {
-                self.outputs.push_back(ReclaimOutput::LiftReclaim {
+                let ghost mid = self.outputs.view();
+                let out = ReclaimOutput::LiftReclaim {
                     gpu: old_d.gpu,
                     deployment: old_d.deployment,
                     epoch: old_d.epoch,
-                });
+                };
+                self.outputs.push_back(out);
+                proof {
+                    lemma_outputs_grew_push(old(self).outputs.view(), mid, out);
+                    let em = emitted_outputs(old(self).outputs.view(), self.outputs.view());
+                    let prev_em = emitted_outputs(old(self).outputs.view(), mid);
+                    assert(em[em.len() - 1] == out);
+                    assert forall|i: int|
+                        0 <= i < oi + 1
+                        && !demands_has(next@, self.demands@[i].gpu, self.demands@[i].deployment, self.demands@[i].epoch)
+                    implies em.contains(ReclaimOutput::LiftReclaim {
+                        gpu: self.demands@[i].gpu,
+                        deployment: self.demands@[i].deployment,
+                        epoch: self.demands@[i].epoch,
+                    }) by {
+                        if i < oi {
+                            let target = ReclaimOutput::LiftReclaim {
+                                gpu: self.demands@[i].gpu,
+                                deployment: self.demands@[i].deployment,
+                                epoch: self.demands@[i].epoch,
+                            };
+                            let idx = choose|idx: int| 0 <= idx < prev_em.len() && prev_em[idx] == target;
+                            assert(em[idx] == target);
+                        }
+                    };
+                }
             }
             oi += 1;
         }
@@ -1812,9 +2750,35 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).pending@ == old(self).pending@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            ({
+                let em = emitted_outputs(old(self).outputs.view(), final(self).outputs.view());
+                &&& em.len() == 1
+                &&& if !owner_live(old(self).live_procs@, owner) {
+                    final(self).windows@ == old(self).windows@
+                        && final(self).window_waiters@ == old(self).window_waiters@
+                        && em[0] == ReclaimOutput::WindowRefused { owner, gpu, tag }
+                } else if !windows_has(old(self).windows@, gpu) {
+                    windows_has(final(self).windows@, gpu)
+                        && em[0] == ReclaimOutput::WindowGranted { owner, gpu, tag }
+                } else {
+                    em[0] == ReclaimOutput::WindowQueued { owner, gpu, tag }
+                        || (final(self).windows@ == old(self).windows@
+                            && final(self).window_waiters@ == old(self).window_waiters@
+                            && em[0] == ReclaimOutput::WindowRefused { owner, gpu, tag })
+                }
+            }),
     {
+        let ghost pre_out = self.outputs.view();
         if !self.is_owner_live(owner) {
-            self.outputs.push_back(ReclaimOutput::WindowRefused { owner, gpu, tag });
+            let out = ReclaimOutput::WindowRefused { owner, gpu, tag };
+            self.outputs.push_back(out);
+            proof { lemma_outputs_grew_push(pre_out, pre_out, out); }
             return;
         }
         match self.find_window(gpu) {
@@ -1822,8 +2786,11 @@ impl ReclaimQueue {
                 // `gpu` has no window holder; by `wf`, `window_waiters` cannot hold `gpu` either.
                 let ghost prev_wins = self.windows@;
                 self.windows.push((gpu, owner, tag));
-                self.outputs.push_back(ReclaimOutput::WindowGranted { owner, gpu, tag });
+                let out = ReclaimOutput::WindowGranted { owner, gpu, tag };
+                self.outputs.push_back(out);
                 proof {
+                    lemma_outputs_grew_push(pre_out, pre_out, out);
+                    assert(self.windows@[self.windows@.len() - 1].0 == gpu);
                     assert forall|i: int| 0 <= i < self.window_waiters@.len() implies {
                         let e = #[trigger] self.window_waiters@[i];
                         let g = e.0;
@@ -1845,8 +2812,15 @@ impl ReclaimQueue {
                 }
             }
             Some(w_idx) => {
+                proof {
+                    assert(windows_has(old(self).windows@, gpu)) by {
+                        assert(old(self).windows@[w_idx as int].0 == gpu);
+                    };
+                }
                 if owner_eq(self.windows[w_idx].1, owner) {
-                    self.outputs.push_back(ReclaimOutput::WindowRefused { owner, gpu, tag });
+                    let out = ReclaimOutput::WindowRefused { owner, gpu, tag };
+                    self.outputs.push_back(out);
+                    proof { lemma_outputs_grew_push(pre_out, pre_out, out); }
                     return;
                 }
                 match self.find_waiters(gpu) {
@@ -1870,7 +2844,9 @@ impl ReclaimQueue {
                             k += 1;
                         }
                         if dup {
-                            self.outputs.push_back(ReclaimOutput::WindowRefused { owner, gpu, tag });
+                            let out = ReclaimOutput::WindowRefused { owner, gpu, tag };
+                            self.outputs.push_back(out);
+                            proof { lemma_outputs_grew_push(pre_out, pre_out, out); }
                             return;
                         }
                         let ghost prev_waiters = self.window_waiters@;
@@ -1881,8 +2857,10 @@ impl ReclaimQueue {
                         let mut entry = self.window_waiters.remove(q_idx);
                         entry.1.push((owner, tag));
                         self.window_waiters.push(entry);
-                        self.outputs.push_back(ReclaimOutput::WindowQueued { owner, gpu, tag });
+                        let out = ReclaimOutput::WindowQueued { owner, gpu, tag };
+                        self.outputs.push_back(out);
                         proof {
+                            lemma_outputs_grew_push(pre_out, pre_out, out);
                             assert(windows_has(self.windows@, gpu)) by {
                                 assert(self.windows@[w_idx as int].0 == gpu);
                             };
@@ -1919,8 +2897,10 @@ impl ReclaimQueue {
                         let mut q: Vec<(WindowOwner, u64)> = Vec::new();
                         q.push((owner, tag));
                         self.window_waiters.push((gpu, q));
-                        self.outputs.push_back(ReclaimOutput::WindowQueued { owner, gpu, tag });
+                        let out = ReclaimOutput::WindowQueued { owner, gpu, tag };
+                        self.outputs.push_back(out);
                         proof {
+                            lemma_outputs_grew_push(pre_out, pre_out, out);
                             assert(windows_has(self.windows@, gpu)) by {
                                 assert(self.windows@[w_idx as int].0 == gpu);
                             };
@@ -1952,16 +2932,27 @@ impl ReclaimQueue {
     fn release_window_promote(&mut self, w_idx: usize, q_idx: usize)
         requires
             spec_wf_windows(old(self).live_procs@, old(self).windows@, old(self).window_waiters@),
+            old(self).outputs.wf(),
             w_idx < old(self).windows@.len(),
             q_idx < old(self).window_waiters@.len(),
             old(self).window_waiters@[q_idx as int].0 == old(self).windows@[w_idx as int].0,
         ensures
             spec_wf_windows(final(self).live_procs@, final(self).windows@, final(self).window_waiters@),
+            final(self).outputs.wf(),
             final(self).live_procs@ == old(self).live_procs@,
             final(self).pending@ == old(self).pending@,
             final(self).overruns@ == old(self).overruns@,
             final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
             final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            emitted_outputs(old(self).outputs.view(), final(self).outputs.view()) =~= seq![
+                ReclaimOutput::WindowGranted {
+                    owner: old(self).window_waiters@[q_idx as int].1@[0].0,
+                    gpu: old(self).windows@[w_idx as int].0,
+                    tag: old(self).window_waiters@[q_idx as int].1@[0].1,
+                }
+            ],
+            windows_has(final(self).windows@, old(self).windows@[w_idx as int].0),
             final(self).windows@.len() == old(self).windows@.len(),
             forall|a: int| 0 <= a < w_idx ==> final(self).windows@[a] == old(self).windows@[a],
             forall|a: int| w_idx <= a < old(self).windows@.len() - 1
@@ -1981,6 +2972,7 @@ impl ReclaimQueue {
     {
         let ghost old_wins = self.windows@;
         let ghost old_waiters = self.window_waiters@;
+        let ghost pre_out = self.outputs.view();
         let gpu = self.windows[w_idx].0;
         let _ = self.windows.remove(w_idx);
         proof {
@@ -1995,13 +2987,17 @@ impl ReclaimQueue {
             self.window_waiters.push(entry);
         }
         self.windows.push((gpu, next_owner, next_tag));
-        self.outputs.push_back(ReclaimOutput::WindowGranted {
+        let out = ReclaimOutput::WindowGranted {
             owner: next_owner,
             gpu,
             tag: next_tag,
-        });
+        };
+        self.outputs.push_back(out);
         proof {
+            lemma_outputs_grew_push(pre_out, pre_out, out);
+            assert(self.windows@[self.windows@.len() - 1].0 == gpu);
             assert(old_waiters[q_idx as int].1@[0].0 == next_owner);
+            assert(old_waiters[q_idx as int].1@[0].1 == next_tag);
             assert forall|i: int| 0 <= i < self.window_waiters@.len() implies {
                 let e = #[trigger] self.window_waiters@[i];
                 let g = e.0;
@@ -2054,16 +3050,20 @@ impl ReclaimQueue {
     fn release_window_empty(&mut self, w_idx: usize)
         requires
             spec_wf_windows(old(self).live_procs@, old(self).windows@, old(self).window_waiters@),
+            old(self).outputs.wf(),
             w_idx < old(self).windows@.len(),
             forall|j: int| 0 <= j < old(self).window_waiters@.len()
                 ==> old(self).window_waiters@[j].0 != old(self).windows@[w_idx as int].0,
         ensures
             spec_wf_windows(final(self).live_procs@, final(self).windows@, final(self).window_waiters@),
+            final(self).outputs.wf(),
+            final(self).outputs.view() == old(self).outputs.view(),
             final(self).live_procs@ == old(self).live_procs@,
             final(self).pending@ == old(self).pending@,
             final(self).overruns@ == old(self).overruns@,
             final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
             final(self).demands@ == old(self).demands@,
+            !windows_has(final(self).windows@, old(self).windows@[w_idx as int].0),
             final(self).windows@.len() + 1 == old(self).windows@.len(),
             forall|a: int| 0 <= a < w_idx ==> final(self).windows@[a] == old(self).windows@[a],
             forall|a: int| w_idx <= a < old(self).windows@.len() - 1
@@ -2075,6 +3075,14 @@ impl ReclaimQueue {
         let ghost gpu = self.windows@[w_idx as int].0;
         let _ = self.windows.remove(w_idx);
         proof {
+            assert(!windows_has(self.windows@, gpu)) by {
+                if exists|k: int| 0 <= k < self.windows@.len() && self.windows@[k].0 == gpu {
+                    let k = choose|k: int| 0 <= k < self.windows@.len() && self.windows@[k].0 == gpu;
+                    let src = if k < w_idx { k } else { k + 1 };
+                    assert(src != w_idx as int);
+                    assert(old_wins[src].0 == old_wins[w_idx as int].0);
+                }
+            };
             assert forall|i: int| 0 <= i < self.window_waiters@.len() implies {
                 let e = #[trigger] self.window_waiters@[i];
                 let g = e.0;
@@ -2105,19 +3113,34 @@ impl ReclaimQueue {
     fn release_window_at(&mut self, w_idx: usize)
         requires
             spec_wf_windows(old(self).live_procs@, old(self).windows@, old(self).window_waiters@),
+            old(self).outputs.wf(),
             w_idx < old(self).windows@.len(),
         ensures
             spec_wf_windows(final(self).live_procs@, final(self).windows@, final(self).window_waiters@),
+            final(self).outputs.wf(),
             final(self).live_procs@ == old(self).live_procs@,
             final(self).pending@ == old(self).pending@,
             final(self).overruns@ == old(self).overruns@,
             final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
             final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
             final(self).windows@.len() <= old(self).windows@.len(),
             final(self).windows@.len() + 1 >= old(self).windows@.len(),
             forall|a: int| 0 <= a < w_idx ==> final(self).windows@[a] == old(self).windows@[a],
             forall|a: int| w_idx <= a < old(self).windows@.len() - 1
                 ==> final(self).windows@[a] == old(self).windows@[a + 1],
+            ({
+                let gpu = old(self).windows@[w_idx as int].0;
+                let em = emitted_outputs(old(self).outputs.view(), final(self).outputs.view());
+                if exists|q: int| 0 <= q < old(self).window_waiters@.len() && old(self).window_waiters@[q].0 == gpu {
+                    windows_has(final(self).windows@, gpu)
+                        && em.len() == 1
+                        && em[0] is WindowGranted
+                } else {
+                    !windows_has(final(self).windows@, gpu)
+                        && em.len() == 0
+                }
+            }),
             final(self).windows@.len() == old(self).windows@.len() ==>
                 exists|q: int, u: int|
                     0 <= q < old(self).window_waiters@.len()
@@ -2157,17 +3180,88 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).pending@ == old(self).pending@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            ({
+                let em = emitted_outputs(old(self).outputs.view(), final(self).outputs.view());
+                if exists|w: int| 0 <= w < old(self).windows@.len()
+                    && old(self).windows@[w].0 == gpu
+                    && old(self).windows@[w].1 == owner
+                {
+                    &&& em.len() >= 1
+                    &&& em[0] == ReclaimOutput::WindowExited { owner, gpu }
+                    &&& if exists|q: int| 0 <= q < old(self).window_waiters@.len()
+                        && old(self).window_waiters@[q].0 == gpu
+                    {
+                        windows_has(final(self).windows@, gpu)
+                            && em.len() == 2
+                            && em[1] is WindowGranted
+                    } else {
+                        !windows_has(final(self).windows@, gpu)
+                    }
+                } else {
+                    final(self).windows@ == old(self).windows@
+                        && final(self).window_waiters@ == old(self).window_waiters@
+                        && em =~= seq![ReclaimOutput::WindowRefused { owner, gpu, tag: 0 }]
+                }
+            }),
     {
-        match self.find_window(gpu) {
+        let ghost pre_out = self.outputs.view();
+        let win = self.find_window(gpu);
+        match win {
             Some(w_idx) if owner_eq(self.windows[w_idx].1, owner) => {
-                self.outputs.push_back(ReclaimOutput::WindowExited { owner, gpu });
+                let exit_out = ReclaimOutput::WindowExited { owner, gpu };
+                self.outputs.push_back(exit_out);
+                let ghost mid_out = self.outputs.view();
+                proof {
+                    lemma_outputs_grew_push(pre_out, pre_out, exit_out);
+                    assert(old(self).windows@[w_idx as int].0 == gpu);
+                    assert(old(self).windows@[w_idx as int].1 == owner);
+                }
                 self.release_window_at(w_idx);
+                let ghost after_rel_out = self.outputs.view();
+                proof {
+                    lemma_outputs_grew_trans(pre_out, mid_out, after_rel_out);
+                    assert(emitted_outputs(pre_out, mid_out) =~= seq![exit_out]);
+                    assert(emitted_outputs(pre_out, after_rel_out) =~= seq![exit_out] + emitted_outputs(mid_out, after_rel_out));
+                    assert(emitted_outputs(pre_out, after_rel_out)[0] == exit_out);
+                }
                 if self.find_window(gpu).is_none() && self.has_pending_on(gpu) {
-                    self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
+                    let retry_out = ReclaimOutput::RetryPending { gpu };
+                    self.outputs.push_back(retry_out);
+                    proof {
+                        lemma_outputs_grew_push(pre_out, after_rel_out, retry_out);
+                        assert(emitted_outputs(pre_out, self.outputs.view())[0] == exit_out);
+                    }
                 }
             }
             _ => {
-                self.outputs.push_back(ReclaimOutput::WindowRefused { owner, gpu, tag: 0 });
+                proof {
+                    if exists|w: int| 0 <= w < old(self).windows@.len()
+                        && old(self).windows@[w].0 == gpu
+                        && old(self).windows@[w].1 == owner
+                    {
+                        let w = choose|w: int| 0 <= w < old(self).windows@.len()
+                            && old(self).windows@[w].0 == gpu
+                            && old(self).windows@[w].1 == owner;
+                        assert(windows_has(old(self).windows@, gpu));
+                        match win {
+                            Some(wi) => {
+                                assert(wi as int == w);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                let out = ReclaimOutput::WindowRefused { owner, gpu, tag: 0 };
+                self.outputs.push_back(out);
+                proof {
+                    lemma_outputs_grew_push(pre_out, pre_out, out);
+                }
             }
         }
     }
@@ -2183,7 +3277,20 @@ impl ReclaimQueue {
             },
         ensures
             final(self).wf(),
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            match drop_live {
+                Some(p) => !live_contains(final(self).live_procs@, p),
+                None => final(self).live_procs@ == old(self).live_procs@,
+            },
+            owner_purged(
+                *old(self),
+                *final(self),
+                owner,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
     {
+        let ghost pre_out = self.outputs.view();
+        let ghost pre_pending = self.pending@;
         // Step 1: strip `owner` from every GPU's window wait queue first so promoting waiters
         // cannot promote the departed `owner`.
         let mut new_waiters: Vec<(LocationId, Vec<(WindowOwner, u64)>)> = Vec::new();
@@ -2192,6 +3299,11 @@ impl ReclaimQueue {
             invariant
                 0 <= qi <= self.window_waiters@.len(),
                 self.wf(),
+                self.outputs.view() == pre_out,
+                self.pending@ == pre_pending,
+                self.demands@ == old(self).demands@,
+                self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
+                self.live_procs@ == old(self).live_procs@,
                 forall|a: int, b: int|
                     0 <= a < b < new_waiters@.len() ==> new_waiters@[a].0 != new_waiters@[b].0,
                 forall|a: int| 0 <= a < new_waiters@.len() ==> {
@@ -2274,6 +3386,11 @@ impl ReclaimQueue {
             invariant
                 0 <= wi <= remaining <= self.windows@.len(),
                 self.wf(),
+                self.pending@ == pre_pending,
+                self.demands@ == old(self).demands@,
+                self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
+                self.live_procs@ == old(self).live_procs@,
+                outputs_grew(pre_out, self.outputs.view()),
                 forall|a: int| 0 <= a < wi ==> self.windows@[a].1 != owner,
                 forall|a: int| remaining <= a < self.windows@.len() ==> self.windows@[a].1 != owner,
                 forall|a: int, u: int|
@@ -2286,9 +3403,11 @@ impl ReclaimQueue {
                 Self::push_unique_gpu(&mut touched_gpus, win_gpu);
                 let ghost prev_wins = self.windows@;
                 let ghost prev_waiters = self.window_waiters@;
+                let ghost mid_out = self.outputs.view();
                 self.release_window_at(wi);
                 remaining -= 1;
                 proof {
+                    lemma_outputs_grew_trans(pre_out, mid_out, self.outputs.view());
                     assert forall|a: int| 0 <= a < wi implies self.windows@[a].1 != owner by {
                         assert(self.windows@[a] == prev_wins[a]);
                     };
@@ -2317,7 +3436,11 @@ impl ReclaimQueue {
             invariant
                 0 <= pi <= self.pending@.len(),
                 self.wf(),
+                self.pending@ == pre_pending,
                 self.demands@ == prev_demands,
+                self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
+                self.live_procs@ == old(self).live_procs@,
+                outputs_grew(pre_out, self.outputs.view()),
                 forall|a: int| 0 <= a < self.windows@.len() ==> self.windows@[a].1 != owner,
                 forall|a: int, u: int|
                     0 <= a < self.window_waiters@.len() && 0 <= u < self.window_waiters@[a].1@.len()
@@ -2340,18 +3463,53 @@ impl ReclaimQueue {
                     })
                     &&& exists|s: int| 0 <= s < pi && self.pending@[s].id == pe.id
                 },
+                forall|s: int|
+                    0 <= s < pi && pre_pending[s].requester == owner ==>
+                        emitted_outputs(pre_out, self.outputs.view()).contains(
+                            ReclaimOutput::PendingRefused {
+                                id: pre_pending[s].id,
+                                requester: owner,
+                                gpu: pre_pending[s].gpu,
+                                reason: ReclaimRefusal::RequesterGone,
+                            },
+                        ),
             decreases self.pending@.len() - pi,
         {
             let entry = &self.pending[pi];
             if owner_eq(entry.requester, owner) {
                 Self::push_unique_gpu(&mut touched_gpus, entry.gpu);
-                self.outputs.push_back(ReclaimOutput::PendingRefused {
+                let ghost mid_out = self.outputs.view();
+                let out = ReclaimOutput::PendingRefused {
                     id: entry.id,
                     requester: entry.requester,
                     gpu: entry.gpu,
                     reason: ReclaimRefusal::RequesterGone,
-                });
+                };
+                self.outputs.push_back(out);
                 proof {
+                    lemma_outputs_grew_push(pre_out, mid_out, out);
+                    let em = emitted_outputs(pre_out, self.outputs.view());
+                    let prev_em = emitted_outputs(pre_out, mid_out);
+                    assert(em[em.len() - 1] == out);
+                    assert forall|s: int|
+                        0 <= s < pi + 1 && pre_pending[s].requester == owner
+                    implies em.contains(ReclaimOutput::PendingRefused {
+                        id: pre_pending[s].id,
+                        requester: owner,
+                        gpu: pre_pending[s].gpu,
+                        reason: ReclaimRefusal::RequesterGone,
+                    }) by {
+                        if s < pi {
+                            let target = ReclaimOutput::PendingRefused {
+                                id: pre_pending[s].id,
+                                requester: owner,
+                                gpu: pre_pending[s].gpu,
+                                reason: ReclaimRefusal::RequesterGone,
+                            };
+                            let idx = choose|idx: int| 0 <= idx < prev_em.len() && prev_em[idx] == target;
+                            assert(em[idx] == target);
+                        }
+                    };
                     assert forall|a: int| 0 <= a < kept@.len() implies {
                         let pe = #[trigger] kept@[a];
                         exists|s: int| 0 <= s < pi + 1 && self.pending@[s].id == pe.id
@@ -2376,7 +3534,7 @@ impl ReclaimQueue {
                     deployment: entry.deployment,
                     epoch: entry.epoch,
                     bytes: entry.bytes,
-                    targets: Self::clone_targets(&entry.targets),
+                    targets: copy_vec(&entry.targets),
                 });
                 proof {
                     let pe = self.pending@[pi as int];
@@ -2475,7 +3633,7 @@ impl ReclaimQueue {
                 Self::push_unique_gpu(&mut touched_gpus, ov.gpu);
             } else {
                 let ghost prev_ko = kept_ov@;
-                let src_targets = Self::clone_targets(&ov.targets);
+                let src_targets = copy_vec(&ov.targets);
                 kept_ov.push(OverrunEntry {
                     owner: ov.owner,
                     gpu: ov.gpu,
@@ -2585,8 +3743,11 @@ impl ReclaimQueue {
         // Step 5: rebuild standing demands from surviving pending and overrun entries (keeping
         // demands against this departed process's epoch alive as long as another owner still needs
         // it!).
+        let ghost before_rb_out = self.outputs.view();
         self.rebuild_demands();
+        let ghost after_rb_out = self.outputs.view();
         proof {
+            lemma_outputs_grew_trans(pre_out, before_rb_out, after_rb_out);
             lemma_subset_preserves_no_self_demand(
                 prev_demands,
                 self.pending@,
@@ -2595,27 +3756,47 @@ impl ReclaimQueue {
             );
         }
         self.emit_retry_for_nonempty(&touched_gpus);
-    }
-
-    fn clone_targets(src: &Vec<(DeploymentId, EpochId)>) -> (res: Vec<(DeploymentId, EpochId)>)
-        ensures
-            res@ =~= src@,
-    {
-        let mut out: Vec<(DeploymentId, EpochId)> = Vec::new();
-        let mut i: usize = 0;
-        while i < src.len()
-            invariant
-                0 <= i <= src@.len(),
-                out@ =~= src@.take(i as int),
-            decreases src@.len() - i,
-        {
-            out.push(src[i]);
-            i += 1;
-        }
         proof {
-            assert(src@.take(src@.len() as int) =~= src@);
+            lemma_outputs_grew_trans(pre_out, after_rb_out, self.outputs.view());
+            let em_all = emitted_outputs(pre_out, self.outputs.view());
+            let em_before = emitted_outputs(pre_out, before_rb_out);
+            let em_rb = emitted_outputs(before_rb_out, after_rb_out);
+            let em_rt = emitted_outputs(after_rb_out, self.outputs.view());
+            assert(em_all =~= (em_before + em_rb) + em_rt);
+            assert forall|s: int|
+                0 <= s < pre_pending.len() && pre_pending[s].requester == owner
+            implies em_all.contains(ReclaimOutput::PendingRefused {
+                id: pre_pending[s].id,
+                requester: owner,
+                gpu: pre_pending[s].gpu,
+                reason: ReclaimRefusal::RequesterGone,
+            }) by {
+                let target = ReclaimOutput::PendingRefused {
+                    id: pre_pending[s].id,
+                    requester: owner,
+                    gpu: pre_pending[s].gpu,
+                    reason: ReclaimRefusal::RequesterGone,
+                };
+                let idx = choose|idx: int| 0 <= idx < em_before.len() && em_before[idx] == target;
+                assert(em_all[idx] == target);
+            };
+            assert forall|i: int|
+                0 <= i < prev_demands.len()
+                && !demands_has(self.demands@, prev_demands[i].gpu, prev_demands[i].deployment, prev_demands[i].epoch)
+            implies em_all.contains(ReclaimOutput::LiftReclaim {
+                gpu: prev_demands[i].gpu,
+                deployment: prev_demands[i].deployment,
+                epoch: prev_demands[i].epoch,
+            }) by {
+                let target = ReclaimOutput::LiftReclaim {
+                    gpu: prev_demands[i].gpu,
+                    deployment: prev_demands[i].deployment,
+                    epoch: prev_demands[i].epoch,
+                };
+                let idx = choose|idx: int| 0 <= idx < em_rb.len() && em_rb[idx] == target;
+                assert(em_all[em_before.len() + idx] == target);
+            };
         }
-        out
     }
 
     fn dedup_targets(
@@ -2640,7 +3821,12 @@ impl ReclaimQueue {
             let pair = raw[i];
             let forbidden = match (self_dep, self_ep) {
                 (Some(d), Some(e)) => {
-                    e > 0 && pair.0 == d && if allow_self { pair.1 > e } else { pair.1 >= e }
+                    pair.0 == d
+                        && if e > 0 {
+                            if allow_self { pair.1 > e } else { pair.1 >= e }
+                        } else {
+                            !allow_self && pair.1 == 0
+                        }
                 }
                 _ => false,
             };
@@ -2682,16 +3868,48 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            reclaimable ==> reclaimable_has(final(self).reclaimable_epochs@, deployment, epoch),
+            !reclaimable ==> final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            live_contains(final(self).live_procs@, proc_id),
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).pending@ == old(self).pending@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).demands@ == old(self).demands@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            live_contains(old(self).live_procs@, proc_id) ==> (
+                final(self).live_procs@ == old(self).live_procs@
+                    && emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).len() == 0
+            ),
+            !live_contains(old(self).live_procs@, proc_id) ==> forall|di: int|
+                0 <= di < old(self).demands@.len()
+                && old(self).demands@[di].deployment == deployment
+                && old(self).demands@[di].epoch == epoch
+                && !old(self).demands@[di].exhausted ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).contains(
+                        ReclaimOutput::SendReclaim {
+                            proc_id,
+                            gpu: old(self).demands@[di].gpu,
+                            deployment,
+                            epoch,
+                            bytes: old(self).demands@[di].bytes,
+                        },
+                    ),
     {
         if reclaimable && self.find_reclaimable(deployment, epoch).is_none() {
             self.reclaimable_epochs.push((deployment, epoch));
+            proof {
+                assert(self.reclaimable_epochs@[self.reclaimable_epochs@.len() - 1] == (deployment, epoch));
+            }
         }
         if self.find_live(proc_id).is_some() {
             return;
         }
         let ghost prev_live = self.live_procs@;
+        let ghost pre_out = self.outputs.view();
         self.live_procs.push((proc_id, deployment, epoch));
         proof {
+            assert(self.live_procs@[self.live_procs@.len() - 1].0 == proc_id);
             assert forall|o: WindowOwner| owner_live(prev_live, o) implies owner_live(self.live_procs@, o) by {
                 match o {
                     WindowOwner::TransferServer => {}
@@ -2725,17 +3943,72 @@ impl ReclaimQueue {
             invariant
                 0 <= i <= self.demands@.len(),
                 self.wf(),
+                reclaimable ==> reclaimable_has(self.reclaimable_epochs@, deployment, epoch),
+                !reclaimable ==> self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
+                live_contains(self.live_procs@, proc_id),
+                self.windows@ == old(self).windows@,
+                self.window_waiters@ == old(self).window_waiters@,
+                self.pending@ == old(self).pending@,
+                self.overruns@ == old(self).overruns@,
+                self.demands@ == old(self).demands@,
+                outputs_grew(pre_out, self.outputs.view()),
+                forall|di: int|
+                    0 <= di < i
+                    && self.demands@[di].deployment == deployment
+                    && self.demands@[di].epoch == epoch
+                    && !self.demands@[di].exhausted ==>
+                        emitted_outputs(pre_out, self.outputs.view()).contains(
+                            ReclaimOutput::SendReclaim {
+                                proc_id,
+                                gpu: self.demands@[di].gpu,
+                                deployment,
+                                epoch,
+                                bytes: self.demands@[di].bytes,
+                            },
+                        ),
             decreases self.demands@.len() - i,
         {
             let dem = self.demands[i];
             if dem.deployment == deployment && dem.epoch == epoch && !dem.exhausted {
-                self.outputs.push_back(ReclaimOutput::SendReclaim {
+                let ghost mid = self.outputs.view();
+                let out = ReclaimOutput::SendReclaim {
                     proc_id,
                     gpu: dem.gpu,
                     deployment,
                     epoch,
                     bytes: dem.bytes,
-                });
+                };
+                self.outputs.push_back(out);
+                proof {
+                    lemma_outputs_grew_push(pre_out, mid, out);
+                    let em = emitted_outputs(pre_out, self.outputs.view());
+                    let prev_em = emitted_outputs(pre_out, mid);
+                    assert(em[em.len() - 1] == out);
+                    assert forall|di: int|
+                        0 <= di < i + 1
+                        && self.demands@[di].deployment == deployment
+                        && self.demands@[di].epoch == epoch
+                        && !self.demands@[di].exhausted
+                    implies em.contains(ReclaimOutput::SendReclaim {
+                        proc_id,
+                        gpu: self.demands@[di].gpu,
+                        deployment,
+                        epoch,
+                        bytes: self.demands@[di].bytes,
+                    }) by {
+                        if di < i {
+                            let target = ReclaimOutput::SendReclaim {
+                                proc_id,
+                                gpu: self.demands@[di].gpu,
+                                deployment,
+                                epoch,
+                                bytes: self.demands@[di].bytes,
+                            };
+                            let idx = choose|idx: int| 0 <= idx < prev_em.len() && prev_em[idx] == target;
+                            assert(em[idx] == target);
+                        }
+                    };
+                }
             }
             i += 1;
         }
@@ -2746,9 +4019,31 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            !reclaimable_has(final(self).reclaimable_epochs@, deployment, epoch),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).pending@ == old(self).pending@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).demands@ == old(self).demands@,
+            final(self).outputs.view() == old(self).outputs.view(),
     {
         if let Some(idx) = self.find_reclaimable(deployment, epoch) {
+            let ghost prev_rec = self.reclaimable_epochs@;
             let _ = self.reclaimable_epochs.remove(idx);
+            proof {
+                assert(!reclaimable_has(self.reclaimable_epochs@, deployment, epoch)) by {
+                    if exists|j: int| 0 <= j < self.reclaimable_epochs@.len()
+                        && self.reclaimable_epochs@[j] == (deployment, epoch)
+                    {
+                        let j = choose|j: int| 0 <= j < self.reclaimable_epochs@.len()
+                            && self.reclaimable_epochs@[j] == (deployment, epoch);
+                        let src = if j < idx { j } else { j + 1 };
+                        assert(src != idx as int);
+                        assert(prev_rec[src] == prev_rec[idx as int]);
+                    }
+                };
+            }
         }
     }
 
@@ -2764,7 +4059,42 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            bytes == 0 ==> (
+                !overruns_has(final(self).overruns@, owner, gpu, item)
+                    && final(self).pending@ == old(self).pending@
+                    && lifted_demands_emitted(
+                        old(self).demands@,
+                        final(self).demands@,
+                        emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+                    )
+            ),
+            bytes > 0 && !owner_live(old(self).live_procs@, owner) ==> (
+                final(self).pending@ == old(self).pending@
+                    && final(self).overruns@ == old(self).overruns@
+                    && final(self).demands@ == old(self).demands@
+                    && final(self).outputs.view() == old(self).outputs.view()
+            ),
+            bytes > 0 && owner_live(old(self).live_procs@, owner) ==> (
+                overruns_has(final(self).overruns@, owner, gpu, item)
+                    && lifted_demands_emitted(
+                        old(self).demands@,
+                        final(self).demands@,
+                        emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+                    )
+                    && changed_demands_notified(
+                        final(self).live_procs@,
+                        old(self).demands@,
+                        final(self).demands@,
+                        emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+                    )
+            ),
     {
+        let ghost pre_out = self.outputs.view();
         if bytes == 0 {
             let Some(oi) = self.find_overrun(owner, gpu, item) else {
                 return;
@@ -2774,7 +4104,24 @@ impl ReclaimQueue {
             let ghost prev_overruns = self.overruns@;
             let _ = self.overruns.remove(oi);
             self.rebuild_demands();
+            let ghost after_rb_out = self.outputs.view();
             proof {
+                assert(!overruns_has(self.overruns@, owner, gpu, item)) by {
+                    if exists|j: int| 0 <= j < self.overruns@.len()
+                        && self.overruns@[j].owner == owner
+                        && self.overruns@[j].gpu == gpu
+                        && self.overruns@[j].item == item
+                    {
+                        let j = choose|j: int| 0 <= j < self.overruns@.len()
+                            && self.overruns@[j].owner == owner
+                            && self.overruns@[j].gpu == gpu
+                            && self.overruns@[j].item == item;
+                        let src = if j < oi { j } else { j + 1 };
+                        assert(src != oi as int);
+                        assert((prev_overruns[src].owner, prev_overruns[src].gpu, prev_overruns[src].item)
+                            == (prev_overruns[oi as int].owner, prev_overruns[oi as int].gpu, prev_overruns[oi as int].item));
+                    }
+                };
                 assert forall|pi: int| 0 <= pi < self.pending@.len() implies {
                     let pe = #[trigger] self.pending@[pi];
                     &&& (match (pe.deployment, pe.epoch) {
@@ -2830,7 +4177,29 @@ impl ReclaimQueue {
                 );
             }
             if self.overrun_on(gpu) == 0 && self.has_pending_on(gpu) {
-                self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
+                let retry_out = ReclaimOutput::RetryPending { gpu };
+                self.outputs.push_back(retry_out);
+                proof {
+                    lemma_outputs_grew_push(pre_out, after_rb_out, retry_out);
+                    let em_all = emitted_outputs(pre_out, self.outputs.view());
+                    let em_rb = emitted_outputs(pre_out, after_rb_out);
+                    assert forall|i: int|
+                        0 <= i < prev_demands.len()
+                        && !demands_has(self.demands@, prev_demands[i].gpu, prev_demands[i].deployment, prev_demands[i].epoch)
+                    implies em_all.contains(ReclaimOutput::LiftReclaim {
+                        gpu: prev_demands[i].gpu,
+                        deployment: prev_demands[i].deployment,
+                        epoch: prev_demands[i].epoch,
+                    }) by {
+                        let target = ReclaimOutput::LiftReclaim {
+                            gpu: prev_demands[i].gpu,
+                            deployment: prev_demands[i].deployment,
+                            epoch: prev_demands[i].epoch,
+                        };
+                        let idx = choose|idx: int| 0 <= idx < em_rb.len() && em_rb[idx] == target;
+                        assert(em_all[idx] == target);
+                    };
+                }
             }
             return;
         }
@@ -2861,10 +4230,9 @@ impl ReclaimQueue {
                 }
             };
         }
-        let notify = Self::clone_targets(&targets);
-        let prev_bytes = match self.find_overrun(owner, gpu, item) {
+        let prev_demands = copy_vec(&self.demands);
+        match self.find_overrun(owner, gpu, item) {
             Some(oi) => {
-                let prev = self.overruns[oi].bytes;
                 let ghost prev_ov = self.overruns@;
                 self.overruns.set(
                     oi,
@@ -2877,6 +4245,9 @@ impl ReclaimQueue {
                     },
                 );
                 proof {
+                    assert(self.overruns@[oi as int].owner == owner
+                        && self.overruns@[oi as int].gpu == gpu
+                        && self.overruns@[oi as int].item == item);
                     assert forall|a: int, b: int| 0 <= a < b < self.overruns@.len() implies
                         (self.overruns@[a].owner, self.overruns@[a].gpu, self.overruns@[a].item)
                             != (self.overruns@[b].owner, self.overruns@[b].gpu, self.overruns@[b].item) by {
@@ -2886,7 +4257,6 @@ impl ReclaimQueue {
                             == (prev_ov[b].owner, prev_ov[b].gpu, prev_ov[b].item));
                     };
                 }
-                prev
             }
             None => {
                 self.overruns.push(OverrunEntry {
@@ -2896,28 +4266,180 @@ impl ReclaimQueue {
                     bytes,
                     targets,
                 });
-                0
+                proof {
+                    let last = (self.overruns@.len() - 1) as int;
+                    assert(self.overruns@[last].owner == owner
+                        && self.overruns@[last].gpu == gpu
+                        && self.overruns@[last].item == item);
+                }
             }
-        };
+        }
         self.rebuild_demands();
+        let ghost mid_demands = self.demands@;
+        let ghost after_rb_out = self.outputs.view();
         self.evict_targeted_pending();
-        if bytes != prev_bytes {
-            let mut ti: usize = 0;
-            while ti < notify.len()
-                invariant
-                    0 <= ti <= notify@.len(),
-                    self.wf(),
-                decreases notify@.len() - ti,
-            {
-                let (td, te) = notify[ti];
-                if let Some(di) = self.find_demand(gpu, td, te) {
-                    let dem = self.demands[di];
-                    if !dem.exhausted {
-                        self.emit_reclaim_to_epoch(gpu, td, te, dem.bytes);
+        let ghost after_ev_out = self.outputs.view();
+        self.emit_changed_demands(&prev_demands);
+        proof {
+            lemma_outputs_grew_trans(pre_out, after_rb_out, after_ev_out);
+            lemma_outputs_grew_trans(pre_out, after_ev_out, self.outputs.view());
+            let em_rb = emitted_outputs(pre_out, after_rb_out);
+            let em_ev = emitted_outputs(after_rb_out, after_ev_out);
+            let em_ch = emitted_outputs(after_ev_out, self.outputs.view());
+            let em_all = emitted_outputs(pre_out, self.outputs.view());
+            lemma_lifted_demands_trans(prev_demands@, mid_demands, self.demands@, em_rb, em_ev, em_all);
+            assert forall|di: int, li: int|
+                0 <= di < self.demands@.len()
+                && 0 <= li < self.live_procs@.len()
+                && !self.demands@[di].exhausted
+                && demand_changed(prev_demands@, self.demands@[di])
+                && self.live_procs@[li].1 == self.demands@[di].deployment
+                && self.live_procs@[li].2 == self.demands@[di].epoch
+            implies em_all.contains(ReclaimOutput::SendReclaim {
+                proc_id: self.live_procs@[li].0,
+                gpu: self.demands@[di].gpu,
+                deployment: self.demands@[di].deployment,
+                epoch: self.demands@[di].epoch,
+                bytes: self.demands@[di].bytes,
+            }) by {
+                let target = ReclaimOutput::SendReclaim {
+                    proc_id: self.live_procs@[li].0,
+                    gpu: self.demands@[di].gpu,
+                    deployment: self.demands@[di].deployment,
+                    epoch: self.demands@[di].epoch,
+                    bytes: self.demands@[di].bytes,
+                };
+                assert(em_ch.contains(target));
+            };
+        }
+    }
+
+    fn do_enqueue_zero_shortfall(
+        &mut self,
+        id: PendingId,
+        requester: WindowOwner,
+        gpu: LocationId,
+        deployment: Option<DeploymentId>,
+        epoch: Option<EpochId>,
+    )
+        requires
+            old(self).wf(),
+            owner_live(old(self).live_procs@, requester),
+            !pending_has(old(self).pending@, id),
+            match (deployment, epoch) {
+                (Some(d), Some(e)) => !demands_has(old(self).demands@, gpu, d, e),
+                _ => true,
+            },
+        ensures
+            final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            final(self).demands@ == old(self).demands@,
+            pending_has(final(self).pending@, id),
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            emitted_outputs(old(self).outputs.view(), final(self).outputs.view())
+                =~= seq![ReclaimOutput::PendingQueued { id, gpu }],
+            lifted_demands_emitted(
+                old(self).demands@,
+                final(self).demands@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
+            changed_demands_notified(
+                final(self).live_procs@,
+                old(self).demands@,
+                final(self).demands@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
+    {
+        let ghost pre_out = self.outputs.view();
+        let ghost prev_pending = self.pending@;
+        self.pending.push(PendingEntry {
+            id,
+            requester,
+            gpu,
+            deployment,
+            epoch,
+            bytes: 0,
+            targets: Vec::new(),
+        });
+        let out = ReclaimOutput::PendingQueued { id, gpu };
+        self.outputs.push_back(out);
+        proof {
+            lemma_outputs_grew_push(pre_out, pre_out, out);
+            let em = emitted_outputs(pre_out, self.outputs.view());
+            assert(em[0] == out);
+            assert(self.pending@[self.pending@.len() - 1].id == id);
+            assert forall|i: int| 0 <= i < self.demands@.len() implies {
+                let dem = #[trigger] self.demands@[i];
+                &&& dem.bytes > 0
+                &&& demand_backed(self.pending@, self.overruns@, dem.gpu, dem.deployment, dem.epoch)
+            } by {
+                let dem = self.demands@[i];
+                assert(demand_backed(prev_pending, self.overruns@, dem.gpu, dem.deployment, dem.epoch));
+                if exists|pi: int|
+                    0 <= pi < prev_pending.len()
+                    && prev_pending[pi].gpu == dem.gpu
+                    && targets_has(prev_pending[pi].targets@, dem.deployment, dem.epoch)
+                {
+                    let pi = choose|pi: int|
+                        0 <= pi < prev_pending.len()
+                        && prev_pending[pi].gpu == dem.gpu
+                        && targets_has(prev_pending[pi].targets@, dem.deployment, dem.epoch);
+                    assert(self.pending@[pi] == prev_pending[pi]);
+                }
+            };
+            assert forall|pi: int, ti: int|
+                0 <= pi < self.pending@.len() && 0 <= ti < self.pending@[pi].targets@.len() implies {
+                    let tgt = #[trigger] self.pending@[pi].targets@[ti];
+                    demand_covers(self.demands@, self.pending@[pi].gpu, tgt.0, tgt.1, self.pending@[pi].bytes)
+                } by {
+                if pi < prev_pending.len() {
+                    assert(self.pending@[pi] == prev_pending[pi]);
+                } else {
+                    assert(self.pending@[pi].targets@.len() == 0);
+                }
+            };
+            assert forall|pi: int, di: int|
+                0 <= pi < self.pending@.len() && 0 <= di < self.demands@.len() implies
+                    !(self.pending@[pi].gpu == self.demands@[di].gpu
+                        && self.pending@[pi].deployment == Some(self.demands@[di].deployment)
+                        && self.pending@[pi].epoch == Some(self.demands@[di].epoch)) by {
+                if pi < prev_pending.len() {
+                    assert(self.pending@[pi] == prev_pending[pi]);
+                } else {
+                    let dem = self.demands@[di];
+                    if self.pending@[pi].gpu == dem.gpu
+                        && self.pending@[pi].deployment == Some(dem.deployment)
+                        && self.pending@[pi].epoch == Some(dem.epoch)
+                    {
+                        assert(demands_has(self.demands@, gpu, dem.deployment, dem.epoch));
                     }
                 }
-                ti += 1;
-            }
+            };
+            assert forall|di: int| 0 <= di < self.demands@.len() implies
+                !demand_changed(old(self).demands@, self.demands@[di]) by {
+                assert(demands_has(old(self).demands@, self.demands@[di].gpu, self.demands@[di].deployment, self.demands@[di].epoch)) by {
+                    assert(old(self).demands@[di] == self.demands@[di]);
+                };
+                if exists|oj: int|
+                    0 <= oj < old(self).demands@.len()
+                    && (#[trigger] old(self).demands@[oj]).gpu == self.demands@[di].gpu
+                    && old(self).demands@[oj].deployment == self.demands@[di].deployment
+                    && old(self).demands@[oj].epoch == self.demands@[di].epoch
+                    && old(self).demands@[oj].bytes != self.demands@[di].bytes
+                {
+                    let oj = choose|oj: int|
+                        0 <= oj < old(self).demands@.len()
+                        && old(self).demands@[oj].gpu == self.demands@[di].gpu
+                        && old(self).demands@[oj].deployment == self.demands@[di].deployment
+                        && old(self).demands@[oj].epoch == self.demands@[di].epoch
+                        && old(self).demands@[oj].bytes != self.demands@[di].bytes;
+                    assert(oj == di);
+                }
+            };
         }
     }
 
@@ -2935,114 +4457,107 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            ({
+                let em = emitted_outputs(old(self).outputs.view(), final(self).outputs.view());
+                ||| (
+                    pending_has(final(self).pending@, id)
+                        && em.contains(ReclaimOutput::PendingQueued { id, gpu })
+                        && (forall|k: int| 0 <= k < em.len() ==> !output_refuses_id(em[k], id))
+                        && lifted_demands_emitted(old(self).demands@, final(self).demands@, em)
+                        && changed_demands_notified(
+                            final(self).live_procs@,
+                            old(self).demands@,
+                            final(self).demands@,
+                            em,
+                        )
+                )
+                ||| (
+                    final(self).pending@ == old(self).pending@
+                        && final(self).demands@ == old(self).demands@
+                        && em.len() == 1
+                        && exists|r: ReclaimRefusal|
+                            em[0] == ReclaimOutput::PendingRefused { id, requester, gpu, reason: r }
+                )
+            }),
     {
+        let ghost pre_out = self.outputs.view();
         if !self.is_owner_live(requester) || self.find_pending(id).is_some() {
-            self.outputs.push_back(ReclaimOutput::PendingRefused {
+            let out = ReclaimOutput::PendingRefused {
                 id,
                 requester,
                 gpu,
                 reason: ReclaimRefusal::Invalid,
-            });
+            };
+            self.outputs.push_back(out);
+            proof { lemma_outputs_grew_push(pre_out, pre_out, out); }
             return;
         }
         // Prevent circular wait: never enqueue a caller whose `(deployment, epoch)` is already
         // targeted by an active standing reclaim demand on `gpu`.
         if let (Some(d), Some(e)) = (deployment, epoch) {
             if self.find_demand(gpu, d, e).is_some() {
-                self.outputs.push_back(ReclaimOutput::PendingRefused {
+                let out = ReclaimOutput::PendingRefused {
                     id,
                     requester,
                     gpu,
                     reason: ReclaimRefusal::NothingToReclaim,
-                });
+                };
+                self.outputs.push_back(out);
+                proof { lemma_outputs_grew_push(pre_out, pre_out, out); }
                 return;
             }
         }
         if bytes == 0 {
             if raw_targets.len() > 0 {
-                self.outputs.push_back(ReclaimOutput::PendingRefused {
+                let out = ReclaimOutput::PendingRefused {
                     id,
                     requester,
                     gpu,
                     reason: ReclaimRefusal::Invalid,
-                });
+                };
+                self.outputs.push_back(out);
+                proof { lemma_outputs_grew_push(pre_out, pre_out, out); }
                 return;
             }
-            let ghost prev_pending = self.pending@;
-            self.pending.push(PendingEntry {
-                id,
-                requester,
-                gpu,
-                deployment,
-                epoch,
-                bytes: 0,
-                targets: Vec::new(),
-            });
+            self.do_enqueue_zero_shortfall(id, requester, gpu, deployment, epoch);
             proof {
-                assert forall|i: int| 0 <= i < self.demands@.len() implies {
-                    let dem = #[trigger] self.demands@[i];
-                    &&& dem.bytes > 0
-                    &&& demand_backed(self.pending@, self.overruns@, dem.gpu, dem.deployment, dem.epoch)
-                } by {
-                    let dem = self.demands@[i];
-                    assert(demand_backed(prev_pending, self.overruns@, dem.gpu, dem.deployment, dem.epoch));
-                    if exists|pi: int|
-                        0 <= pi < prev_pending.len()
-                        && prev_pending[pi].gpu == dem.gpu
-                        && targets_has(prev_pending[pi].targets@, dem.deployment, dem.epoch)
-                    {
-                        let pi = choose|pi: int|
-                            0 <= pi < prev_pending.len()
-                            && prev_pending[pi].gpu == dem.gpu
-                            && targets_has(prev_pending[pi].targets@, dem.deployment, dem.epoch);
-                        assert(self.pending@[pi] == prev_pending[pi]);
-                    }
-                };
-                assert forall|pi: int, ti: int|
-                    0 <= pi < self.pending@.len() && 0 <= ti < self.pending@[pi].targets@.len() implies {
-                        let tgt = #[trigger] self.pending@[pi].targets@[ti];
-                        demand_covers(self.demands@, self.pending@[pi].gpu, tgt.0, tgt.1, self.pending@[pi].bytes)
-                    } by {
-                    if pi < prev_pending.len() {
-                        assert(self.pending@[pi] == prev_pending[pi]);
-                    } else {
-                        assert(self.pending@[pi].targets@.len() == 0);
-                    }
-                };
-                assert forall|pi: int, di: int|
-                    0 <= pi < self.pending@.len() && 0 <= di < self.demands@.len() implies
-                        !(self.pending@[pi].gpu == self.demands@[di].gpu
-                            && self.pending@[pi].deployment == Some(self.demands@[di].deployment)
-                            && self.pending@[pi].epoch == Some(self.demands@[di].epoch)) by {
-                    if pi < prev_pending.len() {
-                        assert(self.pending@[pi] == prev_pending[pi]);
-                    } else {
-                        let dem = self.demands@[di];
-                        if self.pending@[pi].gpu == dem.gpu
-                            && self.pending@[pi].deployment == Some(dem.deployment)
-                            && self.pending@[pi].epoch == Some(dem.epoch)
-                        {
-                            assert(demands_has(self.demands@, gpu, dem.deployment, dem.epoch));
-                        }
-                    }
-                };
+                let em = emitted_outputs(pre_out, self.outputs.view());
+                assert(em[0] == ReclaimOutput::PendingQueued { id, gpu });
+                assert(em.contains(ReclaimOutput::PendingQueued { id, gpu }));
             }
-            self.outputs.push_back(ReclaimOutput::PendingQueued { id, gpu });
             return;
         }
         let targets = Self::dedup_targets(&raw_targets, deployment, epoch, false);
         if targets.len() == 0 {
-            self.outputs.push_back(ReclaimOutput::PendingRefused {
+            let out = ReclaimOutput::PendingRefused {
                 id,
                 requester,
                 gpu,
                 reason: ReclaimRefusal::NothingToReclaim,
-            });
+            };
+            self.outputs.push_back(out);
+            proof { lemma_outputs_grew_push(pre_out, pre_out, out); }
             return;
         }
-        let notify = Self::clone_targets(&targets);
+        if self.all_targets_already_exhausted(gpu, bytes, &targets) {
+            let out = ReclaimOutput::PendingRefused {
+                id,
+                requester,
+                gpu,
+                reason: ReclaimRefusal::Exhausted,
+            };
+            self.outputs.push_back(out);
+            proof { lemma_outputs_grew_push(pre_out, pre_out, out); }
+            return;
+        }
+        let prev_demands = copy_vec(&self.demands);
         let ghost prev_pending = self.pending@;
-        let ghost prev_demands = self.demands@;
         self.pending.push(PendingEntry {
             id,
             requester,
@@ -3052,92 +4567,138 @@ impl ReclaimQueue {
             bytes,
             targets,
         });
+        let ghost pushed_pending = self.pending@;
+        let ghost new_idx = (self.pending@.len() - 1) as int;
         self.rebuild_demands();
-        let new_idx = self.pending.len() - 1;
-        if self.all_targets_exhausted(&self.pending[new_idx]) {
-            let entry = self.pending.remove(new_idx);
-            self.outputs.push_back(ReclaimOutput::PendingRefused {
-                id: entry.id,
-                requester: entry.requester,
-                gpu: entry.gpu,
-                reason: ReclaimRefusal::Exhausted,
-            });
-            self.rebuild_demands();
-            proof {
-                assert(self.pending@ =~= prev_pending);
-                assert forall|pi: int| 0 <= pi < self.pending@.len() implies {
-                    let pe = #[trigger] self.pending@[pi];
-                    &&& (match (pe.deployment, pe.epoch) {
-                        (Some(d), Some(e)) => !demands_has(prev_demands, pe.gpu, d, e),
-                        _ => true,
-                    })
-                    &&& (forall|ti: int| 0 <= ti < pe.targets@.len() ==> {
-                        let tgt = #[trigger] pe.targets@[ti];
-                        demands_has(prev_demands, pe.gpu, tgt.0, tgt.1)
-                    })
-                } by {
-                    let pe = self.pending@[pi];
-                    assert(pe == prev_pending[pi]);
-                    if let (Some(d), Some(e)) = (pe.deployment, pe.epoch) {
-                        if demands_has(prev_demands, pe.gpu, d, e) {
-                            let di = choose|di: int|
-                                0 <= di < prev_demands.len()
-                                && prev_demands[di].gpu == pe.gpu
-                                && prev_demands[di].deployment == d
-                                && prev_demands[di].epoch == e;
-                            assert(prev_pending[pi].gpu == prev_demands[di].gpu);
+        let ghost mid_demands = self.demands@;
+        let ghost after_rb_out = self.outputs.view();
+        proof {
+            // The newly pushed entry cannot be targeted by `mid_demands` because no prior entry
+            // targeted `(gpu, d, e)` and `targets_monotone(..., false)` forbids self-targeting
+            // even at epoch 0.
+            assert(!pending_targeted(mid_demands, pushed_pending[new_idx])) by {
+                if let (Some(d), Some(e)) = (deployment, epoch) {
+                    if demands_has(mid_demands, gpu, d, e) {
+                        let di = choose|di: int|
+                            0 <= di < mid_demands.len()
+                            && mid_demands[di].gpu == gpu
+                            && mid_demands[di].deployment == d
+                            && mid_demands[di].epoch == e;
+                        assert(demand_backed(pushed_pending, self.overruns@, gpu, d, e));
+                        if exists|pi: int|
+                            0 <= pi < pushed_pending.len()
+                            && pushed_pending[pi].gpu == gpu
+                            && targets_has(pushed_pending[pi].targets@, d, e)
+                        {
+                            let pi = choose|pi: int|
+                                0 <= pi < pushed_pending.len()
+                                && pushed_pending[pi].gpu == gpu
+                                && targets_has(pushed_pending[pi].targets@, d, e);
+                            let ti = choose|ti: int|
+                                0 <= ti < pushed_pending[pi].targets@.len()
+                                && pushed_pending[pi].targets@[ti] == (d, e);
+                            if pi < prev_pending.len() {
+                                assert(prev_pending[pi].targets@[ti] == (d, e));
+                                assert(demand_covers(prev_demands@, gpu, d, e, prev_pending[pi].bytes));
+                                assert(demands_has(prev_demands@, gpu, d, e));
+                            } else {
+                                assert(target_monotone(Some(d), Some(e), false, pushed_pending[new_idx].targets@[ti]));
+                            }
+                        } else {
+                            let oi = choose|oi: int|
+                                0 <= oi < self.overruns@.len()
+                                && self.overruns@[oi].gpu == gpu
+                                && targets_has(self.overruns@[oi].targets@, d, e);
+                            let ti = choose|ti: int|
+                                0 <= ti < self.overruns@[oi].targets@.len()
+                                && self.overruns@[oi].targets@[ti] == (d, e);
+                            assert(self.overruns@[oi].targets@[ti] == (d, e));
+                            assert(demand_covers(prev_demands@, gpu, d, e, self.overruns@[oi].bytes));
+                            assert(demands_has(prev_demands@, gpu, d, e));
                         }
                     }
-                    assert forall|ti: int| 0 <= ti < pe.targets@.len() implies {
-                        let tgt = #[trigger] pe.targets@[ti];
-                        demands_has(prev_demands, pe.gpu, tgt.0, tgt.1)
-                    } by {
-                        let tgt = pe.targets@[ti];
-                        assert(demand_covers(prev_demands, pe.gpu, tgt.0, tgt.1, pe.bytes));
-                    };
-                };
-                assert forall|oi: int, ti: int|
-                    0 <= oi < self.overruns@.len() && 0 <= ti < self.overruns@[oi].targets@.len() implies {
-                        let tgt = #[trigger] self.overruns@[oi].targets@[ti];
-                        demands_has(prev_demands, self.overruns@[oi].gpu, tgt.0, tgt.1)
-                    } by {
-                    let tgt = self.overruns@[oi].targets@[ti];
-                    assert(demand_covers(
-                        prev_demands,
-                        self.overruns@[oi].gpu,
-                        tgt.0,
-                        tgt.1,
-                        self.overruns@[oi].bytes,
-                    ));
-                };
-                lemma_subset_preserves_no_self_demand(
-                    prev_demands,
-                    self.pending@,
-                    self.overruns@,
-                    self.demands@,
-                );
-            }
-            return;
+                }
+            };
         }
         self.evict_targeted_pending();
-        self.outputs.push_back(ReclaimOutput::PendingQueued { id, gpu });
-
-        // Notify live processes of every targeted epoch with the current standing demand bytes.
-        let mut ti: usize = 0;
-        while ti < notify.len()
-            invariant
-                0 <= ti <= notify@.len(),
-                self.wf(),
-            decreases notify@.len() - ti,
-        {
-            let (td, te) = notify[ti];
-            if let Some(di) = self.find_demand(gpu, td, te) {
-                let dem = self.demands[di];
-                if !dem.exhausted {
-                    self.emit_reclaim_to_epoch(gpu, td, te, dem.bytes);
+        let ghost after_ev_out = self.outputs.view();
+        let q_out = ReclaimOutput::PendingQueued { id, gpu };
+        self.outputs.push_back(q_out);
+        let ghost after_q_out = self.outputs.view();
+        self.emit_changed_demands(&prev_demands);
+        proof {
+            lemma_outputs_grew_trans(pre_out, after_rb_out, after_ev_out);
+            lemma_outputs_grew_push(pre_out, after_ev_out, q_out);
+            lemma_outputs_grew_trans(pre_out, after_q_out, self.outputs.view());
+            let em_rb = emitted_outputs(pre_out, after_rb_out);
+            let em_ev = emitted_outputs(after_rb_out, after_ev_out);
+            let em_pre_ev = emitted_outputs(pre_out, after_ev_out);
+            let em_q = emitted_outputs(pre_out, after_q_out);
+            let em_ch = emitted_outputs(after_q_out, self.outputs.view());
+            let em_all = emitted_outputs(pre_out, self.outputs.view());
+            assert(em_q[em_q.len() - 1] == q_out);
+            assert(em_all.contains(q_out));
+            assert forall|x: ReclaimOutput| em_rb.contains(x) implies em_all.contains(x) by {
+                let idx = choose|idx: int| 0 <= idx < em_rb.len() && em_rb[idx] == x;
+                assert(em_pre_ev[idx] == x);
+                assert(em_q[idx] == x);
+                assert(em_all[idx] == x);
+            };
+            assert forall|x: ReclaimOutput| em_ev.contains(x) implies em_all.contains(x) by {
+                let idx = choose|idx: int| 0 <= idx < em_ev.len() && em_ev[idx] == x;
+                assert(em_pre_ev[em_rb.len() + idx] == x);
+                assert(em_q[em_rb.len() + idx] == x);
+                assert(em_all[em_rb.len() + idx] == x);
+            };
+            assert(pending_has(self.pending@, id)) by {
+                let ki = choose|ki: int| 0 <= ki < self.pending@.len()
+                    && self.pending@[ki].id == pushed_pending[new_idx].id
+                    && self.pending@[ki].bytes == pushed_pending[new_idx].bytes;
+                assert(self.pending@[ki].id == id);
+            };
+            assert forall|k: int| 0 <= k < em_all.len() implies !output_refuses_id(em_all[k], id) by {
+                if k < em_rb.len() {
+                    assert(em_all[k] == em_rb[k]);
+                } else if k < em_rb.len() + em_ev.len() {
+                    let ev_i = k - em_rb.len();
+                    assert(em_all[k] == em_ev[ev_i]);
+                    if output_refuses_id(em_ev[ev_i], id) {
+                        let s = choose|s: int|
+                            0 <= s < pushed_pending.len()
+                            && pushed_pending[s].id == id
+                            && pending_targeted(mid_demands, pushed_pending[s]);
+                        assert(s == new_idx);
+                    }
+                } else if k == em_rb.len() + em_ev.len() {
+                    assert(em_all[k] == q_out);
+                } else {
+                    assert(em_all[k] == em_ch[k - em_q.len()]);
                 }
-            }
-            ti += 1;
+            };
+            lemma_lifted_demands_trans(prev_demands@, mid_demands, self.demands@, em_rb, em_ev, em_all);
+            assert forall|di: int, li: int|
+                0 <= di < self.demands@.len()
+                && 0 <= li < self.live_procs@.len()
+                && !self.demands@[di].exhausted
+                && demand_changed(prev_demands@, self.demands@[di])
+                && self.live_procs@[li].1 == self.demands@[di].deployment
+                && self.live_procs@[li].2 == self.demands@[di].epoch
+            implies em_all.contains(ReclaimOutput::SendReclaim {
+                proc_id: self.live_procs@[li].0,
+                gpu: self.demands@[di].gpu,
+                deployment: self.demands@[di].deployment,
+                epoch: self.demands@[di].epoch,
+                bytes: self.demands@[di].bytes,
+            }) by {
+                let target = ReclaimOutput::SendReclaim {
+                    proc_id: self.live_procs@[li].0,
+                    gpu: self.demands@[di].gpu,
+                    deployment: self.demands@[di].deployment,
+                    epoch: self.demands@[di].epoch,
+                    bytes: self.demands@[di].bytes,
+                };
+                assert(em_ch.contains(target));
+            };
         }
     }
 
@@ -3151,11 +4712,61 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            ({
+                let em = emitted_outputs(old(self).outputs.view(), final(self).outputs.view());
+                &&& lifted_demands_emitted(old(self).demands@, final(self).demands@, em)
+                &&& if bytes == 0
+                    || !exists|i: int|
+                        0 <= i < old(self).pending@.len()
+                        && old(self).pending@[i].id == id
+                        && old(self).pending@[i].bytes == 0
+                        && pending_is_head(old(self).pending@, i)
+                {
+                    final(self).pending@ == old(self).pending@
+                        && final(self).demands@ == old(self).demands@
+                        && em.len() == 0
+                } else {
+                    ||| (
+                        exists|ki: int| 0 <= ki < final(self).pending@.len()
+                            && final(self).pending@[ki].id == id
+                            && final(self).pending@[ki].bytes == bytes
+                        && (forall|k: int| 0 <= k < em.len() ==> !output_refuses_id(em[k], id))
+                        && changed_demands_notified(
+                            final(self).live_procs@,
+                            old(self).demands@,
+                            final(self).demands@,
+                            em,
+                        )
+                    )
+                    ||| (
+                        !pending_has(final(self).pending@, id)
+                            && exists|req: WindowOwner, g: LocationId, r: ReclaimRefusal|
+                                (r == ReclaimRefusal::NothingToReclaim || r == ReclaimRefusal::Exhausted)
+                                && em.contains(ReclaimOutput::PendingRefused {
+                                    id,
+                                    requester: req,
+                                    gpu: g,
+                                    reason: r,
+                                })
+                    )
+                }
+            }),
     {
+        let ghost pre_out = self.outputs.view();
         let Some(idx) = self.find_pending(id) else {
             return;
         };
         if bytes == 0 || self.pending[idx].bytes != 0 {
+            proof {
+                assert forall|i: int| 0 <= i < self.pending@.len() && self.pending@[i].id == id implies
+                    i == idx as int by {};
+            }
             return;
         }
         let gpu = self.pending[idx].gpu;
@@ -3169,87 +4780,134 @@ impl ReclaimQueue {
             invariant
                 0 <= head_check <= idx < self.pending@.len(),
                 self.wf(),
+                self.pending@ == old(self).pending@,
+                self.demands@ == old(self).demands@,
+                self.live_procs@ == old(self).live_procs@,
+                self.windows@ == old(self).windows@,
+                self.window_waiters@ == old(self).window_waiters@,
+                self.overruns@ == old(self).overruns@,
+                self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
+                self.outputs.view() == pre_out,
+                self.pending@[idx as int].id == id,
+                self.pending@[idx as int].gpu == gpu,
+                forall|k: int| 0 <= k < head_check ==> self.pending@[k].gpu != gpu,
             decreases idx - head_check,
         {
             if self.pending[head_check].gpu == gpu {
+                proof {
+                    assert forall|i: int| 0 <= i < self.pending@.len() && self.pending@[i].id == id implies
+                        i == idx as int by {
+                        if i < idx as int {
+                            assert(self.pending@[i].id != self.pending@[idx as int].id);
+                        } else if i > idx as int {
+                            assert(self.pending@[idx as int].id != self.pending@[i].id);
+                        }
+                    };
+                    assert(0 <= head_check < idx && self.pending@[head_check as int].gpu == self.pending@[idx as int].gpu);
+                    assert(!pending_is_head(self.pending@, idx as int));
+                }
                 return;
             }
             head_check += 1;
         }
+        proof {
+            assert(pending_is_head(self.pending@, idx as int));
+        }
 
         let ghost prev_pending = self.pending@;
-        let ghost prev_demands = self.demands@;
         let targets = Self::dedup_targets(&raw_targets, deployment, epoch, false);
         if targets.len() == 0 {
-            let entry = self.pending.remove(idx);
-            self.outputs.push_back(ReclaimOutput::PendingRefused {
+            let entry = self.remove_pending_and_rebuild(idx);
+            let ghost after_rm_out = self.outputs.view();
+            let ref_out = ReclaimOutput::PendingRefused {
                 id: entry.id,
                 requester: entry.requester,
                 gpu: entry.gpu,
                 reason: ReclaimRefusal::NothingToReclaim,
-            });
-            self.rebuild_demands();
+            };
+            self.outputs.push_back(ref_out);
+            let ghost after_ref_out = self.outputs.view();
             proof {
-                assert forall|pi: int| 0 <= pi < self.pending@.len() implies {
-                    let pe = #[trigger] self.pending@[pi];
-                    &&& (match (pe.deployment, pe.epoch) {
-                        (Some(d), Some(e)) => !demands_has(prev_demands, pe.gpu, d, e),
-                        _ => true,
-                    })
-                    &&& (forall|ti: int| 0 <= ti < pe.targets@.len() ==> {
-                        let tgt = #[trigger] pe.targets@[ti];
-                        demands_has(prev_demands, pe.gpu, tgt.0, tgt.1)
-                    })
-                } by {
-                    let src = if pi < idx { pi } else { pi + 1 };
-                    let pe = self.pending@[pi];
-                    assert(pe == prev_pending[src]);
-                    if let (Some(d), Some(e)) = (pe.deployment, pe.epoch) {
-                        if demands_has(prev_demands, pe.gpu, d, e) {
-                            let di = choose|di: int|
-                                0 <= di < prev_demands.len()
-                                && prev_demands[di].gpu == pe.gpu
-                                && prev_demands[di].deployment == d
-                                && prev_demands[di].epoch == e;
-                            assert(prev_pending[src].gpu == prev_demands[di].gpu);
-                        }
-                    }
-                    assert forall|ti: int| 0 <= ti < pe.targets@.len() implies {
-                        let tgt = #[trigger] pe.targets@[ti];
-                        demands_has(prev_demands, pe.gpu, tgt.0, tgt.1)
-                    } by {
-                        let tgt = pe.targets@[ti];
-                        assert(demand_covers(prev_demands, pe.gpu, tgt.0, tgt.1, pe.bytes));
-                    };
-                };
-                assert forall|oi: int, ti: int|
-                    0 <= oi < self.overruns@.len() && 0 <= ti < self.overruns@[oi].targets@.len() implies {
-                        let tgt = #[trigger] self.overruns@[oi].targets@[ti];
-                        demands_has(prev_demands, self.overruns@[oi].gpu, tgt.0, tgt.1)
-                    } by {
-                    let tgt = self.overruns@[oi].targets@[ti];
-                    assert(demand_covers(
-                        prev_demands,
-                        self.overruns@[oi].gpu,
-                        tgt.0,
-                        tgt.1,
-                        self.overruns@[oi].bytes,
-                    ));
-                };
-                lemma_subset_preserves_no_self_demand(
-                    prev_demands,
-                    self.pending@,
-                    self.overruns@,
-                    self.demands@,
-                );
+                lemma_outputs_grew_push(pre_out, after_rm_out, ref_out);
             }
             if self.has_pending_on(gpu) {
-                self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
+                let retry_out = ReclaimOutput::RetryPending { gpu };
+                self.outputs.push_back(retry_out);
+                proof {
+                    lemma_outputs_grew_push(pre_out, after_ref_out, retry_out);
+                }
+            }
+            proof {
+                let em_rm = emitted_outputs(pre_out, after_rm_out);
+                let em_all = emitted_outputs(pre_out, self.outputs.view());
+                assert(em_all[em_rm.len() as int] == ref_out);
+                assert(em_all.contains(ref_out));
+                assert forall|i: int|
+                    0 <= i < old(self).demands@.len()
+                    && !demands_has(self.demands@, old(self).demands@[i].gpu, old(self).demands@[i].deployment, old(self).demands@[i].epoch)
+                implies em_all.contains(ReclaimOutput::LiftReclaim {
+                    gpu: old(self).demands@[i].gpu,
+                    deployment: old(self).demands@[i].deployment,
+                    epoch: old(self).demands@[i].epoch,
+                }) by {
+                    let target = ReclaimOutput::LiftReclaim {
+                        gpu: old(self).demands@[i].gpu,
+                        deployment: old(self).demands@[i].deployment,
+                        epoch: old(self).demands@[i].epoch,
+                    };
+                    let k = choose|k: int| 0 <= k < em_rm.len() && em_rm[k] == target;
+                    assert(em_all[k] == target);
+                };
+            }
+            return;
+        }
+        if self.all_targets_already_exhausted(gpu, bytes, &targets) {
+            let entry = self.remove_pending_and_rebuild(idx);
+            let ghost after_rm_out = self.outputs.view();
+            let ref_out = ReclaimOutput::PendingRefused {
+                id: entry.id,
+                requester: entry.requester,
+                gpu: entry.gpu,
+                reason: ReclaimRefusal::Exhausted,
+            };
+            self.outputs.push_back(ref_out);
+            let ghost after_ref_out = self.outputs.view();
+            proof {
+                lemma_outputs_grew_push(pre_out, after_rm_out, ref_out);
+            }
+            if self.has_pending_on(gpu) {
+                let retry_out = ReclaimOutput::RetryPending { gpu };
+                self.outputs.push_back(retry_out);
+                proof {
+                    lemma_outputs_grew_push(pre_out, after_ref_out, retry_out);
+                }
+            }
+            proof {
+                let em_rm = emitted_outputs(pre_out, after_rm_out);
+                let em_all = emitted_outputs(pre_out, self.outputs.view());
+                assert(em_all[em_rm.len() as int] == ref_out);
+                assert(em_all.contains(ref_out));
+                assert forall|i: int|
+                    0 <= i < old(self).demands@.len()
+                    && !demands_has(self.demands@, old(self).demands@[i].gpu, old(self).demands@[i].deployment, old(self).demands@[i].epoch)
+                implies em_all.contains(ReclaimOutput::LiftReclaim {
+                    gpu: old(self).demands@[i].gpu,
+                    deployment: old(self).demands@[i].deployment,
+                    epoch: old(self).demands@[i].epoch,
+                }) by {
+                    let target = ReclaimOutput::LiftReclaim {
+                        gpu: old(self).demands@[i].gpu,
+                        deployment: old(self).demands@[i].deployment,
+                        epoch: old(self).demands@[i].epoch,
+                    };
+                    let k = choose|k: int| 0 <= k < em_rm.len() && em_rm[k] == target;
+                    assert(em_all[k] == target);
+                };
             }
             return;
         }
 
-        let notify = Self::clone_targets(&targets);
+        let prev_demands = copy_vec(&self.demands);
         self.pending.set(
             idx,
             PendingEntry {
@@ -3262,6 +4920,7 @@ impl ReclaimQueue {
                 targets,
             },
         );
+        let ghost updated_pending = self.pending@;
         proof {
             assert forall|i: int, j: int| 0 <= i < j < self.pending@.len()
                 implies self.pending@[i].id != self.pending@[j].id by {
@@ -3283,92 +4942,186 @@ impl ReclaimQueue {
             };
         }
         self.rebuild_demands();
-        if self.all_targets_exhausted(&self.pending[idx]) {
-            let entry = self.pending.remove(idx);
-            self.outputs.push_back(ReclaimOutput::PendingRefused {
-                id: entry.id,
-                requester: entry.requester,
-                gpu: entry.gpu,
-                reason: ReclaimRefusal::Exhausted,
-            });
-            self.rebuild_demands();
-            proof {
-                assert forall|pi: int| 0 <= pi < self.pending@.len() implies {
-                    let pe = #[trigger] self.pending@[pi];
-                    &&& (match (pe.deployment, pe.epoch) {
-                        (Some(d), Some(e)) => !demands_has(prev_demands, pe.gpu, d, e),
-                        _ => true,
-                    })
-                    &&& (forall|ti: int| 0 <= ti < pe.targets@.len() ==> {
-                        let tgt = #[trigger] pe.targets@[ti];
-                        demands_has(prev_demands, pe.gpu, tgt.0, tgt.1)
-                    })
-                } by {
-                    let src = if pi < idx { pi } else { pi + 1 };
-                    let pe = self.pending@[pi];
-                    assert(pe == prev_pending[src]);
-                    if let (Some(d), Some(e)) = (pe.deployment, pe.epoch) {
-                        if demands_has(prev_demands, pe.gpu, d, e) {
-                            let di = choose|di: int|
-                                0 <= di < prev_demands.len()
-                                && prev_demands[di].gpu == pe.gpu
-                                && prev_demands[di].deployment == d
-                                && prev_demands[di].epoch == e;
-                            assert(prev_pending[src].gpu == prev_demands[di].gpu);
+        let ghost mid_demands = self.demands@;
+        let ghost after_rb_out = self.outputs.view();
+        proof {
+            assert(!pending_targeted(mid_demands, updated_pending[idx as int])) by {
+                if let (Some(d), Some(e)) = (deployment, epoch) {
+                    if demands_has(mid_demands, gpu, d, e) {
+                        let di = choose|di: int|
+                            0 <= di < mid_demands.len()
+                            && mid_demands[di].gpu == gpu
+                            && mid_demands[di].deployment == d
+                            && mid_demands[di].epoch == e;
+                        assert(demand_backed(updated_pending, self.overruns@, gpu, d, e));
+                        if exists|pi: int|
+                            0 <= pi < updated_pending.len()
+                            && updated_pending[pi].gpu == gpu
+                            && targets_has(updated_pending[pi].targets@, d, e)
+                        {
+                            let pi = choose|pi: int|
+                                0 <= pi < updated_pending.len()
+                                && updated_pending[pi].gpu == gpu
+                                && targets_has(updated_pending[pi].targets@, d, e);
+                            let ti = choose|ti: int|
+                                0 <= ti < updated_pending[pi].targets@.len()
+                                && updated_pending[pi].targets@[ti] == (d, e);
+                            if pi != idx as int {
+                                assert(prev_pending[pi].targets@[ti] == (d, e));
+                                assert(demand_covers(prev_demands@, gpu, d, e, prev_pending[pi].bytes));
+                                let dj = choose|dj: int|
+                                    0 <= dj < prev_demands@.len()
+                                    && prev_demands@[dj].gpu == gpu
+                                    && prev_demands@[dj].deployment == d
+                                    && prev_demands@[dj].epoch == e;
+                                assert(prev_pending[idx as int].gpu == prev_demands@[dj].gpu);
+                            } else {
+                                assert(target_monotone(Some(d), Some(e), false, updated_pending[idx as int].targets@[ti]));
+                            }
+                        } else {
+                            let oi = choose|oi: int|
+                                0 <= oi < self.overruns@.len()
+                                && self.overruns@[oi].gpu == gpu
+                                && targets_has(self.overruns@[oi].targets@, d, e);
+                            let ti = choose|ti: int|
+                                0 <= ti < self.overruns@[oi].targets@.len()
+                                && self.overruns@[oi].targets@[ti] == (d, e);
+                            assert(self.overruns@[oi].targets@[ti] == (d, e));
+                            assert(demand_covers(prev_demands@, gpu, d, e, self.overruns@[oi].bytes));
+                            let dj = choose|dj: int|
+                                0 <= dj < prev_demands@.len()
+                                && prev_demands@[dj].gpu == gpu
+                                && prev_demands@[dj].deployment == d
+                                && prev_demands@[dj].epoch == e;
+                            assert(prev_pending[idx as int].gpu == prev_demands@[dj].gpu);
                         }
                     }
-                    assert forall|ti: int| 0 <= ti < pe.targets@.len() implies {
-                        let tgt = #[trigger] pe.targets@[ti];
-                        demands_has(prev_demands, pe.gpu, tgt.0, tgt.1)
-                    } by {
-                        let tgt = pe.targets@[ti];
-                        assert(demand_covers(prev_demands, pe.gpu, tgt.0, tgt.1, pe.bytes));
-                    };
-                };
-                assert forall|oi: int, ti: int|
-                    0 <= oi < self.overruns@.len() && 0 <= ti < self.overruns@[oi].targets@.len() implies {
-                        let tgt = #[trigger] self.overruns@[oi].targets@[ti];
-                        demands_has(prev_demands, self.overruns@[oi].gpu, tgt.0, tgt.1)
-                    } by {
-                    let tgt = self.overruns@[oi].targets@[ti];
-                    assert(demand_covers(
-                        prev_demands,
-                        self.overruns@[oi].gpu,
-                        tgt.0,
-                        tgt.1,
-                        self.overruns@[oi].bytes,
-                    ));
-                };
-                lemma_subset_preserves_no_self_demand(
-                    prev_demands,
-                    self.pending@,
-                    self.overruns@,
-                    self.demands@,
-                );
-            }
-            if self.has_pending_on(gpu) {
-                self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
-            }
-            return;
+                }
+            };
         }
         self.evict_targeted_pending();
+        let ghost after_ev_out = self.outputs.view();
+        self.emit_changed_demands(&prev_demands);
+        proof {
+            lemma_outputs_grew_trans(pre_out, after_rb_out, after_ev_out);
+            lemma_outputs_grew_trans(pre_out, after_ev_out, self.outputs.view());
+            let em_rb = emitted_outputs(pre_out, after_rb_out);
+            let em_ev = emitted_outputs(after_rb_out, after_ev_out);
+            let em_ch = emitted_outputs(after_ev_out, self.outputs.view());
+            let em_all = emitted_outputs(pre_out, self.outputs.view());
+            let ki = choose|ki: int| 0 <= ki < self.pending@.len()
+                && self.pending@[ki].id == updated_pending[idx as int].id
+                && self.pending@[ki].bytes == updated_pending[idx as int].bytes;
+            assert(self.pending@[ki].id == id && self.pending@[ki].bytes == bytes);
+            assert forall|k: int| 0 <= k < em_all.len() implies !output_refuses_id(em_all[k], id) by {
+                if k < em_rb.len() {
+                    assert(em_all[k] == em_rb[k]);
+                } else if k < em_rb.len() + em_ev.len() {
+                    let ev_i = k - em_rb.len();
+                    assert(em_all[k] == em_ev[ev_i]);
+                    if output_refuses_id(em_ev[ev_i], id) {
+                        let s = choose|s: int|
+                            0 <= s < updated_pending.len()
+                            && updated_pending[s].id == id
+                            && pending_targeted(mid_demands, updated_pending[s]);
+                        assert(s == idx as int);
+                    }
+                } else {
+                    assert(em_all[k] == em_ch[k - em_rb.len() - em_ev.len()]);
+                }
+            };
+            lemma_lifted_demands_trans(prev_demands@, mid_demands, self.demands@, em_rb, em_ev, em_all);
+            assert forall|di: int, li: int|
+                0 <= di < self.demands@.len()
+                && 0 <= li < self.live_procs@.len()
+                && !self.demands@[di].exhausted
+                && demand_changed(prev_demands@, self.demands@[di])
+                && self.live_procs@[li].1 == self.demands@[di].deployment
+                && self.live_procs@[li].2 == self.demands@[di].epoch
+            implies em_all.contains(ReclaimOutput::SendReclaim {
+                proc_id: self.live_procs@[li].0,
+                gpu: self.demands@[di].gpu,
+                deployment: self.demands@[di].deployment,
+                epoch: self.demands@[di].epoch,
+                bytes: self.demands@[di].bytes,
+            }) by {
+                let target = ReclaimOutput::SendReclaim {
+                    proc_id: self.live_procs@[li].0,
+                    gpu: self.demands@[di].gpu,
+                    deployment: self.demands@[di].deployment,
+                    epoch: self.demands@[di].epoch,
+                    bytes: self.demands@[di].bytes,
+                };
+                assert(em_ch.contains(target));
+            };
+        }
+    }
 
+    /// Whether every target `(td, te)` in `targets` already has a standing exhausted demand on
+    /// `gpu` of at least `bytes`, so enqueuing/promoting `bytes` against `targets` would remain
+    /// fully exhausted.
+    fn all_targets_already_exhausted(
+        &self,
+        gpu: LocationId,
+        bytes: u64,
+        targets: &Vec<(DeploymentId, EpochId)>,
+    ) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            res == all_targets_already_exhausted_spec(self.demands@, gpu, bytes, targets@),
+    {
         let mut ti: usize = 0;
-        while ti < notify.len()
+        while ti < targets.len()
             invariant
-                0 <= ti <= notify@.len(),
+                0 <= ti <= targets@.len(),
                 self.wf(),
-            decreases notify@.len() - ti,
+                forall|k: int| 0 <= k < ti ==> {
+                    let tgt = #[trigger] targets@[k];
+                    target_already_exhausted(self.demands@, gpu, tgt.0, tgt.1, bytes)
+                },
+            decreases targets@.len() - ti,
         {
-            let (td, te) = notify[ti];
-            if let Some(di) = self.find_demand(gpu, td, te) {
-                let dem = self.demands[di];
-                if !dem.exhausted {
-                    self.emit_reclaim_to_epoch(gpu, td, te, dem.bytes);
+            let (td, te) = targets[ti];
+            match self.find_demand(gpu, td, te) {
+                Some(di) if self.demands[di].exhausted && bytes <= self.demands[di].bytes => {
+                    proof {
+                        let tgt = targets@[ti as int];
+                        assert(self.demands@[di as int].gpu == gpu
+                            && self.demands@[di as int].deployment == tgt.0
+                            && self.demands@[di as int].epoch == tgt.1
+                            && self.demands@[di as int].exhausted
+                            && bytes <= self.demands@[di as int].bytes);
+                    }
+                }
+                _opt => {
+                    proof {
+                        let tgt = targets@[ti as int];
+                        if target_already_exhausted(self.demands@, gpu, tgt.0, tgt.1, bytes) {
+                            let dj = choose|dj: int|
+                                0 <= dj < self.demands@.len()
+                                && self.demands@[dj].gpu == gpu
+                                && self.demands@[dj].deployment == tgt.0
+                                && self.demands@[dj].epoch == tgt.1
+                                && self.demands@[dj].exhausted
+                                && bytes <= self.demands@[dj].bytes;
+                            assert(demands_has(self.demands@, gpu, td, te));
+                            match _opt {
+                                Some(di) => {
+                                    assert(dj == di as int);
+                                }
+                                None => {
+                                    assert(!demands_has(self.demands@, gpu, td, te));
+                                }
+                            }
+                        }
+                    }
+                    return false;
                 }
             }
             ti += 1;
         }
+        true
     }
 
     /// Whether every target of `entry` is either absent or marked `exhausted` in `self.demands`.
@@ -3390,11 +5143,37 @@ impl ReclaimQueue {
         true
     }
 
+    /// Whether `entry` is a reclaiming (`bytes > 0`) pending entry on `gpu` whose targets are all
+    /// exhausted (zero-shortfall FIFO waiters are never refused on target exhaustion).
+    fn pending_entry_exhausted(&self, entry: &PendingEntry, gpu: LocationId) -> (res: bool)
+        ensures
+            res ==> entry.gpu == gpu && entry.bytes > 0,
+    {
+        entry.gpu == gpu && entry.bytes > 0 && self.all_targets_exhausted(entry)
+    }
+
     fn mark_demand_exhausted(&mut self, gpu: LocationId, d: DeploymentId, e: EpochId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).pending@ == old(self).pending@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            final(self).outputs.view() == old(self).outputs.view(),
+            final(self).demands@.len() == old(self).demands@.len(),
+            forall|i: int| 0 <= i < final(self).demands@.len() ==> {
+                &&& final(self).demands@[i].gpu == old(self).demands@[i].gpu
+                &&& final(self).demands@[i].deployment == old(self).demands@[i].deployment
+                &&& final(self).demands@[i].epoch == old(self).demands@[i].epoch
+                &&& final(self).demands@[i].bytes == old(self).demands@[i].bytes
+                &&& ((final(self).demands@[i].gpu == gpu
+                    && final(self).demands@[i].deployment == d
+                    && final(self).demands@[i].epoch == e) ==> final(self).demands@[i].exhausted)
+            },
     {
         if let Some(di) = self.find_demand(gpu, d, e) {
             let ghost prev_demands = self.demands@;
@@ -3408,6 +5187,14 @@ impl ReclaimQueue {
                     self.demands@,
                     di as int,
                 );
+                assert forall|i: int|
+                    0 <= i < self.demands@.len()
+                    && self.demands@[i].gpu == gpu
+                    && self.demands@[i].deployment == d
+                    && self.demands@[i].epoch == e
+                implies self.demands@[i].exhausted by {
+                    assert(i == di as int);
+                };
             }
         }
     }
@@ -3420,12 +5207,36 @@ impl ReclaimQueue {
         ensures
             final(self).wf(),
             entry == old(self).pending@[idx as int],
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            final(self).pending@ =~= old(self).pending@.remove(idx as int),
+            !pending_has(final(self).pending@, entry.id),
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            forall|k: int|
+                0 <= k < emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).len() ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view())[k] is LiftReclaim,
+            lifted_demands_emitted(
+                old(self).demands@,
+                final(self).demands@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
     {
         let ghost prev_pending = self.pending@;
         let ghost prev_demands = self.demands@;
         let entry = self.pending.remove(idx);
         self.rebuild_demands();
         proof {
+            assert(!pending_has(self.pending@, entry.id)) by {
+                if exists|j: int| 0 <= j < self.pending@.len() && self.pending@[j].id == entry.id {
+                    let j = choose|j: int| 0 <= j < self.pending@.len() && self.pending@[j].id == entry.id;
+                    let src = if j < idx { j } else { j + 1 };
+                    assert(src != idx as int);
+                    assert(prev_pending[src].id == prev_pending[idx as int].id);
+                }
+            };
             assert forall|pi: int| 0 <= pi < self.pending@.len() implies {
                 let pe = #[trigger] self.pending@[pi];
                 &&& (match (pe.deployment, pe.epoch) {
@@ -3500,6 +5311,7 @@ impl ReclaimQueue {
             targets_unique(src@),
         ensures
             targets_unique(res@),
+            strip ==> !targets_has(res@, deployment, epoch),
             forall|u: int|
                 0 <= u < res@.len() ==> Self::targets_prefix_has(src@, src@.len() as int, #[trigger] res@[u]),
     {
@@ -3510,6 +5322,7 @@ impl ReclaimQueue {
                 0 <= ti <= src@.len(),
                 targets_unique(src@),
                 targets_unique(filtered@),
+                strip ==> !targets_has(filtered@, deployment, epoch),
                 forall|u: int|
                     0 <= u < filtered@.len() ==> Self::targets_prefix_has(src@, ti as int, #[trigger] filtered@[u]),
             decreases src@.len() - ti,
@@ -3557,27 +5370,168 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            ({
+                let em = emitted_outputs(old(self).outputs.view(), final(self).outputs.view());
+                if !live_contains(old(self).live_procs@, proc_id) {
+                    final(self).pending@ == old(self).pending@
+                        && final(self).demands@ == old(self).demands@
+                        && em.len() == 0
+                } else {
+                    exists|li: int| 0 <= li < old(self).live_procs@.len()
+                        && old(self).live_procs@[li].0 == proc_id
+                        && ({
+                            let d = old(self).live_procs@[li].1;
+                            let e = old(self).live_procs@[li].2;
+                            if !exhausted {
+                                &&& final(self).pending@ == old(self).pending@
+                                &&& final(self).demands@ == old(self).demands@
+                                &&& if overruns_target(old(self).overruns@, gpu, d, e)
+                                    && exists|di: int|
+                                        0 <= di < old(self).demands@.len()
+                                        && old(self).demands@[di].gpu == gpu
+                                        && old(self).demands@[di].deployment == d
+                                        && old(self).demands@[di].epoch == e
+                                        && !old(self).demands@[di].exhausted
+                                {
+                                    exists|di: int|
+                                        0 <= di < old(self).demands@.len()
+                                        && old(self).demands@[di].gpu == gpu
+                                        && old(self).demands@[di].deployment == d
+                                        && old(self).demands@[di].epoch == e
+                                        && !old(self).demands@[di].exhausted
+                                        && em =~= seq![
+                                            ReclaimOutput::RetryPending { gpu },
+                                            ReclaimOutput::SendReclaim {
+                                                proc_id,
+                                                gpu,
+                                                deployment: d,
+                                                epoch: e,
+                                                bytes: old(self).demands@[di].bytes,
+                                            },
+                                        ]
+                                } else {
+                                    em =~= seq![ReclaimOutput::RetryPending { gpu }]
+                                }
+                            } else {
+                                &&& (forall|di: int|
+                                    0 <= di < final(self).demands@.len()
+                                    && final(self).demands@[di].gpu == gpu
+                                    && final(self).demands@[di].deployment == d
+                                    && final(self).demands@[di].epoch == e ==>
+                                        final(self).demands@[di].exhausted)
+                                &&& (forall|pi: int|
+                                    0 <= pi < old(self).pending@.len()
+                                    && old(self).pending@[pi].bytes == 0 ==>
+                                        pending_has(final(self).pending@, old(self).pending@[pi].id))
+                                &&& lifted_demands_emitted(old(self).demands@, final(self).demands@, em)
+                            }
+                        })
+                }
+            }),
     {
+        let ghost pre_out = self.outputs.view();
         let Some(li) = self.find_live(proc_id) else {
             return;
         };
         let (_, d, e) = self.live_procs[li];
         if !exhausted {
-            self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
-            if self.overrun_on(gpu) > 0 {
+            let retry_out = ReclaimOutput::RetryPending { gpu };
+            self.outputs.push_back(retry_out);
+            let ghost mid_out = self.outputs.view();
+            proof { lemma_outputs_grew_push(pre_out, pre_out, retry_out); }
+            if self.overrun_targets(gpu, d, e) {
                 if let Some(di) = self.find_demand(gpu, d, e) {
                     let dem = self.demands[di];
                     if !dem.exhausted {
-                        self.emit_reclaim_to_epoch(gpu, d, e, dem.bytes);
+                        let send_out = ReclaimOutput::SendReclaim {
+                            proc_id,
+                            gpu,
+                            deployment: d,
+                            epoch: e,
+                            bytes: dem.bytes,
+                        };
+                        self.outputs.push_back(send_out);
+                        proof {
+                            lemma_outputs_grew_push(pre_out, mid_out, send_out);
+                            assert(old(self).live_procs@[li as int].0 == proc_id);
+                            assert(old(self).demands@[di as int].gpu == gpu
+                                && old(self).demands@[di as int].deployment == d
+                                && old(self).demands@[di as int].epoch == e
+                                && !old(self).demands@[di as int].exhausted);
+                        }
+                        return;
+                    } else {
+                        proof {
+                            assert(old(self).live_procs@[li as int].0 == proc_id);
+                            if exists|dj: int|
+                                0 <= dj < old(self).demands@.len()
+                                && old(self).demands@[dj].gpu == gpu
+                                && old(self).demands@[dj].deployment == d
+                                && old(self).demands@[dj].epoch == e
+                                && !old(self).demands@[dj].exhausted
+                            {
+                                let dj = choose|dj: int|
+                                    0 <= dj < old(self).demands@.len()
+                                    && old(self).demands@[dj].gpu == gpu
+                                    && old(self).demands@[dj].deployment == d
+                                    && old(self).demands@[dj].epoch == e
+                                    && !old(self).demands@[dj].exhausted;
+                                assert(dj == di as int);
+                            }
+                        }
                     }
                 }
+            }
+            proof {
+                assert(old(self).live_procs@[li as int].0 == proc_id);
             }
             return;
         }
         self.mark_demand_exhausted(gpu, d, e);
+        let ghost pre_demands = old(self).demands@;
+        let ghost mid_demands = self.demands@;
+        let ghost pre_pending = self.pending@;
+
+        // Fast path: scan read-only first so reporting exhaustion when no reclaiming entry on
+        // `gpu` is fully exhausted avoids cloning `self.pending` or rebuilding `self.demands`.
+        let mut any_exhausted = false;
+        let mut ci: usize = 0;
+        while ci < self.pending.len() && !any_exhausted
+            invariant
+                0 <= ci <= self.pending@.len(),
+                self.wf(),
+            decreases self.pending@.len() - ci,
+        {
+            if self.pending_entry_exhausted(&self.pending[ci], gpu) {
+                any_exhausted = true;
+            }
+            ci += 1;
+        }
+        if !any_exhausted {
+            proof {
+                assert(old(self).live_procs@[li as int].0 == proc_id);
+                assert forall|pi: int|
+                    0 <= pi < pre_pending.len() && pre_pending[pi].bytes == 0
+                implies pending_has(self.pending@, pre_pending[pi].id) by {
+                    assert(self.pending@[pi].id == pre_pending[pi].id);
+                };
+                assert forall|i: int| 0 <= i < pre_demands.len() implies
+                    demands_has(self.demands@, pre_demands[i].gpu, pre_demands[i].deployment, pre_demands[i].epoch)
+                by {
+                    assert(self.demands@[i].gpu == pre_demands[i].gpu);
+                };
+            }
+            return;
+        }
+
         // Refuse any reclaiming pending entry on `gpu` whose every target is now exhausted
         // (FIFO-only waiters with `bytes == 0` are waiting on the window/queue, not on reclaim).
-        let ghost prev_demands = self.demands@;
         let mut kept: Vec<PendingEntry> = Vec::new();
         let mut refused_any = false;
         let mut kept_on_gpu = false;
@@ -3586,7 +5540,14 @@ impl ReclaimQueue {
             invariant
                 0 <= pi <= self.pending@.len(),
                 self.wf(),
-                self.demands@ == prev_demands,
+                self.pending@ == pre_pending,
+                self.demands@ == mid_demands,
+                self.live_procs@ == old(self).live_procs@,
+                self.windows@ == old(self).windows@,
+                self.window_waiters@ == old(self).window_waiters@,
+                self.overruns@ == old(self).overruns@,
+                self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
+                outputs_grew(pre_out, self.outputs.view()),
                 forall|a: int, b: int| 0 <= a < b < kept@.len() ==> kept@[a].id != kept@[b].id,
                 forall|a: int| 0 <= a < kept@.len() ==> {
                     let pe = #[trigger] kept@[a];
@@ -3595,27 +5556,31 @@ impl ReclaimQueue {
                     &&& targets_unique(pe.targets@)
                     &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                     &&& (match (pe.deployment, pe.epoch) {
-                        (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
+                        (Some(pd), Some(pe_ep)) => !demands_has(mid_demands, pe.gpu, pd, pe_ep),
                         _ => true,
                     })
                     &&& (forall|ti: int| 0 <= ti < pe.targets@.len() ==> {
                         let tgt = #[trigger] pe.targets@[ti];
-                        demands_has(prev_demands, pe.gpu, tgt.0, tgt.1)
+                        demand_covers(mid_demands, pe.gpu, tgt.0, tgt.1, pe.bytes)
                     })
                     &&& exists|s: int| 0 <= s < pi && self.pending@[s].id == pe.id
                 },
+                forall|s: int| 0 <= s < pi && pre_pending[s].bytes == 0 ==> pending_has(kept@, pre_pending[s].id),
             decreases self.pending@.len() - pi,
         {
             let entry = &self.pending[pi];
-            if entry.gpu == gpu && entry.bytes > 0 && self.all_targets_exhausted(entry) {
+            if self.pending_entry_exhausted(entry, gpu) {
                 refused_any = true;
-                self.outputs.push_back(ReclaimOutput::PendingRefused {
+                let ghost mid_out = self.outputs.view();
+                let out = ReclaimOutput::PendingRefused {
                     id: entry.id,
                     requester: entry.requester,
                     gpu,
                     reason: ReclaimRefusal::Exhausted,
-                });
+                };
+                self.outputs.push_back(out);
                 proof {
+                    lemma_outputs_grew_push(pre_out, mid_out, out);
                     assert forall|a: int| 0 <= a < kept@.len() implies {
                         let pe = #[trigger] kept@[a];
                         exists|s: int| 0 <= s < pi + 1 && self.pending@[s].id == pe.id
@@ -3643,7 +5608,7 @@ impl ReclaimQueue {
                     deployment: entry.deployment,
                     epoch: entry.epoch,
                     bytes: entry.bytes,
-                    targets: Self::clone_targets(&entry.targets),
+                    targets: copy_vec(&entry.targets),
                 });
                 proof {
                     let src_e = self.pending@[pi as int];
@@ -3654,12 +5619,12 @@ impl ReclaimQueue {
                         &&& targets_unique(pe.targets@)
                         &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
                         &&& (match (pe.deployment, pe.epoch) {
-                            (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
+                            (Some(pd), Some(pe_ep)) => !demands_has(mid_demands, pe.gpu, pd, pe_ep),
                             _ => true,
                         })
                         &&& (forall|ti: int| 0 <= ti < pe.targets@.len() ==> {
                             let tgt = #[trigger] pe.targets@[ti];
-                            demands_has(prev_demands, pe.gpu, tgt.0, tgt.1)
+                            demand_covers(mid_demands, pe.gpu, tgt.0, tgt.1, pe.bytes)
                         })
                         &&& exists|s: int| 0 <= s < pi + 1 && self.pending@[s].id == pe.id
                     } by {
@@ -3676,40 +5641,72 @@ impl ReclaimQueue {
                                 false,
                             ));
                             if let (Some(pd), Some(pe_ep)) = (src_e.deployment, src_e.epoch) {
-                                if demands_has(prev_demands, src_e.gpu, pd, pe_ep) {
+                                if demands_has(mid_demands, src_e.gpu, pd, pe_ep) {
                                     let di = choose|di: int|
-                                        0 <= di < prev_demands.len()
-                                        && prev_demands[di].gpu == src_e.gpu
-                                        && prev_demands[di].deployment == pd
-                                        && prev_demands[di].epoch == pe_ep;
-                                    assert(self.demands@[di] == prev_demands[di]);
+                                        0 <= di < mid_demands.len()
+                                        && mid_demands[di].gpu == src_e.gpu
+                                        && mid_demands[di].deployment == pd
+                                        && mid_demands[di].epoch == pe_ep;
+                                    assert(self.demands@[di] == mid_demands[di]);
                                 }
                             }
                             assert forall|ti: int| 0 <= ti < kept@[a].targets@.len() implies {
                                 let tgt = #[trigger] kept@[a].targets@[ti];
-                                demands_has(prev_demands, kept@[a].gpu, tgt.0, tgt.1)
+                                demand_covers(mid_demands, kept@[a].gpu, tgt.0, tgt.1, kept@[a].bytes)
                             } by {
                                 let tgt = src_e.targets@[ti];
-                                assert(demand_covers(prev_demands, src_e.gpu, tgt.0, tgt.1, src_e.bytes));
+                                assert(demand_covers(mid_demands, src_e.gpu, tgt.0, tgt.1, src_e.bytes));
                             };
                             assert(self.pending@[pi as int].id == kept@[a].id);
+                        }
+                    };
+                    assert forall|s: int| 0 <= s < pi + 1 && pre_pending[s].bytes == 0
+                    implies pending_has(kept@, pre_pending[s].id) by {
+                        if s < pi {
+                            let k = choose|k: int| 0 <= k < prev_kept.len() && prev_kept[k].id == pre_pending[s].id;
+                            assert(kept@[k].id == pre_pending[s].id);
+                        } else {
+                            assert(kept@[kept@.len() - 1].id == pre_pending[s].id);
                         }
                     };
                 }
             }
             pi += 1;
         }
+        let ghost before_rb_out = self.outputs.view();
         self.pending = kept;
         self.rebuild_demands();
+        let ghost after_rb_out = self.outputs.view();
         proof {
+            lemma_outputs_grew_trans(pre_out, before_rb_out, after_rb_out);
+            assert forall|pi2: int| 0 <= pi2 < self.pending@.len() implies {
+                let pe = #[trigger] self.pending@[pi2];
+                &&& (match (pe.deployment, pe.epoch) {
+                    (Some(pd), Some(pe_ep)) => !demands_has(mid_demands, pe.gpu, pd, pe_ep),
+                    _ => true,
+                })
+                &&& (forall|ti: int| 0 <= ti < pe.targets@.len() ==> {
+                    let tgt = #[trigger] pe.targets@[ti];
+                    demands_has(mid_demands, pe.gpu, tgt.0, tgt.1)
+                })
+            } by {
+                let pe = self.pending@[pi2];
+                assert forall|ti: int| 0 <= ti < pe.targets@.len() implies {
+                    let tgt = #[trigger] pe.targets@[ti];
+                    demands_has(mid_demands, pe.gpu, tgt.0, tgt.1)
+                } by {
+                    let tgt = pe.targets@[ti];
+                    assert(demand_covers(mid_demands, pe.gpu, tgt.0, tgt.1, pe.bytes));
+                };
+            };
             assert forall|oi: int, ti: int|
                 0 <= oi < self.overruns@.len() && 0 <= ti < self.overruns@[oi].targets@.len() implies {
                     let tgt = #[trigger] self.overruns@[oi].targets@[ti];
-                    demands_has(prev_demands, self.overruns@[oi].gpu, tgt.0, tgt.1)
+                    demands_has(mid_demands, self.overruns@[oi].gpu, tgt.0, tgt.1)
                 } by {
                 let tgt = self.overruns@[oi].targets@[ti];
                 assert(demand_covers(
-                    prev_demands,
+                    mid_demands,
                     self.overruns@[oi].gpu,
                     tgt.0,
                     tgt.1,
@@ -3717,14 +5714,87 @@ impl ReclaimQueue {
                 ));
             };
             lemma_subset_preserves_no_self_demand(
-                prev_demands,
+                mid_demands,
                 self.pending@,
                 self.overruns@,
                 self.demands@,
             );
         }
         if refused_any && kept_on_gpu {
-            self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
+            let retry_out = ReclaimOutput::RetryPending { gpu };
+            self.outputs.push_back(retry_out);
+            proof { lemma_outputs_grew_push(pre_out, after_rb_out, retry_out); }
+        }
+        proof {
+            assert(old(self).live_procs@[li as int].0 == proc_id);
+            let em_rb = emitted_outputs(before_rb_out, after_rb_out);
+            let em_all = emitted_outputs(pre_out, self.outputs.view());
+            assert forall|di: int|
+                0 <= di < self.demands@.len()
+                && self.demands@[di].gpu == gpu
+                && self.demands@[di].deployment == d
+                && self.demands@[di].epoch == e
+            implies self.demands@[di].exhausted by {
+                let dem = self.demands@[di];
+                assert(demand_backed_exact(self.pending@, self.overruns@, gpu, d, e, dem.bytes));
+                if exists|pk: int|
+                    0 <= pk < self.pending@.len()
+                    && self.pending@[pk].gpu == gpu
+                    && self.pending@[pk].bytes == dem.bytes
+                    && targets_has(self.pending@[pk].targets@, d, e)
+                {
+                    let pk = choose|pk: int|
+                        0 <= pk < self.pending@.len()
+                        && self.pending@[pk].gpu == gpu
+                        && self.pending@[pk].bytes == dem.bytes
+                        && targets_has(self.pending@[pk].targets@, d, e);
+                    let ti = choose|ti: int|
+                        0 <= ti < self.pending@[pk].targets@.len()
+                        && self.pending@[pk].targets@[ti] == (d, e);
+                    let tgt = self.pending@[pk].targets@[ti];
+                    assert(tgt == (d, e));
+                    assert(demand_covers(mid_demands, gpu, d, e, dem.bytes));
+                } else {
+                    let ok = choose|ok: int|
+                        0 <= ok < self.overruns@.len()
+                        && self.overruns@[ok].gpu == gpu
+                        && self.overruns@[ok].bytes == dem.bytes
+                        && targets_has(self.overruns@[ok].targets@, d, e);
+                    let ti = choose|ti: int|
+                        0 <= ti < self.overruns@[ok].targets@.len()
+                        && self.overruns@[ok].targets@[ti] == (d, e);
+                    let tgt = self.overruns@[ok].targets@[ti];
+                    assert(tgt == (d, e));
+                    assert(demand_covers(mid_demands, gpu, d, e, dem.bytes));
+                }
+                let oj = choose|oj: int|
+                    0 <= oj < mid_demands.len()
+                    && mid_demands[oj].gpu == gpu
+                    && mid_demands[oj].deployment == d
+                    && mid_demands[oj].epoch == e
+                    && mid_demands[oj].bytes >= dem.bytes;
+                assert(mid_demands[oj].exhausted);
+            };
+            assert forall|i: int|
+                0 <= i < pre_demands.len()
+                && !demands_has(self.demands@, pre_demands[i].gpu, pre_demands[i].deployment, pre_demands[i].epoch)
+            implies em_all.contains(ReclaimOutput::LiftReclaim {
+                gpu: pre_demands[i].gpu,
+                deployment: pre_demands[i].deployment,
+                epoch: pre_demands[i].epoch,
+            }) by {
+                assert(mid_demands[i].gpu == pre_demands[i].gpu
+                    && mid_demands[i].deployment == pre_demands[i].deployment
+                    && mid_demands[i].epoch == pre_demands[i].epoch);
+                let target = ReclaimOutput::LiftReclaim {
+                    gpu: pre_demands[i].gpu,
+                    deployment: pre_demands[i].deployment,
+                    epoch: pre_demands[i].epoch,
+                };
+                assert(em_rb.contains(target));
+                let k = choose|k: int| 0 <= k < em_rb.len() && em_rb[k] == target;
+                assert(em_all[emitted_outputs(pre_out, before_rb_out).len() + k] == target);
+            };
         }
     }
 
@@ -3733,8 +5803,23 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            final(self).pending@.len() == old(self).pending@.len(),
+            forall|i: int| 0 <= i < final(self).pending@.len() ==> final(self).pending@[i].id == old(self).pending@[i].id,
+            !demands_has(final(self).demands@, gpu, deployment, epoch),
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            lifted_demands_emitted(
+                old(self).demands@,
+                final(self).demands@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
     {
+        let ghost pre_out = self.outputs.view();
         let ghost prev_demands = self.demands@;
+        let ghost prev_pending = self.pending@;
         let mut next_pending: Vec<PendingEntry> = Vec::new();
         let mut any_on_gpu = false;
         let mut pi: usize = 0;
@@ -3742,15 +5827,20 @@ impl ReclaimQueue {
             invariant
                 0 <= pi <= self.pending@.len(),
                 self.wf(),
+                self.pending@ == prev_pending,
                 self.demands@ == prev_demands,
+                self.outputs.view() == pre_out,
+                next_pending@.len() == pi,
                 forall|a: int, b: int|
                     0 <= a < b < next_pending@.len() ==> next_pending@[a].id != next_pending@[b].id,
                 forall|a: int| 0 <= a < next_pending@.len() ==> {
                     let pe = #[trigger] next_pending@[a];
+                    &&& pe.id == prev_pending[a].id
                     &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
                     &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
+                    &&& (pe.gpu == gpu ==> !targets_has(pe.targets@, deployment, epoch))
                     &&& (match (pe.deployment, pe.epoch) {
                         (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
                         _ => true,
@@ -3788,10 +5878,12 @@ impl ReclaimQueue {
                 let src_e = self.pending@[pi as int];
                 assert forall|a: int| 0 <= a < next_pending@.len() implies {
                     let pe = #[trigger] next_pending@[a];
+                    &&& pe.id == prev_pending[a].id
                     &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
                     &&& targets_monotone(pe.targets@, pe.deployment, pe.epoch, false)
+                    &&& (pe.gpu == gpu ==> !targets_has(pe.targets@, deployment, epoch))
                     &&& (match (pe.deployment, pe.epoch) {
                         (Some(pd), Some(pe_ep)) => !demands_has(prev_demands, pe.gpu, pd, pe_ep),
                         _ => true,
@@ -3865,6 +5957,7 @@ impl ReclaimQueue {
                     &&& owner_live(self.live_procs@, ov.owner)
                     &&& targets_unique(ov.targets@)
                     &&& overrun_targets_monotone(self.live_procs@, ov.owner, ov.targets@)
+                    &&& (ov.gpu == gpu ==> !targets_has(ov.targets@, deployment, epoch))
                     &&& (forall|ti: int| 0 <= ti < ov.targets@.len() ==> {
                         let tgt = #[trigger] ov.targets@[ti];
                         demands_has(prev_demands, ov.gpu, tgt.0, tgt.1)
@@ -3900,6 +5993,7 @@ impl ReclaimQueue {
                     &&& owner_live(self.live_procs@, kv.owner)
                     &&& targets_unique(kv.targets@)
                     &&& overrun_targets_monotone(self.live_procs@, kv.owner, kv.targets@)
+                    &&& (kv.gpu == gpu ==> !targets_has(kv.targets@, deployment, epoch))
                     &&& (forall|ti: int| 0 <= ti < kv.targets@.len() ==> {
                         let tgt = #[trigger] kv.targets@[ti];
                         demands_has(prev_demands, kv.gpu, tgt.0, tgt.1)
@@ -3969,6 +6063,7 @@ impl ReclaimQueue {
         }
         self.overruns = next_overruns;
         self.rebuild_demands();
+        let ghost after_rb_out = self.outputs.view();
         proof {
             lemma_subset_preserves_no_self_demand(
                 prev_demands,
@@ -3976,9 +6071,41 @@ impl ReclaimQueue {
                 self.overruns@,
                 self.demands@,
             );
+            assert(!demands_has(self.demands@, gpu, deployment, epoch)) by {
+                if demands_has(self.demands@, gpu, deployment, epoch) {
+                    let di = choose|di: int|
+                        0 <= di < self.demands@.len()
+                        && self.demands@[di].gpu == gpu
+                        && self.demands@[di].deployment == deployment
+                        && self.demands@[di].epoch == epoch;
+                    assert(demand_backed(self.pending@, self.overruns@, gpu, deployment, epoch));
+                }
+            };
         }
         if any_on_gpu {
-            self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
+            let retry_out = ReclaimOutput::RetryPending { gpu };
+            self.outputs.push_back(retry_out);
+            proof {
+                lemma_outputs_grew_push(pre_out, after_rb_out, retry_out);
+                let em_rb = emitted_outputs(pre_out, after_rb_out);
+                let em_all = emitted_outputs(pre_out, self.outputs.view());
+                assert forall|i: int|
+                    0 <= i < prev_demands.len()
+                    && !demands_has(self.demands@, prev_demands[i].gpu, prev_demands[i].deployment, prev_demands[i].epoch)
+                implies em_all.contains(ReclaimOutput::LiftReclaim {
+                    gpu: prev_demands[i].gpu,
+                    deployment: prev_demands[i].deployment,
+                    epoch: prev_demands[i].epoch,
+                }) by {
+                    let target = ReclaimOutput::LiftReclaim {
+                        gpu: prev_demands[i].gpu,
+                        deployment: prev_demands[i].deployment,
+                        epoch: prev_demands[i].epoch,
+                    };
+                    let k = choose|k: int| 0 <= k < em_rb.len() && em_rb[k] == target;
+                    assert(em_all[k] == target);
+                };
+            }
         }
     }
 
@@ -3987,33 +6114,129 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            ({
+                let em = emitted_outputs(old(self).outputs.view(), final(self).outputs.view());
+                if !pending_has(old(self).pending@, id) {
+                    final(self).pending@ == old(self).pending@
+                        && final(self).demands@ == old(self).demands@
+                        && em.len() == 0
+                } else if granted {
+                    !pending_has(final(self).pending@, id)
+                        && (exists|req: WindowOwner, g: LocationId|
+                            em.contains(ReclaimOutput::PendingGranted { id, requester: req, gpu: g }))
+                        && lifted_demands_emitted(old(self).demands@, final(self).demands@, em)
+                } else {
+                    ||| (
+                        final(self).pending@ == old(self).pending@
+                            && final(self).demands@ == old(self).demands@
+                            && em.len() == 0
+                    )
+                    ||| (
+                        !pending_has(final(self).pending@, id)
+                            && (exists|req: WindowOwner, g: LocationId|
+                                em.contains(ReclaimOutput::PendingRefused {
+                                    id,
+                                    requester: req,
+                                    gpu: g,
+                                    reason: ReclaimRefusal::Exhausted,
+                                }))
+                            && lifted_demands_emitted(old(self).demands@, final(self).demands@, em)
+                    )
+                }
+            }),
     {
+        let ghost pre_out = self.outputs.view();
         let Some(idx) = self.find_pending(id) else {
             return;
         };
+        proof {
+            assert(pending_has(old(self).pending@, id)) by {
+                assert(old(self).pending@[idx as int].id == id);
+            };
+        }
         if granted {
             let entry_id = self.pending[idx].id;
             let entry_requester = self.pending[idx].requester;
             let entry_gpu = self.pending[idx].gpu;
-            self.outputs.push_back(ReclaimOutput::PendingGranted {
+            let grant_out = ReclaimOutput::PendingGranted {
                 id: entry_id,
                 requester: entry_requester,
                 gpu: entry_gpu,
-            });
+            };
+            self.outputs.push_back(grant_out);
+            let ghost after_g_out = self.outputs.view();
+            proof { lemma_outputs_grew_push(pre_out, pre_out, grant_out); }
             let _ = self.remove_pending_and_rebuild(idx);
+            proof {
+                lemma_outputs_grew_trans(pre_out, after_g_out, self.outputs.view());
+                let em_all = emitted_outputs(pre_out, self.outputs.view());
+                assert(em_all[0] == grant_out);
+                assert(em_all.contains(grant_out));
+                let em_rb = emitted_outputs(after_g_out, self.outputs.view());
+                assert forall|i: int|
+                    0 <= i < old(self).demands@.len()
+                    && !demands_has(self.demands@, old(self).demands@[i].gpu, old(self).demands@[i].deployment, old(self).demands@[i].epoch)
+                implies em_all.contains(ReclaimOutput::LiftReclaim {
+                    gpu: old(self).demands@[i].gpu,
+                    deployment: old(self).demands@[i].deployment,
+                    epoch: old(self).demands@[i].epoch,
+                }) by {
+                    let target = ReclaimOutput::LiftReclaim {
+                        gpu: old(self).demands@[i].gpu,
+                        deployment: old(self).demands@[i].deployment,
+                        epoch: old(self).demands@[i].epoch,
+                    };
+                    assert(em_rb.contains(target));
+                };
+            }
         } else if self.pending[idx].bytes > 0 && self.all_targets_exhausted(&self.pending[idx]) {
             let entry_id = self.pending[idx].id;
             let entry_requester = self.pending[idx].requester;
             let gpu = self.pending[idx].gpu;
-            self.outputs.push_back(ReclaimOutput::PendingRefused {
+            let ref_out = ReclaimOutput::PendingRefused {
                 id: entry_id,
                 requester: entry_requester,
                 gpu,
                 reason: ReclaimRefusal::Exhausted,
-            });
+            };
+            self.outputs.push_back(ref_out);
+            let ghost after_r_out = self.outputs.view();
+            proof { lemma_outputs_grew_push(pre_out, pre_out, ref_out); }
             let _ = self.remove_pending_and_rebuild(idx);
+            let ghost after_rb_out = self.outputs.view();
+            proof { lemma_outputs_grew_trans(pre_out, after_r_out, after_rb_out); }
             if self.has_pending_on(gpu) {
-                self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
+                let retry_out = ReclaimOutput::RetryPending { gpu };
+                self.outputs.push_back(retry_out);
+                proof { lemma_outputs_grew_push(pre_out, after_rb_out, retry_out); }
+            }
+            proof {
+                let em_all = emitted_outputs(pre_out, self.outputs.view());
+                let em_rb = emitted_outputs(after_r_out, after_rb_out);
+                assert(em_all[0] == ref_out);
+                assert(em_all.contains(ref_out));
+                assert forall|i: int|
+                    0 <= i < old(self).demands@.len()
+                    && !demands_has(self.demands@, old(self).demands@[i].gpu, old(self).demands@[i].deployment, old(self).demands@[i].epoch)
+                implies em_all.contains(ReclaimOutput::LiftReclaim {
+                    gpu: old(self).demands@[i].gpu,
+                    deployment: old(self).demands@[i].deployment,
+                    epoch: old(self).demands@[i].epoch,
+                }) by {
+                    let target = ReclaimOutput::LiftReclaim {
+                        gpu: old(self).demands@[i].gpu,
+                        deployment: old(self).demands@[i].deployment,
+                        epoch: old(self).demands@[i].epoch,
+                    };
+                    let k = choose|k: int| 0 <= k < em_rb.len() && em_rb[k] == target;
+                    assert(em_all[1 + k] == target);
+                };
             }
         }
     }
@@ -4023,7 +6246,35 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            forall|i: int| 0 <= i < final(self).pending@.len() ==>
+                !(final(self).pending@[i].deployment == Some(deployment)
+                    && final(self).pending@[i].epoch == Some(epoch)),
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            forall|p: int|
+                0 <= p < old(self).pending@.len()
+                && old(self).pending@[p].deployment == Some(deployment)
+                && old(self).pending@[p].epoch == Some(epoch) ==>
+                    emitted_outputs(old(self).outputs.view(), final(self).outputs.view()).contains(
+                        ReclaimOutput::PendingRefused {
+                            id: old(self).pending@[p].id,
+                            requester: old(self).pending@[p].requester,
+                            gpu: old(self).pending@[p].gpu,
+                            reason: ReclaimRefusal::Deadline,
+                        },
+                    ),
+            lifted_demands_emitted(
+                old(self).demands@,
+                final(self).demands@,
+                emitted_outputs(old(self).outputs.view(), final(self).outputs.view()),
+            ),
     {
+        let ghost pre_out = self.outputs.view();
+        let ghost pre_pending = self.pending@;
         let ghost prev_demands = self.demands@;
         let mut kept: Vec<PendingEntry> = Vec::new();
         let mut touched_gpus: Vec<LocationId> = Vec::new();
@@ -4032,10 +6283,18 @@ impl ReclaimQueue {
             invariant
                 0 <= pi <= self.pending@.len(),
                 self.wf(),
+                self.pending@ == pre_pending,
                 self.demands@ == prev_demands,
+                self.live_procs@ == old(self).live_procs@,
+                self.windows@ == old(self).windows@,
+                self.window_waiters@ == old(self).window_waiters@,
+                self.overruns@ == old(self).overruns@,
+                self.reclaimable_epochs@ == old(self).reclaimable_epochs@,
+                outputs_grew(pre_out, self.outputs.view()),
                 forall|a: int, b: int| 0 <= a < b < kept@.len() ==> kept@[a].id != kept@[b].id,
                 forall|a: int| 0 <= a < kept@.len() ==> {
                     let pe = #[trigger] kept@[a];
+                    &&& !(pe.deployment == Some(deployment) && pe.epoch == Some(epoch))
                     &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                     &&& owner_live(self.live_procs@, pe.requester)
                     &&& targets_unique(pe.targets@)
@@ -4050,18 +6309,57 @@ impl ReclaimQueue {
                     })
                     &&& exists|s: int| 0 <= s < pi && self.pending@[s].id == pe.id
                 },
+                forall|s: int|
+                    0 <= s < pi
+                    && pre_pending[s].deployment == Some(deployment)
+                    && pre_pending[s].epoch == Some(epoch) ==>
+                        emitted_outputs(pre_out, self.outputs.view()).contains(
+                            ReclaimOutput::PendingRefused {
+                                id: pre_pending[s].id,
+                                requester: pre_pending[s].requester,
+                                gpu: pre_pending[s].gpu,
+                                reason: ReclaimRefusal::Deadline,
+                            },
+                        ),
             decreases self.pending@.len() - pi,
         {
             let entry = &self.pending[pi];
             if entry.deployment == Some(deployment) && entry.epoch == Some(epoch) {
                 Self::push_unique_gpu(&mut touched_gpus, entry.gpu);
-                self.outputs.push_back(ReclaimOutput::PendingRefused {
+                let ghost mid_out = self.outputs.view();
+                let out = ReclaimOutput::PendingRefused {
                     id: entry.id,
                     requester: entry.requester,
                     gpu: entry.gpu,
                     reason: ReclaimRefusal::Deadline,
-                });
+                };
+                self.outputs.push_back(out);
                 proof {
+                    lemma_outputs_grew_push(pre_out, mid_out, out);
+                    let em = emitted_outputs(pre_out, self.outputs.view());
+                    let prev_em = emitted_outputs(pre_out, mid_out);
+                    assert(em[em.len() - 1] == out);
+                    assert forall|s: int|
+                        0 <= s < pi + 1
+                        && pre_pending[s].deployment == Some(deployment)
+                        && pre_pending[s].epoch == Some(epoch)
+                    implies em.contains(ReclaimOutput::PendingRefused {
+                        id: pre_pending[s].id,
+                        requester: pre_pending[s].requester,
+                        gpu: pre_pending[s].gpu,
+                        reason: ReclaimRefusal::Deadline,
+                    }) by {
+                        if s < pi {
+                            let target = ReclaimOutput::PendingRefused {
+                                id: pre_pending[s].id,
+                                requester: pre_pending[s].requester,
+                                gpu: pre_pending[s].gpu,
+                                reason: ReclaimRefusal::Deadline,
+                            };
+                            let k = choose|k: int| 0 <= k < prev_em.len() && prev_em[k] == target;
+                            assert(em[k] == target);
+                        }
+                    };
                     assert forall|a: int| 0 <= a < kept@.len() implies {
                         let pe = #[trigger] kept@[a];
                         exists|s: int| 0 <= s < pi + 1 && self.pending@[s].id == pe.id
@@ -4086,12 +6384,13 @@ impl ReclaimQueue {
                     deployment: entry.deployment,
                     epoch: entry.epoch,
                     bytes: entry.bytes,
-                    targets: Self::clone_targets(&entry.targets),
+                    targets: copy_vec(&entry.targets),
                 });
                 proof {
                     let src_e = self.pending@[pi as int];
                     assert forall|a: int| 0 <= a < kept@.len() implies {
                         let pe = #[trigger] kept@[a];
+                        &&& !(pe.deployment == Some(deployment) && pe.epoch == Some(epoch))
                         &&& (pe.targets@.len() > 0 ==> pe.bytes > 0)
                         &&& owner_live(self.live_procs@, pe.requester)
                         &&& targets_unique(pe.targets@)
@@ -4142,9 +6441,12 @@ impl ReclaimQueue {
             }
             pi += 1;
         }
+        let ghost before_rb_out = self.outputs.view();
         self.pending = kept;
         self.rebuild_demands();
+        let ghost after_rb_out = self.outputs.view();
         proof {
+            lemma_outputs_grew_trans(pre_out, before_rb_out, after_rb_out);
             assert forall|oi: int, ti: int|
                 0 <= oi < self.overruns@.len() && 0 <= ti < self.overruns@[oi].targets@.len() implies {
                     let tgt = #[trigger] self.overruns@[oi].targets@[ti];
@@ -4167,6 +6469,45 @@ impl ReclaimQueue {
             );
         }
         self.emit_retry_for_nonempty(&touched_gpus);
+        proof {
+            lemma_outputs_grew_trans(pre_out, after_rb_out, self.outputs.view());
+            let em_before = emitted_outputs(pre_out, before_rb_out);
+            let em_rb = emitted_outputs(before_rb_out, after_rb_out);
+            let em_all = emitted_outputs(pre_out, self.outputs.view());
+            assert forall|s: int|
+                0 <= s < pre_pending.len()
+                && pre_pending[s].deployment == Some(deployment)
+                && pre_pending[s].epoch == Some(epoch)
+            implies em_all.contains(ReclaimOutput::PendingRefused {
+                id: pre_pending[s].id,
+                requester: pre_pending[s].requester,
+                gpu: pre_pending[s].gpu,
+                reason: ReclaimRefusal::Deadline,
+            }) by {
+                let target = ReclaimOutput::PendingRefused {
+                    id: pre_pending[s].id,
+                    requester: pre_pending[s].requester,
+                    gpu: pre_pending[s].gpu,
+                    reason: ReclaimRefusal::Deadline,
+                };
+                assert(em_before.contains(target));
+            };
+            assert forall|i: int|
+                0 <= i < prev_demands.len()
+                && !demands_has(self.demands@, prev_demands[i].gpu, prev_demands[i].deployment, prev_demands[i].epoch)
+            implies em_all.contains(ReclaimOutput::LiftReclaim {
+                gpu: prev_demands[i].gpu,
+                deployment: prev_demands[i].deployment,
+                epoch: prev_demands[i].epoch,
+            }) by {
+                let target = ReclaimOutput::LiftReclaim {
+                    gpu: prev_demands[i].gpu,
+                    deployment: prev_demands[i].deployment,
+                    epoch: prev_demands[i].epoch,
+                };
+                assert(em_rb.contains(target));
+            };
+        }
     }
 
     fn do_expire_one(&mut self, id: PendingId)
@@ -4174,18 +6515,425 @@ impl ReclaimQueue {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).live_procs@ == old(self).live_procs@,
+            final(self).windows@ == old(self).windows@,
+            final(self).window_waiters@ == old(self).window_waiters@,
+            final(self).overruns@ == old(self).overruns@,
+            final(self).reclaimable_epochs@ == old(self).reclaimable_epochs@,
+            !pending_has(final(self).pending@, id),
+            outputs_grew(old(self).outputs.view(), final(self).outputs.view()),
+            ({
+                let em = emitted_outputs(old(self).outputs.view(), final(self).outputs.view());
+                if pending_has(old(self).pending@, id) {
+                    (exists|req: WindowOwner, g: LocationId|
+                        em.contains(ReclaimOutput::PendingRefused {
+                            id,
+                            requester: req,
+                            gpu: g,
+                            reason: ReclaimRefusal::Deadline,
+                        }))
+                        && lifted_demands_emitted(old(self).demands@, final(self).demands@, em)
+                } else {
+                    final(self).pending@ == old(self).pending@
+                        && final(self).demands@ == old(self).demands@
+                        && em.len() == 0
+                }
+            }),
     {
+        let ghost pre_out = self.outputs.view();
         if let Some(idx) = self.find_pending(id) {
+            proof {
+                assert(pending_has(old(self).pending@, id)) by {
+                    assert(old(self).pending@[idx as int].id == id);
+                };
+            }
             let entry = self.remove_pending_and_rebuild(idx);
+            let ghost after_rm_out = self.outputs.view();
             let gpu = entry.gpu;
-            self.outputs.push_back(ReclaimOutput::PendingRefused {
+            let ref_out = ReclaimOutput::PendingRefused {
                 id: entry.id,
                 requester: entry.requester,
                 gpu,
                 reason: ReclaimRefusal::Deadline,
-            });
+            };
+            self.outputs.push_back(ref_out);
+            let ghost after_ref_out = self.outputs.view();
+            proof { lemma_outputs_grew_push(pre_out, after_rm_out, ref_out); }
             if self.has_pending_on(gpu) {
-                self.outputs.push_back(ReclaimOutput::RetryPending { gpu });
+                let retry_out = ReclaimOutput::RetryPending { gpu };
+                self.outputs.push_back(retry_out);
+                proof { lemma_outputs_grew_push(pre_out, after_ref_out, retry_out); }
+            }
+            proof {
+                let em_rm = emitted_outputs(pre_out, after_rm_out);
+                let em_all = emitted_outputs(pre_out, self.outputs.view());
+                assert(em_all[em_rm.len() as int] == ref_out);
+                assert(em_all.contains(ref_out));
+                assert forall|i: int|
+                    0 <= i < old(self).demands@.len()
+                    && !demands_has(self.demands@, old(self).demands@[i].gpu, old(self).demands@[i].deployment, old(self).demands@[i].epoch)
+                implies em_all.contains(ReclaimOutput::LiftReclaim {
+                    gpu: old(self).demands@[i].gpu,
+                    deployment: old(self).demands@[i].deployment,
+                    epoch: old(self).demands@[i].epoch,
+                }) by {
+                    let target = ReclaimOutput::LiftReclaim {
+                        gpu: old(self).demands@[i].gpu,
+                        deployment: old(self).demands@[i].deployment,
+                        epoch: old(self).demands@[i].epoch,
+                    };
+                    let k = choose|k: int| 0 <= k < em_rm.len() && em_rm[k] == target;
+                    assert(em_all[k] == target);
+                };
+            }
+        }
+    }
+
+    /// Behavioral step relation for `<ReclaimQueue as Machine>::spec_step` covering all 14
+    /// `ReclaimInput` variants and their state and output guarantees.
+    pub closed spec fn machine_step(pre: Self, post: Self, input: ReclaimInput) -> bool {
+        let em = emitted_outputs(pre.outputs.view(), post.outputs.view());
+        &&& post.wf()
+        &&& outputs_grew(pre.outputs.view(), post.outputs.view())
+        &&& match input {
+            ReclaimInput::ProcConnected {
+                proc_id,
+                deployment,
+                epoch,
+                reclaimable,
+            } => {
+                &&& (reclaimable ==> reclaimable_has(post.reclaimable_epochs@, deployment, epoch))
+                &&& (!reclaimable ==> post.reclaimable_epochs@ == pre.reclaimable_epochs@)
+                &&& live_contains(post.live_procs@, proc_id)
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.pending@ == pre.pending@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.demands@ == pre.demands@
+                &&& (live_contains(pre.live_procs@, proc_id) ==> (
+                    post.live_procs@ == pre.live_procs@ && em.len() == 0
+                ))
+                &&& (!live_contains(pre.live_procs@, proc_id) ==> forall|di: int|
+                    0 <= di < pre.demands@.len()
+                    && pre.demands@[di].deployment == deployment
+                    && pre.demands@[di].epoch == epoch
+                    && !pre.demands@[di].exhausted ==>
+                        em.contains(ReclaimOutput::SendReclaim {
+                            proc_id,
+                            gpu: pre.demands@[di].gpu,
+                            deployment,
+                            epoch,
+                            bytes: pre.demands@[di].bytes,
+                        }))
+            }
+            ReclaimInput::EpochRetired { deployment, epoch } => {
+                &&& !reclaimable_has(post.reclaimable_epochs@, deployment, epoch)
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.pending@ == pre.pending@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.demands@ == pre.demands@
+                &&& em.len() == 0
+            }
+            ReclaimInput::ProcGone { proc_id } => {
+                &&& !live_contains(post.live_procs@, proc_id)
+                &&& owner_purged(pre, post, WindowOwner::Proc(proc_id), em)
+            }
+            ReclaimInput::TransferServerGone => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& owner_purged(pre, post, WindowOwner::TransferServer, em)
+            }
+            ReclaimInput::EnterWindow { owner, gpu, tag } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.pending@ == pre.pending@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& post.demands@ == pre.demands@
+                &&& em.len() == 1
+                &&& if !owner_live(pre.live_procs@, owner) {
+                    post.windows@ == pre.windows@
+                        && post.window_waiters@ == pre.window_waiters@
+                        && em[0] == ReclaimOutput::WindowRefused { owner, gpu, tag }
+                } else if !windows_has(pre.windows@, gpu) {
+                    windows_has(post.windows@, gpu)
+                        && em[0] == ReclaimOutput::WindowGranted { owner, gpu, tag }
+                } else {
+                    em[0] == ReclaimOutput::WindowQueued { owner, gpu, tag }
+                        || (post.windows@ == pre.windows@
+                            && post.window_waiters@ == pre.window_waiters@
+                            && em[0] == ReclaimOutput::WindowRefused { owner, gpu, tag })
+                }
+            }
+            ReclaimInput::ExitWindow { owner, gpu } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.pending@ == pre.pending@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& post.demands@ == pre.demands@
+                &&& if exists|w: int| 0 <= w < pre.windows@.len()
+                    && pre.windows@[w].0 == gpu
+                    && pre.windows@[w].1 == owner
+                {
+                    &&& em.len() >= 1
+                    &&& em[0] == ReclaimOutput::WindowExited { owner, gpu }
+                    &&& if exists|q: int| 0 <= q < pre.window_waiters@.len()
+                        && pre.window_waiters@[q].0 == gpu
+                    {
+                        windows_has(post.windows@, gpu)
+                            && em.len() == 2
+                            && em[1] is WindowGranted
+                    } else {
+                        !windows_has(post.windows@, gpu)
+                    }
+                } else {
+                    post.windows@ == pre.windows@
+                        && post.window_waiters@ == pre.window_waiters@
+                        && em =~= seq![ReclaimOutput::WindowRefused { owner, gpu, tag: 0 }]
+                }
+            }
+            ReclaimInput::SetOverrun {
+                owner,
+                gpu,
+                item,
+                bytes,
+                ..
+            } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& (bytes == 0 ==> (
+                    !overruns_has(post.overruns@, owner, gpu, item)
+                        && post.pending@ == pre.pending@
+                        && lifted_demands_emitted(pre.demands@, post.demands@, em)
+                ))
+                &&& (bytes > 0 && !owner_live(pre.live_procs@, owner) ==> (
+                    post.pending@ == pre.pending@
+                        && post.overruns@ == pre.overruns@
+                        && post.demands@ == pre.demands@
+                        && em.len() == 0
+                ))
+                &&& (bytes > 0 && owner_live(pre.live_procs@, owner) ==> (
+                    overruns_has(post.overruns@, owner, gpu, item)
+                        && lifted_demands_emitted(pre.demands@, post.demands@, em)
+                        && changed_demands_notified(post.live_procs@, pre.demands@, post.demands@, em)
+                ))
+            }
+            ReclaimInput::Enqueue {
+                id,
+                requester,
+                gpu,
+                ..
+            } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& {
+                    ||| (
+                        pending_has(post.pending@, id)
+                            && em.contains(ReclaimOutput::PendingQueued { id, gpu })
+                            && (forall|k: int| 0 <= k < em.len() ==> !output_refuses_id(em[k], id))
+                            && lifted_demands_emitted(pre.demands@, post.demands@, em)
+                            && changed_demands_notified(post.live_procs@, pre.demands@, post.demands@, em)
+                    )
+                    ||| (
+                        post.pending@ == pre.pending@
+                            && post.demands@ == pre.demands@
+                            && em.len() == 1
+                            && exists|r: ReclaimRefusal|
+                                em[0] == ReclaimOutput::PendingRefused { id, requester, gpu, reason: r }
+                    )
+                }
+            }
+            ReclaimInput::Promote { id, bytes, .. } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& lifted_demands_emitted(pre.demands@, post.demands@, em)
+                &&& if bytes == 0
+                    || !exists|i: int|
+                        0 <= i < pre.pending@.len()
+                        && pre.pending@[i].id == id
+                        && pre.pending@[i].bytes == 0
+                        && pending_is_head(pre.pending@, i)
+                {
+                    post.pending@ == pre.pending@
+                        && post.demands@ == pre.demands@
+                        && em.len() == 0
+                } else {
+                    ||| (
+                        exists|ki: int| 0 <= ki < post.pending@.len()
+                            && post.pending@[ki].id == id
+                            && post.pending@[ki].bytes == bytes
+                        && (forall|k: int| 0 <= k < em.len() ==> !output_refuses_id(em[k], id))
+                        && changed_demands_notified(post.live_procs@, pre.demands@, post.demands@, em)
+                    )
+                    ||| (
+                        !pending_has(post.pending@, id)
+                            && exists|req: WindowOwner, g: LocationId, r: ReclaimRefusal|
+                                (r == ReclaimRefusal::NothingToReclaim || r == ReclaimRefusal::Exhausted)
+                                && em.contains(ReclaimOutput::PendingRefused {
+                                    id,
+                                    requester: req,
+                                    gpu: g,
+                                    reason: r,
+                                })
+                    )
+                }
+            }
+            ReclaimInput::Reclaimed { proc_id, gpu, exhausted } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& if !live_contains(pre.live_procs@, proc_id) {
+                    post.pending@ == pre.pending@
+                        && post.demands@ == pre.demands@
+                        && em.len() == 0
+                } else {
+                    exists|li: int| 0 <= li < pre.live_procs@.len()
+                        && pre.live_procs@[li].0 == proc_id
+                        && ({
+                            let d = pre.live_procs@[li].1;
+                            let e = pre.live_procs@[li].2;
+                            if !exhausted {
+                                &&& post.pending@ == pre.pending@
+                                &&& post.demands@ == pre.demands@
+                                &&& if overruns_target(pre.overruns@, gpu, d, e)
+                                    && exists|di: int|
+                                        0 <= di < pre.demands@.len()
+                                        && pre.demands@[di].gpu == gpu
+                                        && pre.demands@[di].deployment == d
+                                        && pre.demands@[di].epoch == e
+                                        && !pre.demands@[di].exhausted
+                                {
+                                    exists|di: int|
+                                        0 <= di < pre.demands@.len()
+                                        && pre.demands@[di].gpu == gpu
+                                        && pre.demands@[di].deployment == d
+                                        && pre.demands@[di].epoch == e
+                                        && !pre.demands@[di].exhausted
+                                        && em =~= seq![
+                                            ReclaimOutput::RetryPending { gpu },
+                                            ReclaimOutput::SendReclaim {
+                                                proc_id,
+                                                gpu,
+                                                deployment: d,
+                                                epoch: e,
+                                                bytes: pre.demands@[di].bytes,
+                                            },
+                                        ]
+                                } else {
+                                    em =~= seq![ReclaimOutput::RetryPending { gpu }]
+                                }
+                            } else {
+                                &&& (forall|di: int|
+                                    0 <= di < post.demands@.len()
+                                    && post.demands@[di].gpu == gpu
+                                    && post.demands@[di].deployment == d
+                                    && post.demands@[di].epoch == e ==>
+                                        post.demands@[di].exhausted)
+                                &&& (forall|pi: int|
+                                    0 <= pi < pre.pending@.len()
+                                    && pre.pending@[pi].bytes == 0 ==>
+                                        pending_has(post.pending@, pre.pending@[pi].id))
+                                &&& lifted_demands_emitted(pre.demands@, post.demands@, em)
+                            }
+                        })
+                }
+            }
+            ReclaimInput::TargetReleased { gpu, deployment, epoch } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& post.pending@.len() == pre.pending@.len()
+                &&& (forall|i: int| 0 <= i < post.pending@.len() ==> post.pending@[i].id == pre.pending@[i].id)
+                &&& !demands_has(post.demands@, gpu, deployment, epoch)
+                &&& lifted_demands_emitted(pre.demands@, post.demands@, em)
+            }
+            ReclaimInput::Resolve { id, granted } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& if !pending_has(pre.pending@, id) {
+                    post.pending@ == pre.pending@
+                        && post.demands@ == pre.demands@
+                        && em.len() == 0
+                } else if granted {
+                    !pending_has(post.pending@, id)
+                        && (exists|req: WindowOwner, g: LocationId|
+                            em.contains(ReclaimOutput::PendingGranted { id, requester: req, gpu: g }))
+                        && lifted_demands_emitted(pre.demands@, post.demands@, em)
+                } else {
+                    ||| (
+                        post.pending@ == pre.pending@
+                            && post.demands@ == pre.demands@
+                            && em.len() == 0
+                    )
+                    ||| (
+                        !pending_has(post.pending@, id)
+                            && (exists|req: WindowOwner, g: LocationId|
+                                em.contains(ReclaimOutput::PendingRefused {
+                                    id,
+                                    requester: req,
+                                    gpu: g,
+                                    reason: ReclaimRefusal::Exhausted,
+                                }))
+                            && lifted_demands_emitted(pre.demands@, post.demands@, em)
+                    )
+                }
+            }
+            ReclaimInput::Expire { deployment, epoch } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& (forall|i: int| 0 <= i < post.pending@.len() ==>
+                    !(post.pending@[i].deployment == Some(deployment)
+                        && post.pending@[i].epoch == Some(epoch)))
+                &&& (forall|p: int|
+                    0 <= p < pre.pending@.len()
+                    && pre.pending@[p].deployment == Some(deployment)
+                    && pre.pending@[p].epoch == Some(epoch) ==>
+                        em.contains(ReclaimOutput::PendingRefused {
+                            id: pre.pending@[p].id,
+                            requester: pre.pending@[p].requester,
+                            gpu: pre.pending@[p].gpu,
+                            reason: ReclaimRefusal::Deadline,
+                        }))
+                &&& lifted_demands_emitted(pre.demands@, post.demands@, em)
+            }
+            ReclaimInput::ExpireOne { id } => {
+                &&& post.live_procs@ == pre.live_procs@
+                &&& post.windows@ == pre.windows@
+                &&& post.window_waiters@ == pre.window_waiters@
+                &&& post.overruns@ == pre.overruns@
+                &&& post.reclaimable_epochs@ == pre.reclaimable_epochs@
+                &&& !pending_has(post.pending@, id)
+                &&& if pending_has(pre.pending@, id) {
+                    (exists|req: WindowOwner, g: LocationId|
+                        em.contains(ReclaimOutput::PendingRefused {
+                            id,
+                            requester: req,
+                            gpu: g,
+                            reason: ReclaimRefusal::Deadline,
+                        }))
+                        && lifted_demands_emitted(pre.demands@, post.demands@, em)
+                } else {
+                    post.pending@ == pre.pending@
+                        && post.demands@ == pre.demands@
+                        && em.len() == 0
+                }
             }
         }
     }
@@ -4205,8 +6953,8 @@ impl Machine for ReclaimQueue {
         self.wf()
     }
 
-    open spec fn spec_step(_pre: Self, post: Self, _input: Self::Input) -> bool {
-        post.wf()
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        Self::machine_step(pre, post, input)
     }
 
     fn take(&mut self, input: ReclaimInput) {
@@ -5028,5 +7776,243 @@ mod tests {
         assert!(out.contains(&ReclaimOutput::PendingQueued { id: 402, gpu: 0 }));
         assert!(!q.has_demand_targeting(0, 1, 2));
         assert!(q.has_demand_targeting(0, 2, 5));
+    }
+
+    #[test]
+    fn epoch_zero_self_target_is_stripped_without_contradictory_outputs() {
+        let mut q = ReclaimQueue::new();
+        connect(&mut q, 10, 1, 0);
+        connect(&mut q, 11, 1, 1);
+        let _ = machine::drain(&mut q);
+
+        // `epoch == Some(0)` targeting `(1, 0)` must strip self and refuse with `NothingToReclaim`
+        // (never emitting both `PendingRefused` and `PendingQueued`).
+        q.take(ReclaimInput::Enqueue {
+            id: 500,
+            requester: WindowOwner::Proc(10),
+            gpu: 0,
+            deployment: Some(1),
+            epoch: Some(0),
+            bytes: 128,
+            targets: vec![(1, 0)],
+        });
+        assert_eq!(
+            machine::drain(&mut q),
+            vec![ReclaimOutput::PendingRefused {
+                id: 500,
+                requester: WindowOwner::Proc(10),
+                gpu: 0,
+                reason: ReclaimRefusal::NothingToReclaim,
+            }]
+        );
+        assert!(q.pending_on(0).is_empty());
+        assert!(q.demands().is_empty());
+
+        // Daemon/non-epoch caller using `epoch: Some(0)` targeting live epoch `(1, 1)` still works
+        // cleanly and survives `evict_targeted_pending`.
+        q.take(ReclaimInput::Enqueue {
+            id: 501,
+            requester: WindowOwner::Proc(10),
+            gpu: 0,
+            deployment: Some(1),
+            epoch: Some(0),
+            bytes: 128,
+            targets: vec![(1, 0), (1, 1)],
+        });
+        let out = machine::drain(&mut q);
+        assert!(out.contains(&ReclaimOutput::PendingQueued { id: 501, gpu: 0 }));
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, ReclaimOutput::PendingRefused { id: 501, .. }))
+        );
+        assert_eq!(q.pending_on(0), vec![501]);
+        assert!(!q.has_demand_targeting(0, 1, 0));
+        assert!(q.has_demand_targeting(0, 1, 1));
+    }
+
+    #[test]
+    fn raising_demand_past_exhausted_bound_clears_exhausted_and_renotifies() {
+        let mut q = ReclaimQueue::new();
+        connect(&mut q, 10, 1, 1);
+        connect(&mut q, 11, 2, 1);
+        connect(&mut q, 20, 1, 2);
+        connect(&mut q, 30, 1, 2);
+        let _ = machine::drain(&mut q);
+
+        // Request 600 targets `(1, 1)` and `(2, 1)` at 200 bytes; `(1, 1)` reports exhausted while
+        // `(2, 1)` stays live, leaving demand `(0, 1, 1)` at `bytes = 200, exhausted = true`.
+        q.take(ReclaimInput::Enqueue {
+            id: 600,
+            requester: WindowOwner::Proc(20),
+            gpu: 0,
+            deployment: Some(1),
+            epoch: Some(2),
+            bytes: 200,
+            targets: vec![(1, 1), (2, 1)],
+        });
+        let _ = machine::drain(&mut q);
+        q.take(ReclaimInput::Reclaimed {
+            proc_id: 10,
+            gpu: 0,
+            exhausted: true,
+        });
+        let _ = machine::drain(&mut q);
+        assert!(
+            q.demands()
+                .iter()
+                .any(|d| d.deployment == 1 && d.epoch == 1 && d.bytes == 200 && d.exhausted)
+        );
+
+        // Request 601 targets ONLY `(1, 1)` at 400 bytes (> 200). Even though entry 600 (200 B) is
+        // visited before 601 (400 B) during `rebuild_demands`, the finalized demand grows to 400 B
+        // so `exhausted` MUST clear to `false` and `(1, 1)` must receive `SendReclaim(400)`.
+        q.take(ReclaimInput::Enqueue {
+            id: 601,
+            requester: WindowOwner::Proc(30),
+            gpu: 0,
+            deployment: Some(1),
+            epoch: Some(2),
+            bytes: 400,
+            targets: vec![(1, 1)],
+        });
+        let out = machine::drain(&mut q);
+        assert_eq!(
+            out,
+            vec![
+                ReclaimOutput::PendingQueued { id: 601, gpu: 0 },
+                ReclaimOutput::SendReclaim {
+                    proc_id: 10,
+                    gpu: 0,
+                    deployment: 1,
+                    epoch: 1,
+                    bytes: 400,
+                },
+            ]
+        );
+        assert_eq!(q.pending_on(0), vec![600, 601]);
+        assert!(
+            q.demands()
+                .iter()
+                .any(|d| d.deployment == 1 && d.epoch == 1 && d.bytes == 400 && !d.exhausted)
+        );
+    }
+
+    #[test]
+    fn set_overrun_notifies_new_targets_at_same_bytes_and_skips_idempotent_repeat() {
+        let mut q = ReclaimQueue::new();
+        connect(&mut q, 10, 1, 1);
+        connect(&mut q, 11, 2, 1);
+        let _ = machine::drain(&mut q);
+
+        // Initial overrun targeting `(1, 1)` notifies proc 10.
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::TransferServer,
+            gpu: 0,
+            item: 1,
+            bytes: 300,
+            targets: vec![(1, 1)],
+        });
+        assert_eq!(
+            machine::drain(&mut q),
+            vec![ReclaimOutput::SendReclaim {
+                proc_id: 10,
+                gpu: 0,
+                deployment: 1,
+                epoch: 1,
+                bytes: 300,
+            }]
+        );
+
+        // Updating overrun at the SAME `bytes = 300` with a new target `(2, 1)` notifies ONLY proc
+        // 11 (without re-spamming proc 10).
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::TransferServer,
+            gpu: 0,
+            item: 1,
+            bytes: 300,
+            targets: vec![(1, 1), (2, 1)],
+        });
+        assert_eq!(
+            machine::drain(&mut q),
+            vec![ReclaimOutput::SendReclaim {
+                proc_id: 11,
+                gpu: 0,
+                deployment: 2,
+                epoch: 1,
+                bytes: 300,
+            }]
+        );
+
+        // Idempotent repeat emits nothing.
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::TransferServer,
+            gpu: 0,
+            item: 1,
+            bytes: 300,
+            targets: vec![(1, 1), (2, 1)],
+        });
+        assert!(machine::drain(&mut q).is_empty());
+    }
+
+    #[test]
+    fn reclaimed_progress_notifies_only_responder_when_overrun_targeted() {
+        let mut q = ReclaimQueue::new();
+        connect(&mut q, 10, 1, 1);
+        connect(&mut q, 11, 1, 1);
+        connect(&mut q, 20, 2, 1);
+        connect(&mut q, 30, 3, 2);
+        let _ = machine::drain(&mut q);
+
+        // Overrun targets `(1, 1)` only; pending entry targets `(2, 1)` only.
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::TransferServer,
+            gpu: 0,
+            item: 1,
+            bytes: 300,
+            targets: vec![(1, 1)],
+        });
+        q.take(ReclaimInput::Enqueue {
+            id: 700,
+            requester: WindowOwner::Proc(30),
+            gpu: 0,
+            deployment: Some(3),
+            epoch: Some(2),
+            bytes: 200,
+            targets: vec![(2, 1)],
+        });
+        let _ = machine::drain(&mut q);
+
+        // Proc 10 of overrun-targeted epoch `(1, 1)` reports progress: only proc 10 is re-notified
+        // (sibling proc 11 of `(1, 1)` is NOT spammed).
+        q.take(ReclaimInput::Reclaimed {
+            proc_id: 10,
+            gpu: 0,
+            exhausted: false,
+        });
+        assert_eq!(
+            machine::drain(&mut q),
+            vec![
+                ReclaimOutput::RetryPending { gpu: 0 },
+                ReclaimOutput::SendReclaim {
+                    proc_id: 10,
+                    gpu: 0,
+                    deployment: 1,
+                    epoch: 1,
+                    bytes: 300,
+                },
+            ]
+        );
+
+        // Proc 20 of pending-only epoch `(2, 1)` reports progress while GPU 0 has an unrelated
+        // overrun on `(1, 1)`: emits only `RetryPending`, zero spurious `SendReclaim`.
+        q.take(ReclaimInput::Reclaimed {
+            proc_id: 20,
+            gpu: 0,
+            exhausted: false,
+        });
+        assert_eq!(
+            machine::drain(&mut q),
+            vec![ReclaimOutput::RetryPending { gpu: 0 }]
+        );
     }
 }

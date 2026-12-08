@@ -223,22 +223,6 @@ impl Selector {
     {
     }
 
-    pub(crate) fn visits_exec(&self, k: (Retainer, u8)) -> (res: bool)
-        requires
-            self.wf(),
-        ensures
-            res == self.visits(k.0, k.1),
-    {
-        let (r, a) = k;
-        match self {
-            Selector::Claim { d, retired, epoch, named } =>
-                r.0 == *d && (set_u64_contains(retired, r.2) || (r.2 == *epoch && !set_u32_contains(named, r.1))),
-            Selector::Unclaim { d, epoch, scopes } => r.0 == *d && r.2 == *epoch && set_u32_contains(scopes, r.1),
-            Selector::KeepWeights { d, epochs, .. } => r.0 == *d && set_u64_contains(epochs, r.2) && a == 1,
-            Selector::Retain { ret, .. } => r.0 == ret.0 && r.1 == ret.1 && r.2 == ret.2,
-        }
-    }
-
     pub(crate) fn keeps_exec(&self, x: &TensorId) -> (res: bool)
         requires
             self.wf(),
@@ -301,7 +285,467 @@ pub(crate) fn index_snapshot<K: TableKey>(ix: &DenseMap<K, DenseMap<TensorId, ()
     out
 }
 
+/// The tensors of two-level `retained` index key `k = ((d, sc, ep), bit)`, as a list.
+pub(crate) fn retained_snapshot(
+    m: &DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    k: (Retainer, u8),
+) -> (res: Vec<TensorId>)
+    requires
+        retained_wf(*m),
+    ensures
+        seq_unique(res@),
+        forall|x: TensorId| #[trigger] res@.contains(x) <==> index_has(retained_view(*m), k, x),
+{
+    let de = (k.0.0, k.0.2);
+    let sa = (k.0.1, k.1);
+    proof {
+        assert(m.map_view().dom() =~= m.dom_spec());
+    }
+    match m.get(&de) {
+        Some(ep_map) => {
+            proof {
+                assert(index_wf(*ep_map));
+                assert(*ep_map == m.map_view()[de]);
+            }
+            let out = index_snapshot(ep_map, sa);
+            proof {
+                assert forall|x: TensorId| #[trigger] out@.contains(x) <==> index_has(retained_view(*m), k, x) by {
+                    lemma_retained_dom_iff(*m, k);
+                    assert(out@.contains(x) <==> index_has(index_view(*ep_map), sa, x));
+                };
+            }
+            out
+        }
+        None => {
+            proof {
+                assert forall|x: TensorId| !index_has(retained_view(*m), k, x) by {
+                    lemma_retained_dom_iff(*m, k);
+                };
+            }
+            Vec::new()
+        }
+    }
+}
+
 impl DeviceStorage {
+    /// Collects every `(retainer, access_bit)` key in `self.retained` selected by `sel`,
+    /// probing only the `(deployment, epoch)` buckets named by `sel`.
+    fn collect_selected_keys(&self, sel: &Selector) -> (keys: Vec<(Retainer, u8)>)
+        requires
+            self.wf_ledger(),
+            sel.wf(),
+        ensures
+            seq_unique(keys@),
+            forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) ==> sel.visits(k.0, k.1),
+            forall|k: (Retainer, u8), x: TensorId|
+                #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                    ==> keys@.contains(k),
+    {
+        let mut keys: Vec<(Retainer, u8)> = Vec::new();
+        proof {
+            assert(self.retained.map_view().dom() =~= self.retained.dom_spec());
+        }
+        match sel {
+            Selector::Retain { ret, .. } => {
+                let de = (ret.0, ret.2);
+                if let Some(ep_map) = self.retained.get(&de) {
+                    proof {
+                        assert(ep_map.map_view().dom() =~= ep_map.dom_spec());
+                    }
+                    if ep_map.contains_key(&(ret.1, 0u8)) {
+                        keys.push((*ret, 0u8));
+                    }
+                    if ep_map.contains_key(&(ret.1, 1u8)) {
+                        keys.push((*ret, 1u8));
+                    }
+                }
+                proof {
+                    assert forall|k: (Retainer, u8), x: TensorId|
+                        #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                        implies keys@.contains(k)
+                    by {
+                        lemma_retained_dom_iff(self.retained, k);
+                        assert(k.0 == *ret);
+                        assert(k.1 == 0u8 || k.1 == 1u8);
+                        assert(self.retained.dom_spec().contains(de));
+                        let ep_map = self.retained.map_view()[de];
+                        assert(ep_map.dom_spec().contains((ret.1, k.1)));
+                    };
+                }
+            }
+            Selector::Unclaim { d, epoch, scopes } => {
+                let de = (*d, *epoch);
+                if let Some(ep_map) = self.retained.get(&de) {
+                    proof {
+                        assert(ep_map.map_view().dom() =~= ep_map.dom_spec());
+                    }
+                    let mut si: usize = 0;
+                    while si < scopes.len()
+                        invariant
+                            self.wf_ledger(),
+                            0 <= si <= scopes@.len(),
+                            seq_unique(scopes@),
+                            self.retained.dom_spec().contains(de),
+                            *ep_map == self.retained.map_view()[de],
+                            ep_map.wf(),
+                            seq_unique(keys@),
+                            forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                k.0.0 == *d && k.0.2 == *epoch
+                                && (k.1 == 0u8 || k.1 == 1u8)
+                                && (exists|j: int| 0 <= j < si && scopes@[j] == k.0.1)
+                                && ep_map.dom_spec().contains((k.0.1, k.1))),
+                        decreases scopes@.len() - si,
+                    {
+                        let sc = scopes[si];
+                        let r = (*d, sc, *epoch);
+                        proof {
+                            assert(ep_map.map_view().dom() =~= ep_map.dom_spec());
+                            assert(!keys@.contains((r, 0u8))) by {
+                                if keys@.contains((r, 0u8)) {
+                                    let j = choose|j: int| 0 <= j < si && scopes@[j] == sc;
+                                    assert(scopes@[j] == scopes@[si as int]);
+                                }
+                            };
+                            assert(!keys@.contains((r, 1u8))) by {
+                                if keys@.contains((r, 1u8)) {
+                                    let j = choose|j: int| 0 <= j < si && scopes@[j] == sc;
+                                    assert(scopes@[j] == scopes@[si as int]);
+                                }
+                            };
+                        }
+                        if ep_map.contains_key(&(sc, 0u8)) {
+                            keys.push((r, 0u8));
+                        }
+                        if ep_map.contains_key(&(sc, 1u8)) {
+                            keys.push((r, 1u8));
+                        }
+                        proof {
+                            assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                k.0.0 == *d && k.0.2 == *epoch
+                                && (k.1 == 0u8 || k.1 == 1u8)
+                                && (exists|j: int| 0 <= j < si + 1 && scopes@[j] == k.0.1)
+                                && ep_map.dom_spec().contains((k.0.1, k.1)))
+                            by {
+                                if k.0 == r && (k.1 == 0u8 || k.1 == 1u8) && ep_map.dom_spec().contains((sc, k.1)) {
+                                    assert(scopes@[si as int] == sc);
+                                }
+                                if exists|j: int| 0 <= j < si + 1 && scopes@[j] == k.0.1 {
+                                    let j = choose|j: int| 0 <= j < si + 1 && scopes@[j] == k.0.1;
+                                    if j == si {
+                                        assert(k.0.1 == sc);
+                                    }
+                                }
+                            };
+                        }
+                        si += 1;
+                    }
+                }
+                proof {
+                    assert forall|k: (Retainer, u8), x: TensorId|
+                        #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                        implies keys@.contains(k)
+                    by {
+                        lemma_retained_dom_iff(self.retained, k);
+                        assert(k.0.0 == *d && k.0.2 == *epoch);
+                        assert(k.1 == 0u8 || k.1 == 1u8);
+                        assert(scopes@.contains(k.0.1));
+                        let j = choose|j: int| 0 <= j < scopes@.len() && scopes@[j] == k.0.1;
+                        assert(self.retained.dom_spec().contains(de));
+                    };
+                }
+            }
+            Selector::KeepWeights { d, epochs, .. } => {
+                let mut ei: usize = 0;
+                while ei < epochs.len()
+                    invariant
+                        self.wf_ledger(),
+                        0 <= ei <= epochs@.len(),
+                        seq_unique(epochs@),
+                        seq_unique(keys@),
+                        forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                            k.0.0 == *d && k.1 == 1u8
+                            && (exists|j: int| 0 <= j < ei && epochs@[j] == k.0.2)
+                            && retained_view(self.retained).contains_key(k)),
+                    decreases epochs@.len() - ei,
+                {
+                    let ep = epochs[ei];
+                    let de = (*d, ep);
+                    if let Some(ep_map) = self.retained.get(&de) {
+                        proof {
+                            ep_map.lemma_wf_facts();
+                        }
+                        let mut j: usize = 0;
+                        while j < ep_map.len()
+                            invariant
+                                self.wf_ledger(),
+                                0 <= ei < epochs@.len(),
+                                ep == epochs@[ei as int],
+                                de == (*d, ep),
+                                seq_unique(epochs@),
+                                self.retained.dom_spec().contains(de),
+                                *ep_map == self.retained.map_view()[de],
+                                ep_map.wf(),
+                                0 <= j <= ep_map.keys_spec().len(),
+                                seq_unique(keys@),
+                                forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                    k.0.0 == *d && k.1 == 1u8
+                                    && ((exists|m: int| 0 <= m < ei && epochs@[m] == k.0.2
+                                            && retained_view(self.retained).contains_key(k))
+                                        || (k.0.2 == ep && exists|n: int| 0 <= n < j && ep_map.keys_spec()[n] == (k.0.1, 1u8)))),
+                            decreases ep_map.keys_spec().len() - j,
+                        {
+                            let sa = *ep_map.key_at(j);
+                            if sa.1 == 1u8 {
+                                let k = ((*d, sa.0, ep), 1u8);
+                                proof {
+                                    ep_map.lemma_wf_facts();
+                                    assert(!keys@.contains(k)) by {
+                                        if keys@.contains(k) {
+                                            if exists|m: int| 0 <= m < ei && epochs@[m] == ep
+                                                && retained_view(self.retained).contains_key(k) {
+                                                let m = choose|m: int| 0 <= m < ei && epochs@[m] == ep;
+                                                assert(epochs@[m] == epochs@[ei as int]);
+                                            } else {
+                                                let n = choose|n: int| 0 <= n < j && ep_map.keys_spec()[n] == sa;
+                                                assert(ep_map.keys_spec()[n] == ep_map.keys_spec()[j as int]);
+                                            }
+                                        }
+                                    };
+                                }
+                                keys.push(k);
+                                proof {
+                                    assert(ep_map.keys_spec()[j as int] == sa);
+                                }
+                            }
+                            j += 1;
+                        }
+                        proof {
+                            ep_map.lemma_wf_facts();
+                            assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                k.0.0 == *d && k.1 == 1u8
+                                && (exists|m: int| 0 <= m < ei + 1 && epochs@[m] == k.0.2)
+                                && retained_view(self.retained).contains_key(k))
+                            by {
+                                lemma_retained_dom_iff(self.retained, k);
+                                if k.0.0 == *d && k.1 == 1u8 && k.0.2 == ep && retained_view(self.retained).contains_key(k) {
+                                    assert(ep_map.dom_spec().contains((k.0.1, 1u8)));
+                                    assert(ep_map.keys_spec().contains((k.0.1, 1u8)));
+                                    let n = choose|n: int| 0 <= n < ep_map.keys_spec().len() && ep_map.keys_spec()[n] == (k.0.1, 1u8);
+                                }
+                                if k.0.0 == *d && k.1 == 1u8 && k.0.2 == ep
+                                    && exists|n: int| 0 <= n < ep_map.keys_spec().len() && ep_map.keys_spec()[n] == (k.0.1, 1u8) {
+                                    assert(ep_map.dom_spec().contains((k.0.1, 1u8)));
+                                    assert(epochs@[ei as int] == ep);
+                                }
+                            };
+                        }
+                    } else {
+                        proof {
+                            assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                k.0.0 == *d && k.1 == 1u8
+                                && (exists|m: int| 0 <= m < ei + 1 && epochs@[m] == k.0.2)
+                                && retained_view(self.retained).contains_key(k))
+                            by {
+                                lemma_retained_dom_iff(self.retained, k);
+                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.retained).contains_key(k) {
+                                    assert(self.retained.dom_spec().contains(de));
+                                }
+                            };
+                        }
+                    }
+                    ei += 1;
+                }
+                proof {
+                    assert forall|k: (Retainer, u8), x: TensorId|
+                        #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                        implies keys@.contains(k)
+                    by {
+                        assert(epochs@.contains(k.0.2));
+                        let m = choose|m: int| 0 <= m < epochs@.len() && epochs@[m] == k.0.2;
+                    };
+                }
+            }
+            Selector::Claim { d, retired, epoch, named } => {
+                let mut ri: usize = 0;
+                while ri < retired.len()
+                    invariant
+                        self.wf_ledger(),
+                        0 <= ri <= retired@.len(),
+                        seq_unique(retired@),
+                        seq_unique(keys@),
+                        forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                            k.0.0 == *d
+                            && (exists|m: int| 0 <= m < ri && retired@[m] == k.0.2)
+                            && retained_view(self.retained).contains_key(k)),
+                    decreases retired@.len() - ri,
+                {
+                    let ep = retired[ri];
+                    let de = (*d, ep);
+                    if let Some(ep_map) = self.retained.get(&de) {
+                        proof {
+                            ep_map.lemma_wf_facts();
+                        }
+                        let mut j: usize = 0;
+                        while j < ep_map.len()
+                            invariant
+                                self.wf_ledger(),
+                                0 <= ri < retired@.len(),
+                                ep == retired@[ri as int],
+                                de == (*d, ep),
+                                seq_unique(retired@),
+                                self.retained.dom_spec().contains(de),
+                                *ep_map == self.retained.map_view()[de],
+                                ep_map.wf(),
+                                0 <= j <= ep_map.keys_spec().len(),
+                                seq_unique(keys@),
+                                forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                    k.0.0 == *d
+                                    && ((exists|m: int| 0 <= m < ri && retired@[m] == k.0.2
+                                            && retained_view(self.retained).contains_key(k))
+                                        || (k.0.2 == ep && exists|n: int| 0 <= n < j && ep_map.keys_spec()[n] == (k.0.1, k.1)))),
+                            decreases ep_map.keys_spec().len() - j,
+                        {
+                            let sa = *ep_map.key_at(j);
+                            let k = ((*d, sa.0, ep), sa.1);
+                            proof {
+                                ep_map.lemma_wf_facts();
+                                assert(!keys@.contains(k)) by {
+                                    if keys@.contains(k) {
+                                        if exists|m: int| 0 <= m < ri && retired@[m] == ep
+                                            && retained_view(self.retained).contains_key(k) {
+                                            let m = choose|m: int| 0 <= m < ri && retired@[m] == ep;
+                                            assert(retired@[m] == retired@[ri as int]);
+                                        } else {
+                                            let n = choose|n: int| 0 <= n < j && ep_map.keys_spec()[n] == sa;
+                                            assert(ep_map.keys_spec()[n] == ep_map.keys_spec()[j as int]);
+                                        }
+                                    }
+                                };
+                            }
+                            keys.push(k);
+                            proof {
+                                assert(ep_map.keys_spec()[j as int] == sa);
+                            }
+                            j += 1;
+                        }
+                        proof {
+                            ep_map.lemma_wf_facts();
+                            assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                k.0.0 == *d
+                                && (exists|m: int| 0 <= m < ri + 1 && retired@[m] == k.0.2)
+                                && retained_view(self.retained).contains_key(k))
+                            by {
+                                lemma_retained_dom_iff(self.retained, k);
+                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.retained).contains_key(k) {
+                                    assert(ep_map.dom_spec().contains((k.0.1, k.1)));
+                                    assert(ep_map.keys_spec().contains((k.0.1, k.1)));
+                                    let n = choose|n: int| 0 <= n < ep_map.keys_spec().len() && ep_map.keys_spec()[n] == (k.0.1, k.1);
+                                }
+                                if k.0.0 == *d && k.0.2 == ep
+                                    && exists|n: int| 0 <= n < ep_map.keys_spec().len() && ep_map.keys_spec()[n] == (k.0.1, k.1) {
+                                    assert(ep_map.dom_spec().contains((k.0.1, k.1)));
+                                    assert(retired@[ri as int] == ep);
+                                }
+                            };
+                        }
+                    } else {
+                        proof {
+                            assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                k.0.0 == *d
+                                && (exists|m: int| 0 <= m < ri + 1 && retired@[m] == k.0.2)
+                                && retained_view(self.retained).contains_key(k))
+                            by {
+                                lemma_retained_dom_iff(self.retained, k);
+                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.retained).contains_key(k) {
+                                    assert(self.retained.dom_spec().contains(de));
+                                }
+                            };
+                        }
+                    }
+                    ri += 1;
+                }
+                if !vec_set_contains(retired, *epoch) {
+                    let de = (*d, *epoch);
+                    if let Some(ep_map) = self.retained.get(&de) {
+                        proof {
+                            ep_map.lemma_wf_facts();
+                        }
+                        let mut j: usize = 0;
+                        while j < ep_map.len()
+                            invariant
+                                self.wf_ledger(),
+                                seq_unique(retired@),
+                                seq_unique(named@),
+                                !retired@.to_set().contains(*epoch),
+                                de == (*d, *epoch),
+                                self.retained.dom_spec().contains(de),
+                                *ep_map == self.retained.map_view()[de],
+                                ep_map.wf(),
+                                0 <= j <= ep_map.keys_spec().len(),
+                                seq_unique(keys@),
+                                forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
+                                    k.0.0 == *d
+                                    && ((retired@.contains(k.0.2) && retained_view(self.retained).contains_key(k))
+                                        || (k.0.2 == *epoch && !named@.contains(k.0.1)
+                                            && exists|n: int| 0 <= n < j && ep_map.keys_spec()[n] == (k.0.1, k.1)))),
+                            decreases ep_map.keys_spec().len() - j,
+                        {
+                            let sa = *ep_map.key_at(j);
+                            if !vec_set_contains(named, sa.0) {
+                                let k = ((*d, sa.0, *epoch), sa.1);
+                                proof {
+                                    ep_map.lemma_wf_facts();
+                                    assert(!keys@.contains(k)) by {
+                                        if keys@.contains(k) {
+                                            if retired@.contains(*epoch) {
+                                                assert(retired@.to_set().contains(*epoch));
+                                            } else {
+                                                let n = choose|n: int| 0 <= n < j && ep_map.keys_spec()[n] == sa;
+                                                assert(ep_map.keys_spec()[n] == ep_map.keys_spec()[j as int]);
+                                            }
+                                        }
+                                    };
+                                }
+                                keys.push(k);
+                                proof {
+                                    assert(ep_map.keys_spec()[j as int] == sa);
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+                proof {
+                    assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) implies sel.visits(k.0, k.1) by {
+                        if !retired@.contains(k.0.2) {
+                            assert(k.0.2 == *epoch && !named@.contains(k.0.1));
+                        }
+                    };
+                    assert forall|k: (Retainer, u8), x: TensorId|
+                        #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                        implies keys@.contains(k)
+                    by {
+                        if retired@.contains(k.0.2) {
+                            let m = choose|m: int| 0 <= m < retired@.len() && retired@[m] == k.0.2;
+                        } else {
+                            lemma_retained_dom_iff(self.retained, k);
+                            assert(k.0.2 == *epoch && !named@.contains(k.0.1));
+                            assert(!retired@.to_set().contains(*epoch));
+                            let de = (*d, *epoch);
+                            assert(self.retained.dom_spec().contains(de));
+                            let ep_map = self.retained.map_view()[de];
+                            ep_map.lemma_wf_facts();
+                            assert(ep_map.dom_spec().contains((k.0.1, k.1)));
+                            assert(ep_map.keys_spec().contains((k.0.1, k.1)));
+                            let n = choose|n: int| 0 <= n < ep_map.keys_spec().len() && ep_map.keys_spec()[n] == (k.0.1, k.1);
+                        }
+                    };
+                }
+            }
+        }
+        keys
+    }
+
     /// Ends retainer `r`'s retention of tensor `x`; the tensor goes with its last retainer, and
     /// its storage with its last tensor. Returns whether the tensor went, and the storage freed.
     pub(crate) fn drop_one(&mut self, x: TensorId, r: Retainer) -> (res: (bool, Option<StorageId>))
@@ -335,9 +779,42 @@ impl DeviceStorage {
             final(self).next_storage == old(self).next_storage,
     {
         let ghost pre = old(self).spec_view();
+        proof {
+            assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
+        }
+        let has_more = match self.tensors.get(&x) {
+            Some(t) => t.retainers.len() > 1,
+            None => {
+                proof { assert(false); }
+                false
+            }
+        };
+        if has_more {
+            proof {
+                let rs = self.tensors.map_view()[x].retainers@;
+                assert(seq_unique(rs));
+                assert(rs.len() > 1);
+                assert(rs[0] != rs[1]);
+                let other = if rs[0] != r { rs[0] } else { rs[1] };
+                assert(rs.contains(other));
+                assert(pre.tensors[x].retainers.remove(r).contains(other));
+                assert(!pre.tensors[x].retainers.remove(r).is_empty());
+            }
+            self.drop_retainer_in_place(x, r);
+            proof {
+                let post = self.spec_view();
+                assert(post.tensors =~= drop_pair(pre.tensors, x, r));
+                assert forall|s2: StorageId| #[trigger] post.storages.contains_key(s2) && post.storages[s2].state == StorageState::Retained implies
+                    exists|z: TensorId| #[trigger] post.tensors.contains_key(z) && post.tensors[z].storage == s2 by {
+                    let z = choose|z: TensorId| #[trigger] pre.tensors.contains_key(z) && pre.tensors[z].storage == s2;
+                    assert(post.tensors.contains_key(z));
+                };
+            }
+            return (false, None);
+        }
         let mut t = self.remove_tensor(x);
         let s = t.storage;
-        set_ret_remove(&mut t.retainers, r);
+        vec_set_remove(&mut t.retainers, r);
         let ghost mid = self.spec_view();
         proof {
             assert(t.retainers@.to_set() =~= pre.tensors[x].retainers.remove(r));
@@ -455,45 +932,8 @@ impl DeviceStorage {
             lemma_drop_progress_refl(pre);
             lemma_minus_empty(pre.tensors);
         }
-        // The index keys the input visits.
-        let mut keys: Vec<(Retainer, u8)> = Vec::new();
-        let mut i: usize = 0;
-        proof { self.retained.lemma_wf_facts(); }
-        while i < self.retained.len()
-            invariant
-                self.wf_ledger(),
-                sel.wf(),
-                self.retained == old(self).retained,
-                0 <= i <= self.retained.keys_spec().len(),
-                seq_unique(keys@),
-                forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
-                    (exists|j: int| 0 <= j < i && self.retained.keys_spec()[j] == k) && sel.visits(k.0, k.1)),
-            decreases self.retained.keys_spec().len() - i,
-        {
-            let k = *self.retained.key_at(i);
-            if sel.visits_exec(k) {
-                proof {
-                    self.retained.lemma_wf_facts();
-                    assert(!keys@.contains(k)) by {
-                        if keys@.contains(k) {
-                            let j = choose|j: int| 0 <= j < i && self.retained.keys_spec()[j] == k;
-                        }
-                    };
-                }
-                keys.push(k);
-            }
-            i += 1;
-        }
-        proof {
-            self.retained.lemma_wf_facts();
-            assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
-                index_view(old(self).retained).contains_key(k) && sel.visits(k.0, k.1)) by {
-                if index_view(old(self).retained).contains_key(k) {
-                    assert(old(self).retained.keys_spec().contains(k));
-                    let j = choose|j: int| 0 <= j < old(self).retained.keys_spec().len() && old(self).retained.keys_spec()[j] == k;
-                }
-            };
-        }
+        // The index keys the input visits, collected via epoch-scoped lookup.
+        let keys = self.collect_selected_keys(sel);
         let ghost mut gone: Set<(Retainer, TensorId)> = Set::empty();
         let mut count: u64 = 0;
         let mut ki: usize = 0;
@@ -503,8 +943,10 @@ impl DeviceStorage {
                 sel.wf(),
                 0 <= ki <= keys@.len(),
                 seq_unique(keys@),
-                forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
-                    index_view(old(self).retained).contains_key(k) && sel.visits(k.0, k.1)),
+                forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) ==> sel.visits(k.0, k.1),
+                forall|k: (Retainer, u8), x: TensorId|
+                    #[trigger] index_has(retained_view(old(self).retained), k, x) && sel.visits(k.0, k.1)
+                        ==> keys@.contains(k),
                 pre == old(self).spec_view(),
                 pre.tensor_inv(),
                 self.spec_view().tensors == minus(pre.tensors, gone),
@@ -528,7 +970,7 @@ impl DeviceStorage {
         {
             let k = keys[ki];
             let r = k.0;
-            let ids = index_snapshot(&self.retained, k);
+            let ids = retained_snapshot(&self.retained, k);
             proof {
                 assert(keys@.contains(keys@[ki as int]));
                 assert(sel.visits(k.0, k.1));
@@ -537,7 +979,7 @@ impl DeviceStorage {
                     && access_bit(pre.tensors[x].access) == k.1) by {
                     let cur = self.spec_view();
                     if ids@.contains(x) {
-                        assert(index_has(index_view(self.retained), k, x));
+                        assert(index_has(retained_view(self.retained), k, x));
                         assert(cur.tensors.contains_key(x) && cur.tensors[x].retainers.contains(r));
                         assert(pre.tensors.contains_key(x));
                     }
@@ -705,7 +1147,7 @@ impl DeviceStorage {
                 && (sel.gone())(x, pre.tensors[x], r) implies gone.contains((r, x)) by {
                 sel.lemma_gone(x, pre.tensors[x], r);
                 let k = (r, access_bit(pre.tensors[x].access));
-                assert(index_has(index_view(old(self).retained), k, x));
+                assert(index_has(retained_view(old(self).retained), k, x));
                 assert(keys@.contains(k));
                 let m = choose|m: int| 0 <= m < keys@.len() && keys@[m] == k;
                 assert(gone_pair(pre.tensors, *sel, r, x));
@@ -942,9 +1384,6 @@ pub(crate) proof fn lemma_released_step(
         }
         None => {}
     }
-}
-
-impl DeviceStorage {
 }
 
 } // verus!
