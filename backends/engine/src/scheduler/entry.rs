@@ -337,6 +337,148 @@ impl Blocks {
     }
 }
 
+/// Tracks shared blocks held in-place by migrated continuations (`Request::Take` -> duplicate
+/// `Cell::Own` in `core::contexts`) so every holder-count and unheld-block query in the scheduler
+/// agrees with the BufferPool's reference counts without altering `core/`.
+#[derive(Default)]
+pub(super) struct AdoptedHolders {
+    /// `(group, key) -> (ctx, holder_count)` for active in-place adopted `Cell::Own` cells.
+    counts: HashMap<(usize, Key), (usize, usize)>,
+    /// `(group, ctx) -> keys` with `holder_count > 0`, enabling O(1) fast-path unheld checks.
+    by_ctx: HashMap<(usize, usize), HashSet<Key>>,
+}
+
+impl AdoptedHolders {
+    /// Records one in-place adopted holder of `key` in `(group, ctx)`.
+    pub(super) fn increment(&mut self, group: usize, ctx: usize, key: Key) {
+        match self.counts.get_mut(&(group, key)) {
+            Some((_, count)) => {
+                *count = count.saturating_add(1);
+            }
+            None => {
+                self.counts.insert((group, key), (ctx, 1));
+                self.by_ctx.entry((group, ctx)).or_default().insert(key);
+            }
+        }
+    }
+
+    /// Removes one in-place adopted holder of `key` in `(group, ctx)`, pruning zero-count entries.
+    pub(super) fn decrement(&mut self, group: usize, ctx: usize, key: Key) {
+        let remove_ctx = match self.counts.get_mut(&(group, key)) {
+            Some((recorded_ctx, count)) => {
+                *count = count.saturating_sub(1);
+                (*count == 0).then_some(*recorded_ctx)
+            }
+            None => return,
+        };
+        if let Some(recorded_ctx) = remove_ctx {
+            self.counts.remove(&(group, key));
+            let empty = if let Some(keys) = self.by_ctx.get_mut(&(group, recorded_ctx)) {
+                keys.remove(&key);
+                keys.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.by_ctx.remove(&(group, recorded_ctx));
+            }
+        }
+        let _ = ctx;
+    }
+
+    /// Number of active in-place adopted `Cell::Own` holders of `key` on `group`.
+    pub(super) fn holder_count(&self, group: usize, key: &Key) -> usize {
+        if self.counts.is_empty() {
+            return 0;
+        }
+        self.counts
+            .get(&(group, *key))
+            .map_or(0, |&(_, count)| count)
+    }
+
+    /// Combined holder count across `core::contexts` (`Cell::Shared`) and in-place adopted
+    /// continuations (`Cell::Own` in `Contexts`, shared `Request::Take` in `BufferPool`).
+    pub(super) fn effective_holder_count(
+        &self,
+        contexts: &hlse_core::contexts::Contexts,
+        group: usize,
+        key: &Key,
+    ) -> usize {
+        contexts
+            .holder_count(group, &hlse_core::key::Key(key.0))
+            .saturating_add(self.holder_count(group, key))
+    }
+
+    /// Number of published blocks in `(group, ctx)` that `contexts` currently counts as unheld
+    /// (`contexts.holder_count == 0`) while at least one in-place adopted continuation holds them.
+    pub(super) fn unheld_overlap(
+        &self,
+        contexts: &hlse_core::contexts::Contexts,
+        group: usize,
+        ctx: usize,
+    ) -> usize {
+        let Some(keys) = self.by_ctx.get(&(group, ctx)) else {
+            return 0;
+        };
+        keys.iter()
+            .filter(|key| contexts.holder_count(group, &hlse_core::key::Key(key.0)) == 0)
+            .count()
+    }
+
+    /// Exact count of named published blocks in `(group, ctx)` with zero effective holders.
+    pub(super) fn effective_unheld_named_count(
+        &self,
+        contexts: &hlse_core::contexts::Contexts,
+        group: usize,
+        ctx: usize,
+    ) -> usize {
+        let raw = contexts.unheld_named_count(group, ctx);
+        if raw == 0 || self.counts.is_empty() {
+            return raw;
+        }
+        raw.saturating_sub(self.unheld_overlap(contexts, group, ctx))
+    }
+
+    /// Whether `(group, ctx)` has at least one named published block with zero effective holders,
+    /// using an O(1) pigeonhole fast path whenever `raw > adopted_keys.len()`.
+    pub(super) fn has_effective_unheld_named(
+        &self,
+        contexts: &hlse_core::contexts::Contexts,
+        group: usize,
+        ctx: usize,
+    ) -> bool {
+        let raw = contexts.unheld_named_count(group, ctx);
+        if raw == 0 {
+            return false;
+        }
+        let Some(keys) = self.by_ctx.get(&(group, ctx)) else {
+            return true;
+        };
+        if raw > keys.len() {
+            return true;
+        }
+        let mut remaining_possible = keys.len();
+        let mut overlap = 0usize;
+        for key in keys {
+            if contexts.holder_count(group, &hlse_core::key::Key(key.0)) == 0 {
+                overlap += 1;
+            } else {
+                remaining_possible -= 1;
+                if raw > remaining_possible {
+                    return true;
+                }
+            }
+        }
+        raw > overlap
+    }
+
+    /// Whether no in-place adopted holders are currently tracked.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.counts.is_empty() && self.by_ctx.is_empty()
+    }
+}
+
 /// A group's launched step: the machine's token, the outcome of each row as its part's output
 /// returns, and the parts still running.
 pub(super) struct Launched {
@@ -665,6 +807,11 @@ pub(super) struct Entry {
     /// The shared blocks the machine maps in its table, by `(context, index)`: those its
     /// admission and its commits mapped and those it published, until released.
     pub(super) shared: BTreeMap<(usize, usize), Key>,
+    /// Subset of `shared` cells that entered the owner's BufferPool table via in-place
+    /// `Request::Take` while `core::contexts` retained them as duplicate `Cell::Own`, storing
+    /// `(group_index, key)` so release/forget/migration symmetrically decrements
+    /// [`AdoptedHolders`].
+    pub(super) adopted_shared: BTreeMap<(usize, usize), (usize, Key)>,
     /// Whether its positions are being copied to another group of the scheduler (`Migrate`):
     /// it forms no step until the copy ends.
     pub(super) moving: bool,
@@ -759,6 +906,7 @@ impl Entry {
             lent: None,
             keeps: false,
             shared: BTreeMap::new(),
+            adopted_shared: BTreeMap::new(),
             moving: false,
             generated: Vec::new(),
             pins: 0,

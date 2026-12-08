@@ -578,7 +578,6 @@ impl Scheduler {
         let Some(group) = self.groups.get(index) else {
             return false;
         };
-        let contexts = self.serving.contexts();
         let mut unheld_bytes: u64 = 0;
         let mut min_block_bytes: u64 = u64::MAX;
         for (ctx, &class) in self.contexts.iter().enumerate() {
@@ -588,7 +587,7 @@ impl Scheduler {
             if self.arena(reg) != rw {
                 continue;
             }
-            let count = contexts.unheld_named_count(index, ctx) as u64;
+            let count = self.effective_unheld_named_count(index, ctx) as u64;
             if count == 0 {
                 continue;
             }
@@ -614,8 +613,8 @@ impl Scheduler {
         let (ro_held, ro_size) = self.allocator.usage(ro);
         let ro_part = self.part(ro).max(1);
         let has_free_seg = ro_size.saturating_sub(ro_held) >= ro_part;
-        let has_unheld = (0..self.contexts.len())
-            .any(|ctx| self.serving.contexts().unheld_named_count(index, ctx) > 0);
+        let has_unheld =
+            (0..self.contexts.len()).any(|ctx| self.has_effective_unheld_named(index, ctx));
         has_free_seg || has_unheld
     }
 
@@ -632,8 +631,8 @@ impl Scheduler {
     /// stealing physical segments from `rw`).
     fn immutable_has_reclaimable(&self, index: usize, ro: u32, returning: &Places) -> bool {
         let ro_returning = returning.bytes().get(&ro).copied().unwrap_or(0) > 0;
-        let ro_unheld = (0..self.contexts.len())
-            .any(|ctx| self.serving.contexts().unheld_named_count(index, ctx) > 0);
+        let ro_unheld =
+            (0..self.contexts.len()).any(|ctx| self.has_effective_unheld_named(index, ctx));
         ro_returning || ro_unheld
     }
 
@@ -801,15 +800,14 @@ impl Scheduler {
         (now, after_moves)
     }
 
-    /// O(1) count of named unheld shared blocks belonging to layout class `class` on group
-    /// `index`, matching the verified `unheld_named` index in `core::contexts`.
+    /// O(1)-fast-path count of named unheld shared blocks belonging to layout class `class` on
+    /// group `index`, excluding blocks still held in-place by migrated continuations.
     pub(super) fn unheld_named_for_class(&self, index: usize, class: u8) -> usize {
-        let contexts = self.serving.contexts();
         self.contexts
             .iter()
             .enumerate()
             .filter(|&(_, &c)| c == class)
-            .map(|(ctx, _)| contexts.unheld_named_count(index, ctx))
+            .map(|(ctx, _)| self.effective_unheld_named_count(index, ctx))
             .sum()
     }
 
@@ -944,9 +942,10 @@ impl Scheduler {
 
         let single_group = self.groups.len() <= 1;
         let contexts = self.serving.contexts();
+        let adopted_holders = &self.adopted_holders;
         let eviction_demotes = &self.eviction_demotes;
         let storing = &self.storing;
-        let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
+        let holders = |key: &Key| adopted_holders.effective_holder_count(contexts, index, key);
         let skip_demoting = |key: &Key| {
             eviction_demotes.contains(key) || storing.get(key).is_some_and(|store| store.demotes())
         };

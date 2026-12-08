@@ -63,7 +63,7 @@ use storage::{Interest, QueuePair, Signals};
 
 use crate::batch::{BatchId, BatchOutput, Capacity, Generations, Numerics, ScheduleOutput};
 
-use entry::{Blocks, Entry, Launched};
+use entry::{AdoptedHolders, Blocks, Entry, Launched};
 pub(crate) use group::WorkerGroup;
 use group::{declarations, resolved};
 pub use package::Fault;
@@ -468,6 +468,9 @@ pub struct Scheduler {
     /// by owner, until the request publishes them or the owner leaves: committed on the
     /// predecessor already, they publish without a `Commit` ([`Scheduler::publish`]).
     in_place: HashMap<OwnerId, std::collections::BTreeSet<(u8, u32)>>,
+    /// In-place `Request::Take` shared blocks whose `core::contexts` cells remained `Cell::Own`
+    /// duplicates after import commit, bridging `Serving`'s holder counts with `BufferPool` refs.
+    adopted_holders: AdoptedHolders,
     /// The pre-copy running on this scheduler's loop (`Message::Precopy`), if any.
     precopy: Option<serving::Precopy>,
     /// Active predecessor-side shared-prefix pin operation (`Message::PinSharedPrefixes`), if any.
@@ -1127,6 +1130,7 @@ impl Scheduler {
             adopted: HashMap::new(),
             adoptions_done: HashSet::new(),
             in_place: HashMap::new(),
+            adopted_holders: AdoptedHolders::default(),
             precopy: None,
             prefix_pin: None,
             prefix_seed: None,
@@ -2301,6 +2305,70 @@ impl Scheduler {
         });
     }
 
+    /// Combined holder count of `key` on `group`, summing `core::contexts` (`Cell::Shared`) and
+    /// active in-place adopted continuations (`Request::Take` -> `Cell::Own` duplicates).
+    pub(in crate::scheduler) fn effective_holder_count(
+        &self,
+        group: usize,
+        key: &storage::Key,
+    ) -> usize {
+        self.adopted_holders
+            .effective_holder_count(self.serving.contexts(), group, key)
+    }
+
+    /// Exact count of named published blocks in `(group, ctx)` with zero effective holders.
+    pub(in crate::scheduler) fn effective_unheld_named_count(
+        &self,
+        group: usize,
+        ctx: usize,
+    ) -> usize {
+        self.adopted_holders
+            .effective_unheld_named_count(self.serving.contexts(), group, ctx)
+    }
+
+    /// Whether `(group, ctx)` holds at least one named published block with zero effective
+    /// holders.
+    pub(in crate::scheduler) fn has_effective_unheld_named(
+        &self,
+        group: usize,
+        ctx: usize,
+    ) -> bool {
+        self.adopted_holders
+            .has_effective_unheld_named(self.serving.contexts(), group, ctx)
+    }
+
+    /// Records that request `id` holds `key` at `(context, index)` on `group` via in-place
+    /// `Request::Take` while `core::contexts` kept the cell as a duplicate `Cell::Own`.
+    pub(in crate::scheduler) fn track_adopted_holder(
+        &mut self,
+        id: RequestId,
+        group: usize,
+        context: usize,
+        index: usize,
+        key: storage::Key,
+    ) {
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        if let Some((old_group, old_key)) =
+            entry.adopted_shared.insert((context, index), (group, key))
+        {
+            self.adopted_holders.decrement(old_group, context, old_key);
+        }
+        self.adopted_holders.increment(group, context, key);
+    }
+
+    /// Releases all in-place adopted holder counts owned by request `id` (for example after a
+    /// cross-group migration's old owner finishes lending and leaves the source group).
+    pub(in crate::scheduler) fn clear_adopted_holders_for_request(&mut self, id: RequestId) {
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        for ((ctx, _), (group, key)) in std::mem::take(&mut entry.adopted_shared) {
+            self.adopted_holders.decrement(group, ctx, key);
+        }
+    }
+
     /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
     /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers.
     pub(in crate::scheduler) fn expand_donor_freed(&mut self, arena: u32) {
@@ -2554,7 +2622,7 @@ impl Scheduler {
                 }
                 let key = storage::Key(digest.0);
                 if unheld_set.contains(&key)
-                    && contexts.holder_count(group, &digest) == 0
+                    && self.effective_holder_count(group, &key) == 0
                     && seen.insert(key)
                 {
                     if self.storing.contains_key(&key) {
@@ -3133,6 +3201,7 @@ mod drain_tests {
     struct RecordingExecutor {
         submitted: Arc<Mutex<Vec<ScheduleOutput>>>,
         mapped: Arc<Mutex<Vec<Completion>>>,
+        stamped: Arc<Mutex<Vec<Request>>>,
     }
 
     impl Executor for RecordingExecutor {
@@ -3151,7 +3220,9 @@ mod drain_tests {
             self.mapped.lock().unwrap().push(completion);
         }
 
-        fn stamp(&self, _group: GroupId, _requests: Vec<Request>) {}
+        fn stamp(&self, _group: GroupId, requests: Vec<Request>) {
+            self.stamped.lock().unwrap().extend(requests);
+        }
     }
 
     type SharedBatches = Arc<Mutex<Vec<ScheduleOutput>>>;
@@ -3682,6 +3753,21 @@ mod drain_tests {
         rw_units: u32,
         ro_units: u32,
     ) -> (Scheduler, QueuePair, Receiver<Output>) {
+        let (sched, pool, out_rx, _) = make_dual_scheduler_stamped(rw_units, ro_units);
+        (sched, pool, out_rx)
+    }
+
+    /// Variant of [`make_dual_scheduler`] that also returns the executor's stamped-request queue
+    /// so tests can flush worker-stamped pool requests (`Commit`, `Release`, `Detach`).
+    fn make_dual_scheduler_stamped(
+        rw_units: u32,
+        ro_units: u32,
+    ) -> (
+        Scheduler,
+        QueuePair,
+        Receiver<Output>,
+        Arc<Mutex<Vec<Request>>>,
+    ) {
         let mut pool = QueuePair::create(1 << 20, 1).unwrap();
         let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
         let mut scratch = Vec::new();
@@ -3793,6 +3879,8 @@ mod drain_tests {
         .remove(0);
 
         let (out_tx, out_rx) = crossbeam_channel::unbounded();
+        let executor = RecordingExecutor::default();
+        let stamped = Arc::clone(&executor.stamped);
         let scheduler = Scheduler::new(
             SchedulerConfig::default(),
             GenerationLimits::default(),
@@ -3802,13 +3890,21 @@ mod drain_tests {
             engine,
             vec![(group_cfg, cap)],
             built_in(),
-            Box::new(RecordingExecutor::default()),
+            Box::new(executor),
             out_tx,
             Arc::new(Generations::new(1, 1)),
             tuned(),
         )
         .expect("dual-arena scheduler builds on CPU");
-        (scheduler, pool, out_rx)
+        (scheduler, pool, out_rx, stamped)
+    }
+
+    fn flush_stamped(sched: &mut Scheduler, stamped: &Arc<Mutex<Vec<Request>>>) {
+        let reqs: Vec<Request> = std::mem::take(&mut *stamped.lock().unwrap());
+        if !reqs.is_empty() {
+            sched.apply(Message::Submit(reqs));
+            sched.step();
+        }
     }
 
     /// Regression for `#716`: when `DualExpandPolicy` holds phantom `free_units` (e.g., from a
@@ -4914,5 +5010,490 @@ mod drain_tests {
             evicts.is_empty(),
             "freed places must not re-evict keys cleared by catalogued/committed: {evicts:?}"
         );
+    }
+
+    /// Derives the exact published block keys (`at = 0, 1, 2`) for `prompt` on `make_dual_scheduler`
+    /// by running one lent import whose `Take` returns empty so every whole block emits `Commit`.
+    fn derive_dual_prefix_keys(prompt: &[u32], lent_tokens: u32) -> Vec<storage::Key> {
+        let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(512, 512);
+        sched.transports.push(storage::runtime::TransportCode(1));
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+        let _ = drain_requests(&mut pool);
+
+        let root = sched.lend_root_for_test(0);
+        let lent = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(100),
+            trace: 0,
+            prompt_token_ids: prompt.to_vec(),
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: 50,
+                tokens: lent_tokens,
+                stored: 0,
+                root: Some(root),
+            }),
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(lent)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        let mut commits: Vec<(u32, storage::Key)> = Vec::new();
+        for _ in 0..8 {
+            sched.step();
+            flush_stamped(&mut sched, &stamped);
+            let reqs = drain_requests(&mut pool);
+            if reqs.is_empty() {
+                break;
+            }
+            for (id, req) in reqs {
+                match req {
+                    Request::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                    }
+                    Request::Take { .. } => {
+                        push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                    }
+                    Request::Import { .. } => {
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Imported {
+                                pages: vec![Page {
+                                    arena: 0,
+                                    offset: 0,
+                                    bytes: PAGE,
+                                }],
+                            },
+                        );
+                    }
+                    Request::Commit {
+                        class: 0, at, key, ..
+                    } => {
+                        commits.push((at, key));
+                        push_completion(&mut pool, id, Completion::Committed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        commits.sort_unstable_by_key(|(at, _)| *at);
+        commits.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Drives a same-layout lent continuation through `Attach`, in-place `Take` of all whole
+    /// blocks (`0..take_blocks`), and tail `Import` on `sched`, returning its `OwnerId`.
+    fn land_in_place_continuation(
+        sched: &mut Scheduler,
+        pool: &mut QueuePair,
+        request_id: u64,
+        prompt: &[u32],
+        lent_tokens: u32,
+        take_blocks: u64,
+    ) -> OwnerId {
+        let root = sched.lend_root_for_test(0);
+        let lent = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(request_id),
+            trace: 0,
+            prompt_token_ids: prompt.to_vec(),
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: 99,
+                tokens: lent_tokens,
+                stored: 0,
+                root: Some(root),
+            }),
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(lent)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        let mut attached_owner = None;
+        let mut took = false;
+        let mut imported = false;
+        for _ in 0..8 {
+            if imported {
+                // Pause batch dispatch while landing `Completion::Imported` so the continuation
+                // finishes `Publish` and remains idle (`steps.len() == 0`) with no uncompleted GPU
+                // batch in flight.
+                sched.paused = true;
+            }
+            sched.step();
+            if imported {
+                sched.paused = false;
+                break;
+            }
+            let reqs = drain_requests(pool);
+            for (id, req) in reqs {
+                match req {
+                    Request::Attach { owner, .. } => {
+                        attached_owner = Some(owner);
+                        push_completion(pool, id, Completion::Attached { slot: 0 });
+                    }
+                    Request::Take { count, .. } => {
+                        assert_eq!(u64::from(count), take_blocks);
+                        took = true;
+                        let blocks = (0..take_blocks)
+                            .map(|idx| {
+                                vec![Page {
+                                    arena: 1,
+                                    offset: idx * PAGE,
+                                    bytes: PAGE,
+                                }]
+                            })
+                            .collect();
+                        push_completion(pool, id, Completion::Taken { blocks });
+                    }
+                    Request::Import { .. } => {
+                        imported = true;
+                        push_completion(
+                            pool,
+                            id,
+                            Completion::Imported {
+                                pages: vec![Page {
+                                    arena: 0,
+                                    offset: 0,
+                                    bytes: PAGE,
+                                }],
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(took, "continuation must run in-place Request::Take");
+        assert!(imported, "continuation must finish Import");
+        attached_owner.expect("continuation attached owner")
+    }
+
+    /// Regression for Stage 2 (`same_layout_epoch`) steady-state eviction cascade:
+    /// when `self.growth` is empty (`free_pool == 0`, `kv_ro` full) and a same-layout continuation
+    /// takes already-catalogued shared prefix blocks via `Request::Take`, `core::contexts` keeps
+    /// those duplicate cells as `Cell::Own` (`contexts.holder_count == 0`). `AdoptedHolders` must
+    /// keep `effective_holder_count > 0` and exclude them from `effective_unheld_named_count` /
+    /// `evict_in` until the continuation releases or finishes, preventing `block 0` from being
+    /// forgotten from `Serving` while `BufferPool` keeps it (`refs >= 2`).
+    #[test]
+    fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_eviction_until_release()
+     {
+        let prompt = vec![1u32; 4 * 16];
+        let prefix_keys = derive_dual_prefix_keys(&prompt, 56);
+        assert_eq!(
+            prefix_keys.len(),
+            3,
+            "56 lent tokens span 3 full 16-token blocks"
+        );
+        let cold_key = storage::Key([0xCC; 32]);
+
+        let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(512, 512);
+        sched.transports.push(storage::runtime::TransportCode(1));
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+
+        // Seed catalogue in `BufferPool::list` order: shared prefix blocks `0..3` oldest (front of
+        // LRU), unrelated cold block newest (back of LRU). With 512 free `kv_ro` units (one full
+        // 2 MiB slab > step headroom), initial listing and continuation adoption retain all 4
+        // blocks cleanly before we simulate steady-state full `kv_ro` occupancy.
+        finish_initial_listing(
+            &mut sched,
+            &mut pool,
+            vec![
+                (prefix_keys[0], 0, 16, 1, 1, 0),
+                (prefix_keys[1], 0, 16, 1, 1, 0),
+                (prefix_keys[2], 0, 16, 1, 1, 0),
+                (cold_key, 0, 16, 1, 1, 0),
+            ],
+        );
+        let _ = drain_requests(&mut pool);
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 4);
+
+        // Land the same-layout continuation via in-place `Take` (`blocks 0..3`) + tail `Import`.
+        let _cont_owner = land_in_place_continuation(&mut sched, &mut pool, 7, &prompt, 56, 3);
+
+        // Now fill all 512 pages of `kv_ro` (arena 1, 1 full 2 MiB slab) in steady state
+        // (`self.growth` empty, `free_pool == 0`) so `refill_immutable` sees `ro_room == 0` and
+        // invokes `evict_in`.
+        let ro_pages: Vec<Page> = (0..512)
+            .map(|idx| Page {
+                arena: 1,
+                offset: idx * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        let _ = sched
+            .allocator
+            .answer((1, false), Some(1), &[], Some(ro_pages), |_| None)
+            .expect("seed full kv_ro occupancy");
+        assert!(sched.growth.is_empty());
+        assert_eq!(sched.free_pool_bytes(0, 1), 0);
+
+        // `core::contexts` kept duplicate `Cell::Own` (`holder_count == 0`), yet effective holder
+        // counts and unheld counts accurately reflect the live in-place continuation.
+        for key in &prefix_keys {
+            assert_eq!(
+                sched
+                    .serving
+                    .contexts()
+                    .holder_count(0, &hlse_core::key::Key(key.0)),
+                0,
+                "core::contexts keeps already-catalogued taken block as Cell::Own"
+            );
+            assert_eq!(
+                sched.effective_holder_count(0, key),
+                1,
+                "effective_holder_count must include active in-place adopted continuation"
+            );
+        }
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 1);
+        assert!(sched.has_effective_unheld_named(0, 0));
+
+        // First `refill()` under full `kv_ro` must evict ONLY `cold_key` and never touch prefix
+        // blocks `0..3` even though `block 0` sat at the oldest head of the LRU queue.
+        sched.refill();
+        sched.flush_evicts();
+        sched.pair.post().unwrap();
+        let mut evicts_1 = Vec::new();
+        for (id, req) in drain_requests(&mut pool) {
+            if let Request::Evict { keys } = req {
+                evicts_1.extend(keys.iter().copied());
+                push_completion(&mut pool, id, Completion::Evicted { keys });
+            }
+        }
+        assert_eq!(
+            evicts_1,
+            vec![cold_key],
+            "refill must skip in-place held prefix blocks and evict only cold_key"
+        );
+        sched.paused = true;
+        sched.step();
+        sched.paused = false;
+        // Mark `cold_key`'s returning reservation settled while `kv_ro` remains full so both the
+        // next refill (while held) and the final refill (after release) see `returning == 0`.
+        sched.reserve.arrived([(1, PAGE)]);
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+        assert!(!sched.has_effective_unheld_named(0, 0));
+
+        // Second `refill()` with zero genuinely unheld blocks must emit ZERO evictions.
+        sched.refill();
+        sched.flush_evicts();
+        sched.pair.post().unwrap();
+        let evicts_2: Vec<storage::Key> = drain_requests(&mut pool)
+            .into_iter()
+            .flat_map(|(_, req)| match req {
+                Request::Evict { keys } => keys,
+                _ => Vec::new(),
+            })
+            .collect();
+        assert!(
+            evicts_2.is_empty(),
+            "refill must not evict in-place held shared prefix blocks when no cold blocks remain: {evicts_2:?}"
+        );
+
+        // A fresh arrival with the same prompt must immediately map and `Pin` all 3 shared prefix
+        // blocks (48-token prefix cache hit, zero miss).
+        let fresh = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(8),
+            trace: 0,
+            prompt_token_ids: prompt,
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(fresh)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.admit();
+        sched.paused = true;
+        sched.step();
+        let mut pinned_keys = Vec::new();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+                }
+                Request::Pin {
+                    class: 0,
+                    at: 0,
+                    keys,
+                    ..
+                } => {
+                    let blocks = (0..keys.len() as u64)
+                        .map(|idx| {
+                            vec![Page {
+                                arena: 1,
+                                offset: idx * PAGE,
+                                bytes: PAGE,
+                            }]
+                        })
+                        .collect();
+                    pinned_keys = keys;
+                    push_completion(&mut pool, id, Completion::Pinned { blocks, host: 0 });
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        sched.paused = false;
+        assert_eq!(
+            pinned_keys, prefix_keys,
+            "fresh arrival must still hit all 3 shared prefix blocks after steady-state refill"
+        );
+        // Overlapping `Contexts` (`Cell::Shared`, count 1) + `AdoptedHolders` (count 1) = 2, and
+        // unheld count remains 0 without underflow.
+        for key in &prefix_keys {
+            assert_eq!(sched.effective_holder_count(0, key), 2);
+        }
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+
+        // Once the continuation ends (`Forget`), `adopted_holders` drains to empty while req 8
+        // still holds `Cell::Shared` (`effective_holder_count == 1`).
+        sched.take(Input::Cancelled { request: 7 });
+        sched.perform();
+        assert!(sched.adopted_holders.is_empty());
+        for key in &prefix_keys {
+            assert_eq!(sched.effective_holder_count(0, key), 1);
+        }
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+
+        // Once req 8 also ends, all 3 shared prefix blocks become cleanly unheld and evictable.
+        sched.take(Input::Cancelled { request: 8 });
+        sched.perform();
+        sched.pair.flush(sched.executor.as_ref());
+        let detaches: Vec<Request> = std::mem::take(&mut *stamped.lock().unwrap());
+        if !detaches.is_empty() {
+            sched.apply(Message::Submit(detaches));
+        }
+        sched.pair.post().unwrap();
+        let _ = drain_requests(&mut pool);
+        for key in &prefix_keys {
+            assert_eq!(sched.effective_holder_count(0, key), 0);
+        }
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+        assert!(sched.has_effective_unheld_named(0, 0));
+
+        // Once an unrelated request arrives under full `kv_ro`, `refill()` has active step demand
+        // again and resumes normal LRU eviction of the now-unheld prefix blocks.
+        let unrelated = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(9),
+            trace: 0,
+            prompt_token_ids: vec![9u32; 4 * 16],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(unrelated)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.refill();
+        sched.flush_evicts();
+        sched.pair.post().unwrap();
+        let evicts_after_release: Vec<storage::Key> = drain_requests(&mut pool)
+            .into_iter()
+            .flat_map(|(_, req)| match req {
+                Request::Evict { keys } => keys,
+                _ => Vec::new(),
+            })
+            .collect();
+        let evicted_set: HashSet<storage::Key> = evicts_after_release.into_iter().collect();
+        let expected_set: HashSet<storage::Key> = prefix_keys.into_iter().collect();
+        assert_eq!(
+            evicted_set, expected_set,
+            "shared prefix blocks must resume normal LRU eviction once all holders leave"
+        );
+    }
+
+    /// Preempting a same-layout continuation (`Output::Release`) must symmetrically drop its
+    /// `AdoptedHolders` entries so the released blocks immediately return to unheld capacity.
+    #[test]
+    fn preempting_in_place_adopted_continuation_releases_adopted_holders() {
+        let prompt = vec![1u32; 4 * 16];
+        let prefix_keys = derive_dual_prefix_keys(&prompt, 56);
+        assert_eq!(prefix_keys.len(), 3);
+
+        let (mut sched, mut pool, _) = make_dual_scheduler(512, 512);
+        sched.transports.push(storage::runtime::TransportCode(1));
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+
+        finish_initial_listing(
+            &mut sched,
+            &mut pool,
+            prefix_keys
+                .iter()
+                .map(|&key| (key, 0, 16, 1, 1, 0))
+                .collect(),
+        );
+        let _ = drain_requests(&mut pool);
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+
+        let _cont_owner = land_in_place_continuation(&mut sched, &mut pool, 7, &prompt, 56, 3);
+        for key in &prefix_keys {
+            assert_eq!(
+                sched
+                    .serving
+                    .contexts()
+                    .holder_count(0, &hlse_core::key::Key(key.0)),
+                0
+            );
+            assert_eq!(sched.effective_holder_count(0, key), 1);
+        }
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+        assert!(!sched.has_effective_unheld_named(0, 0));
+
+        // Preempt the continuation: `Output::Release` must clear `adopted_shared` and return all
+        // 3 blocks to zero effective holders.
+        sched.take(Input::Preempt { request: 7 });
+        sched.perform();
+        assert!(
+            sched.serving.preempted().contains(&7),
+            "idle continuation must be preempted cleanly"
+        );
+        assert!(
+            sched.adopted_holders.is_empty(),
+            "preemption must clear all in-place adopted holder counts"
+        );
+        for key in &prefix_keys {
+            assert_eq!(sched.effective_holder_count(0, key), 0);
+        }
+        assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+        assert!(sched.has_effective_unheld_named(0, 0));
     }
 }

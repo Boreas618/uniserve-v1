@@ -1091,9 +1091,14 @@ impl Scheduler {
             self.unhold(home);
             return;
         };
-        // The shared blocks it still held may have lost their last holder. Release in descending
-        // `(context, index)` order so leaf/tail blocks enter the oldest end of each class's LRU
-        // queue ahead of earlier prefix blocks (protecting block 0 of a prefix hash chain).
+        // The shared blocks it still held may have lost their last holder. First drop any in-place
+        // adopted holder counts so the effective holder check below observes the true post-forget
+        // count, then release in descending `(context, index)` order so leaf/tail blocks enter the
+        // oldest end of each class's LRU queue ahead of earlier prefix blocks (protecting block 0
+        // of a prefix hash chain).
+        for ((ctx, _), (group, key)) in entry.adopted_shared {
+            self.adopted_holders.decrement(group, ctx, key);
+        }
         let mut unheld_shared = false;
         {
             let contexts = self.serving.contexts();
@@ -1106,9 +1111,11 @@ impl Scheduler {
             for (_, key) in shared {
                 if let Some(block) = self.blocks.id_of(&key) {
                     self.blocks.release(block);
-                    if home
-                        .is_some_and(|h| contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0)
-                    {
+                    if home.is_some_and(|h| {
+                        self.adopted_holders
+                            .effective_holder_count(contexts, h, &key)
+                            == 0
+                    }) {
                         unheld_shared = true;
                     }
                 }
@@ -1952,6 +1959,11 @@ impl Scheduler {
             entry.terminal.get_or_insert(Event::Error { message });
         }
         self.take(Input::Cancelled { request: id.0 });
+    }
+
+    #[cfg(test)]
+    pub(super) fn lend_root_for_test(&self, index: usize) -> [u8; 32] {
+        self.lend_root(index)
     }
 }
 

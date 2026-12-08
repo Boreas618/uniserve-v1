@@ -159,7 +159,11 @@ impl Scheduler {
         let len = app_digests.len();
         let mut prev_holders = 0usize;
         for (idx, digest) in app_digests.iter().enumerate() {
-            let h = contexts.holder_count(home, digest);
+            let h = self.adopted_holders.effective_holder_count(
+                contexts,
+                home,
+                &storage::Key(digest.0),
+            );
             if prev_holders >= 1 && h < prev_holders {
                 let boundary_idx = idx - 1;
                 let app_key = storage::Key(app_digests[boundary_idx].0);
