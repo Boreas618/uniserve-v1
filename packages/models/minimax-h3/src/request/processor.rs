@@ -886,8 +886,6 @@ impl H3Processor {
     /// Each request's media are facts alone: what the base's profile run computes the model's
     /// functions over, reading no medium. `vocabulary` tokenizes the requests' prompt.
     pub fn dummy_inputs(&self, vocabulary: &dyn Vocabulary) -> Vec<VideoInput> {
-        const PROMPT: &str = "A profile request of the deployment's largest extents.";
-
         let seconds = self.max_seconds;
         // A reference is kept up to the generated clip, whose longest is the longest length
         // aligned up to the frame rule (124 frames at 5 seconds): the longest video and audio
@@ -899,299 +897,292 @@ impl H3Processor {
         // At 48 kHz, the commonest rate of a container's audio, the track's resampling to the
         // model's rate rounds up, as a real track's does (165334 samples of a 124-frame clip):
         // a track at the model's own rate keeps one sample fewer.
-        let track = AudioMetadata {
-            sample_rate: 48_000,
-            samples: (frames * 48_000).div_ceil(u64::from(FPS)),
-        };
-        let limits = self.denoiser.references;
+        let track = dummy_audio_track(frames);
+
         let mut inputs = Vec::new();
         for served in &self.denoiser.resolutions {
-            let size = served.resolution;
-            let lowered = |references: &[(Reference, MediaMetadata)], length: Length| {
-                let spec = VideoSpec {
-                    prompt: PROMPT.to_owned(),
-                    negative_prompt: None,
-                    size: Some(size),
-                    length: Some(length),
-                    fps: None,
-                    seed: 0,
-                    num_inference_steps: None,
-                    guidance_scale: None,
-                    references: references
-                        .iter()
-                        .map(|(reference_, _)| *reference_)
-                        .collect(),
-                    extra_params_json: Vec::new(),
-                };
-                let media: Vec<MediaMetadata> =
-                    references.iter().map(|(_, facts)| facts.clone()).collect();
-                self.check(&spec)
-                    .and_then(|()| self.process_with(&spec, &media, vocabulary))
-                    .ok()
-            };
-            let reference_of = |kind, frame_index, facts| {
-                (
-                    Reference {
-                        kind,
-                        frame_index,
-                        start_time_seconds: None,
-                    },
-                    facts,
+            inputs.extend(self.dummy_inputs_for_resolution(
+                served.resolution,
+                frames,
+                track,
+                vocabulary,
+            ));
+        }
+        inputs
+    }
+
+    /// Lowers a synthetic profile request at `size` and `length` with `references`, returning
+    /// `None` when validation or capacity rules refuse it.
+    fn lower_dummy(
+        &self,
+        size: Resolution,
+        references: &[(Reference, MediaMetadata)],
+        length: Length,
+        vocabulary: &dyn Vocabulary,
+    ) -> Option<VideoInput> {
+        const PROMPT: &str = "A profile request of the deployment's largest extents.";
+        let spec = VideoSpec {
+            prompt: PROMPT.to_owned(),
+            negative_prompt: None,
+            size: Some(size),
+            length: Some(length),
+            fps: None,
+            seed: 0,
+            num_inference_steps: None,
+            guidance_scale: None,
+            references: references
+                .iter()
+                .map(|(reference_, _)| *reference_)
+                .collect(),
+            extra_params_json: Vec::new(),
+        };
+        let media: Vec<MediaMetadata> = references.iter().map(|(_, facts)| facts.clone()).collect();
+        self.check(&spec)
+            .and_then(|()| self.process_with(&spec, &media, vocabulary))
+            .ok()
+    }
+
+    /// Profile inputs for one served `size`: every served task at the deployment's longest length,
+    /// each `ref2va` kind's largest single condition alone, and every shorter clip the frame rule
+    /// admits for each admitted task variant.
+    fn dummy_inputs_for_resolution(
+        &self,
+        size: Resolution,
+        frames: u64,
+        track: AudioMetadata,
+        vocabulary: &dyn Vocabulary,
+    ) -> Vec<VideoInput> {
+        let longest = Length::Seconds(self.max_seconds);
+        let mut inputs = Vec::new();
+        // The references of each task's request at the longest length, which the shorter clips
+        // repeat.
+        let mut variants: Vec<Vec<(Reference, MediaMetadata)>> = Vec::new();
+
+        if self.denoiser.tasks.contains(&VideoTask::TextToVideoAudio)
+            && let Some(input) = self.lower_dummy(size, &[], longest, vocabulary)
+        {
+            inputs.push(input);
+            variants.push(Vec::new());
+        }
+
+        if self
+            .denoiser
+            .tasks
+            .contains(&VideoTask::FirstLastToVideoAudio)
+        {
+            let keyframe = |frame_index| {
+                dummy_reference(
+                    ReferenceKind::Image,
+                    Some(frame_index),
+                    dummy_image_facts(size, size.width.min(size.height)),
                 )
             };
-            let image = |short_edge: u32| {
-                let (long, short) = (size.width.max(size.height), size.width.min(size.height));
-                let long_edge = (u64::from(short_edge) * u64::from(long) / u64::from(short)) as u32;
-                let (width, height) = match size.width >= size.height {
-                    true => (long_edge, short_edge),
-                    false => (short_edge, long_edge),
-                };
-                MediaMetadata::Image(ImageMetadata { width, height })
-            };
+            let keyframes = [keyframe(0), keyframe(-1)];
+            if let Some(input) = self.lower_dummy(size, &keyframes, longest, vocabulary) {
+                inputs.push(input);
+                variants.push(keyframes.to_vec());
+            }
+        }
 
-            let longest = Length::Seconds(seconds);
-            // The references of each task's request at the longest length, which the shorter
-            // clips repeat.
-            let mut variants: Vec<Vec<(Reference, MediaMetadata)>> = Vec::new();
-            if self.denoiser.tasks.contains(&VideoTask::TextToVideoAudio)
-                && let Some(input) = lowered(&[], longest)
+        if self
+            .denoiser
+            .tasks
+            .contains(&VideoTask::ReferenceToVideoAudio)
+        {
+            if let Some((references, input)) =
+                self.dummy_ref2va_packed(size, frames, track, vocabulary)
             {
                 inputs.push(input);
-                variants.push(Vec::new());
+                variants.push(references);
             }
-            if self
-                .denoiser
-                .tasks
-                .contains(&VideoTask::FirstLastToVideoAudio)
-            {
-                let keyframe = |frame_index| {
-                    reference_of(
-                        ReferenceKind::Image,
-                        Some(frame_index),
-                        image(size.width.min(size.height)),
-                    )
-                };
-                let keyframes = [keyframe(0), keyframe(-1)];
-                if let Some(input) = lowered(&keyframes, longest) {
-                    inputs.push(input);
-                    variants.push(keyframes.to_vec());
-                }
+            for (references, input) in self.dummy_ref2va_singles(size, frames, track, vocabulary) {
+                inputs.push(input);
+                variants.push(references);
             }
-            if self
-                .denoiser
-                .tasks
-                .contains(&VideoTask::ReferenceToVideoAudio)
-            {
-                // A video reference of `frames` frames at the size, with its soundtrack: the
-                // longest length's track, or one as long as a shorter video.
-                let video_of = |video_frames: u64| {
-                    let soundtrack = match video_frames == frames {
-                        true => track,
-                        false => AudioMetadata {
-                            sample_rate: track.sample_rate,
-                            samples: (video_frames * u64::from(track.sample_rate))
-                                .div_ceil(u64::from(FPS)),
-                        },
-                    };
-                    MediaMetadata::Video(VideoMetadata {
-                        display_width: u64::from(size.width),
-                        display_height: u64::from(size.height),
-                        width: size.width,
-                        height: size.height,
-                        frame_rate: FrameRate {
-                            numerator: FPS,
-                            denominator: 1,
-                        },
-                        frames: video_frames,
-                        soundtrack: Some(soundtrack),
-                    })
-                };
-                // An image reference whose short edge is `steps` of the resolution rule's
-                // multiple.
-                let image_of =
-                    |steps: u64| image((steps as u32).saturating_mul(RESOLUTION_RULE.multiple));
-                let mut kinds = vec![
-                    (ReferenceKind::Video, video_of(frames), limits.videos),
-                    (
-                        ReferenceKind::Image,
-                        image(limits.image_short_edge),
-                        limits.images,
-                    ),
-                    (
-                        ReferenceKind::Audio,
-                        MediaMetadata::Audio(track),
-                        limits.audios,
-                    ),
-                ];
-                let mut references = Vec::new();
-                let mut admitted = None;
-                // One more reference of each kind in turn; a kind the limits or the capacity
-                // refuse once is not tried again.
-                while !kinds.is_empty() && references.len() < limits.total as usize {
-                    kinds.retain(|(kind, facts, limit)| {
-                        let taken = references
-                            .iter()
-                            .filter(|(reference_, _): &&(Reference, MediaMetadata)| {
-                                reference_.kind == *kind
-                            })
-                            .count();
-                        if taken >= *limit as usize || references.len() >= limits.total as usize {
-                            return false;
-                        }
-                        references.push(reference_of(*kind, None, facts.clone()));
-                        let mut result = lowered(&references, longest);
-                        // A video or an image of the largest facts the capacities refuse is tried
-                        // at the largest they hold (its vision tokens and condition rows grow
-                        // with a video's frames and an image's short edge), so the profile
-                        // computes a reference of the kind wherever the deployment admits one.
-                        // `extent` counts a video's frames or an image's short edge in steps of
-                        // the resolution rule's multiple.
-                        let scaled: Option<(u64, &dyn Fn(u64) -> MediaMetadata)> = match kind {
-                            ReferenceKind::Video => Some((frames, &video_of)),
-                            ReferenceKind::Image => Some((
-                                u64::from(limits.image_short_edge / RESOLUTION_RULE.multiple),
-                                &image_of,
-                            )),
-                            ReferenceKind::Audio => None,
-                        };
-                        if let (None, Some((largest_extent, facts_at))) = (&result, scaled) {
-                            references.pop();
-                            let (mut held, mut refused) = (0, largest_extent);
-                            let mut largest_held = None;
-                            while held + 1 < refused {
-                                let tried = (held + refused) / 2;
-                                references.push(reference_of(*kind, None, facts_at(tried)));
-                                match lowered(&references, longest) {
-                                    Some(input) => {
-                                        largest_held = Some((tried, input));
-                                        held = tried;
-                                    }
-                                    None => refused = tried,
-                                }
-                                references.pop();
-                            }
-                            let held_facts = match largest_held {
-                                Some((extent, input)) => {
-                                    result = Some(input);
-                                    facts_at(extent)
-                                }
-                                None => facts.clone(),
-                            };
-                            references.push(reference_of(*kind, None, held_facts));
-                        }
-                        match result {
-                            Some(input) => {
-                                admitted = Some(input);
-                                true
-                            }
-                            // An audio track alone is no `ref2va` request: it is tried again
-                            // once a visual reference is admitted.
-                            None if *kind == ReferenceKind::Audio && references.len() == 1 => {
-                                references.pop();
-                                true
-                            }
-                            None => {
-                                references.pop();
-                                false
-                            }
-                        }
-                    });
-                    if references.is_empty() {
-                        break;
-                    }
-                }
-                if let Some(input) = admitted {
-                    inputs.push(input);
-                    variants.push(references);
-                }
+        }
 
-                // Each kind's largest admitted single condition alone, whatever references a
-                // request brings beside it, so the profile measures the largest condition a
-                // request's condition calls compute: a video with its soundtrack, an image, and
-                // an audio track beside the smallest image (a `ref2va` request needs a visual
-                // reference). A condition the capacities refuse at its largest facts is taken at
-                // the largest extent they hold: a video's frames, an image's short edge.
-                let smallest_image = reference_of(ReferenceKind::Image, None, image_of(1));
-                // The references beside it, its kind, its largest extent and its facts at an
-                // extent.
-                type Single<'a> = (
-                    &'a [(Reference, MediaMetadata)],
-                    ReferenceKind,
-                    u64,
-                    &'a dyn Fn(u64) -> MediaMetadata,
-                );
-                let singles: [Single<'_>; 3] = [
-                    (&[], ReferenceKind::Video, frames, &video_of),
-                    (
-                        &[],
-                        ReferenceKind::Image,
-                        u64::from(limits.image_short_edge / RESOLUTION_RULE.multiple),
-                        &image_of,
-                    ),
-                    (
-                        std::slice::from_ref(&smallest_image),
-                        ReferenceKind::Audio,
-                        track.samples,
-                        &|samples| {
-                            MediaMetadata::Audio(AudioMetadata {
-                                sample_rate: track.sample_rate,
-                                samples,
-                            })
-                        },
-                    ),
-                ];
-                for (beside, kind, largest, facts_at) in singles {
-                    let limit = match kind {
-                        ReferenceKind::Video => limits.videos,
-                        ReferenceKind::Image => limits.images,
-                        ReferenceKind::Audio => limits.audios,
-                    };
-                    if limit == 0 || beside.len() >= limits.total as usize {
-                        continue;
-                    }
-                    let alone = |extent: u64| {
-                        let mut references = beside.to_vec();
-                        references.push(reference_of(kind, None, facts_at(extent)));
-                        lowered(&references, longest).map(|input| (references, input))
-                    };
-                    let mut taken = alone(largest);
-                    if taken.is_none() {
-                        let (mut held, mut refused) = (0, largest);
-                        while held + 1 < refused {
-                            let tried = (held + refused) / 2;
-                            match alone(tried) {
-                                Some(found) => {
-                                    taken = Some(found);
-                                    held = tried;
-                                }
-                                None => refused = tried,
-                            }
-                        }
-                    }
-                    if let Some((references, input)) = taken {
-                        inputs.push(input);
-                        variants.push(references);
-                    }
-                }
-            }
-
-            // Every shorter clip the frame rule admits, of each task's request: a clip's length
-            // sets the extents of the denoiser's sequence, which select kernels of their own
-            // (the sparse attention's tile selection over its tiles), so the profile computes
-            // each length once and serving launches no kernel it did not compile.
-            let longest_frames = inputs
-                .last()
-                .map_or(0, |input: &VideoInput| input.num_frames);
-            let shorter = (0..)
-                .map(|clips| FRAMES.min_frames + clips * FRAMES.clip_frames)
-                .take_while(|frames| *frames < longest_frames);
-            for frames in shorter {
-                for references in &variants {
-                    inputs.extend(lowered(references, Length::Frames(frames)));
-                }
+        // Every shorter clip the frame rule admits, of each task's request: a clip's length sets
+        // the extents of the denoiser's sequence, which select kernels of their own (the sparse
+        // attention's tile selection over its tiles), so the profile computes each length once and
+        // serving launches no kernel it did not compile.
+        let longest_frames = inputs.last().map_or(0, |input| input.num_frames);
+        let shorter = (0..)
+            .map(|clips| FRAMES.min_frames + clips * FRAMES.clip_frames)
+            .take_while(|clip_frames| *clip_frames < longest_frames);
+        for clip_frames in shorter {
+            for references in &variants {
+                inputs.extend(self.lower_dummy(
+                    size,
+                    references,
+                    Length::Frames(clip_frames),
+                    vocabulary,
+                ));
             }
         }
         inputs
+    }
+
+    /// Greedily packs one video, image, and audio reference in turn at `size` while limits,
+    /// condition capacity, and prompt capacity admit another; scales down a refused video's frames
+    /// or image's short edge to the largest extent that fits.
+    fn dummy_ref2va_packed(
+        &self,
+        size: Resolution,
+        frames: u64,
+        track: AudioMetadata,
+        vocabulary: &dyn Vocabulary,
+    ) -> Option<(Vec<(Reference, MediaMetadata)>, VideoInput)> {
+        let longest = Length::Seconds(self.max_seconds);
+        let limits = self.denoiser.references;
+        let video_of = |video_frames| dummy_video_facts(size, video_frames, frames, track);
+        let image_of = |steps: u64| {
+            dummy_image_facts(
+                size,
+                (steps as u32).saturating_mul(RESOLUTION_RULE.multiple),
+            )
+        };
+
+        let mut kinds = vec![
+            (ReferenceKind::Video, video_of(frames), limits.videos),
+            (
+                ReferenceKind::Image,
+                dummy_image_facts(size, limits.image_short_edge),
+                limits.images,
+            ),
+            (
+                ReferenceKind::Audio,
+                MediaMetadata::Audio(track),
+                limits.audios,
+            ),
+        ];
+        let mut references: Vec<(Reference, MediaMetadata)> = Vec::new();
+        let mut admitted = None;
+
+        // One more reference of each kind in turn; a kind the limits or the capacity refuse once is
+        // not tried again.
+        while !kinds.is_empty() && references.len() < limits.total as usize {
+            kinds.retain(|(kind, facts, limit)| {
+                let taken = references.iter().filter(|(r, _)| r.kind == *kind).count();
+                if taken >= *limit as usize || references.len() >= limits.total as usize {
+                    return false;
+                }
+                references.push(dummy_reference(*kind, None, facts.clone()));
+                if let Some(input) = self.lower_dummy(size, &references, longest, vocabulary) {
+                    admitted = Some(input);
+                    return true;
+                }
+                references.pop();
+
+                // A video or an image of the largest facts the capacities refuse is tried at the
+                // largest they hold (its vision tokens and condition rows grow with a video's
+                // frames and an image's short edge), so the profile computes a reference of the
+                // kind wherever the deployment admits one.
+                let scaled: Option<(u64, &dyn Fn(u64) -> MediaMetadata)> = match kind {
+                    ReferenceKind::Video => Some((frames, &video_of)),
+                    ReferenceKind::Image => Some((
+                        u64::from(limits.image_short_edge / RESOLUTION_RULE.multiple),
+                        &image_of,
+                    )),
+                    ReferenceKind::Audio => None,
+                };
+                if let Some((largest_extent, facts_at)) = scaled {
+                    if let Some((extent, input)) = search_largest_extent(largest_extent, |tried| {
+                        references.push(dummy_reference(*kind, None, facts_at(tried)));
+                        let found = self.lower_dummy(size, &references, longest, vocabulary);
+                        references.pop();
+                        found
+                    }) {
+                        references.push(dummy_reference(*kind, None, facts_at(extent)));
+                        admitted = Some(input);
+                        return true;
+                    }
+                    return false;
+                }
+                // An audio track alone is no `ref2va` request: it is tried again once a visual
+                // reference is admitted.
+                *kind == ReferenceKind::Audio && references.is_empty()
+            });
+            if references.is_empty() {
+                break;
+            }
+        }
+        admitted.map(|input| (references, input))
+    }
+
+    /// Each `ref2va` kind's largest admitted single condition alone, so the profile measures the
+    /// largest condition a request's condition calls compute: a video with its soundtrack, an
+    /// image, and an audio track beside the smallest image (a `ref2va` request needs a visual
+    /// reference).
+    fn dummy_ref2va_singles(
+        &self,
+        size: Resolution,
+        frames: u64,
+        track: AudioMetadata,
+        vocabulary: &dyn Vocabulary,
+    ) -> Vec<(Vec<(Reference, MediaMetadata)>, VideoInput)> {
+        let longest = Length::Seconds(self.max_seconds);
+        let limits = self.denoiser.references;
+        let video_of = |video_frames| dummy_video_facts(size, video_frames, frames, track);
+        let image_of = |steps: u64| {
+            dummy_image_facts(
+                size,
+                (steps as u32).saturating_mul(RESOLUTION_RULE.multiple),
+            )
+        };
+        let audio_of = |samples| {
+            MediaMetadata::Audio(AudioMetadata {
+                sample_rate: track.sample_rate,
+                samples,
+            })
+        };
+        let smallest_image = dummy_reference(ReferenceKind::Image, None, image_of(1));
+
+        // The references beside it, its kind, its largest extent and its facts at an extent.
+        type Single<'a> = (
+            &'a [(Reference, MediaMetadata)],
+            ReferenceKind,
+            u64,
+            &'a dyn Fn(u64) -> MediaMetadata,
+        );
+        let singles: [Single<'_>; 3] = [
+            (&[], ReferenceKind::Video, frames, &video_of),
+            (
+                &[],
+                ReferenceKind::Image,
+                u64::from(limits.image_short_edge / RESOLUTION_RULE.multiple),
+                &image_of,
+            ),
+            (
+                std::slice::from_ref(&smallest_image),
+                ReferenceKind::Audio,
+                track.samples,
+                &audio_of,
+            ),
+        ];
+
+        let mut results = Vec::new();
+        for (beside, kind, largest, facts_at) in singles {
+            let limit = match kind {
+                ReferenceKind::Video => limits.videos,
+                ReferenceKind::Image => limits.images,
+                ReferenceKind::Audio => limits.audios,
+            };
+            if limit == 0 || beside.len() >= limits.total as usize {
+                continue;
+            }
+            let alone = |extent: u64| {
+                let mut references = beside.to_vec();
+                references.push(dummy_reference(kind, None, facts_at(extent)));
+                self.lower_dummy(size, &references, longest, vocabulary)
+                    .map(|input| (references, input))
+            };
+            let taken = alone(largest)
+                .or_else(|| search_largest_extent(largest, alone).map(|(_, found)| found));
+            if let Some(entry) = taken {
+                results.push(entry);
+            }
+        }
+        results
     }
 
     /// The records the base's profile run computes ([`Processor::dummy_requests`]): the
@@ -1398,6 +1389,87 @@ impl Processor for H3Processor {
             sample_rate: AUDIO_SAMPLE_RATE,
         })
     }
+}
+
+fn dummy_reference(
+    kind: ReferenceKind,
+    frame_index: Option<i64>,
+    facts: MediaMetadata,
+) -> (Reference, MediaMetadata) {
+    (
+        Reference {
+            kind,
+            frame_index,
+            start_time_seconds: None,
+        },
+        facts,
+    )
+}
+
+fn dummy_audio_track(frames: u64) -> AudioMetadata {
+    AudioMetadata {
+        sample_rate: 48_000,
+        samples: (frames * 48_000).div_ceil(u64::from(FPS)),
+    }
+}
+
+fn dummy_image_facts(size: Resolution, short_edge: u32) -> MediaMetadata {
+    let (long, short) = (size.width.max(size.height), size.width.min(size.height));
+    let long_edge = (u64::from(short_edge) * u64::from(long) / u64::from(short)) as u32;
+    let (width, height) = match size.width >= size.height {
+        true => (long_edge, short_edge),
+        false => (short_edge, long_edge),
+    };
+    MediaMetadata::Image(ImageMetadata { width, height })
+}
+
+/// A synthetic video reference of `video_frames` at `size`, carrying `full_track` when at full
+/// clip length or a proportionally sized soundtrack for shorter clips.
+fn dummy_video_facts(
+    size: Resolution,
+    video_frames: u64,
+    full_frames: u64,
+    full_track: AudioMetadata,
+) -> MediaMetadata {
+    let soundtrack = match video_frames == full_frames {
+        true => full_track,
+        false => AudioMetadata {
+            sample_rate: full_track.sample_rate,
+            samples: (video_frames * u64::from(full_track.sample_rate)).div_ceil(u64::from(FPS)),
+        },
+    };
+    MediaMetadata::Video(VideoMetadata {
+        display_width: u64::from(size.width),
+        display_height: u64::from(size.height),
+        width: size.width,
+        height: size.height,
+        frame_rate: FrameRate {
+            numerator: FPS,
+            denominator: 1,
+        },
+        frames: video_frames,
+        soundtrack: Some(soundtrack),
+    })
+}
+
+/// Binary searches `(0, exclusive_upper)` for the largest extent where `try_extent` succeeds.
+fn search_largest_extent<T>(
+    exclusive_upper: u64,
+    mut try_extent: impl FnMut(u64) -> Option<T>,
+) -> Option<(u64, T)> {
+    let (mut held, mut refused) = (0, exclusive_upper);
+    let mut largest_held = None;
+    while held + 1 < refused {
+        let tried = (held + refused) / 2;
+        match try_extent(tried) {
+            Some(found) => {
+                largest_held = Some((tried, found));
+                held = tried;
+            }
+            None => refused = tried,
+        }
+    }
+    largest_held
 }
 
 #[cfg(test)]
