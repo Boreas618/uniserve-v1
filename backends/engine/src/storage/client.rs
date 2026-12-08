@@ -72,7 +72,7 @@ use crate::storage::capacity::CapacityPlanner;
 use crate::storage::exclusive::{
     CachePlaneRun, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
-use crate::storage::pool::local_copy::{LiveDeviceBuffer, host_buffers};
+use crate::storage::pool::local_copy::{DeviceBufferRegistry, LiveDeviceBuffer};
 
 /// The Storage Server a rank retains its storage at, and its deployment's claim there: what a
 /// rank's connection is made from ([`StorageClient::connect_rank`]).
@@ -150,6 +150,9 @@ struct StorageClientInner {
     /// `platform::private` (`WindowBegin`/`WindowEnd`/`RequestReclaim`) with its own server-side
     /// `WindowOwner` identity.
     window_launch: Option<(PathBuf, Role)>,
+    /// Host-owned registry of live in-process device buffers for zero-IPC P2P copies across
+    /// co-resident `EpochSlot`s.
+    buffers: Arc<DeviceBufferRegistry>,
 }
 
 /// Maximum number of already-queued outbound requests coalesced by the writer thread before
@@ -934,19 +937,20 @@ struct LocalState {
     /// retained weights the rank's derivations read ([`StorageClient::record_retained_at`]).
     elsewhere: BTreeSet<Location>,
     /// Live segmented [`Storage`] weak handles keyed by base VA so `restore_many` and
-    /// `import_existing_segments` can pin keepalives in [`host_buffers()`] without extending
+    /// `import_existing_segments` can pin keepalives in `buffers` without extending
     /// storage lifetime past `Arena::drop`.
     storages: HashMap<u64, Weak<Storage>>,
-    /// Registrations placed by this rank in [`host_buffers()`] for in-process zero-IPC P2P copies,
+    /// Host-owned device buffer registry used for segment registration and cleanup on drop.
+    buffers: Arc<DeviceBufferRegistry>,
+    /// Registrations placed by this rank in `buffers` for in-process zero-IPC P2P copies,
     /// automatically unregistered on segment give-back or client drop.
     buffer_tokens: HashMap<(Key, [u8; 16]), u64>,
 }
 
 impl Drop for LocalState {
     fn drop(&mut self) {
-        let registry = host_buffers();
         for ((key, gpu), token) in self.buffer_tokens.drain() {
-            registry.unregister(key, gpu, token);
+            self.buffers.unregister(key, gpu, token);
         }
     }
 }
@@ -1057,6 +1061,8 @@ impl StorageClient {
         buffer_events: bool,
     ) -> storage::Result<Self> {
         let transport = FullDuplex::from_client(client, buffer_events)?;
+        let buffers = crate::process::control::host::current_device_buffers()
+            .unwrap_or_else(|| Arc::new(DeviceBufferRegistry::new()));
         Ok(Self {
             inner: Arc::new(StorageClientInner {
                 deployment,
@@ -1070,12 +1076,20 @@ impl StorageClient {
                     retained_synced: false,
                     elsewhere: BTreeSet::new(),
                     storages: HashMap::new(),
+                    buffers: Arc::clone(&buffers),
                     buffer_tokens: HashMap::new(),
                 }),
                 session: RwLock::new(None),
                 window_launch,
+                buffers,
             }),
         })
+    }
+
+    /// Returns the host-owned [`DeviceBufferRegistry`] shared by all co-resident `EpochSlot`s
+    /// bound to this client's `EngineHost` (or a client-local registry outside a host).
+    pub(crate) fn device_buffers(&self) -> &Arc<DeviceBufferRegistry> {
+        &self.inner.buffers
     }
 
     /// Registers `device` with `platform::private` so every private VMM allocation
@@ -1236,7 +1250,7 @@ impl StorageClient {
         } else {
             None
         };
-        let registry = host_buffers();
+        let registry = &local.buffers;
         if let Some(prev) = local.buffer_tokens.remove(&(key, gpu)) {
             registry.unregister(key, gpu, prev);
         }
@@ -3300,7 +3314,7 @@ impl ExclusiveStorage for StorageClient {
                 let key = self.part_key(config.name, part, &gpu)?;
                 local.taken.remove(&key);
                 if let Some(token) = local.buffer_tokens.remove(&(key, gpu)) {
-                    host_buffers().unregister(key, gpu, token);
+                    self.inner.buffers.unregister(key, gpu, token);
                 }
                 given.insert(key);
             }
@@ -3354,7 +3368,7 @@ impl ExclusiveStorage for StorageClient {
                     let key = self.part_key(config.name, part, &gpu)?;
                     local.taken.remove(&key);
                     if let Some(token) = local.buffer_tokens.remove(&(key, gpu)) {
-                        host_buffers().unregister(key, gpu, token);
+                        self.inner.buffers.unregister(key, gpu, token);
                     }
                     given.insert(key);
                 }

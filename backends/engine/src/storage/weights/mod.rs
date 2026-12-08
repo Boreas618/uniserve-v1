@@ -97,7 +97,7 @@ use crate::storage::allocation::Storage;
 use crate::storage::client::{StorageClient, byte_tensor};
 use crate::storage::manifest;
 use crate::storage::offload::{HostLayers, Plan, Scope};
-use crate::storage::pool::local_copy::{BufferRegistration, LiveDeviceBuffer, host_buffers};
+use crate::storage::pool::local_copy::{BufferRegistration, LiveDeviceBuffer};
 pub(crate) use crate::storage::storage_key;
 use service::lock;
 
@@ -130,7 +130,7 @@ struct Mapping {
     offset: u64,
     /// The weight's length in bytes, as its record states it.
     length: u64,
-    /// RAII registration in the process-wide [`host_buffers()`] table so co-resident `EpochSlot`s
+    /// RAII registration in the host-owned [`DeviceBufferRegistry`] so co-resident `EpochSlot`s
     /// resolve this weight's live VA directly for zero-IPC P2P derivation.
     registration: Option<Arc<BufferRegistration>>,
 }
@@ -1367,13 +1367,13 @@ impl WeightStore {
         Ok(Some(mapping))
     }
 
-    /// Registers `mapping` in the process-wide [`host_buffers()`] table outside `self.state` when
+    /// Registers `mapping` in the host-owned [`DeviceBufferRegistry`] outside `self.state` when
     /// it backs live device memory (for zero-IPC intra-host weight derivation).
     fn with_live_buffer(&self, key: Key, mut mapping: Mapping) -> Mapping {
         if mapping.length > 0 && mapping.storage.device().is_some() {
             let keepalive: Arc<dyn std::any::Any + Send + Sync> =
                 Arc::clone(&mapping.storage) as Arc<dyn std::any::Any + Send + Sync>;
-            let reg = host_buffers().register(
+            let reg = self.client.device_buffers().register(
                 key,
                 LiveDeviceBuffer::new(
                     self.device,

@@ -577,13 +577,16 @@ pub(crate) enum Placing<'a> {
     Head(&'a str),
 }
 
-/// Binds each rank of `ranks` to the session `layout` opened and `opened` responded; under
-/// [`Placing::Here`] each rank places where its units lie at its Storage Server.
+/// Binds each rank of `ranks` to the session `layout` opened and `opened` responded, mapping host
+/// KV regions through the shared `mapped` registry so startup and live host-tier attachments reuse
+/// one page-locked mapping per `(region, part)`. Under [`Placing::Here`] each rank places where
+/// its units lie at its Storage Server.
 pub(crate) fn bind(
     ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
     placing: Placing<'_>,
+    mapped: &HostParts,
 ) -> Result<Vec<Place>> {
     let place = matches!(placing, Placing::Here);
     let mut places = Vec::new();
@@ -594,7 +597,6 @@ pub(crate) fn bind(
     // rank to reach it, and the others wait for that mapping and share it: the registration is
     // portable, page-locked for every device's context of the process, where a mapping of each
     // rank's own would register the part once per rank that shares it.
-    let mapped = HostParts::default();
     let mut host_tasks = Vec::with_capacity(ranks.len());
     for rank in ranks.iter() {
         let task = (|| -> Result<Option<_>> {
@@ -635,7 +637,6 @@ pub(crate) fn bind(
         let handles: Vec<_> = host_tasks
             .into_iter()
             .map(|task| {
-                let mapped = &mapped;
                 scope.spawn(move || -> Result<Vec<Place>> {
                     let Some((client, cache, device, host, part, names)) = task else {
                         return Ok(Vec::new());

@@ -42,6 +42,7 @@ use service::{Connection, lock};
 
 use super::super::ingress::egress;
 use super::{Input, state_shared_memory};
+use crate::storage::pool::local_copy::DeviceBufferRegistry;
 
 /// Process-wide hardware runtime owned by the active `EngineHost` in this OS process.
 static HOST_RUNTIME: Mutex<Option<Arc<dyn DeviceRuntime>>> = Mutex::new(None);
@@ -142,6 +143,7 @@ pub(crate) struct SlotContext {
     pub(crate) source_scope: Option<ops::SourceScope>,
     pub(crate) egress: Option<Arc<egress::Relay>>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
+    pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
 }
 
 /// RAII guard restoring the calling thread's previous [`SlotContext`], [`ops::SourceScope`], and
@@ -198,19 +200,17 @@ pub(crate) fn current_runtime() -> Option<Arc<dyn DeviceRuntime>> {
         .or_else(|| lock(&HOST_RUNTIME).clone())
 }
 
+/// Returns the resident `EngineHost`'s shared [`DeviceBufferRegistry`] bound to the calling
+/// thread's [`SlotContext`], if any.
+pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
+    CURRENT_SLOT.with(|cell| cell.borrow().device_buffers.clone())
+}
+
 /// Returns `true` when the calling thread executes under an owning [`DeviceRuntime`] managed by
 /// `EngineHost` (in which case individual epoch teardown must leave device context resets and
 /// reclaim discard to `EngineHost` on last-slot exit).
 pub(crate) fn has_runtime() -> bool {
     current_runtime().is_some()
-}
-
-/// Enters `runtime` on the calling thread, preserving the thread's current source scope and egress
-/// relay.
-pub(crate) fn enter_runtime(runtime: Arc<dyn DeviceRuntime>) -> SlotContextGuard {
-    let mut ctx = SlotContext::current();
-    ctx.runtime = Some(runtime);
-    ctx.enter()
 }
 
 /// RAII guard installing the process-wide `HOST_RUNTIME` for the lifetime of `run_host`.
@@ -473,7 +473,13 @@ where
         Sender<SlotDone>,
     ) -> Result<SlotHandle>,
 {
-    let _runtime_scope = enter_runtime(Arc::clone(&runtime));
+    let device_buffers = Arc::new(DeviceBufferRegistry::new());
+    let _runtime_scope = {
+        let mut ctx = SlotContext::current();
+        ctx.runtime = Some(Arc::clone(&runtime));
+        ctx.device_buffers = Some(Arc::clone(&device_buffers));
+        ctx.enter()
+    };
     let (events_tx, events_rx): (Sender<HostEvent>, Receiver<HostEvent>) =
         crossbeam_channel::unbounded();
 
@@ -868,14 +874,16 @@ pub(crate) fn run_host_session(
             let slot_inbox = inbox_tx.clone();
             let shutting_down = Arc::new(AtomicBool::new(false));
             let slot_shutting_down = Arc::clone(&shutting_down);
+            let mut slot_ctx = SlotContext::current();
+            slot_ctx.source_scope = Some(source_scope);
+            slot_ctx.runtime = Some(runtime);
             let thread = std::thread::Builder::new()
                 .name(format!("epoch-slot-{engine}"))
                 .spawn(move || {
                     let done = super::run_slot(
                         launch,
                         (req_conn, proc_conn),
-                        runtime,
-                        source_scope,
+                        slot_ctx,
                         (inbox_tx, inbox_rx),
                         slot_shutting_down,
                     );
@@ -1055,14 +1063,13 @@ mod tests {
                     let (tx, rx) = crossbeam_channel::unbounded();
                     let shutting_down = Arc::new(AtomicBool::new(false));
                     let slot_shutting_down = Arc::clone(&shutting_down);
+                    let mut slot_ctx = SlotContext::current();
+                    slot_ctx.source_scope = Some(scope);
+                    slot_ctx.runtime = Some(Arc::clone(&runtime));
                     let thread = std::thread::spawn(move || {
-                        let _ctx = SlotContext {
-                            source_scope: Some(scope),
-                            egress: None,
-                            runtime: Some(Arc::clone(&runtime)),
-                        }
-                        .enter();
+                        let _ctx = slot_ctx.enter();
                         assert!(has_runtime());
+                        assert!(current_device_buffers().is_some());
                         assert!(ops::current_scope().is_some());
                         // Lease one physical slab for this epoch slot; dropping the lease on slot
                         // exit returns it to `SlabPool` with zero driver deallocations.

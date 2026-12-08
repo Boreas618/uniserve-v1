@@ -612,6 +612,13 @@ impl WeightBinding {
         self
     }
 
+    /// Reuses `host_parts` populated during startup rank binding so temporary switch-time host
+    /// attachments share the same per-`(region, part)` page-locked mapping registry.
+    pub(crate) fn with_host_parts(mut self, host_parts: Arc<HostParts>) -> Self {
+        self.arenas.host_parts = host_parts;
+        self
+    }
+
     /// How many times a rank's model was opened for a kernel generation since the binding was
     /// made: what a generation update counts its opens by.
     pub(crate) fn opens(&self) -> u64 {

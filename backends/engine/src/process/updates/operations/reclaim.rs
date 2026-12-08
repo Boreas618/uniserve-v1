@@ -276,10 +276,11 @@ impl ReclaimWatch {
             .name("head-local-copy".into())
             .spawn(move || {
                 let _ctx = copy_ctx.enter();
+                let buffers = Arc::clone(copy_head.device_buffers());
                 run_local_copy_pipeline(
                     local_copy_rx,
                     crate::process::control::host::current_runtime,
-                    crate::storage::pool::local_copy::host_buffers(),
+                    &buffers,
                     move |number, ok, fallback| {
                         if let Err(error) = copy_head.local_copy_done(number, ok, fallback) {
                             tracing::warn!(
