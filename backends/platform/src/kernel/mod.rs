@@ -1,6 +1,5 @@
-//! Kernel libraries, native libraries, launch descriptors, and TMA tensor maps.
+//! Kernel libraries, native libraries, and launch descriptors.
 
 pub(crate) mod launch;
 pub(crate) mod library;
 pub(crate) mod native;
-pub(crate) mod tensormap;

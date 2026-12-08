@@ -1,11 +1,11 @@
 //! The CUDA boundary of HLSE: driver, virtual memory, device memory and
-//! allocator, streams, events, graphs, kernel launch, tensor maps, NVML, NCCL
-//! and CUPTI bindings. No other crate calls CUDA.
+//! allocator, streams, events, graphs, kernel launch, NVML, NCCL and CUPTI
+//! bindings. No other crate calls CUDA.
 //!
 //! Element types are not this crate's: a binding that names one takes the
-//! vendor's own code for it (`ncclDataType_t`, `CUtensorMapDataType`), which
-//! the caller derives from its own element type. cuBLASLt and cuDNN are bound
-//! by the kernel packages that call them, not here.
+//! vendor's own code for it (`ncclDataType_t`), which the caller derives from
+//! its own element type. cuBLASLt and cuDNN are bound by the kernel packages
+//! that call them, not here.
 //!
 //! Every native library is opened at runtime with `libloading`, by the soname
 //! its NVIDIA package installs on the loader's default search path:
@@ -76,9 +76,8 @@ pub use graph::{
     frontier, join, resume,
 };
 pub use kernel::launch::{Cluster, ClusterScheduling, FunctionAttribute, LaunchConfig};
-pub use kernel::library::{Function, Library, ParamInfo};
+pub use kernel::library::{Function, Library};
 pub use kernel::native::NativeLibrary;
-pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap, TensorMapSpec};
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
