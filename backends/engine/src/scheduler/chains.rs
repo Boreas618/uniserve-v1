@@ -13,7 +13,9 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 
 use hlse_core::contexts::{Chained, ContextDecl};
 use proto::request::RequestId;
@@ -26,38 +28,79 @@ struct Job {
     /// The machine's declaration version and its contexts.
     version: usize,
     decls: Arc<[ContextDecl]>,
+    cancelled: Arc<AtomicBool>,
     done: mpsc::SyncSender<Option<Chained>>,
+}
+
+enum Entry {
+    InFlight {
+        cancelled: Arc<AtomicBool>,
+        rx: mpsc::Receiver<Option<Chained>>,
+    },
+    Ready(Option<Chained>),
 }
 
 /// The chains of the waiting requests, hashed or under way.
 pub(super) struct Chains {
-    jobs: crossbeam_channel::Sender<Job>,
-    pending: HashMap<RequestId, mpsc::Receiver<Option<Chained>>>,
+    jobs: Option<crossbeam_channel::Sender<Job>>,
+    threads: Vec<JoinHandle<()>>,
+    /// Coalescing wakeup pinged whenever any background hash completes so the scheduler loop
+    /// never blocks waiting on `recv()`.
+    ready_tx: crossbeam_channel::Sender<()>,
+    ready_rx: crossbeam_channel::Receiver<()>,
+    pending: HashMap<RequestId, Entry>,
 }
 
 impl Chains {
     /// No hashing thread: no job is accepted, and every arrival hashes its record itself until
     /// the scheduler's owner starts its threads ([`Self::start`]).
     pub(super) fn new() -> Self {
-        let (jobs, _) = crossbeam_channel::unbounded::<Job>();
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         Self {
-            jobs,
+            jobs: None,
+            threads: Vec::new(),
+            ready_tx,
+            ready_rx,
             pending: HashMap::new(),
         }
     }
 
-    /// Starts `threads` hashing threads, which end once the scheduler drops this: a burst of long
-    /// prompts arriving together is hashed that many at a time while the scheduler's thread admits
-    /// the ones already hashed. The process sizes them by the CPUs its other threads leave
-    /// ([`threads`]).
+    /// Coalescing notification channel pinged whenever any prompt chain finishes hashing.
+    pub(super) fn ready(&self) -> &crossbeam_channel::Receiver<()> {
+        &self.ready_rx
+    }
+
+    /// Stops and joins any running hashing threads, cancelling queued jobs first.
+    fn stop(&mut self) {
+        for (_, entry) in self.pending.drain() {
+            if let Entry::InFlight { cancelled, .. } = entry {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+        self.jobs.take();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    /// Starts `threads` hashing threads, which end and are joined once the scheduler drops this:
+    /// a burst of long prompts arriving together is hashed that many at a time while the
+    /// scheduler's thread admits the ones already hashed. The process sizes them by the CPUs its
+    /// other threads leave ([`threads`]).
     pub(super) fn start(&mut self, threads: NonZeroUsize) {
+        self.stop();
         let (jobs, queue) = crossbeam_channel::unbounded::<Job>();
+        let mut handles = Vec::with_capacity(threads.get());
         for index in 0..threads.get() {
             let queue = queue.clone();
+            let ready = self.ready_tx.clone();
             let started = std::thread::Builder::new()
                 .name(format!("chains-{index}"))
                 .spawn(move || {
                     for job in queue {
+                        if job.cancelled.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let chain = Chained::new(
                             job.salt,
                             job.prompt,
@@ -67,21 +110,29 @@ impl Chains {
                             &job.decls,
                         );
                         // A request that ended before its admission left no receiver.
-                        let _ = job.done.send(chain);
+                        if job.done.send(chain).is_ok() {
+                            let _ = ready.try_send(());
+                        }
                     }
                 });
-            if let Err(error) = started {
-                tracing::warn!(%error, "a thread hashing prompt chains could not start");
+            match started {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    tracing::warn!(%error, "a thread hashing prompt chains could not start");
+                }
             }
         }
-        self.jobs = jobs;
+        if !handles.is_empty() {
+            self.jobs = Some(jobs);
+            self.threads = handles;
+        }
     }
 
     /// Hashes the chain of request `id`'s prompt `prompt` (with no input) under `salt`, in
     /// blocks of `block_size` positions, and the digests of its blocks in each context of
     /// `decls` that appends, as the machine's declaration `version` keys them. The chains of
-    /// requests `held` no longer names are dropped first, so a request that ended before its
-    /// admission leaves nothing behind.
+    /// requests `held` no longer names are cancelled and dropped first, so a request that ended
+    /// before its admission leaves nothing behind.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn hash(
         &mut self,
@@ -93,26 +144,89 @@ impl Chains {
         decls: Arc<[ContextDecl]>,
         held: impl Fn(&RequestId) -> bool,
     ) {
-        self.pending.retain(|id, _| held(id));
-        let (done, chain) = mpsc::sync_channel(1);
+        self.pending.retain(|existing, entry| {
+            if held(existing) {
+                true
+            } else {
+                if let Entry::InFlight { cancelled, .. } = entry {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                false
+            }
+        });
+        let Some(jobs) = &self.jobs else {
+            return;
+        };
+        let (done, rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
         let job = Job {
             salt,
             prompt,
             block_size,
             version,
             decls,
+            cancelled: Arc::clone(&cancelled),
             done,
         };
         // Threads that ended leave the arrival to hash its record itself.
-        if self.jobs.send(job).is_ok() {
-            self.pending.insert(id, chain);
+        if jobs.send(job).is_ok()
+            && let Some(Entry::InFlight { cancelled: old, .. }) =
+                self.pending.insert(id, Entry::InFlight { cancelled, rx })
+        {
+            old.store(true, Ordering::Relaxed);
         }
     }
 
-    /// The chain of request `id`, waiting for its hashing to end; `None` for a request whose
-    /// chain was not asked.
-    pub(super) fn take(&mut self, id: RequestId) -> Option<Chained> {
-        self.pending.remove(&id)?.recv().ok().flatten()
+    /// Cancels any pending background hash for `id`.
+    pub(super) fn cancel(&mut self, id: RequestId) {
+        if let Some(Entry::InFlight { cancelled, .. }) = self.pending.remove(&id) {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Polls `id`'s background hash without blocking, transitioning completed entries to `Ready`.
+    /// Returns `true` while a background thread is still actively hashing `id`.
+    pub(super) fn is_hashing(&mut self, id: RequestId) -> bool {
+        let state = match self.pending.get(&id) {
+            Some(Entry::InFlight { rx, .. }) => match rx.try_recv() {
+                Ok(chain) => Some(Some(chain)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(mpsc::TryRecvError::Empty) => return true,
+            },
+            Some(Entry::Ready(_)) | None => return false,
+        };
+        match state {
+            Some(Some(chain)) => {
+                self.pending.insert(id, Entry::Ready(chain));
+            }
+            Some(None) => {
+                self.pending.remove(&id);
+            }
+            None => {}
+        }
+        false
+    }
+
+    /// Takes the already-finished chain of request `id` without ever blocking the scheduler
+    /// thread; returns `None` if `id` was not hashed or is still in flight.
+    pub(super) fn try_take(&mut self, id: RequestId) -> Option<Chained> {
+        if self.is_hashing(id) {
+            return None;
+        }
+        match self.pending.remove(&id) {
+            Some(Entry::Ready(chain)) => chain,
+            Some(Entry::InFlight { cancelled, .. }) => {
+                cancelled.store(true, Ordering::Relaxed);
+                None
+            }
+            None => None,
+        }
+    }
+}
+
+impl Drop for Chains {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -130,7 +244,14 @@ pub(crate) fn threads(cpus: usize, host: usize, ranks: usize, schedulers: usize)
 
 #[cfg(test)]
 mod tests {
-    use super::threads;
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use hlse_core::contexts::{ContextDecl, Kind};
+    use proto::request::RequestId;
+
+    use super::{Chains, threads};
 
     #[test]
     fn hashing_takes_the_cpus_the_dedicated_threads_leave_shared_among_the_schedulers() {
@@ -138,5 +259,40 @@ mod tests {
         assert_eq!(threads(144, 72, 4, 2).get(), 33);
         // A host the dedicated threads fill still hashes on one thread a scheduler.
         assert_eq!(threads(8, 4, 4, 1).get(), 1);
+    }
+
+    #[test]
+    fn try_take_never_blocks_cancels_and_joins_threads_on_drop() {
+        let mut chains = Chains::new();
+        chains.start(NonZeroUsize::new(1).unwrap());
+        let decls: Arc<[ContextDecl]> = vec![ContextDecl::new("kv", Kind::Append, 0, true)].into();
+        let req = RequestId(7);
+        chains.hash(
+            req,
+            vec![1, 2, 3],
+            vec![10, 20, 30, 40],
+            2,
+            1,
+            Arc::clone(&decls),
+            |_| true,
+        );
+
+        // Wait on the coalescing ready channel (never blocking in try_take).
+        chains
+            .ready()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ready channel should fire once hash finishes");
+        assert!(!chains.is_hashing(req));
+        let chained = chains.try_take(req);
+        assert!(chained.is_some());
+        assert!(chains.try_take(req).is_none());
+
+        // Cancel drops the pending entry cleanly; Drop joins worker threads.
+        let cancelled = RequestId(8);
+        chains.hash(cancelled, vec![4, 5, 6], vec![1; 64], 2, 1, decls, |_| true);
+        chains.cancel(cancelled);
+        assert!(!chains.is_hashing(cancelled));
+        assert!(chains.try_take(cancelled).is_none());
+        drop(chains);
     }
 }

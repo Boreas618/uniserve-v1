@@ -83,9 +83,17 @@ impl Scheduler {
                 self.forget_shrunk(completion);
                 return false;
             }
-            Some(Listing::Catalogue { forget, asked }) => {
+            Some(Listing::Catalogue {
+                forget,
+                asked,
+                seed,
+            }) => {
                 self.catalogued(completion, forget, asked);
                 self.switch_host_detach_catalogued();
+                if seed {
+                    self.flush_serving_pending();
+                    self.on_prefix_seed_listed();
+                }
                 // The first catalogue answered, refused or not, admits the waiting requests.
                 return !std::mem::replace(&mut self.catalogue_known, true);
             }
@@ -220,7 +228,19 @@ impl Scheduler {
         self.pair.submit(runtime::Request::List);
         self.listing.push_back(Listing::Catalogue {
             forget,
-            asked: Instant::now(),
+            asked: self.clock.now(),
+            seed: false,
+        });
+    }
+
+    /// Asks the pool for its catalogue on behalf of an active `PrefixSeed`, tagging the queue
+    /// entry so unrelated `Request::List` completions cannot miscount seed completion.
+    pub(in crate::scheduler) fn list_catalogue_for_seed(&mut self) {
+        self.pair.submit(runtime::Request::List);
+        self.listing.push_back(Listing::Catalogue {
+            forget: false,
+            asked: self.clock.now(),
+            seed: true,
         });
     }
 
@@ -271,7 +291,7 @@ impl Scheduler {
     /// Whether the scheduler tracks any published or pending/kept/aside cached block keys that a
     /// server-side shrink (`evict_past`) could have evicted without emitting `Completion::Evicted`.
     pub(in crate::scheduler) fn has_cached_evictables(&self) -> bool {
-        !self.blocks.published().is_empty()
+        self.blocks.has_published()
             || !self.pending_evicts.is_empty()
             || !self.kept.is_empty()
             || !self.aside.is_empty()
@@ -362,8 +382,12 @@ impl Scheduler {
     /// into it) gives way to its group's shortage in the schedule's order like a running request
     /// ([`Scheduler::relieve`]).
     pub(in crate::scheduler) fn start_loads(&mut self) {
-        while let Some(load) = self.loads_waiting.front() {
-            let id = RequestId(load.request());
+        // Track blocked groups so a full/short group preserves per-group FIFO load order without
+        // head-of-line blocking loads queued for other groups with spare room.
+        let mut blocked_groups = HashSet::new();
+        let mut index = 0;
+        while index < self.loads_waiting.len() {
+            let id = RequestId(self.loads_waiting[index].request());
             let owner = self
                 .cache
                 .get(&id)
@@ -372,25 +396,33 @@ impl Scheduler {
             let home = self.homes.get(&id).copied();
             let (Some(owner), Some(home)) = (owner, home) else {
                 // The request has no owner to load into: nothing is loaded.
-                let Some(load) = self.loads_waiting.pop_front() else {
+                let Some(load) = self.loads_waiting.remove(index) else {
                     break;
                 };
                 self.take(load.loaded(Vec::new()));
                 self.perform();
                 continue;
             };
+            if blocked_groups.contains(&home) {
+                index += 1;
+                continue;
+            }
             // No load starts in a step whose decision found its group short.
             if self.shortages.contains(&home) {
-                return;
+                blocked_groups.insert(home);
+                index += 1;
+                continue;
             }
             let busy = self.loading_in(home).next().is_some()
                 || self.homes.iter().any(|(request, group)| {
                     *group == home && self.serving.view(request.0).is_some()
                 });
             if busy && self.spare_positions(home) < self.waiting_record(id) {
-                return;
+                blocked_groups.insert(home);
+                index += 1;
+                continue;
             }
-            let Some(load) = self.loads_waiting.pop_front() else {
+            let Some(load) = self.loads_waiting.remove(index) else {
                 break;
             };
             self.begin_load(load, owner);
@@ -431,7 +463,7 @@ impl Scheduler {
             short: Vec::new(),
             yielding: false,
             unfilled: Vec::new(),
-            started: Instant::now(),
+            started: self.clock.now(),
         });
     }
 
@@ -760,12 +792,10 @@ impl Scheduler {
                 self.switch_host_detach_released(*owner);
                 if matches!(completion, Completion::Done) {
                     self.load_room();
-                    self.approach_bounds_on_release();
                 }
             }
             (Some(runtime::Request::Detach { .. }), Completion::Done) => {
                 self.load_room();
-                self.approach_bounds_on_release();
             }
             (Some(runtime::Request::Resize { .. }), Completion::Resized { .. }) => {
                 self.load_room();
@@ -978,26 +1008,21 @@ impl Scheduler {
     }
 
     /// `Store`: queues the block for a `copy_budget`-paced host-tier `Request::Store` wave grouped
-    /// by `(group, class)` ([`Scheduler::flush_stores`]).
-    pub(super) fn store(&mut self, store: Store) {
+    /// by `(group, class)` ([`Scheduler::flush_stores`]), returning the queued key when accepted.
+    pub(super) fn store(&mut self, store: Store) -> Option<Key> {
         let key = Key(store.digest().0);
         // The machine names a group by its index among the scheduler's groups.
-        let Some(group) = usize::try_from(store.group())
+        let group = usize::try_from(store.group())
             .ok()
             .and_then(|index| self.groups.get(index))
-            .map(|group| group.id())
-        else {
-            return;
-        };
+            .map(|group| group.id())?;
         let class = self.blocks.class_of(store.block()).unwrap_or(0);
-        if let Some(issued) = self.issuing.as_mut() {
-            issued.insert(key);
-        }
         self.storing.insert(key, store);
         self.pending_stores
             .entry((group, class))
             .or_default()
             .push_back(key);
+        Some(key)
     }
 
     /// Submits batched `Request::Store` waves within each group's remaining `copy_budget` so
@@ -1060,7 +1085,7 @@ impl Scheduler {
     }
 
     /// Total device bytes of one block of context class `class`.
-    pub(super) fn class_block_bytes(&self, class: u8) -> u64 {
+    pub(in crate::scheduler) fn class_block_bytes(&self, class: u8) -> u64 {
         self.layout_classes
             .get(usize::from(class))
             .map_or(0, |class| {
@@ -1128,8 +1153,7 @@ impl Scheduler {
             return;
         }
 
-        let owner = OwnerId(self.next_owner);
-        self.next_owner += 1;
+        let owner = self.alloc_owner();
         let group = self.groups[home].id();
         self.groups[home].held += 1;
         self.pair.submit(runtime::Request::Attach { owner, group });
@@ -1146,7 +1170,7 @@ impl Scheduler {
             reloaded: 0,
             skipped: 0,
             stopped_short: 0,
-            started: Instant::now(),
+            started: self.clock.now(),
         });
         self.advance_switch_host_detach();
     }
@@ -1314,19 +1338,7 @@ impl Scheduler {
             let block_bytes = self.class_block_bytes(class).max(1);
             let regions = self.groups[home].regions(class);
             let Some(&rw_region) = regions.first() else {
-                if let Some(detach) = self.detaching_host.as_mut() {
-                    detach.stopped_classes.insert(class);
-                    if priority_shared {
-                        while detach
-                            .queue
-                            .front()
-                            .is_some_and(|&(c, _, p)| c == class && p)
-                        {
-                            detach.queue.pop_front();
-                            detach.stopped_short += 1;
-                        }
-                    }
-                }
+                self.stop_detach_class(class, priority_shared);
                 continue;
             };
             let rw_arena = self.arena(rw_region);
@@ -1347,19 +1359,7 @@ impl Scheduler {
                 };
                 let avail = free.saturating_sub(reserve);
                 if avail < block_bytes {
-                    if let Some(detach) = self.detaching_host.as_mut() {
-                        detach.stopped_classes.insert(class);
-                        if priority_shared {
-                            while detach
-                                .queue
-                                .front()
-                                .is_some_and(|&(c, _, p)| c == class && p)
-                            {
-                                detach.queue.pop_front();
-                                detach.stopped_short += 1;
-                            }
-                        }
-                    }
+                    self.stop_detach_class(class, priority_shared);
                     continue;
                 }
                 usize::try_from(avail / block_bytes).unwrap_or(usize::MAX)
@@ -1376,19 +1376,7 @@ impl Scheduler {
                 if ro_arena.is_some() && group_busy {
                     return;
                 }
-                if let Some(detach) = self.detaching_host.as_mut() {
-                    detach.stopped_classes.insert(class);
-                    if priority_shared {
-                        while detach
-                            .queue
-                            .front()
-                            .is_some_and(|&(c, _, p)| c == class && p)
-                        {
-                            detach.queue.pop_front();
-                            detach.stopped_short += 1;
-                        }
-                    }
-                }
+                self.stop_detach_class(class, priority_shared);
                 continue;
             }
 
@@ -1442,6 +1430,24 @@ impl Scheduler {
     }
 
     /// Handles `Load` / `Finish` completions for an active [`SwitchHostDetach`] reload owner.
+    /// Marks `class` as stopped for further pre-detach host reloads and drops any remaining
+    /// front-of-queue priority items for `class` when `priority_shared` is set.
+    fn stop_detach_class(&mut self, class: u8, priority_shared: bool) {
+        if let Some(detach) = self.detaching_host.as_mut() {
+            detach.stopped_classes.insert(class);
+            if priority_shared {
+                while detach
+                    .queue
+                    .front()
+                    .is_some_and(|&(c, _, p)| c == class && p)
+                {
+                    detach.queue.pop_front();
+                    detach.stopped_short += 1;
+                }
+            }
+        }
+    }
+
     fn switch_host_detach_loaded(
         &mut self,
         owner: OwnerId,
@@ -1615,7 +1621,12 @@ impl Scheduler {
                 reloaded = detach.reloaded,
                 skipped = detach.skipped,
                 stopped_short = detach.stopped_short,
-                elapsed_ms = detach.started.elapsed().as_secs_f64() * 1e3,
+                elapsed_ms = self
+                    .clock
+                    .now()
+                    .saturating_duration_since(detach.started)
+                    .as_secs_f64()
+                    * 1e3,
                 "finished pre-detach switch-host reload check"
             );
             self.finalize_detach_host(&detach.classes, detach.reply);
@@ -1641,7 +1652,12 @@ impl Scheduler {
                 reloaded = detach.reloaded,
                 skipped = detach.skipped,
                 stopped_short = detach.stopped_short,
-                elapsed_ms = detach.started.elapsed().as_secs_f64() * 1e3,
+                elapsed_ms = self
+                    .clock
+                    .now()
+                    .saturating_duration_since(detach.started)
+                    .as_secs_f64()
+                    * 1e3,
                 "reloaded switch-host blocks to GPU before detaching temporary host tier"
             );
             self.finalize_detach_host(&detach.classes, detach.reply);
@@ -2932,7 +2948,6 @@ mod tests {
             unreachable!();
         };
         let mut entry = crate::scheduler::entry::Entry::new(*req, 1, Instant::now(), 16, false);
-        entry.ended = false;
         for (idx, &key) in shared_blocks.iter().enumerate() {
             entry.shared.insert((0, idx), key);
         }
