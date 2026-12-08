@@ -49,6 +49,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -142,21 +143,65 @@ impl Inbox {
     }
 }
 
+/// Upper bound on waiting for a peer socket to accept one outbound shell frame before failing
+/// with [`io::ErrorKind::TimedOut`] instead of holding [`Shell::link`] indefinitely.
+const SEND_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Writes one frame of `payload` with `descriptors` to the blocking or non-blocking `socket`,
-/// waiting for room as long as it takes.
-fn send_frame(socket: BorrowedFd<'_>, payload: &[u8], descriptors: Vec<OwnedFd>) -> io::Result<()> {
+/// polling both socket writability and an optional supervising `lifeline` with a bounded timeout
+/// so a dead or stalled shell never hangs callers indefinitely.
+fn send_frame(
+    socket: BorrowedFd<'_>,
+    lifeline: Option<BorrowedFd<'_>>,
+    payload: &[u8],
+    descriptors: Vec<OwnedFd>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + SEND_FRAME_TIMEOUT;
     for mut segment in frame::segments(payload, descriptors)? {
         while !segment.sent() {
             match segment.send(socket) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let mut fds = [rustix::event::PollFd::new(
-                        &socket,
-                        rustix::event::PollFlags::OUT,
-                    )];
-                    match rustix::event::poll(&mut fds, None) {
-                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                        Err(error) => return Err(error.into()),
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for supervisor shell link to accept frame",
+                        ));
+                    }
+                    let timeout = rustix::time::Timespec {
+                        tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+                        tv_nsec: i64::from(remaining.subsec_nanos()),
+                    };
+                    if let Some(lifeline) = lifeline {
+                        let mut fds = [
+                            rustix::event::PollFd::new(&socket, rustix::event::PollFlags::OUT),
+                            rustix::event::PollFd::new(
+                                &lifeline,
+                                rustix::event::PollFlags::HUP | rustix::event::PollFlags::ERR,
+                            ),
+                        ];
+                        match rustix::event::poll(&mut fds, Some(&timeout)) {
+                            Ok(_) => {
+                                if !fds[1].revents().is_empty() {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "supervisor shell exited while sending frame",
+                                    ));
+                                }
+                            }
+                            Err(rustix::io::Errno::INTR) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    } else {
+                        let mut fds = [rustix::event::PollFd::new(
+                            &socket,
+                            rustix::event::PollFlags::OUT,
+                        )];
+                        match rustix::event::poll(&mut fds, Some(&timeout)) {
+                            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                            Err(error) => return Err(error.into()),
+                        }
                     }
                 }
                 Err(error) => return Err(error),
@@ -208,9 +253,7 @@ pub fn inherit() -> io::Result<Option<&'static Shell>> {
     let pid: u32 = pid.parse().map_err(|_| malformed())?;
     let link = UnixStream::from(crate::take_inherited_fd(link)?);
     let lifeline = crate::take_inherited_fd(lifeline)?;
-    // SAFETY: the caller calls this while the process is single-threaded, so no other thread
-    // reads the environment meanwhile.
-    unsafe { std::env::remove_var(ENVIRONMENT) };
+    crate::os::remove_env_if_single_threaded(ENVIRONMENT);
     crate::follow_lifeline(lifeline.try_clone()?)?;
     install(Shell {
         pid,
@@ -387,7 +430,12 @@ impl Shell {
         let payload = crate::msgpack::encode(request)?;
         let mut guard = crate::lock(&self.link);
         let (link, inbox) = &mut *guard;
-        send_frame(link.as_fd(), &payload, descriptors)?;
+        send_frame(
+            link.as_fd(),
+            Some(self.lifeline.as_fd()),
+            &payload,
+            descriptors,
+        )?;
         loop {
             if let Some((payload, descriptors)) = inbox.take() {
                 return Ok((crate::msgpack::decode(&payload)?, descriptors));
@@ -1112,6 +1160,7 @@ impl Supervising {
     fn reply(&mut self, index: usize, reply: &Reply, descriptors: Vec<OwnedFd>) -> io::Result<()> {
         send_frame(
             self.links[index].stream.as_fd(),
+            None,
             &crate::msgpack::encode(reply)?,
             descriptors,
         )

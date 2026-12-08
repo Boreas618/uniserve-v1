@@ -33,7 +33,7 @@
 
 use std::cell::{Cell, OnceCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
@@ -382,8 +382,32 @@ pub struct Ring {
     retention: Option<Retention>,
 }
 
-/// Every ring of the process, which [`records`] reads.
-static RINGS: Mutex<Vec<Arc<Ring>>> = Mutex::new(Vec::new());
+/// Entry stored in [`RINGS`]: pooled per-thread rings stay alive for reuse across thread
+/// lifetimes, while explicit caller-owned rings (`Ring::new`) are held weakly so dropping the
+/// caller's `Arc<Ring>` reclaims their memory instead of leaking forever.
+enum RingEntry {
+    Thread(Arc<Ring>),
+    Explicit(Weak<Ring>),
+}
+
+impl RingEntry {
+    fn upgrade(&self) -> Option<Arc<Ring>> {
+        match self {
+            Self::Thread(ring) => Some(Arc::clone(ring)),
+            Self::Explicit(ring) => ring.upgrade(),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Thread(_) => true,
+            Self::Explicit(ring) => ring.strong_count() > 0,
+        }
+    }
+}
+
+/// Every live ring of the process, which [`records`] reads.
+static RINGS: Mutex<Vec<RingEntry>> = Mutex::new(Vec::new());
 
 impl Ring {
     /// A ring of `capacity` records (at least one) of the place `label`, registered with the
@@ -407,7 +431,14 @@ impl Ring {
             claimed: AtomicBool::new(true),
             retention,
         });
-        lock(&RINGS).push(Arc::clone(&ring));
+        let entry = if retention.is_some() {
+            RingEntry::Thread(Arc::clone(&ring))
+        } else {
+            RingEntry::Explicit(Arc::downgrade(&ring))
+        };
+        let mut rings = lock(&RINGS);
+        rings.retain(RingEntry::is_live);
+        rings.push(entry);
         ring
     }
 
@@ -503,10 +534,14 @@ impl Claim {
     fn ring(&self, retention: Retention) -> &Arc<Ring> {
         self.rings[retention.index()].get_or_init(|| {
             let label = self.label.get();
-            let free = lock(&RINGS)
-                .iter()
-                .find(|ring| ring.retention == Some(retention) && ring.try_claim())
-                .cloned();
+            let free = lock(&RINGS).iter().find_map(|entry| match entry {
+                RingEntry::Thread(ring)
+                    if ring.retention == Some(retention) && ring.try_claim() =>
+                {
+                    Some(Arc::clone(ring))
+                }
+                _ => None,
+            });
             match free {
                 Some(ring) => {
                     ring.label(label);
@@ -696,7 +731,11 @@ impl Drop for Guard {
 
 /// The records of every ring of the process, each ring's with its place, oldest first.
 pub fn records() -> Vec<(Label, Vec<Record>)> {
-    let rings: Vec<Arc<Ring>> = lock(&RINGS).clone();
+    let rings: Vec<Arc<Ring>> = {
+        let mut entries = lock(&RINGS);
+        entries.retain(RingEntry::is_live);
+        entries.iter().filter_map(RingEntry::upgrade).collect()
+    };
     rings
         .into_iter()
         .map(|ring| (Label::of(ring.label.load(Ordering::Relaxed)), ring.read()))
@@ -1449,6 +1488,19 @@ mod tests {
         let window = spans_in(&records, 50, Some(80));
         assert_eq!(window.len(), 2, "batch 2 plus its one member");
         assert!(window.iter().all(|span| span.batch == Some(2)));
+    }
+
+    #[test]
+    fn explicit_ring_is_reclaimed_when_caller_drops_it() {
+        let ring = Ring::new(16, Label::Scheduler(99));
+        let probe = Arc::downgrade(&ring);
+        assert!(probe.upgrade().is_some());
+        drop(ring);
+        // Dropping the caller's handle releases the ring immediately because `RINGS` holds
+        // explicit rings weakly; subsequent `records()` prunes the dead slot.
+        assert!(probe.upgrade().is_none());
+        let _ = records();
+        assert!(lock(&RINGS).iter().all(RingEntry::is_live));
     }
 
     /// `Pager` serves multi-page reads from a single bounded snapshot without re-collecting and

@@ -42,8 +42,6 @@
 //! calls are written in. What the model computes of an input's pixels (resizing, normalizing,
 //! patching) belongs to its `encode` function, on the device.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::Checkpoint;
@@ -521,11 +519,6 @@ impl Interface for dyn Processing {
     }
 }
 
-/// Monotonic guest-local handle counter for opened processors. Handles are non-zero and unique
-/// across every registered [`Processing`] implementation in the instance so a handle opened by one
-/// architecture can never collide with another.
-static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
-
 /// The [`Processing`] of the processor type `P`, owning its opened processor instances by opaque
 /// handle so handles never expose raw pointers across the guest boundary.
 #[cfg_attr(hlse_slice = "device", allow(dead_code))]
@@ -555,7 +548,7 @@ impl<P: Processor> Typed<P> {
 impl<P: Processor> Processing for Typed<P> {
     fn open(&mut self, checkpoint: &Checkpoint) -> Result<u64> {
         let processor = P::open(checkpoint)?;
-        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let handle = crate::register::next_guest_handle();
         self.processors.push((handle, processor));
         Ok(handle)
     }

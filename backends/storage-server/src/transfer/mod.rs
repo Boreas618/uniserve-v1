@@ -380,6 +380,34 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
     }
 }
 
+/// Total and free physical device memory reported by NVML for each requested GPU UUID.
+///
+/// GPUs NVML cannot query are omitted; returns an empty vector when NVML is unavailable
+/// (for example on a host without a GPU driver).
+pub fn gpu_memory(gpus: &[[u8; 16]]) -> Vec<([u8; 16], u64, u64)> {
+    let nvml = match platform::Nvml::init() {
+        Ok(nvml) => nvml,
+        Err(error) => {
+            tracing::warn!(%error, "NVML cannot read the GPUs' memory: no memory is stated");
+            return Vec::new();
+        }
+    };
+    gpus.iter()
+        .copied()
+        .filter_map(|gpu| match nvml.storage_of(platform::DeviceUuid(gpu)) {
+            Ok(memory) => Some((gpu, memory.total, memory.free)),
+            Err(error) => {
+                tracing::warn!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    %error,
+                    "NVML cannot read the GPU's memory"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
 /// Each GPU as its context is reserved: the context's bytes as `calibration`
 /// states them, and the GPU's total storage as NVML reports it.
 fn reserved(gpus: &Gpus, calibration: &Calibration) -> Result<Vec<GpuContext>, Error> {

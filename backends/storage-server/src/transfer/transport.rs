@@ -12,7 +12,6 @@
 use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{LinkEnd, Registration};
@@ -25,15 +24,6 @@ use crate::Error;
 use super::mooncake;
 use super::network::Network;
 use super::nixl;
-
-/// The key of the next NIXL registration of the process (`nixl::Region::key`):
-/// keys are never reused while the process, and with it its agent, lives.
-static NIXL_KEYS: AtomicU64 = AtomicU64::new(1);
-
-/// A key for a new NIXL registration.
-pub(super) fn nixl_key() -> u64 {
-    NIXL_KEYS.fetch_add(1, Ordering::Relaxed)
-}
 
 /// Which way a move between this host and another host goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -203,7 +193,7 @@ impl Transport for nixl::Agent {
             segment: nixl_segment(kind),
             address,
             len,
-            key: nixl_key(),
+            key: self.next_key(),
         };
         let access = if writable {
             nixl::Access::ReadWrite

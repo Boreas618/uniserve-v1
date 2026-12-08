@@ -90,8 +90,7 @@ pub fn take() {
     else {
         return;
     };
-    // SAFETY: no other thread exists yet to read the environment (the caller's obligation).
-    unsafe { std::env::remove_var(VARIABLE) };
+    crate::os::remove_env_if_single_threaded(VARIABLE);
     let Ok(owned) = crate::take_inherited_fd(descriptor) else {
         return;
     };

@@ -276,12 +276,13 @@ impl Previous {
         sysroot: Option<Named>,
         build: Option<String>,
         versions: service::Versions,
+        window: &supervision::VersionWindow,
     ) -> Self {
         Self {
             image,
             sysroot,
             build,
-            within: supervision::Within::window(versions),
+            within: window.narrow(versions),
         }
     }
 
@@ -1201,6 +1202,7 @@ pub(crate) fn exec_member(
         &mut fds,
         storage,
         None,
+        supervision::VersionWindow::new(),
     );
     match restored {
         Ok(state) => failed(state, command, error),
@@ -1439,10 +1441,11 @@ fn restore_member(
         join,
         address,
     };
+    let window = supervision::VersionWindow::new();
     let previous = previous
         .map(|slot| {
             fds.take(slot)
-                .map(|image| Previous::new(image, sysroot, previous_build, versions))
+                .map(|image| Previous::new(image, sysroot, previous_build, versions, &window))
         })
         .transpose()
         .or_refuse(predecessor);
@@ -1461,6 +1464,7 @@ fn restore_member(
         &mut fds,
         storage.map(|(storage, _)| storage),
         supervisor_previous,
+        window,
     )
     .or_refuse(predecessor);
     let Ok(instance) = service::Instance::restore(instance, &mut fds, &());
@@ -1663,12 +1667,14 @@ async fn restore(
         previous_build.or_else(|| inferred_previous_build(&replicas, &current_build));
     // The image whose daemon passed the deployment on is held while a change it was passed on
     // for may still roll back to it; one passed on to serve is not.
+    let window = supervision::VersionWindow::new();
     let previous = previous
         .map(|slot| fds.take(slot))
         .transpose()
         .or_refuse(predecessor)
         .and_then(|image| {
-            (next != Next::Serve).then(|| Previous::new(image, sysroot, previous_build, versions))
+            (next != Next::Serve)
+                .then(|| Previous::new(image, sysroot, previous_build, versions, &window))
         });
     let supervisor_previous = previous
         .as_ref()
@@ -1712,7 +1718,8 @@ async fn restore(
         crate::config::leader_host(&config),
         deployment.clone(),
     )
-    .or_refuse(predecessor);
+    .or_refuse(predecessor)
+    .with_window(window.clone());
 
     let mut replicas = restore_controls(replicas, &mut fds).or_refuse(predecessor);
     let leader_host = crate::config::leader_host(&config);
@@ -1785,6 +1792,7 @@ async fn restore(
             fds: service_fds,
             storage,
             previous: supervisor_previous,
+            window,
         },
         config.admin_config.node_lease,
         network,

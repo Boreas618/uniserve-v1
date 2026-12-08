@@ -169,6 +169,8 @@ pub(crate) struct Shared {
     api: &'static Api,
     name: String,
     state: Mutex<State>,
+    /// Monotonic registration key counter scoped to this agent instance.
+    next_key: std::sync::atomic::AtomicU64,
 }
 
 /// The handles every call takes the lock of.
@@ -312,8 +314,16 @@ impl Agent {
                     peers: HashSet::new(),
                     cached_metadata: None,
                 }),
+                next_key: std::sync::atomic::AtomicU64::new(1),
             }),
         })
+    }
+
+    /// Allocates the next unique registration key for this agent instance.
+    pub(crate) fn next_key(&self) -> u64 {
+        self.shared
+            .next_key
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Creates `agent`'s UCX backend with the plugin's default parameters

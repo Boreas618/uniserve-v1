@@ -10,6 +10,8 @@ pub(crate) mod launch;
 mod operations;
 mod protocol;
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::Context as _;
 use proto::process::{self, downstream, hello, reply, request, upstream};
 use service::Connection;
@@ -27,6 +29,8 @@ pub struct ProcessSocket {
     endpoint: service::Endpoint,
     /// The deployment whose head the connections speak for.
     deployment: String,
+    /// Instance-scoped engine-interface version window spoken by this daemon.
+    window: VersionWindow,
 }
 
 impl ProcessSocket {
@@ -35,7 +39,15 @@ impl ProcessSocket {
         Self {
             endpoint,
             deployment,
+            window: VersionWindow::new(),
         }
+    }
+
+    /// Binds this socket handle to the owning daemon's instance-scoped [`VersionWindow`].
+    #[must_use]
+    pub(crate) fn with_window(mut self, window: VersionWindow) -> Self {
+        self.window = window;
+        self
     }
 
     /// Connects to the daemon's process socket as a client of it, and returns the connection and
@@ -45,7 +57,7 @@ impl ProcessSocket {
     fn connect(&self) -> anyhow::Result<(Connection, Vec<process::Node>)> {
         let mut control = Connection::connect(&self.endpoint)
             .with_context(|| format!("connecting to the daemon at {}", self.endpoint))?;
-        let window = engine_window();
+        let window = self.window.current();
         control.deliver(&process::Hello {
             oldest: window.oldest(),
             newest: window.newest(),
@@ -124,42 +136,93 @@ fn await_reply(control: &mut Connection, id: u64) -> anyhow::Result<process::Rep
     }
 }
 
-/// The window of the previous image while this daemon may execute it again ([`Within`]).
-static PREVIOUS_WINDOW: std::sync::Mutex<Option<::service::Versions>> = std::sync::Mutex::new(None);
-
-/// The window of the engine interface this daemon speaks on every connection it greets or is
-/// greeted on: its image's (`proto::ENGINE_INTERFACE`), narrowed to the window of the image it
-/// may hand its connections back to while it holds one ([`Within`]).
-///
-/// A daemon executed for a change holds the image that executed it until the change converged,
-/// and executes it again with every connection should the change not converge. That image goes
-/// on only with connections that speak versions it speaks, so a connection greeted in the
-/// meantime agrees on a version both images speak, and the connections agreed earlier speak one
-/// already. Once the change converged the daemon speaks its image's whole window again; what a
-/// connection agreed on stays its version until it closes.
-pub(crate) fn engine_window() -> ::service::Versions {
-    let previous = *::service::lock(&PREVIOUS_WINDOW);
-    previous
-        .and_then(|previous| proto::ENGINE_INTERFACE.intersect(previous))
-        .unwrap_or(proto::ENGINE_INTERFACE)
+/// Active narrowed engine-interface windows owned by a single [`VersionWindow`] instance.
+#[derive(Debug, Default)]
+struct VersionWindowState {
+    next_id: u64,
+    narrowed: Vec<(u64, ::service::Versions)>,
 }
 
-/// This daemon speaking the engine interface within the window of an image it may hand its
-/// connections back to ([`engine_window`]), from [`Within::window`] until it is dropped.
-#[derive(Debug)]
-pub(crate) struct Within(());
+/// Instance-scoped engine-interface version window shared across one daemon's listeners, dialers,
+/// and active rollback-capable `exec` guards ([`Within`]).
+///
+/// Storing the active rollback window per daemon instance instead of a process-global static
+/// keeps multiple daemons in one process isolated and ensures dropping one [`Within`] guard
+/// removes only its own narrowing constraint.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VersionWindow(Arc<Mutex<VersionWindowState>>);
 
-impl Within {
-    /// Narrows what this daemon speaks to the versions `previous` holds too. A handoff is taken
-    /// only when the two windows share a version, so the narrowed window holds one.
-    pub(crate) fn window(previous: ::service::Versions) -> Self {
-        *::service::lock(&PREVIOUS_WINDOW) = Some(previous);
-        Self(())
+impl VersionWindow {
+    /// Creates an unconstrained version window speaking this build's full `ENGINE_INTERFACE`.
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
+
+    /// The engine-interface window this daemon currently speaks: `proto::ENGINE_INTERFACE`
+    /// intersected with every active rollback target window held by this instance.
+    pub(crate) fn current(&self) -> ::service::Versions {
+        let state = ::service::lock(&self.0);
+        state
+            .narrowed
+            .iter()
+            .fold(proto::ENGINE_INTERFACE, |window, &(_, previous)| {
+                window.intersect(previous).unwrap_or(window)
+            })
+    }
+
+    /// Narrows what this daemon speaks to versions also spoken by `previous` until the returned
+    /// [`Within`] guard drops.
+    pub(crate) fn narrow(&self, previous: ::service::Versions) -> Within {
+        let mut state = ::service::lock(&self.0);
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.narrowed.push((id, previous));
+        Within {
+            window: self.clone(),
+            id,
+        }
+    }
+}
+
+/// RAII guard narrowing a [`VersionWindow`] to the versions of a previous image this daemon may
+/// still roll back to, releasing only its own entry on [`Drop`].
+#[derive(Debug)]
+pub(crate) struct Within {
+    window: VersionWindow,
+    id: u64,
 }
 
 impl Drop for Within {
     fn drop(&mut self) {
-        *::service::lock(&PREVIOUS_WINDOW) = None;
+        let mut state = ::service::lock(&self.window.0);
+        state.narrowed.retain(|&(id, _)| id != self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_windows_are_isolated_per_instance_and_stack_cleanly() {
+        let a = VersionWindow::new();
+        let b = VersionWindow::new();
+        assert_eq!(a.current(), proto::ENGINE_INTERFACE);
+        assert_eq!(b.current(), proto::ENGINE_INTERFACE);
+
+        let low = proto::ENGINE_INTERFACE.oldest();
+        let high = proto::ENGINE_INTERFACE.newest();
+        let narrowed = ::service::Versions::new(low, low + 2);
+        let guard_a = a.narrow(narrowed);
+        assert_eq!(a.current(), narrowed);
+        assert_eq!(b.current(), proto::ENGINE_INTERFACE);
+
+        let tighter = ::service::Versions::new(low, low + 1);
+        let guard_a2 = a.narrow(tighter);
+        assert_eq!(a.current(), tighter);
+        drop(guard_a2);
+        assert_eq!(a.current(), narrowed);
+        drop(guard_a);
+        assert_eq!(a.current(), ::service::Versions::new(low, high));
     }
 }

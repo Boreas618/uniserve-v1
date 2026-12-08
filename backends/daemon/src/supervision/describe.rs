@@ -27,9 +27,6 @@ use super::supervisor::Asker;
 /// overruns fails here, with its own reason, and its process ends with it.
 pub(crate) const BOUND: Duration = Duration::from_secs(600);
 
-/// How often a description's thread looks whether its process ended once its output ended.
-const POLL: Duration = Duration::from_millis(1);
-
 /// The descriptions running on this node and the replies of those that ended.
 #[derive(Default)]
 pub(crate) struct Descriptions {
@@ -167,20 +164,38 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
     };
     let waited = output_end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     let status = match waited {
-        // The output ended, or no output was taken: the process ends now, or within its bound.
-        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
-                Ok(None) => {
-                    // Killing a process that ended meanwhile fails harmlessly; the wait reaps it.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(overran());
+        // The output ended, or no output was taken: wait for process exit via pidfd until
+        // `deadline` rather than polling with `thread::sleep`.
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let pidfd = service::pidfd_open(child.id()).ok();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            // Killing a process that ended meanwhile fails harmlessly; the wait reaps it.
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Err(overran());
+                        }
+                        if let Some(fd) = pidfd.as_ref() {
+                            let timeout = rustix::time::Timespec {
+                                tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+                                tv_nsec: i64::from(remaining.subsec_nanos()),
+                            };
+                            let mut fds =
+                                [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+                            let _ = rustix::event::poll(&mut fds, Some(&timeout));
+                        } else {
+                            // Fallback only if `pidfd_open` failed (e.g. process already racing exit).
+                            std::thread::yield_now();
+                        }
+                    }
+                    Err(error) => break Err(format!("awaiting the description: {error}")),
                 }
-                Err(error) => break Err(format!("awaiting the description: {error}")),
             }
-        },
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             let _ = child.kill();
             let _ = child.wait();

@@ -381,6 +381,7 @@ pub(crate) fn restore(
         mut fds,
         storage,
         previous,
+        window,
     } = adopted;
     match snapshot {
         ServiceSnapshot::Leader {
@@ -449,6 +450,7 @@ pub(crate) fn restore(
                 &adopted_launches,
                 storage,
                 previous,
+                window,
             )?;
             let deployment = local.claims.deployment().to_owned();
             if let Some(joins) = &mut joins {
@@ -567,8 +569,15 @@ pub(crate) fn restore(
             local,
         } => {
             let leader = Connection::restore(leader, &mut fds, &())?;
-            let local =
-                Local::restore_from(host, *local, &mut fds, &adopted_launches, storage, previous)?;
+            let local = Local::restore_from(
+                host,
+                *local,
+                &mut fds,
+                &adopted_launches,
+                storage,
+                previous,
+                window,
+            )?;
             tracing::info!("the service goes on from the previous daemon");
             serve_member(local, leader, version, lease, stop)
         }
