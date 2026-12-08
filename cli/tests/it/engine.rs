@@ -347,7 +347,7 @@ fn holds_session(
     generation: u64,
     claim: storage::Claim,
 ) -> bool {
-    let mut head = engine::storage::client::StorageClient::connect_head(
+    let head = engine::storage::client::StorageClient::connect_head(
         &storage.socket,
         DEPLOYMENT,
         epoch,
