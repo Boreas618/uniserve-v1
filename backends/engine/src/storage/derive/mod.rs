@@ -1281,9 +1281,7 @@ impl Drop for UnpublishedStorages {
         if !remaining.is_empty() {
             let client = Arc::clone(&self.client);
             crate::reaper::run(move || {
-                let _ = client.call("freeing unpublished weight storages", |client| {
-                    client.put(remaining.clone(), Vec::new())
-                });
+                let _ = client.put("freeing unpublished weight storages", remaining, Vec::new());
             });
         }
     }
