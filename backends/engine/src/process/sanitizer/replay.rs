@@ -1143,18 +1143,34 @@ pub(crate) fn candidate_buckets(
 /// [`shrink_prefix_caps`] before halving `k` down to smaller row counts. Every emitted candidate
 /// matches a pre-profiled bucket from [`candidate_buckets`]. Returns `None` when no real row fits;
 /// never fabricates synthetic tokens.
+/// Budget and narrowing policy for [`select_fitting_batch`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BatchLimits {
+    pub(crate) max_replay_tokens: usize,
+    pub(crate) max_rows_cap: Option<usize>,
+    pub(crate) avail_bytes: u64,
+    /// When `true` (cross-epoch succession comparing against a predecessor's published
+    /// `GoldenRef`), any verbatim row prefix strictly beats prefix trimming so
+    /// `is_verbatim_row_prefix` holds and `NumericGate` comparison is preserved.
+    pub(crate) prefer_verbatim: bool,
+}
+
 pub(crate) fn select_fitting_batch<F>(
     batches: &[ReplayBatch],
     layout: &CacheLayout,
     shape: &ReplayShape,
-    max_replay_tokens: usize,
-    max_rows_cap: Option<usize>,
-    avail_bytes: u64,
+    limits: BatchLimits,
     non_arena_bytes_for_plan: F,
 ) -> Option<ReplayBatch>
 where
     F: Fn(u32, &[Bucket]) -> u64,
 {
+    let BatchLimits {
+        max_replay_tokens,
+        max_rows_cap,
+        avail_bytes,
+        prefer_verbatim,
+    } = limits;
     let page = layout.positions.max(1);
     let max_captured = shape.max_captured_row_len() as usize;
     let max_decode_rows = shape.decode_rows.max(1) as usize;
@@ -1185,8 +1201,34 @@ where
         (arena_bytes <= arena_budget).then(|| non_arena.saturating_add(arena_bytes))
     };
 
-    // Track `(batch, trimmed, total_bytes)`: prefer more rows `k`, then verbatim over trimmed
-    // (preserving cross-epoch `batch_digest`), then smaller exact GPU footprint and token count.
+    // Track `(batch, trimmed, total_bytes)`:
+    // - When `prefer_verbatim` is `false` (initial calibration with no predecessor), prefer more
+    //   rows `k`, then verbatim over trimmed, then smaller exact GPU footprint and token count.
+    // - When `prefer_verbatim` is `true` (cross-epoch succession comparing against a predecessor's
+    //   published `GoldenRef`), any verbatim row prefix (`trimmed == false`, matching
+    //   `is_verbatim_row_prefix`) strictly beats prefix trimming, which would change token streams
+    //   and force `Uncompared("rebuilding GoldenRef")`.
+    let update_best = |slot: &mut Option<(ReplayBatch, bool, u64)>,
+                       candidate: ReplayBatch,
+                       trimmed: bool,
+                       total_bytes: u64| {
+        let better = match slot {
+            None => true,
+            Some((best, best_trimmed, best_bytes)) => {
+                if prefer_verbatim && trimmed != *best_trimmed {
+                    !trimmed
+                } else {
+                    candidate.rows.len() > best.rows.len()
+                        || (candidate.rows.len() == best.rows.len()
+                            && (trimmed, total_bytes, candidate.total_tokens())
+                                < (*best_trimmed, *best_bytes, best.total_tokens()))
+                }
+            }
+        };
+        if better {
+            *slot = Some((candidate, trimmed, total_bytes));
+        }
+    };
     let mut best_multi: Option<(ReplayBatch, bool, u64)> = None;
     let mut fallback_single: Option<(ReplayBatch, bool, u64)> = None;
 
@@ -1213,10 +1255,9 @@ where
         let upper = valid_rows.len().min(max_decode_rows);
         // Filter the pre-profiled `shrink_row_counts(upper)` schedule by `max_rows_cap` so every
         // narrowed candidate is guaranteed to have pre-profiled buckets from `candidate_buckets`.
-        // At each `k`, try verbatim rows first so cross-epoch `batch_digest` matches whenever it
-        // fits; only when verbatim exceeds `avail_bytes` or `max_replay_tokens`, try shorter
-        // contiguous real prefix windows (`shrink_prefix_caps`) to preserve `k` before halving
-        // rows down (avoiding `B = 4 -> B = 2` degradation on tighter layouts like `TP2`).
+        // At each `k`, try verbatim rows first so cross-epoch `batch_digest` / `is_verbatim_row_prefix`
+        // matches whenever it fits; when `prefer_verbatim` is `true`, keep descending `k` if only a
+        // trimmed candidate fit at the current `k` so a smaller verbatim row prefix can still win.
         for k in shrink_row_counts(upper)
             .into_iter()
             .filter(|&k| max_rows_cap.is_none_or(|cap| k <= cap))
@@ -1251,33 +1292,24 @@ where
             }
             if let Some((candidate, trimmed, total_bytes)) = chosen_for_k {
                 if k >= 2 {
-                    let better = match &best_multi {
-                        None => true,
-                        Some((best, best_trimmed, best_bytes)) => {
-                            k > best.rows.len()
-                                || (k == best.rows.len()
-                                    && (trimmed, total_bytes, candidate.total_tokens())
-                                        < (*best_trimmed, *best_bytes, best.total_tokens()))
-                        }
-                    };
-                    if better {
-                        best_multi = Some((candidate, trimmed, total_bytes));
-                    }
+                    update_best(&mut best_multi, candidate, trimmed, total_bytes);
                 } else {
-                    let better = match &fallback_single {
-                        None => true,
-                        Some((best, best_trimmed, best_bytes)) => {
-                            (trimmed, total_bytes, candidate.total_tokens())
-                                < (*best_trimmed, *best_bytes, best.total_tokens())
-                        }
-                    };
-                    if better {
-                        fallback_single = Some((candidate, trimmed, total_bytes));
-                    }
+                    update_best(&mut fallback_single, candidate, trimmed, total_bytes);
                 }
-                break;
+                if !prefer_verbatim || !trimmed {
+                    break;
+                }
             }
         }
+    }
+
+    if prefer_verbatim
+        && matches!(
+            (&best_multi, &fallback_single),
+            (Some((_, true, _)), Some((_, false, _)))
+        )
+    {
+        return fallback_single.map(|(batch, _, _)| batch);
     }
 
     best_multi.or(fallback_single).map(|(batch, _, _)| batch)

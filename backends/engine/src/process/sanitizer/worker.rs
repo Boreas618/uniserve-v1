@@ -68,8 +68,8 @@ use super::poison::{
 use super::progress::{IntraStepPace, Progress, RankBarrier, Watch};
 use super::published::{Identity, Publisher};
 use super::replay::{
-    CalibratedPlan, ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs,
-    batch_digest, candidate_buckets, is_verbatim_row_prefix, select_fitting_batch,
+    BatchLimits, CalibratedPlan, ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs,
+    SuiteOutputs, batch_digest, candidate_buckets, is_verbatim_row_prefix, select_fitting_batch,
 };
 use super::{
     Role, SanitizerFrame, SanitizerRequest, SanitizerSpec, Succession, VerifyOutcome, read_frame,
@@ -1739,6 +1739,10 @@ impl Session {
         let publisher = Publisher::new(spec.storage.clone(), first_rank);
         let inter_step_pause = Duration::from_millis(spec.inter_step_pause_ms);
 
+        // When comparing against a predecessor epoch's published `GoldenRef`, prefer narrowing
+        // verbatim row counts (`0..k`, matching `is_verbatim_row_prefix`) over prefix trimming,
+        // which alters prompt tokens and forces `Uncompared("rebuilding GoldenRef")`.
+        let prefer_verbatim = crate::process::topology::ranks::beside(&spec.launch).is_some();
         let mut measured_open_overheads: Vec<u64> = vec![0; loaded.len()];
         let mut max_rows_cap: Option<usize> = None;
         let mut max_tokens_cap: Option<usize> = None;
@@ -1766,9 +1770,12 @@ impl Session {
                 &spec.batches,
                 &layout,
                 &shape,
-                effective_replay_tokens,
-                max_rows_cap,
-                agreed_avail,
+                BatchLimits {
+                    max_replay_tokens: effective_replay_tokens,
+                    max_rows_cap,
+                    avail_bytes: agreed_avail,
+                    prefer_verbatim,
+                },
                 non_arena_for_plan,
             )
             .ok_or_else(|| {
@@ -2040,9 +2047,12 @@ impl Session {
                             &spec.batches,
                             &layout,
                             &shape,
-                            spec.replay_tokens.min(prev_tokens - 1),
-                            Some(prev_rows),
-                            next_agreed_avail,
+                            BatchLimits {
+                                max_replay_tokens: spec.replay_tokens.min(prev_tokens - 1),
+                                max_rows_cap: Some(prev_rows),
+                                avail_bytes: next_agreed_avail,
+                                prefer_verbatim: false,
+                            },
                             |selected_slots, selected_buckets| {
                                 sanitizer_non_arena_bytes(&loaded, selected_slots, selected_buckets)
                             },
@@ -2067,13 +2077,19 @@ impl Session {
                         max_tokens_cap = Some(prev_tokens);
                         continue;
                     }
+                    let next_cap = prev_rows.saturating_sub(1);
+                    if prefer_verbatim && next_cap >= 1 {
+                        prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
+                        max_rows_cap = Some(next_cap);
+                        max_tokens_cap = None;
+                        continue;
+                    }
                     if shorter_prefix_fits {
                         prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
                         max_rows_cap = Some(prev_rows);
                         max_tokens_cap = Some(prev_tokens - 1);
                         continue;
                     }
-                    let next_cap = prev_rows.saturating_sub(1);
                     if next_cap >= 1 {
                         prev_attempt = Some((prev_rows, prev_tokens, prev_arena));
                         max_rows_cap = Some(next_cap);
