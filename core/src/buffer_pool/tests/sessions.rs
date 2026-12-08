@@ -5871,3 +5871,378 @@ fn dual_arena_large_unpublished_compaction_and_retry_is_linear_and_lossless() {
     );
     assert!(pool.check().is_ok());
 }
+
+/// Minimal-copy dual-arena partition (`Request::Owners` vs `Request::Take`):
+/// When Epoch 2 opens the same layout beside Epoch 1 (`kv_ro` shared, `kv_rw_2 != kv_rw_1`),
+/// `Request::Owners` must evaluate readability per block rather than skipping the whole group:
+/// - committed blocks published in shared `kv_ro` are skipped (zero-copy `Request::Take`),
+/// - committed blocks still in Epoch 1's epoch-private `kv_rw_1` (both unpublished `Held::Shared`
+///   and committed duplicate `Held::Private`) are listed as minimal contiguous runs and cleanly
+///   copied by `Request::Import` while Epoch 1 is still running,
+/// - uncommitted private tail blocks are never listed.
+#[test]
+fn dual_arena_same_layout_owners_partitions_published_ro_from_private_rw() {
+    const EPOCH1: u32 = 1;
+    const EPOCH2: u32 = 2;
+
+    let make_layout = |epoch: u64, limit: u32| {
+        let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+        layout.epoch = epoch;
+        layout.regions[1].name = format!("rows-a-{epoch}");
+        layout.regions[1].space = format!("rows-a-{epoch}");
+        layout.regions[1].units = 2;
+        layout.regions[1].limit = 3;
+        layout.regions[0].name = format!("kv-rw-{epoch}");
+        layout.regions[0].space = format!("dev-rw-{epoch}");
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = limit;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = limit;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let (layout1, ro_idx) = make_layout(1, 32);
+    let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
+    let rw1 = opened1[0].0;
+    let ro = opened1[usize::from(ro_idx)].0;
+    pool.grant_segments_for(
+        ro,
+        0,
+        &[(
+            Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            2,
+        )],
+        Some(1),
+    )
+    .expect("grant 2 ro pages");
+
+    let q1 = (EPOCH1, 0);
+    let q2 = (EPOCH2, 0);
+    let mut next_id = 1u64;
+    let mut rid = || {
+        let id = RequestId(next_id);
+        next_id += 1;
+        id
+    };
+
+    // Resize Epoch 1's `kv_rw_1` (16 pages) and shared `kv_ro` (2 pages).
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Resize {
+            arena: u32::from(rw1),
+            bytes: 16 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, r, Completion::Resized { bytes: 16 * PAGE }))
+    );
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Resize {
+            arena: u32::from(ro),
+            bytes: 2 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, r, Completion::Resized { bytes: 2 * PAGE }))
+    );
+
+    // Owner 1 allocates 5 contiguous positions in `kv_rw_1`:
+    //   pos 0: key(10) -> committed & published to `kv_ro@0` (Held::Shared in kv_ro)
+    //   pos 1: key(11) -> committed & unpublished in `kv_rw_1` (Held::Shared, LEDGER_MUTABLE)
+    //   pos 2: key(12) -> committed & published to `kv_ro@1` (Held::Shared in kv_ro)
+    //   pos 3: key(10) -> committed duplicate in `kv_rw_1` (Held::Private, block_committed == true)
+    //   pos 4: uncommitted private decode tail in `kv_rw_1` (Held::Private, !block_committed)
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 5)])],
+        },
+    );
+    let alloc1 = next_allocate(&mut pool).expect("epoch 1 grow allocate");
+    assert_eq!(alloc1.arena(), Some(u32::from(rw1)));
+    crate::machine::Machine::take(
+        &mut pool,
+        alloc1.answer(vec![
+            Some(0),
+            Some(PAGE),
+            Some(2 * PAGE),
+            Some(3 * PAGE),
+            Some(4 * PAGE),
+        ]),
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, _, Completion::Place { .. }))
+    ));
+
+    // Commit pos 0 (`key(10)`) and publish it to `kv_ro@0`.
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: key(10),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Committed)));
+    let pub0 = next_allocate(&mut pool).expect("publish pos 0 to kv_ro");
+    assert_eq!(pub0.arena(), Some(u32::from(ro)));
+    crate::machine::Machine::take(&mut pool, pub0.answer(vec![Some(0)]));
+    let Some(Output::Move(mv0)) = pool.next_asked() else {
+        panic!("expected publish Move for pos 0");
+    };
+    crate::machine::Machine::take(&mut pool, mv0.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Commit pos 1 (`key(11)`), refusing its publish allocation so it stays committed in `kv_rw_1`.
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 1,
+            key: key(11),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Committed)));
+    let pub1 = next_allocate(&mut pool).expect("publish pos 1 attempt");
+    assert_eq!(pub1.arena(), Some(u32::from(ro)));
+    crate::machine::Machine::take(&mut pool, pub1.answer(vec![None]));
+    while pool.next_asked().is_some() {}
+
+    // Commit pos 2 (`key(12)`) and publish it to `kv_ro@1`, creating a non-contiguous gap.
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 2,
+            key: key(12),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Committed)));
+    let pub2 = next_allocate(&mut pool).expect("publish pos 2 to kv_ro");
+    assert_eq!(pub2.arena(), Some(u32::from(ro)));
+    crate::machine::Machine::take(&mut pool, pub2.answer(vec![Some(PAGE)]));
+    let Some(Output::Move(mv2)) = pool.next_asked() else {
+        panic!("expected publish Move for pos 2");
+    };
+    crate::machine::Machine::take(&mut pool, mv2.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Commit pos 3 with already-cached `key(10)` -> `Duplicate`: private committed block in `kv_rw_1`.
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 3,
+            key: key(10),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Duplicate)));
+    while pool.next_asked().is_some() {}
+
+    // Epoch 2 opens same layout (`kv_rw_2 != kv_rw_1`, shared `kv_ro`) and takes `Lease(ro)`.
+    let (layout2, _) = make_layout(2, 32);
+    let opened2 = pool.admit(EPOCH2, &layout2).expect("epoch 2 admits");
+    let rw2 = opened2[0].0;
+    assert_ne!(rw2, rw1);
+    assert_eq!(opened2[usize::from(ro_idx)].0, ro);
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Lease {
+            arena: u32::from(ro),
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q2, r, Completion::Done)));
+    while pool.next_asked().is_some() {}
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Resize {
+            arena: u32::from(rw2),
+            bytes: 8 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, r, Completion::Resized { bytes: 8 * PAGE }))
+    );
+
+    // 1. Minimal-copy `Request::Owners`: skips published `kv_ro` positions 0 & 2 and uncommitted
+    //    tail position 4; lists ONLY the two committed `kv_rw_1` positions (1 and 3) as disjoint runs.
+    let r = rid();
+    pool.take(q2, r, Request::Owners);
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q2,
+            r,
+            Completion::Owners {
+                runs: vec![(EPOCH1, OwnerId(1), 0, 1, 1), (EPOCH1, OwnerId(1), 0, 3, 1)],
+            }
+        ))
+    );
+
+    // 2. Epoch 2 precopies both listed `kv_rw_1` runs from the still-running Epoch 1 owner.
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Attach {
+            owner: OwnerId(10),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    for (idx, pos) in [1u32, 3u32].into_iter().enumerate() {
+        let imp = rid();
+        pool.take(
+            q2,
+            imp,
+            Request::Import {
+                owner: OwnerId(10),
+                tables: vec![(0, pos, 1)],
+                lender: crate::storage::Lender {
+                    endpoint: None,
+                    session: EPOCH1,
+                    owner: OwnerId(1),
+                },
+                push: false,
+                transport: crate::storage::TransportCode(0),
+                trace: 0,
+            },
+        );
+        let alloc_imp = next_allocate(&mut pool).expect("import allocate in rw2");
+        assert_eq!(alloc_imp.arena(), Some(u32::from(rw2)));
+        crate::machine::Machine::take(&mut pool, alloc_imp.answer(vec![Some((idx as u64) * PAGE)]));
+        assert_eq!(pool.next_started(), Some((q2, imp)));
+        pool.ended((q2, imp), true);
+        assert!(matches!(
+            pool.next_completion(),
+            Some((q2_out, id_out, Completion::Imported { pages }))
+                if q2_out == q2 && id_out == imp && pages.len() == 1
+        ));
+    }
+
+    // 3. Handover complement check: once Epoch 1 lends owner 1, `Request::Take` adopts the exact
+    //    two `kv_ro` positions skipped by `Owners` (0 and 2) zero-copy into the SAME owner 10
+    //    without colliding with precopied positions 1 and 3!
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Lend {
+            owner: OwnerId(1),
+            lease: 500,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Done)));
+
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Take {
+            owner: OwnerId(10),
+            session: EPOCH1,
+            lent: OwnerId(1),
+            class: 0,
+            at: 0,
+            count: 5,
+        },
+    );
+    match pool.next_completion() {
+        Some((_, r_out, Completion::Taken { blocks })) if r_out == r => {
+            assert_eq!(
+                blocks.len(),
+                1,
+                "Take at 0 must adopt pos 0 in kv_ro and stop at pos 1"
+            );
+            assert_eq!(blocks[0][0].arena, u32::from(ro));
+        }
+        other => panic!("unexpected Take(0) completion: {other:?}"),
+    }
+
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Take {
+            owner: OwnerId(10),
+            session: EPOCH1,
+            lent: OwnerId(1),
+            class: 0,
+            at: 2,
+            count: 3,
+        },
+    );
+    match pool.next_completion() {
+        Some((_, r_out, Completion::Taken { blocks })) if r_out == r => {
+            assert_eq!(
+                blocks.len(),
+                1,
+                "Take at 2 must adopt pos 2 in kv_ro and stop at pos 3"
+            );
+            assert_eq!(blocks[0][0].arena, u32::from(ro));
+        }
+        other => panic!("unexpected Take(2) completion: {other:?}"),
+    }
+
+    assert!(pool.check().is_ok());
+}

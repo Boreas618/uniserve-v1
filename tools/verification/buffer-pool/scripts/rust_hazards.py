@@ -559,6 +559,23 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
             ),
         ),
+        shared_hazards.HazardSpec(
+            name="DualMutableSkippedByOwners",
+            expected_prop="MinimalCopyDualArenaPartition",
+            mutations=(
+                shared_hazards.Mutation(
+                    rel_path="core/src/buffer_pool/lends.rs",
+                    old="                        let needs_copy = committed\n"
+                    "                            && !self.block_readable_in_place(\n"
+                    "                                client,\n"
+                    "                                in_place.as_slice(),\n"
+                    "                                c as u8,\n"
+                    "                                held,\n"
+                    "                            );",
+                    new="                        let needs_copy = committed && in_place.is_empty();",
+                ),
+            ),
+        ),
     ),
 )
 

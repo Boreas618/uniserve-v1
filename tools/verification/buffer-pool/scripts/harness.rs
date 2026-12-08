@@ -2937,4 +2937,278 @@ fn main() {
         }
         assert!(rig.pool.check().is_ok());
     }
+
+    // =========================================================================
+    // 19. `MinimalCopyDualArenaPartition` (DualMutableSkippedByOwners):
+    //     In same-layout dual-arena mode (`[kv_rw, kv_ro]`), `Request::Owners`
+    //     must skip blocks published in shared `kv_ro` (adopted zero-copy by
+    //     `Request::Take`) while listing committed blocks still in Epoch 1's
+    //     epoch-private `kv_rw_1` (both unpublished shared and duplicate
+    //     private), never skipping the whole group solely because `kv_ro` matches.
+    // =========================================================================
+    {
+        let mut pool = BufferPool::new((1_000_000, 1_000_000));
+        let make_dual_open = |epoch: u64| Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch,
+            trial: false,
+            regions: vec![
+                OpenRegion {
+                    name: format!("mc-kv-rw-{epoch}"),
+                    tier: Medium::Device,
+                    space: format!("mc-dev-rw-{epoch}"),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                OpenRegion {
+                    name: "mc-kv-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "mc-dev-ro".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 0,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                rows("mc-slots".to_owned(), "mc-slot-space".to_owned(), 2),
+            ],
+            classes: vec![kv_class(None)],
+            trajectory: 0,
+            groups: vec![hlse_core::storage::Group {
+                id: GroupId(0),
+                memory: "m0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+
+        let nums1 = pool.admit(1, &make_dual_open(1)).expect("admit epoch 1");
+        let rw1 = nums1[0].0;
+        let ro = nums1[1].0;
+        pool.grant_segments_for(
+            ro,
+            0,
+            &[(
+                Segment {
+                    epoch: 1,
+                    ordinal: 0,
+                },
+                1,
+            )],
+            Some(1),
+        )
+        .expect("grant 1 ro page");
+
+        let q1 = (1u32, 0u16);
+        let q2 = (2u32, 0u16);
+        let next_alloc = |pool: &mut BufferPool| -> Option<hlse_core::buffer_pool::Allocate> {
+            while let Some(out) = pool.next_asked() {
+                if let Output::Allocate(a) = out {
+                    return Some(a);
+                }
+            }
+            None
+        };
+
+        pool.take(
+            q1,
+            RequestId(1),
+            Request::Resize {
+                arena: u32::from(rw1),
+                bytes: 4 * PAGE,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, RequestId(1), Completion::Resized { bytes: 4 * PAGE }))
+        );
+        pool.take(
+            q1,
+            RequestId(2),
+            Request::Resize {
+                arena: u32::from(ro),
+                bytes: PAGE,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, RequestId(2), Completion::Resized { bytes: PAGE }))
+        );
+
+        // Epoch 1 running owner 1 holds 4 positions:
+        //   0: published in kv_ro (zero-copy Take)
+        //   1: committed unpublished in kv_rw_1 (Held::Shared, LEDGER_MUTABLE)
+        //   2: committed duplicate in kv_rw_1 (Held::Private, block_committed == true)
+        //   3: uncommitted private tail in kv_rw_1
+        pool.take(
+            q1,
+            RequestId(3),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q1,
+            RequestId(4),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 4)])],
+            },
+        );
+        let a1 = next_alloc(&mut pool).expect("rw1 grow alloc");
+        Machine::take(
+            &mut pool,
+            a1.answer(vec![Some(0), Some(PAGE), Some(2 * PAGE), Some(3 * PAGE)]),
+        );
+        while pool.next_completion().is_some() {}
+
+        let k0 = Key([0xA0u8; 32]);
+        let k1 = Key([0xA1u8; 32]);
+        pool.take(
+            q1,
+            RequestId(5),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                key: k0,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        let p0 = next_alloc(&mut pool).expect("publish k0 to kv_ro");
+        Machine::take(&mut pool, p0.answer(vec![Some(0)]));
+        while let Some(out) = pool.next_asked() {
+            if let Output::Move(mv) = out {
+                Machine::take(&mut pool, mv.finished(true, Vec::new()));
+            }
+        }
+
+        // Pos 1 stays unpublished in kv_rw_1 (`kv_ro` full -> None).
+        pool.take(
+            q1,
+            RequestId(6),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 1,
+                key: k1,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        if let Some(p1) = next_alloc(&mut pool) {
+            Machine::take(&mut pool, p1.answer(vec![None]));
+        }
+        while pool.next_asked().is_some() {}
+
+        // Pos 2 commits duplicate `k0` -> committed private block in kv_rw_1.
+        pool.take(
+            q1,
+            RequestId(7),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: 2,
+                key: k0,
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, RequestId(7), Completion::Duplicate))
+        );
+        while pool.next_asked().is_some() {}
+
+        // Epoch 2 opens same layout (`kv_rw_2 != kv_rw_1`, shared `kv_ro`).
+        let nums2 = pool.admit(2, &make_dual_open(2)).expect("admit epoch 2");
+        assert_ne!(nums2[0].0, rw1);
+        assert_eq!(nums2[1].0, ro);
+        pool.take(
+            q2,
+            RequestId(20),
+            Request::Lease {
+                arena: u32::from(ro),
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q2, RequestId(20), Completion::Done))
+        );
+        while pool.next_asked().is_some() {}
+
+        pool.take(q2, RequestId(21), Request::Owners);
+        let expected_runs = vec![(1u32, OwnerId(1), 0u8, 1u32, 2u32)];
+        match pool.next_completion() {
+            Some((_, RequestId(21), Completion::Owners { runs })) if runs == expected_runs => {}
+            other => fail(
+                "MinimalCopyDualArenaPartition",
+                &format!(
+                    "DualMutableSkippedByOwners: expected Owners runs {expected_runs:?}, got {other:?}"
+                ),
+            ),
+        }
+
+        // Verify complement: after Lend, `Request::Take` adopts exactly pos 0 (kv_ro) and stops at pos 1.
+        pool.take(
+            q1,
+            RequestId(8),
+            Request::Lend {
+                owner: OwnerId(1),
+                lease: 1_000,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, RequestId(8), Completion::Done))
+        );
+        pool.take(
+            q2,
+            RequestId(22),
+            Request::Attach {
+                owner: OwnerId(10),
+                group: GroupId(0),
+            },
+        );
+        while pool.next_completion().is_some() {}
+        pool.take(
+            q2,
+            RequestId(23),
+            Request::Take {
+                owner: OwnerId(10),
+                session: 1,
+                lent: OwnerId(1),
+                class: 0,
+                at: 0,
+                count: 4,
+            },
+        );
+        match pool.next_completion() {
+            Some((_, RequestId(23), Completion::Taken { blocks }))
+                if blocks.len() == 1 && blocks[0][0].arena == u32::from(ro) => {}
+            other => fail(
+                "MinimalCopyDualArenaPartition",
+                &format!("Take complement mismatch on kv_ro/kv_rw partition: {other:?}"),
+            ),
+        }
+        assert!(pool.check().is_ok());
+    }
 }
