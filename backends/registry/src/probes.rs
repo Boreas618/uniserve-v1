@@ -8,9 +8,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use hlse::base::{RequestField, SpanField};
 use hlse::interface::Interface;
 use hlse::objects::{Metrics, Scheduler};
-use hlse::probe::{Function, Span};
+use hlse::probe::{Function, Probe, Span};
 use hlse_core::Access;
 
 use crate::Result;
@@ -19,11 +20,11 @@ use crate::registry::Registry;
 use crate::stats::{Sample, Series, Sink, Unread};
 
 /// The interface probes are registered under.
-const PROBE: &str = "Probe";
+const PROBE: &str = <dyn Probe as Interface>::NAME;
 
 /// The methods of `Probe` in their declaration order.
-const ENABLED: u32 = 0;
-const ON_CLOSE: u32 = 1;
+const ENABLED: u32 = <dyn Probe>::ENABLED;
+const ON_CLOSE: u32 = <dyn Probe>::ON_CLOSE;
 
 /// The functions of the interface `I`: `Schedule::pick`, `Schedule::preempt`.
 pub fn interface_functions<I: Interface + ?Sized>() -> impl Iterator<Item = Function> {
@@ -203,17 +204,18 @@ pub struct Record {
 }
 
 impl Record {
-    /// The value of the field `field` (`hlse::base::RequestField`'s order).
+    /// The value of the field `field` (`hlse::base::RequestField`'s wire ordinals).
     fn field(&self, field: u32) -> u64 {
-        match field {
-            0 => self.priority as i64 as u64,
-            1 => self.arrived_at,
-            2 => self.emitted_at,
-            3 => u64::from(self.generated),
-            4 => u64::from(self.pending),
-            5 => u64::from(self.prompt),
-            6 => self.admitted_at,
-            _ => 0,
+        match RequestField::from_wire(field) {
+            Some(RequestField::Priority) => self.priority as i64 as u64,
+            Some(RequestField::ArrivedAt) => self.arrived_at,
+            Some(RequestField::EmittedAt) => self.emitted_at,
+            Some(RequestField::Generated) => u64::from(self.generated),
+            Some(RequestField::Pending) => u64::from(self.pending),
+            Some(RequestField::Prompt) => u64::from(self.prompt),
+            Some(RequestField::AdmittedAt) => self.admitted_at,
+            Some(RequestField::Computed | RequestField::InFlight | RequestField::Admitting)
+            | None => 0,
         }
     }
 }
@@ -386,26 +388,26 @@ impl Metrics for Observer {
         };
         let encode = |value: &dyn erased::Message| value.encode();
 
-        match field {
-            0 => encode(&closed.function),
-            1 => closed
+        match SpanField::from_wire(field) {
+            Some(SpanField::Function) => encode(&closed.function),
+            Some(SpanField::Request) => closed
                 .request
                 .map(|id| id.to_le_bytes().to_vec())
                 .unwrap_or_default(),
-            2 => closed
+            Some(SpanField::Tokens) => closed
                 .tokens
                 .iter()
                 .flat_map(|token| token.to_le_bytes())
                 .collect(),
-            3 => closed.record.clone(),
-            4 => match (span, &closed.reference) {
+            Some(SpanField::Record) => closed.record.clone(),
+            Some(SpanField::Reference) => match (span, &closed.reference) {
                 (1, Some(reference)) => encode(&span_of(reference, 2)),
                 _ => Vec::new(),
             },
-            5 => closed.queue.as_ref().map(|q| encode(q)).unwrap_or_default(),
-            6 => closed.batch.as_ref().map(|b| encode(b)).unwrap_or_default(),
-            7 => encode(&closed.candidates),
-            _ => Vec::new(),
+            Some(SpanField::Queue) => closed.queue.as_ref().map(|q| encode(q)).unwrap_or_default(),
+            Some(SpanField::Batch) => closed.batch.as_ref().map(|b| encode(b)).unwrap_or_default(),
+            Some(SpanField::Candidates) => encode(&closed.candidates),
+            None => Vec::new(),
         }
     }
 }

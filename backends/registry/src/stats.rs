@@ -148,8 +148,7 @@ impl HostObject for MetricsBackend {
         input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
         match method {
-            // series(&mut self, name: &str) -> u32
-            0 => {
+            <dyn Metrics>::SERIES => {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 let iface = self.interface();
                 if let Some(candidates) = self.series_handles.get(name) {
@@ -168,7 +167,7 @@ impl HostObject for MetricsBackend {
                 let lent = handles
                     .lend(
                         iface,
-                        ObjectEntry::Payload(Box::new(SeriesName(name.to_owned()))),
+                        ObjectEntry::payload(SeriesName(name.to_owned())),
                         Extent::whole(),
                         Access::Read,
                         Term::Mount,
@@ -183,8 +182,7 @@ impl HostObject for MetricsBackend {
                 }
                 ok_reply(&lent)
             }
-            // metric(&mut self, kind: u32, message: &[u8], value: f64)
-            1 => {
+            <dyn Metrics>::METRIC => {
                 let (kind, message, value): (u32, &[u8], f64) = decode_borrowed(input)?;
                 let kind = match kind {
                     0 => Kind::Counter,
@@ -200,8 +198,11 @@ impl HostObject for MetricsBackend {
                 });
                 ok_reply(&())
             }
-            // quantile / rate / sum / max / count on a lent series handle
-            2..=6 => {
+            <dyn Metrics>::QUANTILE
+            | <dyn Metrics>::RATE
+            | <dyn Metrics>::SUM
+            | <dyn Metrics>::MAX
+            | <dyn Metrics>::COUNT => {
                 let name = handles
                     .check(handle, self.interface(), Access::Read)
                     .ok()
@@ -210,49 +211,59 @@ impl HostObject for MetricsBackend {
                     .ok_or_else(|| hlse::Error::new(format!("handle {handle} names no series")))?;
                 let series = &self.series;
                 match method {
-                    2 => {
+                    <dyn Metrics>::QUANTILE => {
                         let (window_ns, quantile): (u64, f64) = hlse::abi::decode(input)?;
                         ok_reply(&series.quantile(name, Duration::from_nanos(window_ns), quantile))
                     }
-                    3 => {
+                    <dyn Metrics>::RATE => {
                         let (window_ns,): (u64,) = hlse::abi::decode(input)?;
                         ok_reply(&series.rate(name, Duration::from_nanos(window_ns)))
                     }
-                    4 => {
+                    <dyn Metrics>::SUM => {
                         let (window_ns,): (u64,) = hlse::abi::decode(input)?;
                         ok_reply(&series.sum(name, Duration::from_nanos(window_ns)))
                     }
-                    5 => {
+                    <dyn Metrics>::MAX => {
                         let (window_ns,): (u64,) = hlse::abi::decode(input)?;
                         ok_reply(&series.max(name, Duration::from_nanos(window_ns)))
                     }
-                    6 => {
+                    <dyn Metrics>::COUNT => {
                         let (window_ns,): (u64,) = hlse::abi::decode(input)?;
                         ok_reply(&series.count(name, Duration::from_nanos(window_ns)))
                     }
                     _ => unreachable!(),
                 }
             }
-            // log(&mut self, level: u32, message: &str)
-            7 => {
+            <dyn Metrics>::LOG => {
                 let (level, message): (u32, &str) = decode_borrowed(input)?;
-                match level {
-                    0 => tracing::error!(target: "hlse::package", "{message}"),
-                    1 => tracing::warn!(target: "hlse::package", "{message}"),
-                    2 => tracing::info!(target: "hlse::package", "{message}"),
-                    _ => tracing::debug!(target: "hlse::package", "{message}"),
+                match hlse::abi::Level::from_wire(level) {
+                    Some(hlse::abi::Level::Error) => {
+                        tracing::error!(target: "hlse::package", "{message}")
+                    }
+                    Some(hlse::abi::Level::Warn) => {
+                        tracing::warn!(target: "hlse::package", "{message}")
+                    }
+                    Some(hlse::abi::Level::Info) => {
+                        tracing::info!(target: "hlse::package", "{message}")
+                    }
+                    Some(hlse::abi::Level::Debug) | None => {
+                        tracing::debug!(target: "hlse::package", "{message}")
+                    }
+                    Some(hlse::abi::Level::Trace) => {
+                        tracing::trace!(target: "hlse::package", "{message}")
+                    }
                 }
                 ok_reply(&())
             }
-            // now(&self) -> u64
-            8 => ok_reply(&(self.clock)()),
-            // span_field(&self, span: u64, field: u32) -> Vec<u8>
-            9 => match self.spans.as_deref_mut() {
+            <dyn Metrics>::NOW => ok_reply(&(self.clock)()),
+            <dyn Metrics>::SPAN_FIELD => match self.spans.as_deref_mut() {
                 Some(spans) => <dyn Metrics as Interface>::dispatch(spans, method, input),
                 None => ok_reply(&Vec::<u8>::new()),
             },
-            // stats_snapshot / fetch_stats / fetch_events / events_snapshot
-            10..=13 => match self.observation.as_deref_mut() {
+            <dyn Metrics>::STATS_SNAPSHOT
+            | <dyn Metrics>::FETCH_STATS
+            | <dyn Metrics>::FETCH_EVENTS
+            | <dyn Metrics>::EVENTS_SNAPSHOT => match self.observation.as_deref_mut() {
                 Some(observation) => {
                     <dyn Metrics as Interface>::dispatch(observation, method, input)
                 }

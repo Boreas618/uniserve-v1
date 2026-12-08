@@ -177,10 +177,10 @@ impl HostObject for TestCheckpoint {
                 let handle = handles
                     .lend(
                         Objects::TENSOR_INTERFACE,
-                        ObjectEntry::Payload(Box::new(Shaped::contiguous(
+                        ObjectEntry::payload(Shaped::contiguous(
                             vec![8u64],
                             dtype_code(DType::Bf16),
-                        ))),
+                        )),
                         Extent::whole(),
                         Access::Read,
                         Term::Mount,
@@ -249,12 +249,7 @@ impl HostObject for TestTensor {
                 let derived = handles
                     .info(handle)
                     .and_then(|info| {
-                        handles.derive(
-                            handle,
-                            ObjectEntry::Payload(Box::new(t)),
-                            info.extent,
-                            info.access,
-                        )
+                        handles.derive(handle, ObjectEntry::payload(t), info.extent, info.access)
                     })
                     .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
@@ -271,12 +266,7 @@ impl HostObject for TestTensor {
                 let derived = handles
                     .info(handle)
                     .and_then(|info| {
-                        handles.derive(
-                            handle,
-                            ObjectEntry::Payload(Box::new(t)),
-                            info.extent,
-                            info.access,
-                        )
+                        handles.derive(handle, ObjectEntry::payload(t), info.extent, info.access)
                     })
                     .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
@@ -317,12 +307,7 @@ impl HostObject for TestTensor {
                 let derived = handles
                     .info(handle)
                     .and_then(|info| {
-                        handles.derive(
-                            handle,
-                            ObjectEntry::Payload(Box::new(t)),
-                            info.extent,
-                            info.access,
-                        )
+                        handles.derive(handle, ObjectEntry::payload(t), info.extent, info.access)
                     })
                     .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
@@ -343,12 +328,7 @@ impl HostObject for TestTensor {
                 let derived = handles
                     .info(handle)
                     .and_then(|info| {
-                        handles.derive(
-                            handle,
-                            ObjectEntry::Payload(Box::new(t)),
-                            info.extent,
-                            info.access,
-                        )
+                        handles.derive(handle, ObjectEntry::payload(t), info.extent, info.access)
                     })
                     .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
@@ -374,12 +354,7 @@ impl HostObject for TestTensor {
                 let derived = handles
                     .info(handle)
                     .and_then(|info| {
-                        handles.derive(
-                            handle,
-                            ObjectEntry::Payload(Box::new(t)),
-                            info.extent,
-                            info.access,
-                        )
+                        handles.derive(handle, ObjectEntry::payload(t), info.extent, info.access)
                     })
                     .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
@@ -392,12 +367,7 @@ impl HostObject for TestTensor {
                 let derived = handles
                     .info(handle)
                     .and_then(|info| {
-                        handles.derive(
-                            handle,
-                            ObjectEntry::Payload(Box::new(t)),
-                            info.extent,
-                            info.access,
-                        )
+                        handles.derive(handle, ObjectEntry::payload(t), info.extent, info.access)
                     })
                     .map_err(|f| hlse::Error::new(format!("{f:?}")))?;
                 ok_reply(&derived)
@@ -436,7 +406,7 @@ impl HostObject for TestDevice {
                 let handle = handles
                     .lend(
                         Objects::TENSOR_INTERFACE,
-                        ObjectEntry::Payload(Box::new(Shaped::contiguous(shape, dtype))),
+                        ObjectEntry::payload(Shaped::contiguous(shape, dtype)),
                         Extent::whole(),
                         Access::Write,
                         Term::Mount,
@@ -452,7 +422,7 @@ impl HostObject for TestDevice {
                 let handle = handles
                     .lend(
                         Objects::TENSOR_INTERFACE,
-                        ObjectEntry::Payload(Box::new(t)),
+                        ObjectEntry::payload(t),
                         Extent::whole(),
                         Access::Write,
                         Term::Mount,
@@ -474,7 +444,7 @@ impl HostObject for TestDevice {
                 let compiled = handles
                     .lend(
                         <dyn hlse::objects::Module as Interface>::NAME,
-                        ObjectEntry::Payload(Box::new(label)),
+                        ObjectEntry::payload(label),
                         Extent::whole(),
                         Access::Read,
                         Term::Mount,

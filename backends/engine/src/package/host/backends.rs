@@ -72,22 +72,22 @@ impl<H: CheckpointHost> HostObject for CheckpointBackend<H> {
     ) -> hlse::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
-            0 => {
+            <dyn Checkpoint>::FILE => {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(host.checkpoint_file(name))
             }
-            1 => {
+            <dyn Checkpoint>::HOLDS => {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(host.checkpoint_holds(name))
             }
-            2 => {
+            <dyn Checkpoint>::TENSOR => {
                 let (name, axis, split, element, layout): (&str, u32, Split, u32, Layout) =
                     decode_borrowed(input)?;
                 reply(dtype(element).and_then(|dtype| {
                     host.checkpoint_tensor(handles, name, (axis, split), dtype, layout)
                 }))
             }
-            3 => {
+            <dyn Checkpoint>::SELECT => {
                 let (parts, shape, element, layout): (
                     Vec<hlse::base::Part>,
                     Vec<u64>,
@@ -99,13 +99,13 @@ impl<H: CheckpointHost> HostObject for CheckpointBackend<H> {
                     host.checkpoint_select(handles, &parts, (&shape, dtype), layout)
                 }))
             }
-            4 => {
+            <dyn Checkpoint>::MESH => {
                 let (component,): (&str,) = decode_borrowed(input)?;
                 reply(host.checkpoint_mesh(component))
             }
-            5 => ok_reply(&host.checkpoint_format()),
-            6 => ok_reply(&host.checkpoint_drafts()),
-            7 => ok_reply(host.checkpoint_acceptance()),
+            <dyn Checkpoint>::FORMAT => ok_reply(&host.checkpoint_format()),
+            <dyn Checkpoint>::DRAFTS => ok_reply(&host.checkpoint_drafts()),
+            <dyn Checkpoint>::ACCEPTANCE => ok_reply(host.checkpoint_acceptance()),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
@@ -131,8 +131,7 @@ impl HostObject for GraphBackend {
         _input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
         match method {
-            // Runner::replay
-            3 => ok_reply(&()),
+            <dyn Runner>::REPLAY => ok_reply(&()),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
@@ -272,7 +271,7 @@ impl HostObject for TensorBackend {
         input: &[u8],
     ) -> std::result::Result<hlse::Result<Vec<u8>>, Fault> {
         match method {
-            5 => {
+            <dyn Tensor>::COPY_FROM => {
                 let (from,): (u32,) =
                     decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 handles.borrow(
@@ -282,7 +281,9 @@ impl HostObject for TensorBackend {
                 let mut host = lock(&self.0);
                 Ok(reply(host.copy(handles, handle, from)))
             }
-            7..=9 => {
+            <dyn Tensor>::ALL_GATHER_INTO
+            | <dyn Tensor>::ALL_TO_ALL_INTO
+            | <dyn Tensor>::START_ALL_TO_ALL_INTO => {
                 let (axis, send): (u32, u32) =
                     decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 handles.borrow(
@@ -291,10 +292,10 @@ impl HostObject for TensorBackend {
                 )?;
                 let mut host = lock(&self.0);
                 let outcome = match method {
-                    7 => reply(
+                    <dyn Tensor>::ALL_GATHER_INTO => reply(
                         axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle)),
                     ),
-                    8 => reply(
+                    <dyn Tensor>::ALL_TO_ALL_INTO => reply(
                         axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle)),
                     ),
                     _ => reply(
@@ -304,7 +305,7 @@ impl HostObject for TensorBackend {
                 };
                 Ok(outcome)
             }
-            21 => {
+            <dyn Tensor>::DISPATCH => {
                 let (axis, ids, weights): (u32, u32, u32) =
                     decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 handles.borrow(
@@ -320,7 +321,7 @@ impl HostObject for TensorBackend {
                     host.dispatch(handles, axis, (handle, ids, weights))
                 })))
             }
-            22 => {
+            <dyn Tensor>::COMBINE_INTO => {
                 let (axis, sums): (u32, u32) =
                     decode_borrowed(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 handles.borrow(
@@ -345,64 +346,65 @@ impl HostObject for TensorBackend {
     ) -> hlse::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
-            0 => reply(host.tensor_shape(handles, handle)),
-            1 => reply(host.tensor_dtype(handles, handle)),
-            2 => {
+            <dyn Tensor>::SHAPE => reply(host.tensor_shape(handles, handle)),
+            <dyn Tensor>::DTYPE => reply(host.tensor_dtype(handles, handle)),
+            <dyn Tensor>::RESHAPE => {
                 let (shape,): (Vec<u64>,) = hlse::abi::decode(input)?;
                 reply(host.tensor_reshape(handles, handle, &shape))
             }
-            3 => {
+            <dyn Tensor>::NARROW => {
                 let (axis, start, len): (u32, u64, u64) = hlse::abi::decode(input)?;
                 reply(host.tensor_narrow(handles, handle, axis, start, len))
             }
-            4 => {
+            <dyn Tensor>::RELEASE => {
                 handles.release(handle);
                 ok_reply(&())
             }
-            6 => {
+            <dyn Tensor>::ALL_REDUCE => {
                 let (axis,): (u32,) = hlse::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.all_reduce(handles, axis, handle)))
             }
-            10 => {
+            <dyn Tensor>::START_GATHER_ROWS => {
                 let (axis, own, first, count): (u32, u64, u64, u64) = hlse::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| {
                     host.start_gather_rows(handles, axis, handle, own, (first, count))
                 }))
             }
-            11 => {
+            <dyn Tensor>::BROADCAST => {
                 let (axis, root): (u32, u32) = hlse::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.broadcast(handles, axis, handle, root)))
             }
-            12 => {
+            <dyn Tensor>::CONTEXT_FIELD => {
                 let (layer, name): (u64, &str) = decode_borrowed(input)?;
                 reply(host.context_field(handles, handle, layer, name))
             }
-            13 => reply(host.tensor_strides(handles, handle)),
-            14 => reply(host.tensor_offset(handles, handle)),
-            15 => {
+            <dyn Tensor>::STRIDES => reply(host.tensor_strides(handles, handle)),
+            <dyn Tensor>::OFFSET => reply(host.tensor_offset(handles, handle)),
+            <dyn Tensor>::TRANSPOSE => {
                 let (first, second): (u32, u32) = hlse::abi::decode(input)?;
                 reply(host.tensor_transpose(handles, handle, first, second))
             }
-            16 => {
+            <dyn Tensor>::PERMUTE => {
                 let (dims,): (Vec<u32>,) = hlse::abi::decode(input)?;
                 reply(host.tensor_permute(handles, handle, &dims))
             }
-            17 => {
+            <dyn Tensor>::BROADCAST_AS => {
                 let (shape,): (Vec<u64>,) = hlse::abi::decode(input)?;
                 reply(host.tensor_broadcast_as(handles, handle, &shape))
             }
-            18 => {
+            <dyn Tensor>::VIEW_AS => {
                 let (element,): (u32,) = hlse::abi::decode(input)?;
                 reply(host.tensor_view_as(handles, handle, element))
             }
-            19 => reply(host.tensor_read_bytes(handles, handle)),
-            20 => {
+            <dyn Tensor>::READ_BYTES => reply(host.tensor_read_bytes(handles, handle)),
+            <dyn Tensor>::CONTEXT_PAGES => {
                 let (layer, name): (u64, &str) = decode_borrowed(input)?;
                 reply(host.context_pages(handles, handle, layer, name))
             }
-            23 => reply(host.content_fields(handles, handle)),
-            // Methods 5, 7..=9, 21, 22 are always intercepted by `dispatch()` for multi-handle
-            // borrow checking.
+            <dyn Tensor>::CONTEXT_CONTENT => reply(host.content_fields(handles, handle)),
+            // Multi-handle methods (`COPY_FROM`, `ALL_GATHER_INTO`, `ALL_TO_ALL_INTO`,
+            // `START_ALL_TO_ALL_INTO`, `DISPATCH`, `COMBINE_INTO`) are intercepted by `dispatch()`
+            // for joint borrow checking.
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
@@ -428,34 +430,34 @@ impl HostObject for DeviceBackend {
     ) -> hlse::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
-            0 | 1 => {
+            <dyn Device>::TENSOR_TEMPORARY | <dyn Device>::TENSOR_NEW => {
                 let (shape, element): (Vec<u64>, u32) = hlse::abi::decode(input)?;
                 reply(host.tensor_temporary(handles, &shape, element))
             }
-            2 => {
+            <dyn Device>::TENSOR_HOST => {
                 let (shape, element, bytes): (Vec<u64>, u32, &[u8]) = decode_borrowed(input)?;
                 reply(host.tensor_host(handles, &shape, element, bytes))
             }
-            3 => {
+            <dyn Device>::COMPILE_MODULE => {
                 let (source,): (&[u8],) = decode_borrowed(input)?;
                 reply(host.compile_module(handles, source))
             }
-            4 => {
+            <dyn Device>::ROUTED => {
                 let (block, _experts, _top, _intermediate, _hidden): (&str, u32, u32, u32, u32) =
                     decode_borrowed(input)?;
                 ok_reply(&host.routed(block))
             }
-            5 => {
+            <dyn Device>::WAIT => {
                 let (axis, work): (u32, u32) = hlse::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.wait(axis, work)))
             }
-            6 => reply(crate::modules::kernels::properties()),
-            7 => ok_reply(&host.live_rows(handles)),
-            8 => {
+            <dyn Device>::PROPERTIES => reply(crate::modules::kernels::properties()),
+            <dyn Device>::LIVE_ROWS => ok_reply(&host.live_rows(handles)),
+            <dyn Device>::EXPERT_LOAD => {
                 let (block,): (&str,) = decode_borrowed(input)?;
                 ok_reply(&host.expert_load(handles, block))
             }
-            9 => {
+            <dyn Device>::SYMMETRIC => {
                 let (axis, name, bytes, local_bytes, fill, pattern): (
                     u32,
                     &str,
@@ -466,21 +468,23 @@ impl HostObject for DeviceBackend {
                 ) = decode_borrowed(input)?;
                 reply(host.symmetric(handles, axis, name, (bytes, local_bytes, (fill, pattern))))
             }
-            10 => ok_reply(&host.sampling(handles)),
-            11 => reply(host.token_history(handles)),
-            12 => {
+            <dyn Device>::SAMPLING => ok_reply(&host.sampling(handles)),
+            <dyn Device>::TOKEN_HISTORY => reply(host.token_history(handles)),
+            <dyn Device>::TENSOR_NORMAL => {
                 let (shapes, seed): (Vec<Vec<u64>>, u64) = hlse::abi::decode(input)?;
                 reply(host.tensor_normal(handles, &shapes, seed))
             }
-            13 => {
+            <dyn Device>::FINISH => {
                 let (started,): (u32,) = hlse::abi::decode(input)?;
                 reply(host.finish(started))
             }
-            14 => {
+            <dyn Device>::SYMMETRIC_RANKS => {
                 let (axis,): (u32,) = hlse::abi::decode(input)?;
                 reply(host.symmetric_ranks(axis))
             }
-            15 => reply(ops::compute::loads_modules().map_err(|error| error.to_string())),
+            <dyn Device>::LOADS_MODULES => {
+                reply(ops::compute::loads_modules().map_err(|error| error.to_string()))
+            }
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
@@ -514,14 +518,14 @@ impl HostObject for ModuleBackend {
         input: &[u8],
     ) -> std::result::Result<hlse::Result<Vec<u8>>, Fault> {
         match method {
-            0 => {
+            <dyn Module>::LAUNCH => {
                 let (grid, arguments): ([u64; 3], Vec<Argument>) =
                     hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
                 let mut host = lock(&self.0);
                 Ok(reply(host.launch_module(handles, handle, grid, &arguments)))
             }
-            1 => {
+            <dyn Module>::LAUNCH_ALONG => {
                 let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
                     hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
@@ -533,14 +537,14 @@ impl HostObject for ModuleBackend {
                     &arguments,
                 )))
             }
-            2 => {
+            <dyn Module>::START => {
                 let (grid, arguments): ([u64; 3], Vec<Argument>) =
                     hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
                 let mut host = lock(&self.0);
                 Ok(reply(host.start_module(handles, handle, grid, &arguments)))
             }
-            3 => {
+            <dyn Module>::START_ALONG => {
                 let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
                     hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
@@ -552,7 +556,7 @@ impl HostObject for ModuleBackend {
                     &arguments,
                 )))
             }
-            4 => {
+            <dyn Module>::PLAN => {
                 let (arguments,): (Vec<Argument>,) =
                     hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
