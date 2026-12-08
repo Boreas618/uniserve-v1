@@ -63,10 +63,14 @@ struct Client {
     version: u32,
     /// The server's child whose channel the connection is, which alone speaks as that child.
     child: Option<Child>,
-    /// Requests received and not yet responded, in arrival order.
-    queue: VecDeque<(u64, Request, Vec<OwnedFd>)>,
-    /// Whether a request taken from the queue waits for the Transfer
-    /// Server, which holds the queue until it gets its response.
+    /// High-priority serving, completion, reclaim, and control-plane requests, served ahead of
+    /// maintenance and inspection traffic.
+    high: VecDeque<(u64, Request, Vec<OwnedFd>)>,
+    /// Low-priority maintenance, inspection, and background requests, served in bounded slices
+    /// only after all ready high-priority queues are drained.
+    low: VecDeque<(u64, Request, Vec<OwnedFd>)>,
+    /// Whether a request taken from the queue waits for an asynchronous operation on a
+    /// non-multiplexed client, holding its queue until that response is sent.
     held: bool,
     /// For a connection from another host that said hello and has not proved its deployment's
     /// peer secret yet, the challenge its proof answers ([`peers`]).
@@ -87,11 +91,124 @@ impl Client {
             role: None,
             version: 0,
             child,
-            queue: VecDeque::new(),
+            high: VecDeque::new(),
+            low: VecDeque::new(),
             held: false,
             challenge: None,
         }
     }
+
+    fn push_request(&mut self, id: u64, request: Request, descriptors: Vec<OwnedFd>) {
+        if is_high_priority(&request) {
+            self.high.push_back((id, request, descriptors));
+        } else {
+            self.low.push_back((id, request, descriptors));
+        }
+    }
+
+    fn queues_empty(&self) -> bool {
+        self.high.is_empty() && self.low.is_empty()
+    }
+
+    /// Multiplexed connections (`Transfer`, `Head`, `Worker`) tag every RPC with its own wire
+    /// `request_id` and may submit concurrent completions (`LocalCopyDone`, `Reclaimed`,
+    /// `WindowEnd`, `Released`, `Allocated`) while another request on the same socket is suspended
+    /// in `ReclaimQueue` or waiting on Transfer Server settlement.
+    pub(super) fn is_multiplexed(&self) -> bool {
+        matches!(
+            self.role,
+            Some(Role::Transfer | Role::Head { .. } | Role::Worker { .. })
+        )
+    }
+}
+
+/// Classifies every protocol request into the high-priority serving/completion lane (`true`) or
+/// the low-priority maintenance/inspection/background lane (`false`). Exhaustive by design so new
+/// requests must declare their scheduling priority explicitly.
+fn is_high_priority(request: &Request) -> bool {
+    match request {
+        // Serving hot path, delegated copy/transfer/connector completions, reclaim progress,
+        // resource releases, measurement windows, and live KV session/handoff operations.
+        Request::LocalCopyDone { .. }
+        | Request::Reclaimed { .. }
+        | Request::WindowBegin { .. }
+        | Request::WindowEnd { .. }
+        | Request::Allocated { .. }
+        | Request::AllocatedBatch { .. }
+        | Request::Released { .. }
+        | Request::Copied { .. }
+        | Request::Registered { .. }
+        | Request::Deregistered { .. }
+        | Request::Measured { .. }
+        | Request::Finished { .. }
+        | Request::Allocate { .. }
+        | Request::AllocateBatch { .. }
+        | Request::Put { .. }
+        | Request::Get { .. }
+        | Request::Grant { .. }
+        | Request::Withdraw { .. }
+        | Request::Segments { .. }
+        | Request::Tail { .. }
+        | Request::Retain { .. }
+        | Request::Unretain { .. }
+        | Request::Release { .. }
+        | Request::Promote { .. }
+        | Request::Quota { .. }
+        | Request::Usage { .. }
+        | Request::RequestReclaim { .. }
+        | Request::ExpirePending { .. }
+        | Request::Open(_)
+        | Request::Close
+        | Request::Place { .. }
+        | Request::PlaceRemote { .. }
+        | Request::HostPart { .. }
+        | Request::AttachHost(_)
+        | Request::DetachHost { .. }
+        | Request::Borrow { .. }
+        | Request::Return { .. }
+        | Request::Expose { .. }
+        | Request::Unexpose { .. }
+        | Request::Pages { .. }
+        | Request::Submit { .. }
+        | Request::OpenSession { .. }
+        | Request::CloseSession { .. }
+        | Request::Cancel { .. }
+        | Request::Claim { .. }
+        | Request::Publish { .. }
+        | Request::Peers { .. }
+        | Request::Hits { .. } => true,
+        // O(N) snapshots, status/telemetry polls, periodic directory reports, background weight
+        // moves/derivations/cleanups, and admin/program configuration.
+        Request::List
+        | Request::Status
+        | Request::Spans { .. }
+        | Request::Holdings { .. }
+        | Request::Weights { .. }
+        | Request::PeerWeights { .. }
+        | Request::Offload { .. }
+        | Request::Restore { .. }
+        | Request::Derive { .. }
+        | Request::KeepWeights { .. }
+        | Request::Unclaim { .. }
+        | Request::Program { .. }
+        | Request::ProgramRecords
+        | Request::Throttle { .. }
+        | Request::Configure { .. } => false,
+    }
+}
+
+/// Maximum low-priority maintenance/inspection requests served per `Server::step` turn before
+/// returning to `poll(2)` so newly arriving high-priority requests and buffer-pool notices preempt
+/// maintenance bursts immediately.
+const LOW_PRIORITY_SLICE: usize = 1;
+
+/// Outcome of serving one request from a client's high- or low-priority lane.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepQueue {
+    /// Served one request and the client can continue draining this lane.
+    Continued,
+    /// The lane had no ready request, or the client became `held` / `Wait`-blocked.
+    Stopped,
 }
 
 /// What handling a request came to.
@@ -207,6 +324,13 @@ pub struct Server {
     /// this host's name for a deployment of one node): the cluster directory knows the node's
     /// reports by it, and the node's buffer-pool traces are recorded under it.
     node: String,
+    /// Round-robin cursor over connected clients for the low-priority request lane so one client's
+    /// maintenance burst cannot starve another's.
+    low_cursor: ClientId,
+    /// True when the previous `serve_queues` turn stopped after serving a bounded low-priority
+    /// slice while additional unblocked low-priority requests remain queued; triggers a zero-wait
+    /// `poll(2)` pass so newly arrived high-priority frames and notices preempt them immediately.
+    pending_low_slice: bool,
 }
 
 impl Server {
@@ -259,6 +383,8 @@ impl Server {
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
             node,
+            low_cursor: 0,
+            pending_low_slice: false,
         };
         server.count_all();
         let trace = server.settings.server.buffer_pool_trace.clone();
@@ -530,15 +656,25 @@ impl Server {
         if let Some(switching) = &self.switching {
             fds.push(PollFd::from_borrowed_fd(switching.link_fd(), PollFlags::IN));
         }
-        // Every wait is a descriptor's: the loop sleeps until one is ready, or, while a switchover
-        // converges, until its next step is due.
-        let step = self.switching.as_ref().map(|switching| {
-            let wait = switching.wait();
-            rustix::time::Timespec {
+        // Every wait is a descriptor's: the loop sleeps until one is ready, runs a zero-wait poll
+        // when unblocked low-priority work was deferred behind a slice bound (so newly arrived
+        // high-priority frames and pool notices still preempt immediately), or sleeps until a
+        // switchover's next step is due.
+        let pending_low = std::mem::take(&mut self.pending_low_slice);
+        let step = if pending_low {
+            Some(rustix::time::Timespec {
                 tv_sec: 0,
-                tv_nsec: i64::from(wait.subsec_nanos()),
-            }
-        });
+                tv_nsec: 0,
+            })
+        } else {
+            self.switching.as_ref().map(|switching| {
+                let wait = switching.wait();
+                rustix::time::Timespec {
+                    tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
+                    tv_nsec: i64::from(wait.subsec_nanos()),
+                }
+            })
+        };
         match poll(&mut fds, step.as_ref()) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(error) => return Err(error.into()),
@@ -762,7 +898,7 @@ impl Server {
                     request: body,
                 } => {
                     if let Some(client) = self.clients.get_mut(&id) {
-                        client.queue.push_back((request, body, descriptors));
+                        client.push_request(request, body, descriptors);
                     }
                 }
             }
@@ -772,7 +908,7 @@ impl Server {
             .get(&id)
             .is_some_and(|client| client.connection.is_closed());
         if closed && !failed {
-            self.serve_queue(id);
+            self.serve_closing_queue(id);
         }
         if closed || failed {
             self.disconnect(id);
@@ -924,99 +1060,178 @@ impl Server {
         }
     }
 
-    /// Respond to every client's waiting requests that can be responded now.
+    /// Respond to waiting requests with strict two-lane priority: drain every ready high-priority
+    /// request across all clients first, then serve at most [`LOW_PRIORITY_SLICE`] ready
+    /// low-priority request in round-robin order before returning to `poll(2)`.
     fn serve_queues(&mut self) {
+        self.serve_high_queues();
+
+        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        if ids.is_empty() {
+            self.pending_low_slice = false;
+            return;
+        }
+        let start = ids.iter().position(|&id| id > self.low_cursor).unwrap_or(0);
+        let mut low_served = 0_usize;
+        let mut waited_clients = Vec::new();
+        for offset in 0..ids.len() {
+            if low_served >= LOW_PRIORITY_SLICE {
+                break;
+            }
+            let id = ids[(start + offset) % ids.len()];
+            match self.serve_one(id, false) {
+                StepQueue::Continued => {
+                    self.low_cursor = id;
+                    low_served += 1;
+                    // Re-drain any high-priority work unblocked while handling this low slice.
+                    self.serve_high_queues();
+                }
+                StepQueue::Stopped => {
+                    if self
+                        .clients
+                        .get(&id)
+                        .is_some_and(|client| !client.held && !client.low.is_empty())
+                    {
+                        waited_clients.push(id);
+                    }
+                }
+            }
+        }
+        self.pending_low_slice = self.clients.iter().any(|(&id, client)| {
+            !client.held && !client.low.is_empty() && !waited_clients.contains(&id)
+        });
+    }
+
+    /// Drain every ready high-priority request across all clients.
+    fn serve_high_queues(&mut self) {
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for id in ids {
-            self.serve_queue(id);
+            while self.serve_one(id, true) == StepQueue::Continued {}
         }
     }
 
-    /// Respond to one client's waiting requests in order, until one waits.
+    /// Drain every ready high-priority request of client `id`, and schedule a zero-wait follow-up
+    /// turn if unblocked low-priority work remains queued on `id`.
     fn serve_queue(&mut self, id: ClientId) {
-        loop {
-            let Some(client) = self.clients.get_mut(&id) else {
-                return;
-            };
-            if client.held {
-                return;
+        while self.serve_one(id, true) == StepQueue::Continued {}
+        if self
+            .clients
+            .get(&id)
+            .is_some_and(|client| !client.held && !client.low.is_empty())
+        {
+            self.pending_low_slice = true;
+        }
+    }
+
+    /// Drain all remaining high- and low-priority requests of a closing client before disconnect.
+    fn serve_closing_queue(&mut self, id: ClientId) {
+        while self.serve_one(id, true) == StepQueue::Continued {}
+        while self.serve_one(id, false) == StepQueue::Continued {}
+    }
+
+    /// Serve at most one request from client `id`'s high-priority (`high = true`) or low-priority
+    /// (`high = false`) lane.
+    fn serve_one(&mut self, id: ClientId, high: bool) -> StepQueue {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return StepQueue::Stopped;
+        };
+        if client.held {
+            return StepQueue::Stopped;
+        }
+        let queued = if high {
+            client.high.pop_front()
+        } else {
+            client.low.pop_front()
+        };
+        let Some((request_id, request, descriptors)) = queued else {
+            return StepQueue::Stopped;
+        };
+        let started = std::time::Instant::now();
+        // The storages this request frees are collected apart from those of a request whose
+        // handling serves this one's queue (a device allocation's end serves the worker's).
+        let outer = self.transfers.freeing.replace(Vec::new());
+        let result = self.handle((id, request_id), &request, descriptors);
+        let freeing = std::mem::replace(&mut self.transfers.freeing, outer).unwrap_or_default();
+        let handled = started.elapsed();
+        if self.trace.on() {
+            let status = self.trace.status(&result);
+            self.trace_request(id, &request, status);
+        }
+        match result {
+            // A request that freed storage whose creating handle the Transfer Server holds is
+            // responded once that storage left its GPU. The Transfer Server's own reports
+            // are never held: its report of the release would queue behind them.
+            Ok(Handling::Response(reply, storages))
+                if !freeing.is_empty() && self.transfers.client != Some(id) =>
+            {
+                self.respond_once_released((id, request_id), (reply, storages), freeing);
+                self.send_events();
+                let multiplexed = self.clients.get(&id).is_some_and(Client::is_multiplexed);
+                if multiplexed {
+                    StepQueue::Continued
+                } else {
+                    StepQueue::Stopped
+                }
             }
-            let Some((request_id, request, descriptors)) = client.queue.pop_front() else {
-                return;
-            };
-            let started = std::time::Instant::now();
-            // The storages this request frees are collected apart from those of a request whose
-            // handling serves this one's queue (a device allocation's end serves the worker's).
-            let outer = self.transfers.freeing.replace(Vec::new());
-            let result = self.handle((id, request_id), &request, descriptors);
-            let freeing = std::mem::replace(&mut self.transfers.freeing, outer).unwrap_or_default();
-            let handled = started.elapsed();
-            if self.trace.on() {
-                let status = self.trace.status(&result);
-                self.trace_request(id, &request, status);
+            Ok(Handling::Response(reply, storages)) => {
+                self.respond(id, request_id, reply, &storages);
+                self.send_events();
+                let served = started.elapsed();
+                tracing::debug!(
+                    request = <&str>::from(&request),
+                    handled_us = u64::try_from(handled.as_micros()).unwrap_or(u64::MAX),
+                    served_us = u64::try_from(served.as_micros()).unwrap_or(u64::MAX),
+                    "a request held the server"
+                );
+                StepQueue::Continued
             }
-            match result {
-                // A request that freed storage whose creating handle the Transfer Server holds is
-                // responded once that storage left its GPU. The Transfer Server's own reports
-                // are never held: its report of the release would queue behind them.
-                Ok(Handling::Response(reply, storages))
-                    if !freeing.is_empty() && self.transfers.client != Some(id) =>
-                {
-                    self.respond_once_released((id, request_id), (reply, storages), freeing);
-                    self.send_events();
-                    return;
+            Ok(Handling::Descriptors(reply, descriptors)) => {
+                let borrowed: Vec<BorrowedFd<'_>> = descriptors.iter().map(AsFd::as_fd).collect();
+                send_reply(&mut self.clients, id, request_id, reply, &borrowed);
+                self.send_events();
+                StepQueue::Continued
+            }
+            Ok(Handling::Exposing(exposing)) => {
+                self.begin_exposure(id, request_id, exposing);
+                self.send_events();
+                StepQueue::Stopped
+            }
+            Ok(Handling::Landing(exposure)) => {
+                self.begin_landing(id, request_id, exposure);
+                self.send_events();
+                StepQueue::Stopped
+            }
+            Ok(Handling::Held) => {
+                // Multiplexed connections (`Transfer`, `Head`, `Worker`) tag each RPC with its own
+                // `request_id`: never head-of-line block their queue when one request suspends in
+                // `ReclaimQueue` or awaits Transfer Server work, or concurrent `LocalCopyDone`/
+                // `Reclaimed`/`WindowEnd`/`Released`/`Allocated` reports would stall behind it.
+                let multiplexed = self.clients.get(&id).is_some_and(Client::is_multiplexed);
+                if !multiplexed && let Some(client) = self.clients.get_mut(&id) {
+                    client.held = true;
                 }
-                Ok(Handling::Response(reply, storages)) => {
-                    self.respond(id, request_id, reply, &storages);
-                    self.send_events();
-                    let served = started.elapsed();
-                    tracing::debug!(
-                        request = <&str>::from(&request),
-                        handled_us = u64::try_from(handled.as_micros()).unwrap_or(u64::MAX),
-                        served_us = u64::try_from(served.as_micros()).unwrap_or(u64::MAX),
-                        "a request held the server"
-                    );
+                self.send_events();
+                if multiplexed {
+                    StepQueue::Continued
+                } else {
+                    StepQueue::Stopped
                 }
-                Ok(Handling::Descriptors(reply, descriptors)) => {
-                    let borrowed: Vec<BorrowedFd<'_>> =
-                        descriptors.iter().map(AsFd::as_fd).collect();
-                    send_reply(&mut self.clients, id, request_id, reply, &borrowed);
-                    self.send_events();
-                }
-                Ok(Handling::Exposing(exposing)) => {
-                    self.begin_exposure(id, request_id, exposing);
-                    self.send_events();
-                }
-                Ok(Handling::Landing(exposure)) => {
-                    self.begin_landing(id, request_id, exposure);
-                    self.send_events();
-                }
-                Ok(Handling::Held) => {
-                    // The Transfer Server multiplexes independent requests (allocations,
-                    // releases, copies, staging quotas, measurement windows) over a single
-                    // connection by `request_id`: never head-of-line block its queue when one
-                    // request suspends in `ReclaimQueue`, or subsequent `Released`/`Allocated`/
-                    // `WindowEnd` reports deadlock behind it.
-                    let is_transfer = self.transfers.client == Some(id);
-                    if !is_transfer && let Some(client) = self.clients.get_mut(&id) {
-                        client.held = true;
-                    }
-                    self.send_events();
-                    if !is_transfer {
-                        return;
+            }
+            Ok(Handling::Wait) => {
+                // The fences the ledger started run: the request is taken again, as it
+                // came, once one ends.
+                if let Some(client) = self.clients.get_mut(&id) {
+                    if high {
+                        client.high.push_front((request_id, request, Vec::new()));
+                    } else {
+                        client.low.push_front((request_id, request, Vec::new()));
                     }
                 }
-                Ok(Handling::Wait) => {
-                    // The fences the ledger started run: the request is taken again, as it
-                    // came, once one ends.
-                    if let Some(client) = self.clients.get_mut(&id) {
-                        client.queue.push_front((request_id, request, Vec::new()));
-                    }
-                    return;
-                }
-                Err((kind, message)) => {
-                    self.respond(id, request_id, Response::Error { kind, message }, &[]);
-                }
+                StepQueue::Stopped
+            }
+            Err((kind, message)) => {
+                self.respond(id, request_id, Response::Error { kind, message }, &[]);
+                StepQueue::Continued
             }
         }
     }
@@ -2096,6 +2311,20 @@ impl Server {
                                 remote,
                                 port,
                             );
+                            // Flush `Event::LocalCopy` onto `dst_head`'s Unix socket immediately
+                            // rather than waiting for the rest of the notice batch, and pump any
+                            // ready high-priority completions (such as `LocalCopyDone`) on it.
+                            self.send_events();
+                            let flush_failed = self
+                                .clients
+                                .get_mut(&dst_head)
+                                .is_some_and(|client| client.connection.try_flush().is_err());
+                            if flush_failed {
+                                self.disconnect(dst_head);
+                            } else if self.switching.is_none() {
+                                self.read(dst_head);
+                                while self.serve_one(dst_head, true) == StepQueue::Continued {}
+                            }
                             continue;
                         }
                         if self.transfers.starting() {
