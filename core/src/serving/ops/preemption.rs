@@ -428,6 +428,22 @@ impl Serving {
                     && (group is None || group == Some(final(self).entries@[s].unwrap().group))
                 ==> !final(self).entries@[s].unwrap().shortage_wait,
     {
+        if self.shortage_waiting == 0 {
+            proof {
+                reveal(spec_counts_inv);
+                assert forall|s: int|
+                    0 <= s < self.entries@.len()
+                        && (#[trigger] self.entries@[s]) is Some
+                        && self.entries@[s].unwrap().ended is None
+                        && (!self.entries@[s].unwrap().reserved || self.entries@[s].unwrap().handoff is Some)
+                        && (group is None || group == Some(self.entries@[s].unwrap().group))
+                    implies !self.entries@[s].unwrap().shortage_wait
+                by {
+                    crate::collections::lemma_seq_sum_at(self.entries@, s, spec_shortage_fn());
+                };
+            }
+            return;
+        }
         let n = self.entries.len();
         let mut slot: usize = 0;
         while slot < n
@@ -516,7 +532,7 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
-        if returning {
+        if returning || self.shortage_waiting == 0 {
             return false;
         }
         let mut live: DenseMap<GroupId, usize> = DenseMap::new();

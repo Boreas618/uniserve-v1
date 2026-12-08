@@ -6,117 +6,115 @@ use super::*;
 
 verus! {
 
-/// Whether a work of `batches` names `request`.
-pub(super) fn mentions(batches: &Vec<Batch>, request: RequestId) -> (res: bool)
-    ensures
-        res == crate::scheduler::spec_batches_mention(batches@, request),
-{
-    let mut bi: usize = 0;
-    while bi < batches.len()
-        invariant
-            bi <= batches@.len(),
-            forall|b: int, w: int| 0 <= b < bi && 0 <= w < batches@[b].work@.len()
-                ==> #[trigger] batches@[b].work@[w].request != request,
-        decreases batches@.len() - bi,
-    {
-        let mut wi: usize = 0;
-        while wi < batches[bi].work.len()
-            invariant
-                bi < batches@.len(),
-                wi <= batches@[bi as int].work@.len(),
-                forall|b: int, w: int| 0 <= b < bi && 0 <= w < batches@[b].work@.len()
-                    ==> #[trigger] batches@[b].work@[w].request != request,
-                forall|w: int| 0 <= w < wi ==> #[trigger] batches@[bi as int].work@[w].request != request,
-            decreases batches@[bi as int].work@.len() - wi,
-        {
-            if batches[bi].work[wi].request == request {
-                return true;
-            }
-            wi += 1;
-        }
-        proof {
-            assert forall|b: int, w: int| 0 <= b < bi + 1 && 0 <= w < batches@[b].work@.len()
-                implies #[trigger] batches@[b].work@[w].request != request by {
-                if b == bi {
-                    assert(batches@[bi as int].work@[w].request != request);
-                }
-            };
-        }
-        bi += 1;
-    }
-    false
-}
-
 /// Whether a row of `planned` is of `request`.
 pub(crate) open spec fn spec_planned_has(planned: Seq<Planned>, request: RequestId) -> bool {
     exists|k: int| 0 <= k < planned.len() && (#[trigger] planned[k]).row.request == request
 }
 
-/// Whether every request a work of `batches` names is the request of a row of `planned`.
-pub(super) fn covers(batches: &Vec<Batch>, planned: &Vec<Planned>) -> (res: bool)
+/// Collects every request named by a work of `batches` into a [`DenseMap`] in `O(B)` time,
+/// replacing per-request linear scans (`mentions` / `covers`).
+pub(super) fn batch_requests(batches: &Vec<Batch>) -> (res: DenseMap<RequestId, ()>)
     ensures
-        res ==> forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches@, r)
-            ==> spec_planned_has(planned@, r),
+        res.wf(),
+        forall|r: RequestId| res.dom_spec().contains(r)
+            <==> #[trigger] crate::scheduler::spec_batches_mention(batches@, r),
 {
+    let mut seen: DenseMap<RequestId, ()> = DenseMap::new();
     let mut bi: usize = 0;
     while bi < batches.len()
         invariant
+            seen.wf(),
             bi <= batches@.len(),
-            forall|b: int, w: int| 0 <= b < bi && 0 <= w < batches@[b].work@.len()
-                ==> spec_planned_has(planned@, #[trigger] batches@[b].work@[w].request),
+            forall|r: RequestId| seen.dom_spec().contains(r) <==> (
+                exists|b: int, w: int|
+                    0 <= b < bi
+                    && 0 <= w < batches@[b].work@.len()
+                    && (#[trigger] batches@[b].work@[w]).request == r
+            ),
         decreases batches@.len() - bi,
     {
         let mut wi: usize = 0;
         while wi < batches[bi].work.len()
             invariant
+                seen.wf(),
                 bi < batches@.len(),
                 wi <= batches@[bi as int].work@.len(),
-                forall|b: int, w: int| 0 <= b < bi && 0 <= w < batches@[b].work@.len()
-                    ==> spec_planned_has(planned@, #[trigger] batches@[b].work@[w].request),
-                forall|w: int| 0 <= w < wi ==> spec_planned_has(planned@, #[trigger] batches@[bi as int].work@[w].request),
+                forall|r: RequestId| seen.dom_spec().contains(r) <==> (
+                    (exists|b: int, w: int|
+                        0 <= b < bi
+                        && 0 <= w < batches@[b].work@.len()
+                        && (#[trigger] batches@[b].work@[w]).request == r)
+                    || (exists|w: int|
+                        0 <= w < wi
+                        && (#[trigger] batches@[bi as int].work@[w]).request == r)
+                ),
             decreases batches@[bi as int].work@.len() - wi,
         {
-            let request = batches[bi].work[wi].request;
-            let mut k: usize = 0;
-            let mut found = false;
-            while k < planned.len()
-                invariant
-                    k <= planned@.len(),
-                    found ==> spec_planned_has(planned@, request),
-                decreases planned@.len() - k,
-            {
-                if planned[k].row.request == request {
-                    found = true;
-                    proof {
-                        assert(planned@[k as int].row.request == request);
+            let req = batches[bi].work[wi].request;
+            let ghost pre_seen = seen;
+            let _ = seen.insert(req, ());
+            proof {
+                assert forall|r: RequestId| seen.dom_spec().contains(r) <==> (
+                    (exists|b: int, w: int|
+                        0 <= b < bi
+                        && 0 <= w < batches@[b].work@.len()
+                        && (#[trigger] batches@[b].work@[w]).request == r)
+                    || (exists|w: int|
+                        0 <= w < wi + 1
+                        && (#[trigger] batches@[bi as int].work@[w]).request == r)
+                ) by {
+                    if r == req {
+                        assert(batches@[bi as int].work@[wi as int].request == r);
+                    } else {
+                        assert(seen.dom_spec().contains(r) == pre_seen.dom_spec().contains(r));
+                        if exists|w: int| 0 <= w < wi + 1 && batches@[bi as int].work@[w].request == r {
+                            let w = choose|w: int| 0 <= w < wi + 1 && batches@[bi as int].work@[w].request == r;
+                            assert(w < wi as int);
+                        }
                     }
-                }
-                k += 1;
-            }
-            if !found {
-                return false;
+                };
             }
             wi += 1;
         }
         proof {
-            assert forall|b: int, w: int| 0 <= b < bi + 1 && 0 <= w < batches@[b].work@.len()
-                implies spec_planned_has(planned@, #[trigger] batches@[b].work@[w].request) by {
-                if b == bi {
-                    assert(spec_planned_has(planned@, batches@[bi as int].work@[w].request));
+            assert forall|r: RequestId| seen.dom_spec().contains(r) <==> (
+                exists|b: int, w: int|
+                    0 <= b < bi + 1
+                    && 0 <= w < batches@[b].work@.len()
+                    && (#[trigger] batches@[b].work@[w]).request == r
+            ) by {
+                if seen.dom_spec().contains(r) {
+                    if exists|w: int| 0 <= w < batches@[bi as int].work@.len() && batches@[bi as int].work@[w].request == r {
+                        let w = choose|w: int| 0 <= w < batches@[bi as int].work@.len() && batches@[bi as int].work@[w].request == r;
+                        assert(0 <= (bi as int) < bi + 1 && 0 <= w < batches@[bi as int].work@.len() && batches@[bi as int].work@[w].request == r);
+                    }
+                }
+                if exists|b: int, w: int| 0 <= b < bi + 1 && 0 <= w < batches@[b].work@.len() && batches@[b].work@[w].request == r {
+                    let (b, w) = choose|b: int, w: int| 0 <= b < bi + 1 && 0 <= w < batches@[b].work@.len() && batches@[b].work@[w].request == r;
+                    if b == bi as int {
+                        assert(batches@[bi as int].work@[w].request == r);
+                    }
                 }
             };
         }
         bi += 1;
     }
     proof {
-        assert forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches@, r)
-            implies spec_planned_has(planned@, r) by {
-            let (b, w) = choose|b: int, w: int| 0 <= b < batches@.len() && 0 <= w < batches@[b].work@.len()
-                && batches@[b].work@[w].request == r;
-            assert(spec_planned_has(planned@, batches@[b].work@[w].request));
+        assert forall|r: RequestId| seen.dom_spec().contains(r)
+            <==> #[trigger] crate::scheduler::spec_batches_mention(batches@, r) by {
+            if seen.dom_spec().contains(r) {
+                let (b, w) = choose|b: int, w: int|
+                    0 <= b < batches@.len() && 0 <= w < batches@[b].work@.len() && batches@[b].work@[w].request == r;
+                assert(batches@[b].work@[w].request == r);
+            }
+            if crate::scheduler::spec_batches_mention(batches@, r) {
+                let (b, w) = choose|b: int, w: int|
+                    0 <= b < batches@.len() && 0 <= w < batches@[b].work@.len() && batches@[b].work@[w].request == r;
+                assert(0 <= b < batches@.len() && 0 <= w < batches@[b].work@.len() && batches@[b].work@[w].request == r);
+            }
         };
     }
-    true
+    seen
 }
 
 /// A row of the pending answer that can launch in `s`: its request holds the slot, has the
@@ -1271,6 +1269,7 @@ impl Serving {
                         && self.contexts.reqs[slot].steps[self.contexts.reqs[slot].steps.len() - 1].placed;
                     if !placed {
                         all = false;
+                        break;
                     }
                     k += 1;
                 }
@@ -1288,22 +1287,32 @@ impl Serving {
             lemma_same_links(pre, *self, Set::empty());
         }
 
-        // The answer as the scheduler now judges it, and every row of it.
+        // The answer as the scheduler now judges it, and every row of it, checked in `O(B)`.
         let formed = self.scheduler.question() < u64::MAX && self.scheduler.formed(&batches);
         let mut valid = formed && match self.scheduler.check(&batches) {
             Ok(()) => true,
             Err(_) => false,
-        } && covers(&batches, &planned);
+        };
+        let mentioned = batch_requests(&batches);
+        let mut seen_slots: DenseMap<usize, ()> = DenseMap::new();
+        let mut planned_reqs: DenseMap<RequestId, ()> = DenseMap::new();
         let mut k: usize = 0;
         while k < planned.len() && valid
             invariant
                 self.spec_inv(),
                 k <= planned@.len(),
+                mentioned.wf(),
+                seen_slots.wf(),
+                planned_reqs.wf(),
+                forall|r: RequestId| mentioned.dom_spec().contains(r)
+                    <==> #[trigger] crate::scheduler::spec_batches_mention(batches@, r),
+                valid ==> forall|s: usize| seen_slots.dom_spec().contains(s)
+                    <==> exists|j: int| 0 <= j < k && (#[trigger] planned@[j]).row.slot == s,
+                valid ==> forall|r: RequestId| planned_reqs.dom_spec().contains(r)
+                    <==> exists|j: int| 0 <= j < k && (#[trigger] planned@[j]).row.request == r,
                 valid ==> self.scheduler.spec_question() < u64::MAX,
                 valid ==> self.scheduler.spec_batches_formed(batches@),
                 valid ==> self.scheduler.spec_batches_valid(batches@),
-                valid ==> forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches@, r)
-                    ==> spec_planned_has(planned@, r),
                 valid ==> forall|j: int| 0 <= j < k ==> {
                     &&& spec_launchable(*self, #[trigger] planned@[j])
                     &&& crate::scheduler::spec_batches_mention(batches@, planned@[j].row.request)
@@ -1311,25 +1320,80 @@ impl Serving {
                 valid ==> forall|i: int, j: int| 0 <= i < j < k ==> (#[trigger] planned@[i]).row.slot != (#[trigger] planned@[j]).row.slot,
             decreases planned@.len() - k,
         {
-            let fits = self.launchable(&planned[k]) && mentions(&batches, planned[k].row.request);
-            let mut distinct = true;
-            let mut i: usize = 0;
-            while i < k && distinct
-                invariant
-                    i <= k,
-                    k < planned@.len(),
-                    distinct ==> forall|j: int| 0 <= j < i ==> planned@[j].row.slot != planned@[k as int].row.slot,
-                decreases k - i,
-            {
-                if planned[i].row.slot == planned[k].row.slot {
-                    distinct = false;
-                }
-                i += 1;
-            }
-            if !fits || !distinct {
+            let req = planned[k].row.request;
+            let slot = planned[k].row.slot;
+            let fits = self.launchable(&planned[k])
+                && mentioned.contains_key(&req)
+                && !seen_slots.contains_key(&slot);
+            if !fits {
                 valid = false;
+            } else {
+                let ghost pre_slots = seen_slots;
+                let ghost pre_reqs = planned_reqs;
+                let _ = seen_slots.insert(slot, ());
+                let _ = planned_reqs.insert(req, ());
+                proof {
+                    assert forall|j: int| 0 <= j < k implies (#[trigger] planned@[j]).row.slot != slot by {
+                        if planned@[j].row.slot == slot {
+                            assert(exists|j0: int| 0 <= j0 < k && (#[trigger] planned@[j0]).row.slot == slot);
+                            assert(pre_slots.dom_spec().contains(slot));
+                        }
+                    };
+                    assert forall|s: usize| seen_slots.dom_spec().contains(s)
+                        <==> exists|j: int| 0 <= j < k + 1 && (#[trigger] planned@[j]).row.slot == s by {
+                        if s == slot {
+                            assert(planned@[k as int].row.slot == slot);
+                        } else {
+                            assert(seen_slots.dom_spec().contains(s) == pre_slots.dom_spec().contains(s));
+                            if exists|j: int| 0 <= j < k + 1 && planned@[j].row.slot == s {
+                                let j = choose|j: int| 0 <= j < k + 1 && planned@[j].row.slot == s;
+                                assert(j < k as int);
+                            }
+                        }
+                    };
+                    assert forall|r: RequestId| planned_reqs.dom_spec().contains(r)
+                        <==> exists|j: int| 0 <= j < k + 1 && (#[trigger] planned@[j]).row.request == r by {
+                        if r == req {
+                            assert(planned@[k as int].row.request == req);
+                        } else {
+                            assert(planned_reqs.dom_spec().contains(r) == pre_reqs.dom_spec().contains(r));
+                            if exists|j: int| 0 <= j < k + 1 && planned@[j].row.request == r {
+                                let j = choose|j: int| 0 <= j < k + 1 && planned@[j].row.request == r;
+                                assert(j < k as int);
+                            }
+                        }
+                    };
+                }
             }
             k += 1;
+        }
+        if valid {
+            let mut m: usize = 0;
+            while m < mentioned.len() && valid
+                invariant
+                    mentioned.wf(),
+                    planned_reqs.wf(),
+                    m <= mentioned.keys_spec().len(),
+                    valid ==> forall|idx: int| 0 <= idx < m
+                        ==> planned_reqs.dom_spec().contains(#[trigger] mentioned.keys_spec()[idx]),
+                decreases mentioned.keys_spec().len() - m,
+            {
+                if !planned_reqs.contains_key(mentioned.key_at(m)) {
+                    valid = false;
+                }
+                m += 1;
+            }
+            proof {
+                if valid {
+                    assert forall|r: RequestId| #[trigger] crate::scheduler::spec_batches_mention(batches@, r)
+                        implies spec_planned_has(planned@, r) by {
+                        assert(mentioned.dom_spec().contains(r));
+                        assert(mentioned.keys_spec().to_set().contains(r));
+                        let idx = choose|idx: int| 0 <= idx < mentioned.keys_spec().len() && mentioned.keys_spec()[idx] == r;
+                        assert(planned_reqs.dom_spec().contains(mentioned.keys_spec()[idx]));
+                    };
+                }
+            }
         }
         if !valid {
             let ghost taken = *self;
@@ -1468,13 +1532,34 @@ impl Serving {
             lemma_launched(before, *self, taken, lagged, planned@, batches@);
         }
 
-        // Each group's batch leaves with its rows.
+        // Bucket planned rows by group in one `O(B)` pass (preserving row order per group).
+        let mut buckets: DenseMap<GroupId, Vec<LaunchRow>> = DenseMap::new();
+        let mut pending_rows = reversed(planned);
+        while pending_rows.len() > 0
+            invariant
+                buckets.wf(),
+            decreases pending_rows@.len(),
+        {
+            match pending_rows.pop() {
+                Some(p) => {
+                    let group = p.group;
+                    let idx = buckets.insert_or_get_index(group, Vec::new());
+                    let mut rows: Vec<LaunchRow> = Vec::new();
+                    buckets.swap_val(idx, &mut rows);
+                    rows.push(p.row);
+                    buckets.swap_val(idx, &mut rows);
+                },
+                None => {},
+            }
+        }
+
+        // Each group's batch leaves with its bucketed rows.
         let mut slots: Vec<usize> = Vec::new();
-        let mut planned = planned;
         let mut launches = reversed(launches);
         while launches.len() > 0
             invariant
                 self.spec_inv(),
+                buckets.wf(),
             decreases launches@.len(),
         {
             let launch = match launches.pop() {
@@ -1482,25 +1567,19 @@ impl Serving {
                 None => break,
             };
             let group = launch.group();
-            let mut rows: Vec<LaunchRow> = Vec::new();
-            let mut rest: Vec<Planned> = Vec::new();
-            let mut others = reversed(planned);
-            while others.len() > 0
-                decreases others@.len(),
+            let rows = match buckets.remove(&group) {
+                Some(r) => r,
+                None => Vec::new(),
+            };
+            let mut j: usize = 0;
+            while j < rows.len()
+                invariant
+                    j <= rows@.len(),
+                decreases rows@.len() - j,
             {
-                match others.pop() {
-                    Some(p) => {
-                        if p.group == group {
-                            slots.push(p.row.slot);
-                            rows.push(p.row);
-                        } else {
-                            rest.push(p);
-                        }
-                    },
-                    None => {},
-                }
+                slots.push(rows[j].slot);
+                j += 1;
             }
-            planned = rest;
             let ghost before = *self;
             self.emit(Output::Launch(Launch { launch, rows }));
             proof {

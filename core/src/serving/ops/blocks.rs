@@ -590,35 +590,38 @@ impl Serving {
             && self.entries@[s].unwrap().handoff == Some(Handoff::Import)
     }
 
-    /// Whether any live request currently has a pending handoff import.
+    /// Whether any live request currently has a pending handoff import (`O(1)` via the cached
+    /// entry count).
     pub fn has_pending_imports(&self) -> (res: bool)
         requires
             self.wf(),
         ensures
             res == self.spec_has_pending_imports(),
     {
-        let mut i: usize = 0;
-        while i < self.entries.len()
-            invariant
-                i <= self.entries@.len(),
-                forall|s: int| 0 <= s < i ==> !(
+        let res = self.pending_imports > 0;
+        proof {
+            reveal(spec_counts_inv);
+            if res {
+                crate::collections::lemma_seq_sum_pos(self.entries@, spec_pending_import_fn());
+                let s = choose|s: int|
+                    0 <= s < self.entries@.len()
+                        && spec_pending_import_fn()(self.entries@[s]) > 0;
+                assert(self.entries@[s] is Some);
+            } else {
+                assert forall|s: int| 0 <= s < self.entries@.len() implies !(
                     (#[trigger] self.entries@[s]) is Some
                     && self.entries@[s].unwrap().ended is None
                     && self.entries@[s].unwrap().handoff == Some(Handoff::Import)
-                ),
-            decreases self.entries@.len() - i,
-        {
-            if let Some(e) = &self.entries[i] {
-                if e.ended.is_none() && matches!(e.handoff, Some(Handoff::Import)) {
-                    proof {
-                        assert(self.entries@[i as int] is Some);
-                    }
-                    return true;
-                }
+                ) by {
+                    crate::collections::lemma_seq_sum_at(
+                        self.entries@,
+                        s,
+                        spec_pending_import_fn(),
+                    );
+                };
             }
-            i += 1;
         }
-        false
+        res
     }
 
     /// Whether a waiting/preempted request may be admitted now: while handoff imports are pending,

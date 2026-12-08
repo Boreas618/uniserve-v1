@@ -244,7 +244,7 @@ impl Serving {
         // `Contexts` registers the request in its lowest free slot, which holds no request.
         let slot = self.contexts.first_free();
         let mut none: Vec<(usize, usize)> = Vec::new();
-        let registered = copy_tokens(&prompt);
+        let registered = copy_vec(&prompt);
         let ghost rows = inputs@;
         let ghost key = salt@;
         self.contexts.take(CtxInput::AddRequest {
@@ -386,18 +386,7 @@ impl Serving {
 
         // The slot's entry, and the request's number.
         let ghost unextended = *self;
-        while self.entries.len() <= slot
-            invariant
-                self.wf(),
-                Serving::spec_same_machines(unextended, *self),
-                self.entries@.len() >= unextended.entries@.len(),
-                forall|s: int| 0 <= s < unextended.entries@.len() ==> #[trigger] self.entries@[s] == unextended.entries@[s],
-                forall|s: int| unextended.entries@.len() <= s < self.entries@.len() ==> (#[trigger] self.entries@[s]) is None,
-                self.entries@.len() <= if (slot as int) < unextended.entries@.len() { unextended.entries@.len() as int } else { slot as int + 1 },
-            decreases slot + 1 - self.entries@.len(),
-        {
-            self.entries.push(None);
-        }
+        self.extend_entries(slot);
         let import_top = match import {
             Some(through) => through,
             None => 0,
@@ -494,18 +483,7 @@ impl Serving {
 
         // The slot's entry, and the request's number.
         let ghost unextended = *self;
-        while self.entries.len() <= slot
-            invariant
-                self.wf(),
-                Serving::spec_same_machines(unextended, *self),
-                self.entries@.len() >= unextended.entries@.len(),
-                forall|s: int| 0 <= s < unextended.entries@.len() ==> #[trigger] self.entries@[s] == unextended.entries@[s],
-                forall|s: int| unextended.entries@.len() <= s < self.entries@.len() ==> (#[trigger] self.entries@[s]) is None,
-                self.entries@.len() <= if (slot as int) < unextended.entries@.len() { unextended.entries@.len() as int } else { slot as int + 1 },
-            decreases slot + 1 - self.entries@.len(),
-        {
-            self.entries.push(None);
-        }
+        self.extend_entries(slot);
         self.put_entry(slot, Some(Entry {
             id: request,
             group: home,

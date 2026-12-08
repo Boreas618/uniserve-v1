@@ -6,51 +6,6 @@ use super::*;
 
 verus! {
 
-/// Whether `wave` already contains `request`.
-fn wave_contains(wave: &Vec<RequestId>, request: RequestId) -> (res: bool)
-    ensures
-        res <==> wave@.contains(request),
-{
-    let mut i: usize = 0;
-    while i < wave.len()
-        invariant
-            0 <= i <= wave@.len(),
-            forall|k: int| 0 <= k < i ==> (#[trigger] wave@[k]) != request,
-        decreases wave@.len() - i,
-    {
-        if wave[i] == request {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Copies `wave` so iteration over selected wave requests does not alias `&mut self`.
-fn copy_wave(wave: &Vec<RequestId>) -> (res: Vec<RequestId>)
-    ensures
-        res@ == wave@,
-{
-    let mut out: Vec<RequestId> = Vec::with_capacity(wave.len());
-    let mut i: usize = 0;
-    while i < wave.len()
-        invariant
-            0 <= i <= wave@.len(),
-            out@ == wave@.subrange(0, i as int),
-        decreases wave@.len() - i,
-    {
-        out.push(wave[i]);
-        i += 1;
-        proof {
-            assert(out@ =~= wave@.subrange(0, i as int));
-        }
-    }
-    proof {
-        assert(out@ =~= wave@);
-    }
-    out
-}
-
 impl Serving {
     /// The scheduler admits nothing from now on; every preempted request leaves at once, and
     /// every request, once `deadline` passed; with `lend`, a request still running then leaves
@@ -243,7 +198,8 @@ impl Serving {
     }
 
     /// Selects up to `spec_wave_limit()` highest-slot running requests into `self.wave.active`
-    /// while a rolling-wave lending drain is active before its hard fallback deadline.
+    /// while a rolling-wave lending drain is active before its hard fallback deadline, in one
+    /// reverse pass over the slots (`O(E)` instead of repeated scans).
     fn advance_wave(&mut self)
         requires
             old(self).spec_inv(),
@@ -261,56 +217,97 @@ impl Serving {
         } else {
             2
         };
-        while self.wave.active.len() < limit
+        if self.wave.active.len() >= limit || self.unheld_live == 0 {
+            return;
+        }
+        let mut seen: DenseMap<RequestId, ()> = DenseMap::new();
+        let mut i: usize = 0;
+        while i < self.wave.active.len()
+            invariant
+                seen.wf(),
+                0 <= i <= self.wave.active@.len(),
+                forall|r: RequestId| seen.dom_spec().contains(r)
+                    <==> exists|j: int| 0 <= j < i && (#[trigger] self.wave.active@[j]) == r,
+            decreases self.wave.active@.len() - i,
+        {
+            let id = self.wave.active[i];
+            let ghost pre_seen = seen;
+            let _ = seen.insert(id, ());
+            proof {
+                assert forall|r: RequestId| seen.dom_spec().contains(r)
+                    <==> exists|j: int| 0 <= j < i + 1 && (#[trigger] self.wave.active@[j]) == r by {
+                    if seen.dom_spec().contains(r) {
+                        if r == id {
+                            assert(self.wave.active@[i as int] == r);
+                        } else {
+                            assert(pre_seen.dom_spec().contains(r));
+                            let j = choose|j: int| 0 <= j < i && self.wave.active@[j] == r;
+                            assert(0 <= j < i + 1 && self.wave.active@[j] == r);
+                        }
+                    }
+                    if exists|j: int| 0 <= j < i + 1 && self.wave.active@[j] == r {
+                        let j = choose|j: int| 0 <= j < i + 1 && self.wave.active@[j] == r;
+                        if j == i as int {
+                            assert(r == id);
+                        } else {
+                            assert(pre_seen.dom_spec().contains(r));
+                        }
+                    }
+                };
+            }
+            i += 1;
+        }
+        proof {
+            assert forall|r: RequestId| seen.dom_spec().contains(r) <==> self.wave.active@.contains(r) by {
+                if seen.dom_spec().contains(r) {
+                    let j = choose|j: int| 0 <= j < self.wave.active@.len() && self.wave.active@[j] == r;
+                    assert(self.wave.active@[j] == r);
+                }
+                if self.wave.active@.contains(r) {
+                    let j = choose|j: int| 0 <= j < self.wave.active@.len() && self.wave.active@[j] == r;
+                    assert(0 <= j < self.wave.active@.len() && self.wave.active@[j] == r);
+                }
+            };
+        }
+        let mut cursor: usize = self.entries.len();
+        while cursor > 0 && self.wave.active.len() < limit
             invariant
                 self.spec_inv(),
                 self.cordoned && self.lend && self.fallback.is_some(),
                 limit == self.spec_wave_limit(),
-            decreases limit - self.wave.active@.len(),
+                0 <= cursor <= self.entries@.len(),
+                self.wave.active@.len() <= limit,
+                seen.wf(),
+                forall|r: RequestId| seen.dom_spec().contains(r) <==> self.wave.active@.contains(r),
+            decreases cursor,
         {
-            let mut picked: Option<RequestId> = None;
-            let mut cursor: usize = self.entries.len();
-            while cursor > 0
-                invariant
-                    self.spec_inv(),
-                    0 <= cursor <= self.entries@.len(),
-                    match picked {
-                        Some(req) => !self.wave.active@.contains(req),
-                        None => true,
-                    },
-                decreases cursor,
-            {
-                let slot = cursor - 1;
-                cursor = slot;
-                if slot >= self.contexts.reqs.len() {
-                    continue;
-                }
-                let candidate = match &self.entries[slot] {
-                    Some(e) if e.ended.is_none() && e.handoff.is_none() && !e.lend_due => Some(e.id),
-                    _ => None,
-                };
-                if let Some(id) = candidate {
-                    let runs = match self.contexts.reqs[slot].state {
-                        RequestState::Running => true,
-                        _ => false,
-                    };
-                    let held = match self.slot_of(id) {
-                        Some(s) => s == slot,
-                        None => false,
-                    };
-                    if runs && held && !wave_contains(&self.wave.active, id) {
-                        picked = Some(id);
-                        break;
-                    }
-                }
+            let slot = cursor - 1;
+            cursor = slot;
+            if slot >= self.contexts.reqs.len() {
+                continue;
             }
-            match picked {
-                Some(id) => {
+            let candidate = match &self.entries[slot] {
+                Some(e) if e.ended.is_none() && e.handoff.is_none() && !e.lend_due => Some(e.id),
+                _ => None,
+            };
+            if let Some(id) = candidate {
+                let runs = match self.contexts.reqs[slot].state {
+                    RequestState::Running => true,
+                    _ => false,
+                };
+                let held = match self.slot_of(id) {
+                    Some(s) => s == slot,
+                    None => false,
+                };
+                if runs && held && !seen.contains_key(&id) {
                     let ghost pre = *self;
                     let ghost before = self.wave.active@;
+                    let ghost pre_seen = seen;
                     self.wave.active.push(id);
+                    let _ = seen.insert(id, ());
                     proof {
                         reveal(spec_wave_state_inv);
+                        assert(!before.contains(id));
                         assert forall|a: int, b: int| 0 <= a < b < self.wave.active@.len()
                             implies (#[trigger] self.wave.active@[a]) != (#[trigger] self.wave.active@[b])
                         by {
@@ -323,10 +320,25 @@ impl Serving {
                                 assert(!before.contains(id));
                             }
                         };
+                        assert forall|r: RequestId| seen.dom_spec().contains(r) <==> self.wave.active@.contains(r) by {
+                            if r == id {
+                                assert(self.wave.active@[before.len() as int] == id);
+                            } else {
+                                assert(seen.dom_spec().contains(r) == pre_seen.dom_spec().contains(r));
+                                if before.contains(r) {
+                                    let j = choose|j: int| 0 <= j < before.len() && before[j] == r;
+                                    assert(self.wave.active@[j] == r);
+                                }
+                                if self.wave.active@.contains(r) {
+                                    let j = choose|j: int| 0 <= j < self.wave.active@.len() && self.wave.active@[j] == r;
+                                    assert(j < before.len());
+                                    assert(before[j] == r);
+                                }
+                            }
+                        };
                         lemma_same_links(pre, *self, Set::empty());
                     }
-                },
-                None => break,
+                }
             }
         }
     }
@@ -375,12 +387,12 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
-        if !self.lend || !self.deadline_passed() {
+        if !self.lend || !self.deadline_passed() || self.ids.is_empty() {
             return;
         }
         if self.fallback.is_some() && !self.fallback_passed() {
             self.advance_wave();
-            let selected = copy_wave(&self.wave.active);
+            let selected = copy_vec(&self.wave.active);
             let mut i: usize = 0;
             while i < selected.len()
                 invariant
@@ -393,6 +405,9 @@ impl Serving {
                 }
                 i += 1;
             }
+            return;
+        }
+        if self.unlent_live == 0 {
             return;
         }
         let n = self.entries.len();
@@ -516,6 +531,9 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
+        if self.ids.is_empty() {
+            return;
+        }
         let n = self.entries.len();
         let mut slot: usize = 0;
         while slot < n
