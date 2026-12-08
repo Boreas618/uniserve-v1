@@ -161,6 +161,22 @@ fn isolation_salt(root: &[u8; 32], isolation_key: Option<u64>, adapter: u32) -> 
     salt
 }
 
+/// Returns `true` iff two context declaration lists agree on logical keying and retention
+/// semantics across layouts. Per-rank physical byte sizes (`bytes_per_position`) and display names
+/// (`name`) scale with tensor-parallel degree (e.g. `TP4 <-> TP2` doubles per-rank KV and GDN
+/// state bytes) and are intentionally ignored here; physical layout compatibility is verified by
+/// `SlotModelSignature`, `Numerics`, `block_size`, and Storage Server's `arena::plan`.
+fn decls_keying_compatible(a: &[ContextDecl], b: &[ContextDecl]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.kind == y.kind
+                && x.window == y.window
+                && x.by_content == y.by_content
+                && x.ahead == y.ahead
+                && x.after == y.after
+        })
+}
+
 /// Returns the inclusive-exclusive block range `[start, end)` required for appended context `ctx`
 /// at prefix depth `blocks` blocks, respecting both sliding `window` and `after` lookahead.
 fn appended_block_range(
@@ -189,6 +205,7 @@ struct CandidatePrefix {
     isolation_key: Option<u64>,
     adapter: u32,
     blocks: usize,
+    holders: u64,
     score: u64,
 }
 
@@ -227,7 +244,13 @@ impl PrefixPin {
 /// Lifecycle phase of one temporary `seed_owner` on the target scheduler.
 enum SeedOwnerPhase {
     Importing,
-    Committing { remaining: usize },
+    /// `Request::Import` landed; waiting for all sibling `Importing` owners to finish before
+    /// submitting `Request::Commit` so `BufferPool::has_inflight_import_reuse` is guaranteed false
+    /// across overlapping multi-group shared prefixes.
+    Imported,
+    Committing {
+        remaining: usize,
+    },
     Done,
 }
 
@@ -300,6 +323,11 @@ impl Scheduler {
 
         let candidates = self.extract_candidate_prefixes();
         if candidates.is_empty() {
+            tracing::info!(
+                scheduler = self.index,
+                active_requests = self.cache.len(),
+                "predecessor cross-layout prefix pin found no candidate shared prefixes"
+            );
             let _ = reply.send(Vec::new());
             return;
         }
@@ -315,6 +343,12 @@ impl Scheduler {
                 .get(home)
                 .is_none_or(|g| g.held >= g.capacity.slots)
             {
+                tracing::info!(
+                    scheduler = self.index,
+                    home,
+                    candidate_blocks = candidate.blocks,
+                    "predecessor cross-layout prefix pin skipped candidate: group slots full"
+                );
                 continue;
             }
             let root = self.prefix_key_root(home);
@@ -356,6 +390,16 @@ impl Scheduler {
                 &shared_set,
                 &tier_set,
             ) else {
+                tracing::info!(
+                    scheduler = self.index,
+                    home,
+                    candidate_blocks = candidate.blocks,
+                    holders = candidate.holders,
+                    shared_blocks = shared_set.len(),
+                    tier_blocks = tier_set.len(),
+                    "predecessor cross-layout prefix pin skipped candidate: required blocks or \
+                     overwritten snapshot unavailable in device/host catalogue"
+                );
                 continue;
             };
 
@@ -463,6 +507,13 @@ impl Scheduler {
 
         let began = Instant::now();
         if !self.budget.prefix_caching || prefixes.is_empty() || self.block_size == 0 {
+            tracing::info!(
+                scheduler = self.index,
+                prefix_caching = self.budget.prefix_caching,
+                prefixes = prefixes.len(),
+                block_size = self.block_size,
+                "target cross-layout prefix seed skipped before import"
+            );
             let _ = reply.send(SeedSummary::default());
             return;
         }
@@ -476,14 +527,30 @@ impl Scheduler {
         let mut owners: HashMap<OwnerId, SeedingOwner> = HashMap::new();
 
         for prefix in prefixes {
+            let numerics_ok = prefix.pred_numerics == self.numerics;
+            let block_size_ok = prefix.block_size == self.block_size;
+            let contexts_ok = prefix.contexts == self.contexts;
+            let overwritten_ok = prefix.overwritten == self.overwritten;
+            let decls_ok = decls_keying_compatible(&prefix.decls, target_decls);
             if prefix.blocks == 0
                 || prefix.tables.is_empty()
-                || prefix.pred_numerics != self.numerics
-                || prefix.block_size != self.block_size
-                || prefix.contexts != self.contexts
-                || prefix.overwritten != self.overwritten
-                || prefix.decls.as_slice() != target_decls
+                || !numerics_ok
+                || !block_size_ok
+                || !contexts_ok
+                || !overwritten_ok
+                || !decls_ok
             {
+                tracing::info!(
+                    scheduler = self.index,
+                    blocks = prefix.blocks,
+                    tables = prefix.tables.len(),
+                    numerics_ok,
+                    block_size_ok,
+                    contexts_ok,
+                    overwritten_ok,
+                    decls_ok,
+                    "target cross-layout prefix seed skipped incompatible predecessor prefix"
+                );
                 continue;
             }
 
@@ -491,9 +558,21 @@ impl Scheduler {
                 // Class B2-A applies strictly to cross-layout transitions (`lend_root` differs);
                 // same-layout epochs share `kv_ro` directly (Class B1).
                 if self.prefix_lend_root(home) == prefix.pred_lend_root {
+                    tracing::info!(
+                        scheduler = self.index,
+                        home,
+                        "target cross-layout prefix seed skipped same-layout lend_root"
+                    );
                     continue;
                 }
                 if self.groups[home].held >= self.groups[home].capacity.slots {
+                    tracing::info!(
+                        scheduler = self.index,
+                        home,
+                        held = self.groups[home].held,
+                        slots = self.groups[home].capacity.slots,
+                        "target cross-layout prefix seed skipped group: no free owner slot"
+                    );
                     continue;
                 }
 
@@ -530,8 +609,14 @@ impl Scheduler {
         }
 
         if owners.is_empty() {
+            let elapsed_ms = began.elapsed().as_millis() as u64;
+            tracing::info!(
+                scheduler = self.index,
+                elapsed_ms,
+                "target cross-layout prefix seed queued zero import owners"
+            );
             let _ = reply.send(SeedSummary {
-                elapsed_ms: began.elapsed().as_millis() as u64,
+                elapsed_ms,
                 ..SeedSummary::default()
             });
             return;
@@ -650,18 +735,45 @@ impl Scheduler {
         let mut carrier_group: Option<runtime::GroupId> = None;
         let handled = match (request, completion) {
             (
-                Some(runtime::Request::Pin { owner, keys, .. }),
+                Some(runtime::Request::Pin {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                }),
                 Completion::Pinned { blocks, .. },
             ) if pin.owners.contains_key(owner) => {
                 if let Some(state) = pin.owners.get_mut(owner) {
                     if blocks.len() < keys.len() {
+                        tracing::info!(
+                            scheduler = self.index,
+                            owner = owner.0,
+                            class,
+                            at,
+                            requested = keys.len(),
+                            pinned = blocks.len(),
+                            "predecessor cross-layout prefix pin returned short; dropping prefix"
+                        );
                         state.failed = true;
                     }
                     state.pending_ops = state.pending_ops.saturating_sub(1);
                 }
                 true
             }
-            (Some(runtime::Request::Pin { owner, .. }), _) if pin.owners.contains_key(owner) => {
+            (
+                Some(runtime::Request::Pin {
+                    owner, class, at, ..
+                }),
+                other,
+            ) if pin.owners.contains_key(owner) => {
+                tracing::info!(
+                    scheduler = self.index,
+                    owner = owner.0,
+                    class,
+                    at,
+                    ?other,
+                    "predecessor cross-layout prefix pin failed; dropping prefix"
+                );
                 if let Some(state) = pin.owners.get_mut(owner) {
                     state.failed = true;
                     state.pending_ops = state.pending_ops.saturating_sub(1);
@@ -690,7 +802,20 @@ impl Scheduler {
                 follow_up_pin = Some((*owner, *class, *at, keys.clone()));
                 true
             }
-            (Some(runtime::Request::Load { owner, .. }), _) if pin.owners.contains_key(owner) => {
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                other,
+            ) if pin.owners.contains_key(owner) => {
+                tracing::info!(
+                    scheduler = self.index,
+                    owner = owner.0,
+                    class,
+                    at,
+                    ?other,
+                    "predecessor cross-layout prefix host load failed; dropping prefix"
+                );
                 if let Some(state) = pin.owners.get_mut(owner) {
                     state.failed = true;
                     state.pending_ops = state.pending_ops.saturating_sub(1);
@@ -704,6 +829,14 @@ impl Scheduler {
                     && let Some(state) = pin.owners.get_mut(&owner)
                 {
                     if !matches!(completion, Completion::Loaded | Completion::Duplicate) {
+                        tracing::info!(
+                            scheduler = self.index,
+                            owner = owner.0,
+                            copy = copy.0,
+                            ?completion,
+                            "predecessor cross-layout prefix host load finish failed; dropping \
+                             prefix"
+                        );
                         state.failed = true;
                     }
                     state.pending_ops = state.pending_ops.saturating_sub(1);
@@ -792,20 +925,7 @@ impl Scheduler {
             return false;
         };
 
-        enum Action {
-            None,
-            SubmitCommits {
-                owner: OwnerId,
-                home: usize,
-                prefix: Box<PinnedSharedPrefix>,
-            },
-            DetachOwner {
-                owner: OwnerId,
-                home: usize,
-            },
-        }
-
-        let mut action = Action::None;
+        let mut detach_owner: Option<(OwnerId, usize)> = None;
         let handled = match (req, completion) {
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. })
                 if seed.owners.contains_key(owner) =>
@@ -813,44 +933,47 @@ impl Scheduler {
                 if let Some(state) = seed.owners.get_mut(owner) {
                     let count: u64 = tables.iter().map(|(_, _, c)| u64::from(*c)).sum();
                     state.imported_blocks = count;
-                    action = Action::SubmitCommits {
-                        owner: state.owner,
-                        home: state.home,
-                        prefix: Box::new(state.prefix.clone()),
-                    };
+                    state.phase = SeedOwnerPhase::Imported;
                 }
                 true
             }
             (runtime::Request::Import { owner, .. }, other) if seed.owners.contains_key(owner) => {
                 tracing::info!(
+                    scheduler = self.index,
                     owner = owner.0,
                     ?other,
                     "cross-layout prefix seed import did not land; skipping prefix"
                 );
                 if let Some(state) = seed.owners.get_mut(owner) {
                     state.phase = SeedOwnerPhase::Done;
-                    action = Action::DetachOwner {
-                        owner: state.owner,
-                        home: state.home,
-                    };
+                    detach_owner = Some((state.owner, state.home));
                 }
                 true
             }
-            (runtime::Request::Commit { owner, .. }, completion)
-                if seed.owners.contains_key(owner) =>
-            {
+            (
+                runtime::Request::Commit {
+                    owner, class, at, ..
+                },
+                completion,
+            ) if seed.owners.contains_key(owner) => {
                 if let Some(state) = seed.owners.get_mut(owner) {
                     if matches!(completion, Completion::Committed | Completion::Duplicate) {
                         state.committed_blocks += 1;
+                    } else {
+                        tracing::info!(
+                            scheduler = self.index,
+                            owner = owner.0,
+                            class,
+                            at,
+                            ?completion,
+                            "cross-layout prefix seed commit did not commit block"
+                        );
                     }
                     if let SeedOwnerPhase::Committing { remaining } = &mut state.phase {
                         *remaining = remaining.saturating_sub(1);
                         if *remaining == 0 {
                             state.phase = SeedOwnerPhase::Done;
-                            action = Action::DetachOwner {
-                                owner: state.owner,
-                                home: state.home,
-                            };
+                            detach_owner = Some((state.owner, state.home));
                         }
                     }
                 }
@@ -863,14 +986,49 @@ impl Scheduler {
             return false;
         }
 
-        match action {
-            Action::None => {}
-            Action::SubmitCommits {
+        if let Some((owner, home)) = detach_owner {
+            self.detaching.insert(owner, home);
+            self.pair.submit(runtime::Request::Detach {
                 owner,
-                home,
-                prefix,
-            } => {
-                let commits = self.build_target_commits(home, &prefix);
+                after: Vec::new(),
+            });
+        }
+
+        // Phase 1 -> Phase 2 barrier: submit `Request::Commit { after: [] }` only once EVERY
+        // sibling `seed_owner`'s `Request::Import` has finished, guaranteeing
+        // `BufferPool::has_inflight_import_reuse` is false across overlapping multi-group
+        // shared prefixes, and deduplicating identical `(home, class, key)` commits across owners.
+        let ready_to_commit = self.prefix_seed.as_ref().is_some_and(|seed| {
+            seed.owners
+                .values()
+                .all(|o| !matches!(o.phase, SeedOwnerPhase::Importing))
+                && seed
+                    .owners
+                    .values()
+                    .any(|o| matches!(o.phase, SeedOwnerPhase::Imported))
+        });
+        if ready_to_commit {
+            let mut imported_owners: Vec<(OwnerId, usize, PinnedSharedPrefix)> = self
+                .prefix_seed
+                .as_ref()
+                .map(|seed| {
+                    seed.owners
+                        .values()
+                        .filter(|o| matches!(o.phase, SeedOwnerPhase::Imported))
+                        .map(|o| (o.owner, o.home, o.prefix.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            imported_owners.sort_by_key(|(owner, _, _)| owner.0);
+
+            let tokens = u16::try_from(self.block_size).unwrap_or(u16::MAX);
+            let mut seen_commits: HashSet<(usize, u8, Key)> = HashSet::new();
+            for (owner, home, prefix) in imported_owners {
+                let commits: Vec<(u8, u32, Key)> = self
+                    .build_target_commits(home, &prefix)
+                    .into_iter()
+                    .filter(|&(class, _, key)| seen_commits.insert((home, class, key)))
+                    .collect();
                 if commits.is_empty() {
                     if let Some(seed) = self.prefix_seed.as_mut()
                         && let Some(state) = seed.owners.get_mut(&owner)
@@ -884,7 +1042,6 @@ impl Scheduler {
                     });
                 } else {
                     let count = commits.len();
-                    let tokens = u16::try_from(self.block_size).unwrap_or(u16::MAX);
                     for (class, at, key) in commits {
                         self.pair.submit_unstamped_commit(runtime::Request::Commit {
                             owner,
@@ -901,13 +1058,6 @@ impl Scheduler {
                         state.phase = SeedOwnerPhase::Committing { remaining: count };
                     }
                 }
-            }
-            Action::DetachOwner { owner, home } => {
-                self.detaching.insert(owner, home);
-                self.pair.submit(runtime::Request::Detach {
-                    owner,
-                    after: Vec::new(),
-                });
             }
         }
 
@@ -947,11 +1097,19 @@ impl Scheduler {
                     seed.awaiting_lists = Some(queued);
                 }
             } else if let Some(seed) = self.prefix_seed.take() {
+                let elapsed_ms = seed.began.elapsed().as_millis() as u64;
+                tracing::info!(
+                    scheduler = self.index,
+                    imported_blocks,
+                    committed_blocks = 0,
+                    elapsed_ms,
+                    "cross-layout shared prefix seeding finished with zero committed blocks"
+                );
                 let _ = seed.reply.send(SeedSummary {
                     prefixes: 0,
                     imported_blocks,
                     committed_blocks: 0,
-                    elapsed_ms: seed.began.elapsed().as_millis() as u64,
+                    elapsed_ms,
                 });
             }
         }
@@ -1023,7 +1181,15 @@ impl Scheduler {
     }
 
     /// Extracts up to [`MAX_SEED_PREFIXES`] deduplicated hot shared prefixes from active running
-    /// requests on this predecessor scheduler, ranked by `(holders * blocks)`.
+    /// requests on this predecessor scheduler, ranked by `(holders >= 2, holders * blocks, blocks)`.
+    ///
+    /// Within each `(home, isolation_key, adapter)` partition, prompts are sorted lexicographically
+    /// so every maximal multi-request prefix branch in the trie appears as an adjacent pair's LCP
+    /// (`adj_aligned[i]`) over a contiguous slice `[lo..=hi]`. This generalizes cleanly to
+    /// arbitrary multi-tenant, multi-document, and hierarchical prefix workloads while strictly
+    /// keeping multi-request shared prefixes at their true common boundary (never expanding into a
+    /// single request's cached private suffix, which would misplace hybrid `overwritten` boundary
+    /// snapshots for all other lanes sharing the prefix).
     fn extract_candidate_prefixes(&self) -> Vec<CandidatePrefix> {
         let block_size = self.block_size;
         let max_after = self
@@ -1035,11 +1201,9 @@ impl Scheduler {
             .max()
             .unwrap_or(0);
 
-        // Group active text-only requests by `(home, isolation_key, adapter, first_block)` so
-        // requests sharing a prompt prefix are deduplicated cleanly — including continuations
-        // whose `entry.cached == 0` on this epoch.
-        type PrefixBucketKey = (usize, Option<u64>, u32, Vec<u32>);
-        let mut groups: BTreeMap<PrefixBucketKey, Vec<&super::entry::Entry>> = BTreeMap::new();
+        type PrefixPartitionKey = (usize, Option<u64>, u32);
+        let mut partitions: BTreeMap<PrefixPartitionKey, Vec<&super::entry::Entry>> =
+            BTreeMap::new();
         for (id, entry) in &self.cache {
             if entry.warm_up || entry.ended || entry.media.is_some() || !entry.images.is_empty() {
                 continue;
@@ -1050,73 +1214,126 @@ impl Scheduler {
             let Some(&home) = self.homes.get(id) else {
                 continue;
             };
-            let first_block = entry.prompt[..block_size].to_vec();
-            groups
-                .entry((
-                    home,
-                    entry.input.cache.isolation_key,
-                    entry.input.adapter,
-                    first_block,
-                ))
+            partitions
+                .entry((home, entry.input.cache.isolation_key, entry.input.adapter))
                 .or_default()
                 .push(entry);
         }
 
         let mut candidates = Vec::new();
-        for ((home, isolation_key, adapter, _), entries) in groups {
-            let max_cached_tokens = entries.iter().map(|e| e.cached as usize).max().unwrap_or(0);
+        for ((home, isolation_key, adapter), mut entries) in partitions {
+            entries.sort_by(|a, b| a.prompt.as_slice().cmp(b.prompt.as_slice()));
 
-            let (prefix_tokens, sample_prompt) = if entries.len() >= 2 {
-                // Longest common prefix across all active requests in this bucket.
-                let first = &entries[0].prompt;
-                let mut lcp = first.len();
-                for entry in &entries[1..] {
-                    lcp = lcp.min(common_prefix_len(first, &entry.prompt));
+            if entries.len() >= 2 {
+                // Adjacent block-aligned LCPs (accounting for `max_after` lookahead tokens so every
+                // block in `0..blocks` — including `after > 0` contexts such as MTP — agrees across
+                // the entire contiguous holder range `[lo..=hi]`).
+                let adj_aligned: Vec<usize> = entries
+                    .windows(2)
+                    .map(|pair| {
+                        let lcp = common_prefix_len(&pair[0].prompt, &pair[1].prompt);
+                        lcp.saturating_sub(max_after) / block_size * block_size
+                    })
+                    .collect();
+
+                let mut seen_nodes: HashSet<(usize, usize, usize)> = HashSet::new();
+                for (i, &depth) in adj_aligned.iter().enumerate() {
+                    if depth < block_size {
+                        continue;
+                    }
+                    let mut lo = i;
+                    while lo > 0 && adj_aligned[lo - 1] >= depth {
+                        lo -= 1;
+                    }
+                    let mut hi = i + 1;
+                    while hi + 1 < entries.len() && adj_aligned[hi] >= depth {
+                        hi += 1;
+                    }
+                    if !seen_nodes.insert((lo, hi, depth)) {
+                        continue;
+                    }
+                    let blocks = depth / block_size;
+                    let slice_len = depth.saturating_add(max_after);
+                    let rep = entries[lo].prompt.as_slice();
+                    if rep.len() < slice_len {
+                        continue;
+                    }
+                    let holders = (hi - lo + 1) as u64;
+                    let score = holders.saturating_mul(blocks as u64);
+                    candidates.push(CandidatePrefix {
+                        home,
+                        prompt_prefix: rep[..slice_len].to_vec(),
+                        isolation_key,
+                        adapter,
+                        blocks,
+                        holders,
+                        score,
+                    });
                 }
-                let aligned_lcp = lcp.saturating_sub(max_after) / block_size * block_size;
-                let depth = aligned_lcp.max(max_cached_tokens / block_size * block_size);
-                // Pick a representative prompt at least `depth + max_after` long.
-                let rep = entries
-                    .iter()
-                    .find(|e| e.prompt.len() >= depth.saturating_add(max_after))
-                    .map(|e| e.prompt.as_slice())
-                    .unwrap_or(first.as_slice());
-                (depth, rep)
-            } else {
-                let entry = entries[0];
-                let depth = if max_cached_tokens >= block_size {
-                    max_cached_tokens / block_size * block_size
+
+                // Isolated requests sharing `< block_size` tokens with both sorted neighbors may
+                // still contribute lower-priority single-holder warm candidates without ever
+                // displacing or expanding multi-request shared prefixes.
+                for (idx, entry) in entries.iter().enumerate() {
+                    let shares_left = idx > 0 && adj_aligned[idx - 1] >= block_size;
+                    let shares_right = idx < adj_aligned.len() && adj_aligned[idx] >= block_size;
+                    if shares_left || shares_right {
+                        continue;
+                    }
+                    let cached_tokens = entry.cached as usize;
+                    let depth = if cached_tokens >= block_size {
+                        cached_tokens / block_size * block_size
+                    } else if entry.writes {
+                        entry.prompt.len().saturating_sub(max_after) / block_size * block_size
+                    } else {
+                        0
+                    };
+                    let blocks = depth / block_size;
+                    let slice_len = depth.saturating_add(max_after);
+                    if blocks == 0 || entry.prompt.len() < slice_len {
+                        continue;
+                    }
+                    candidates.push(CandidatePrefix {
+                        home,
+                        prompt_prefix: entry.prompt[..slice_len].to_vec(),
+                        isolation_key,
+                        adapter,
+                        blocks,
+                        holders: 1,
+                        score: blocks as u64,
+                    });
+                }
+            } else if let Some(entry) = entries.first() {
+                let cached_tokens = entry.cached as usize;
+                let depth = if cached_tokens >= block_size {
+                    cached_tokens / block_size * block_size
                 } else if entry.writes {
                     entry.prompt.len().saturating_sub(max_after) / block_size * block_size
                 } else {
                     0
                 };
-                (depth, entry.prompt.as_slice())
-            };
-
-            let blocks = prefix_tokens / block_size;
-            if blocks == 0 {
-                continue;
+                let blocks = depth / block_size;
+                let slice_len = depth.saturating_add(max_after);
+                if blocks > 0 && entry.prompt.len() >= slice_len {
+                    candidates.push(CandidatePrefix {
+                        home,
+                        prompt_prefix: entry.prompt[..slice_len].to_vec(),
+                        isolation_key,
+                        adapter,
+                        blocks,
+                        holders: 1,
+                        score: blocks as u64,
+                    });
+                }
             }
-            let slice_len = prefix_tokens
-                .saturating_add(max_after)
-                .min(sample_prompt.len());
-            if slice_len < blocks.saturating_mul(block_size) {
-                continue;
-            }
-
-            let score = (entries.len() as u64).saturating_mul(blocks as u64);
-            candidates.push(CandidatePrefix {
-                home,
-                prompt_prefix: sample_prompt[..slice_len].to_vec(),
-                isolation_key,
-                adapter,
-                blocks,
-                score,
-            });
         }
 
-        candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.blocks.cmp(&a.blocks)));
+        candidates.sort_by(|a, b| {
+            (b.holders >= 2)
+                .cmp(&(a.holders >= 2))
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| b.blocks.cmp(&a.blocks))
+        });
         candidates.truncate(MAX_SEED_PREFIXES);
         candidates
     }
@@ -1265,6 +1482,13 @@ pub(crate) fn seed_from_predecessors(
 ) -> SeedSummary {
     let predecessors = active_predecessors(deployment, target_epoch);
     if predecessors.is_empty() || target_schedulers.is_empty() {
+        tracing::info!(
+            deployment,
+            target_epoch,
+            predecessors = predecessors.len(),
+            target_schedulers = target_schedulers.len(),
+            "cross-layout prefix seed skipped: no active co-resident predecessor scheduler"
+        );
         return SeedSummary::default();
     }
 
@@ -1284,6 +1508,7 @@ pub(crate) fn seed_from_predecessors(
 
     let mut pinned_all: Vec<PinnedSharedPrefix> = Vec::new();
     let mut guard = UnpinGuard(Vec::new());
+    let pred_epochs: Vec<u64> = predecessors.iter().map(|(e, _)| *e).collect();
 
     for (pred_epoch, pred_schedulers) in predecessors {
         if !crate::process::control::host::slots_prefix_compatible(
@@ -1291,11 +1516,12 @@ pub(crate) fn seed_from_predecessors(
             pred_epoch,
             target_epoch,
         ) {
-            tracing::debug!(
+            tracing::info!(
                 deployment,
                 pred_epoch,
                 target_epoch,
-                "skipping cross-layout prefix seed: predecessor model weights or KV encoding differ"
+                "cross-layout prefix seed skipped predecessor: model weights, KV encoding, or \
+                 prefix_caching differ"
             );
             continue;
         }
@@ -1304,12 +1530,22 @@ pub(crate) fn seed_from_predecessors(
             if pred_inbox.send(Message::PinSharedPrefixes(tx)).is_err() {
                 continue;
             }
-            if let Ok(pinned) = rx.recv_timeout(SEED_TIMEOUT)
-                && !pinned.is_empty()
-            {
-                let owners: Vec<OwnerId> = pinned.iter().map(|p| p.pred_owner).collect();
-                guard.0.push((pred_inbox, owners));
-                pinned_all.extend(pinned);
+            match rx.recv_timeout(SEED_TIMEOUT) {
+                Ok(pinned) if !pinned.is_empty() => {
+                    let owners: Vec<OwnerId> = pinned.iter().map(|p| p.pred_owner).collect();
+                    guard.0.push((pred_inbox, owners));
+                    pinned_all.extend(pinned);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        deployment,
+                        pred_epoch,
+                        target_epoch,
+                        ?error,
+                        "cross-layout prefix seed timed out or lost predecessor pin reply"
+                    );
+                }
             }
         }
         // Only seed from the newest compatible active predecessor epoch.
@@ -1319,8 +1555,16 @@ pub(crate) fn seed_from_predecessors(
     }
 
     if pinned_all.is_empty() {
+        let elapsed_ms = began.elapsed().as_millis() as u64;
+        tracing::info!(
+            deployment,
+            target_epoch,
+            ?pred_epochs,
+            elapsed_ms,
+            "cross-layout prefix seed pinned zero prefixes from active predecessors"
+        );
         return SeedSummary {
-            elapsed_ms: began.elapsed().as_millis() as u64,
+            elapsed_ms,
             ..SeedSummary::default()
         };
     }
@@ -1338,13 +1582,33 @@ pub(crate) fn seed_from_predecessors(
 
     let mut total = SeedSummary::default();
     for rx in replies {
-        if let Ok(part) = rx.recv_timeout(SEED_TIMEOUT) {
-            total.prefixes += part.prefixes;
-            total.imported_blocks += part.imported_blocks;
-            total.committed_blocks += part.committed_blocks;
+        match rx.recv_timeout(SEED_TIMEOUT) {
+            Ok(part) => {
+                total.prefixes += part.prefixes;
+                total.imported_blocks += part.imported_blocks;
+                total.committed_blocks += part.committed_blocks;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    deployment,
+                    target_epoch,
+                    ?error,
+                    "cross-layout prefix seed timed out or lost target seed reply"
+                );
+            }
         }
     }
     total.elapsed_ms = began.elapsed().as_millis() as u64;
+    if total.committed_blocks == 0 {
+        tracing::info!(
+            deployment,
+            target_epoch,
+            pinned_prefixes = pinned_all.len(),
+            imported_blocks = total.imported_blocks,
+            elapsed_ms = total.elapsed_ms,
+            "cross-layout prefix seed completed with zero committed blocks"
+        );
+    }
     // Drop guard explicitly after every target import has completed so predecessor helper owners
     // detach cleanly.
     drop(guard);
@@ -1424,6 +1688,7 @@ mod tests {
         session: u32,
         seed_byte: u8,
         numerics_byte: u8,
+        page_scale: u64,
         host_tier: bool,
         prefix_caching: bool,
     ) -> (Scheduler, QueuePair, Arc<Mutex<Vec<PoolRequest>>>) {
@@ -1446,7 +1711,7 @@ mod tests {
                 context: Some(Context::Appended {
                     positions: block_size,
                 }),
-                pages: vec![(64, 64)],
+                pages: vec![(64 * page_scale, 64)],
             },
             // Class 1: overwritten recurrent GDN state
             Class {
@@ -1455,7 +1720,7 @@ mod tests {
                 tensors: [2; 32],
                 encoding: [seed_byte.wrapping_add(1); 32],
                 context: Some(Context::Overwritten),
-                pages: vec![(128, 64)],
+                pages: vec![(128 * page_scale, 64)],
             },
             // Class 2: appended MTP drafter (`after = 1`)
             Class {
@@ -1466,7 +1731,7 @@ mod tests {
                 context: Some(Context::Appended {
                     positions: block_size,
                 }),
-                pages: vec![(64, 64)],
+                pages: vec![(64 * page_scale, 64)],
             },
             // Class 3: trajectory class (no context)
             Class {
@@ -1654,10 +1919,21 @@ mod tests {
     #[test]
     fn cross_layout_prefix_seed_pins_imports_commits_and_learns_catalogue_including_overwritten_snapshot()
      {
+        // Predecessor models TP4 (`page_scale = 1`); target models TP2 (`page_scale = 2`), where
+        // per-rank `ContextDecl::bytes_per_position` doubles across layouts.
         let (mut pred, mut pred_pool, pred_stamped) =
-            hybrid_scheduler(1, 10, 0x11, 0xAA, true, true);
+            hybrid_scheduler(1, 10, 0x11, 0xAA, 1, true, true);
         let (mut target, mut target_pool, target_stamped) =
-            hybrid_scheduler(2, 20, 0x22, 0xAA, false, true);
+            hybrid_scheduler(2, 20, 0x22, 0xAA, 2, false, true);
+        assert_ne!(
+            pred.serving.contexts().decls(),
+            target.serving.contexts().decls(),
+            "cross-TP target must have distinct per-rank bytes_per_position"
+        );
+        assert!(decls_keying_compatible(
+            pred.serving.contexts().decls(),
+            target.serving.contexts().decls()
+        ));
 
         // Shared 13-token prefix (`3 * 4 + 1 = 13`, covering `blocks = 3` for both `after = 0` KV
         // and `after = 1` MTP) plus distinct per-request suffixes.
@@ -2012,7 +2288,7 @@ mod tests {
     #[test]
     fn failed_seed_import_detaches_seed_owner_and_reports_zero_committed() {
         let (mut target, mut target_pool, target_stamped) =
-            hybrid_scheduler(2, 20, 0x22, 0xAA, false, true);
+            hybrid_scheduler(2, 20, 0x22, 0xAA, 2, false, true);
         finish_initial_list(&mut target, &mut target_pool, Vec::new());
         let held_before = target.groups[0].held;
 
@@ -2079,16 +2355,21 @@ mod tests {
     /// `prefix_caching == false` must all be cleanly skipped with zero pool requests submitted.
     #[test]
     fn seed_skips_same_layout_mismatched_numerics_and_disabled_prefix_caching() {
-        let (mut same_target, mut same_pool, _) = hybrid_scheduler(2, 20, 0x11, 0xAA, false, true);
+        let (mut same_target, mut same_pool, _) =
+            hybrid_scheduler(2, 20, 0x11, 0xAA, 1, false, true);
         finish_initial_list(&mut same_target, &mut same_pool, Vec::new());
 
         let (mut diff_num_target, mut diff_num_pool, _) =
-            hybrid_scheduler(2, 21, 0x22, 0xBB, false, true);
+            hybrid_scheduler(2, 21, 0x22, 0xBB, 2, false, true);
         finish_initial_list(&mut diff_num_target, &mut diff_num_pool, Vec::new());
 
         let (mut no_cache_target, mut no_cache_pool, _) =
-            hybrid_scheduler(2, 22, 0x22, 0xAA, false, false);
+            hybrid_scheduler(2, 22, 0x22, 0xAA, 2, false, false);
         finish_initial_list(&mut no_cache_target, &mut no_cache_pool, Vec::new());
+
+        let (mut diff_after_target, mut diff_after_pool, _) =
+            hybrid_scheduler(2, 23, 0x22, 0xAA, 2, false, true);
+        finish_initial_list(&mut diff_after_target, &mut diff_after_pool, Vec::new());
 
         let pinned = PinnedSharedPrefix {
             pred_session: 10,
@@ -2106,17 +2387,32 @@ mod tests {
             tables: vec![(0, 0, 3), (1, 3, 1), (2, 0, 3)],
         };
 
-        for (label, sched, pool) in [
-            ("same_layout", &mut same_target, &mut same_pool),
-            ("diff_numerics", &mut diff_num_target, &mut diff_num_pool),
+        let mut incompatible_after = pinned.clone();
+        incompatible_after.decls[2].after = 0;
+
+        for (label, sched, pool, item) in [
+            ("same_layout", &mut same_target, &mut same_pool, &pinned),
+            (
+                "diff_numerics",
+                &mut diff_num_target,
+                &mut diff_num_pool,
+                &pinned,
+            ),
             (
                 "no_prefix_caching",
                 &mut no_cache_target,
                 &mut no_cache_pool,
+                &pinned,
+            ),
+            (
+                "incompatible_after",
+                &mut diff_after_target,
+                &mut diff_after_pool,
+                &incompatible_after,
             ),
         ] {
             let (tx, rx) = crossbeam_channel::bounded(1);
-            sched.apply(Message::SeedSharedPrefixes(vec![pinned.clone()], tx));
+            sched.apply(Message::SeedSharedPrefixes(vec![item.clone()], tx));
             let summary = rx.try_recv().expect(label);
             assert_eq!(summary.committed_blocks, 0, "{label} must not seed");
             assert!(
@@ -2124,5 +2420,463 @@ mod tests {
                 "{label} must submit zero pool requests"
             );
         }
+    }
+
+    fn insert_active_request(
+        sched: &mut Scheduler,
+        req_id: u64,
+        prompt: Vec<u32>,
+        isolation_key: Option<u64>,
+        cached: u32,
+    ) {
+        let mut gen_req = GenerationRequest {
+            request_id: RequestId(req_id),
+            trace: 0,
+            prompt_token_ids: prompt,
+            multimodal_inputs: Default::default(),
+            sampling: Default::default(),
+            max_und_tokens: 16,
+            priority: 0,
+            cache: Default::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        };
+        gen_req.cache.isolation_key = isolation_key;
+        sched.apply(Message::AddRequest(
+            Request::Generation(Box::new(gen_req)),
+            NonZeroU32::new(8).expect("non-zero"),
+            Vec::new(),
+        ));
+        sched.homes.insert(RequestId(req_id), 0);
+        if let Some(entry) = sched.cache.get_mut(&RequestId(req_id)) {
+            entry.cached = cached;
+        }
+    }
+
+    /// Regression test for the two root causes found in `fig2-5d754859e5`:
+    /// 1. Cross-TP (`TP4 -> TP2`) doubles per-rank `ContextDecl::bytes_per_position`, which must
+    ///    be accepted by `decls_keying_compatible`;
+    /// 2. When one lane's repeat request has `entry.cached` deeper into its lane-private suffix
+    ///    than the cross-lane LCP (e.g. `131,008 > 126,976`) and `checkpoint_interval` places
+    ///    overwritten snapshots on even blocks (`k = 2, 4`), `PinSharedPrefixes` must stay at the
+    ///    true shared prefix boundary (`k = 2`) rather than advancing into lane 0's private suffix
+    ///    (`k = 4`), so every other lane hits the seeded `KeyForm::Snapshot` on the target layout.
+    #[test]
+    fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapshot() {
+        let (mut pred, mut pred_pool, _) = hybrid_scheduler(1, 10, 0x11, 0xAA, 1, false, true);
+        let (mut target, mut target_pool, target_stamped) =
+            hybrid_scheduler(2, 20, 0x22, 0xAA, 2, false, true);
+        assert_ne!(
+            pred.serving.contexts().decls(),
+            target.serving.contexts().decls()
+        );
+
+        // 3 lanes share a 13-token prefix (`3 * 4 + 1 = 13`, aligned_lcp = 12 = 3 blocks), plus
+        // distinct 8-token (2-block) per-lane suffixes (`total = 21` tokens).
+        let shared: Vec<u32> = (100..113).collect();
+        let mut lane0 = shared.clone();
+        lane0.extend(1000..1008);
+        let mut lane1 = shared.clone();
+        lane1.extend(2000..2008);
+        let mut lane2 = shared.clone();
+        lane2.extend(3000..3008);
+
+        let pred_root = pred.prefix_key_root(0);
+        let pred_salt = isolation_salt(&pred_root, None, 0);
+        let pred_ver = pred.serving.contexts().version();
+        let pred_decls = pred.serving.contexts().decls().to_vec();
+        let lane0_chain = Chained::new(
+            pred_salt,
+            lane0.clone(),
+            Vec::new(),
+            4,
+            pred_ver,
+            &pred_decls,
+        )
+        .expect("lane0 Chained");
+
+        // Predecessor holds all 5 appended blocks of lane0 AND overwritten snapshots only on even
+        // blocks `k = 2` (inside shared prefix) and `k = 4` (inside lane0's private suffix),
+        // modeling `checkpoint_interval = 128` (= 2 blocks).
+        let mut pred_catalogue = Vec::new();
+        for &d in &lane0_chain.block_digests()[0] {
+            pred_catalogue.push((Key(d.0), 0u8, 4u16, 0u8, 1u64, 0u64));
+        }
+        for &d in &lane0_chain.block_digests()[2] {
+            pred_catalogue.push((Key(d.0), 2u8, 4u16, 0u8, 1u64, 0u64));
+        }
+        let shared_snap_k2 = lane0_chain
+            .snapshot_digest(pred_ver, 1, 2)
+            .expect("snapshot k=2");
+        let private_snap_k4 = lane0_chain
+            .snapshot_digest(pred_ver, 1, 4)
+            .expect("snapshot k=4");
+        pred_catalogue.push((Key(shared_snap_k2.0), 1u8, 4u16, 0u8, 1u64, 0u64));
+        pred_catalogue.push((Key(private_snap_k4.0), 1u8, 4u16, 0u8, 1u64, 0u64));
+        finish_initial_list(&mut pred, &mut pred_pool, pred_catalogue);
+        finish_initial_list(&mut target, &mut target_pool, Vec::new());
+
+        // Lane 0 has `cached = 20` (5 full blocks, deeper than shared LCP!); lanes 1 & 2 hit only
+        // the shared prefix (`cached = 8`).
+        insert_active_request(&mut pred, 1, lane0, None, 20);
+        insert_active_request(&mut pred, 2, lane1, None, 8);
+        insert_active_request(&mut pred, 3, lane2, None, 8);
+        pred.waiting.clear();
+        let _ = drain_requests(&mut pred_pool);
+
+        let (pin_tx, pin_rx) = crossbeam_channel::bounded(1);
+        pred.apply(Message::PinSharedPrefixes(pin_tx));
+        pred.step();
+        let mut pinned_gdn_keys = Vec::new();
+        for (id, req) in drain_requests(&mut pred_pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pred_pool, id, Completion::Attached { slot: 4 });
+                }
+                PoolRequest::Pin {
+                    class, at, keys, ..
+                } => {
+                    if class == 1 {
+                        pinned_gdn_keys.push((at, keys.clone()));
+                    }
+                    push_completion(
+                        &mut pred_pool,
+                        id,
+                        Completion::Pinned {
+                            blocks: vec![vec![]; keys.len()],
+                            host: 0,
+                        },
+                    );
+                }
+                other => panic!("unexpected predecessor request: {other:?}"),
+            }
+        }
+        pred.step();
+
+        let pinned = pin_rx.try_recv().expect("predecessor replied");
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(
+            pinned[0].blocks, 2,
+            "must stay at shared boundary k=2 rather than lane0's cached private suffix k=4"
+        );
+        assert_eq!(pinned[0].prompt_prefix, shared[..9]);
+        assert_eq!(pinned[0].tables, vec![(0, 0, 2), (1, 2, 1), (2, 0, 2)]);
+        assert_eq!(pinned_gdn_keys, vec![(2, vec![Key(shared_snap_k2.0)])]);
+
+        // Seed onto TP2 target (`2x` per-rank bytes_per_position).
+        let (seed_tx, seed_rx) = crossbeam_channel::bounded(1);
+        target.apply(Message::SeedSharedPrefixes(pinned, seed_tx));
+        target.step();
+        for (id, req) in drain_requests(&mut target_pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut target_pool, id, Completion::Attached { slot: 1 });
+                }
+                PoolRequest::Import { tables, .. } => {
+                    assert_eq!(tables, vec![(0, 0, 2), (1, 2, 1), (2, 0, 2)]);
+                    push_completion(
+                        &mut target_pool,
+                        id,
+                        Completion::Imported { pages: Vec::new() },
+                    );
+                }
+                other => panic!("unexpected target request: {other:?}"),
+            }
+        }
+        target.step();
+
+        let mut target_catalogue = Vec::new();
+        let commits = drain_requests(&mut target_pool);
+        assert_eq!(commits.len(), 5, "2 kv + 1 gdn@2 + 2 mtp commits");
+        for (id, req) in commits {
+            match req {
+                PoolRequest::Commit {
+                    class,
+                    key,
+                    tokens,
+                    after,
+                    ..
+                } => {
+                    assert!(after.is_empty());
+                    target_catalogue.push((key, class, tokens, 0u8, 1u64, 0u64));
+                    push_completion(&mut target_pool, id, Completion::Committed);
+                }
+                other => panic!("expected Commit, got {other:?}"),
+            }
+        }
+        target.step();
+
+        let stamped_detach = take_stamped(&target_stamped);
+        target.apply(Message::Submit(stamped_detach));
+        target.step();
+        for _ in 0..3 {
+            let reqs = drain_requests(&mut target_pool);
+            if reqs.is_empty() {
+                break;
+            }
+            for (id, req) in reqs {
+                match req {
+                    PoolRequest::Detach { .. } => {
+                        push_completion(&mut target_pool, id, Completion::Done);
+                    }
+                    PoolRequest::List => {
+                        push_completion(
+                            &mut target_pool,
+                            id,
+                            Completion::Listing {
+                                keys: target_catalogue.clone(),
+                            },
+                        );
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+            target.step();
+        }
+
+        let summary = seed_rx.try_recv().expect("target replied");
+        assert_eq!(summary.prefixes, 1);
+        assert_eq!(summary.imported_blocks, 5);
+        assert_eq!(summary.committed_blocks, 5);
+
+        // Verify target's serving contexts learned the target-rooted shared snapshot at k=2.
+        let target_chain = Chained::new(
+            isolation_salt(&target.prefix_key_root(0), None, 0),
+            shared[..9].to_vec(),
+            Vec::new(),
+            4,
+            target.serving.contexts().version(),
+            target.serving.contexts().decls(),
+        )
+        .expect("target Chained");
+        let target_snap_k2 = target_chain
+            .snapshot_digest(target.serving.contexts().version(), 1, 2)
+            .expect("target snapshot k=2");
+        let learned: HashMap<hlse_core::key::Key, KeyForm> = target
+            .serving
+            .contexts()
+            .shared_blocks(0)
+            .into_iter()
+            .map(|(k, s)| (k, s.form))
+            .collect();
+        assert_eq!(learned.get(&target_snap_k2), Some(&KeyForm::Snapshot));
+    }
+
+    /// Multi-group hierarchical shared-prefix workload (`[Sys + DocA]` and `[Sys + DocB]`):
+    /// 1. `PinSharedPrefixes` must extract BOTH deep document branches (never collapsing them into
+    ///    just the 1-block `Sys` ancestor);
+    /// 2. `SeedSharedPrefixes` must wait for ALL sibling `Request::Import`s to finish before
+    ///    submitting any `Request::Commit` (preventing `has_inflight_import_reuse` refusals) and
+    ///    deduplicate shared ancestor block commits across sibling owners.
+    #[test]
+    fn multi_group_hierarchical_shared_prefixes_seed_both_branches_with_deduped_commits() {
+        let (mut pred, mut pred_pool, _) = hybrid_scheduler(1, 10, 0x11, 0xAA, 1, false, true);
+        let (mut target, mut target_pool, target_stamped) =
+            hybrid_scheduler(2, 20, 0x22, 0xAA, 2, false, true);
+
+        // Common 1-block system prompt (4 tokens), branching into two 3-block documents (13
+        // tokens including the `after = 1` token), each shared by 2 requests with unique tails.
+        let sys: Vec<u32> = vec![10, 11, 12, 13];
+        let mut doc_a = sys.clone();
+        doc_a.extend([100, 101, 102, 103, 104, 105, 106, 107, 108]);
+        let mut doc_b = sys.clone();
+        doc_b.extend([200, 201, 202, 203, 204, 205, 206, 207, 208]);
+
+        let mut req_a1 = doc_a.clone();
+        req_a1.extend([1001, 1002, 1003, 1004]);
+        let mut req_a2 = doc_a.clone();
+        req_a2.extend([1011, 1012, 1013, 1014]);
+        let mut req_b1 = doc_b.clone();
+        req_b1.extend([2001, 2002, 2003, 2004]);
+        let mut req_b2 = doc_b.clone();
+        req_b2.extend([2011, 2012, 2013, 2014]);
+
+        let pred_root = pred.prefix_key_root(0);
+        let pred_salt = isolation_salt(&pred_root, None, 0);
+        let pred_ver = pred.serving.contexts().version();
+        let pred_decls = pred.serving.contexts().decls().to_vec();
+
+        let mut pred_catalogue = Vec::new();
+        let mut inserted_keys = HashSet::new();
+        for prefix in [&doc_a, &doc_b] {
+            let chain = Chained::new(
+                pred_salt.clone(),
+                prefix.clone(),
+                Vec::new(),
+                4,
+                pred_ver,
+                &pred_decls,
+            )
+            .expect("doc Chained");
+            for class in [0usize, 2usize] {
+                for &d in &chain.block_digests()[class] {
+                    let k = Key(d.0);
+                    if inserted_keys.insert((class as u8, k)) {
+                        pred_catalogue.push((k, class as u8, 4u16, 0u8, 1u64, 0u64));
+                    }
+                }
+            }
+            for depth in [1usize, 3usize] {
+                let snap = chain.snapshot_digest(pred_ver, 1, depth).expect("snap");
+                let k = Key(snap.0);
+                if inserted_keys.insert((1u8, k)) {
+                    pred_catalogue.push((k, 1u8, 4u16, 0u8, 1u64, 0u64));
+                }
+            }
+        }
+        finish_initial_list(&mut pred, &mut pred_pool, pred_catalogue);
+        finish_initial_list(&mut target, &mut target_pool, Vec::new());
+
+        insert_active_request(&mut pred, 1, req_a1, None, 12);
+        insert_active_request(&mut pred, 2, req_a2, None, 12);
+        insert_active_request(&mut pred, 3, req_b1, None, 12);
+        insert_active_request(&mut pred, 4, req_b2, None, 12);
+        pred.waiting.clear();
+        let _ = drain_requests(&mut pred_pool);
+
+        let (pin_tx, pin_rx) = crossbeam_channel::bounded(1);
+        pred.apply(Message::PinSharedPrefixes(pin_tx));
+        pred.step();
+        for _ in 0..4 {
+            let reqs = drain_requests(&mut pred_pool);
+            if reqs.is_empty() {
+                break;
+            }
+            for (id, req) in reqs {
+                match req {
+                    PoolRequest::Attach { .. } => {
+                        push_completion(&mut pred_pool, id, Completion::Attached { slot: 2 });
+                    }
+                    PoolRequest::Pin { keys, .. } => {
+                        push_completion(
+                            &mut pred_pool,
+                            id,
+                            Completion::Pinned {
+                                blocks: vec![vec![]; keys.len()],
+                                host: 0,
+                            },
+                        );
+                    }
+                    other => panic!("unexpected pred request: {other:?}"),
+                }
+            }
+            pred.step();
+        }
+
+        let pinned = pin_rx.try_recv().expect("predecessor replied");
+        // Expect DocA (3 blocks, holders=2, score=6) and DocB (3 blocks, holders=2, score=6).
+        // Sys alone has `lcp = 4`, which yields `(4 - 1)/4 = 0` aligned blocks under `after = 1`.
+        assert_eq!(pinned.len(), 2, "must extract both DocA and DocB branches");
+        let prefixes: BTreeSet<Vec<u32>> = pinned.iter().map(|p| p.prompt_prefix.clone()).collect();
+        assert!(prefixes.contains(&doc_a));
+        assert!(prefixes.contains(&doc_b));
+
+        // Phase 1 barrier check: complete ONLY the first Import; verify ZERO Commits are submitted
+        // while the second Import is still in flight.
+        let (seed_tx, seed_rx) = crossbeam_channel::bounded(1);
+        target.apply(Message::SeedSharedPrefixes(pinned, seed_tx));
+        target.step();
+        let mut import_ids = Vec::new();
+        for (id, req) in drain_requests(&mut target_pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut target_pool, id, Completion::Attached { slot: 1 });
+                }
+                PoolRequest::Import { .. } => {
+                    import_ids.push(id);
+                }
+                other => panic!("unexpected target request: {other:?}"),
+            }
+        }
+        assert_eq!(import_ids.len(), 2);
+
+        push_completion(
+            &mut target_pool,
+            import_ids[0],
+            Completion::Imported { pages: Vec::new() },
+        );
+        target.step();
+        assert!(
+            drain_requests(&mut target_pool).is_empty(),
+            "must NOT submit Commit while sibling Import is still in flight"
+        );
+
+        // Now finish the second Import -> Phase 2 submits deduplicated Commits across both docs.
+        push_completion(
+            &mut target_pool,
+            import_ids[1],
+            Completion::Imported { pages: Vec::new() },
+        );
+        target.step();
+
+        let commit_reqs = drain_requests(&mut target_pool);
+        // DocA and DocB share block 0 of `kv` (4 tokens = `sys`, `after=0`), while `mtp` block 0
+        // depends on token index 4 (`100` vs `200`, `after=1`) so it differs! Thus unique blocks =
+        // 5 `kv` (1 shared + 2 DocA + 2 DocB) + 6 `mtp` (3 DocA + 3 DocB) + 2 `gdn` snapshots = 13.
+        assert_eq!(
+            commit_reqs.len(),
+            13,
+            "shared Sys kv block 0 must be deduplicated across DocA and DocB commits"
+        );
+        let mut target_catalogue = Vec::new();
+        let mut seen_commit_keys = HashSet::new();
+        for (id, req) in commit_reqs {
+            match req {
+                PoolRequest::Commit {
+                    class,
+                    key,
+                    tokens,
+                    after,
+                    ..
+                } => {
+                    assert!(after.is_empty());
+                    assert!(
+                        seen_commit_keys.insert((class, key)),
+                        "no duplicate Commit key across sibling seed owners"
+                    );
+                    target_catalogue.push((key, class, tokens, 0u8, 1u64, 0u64));
+                    push_completion(&mut target_pool, id, Completion::Committed);
+                }
+                other => panic!("expected Commit, got {other:?}"),
+            }
+        }
+        target.step();
+
+        let stamped_detach = take_stamped(&target_stamped);
+        assert_eq!(stamped_detach.len(), 2);
+        target.apply(Message::Submit(stamped_detach));
+        target.step();
+        for _ in 0..4 {
+            let reqs = drain_requests(&mut target_pool);
+            if reqs.is_empty() {
+                break;
+            }
+            for (id, req) in reqs {
+                match req {
+                    PoolRequest::Detach { .. } => {
+                        push_completion(&mut target_pool, id, Completion::Done);
+                    }
+                    PoolRequest::List => {
+                        push_completion(
+                            &mut target_pool,
+                            id,
+                            Completion::Listing {
+                                keys: target_catalogue.clone(),
+                            },
+                        );
+                    }
+                    other => panic!("unexpected finish request: {other:?}"),
+                }
+            }
+            target.step();
+        }
+
+        let summary = seed_rx.try_recv().expect("target replied");
+        assert_eq!(summary.prefixes, 2);
+        assert_eq!(summary.imported_blocks, 14);
+        assert_eq!(summary.committed_blocks, 13);
+        assert_eq!(target.serving.contexts().shared_blocks(0).len(), 13);
     }
 }
