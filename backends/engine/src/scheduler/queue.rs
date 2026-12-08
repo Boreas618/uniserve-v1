@@ -464,6 +464,17 @@ impl Pair {
         self.enqueue(request, owner.zip(group));
     }
 
+    /// Submits a `Request::Commit` whose blocks were populated synchronously by
+    /// `Completion::Imported` rather than a worker GPU batch, bypassing worker stamping so
+    /// `after` remains empty as required by `BufferPool`'s imported-block promotion path.
+    pub(super) fn submit_unstamped_commit(&mut self, request: runtime::Request) {
+        debug_assert!(matches!(
+            &request,
+            runtime::Request::Commit { after, .. } if after.is_empty()
+        ));
+        self.held.push(request);
+    }
+
     /// Submits `keys` for eviction in as few `Request::Evict` batches as the ring allows (each
     /// response at most a quarter of a ring, matching [`Pair::submit_grows`]). Keeps each chunk
     /// behind any pending stamps/grows via [`Pair::submit`].

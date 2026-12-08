@@ -4,19 +4,17 @@
 //! driver:
 //!
 //! - [`DeviceRuntime`] exposes vendor-neutral capabilities: device health / sticky-fault
-//!   detection, [`SlabPool`], [`ModuleCache`], [`CommCache`], and [`CopyEngine`].
+//!   detection, [`SlabPool`], and [`CopyEngine`].
 //! - [`RuntimeRegistry`] dispatches runtime construction by [`DeviceKind`] (`Cuda`, `Cpu`, `Meta`,
 //!   with explicit registration slots for future `Rocm` and `Metal` backends).
 //! - [`CudaRuntime`] implements the CUDA backend over resident primary contexts, pre-allocated VMM
-//!   slabs, process-wide library caching, topology-pooled NCCL communicators, and same-context P2P
-//!   copy streams.
+//!   slabs, and same-context P2P copy streams.
 //! - [`MockRuntime`] implements a complete pure-CPU in-memory backend backing `DeviceKind::Cpu`
 //!   and `DeviceKind::Meta` as well as deterministic fault-injection and pluggability tests.
 
 mod cuda;
 mod slab;
 
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -26,11 +24,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub use cuda::CudaRuntime;
 pub use slab::{
     EpochId, MAX_SLAB_BYTES, MIN_SLAB_BYTES, ManagedSlabPool, PhysicalSlab, SLAB_HBM_DIVISOR,
-    SharedArenaKey, SharedArenaView, SlabAllocator, SlabDeviceStats, SlabId, SlabLease, SlabPool,
-    adaptive_slab_bytes,
+    SlabAllocator, SlabDeviceStats, SlabId, SlabLease, SlabPool, adaptive_slab_bytes,
 };
 
-use crate::{CopyBatch, DeviceId, Error, Library, PitchedBatch, Result, lock};
+use crate::{DeviceId, Error, Result, lock};
 
 /// Hardware execution backend family registered in [`RuntimeRegistry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -93,344 +90,6 @@ impl DeviceHealth {
     }
 }
 
-/// Content-addressed key for a compiled device module in [`ModuleCache`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ModuleKey(pub String);
-
-impl ModuleKey {
-    pub fn new(key: impl Into<String>) -> Self {
-        Self(key.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for ModuleKey {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&str> for ModuleKey {
-    fn from(value: &str) -> Self {
-        Self(value.to_owned())
-    }
-}
-
-/// One loaded device module held in [`ModuleCache`] and shared by `Arc` across coexisting epochs.
-pub struct LoadedModule {
-    key: ModuleKey,
-    device: DeviceId,
-    inner: Arc<dyn Any + Send + Sync>,
-}
-
-impl LoadedModule {
-    /// Wraps a backend-specific loaded module handle (`Library` on CUDA, mock metadata on CPU).
-    pub fn new<T: Any + Send + Sync>(key: ModuleKey, device: DeviceId, inner: Arc<T>) -> Self {
-        Self { key, device, inner }
-    }
-
-    pub fn key(&self) -> &ModuleKey {
-        &self.key
-    }
-
-    pub const fn device(&self) -> DeviceId {
-        self.device
-    }
-
-    /// Downcasts the backend-specific module handle.
-    pub fn downcast_ref<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.inner.downcast_ref::<T>()
-    }
-
-    /// Convenience accessor for CUDA callers retrieving the underlying [`Library`].
-    pub fn as_cuda_library(&self) -> Option<&Library> {
-        self.downcast_ref::<Library>()
-    }
-}
-
-impl fmt::Debug for LoadedModule {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LoadedModule")
-            .field("key", &self.key)
-            .field("device", &self.device)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Process-wide compiled module cache shared across all epoch slots in one resident host.
-pub trait ModuleCache: Send + Sync {
-    /// Returns an already-loaded module for `(device, key)`, if present.
-    fn get(&self, device: DeviceId, key: &ModuleKey) -> Option<Arc<LoadedModule>>;
-
-    /// Returns the cached module for `(device, key)`, loading `image` once on a miss.
-    fn get_or_load(
-        &self,
-        device: DeviceId,
-        key: &ModuleKey,
-        image: &[u8],
-    ) -> Result<Arc<LoadedModule>>;
-
-    /// Number of loaded modules currently cached.
-    fn len(&self) -> usize;
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Cumulative cache hits.
-    fn hits(&self) -> u64;
-
-    /// Cumulative cache misses that loaded a new module.
-    fn misses(&self) -> u64;
-
-    /// Evicts cached modules held by no active epoch (`Arc::strong_count == 1`), returning the
-    /// number of evicted entries.
-    fn prune_unused(&self) -> usize;
-
-    /// Clears every cached module (called during final runtime shutdown).
-    fn clear(&self);
-}
-
-/// Topology identity of a collective communicator group pooled in [`CommCache`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct CommTopology {
-    /// Ordered participating devices (rank index equals position in `devices`).
-    pub devices: Vec<DeviceId>,
-    /// Logical collective scope (such as `"tp"`, `"ep"`, or `"pp"`).
-    pub scope: String,
-}
-
-impl CommTopology {
-    pub fn new(devices: Vec<DeviceId>, scope: impl Into<String>) -> Self {
-        Self {
-            devices,
-            scope: scope.into(),
-        }
-    }
-
-    pub fn size(&self) -> usize {
-        self.devices.len()
-    }
-}
-
-type BoxedComm = Box<dyn Any + Send>;
-type CommPoolMap = BTreeMap<(CommTopology, usize), Vec<BoxedComm>>;
-type CommDiscardFn = Arc<dyn Fn(BoxedComm) + Send + Sync>;
-type CommClearFn = Arc<dyn Fn(BoxedComm) -> Result<()> + Send + Sync>;
-
-struct CommPoolInner {
-    pooled: Mutex<CommPoolMap>,
-    hits: AtomicU64,
-    discard_faulted: CommDiscardFn,
-    destroy_on_clear: CommClearFn,
-}
-
-impl CommPoolInner {
-    fn return_or_discard(
-        &self,
-        topology: CommTopology,
-        rank: usize,
-        comm: Box<dyn Any + Send>,
-        faulted: bool,
-    ) {
-        if faulted {
-            (self.discard_faulted)(comm);
-            return;
-        }
-        lock(&self.pooled)
-            .entry((topology, rank))
-            .or_default()
-            .push(comm);
-    }
-}
-
-/// Reusable generic communicator pool shared by [`CudaRuntime`] and [`MockRuntime`].
-pub(crate) struct PooledCommCache {
-    inner: Arc<CommPoolInner>,
-}
-
-impl PooledCommCache {
-    pub(crate) fn new(discard_faulted: CommDiscardFn, destroy_on_clear: CommClearFn) -> Self {
-        Self {
-            inner: Arc::new(CommPoolInner {
-                pooled: Mutex::new(BTreeMap::new()),
-                hits: AtomicU64::new(0),
-                discard_faulted,
-                destroy_on_clear,
-            }),
-        }
-    }
-
-    pub(crate) fn checkout(&self, topology: &CommTopology, rank: usize) -> Option<CommLease> {
-        let comm = {
-            let mut map = lock(&self.inner.pooled);
-            let bucket = map.get_mut(&(topology.clone(), rank))?;
-            let popped = bucket.pop();
-            if bucket.is_empty() {
-                map.remove(&(topology.clone(), rank));
-            }
-            popped?
-        };
-        self.inner.hits.fetch_add(1, Ordering::Relaxed);
-        Some(self.wrap(topology.clone(), rank, comm))
-    }
-
-    pub(crate) fn wrap(
-        &self,
-        topology: CommTopology,
-        rank: usize,
-        comm: Box<dyn Any + Send>,
-    ) -> CommLease {
-        CommLease {
-            topology,
-            rank,
-            comm: Some(comm),
-            faulted: false,
-            pool: Arc::clone(&self.inner),
-        }
-    }
-
-    pub(crate) fn pooled_count(&self, topology: &CommTopology) -> usize {
-        lock(&self.inner.pooled)
-            .iter()
-            .filter(|&((topo, _), _)| topo == topology)
-            .map(|(_, entries)| entries.len())
-            .sum()
-    }
-
-    pub(crate) fn total_pooled(&self) -> usize {
-        lock(&self.inner.pooled).values().map(Vec::len).sum()
-    }
-
-    pub(crate) fn hits(&self) -> u64 {
-        self.inner.hits.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn clear(&self) -> Result<()> {
-        let drained: Vec<Box<dyn Any + Send>> = std::mem::take(&mut *lock(&self.inner.pooled))
-            .into_values()
-            .flatten()
-            .collect();
-        let mut first_err = Ok(());
-        for comm in drained {
-            if let Err(err) = (self.inner.destroy_on_clear)(comm)
-                && first_err.is_ok()
-            {
-                first_err = Err(err);
-            }
-        }
-        first_err
-    }
-}
-
-/// Exclusive `Send` lease of one rank's collective communicator checked out from [`CommCache`].
-///
-/// Dropping a healthy lease returns the communicator to the cache for instant zero-init reuse by a
-/// later epoch of the same [`CommTopology`]. Calling [`Self::mark_faulted`] discards/aborts the
-/// communicator on drop instead of returning it to the pool.
-pub struct CommLease {
-    topology: CommTopology,
-    rank: usize,
-    comm: Option<Box<dyn Any + Send>>,
-    faulted: bool,
-    pool: Arc<CommPoolInner>,
-}
-
-impl CommLease {
-    pub fn topology(&self) -> &CommTopology {
-        &self.topology
-    }
-
-    pub const fn rank(&self) -> usize {
-        self.rank
-    }
-
-    pub fn size(&self) -> usize {
-        self.topology.size()
-    }
-
-    pub fn mark_faulted(&mut self) {
-        self.faulted = true;
-    }
-
-    pub const fn is_faulted(&self) -> bool {
-        self.faulted
-    }
-
-    /// Borrows the underlying backend communicator (`platform::Communicator` on CUDA).
-    pub fn backend_ref<T: Any + Send>(&self) -> Option<&T> {
-        self.comm.as_deref()?.downcast_ref::<T>()
-    }
-
-    /// Mutably borrows the underlying backend communicator.
-    pub fn backend_mut<T: Any + Send>(&mut self) -> Option<&mut T> {
-        self.comm.as_deref_mut()?.downcast_mut::<T>()
-    }
-
-    /// Permanently detaches the underlying backend communicator from the cache without returning
-    /// it on drop.
-    pub fn into_inner<T: Any + Send>(mut self) -> Option<T> {
-        let boxed = self.comm.take()?;
-        boxed.downcast::<T>().ok().map(|value| *value)
-    }
-}
-
-impl Drop for CommLease {
-    fn drop(&mut self) {
-        if let Some(comm) = self.comm.take() {
-            self.pool
-                .return_or_discard(self.topology.clone(), self.rank, comm, self.faulted);
-        }
-    }
-}
-
-impl fmt::Debug for CommLease {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("CommLease")
-            .field("topology", &self.topology)
-            .field("rank", &self.rank)
-            .field("faulted", &self.faulted)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Topology-keyed communicator cache pooling healthy communicators across epochs and supporting
-/// sub-topology splitting (`ncclCommSplit`).
-pub trait CommCache: Send + Sync {
-    /// Checks out a pooled healthy communicator for `(topology, rank)`, if one is idle.
-    fn checkout(&self, topology: &CommTopology, rank: usize) -> Option<CommLease>;
-
-    /// Wraps a newly initialized backend communicator so dropping the returned [`CommLease`]
-    /// returns it to the pool.
-    fn wrap(&self, topology: CommTopology, rank: usize, comm: Box<dyn Any + Send>) -> CommLease;
-
-    /// Splits a sub-topology communicator from `parent` over `sub_ranks`, returning `Ok(None)`
-    /// when `parent.rank()` does not participate in `sub_ranks`.
-    fn split_from(
-        &self,
-        parent: &CommLease,
-        sub_ranks: &[i32],
-        new_topology: CommTopology,
-    ) -> Result<Option<CommLease>>;
-
-    /// Number of idle pooled rank communicators matching `topology`.
-    fn pooled_count(&self, topology: &CommTopology) -> usize;
-
-    /// Total idle pooled rank communicators across all topologies.
-    fn total_pooled(&self) -> usize;
-
-    /// Cumulative warm-checkout hits.
-    fn hits(&self) -> u64;
-
-    /// Destroys every pooled communicator (called on final runtime shutdown).
-    fn clear(&self) -> Result<()>;
-}
-
 /// Priority lane selected for an intra-process [`CopyEngine`] submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyPriority {
@@ -455,7 +114,6 @@ pub struct CopyOp {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CopyStats {
     pub batches_submitted: u64,
-    pub pitched_submitted: u64,
     pub ops_submitted: u64,
     pub bytes_submitted: u64,
 }
@@ -514,25 +172,9 @@ impl fmt::Debug for CopyTicket {
     }
 }
 
-/// Intra-process same-context device copy engine supporting contiguous lease batches, strided
-/// 2D/3D pitched batches, and cross-GPU P2P copy lists.
+/// Intra-process same-context device copy engine supporting same-GPU batched and cross-GPU P2P
+/// copy lists.
 pub trait CopyEngine: Send + Sync {
-    /// Submits a lease-checked [`CopyBatch`] on `device`'s persistent `priority` copy stream.
-    fn submit_batch(
-        &self,
-        device: DeviceId,
-        batch: &CopyBatch,
-        priority: CopyPriority,
-    ) -> Result<CopyTicket>;
-
-    /// Submits a lease-checked [`PitchedBatch`] on `device`'s persistent `priority` copy stream.
-    fn submit_pitched(
-        &self,
-        device: DeviceId,
-        batch: &PitchedBatch,
-        priority: CopyPriority,
-    ) -> Result<CopyTicket>;
-
     /// Submits raw same-device and cross-device P2P [`CopyOp`]s concurrently across each
     /// destination device's persistent `priority` copy stream, returning one [`CopyTicket`] that
     /// completes once every destination stream finishes.
@@ -576,21 +218,14 @@ pub trait DeviceRuntime: Send + Sync {
     /// Minimum VMM allocation granularity of `device` in bytes.
     fn granularity(&self, device: DeviceId) -> Result<usize>;
 
-    /// Resident physical slab pool and shared same-layout arena registry.
+    /// Resident physical slab pool recycling VMM slabs across epoch slots.
     fn slab_pool(&self) -> &dyn SlabPool;
-
-    /// Process-wide loaded module cache.
-    fn module_cache(&self) -> &dyn ModuleCache;
-
-    /// Topology-keyed reusable collective communicator cache.
-    fn comm_cache(&self) -> &dyn CommCache;
 
     /// Intra-process same-context copy engine (same-GPU batched and cross-GPU P2P).
     fn copy_engine(&self) -> &dyn CopyEngine;
 
-    /// Releases pooled caches (comms, modules, copy streams, free slabs) when the last epoch slot
-    /// retires. Non-last slots must never call this; they only drop their leases and call
-    /// `slab_pool().detach_epoch(epoch)`.
+    /// Releases pooled resources (copy streams, free slabs) when the last epoch slot retires.
+    /// Non-last slots must never call this; they only drop their leases.
     fn shutdown(&self) -> Result<()>;
 
     /// Destroys backend device contexts immediately prior to final process exit (only invoked
@@ -711,10 +346,6 @@ impl PhysicalSlab for MockPhysicalSlab {
     fn bytes(&self) -> usize {
         self.bytes
     }
-
-    fn raw_handle(&self) -> Option<u64> {
-        Some(self.id.0)
-    }
 }
 
 struct MockSlabAllocator {
@@ -741,174 +372,8 @@ impl SlabAllocator for MockSlabAllocator {
     }
 }
 
-/// Metadata stored inside a [`LoadedModule`] created by [`MockRuntime`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MockLoadedImage {
-    pub image_len: usize,
-    pub load_seq: u64,
-}
-
-struct MockModuleCache {
-    entries: Mutex<BTreeMap<(DeviceId, ModuleKey), Arc<LoadedModule>>>,
-    next_seq: AtomicU64,
-    hits: AtomicU64,
-    misses: AtomicU64,
-}
-
-impl MockModuleCache {
-    fn new() -> Self {
-        Self {
-            entries: Mutex::new(BTreeMap::new()),
-            next_seq: AtomicU64::new(1),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        }
-    }
-}
-
-impl ModuleCache for MockModuleCache {
-    fn get(&self, device: DeviceId, key: &ModuleKey) -> Option<Arc<LoadedModule>> {
-        let found = lock(&self.entries).get(&(device, key.clone())).cloned()?;
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(found)
-    }
-
-    fn get_or_load(
-        &self,
-        device: DeviceId,
-        key: &ModuleKey,
-        image: &[u8],
-    ) -> Result<Arc<LoadedModule>> {
-        if image.is_empty() {
-            return Err(Error::invalid("a module image must be non-empty"));
-        }
-        let mut map = lock(&self.entries);
-        if let Some(existing) = map.get(&(device, key.clone())) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(existing));
-        }
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let loaded = Arc::new(LoadedModule::new(
-            key.clone(),
-            device,
-            Arc::new(MockLoadedImage {
-                image_len: image.len(),
-                load_seq: seq,
-            }),
-        ));
-        map.insert((device, key.clone()), Arc::clone(&loaded));
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        Ok(loaded)
-    }
-
-    fn len(&self) -> usize {
-        lock(&self.entries).len()
-    }
-
-    fn hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
-    }
-
-    fn misses(&self) -> u64 {
-        self.misses.load(Ordering::Relaxed)
-    }
-
-    fn prune_unused(&self) -> usize {
-        let mut map = lock(&self.entries);
-        let before = map.len();
-        map.retain(|_, loaded| Arc::strong_count(loaded) > 1);
-        before - map.len()
-    }
-
-    fn clear(&self) {
-        lock(&self.entries).clear();
-    }
-}
-
-/// Backend communicator value stored inside [`CommLease`] by [`MockRuntime`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MockComm {
-    pub rank: usize,
-    pub size: usize,
-    pub split_depth: u32,
-}
-
-struct MockCommCache {
-    pool: PooledCommCache,
-    discarded: Arc<AtomicU64>,
-}
-
-impl MockCommCache {
-    fn new() -> Self {
-        let discarded = Arc::new(AtomicU64::new(0));
-        let discarded_hook = Arc::clone(&discarded);
-        Self {
-            pool: PooledCommCache::new(
-                Arc::new(move |_| {
-                    discarded_hook.fetch_add(1, Ordering::Relaxed);
-                }),
-                Arc::new(|_| Ok(())),
-            ),
-            discarded,
-        }
-    }
-
-    fn discarded_count(&self) -> u64 {
-        self.discarded.load(Ordering::Relaxed)
-    }
-}
-
-impl CommCache for MockCommCache {
-    fn checkout(&self, topology: &CommTopology, rank: usize) -> Option<CommLease> {
-        self.pool.checkout(topology, rank)
-    }
-
-    fn wrap(&self, topology: CommTopology, rank: usize, comm: Box<dyn Any + Send>) -> CommLease {
-        self.pool.wrap(topology, rank, comm)
-    }
-
-    fn split_from(
-        &self,
-        parent: &CommLease,
-        sub_ranks: &[i32],
-        new_topology: CommTopology,
-    ) -> Result<Option<CommLease>> {
-        let parent_comm = parent
-            .backend_ref::<MockComm>()
-            .ok_or_else(|| Error::invalid("parent CommLease does not hold a MockComm"))?;
-        let parent_rank = i32::try_from(parent_comm.rank)
-            .map_err(|_| Error::invalid("mock parent rank exceeds i32"))?;
-        let Some(pos) = sub_ranks.iter().position(|&r| r == parent_rank) else {
-            return Ok(None);
-        };
-        let child = MockComm {
-            rank: pos,
-            size: sub_ranks.len(),
-            split_depth: parent_comm.split_depth + 1,
-        };
-        Ok(Some(self.pool.wrap(new_topology, pos, Box::new(child))))
-    }
-
-    fn pooled_count(&self, topology: &CommTopology) -> usize {
-        self.pool.pooled_count(topology)
-    }
-
-    fn total_pooled(&self) -> usize {
-        self.pool.total_pooled()
-    }
-
-    fn hits(&self) -> u64 {
-        self.pool.hits()
-    }
-
-    fn clear(&self) -> Result<()> {
-        self.pool.clear()
-    }
-}
-
 struct MockCopyEngine {
     batches_submitted: AtomicU64,
-    pitched_submitted: AtomicU64,
     ops_submitted: AtomicU64,
     bytes_submitted: AtomicU64,
     recorded_ops: Mutex<Vec<(CopyPriority, CopyOp)>>,
@@ -918,7 +383,6 @@ impl MockCopyEngine {
     fn new() -> Self {
         Self {
             batches_submitted: AtomicU64::new(0),
-            pitched_submitted: AtomicU64::new(0),
             ops_submitted: AtomicU64::new(0),
             bytes_submitted: AtomicU64::new(0),
             recorded_ops: Mutex::new(Vec::new()),
@@ -931,36 +395,6 @@ impl MockCopyEngine {
 }
 
 impl CopyEngine for MockCopyEngine {
-    fn submit_batch(
-        &self,
-        _device: DeviceId,
-        batch: &CopyBatch,
-        _priority: CopyPriority,
-    ) -> Result<CopyTicket> {
-        if batch.is_empty() {
-            return Ok(CopyTicket::completed());
-        }
-        self.batches_submitted.fetch_add(1, Ordering::Relaxed);
-        self.ops_submitted
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
-        Ok(CopyTicket::completed())
-    }
-
-    fn submit_pitched(
-        &self,
-        _device: DeviceId,
-        batch: &PitchedBatch,
-        _priority: CopyPriority,
-    ) -> Result<CopyTicket> {
-        if batch.is_empty() {
-            return Ok(CopyTicket::completed());
-        }
-        self.pitched_submitted.fetch_add(1, Ordering::Relaxed);
-        self.ops_submitted
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
-        Ok(CopyTicket::completed())
-    }
-
     unsafe fn submit_ops(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<CopyTicket> {
         let mut count = 0u64;
         let mut bytes = 0u64;
@@ -984,7 +418,6 @@ impl CopyEngine for MockCopyEngine {
     fn stats(&self) -> CopyStats {
         CopyStats {
             batches_submitted: self.batches_submitted.load(Ordering::Relaxed),
-            pitched_submitted: self.pitched_submitted.load(Ordering::Relaxed),
             ops_submitted: self.ops_submitted.load(Ordering::Relaxed),
             bytes_submitted: self.bytes_submitted.load(Ordering::Relaxed),
         }
@@ -999,8 +432,6 @@ pub struct MockRuntime {
     total_memory: u64,
     granularity: usize,
     slabs: ManagedSlabPool,
-    modules: MockModuleCache,
-    comms: MockCommCache,
     copies: MockCopyEngine,
     fault: Mutex<Option<(DeviceId, String)>>,
     reset_called: AtomicBool,
@@ -1038,8 +469,6 @@ impl MockRuntime {
             total_memory,
             granularity,
             slabs,
-            modules: MockModuleCache::new(),
-            comms: MockCommCache::new(),
             copies: MockCopyEngine::new(),
             fault: Mutex::new(None),
             reset_called: AtomicBool::new(false),
@@ -1060,11 +489,6 @@ impl MockRuntime {
     /// Recorded raw [`CopyOp`] submissions (for unit-test assertions).
     pub fn recorded_copy_ops(&self) -> Vec<(CopyPriority, CopyOp)> {
         self.copies.recorded_ops()
-    }
-
-    /// Number of faulted communicators discarded instead of returned to the pool.
-    pub fn discarded_comms(&self) -> u64 {
-        self.comms.discarded_count()
     }
 }
 
@@ -1096,23 +520,13 @@ impl DeviceRuntime for MockRuntime {
         &self.slabs
     }
 
-    fn module_cache(&self) -> &dyn ModuleCache {
-        &self.modules
-    }
-
-    fn comm_cache(&self) -> &dyn CommCache {
-        &self.comms
-    }
-
     fn copy_engine(&self) -> &dyn CopyEngine {
         &self.copies
     }
 
     fn shutdown(&self) -> Result<()> {
-        let comm_res = self.comms.clear();
-        self.modules.clear();
         self.slabs.clear();
-        comm_res
+        Ok(())
     }
 
     unsafe fn reset_devices_on_exit(&self) -> Result<Vec<DeviceId>> {
@@ -1125,13 +539,6 @@ impl DeviceRuntime for MockRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DevicePtr, DeviceRange, Lease, Pitched};
-
-    fn test_device_lease(address: u64, bytes: usize) -> Lease {
-        let range = DeviceRange::new(DevicePtr::from_address(address), bytes);
-        // SAFETY: synthetic address used only with `MockRuntime`, never dereferenced.
-        unsafe { Lease::new(Arc::new(()), range) }
-    }
 
     #[test]
     fn adaptive_slab_bytes_clamps_and_aligns_to_vmm_granularity() {
@@ -1187,7 +594,7 @@ mod tests {
         assert_eq!(cold.driver_releases, 0);
 
         // Epoch 1 acquires 3 coarse slabs (384 MiB) from preallocated free list -> 0 new allocs.
-        let mut e1_lease = match pool.acquire(EpochId(1), dev0, 3 * slab) {
+        let mut e1_lease = match pool.acquire_slabs(EpochId(1), dev0, 3) {
             Ok(lease) => lease,
             Err(_) => return,
         };
@@ -1213,7 +620,6 @@ mod tests {
 
         // Exact-size 16 MiB bucket (for smaller unsegmented state planes) works alongside coarse
         // 128 MiB slabs with zero cross-bucket contamination and zero driver allocs on reuse.
-        assert_eq!(pool.preallocate_sized(dev0, 16 * mib, 4).ok(), Some(4));
         let seg_e1 = match pool.acquire_sized(EpochId(1), dev0, 16 * mib, 2) {
             Ok(lease) => lease,
             Err(_) => return,
@@ -1245,200 +651,17 @@ mod tests {
 
         // Final runtime shutdown releases all resident slabs.
         assert!(rt.shutdown().is_ok());
-        assert_eq!(pool.stats(dev0).driver_releases, 8);
+        assert_eq!(pool.stats(dev0).driver_releases, 6);
         assert_eq!(pool.stats(dev0).total_physical_bytes, 0);
     }
 
     #[test]
-    fn shared_same_layout_arena_refcounts_by_epoch_and_evicts_on_last_detach() {
-        let dev0 = DeviceId(0);
-        let rt = match MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()) {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
-        let pool = rt.slab_pool();
-        let key = SharedArenaKey::new(dev0, "kv_ro", 0xABCD_1234);
-
-        let backing = Arc::new(String::from("same-layout-kv-ro-owner"));
-        let view_e1 = match pool.attach_shared_arena(EpochId(1), key.clone(), || {
-            Ok(SharedArenaView::new(
-                key.clone(),
-                0x1000_0000,
-                Some(0x2000_0000),
-                64 << 20,
-                Arc::clone(&backing),
-            ))
-        }) {
-            Ok(view) => view,
-            Err(_) => return,
-        };
-        assert_eq!(pool.shared_arena_epochs(&key), 1);
-
-        // Second coexisting epoch shares the exact same `Arc<SharedArenaView>` with zero rebuild.
-        let view_e2 = match pool.attach_shared_arena(EpochId(2), key.clone(), || {
-            Err(Error::invalid("must not recreate existing shared arena"))
-        }) {
-            Ok(view) => view,
-            Err(_) => return,
-        };
-        assert!(Arc::ptr_eq(&view_e1, &view_e2));
-        assert_eq!(view_e2.ro_va(), 0x1000_0000);
-        assert_eq!(view_e2.rw_va(), Some(0x2000_0000));
-        assert_eq!(
-            view_e2.owner_as::<String>().map(String::as_str),
-            Some("same-layout-kv-ro-owner")
-        );
-        assert_eq!(pool.shared_arena_epochs(&key), 2);
-
-        // Retiring Epoch 1 leaves Epoch 2 attached.
-        pool.detach_epoch(EpochId(1));
-        assert_eq!(pool.shared_arena_epochs(&key), 1);
-        assert!(pool.get_shared_arena(EpochId(2), &key).is_some());
-
-        // Retiring Epoch 2 evicts the registry entry cleanly.
-        pool.detach_epoch(EpochId(2));
-        assert_eq!(pool.shared_arena_epochs(&key), 0);
-        drop(view_e1);
-        drop(view_e2);
-        assert_eq!(Arc::strong_count(&backing), 1);
-    }
-
-    #[test]
-    fn module_cache_deduplicates_loads_and_prunes_unused_entries() {
-        let dev0 = DeviceId(0);
-        let rt = match MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()) {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
-        let cache = rt.module_cache();
-        let key_a = ModuleKey::new("digest-a");
-        let key_b = ModuleKey::new("digest-b");
-
-        let mod_a1 = match cache.get_or_load(dev0, &key_a, b"cubin-a") {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-        let mod_a2 = match cache.get_or_load(dev0, &key_a, b"cubin-a") {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-        assert!(Arc::ptr_eq(&mod_a1, &mod_a2));
-        assert_eq!(cache.misses(), 1);
-        assert_eq!(cache.hits(), 1);
-
-        let mod_b = match cache.get_or_load(dev0, &key_b, b"cubin-b") {
-            Ok(m) => m,
-            Err(_) => return,
-        };
-        assert_eq!(cache.len(), 2);
-        drop(mod_b);
-
-        // Pruning evicts unreferenced `key_b` while keeping `key_a` held by an active epoch.
-        assert_eq!(cache.prune_unused(), 1);
-        assert_eq!(cache.len(), 1);
-        assert!(cache.get(dev0, &key_a).is_some());
-        assert!(cache.get(dev0, &key_b).is_none());
-    }
-
-    #[test]
-    fn comm_cache_reuses_topologies_splits_subgroups_and_discards_faulted() {
-        let rt = match MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()) {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
-        let comms = rt.comm_cache();
-        let tp4 = CommTopology::new(
-            vec![DeviceId(0), DeviceId(1), DeviceId(2), DeviceId(3)],
-            "tp",
-        );
-        let tp2 = CommTopology::new(vec![DeviceId(0), DeviceId(1)], "tp");
-
-        // Epoch 1 wraps its TP4 rank 0 comm and splits a TP2 child comm.
-        let lease_tp4 = comms.wrap(
-            tp4.clone(),
-            0,
-            Box::new(MockComm {
-                rank: 0,
-                size: 4,
-                split_depth: 0,
-            }),
-        );
-        let child = match comms.split_from(&lease_tp4, &[0, 1], tp2.clone()) {
-            Ok(Some(c)) => c,
-            _ => return,
-        };
-        assert_eq!(child.rank(), 0);
-        assert_eq!(child.size(), 2);
-        assert_eq!(
-            child.backend_ref::<MockComm>().map(|c| c.split_depth),
-            Some(1)
-        );
-
-        // Dropping healthy leases parks both back into the cache.
-        drop(child);
-        drop(lease_tp4);
-        assert_eq!(comms.pooled_count(&tp4), 1);
-        assert_eq!(comms.pooled_count(&tp2), 1);
-
-        // Epoch 3 checks out the warm TP4 comm with zero re-init.
-        let mut reused = match comms.checkout(&tp4, 0) {
-            Some(lease) => lease,
-            None => return,
-        };
-        assert_eq!(comms.hits(), 1);
-        assert_eq!(comms.pooled_count(&tp4), 0);
-
-        // A faulted comm is discarded on drop rather than returned to the pool.
-        reused.mark_faulted();
-        drop(reused);
-        assert_eq!(comms.pooled_count(&tp4), 0);
-        assert_eq!(rt.discarded_comms(), 1);
-    }
-
-    #[test]
-    fn copy_engine_submits_batches_pitched_and_cross_device_p2p_ops() {
+    fn copy_engine_submits_same_device_and_cross_device_p2p_ops() {
         let rt = match MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()) {
             Ok(rt) => rt,
             Err(_) => return,
         };
         let engine = rt.copy_engine();
-
-        let mut batch = CopyBatch::new();
-        assert!(
-            batch
-                .push(
-                    test_device_lease(0x1000, 128),
-                    test_device_lease(0x2000, 128)
-                )
-                .is_ok()
-        );
-        let ticket = match engine.submit_batch(DeviceId(0), &batch, CopyPriority::Background) {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        assert!(ticket.wait().is_ok());
-
-        let mut pitched = PitchedBatch::new();
-        assert!(
-            pitched
-                .push(Pitched {
-                    destination: test_device_lease(0x3000, 64),
-                    destination_pitch: 16,
-                    destination_layer: 2,
-                    source: test_device_lease(0x4000, 64),
-                    source_pitch: 16,
-                    source_layer: 2,
-                    width: 16,
-                    height: 2,
-                    depth: 2,
-                })
-                .is_ok()
-        );
-        let p_ticket = match engine.submit_pitched(DeviceId(0), &pitched, CopyPriority::Critical) {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        assert!(p_ticket.wait().is_ok());
 
         let ops = [
             CopyOp {
@@ -1465,9 +688,8 @@ mod tests {
         assert!(op_ticket.wait().is_ok());
 
         let stats = engine.stats();
-        assert_eq!(stats.batches_submitted, 2);
-        assert_eq!(stats.pitched_submitted, 1);
-        assert_eq!(stats.ops_submitted, 4);
+        assert_eq!(stats.batches_submitted, 1);
+        assert_eq!(stats.ops_submitted, 2);
         assert_eq!(stats.bytes_submitted, 12_288);
         assert_eq!(rt.recorded_copy_ops().len(), 2);
     }

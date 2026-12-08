@@ -1422,6 +1422,39 @@ pub(crate) fn ready_promotion(
     let began = Instant::now();
     precopy_beside(schedulers, head, binding, epoch)
         .context("pre-copying the predecessor's running requests")?;
+    // For cross-layout updates whose immutable KV regions are unshared with any earlier epoch,
+    // promote deduplicated hot shared prefixes (appended KV + boundary overwritten recurrent
+    // checkpoints) from the live co-resident predecessor into the target's prefix cache right
+    // after `precopy_beside` has populated `imported_sources` (zero duplicate HBM copy for
+    // appended blocks, `< 5 ms` `CopyEngine` resharding for overwritten checkpoints).
+    let (deployment, is_cross_layout) = {
+        let head = lock(head);
+        let (open, opened) = session(&head)?;
+        let dual_mutable = dual_mutable_regions(open);
+        let shared_kv = kv_regions(open).into_iter().any(|index| {
+            !dual_mutable.contains(&index)
+                && opened
+                    .segments
+                    .get(index)
+                    .is_some_and(|segs| segs.iter().any(|(seg, ..)| seg.epoch != epoch))
+        });
+        (head.deployment().to_owned(), !shared_kv)
+    };
+    if is_cross_layout {
+        let seeded =
+            crate::scheduler::prefix_seed::seed_from_predecessors(&deployment, epoch, schedulers);
+        if seeded.committed_blocks > 0 {
+            tracing::info!(
+                deployment = %deployment,
+                epoch,
+                prefixes = seeded.prefixes,
+                imported_blocks = seeded.imported_blocks,
+                committed_blocks = seeded.committed_blocks,
+                elapsed_ms = seeded.elapsed_ms,
+                "seeded cross-layout shared prefixes before parking"
+            );
+        }
+    }
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
 }
@@ -1714,6 +1747,14 @@ pub(crate) fn promote(
         let began = Instant::now();
         reached(resizing).context("resizing the promoted engine's regions")?;
         opening.resized_ms = elapsed_ms(began);
+    }
+    {
+        let head = lock(head);
+        crate::scheduler::prefix_seed::register_epoch(
+            head.deployment(),
+            head.epoch(),
+            schedulers.to_vec(),
+        );
     }
     Ok(opening)
 }
