@@ -11,11 +11,13 @@ pub fn finished(step: u64, group: GroupId) -> Input {
 /// (`pending`), the group its steps in flight run on (`group`), their number (`inflight`),
 /// and the steps in a row it was ready and passed over (`idle`, not capped).
 pub fn requests(scheduler: &Scheduler) -> Vec<(RequestId, u32, Option<GroupId>, u32, u32)> {
-    scheduler
+    let mut rows: Vec<(RequestId, u32, Option<GroupId>, u32, u32)> = scheduler
         .requests
         .iter()
         .map(|(id, r)| (*id, r.pending, r.group, r.in_flight, r.idle))
-        .collect()
+        .collect();
+    rows.sort_unstable_by_key(|row| row.0);
+    rows
 }
 
 /// Each group's batches in flight, oldest first: the step that launched each and the

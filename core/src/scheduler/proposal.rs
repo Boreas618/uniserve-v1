@@ -433,7 +433,24 @@ impl Scheduler {
 
         let request = work.request;
         let named = proposal.named.contains_key(&request);
-        if !self.is_ready(request) || named {
+        let record = match self.record(request) {
+            Some(record) => record,
+            None => {
+                proof {
+                    assert forall|trial: Seq<Batch>| #[trigger] spec_proposed(proposal@, trial, group, *work)
+                        implies !self.spec_accepted(trial)
+                    by {
+                        let at = lemma_proposed(proposal@, trial, group, *work);
+                        let _ = trial[at.0].work@[at.1];
+                    };
+                }
+                return Err(Refusal::Request(request));
+            }
+        };
+        let ready = record.pending > 0
+            && record.in_flight < self.budget.call_window
+            && self.has_room(record.group);
+        if !ready || named {
             proof {
                 assert forall|trial: Seq<Batch>| #[trigger] spec_proposed(proposal@, trial, group, *work)
                     implies !self.spec_accepted(trial)
@@ -465,8 +482,6 @@ impl Scheduler {
             return Err(Refusal::Empty(request));
         }
 
-        let idx = self.index_of(request, 0);
-        let record = &self.requests[idx].1;
         let pinned = match record.group {
             Some(on) => on != group,
             None => false,
