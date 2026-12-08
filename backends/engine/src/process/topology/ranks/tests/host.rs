@@ -199,7 +199,7 @@ fn no_two_layouts_state_one_host_region_with_two_shapes_and_an_epoch_of_each_ope
     let mut previous: Option<StorageClient> = None;
     for (index, open) in opens.into_iter().enumerate() {
         let epoch = open.epoch;
-        let mut head = StorageClient::connect_head(
+        let head = StorageClient::connect_head(
             &server.socket,
             DEPLOYMENT,
             epoch,
@@ -213,7 +213,7 @@ fn no_two_layouts_state_one_host_region_with_two_shapes_and_an_epoch_of_each_ope
                 layouts[index]
             );
         }
-        if let Some(mut serving) = previous.replace(head) {
+        if let Some(serving) = previous.replace(head) {
             serving.close().unwrap();
         }
     }
@@ -260,7 +260,7 @@ fn a_layout_that_replicates_heads_states_host_regions_of_its_own_and_opens_besid
     let mut previous: Option<StorageClient> = None;
     for open in opens {
         let epoch = open.epoch;
-        let mut head = StorageClient::connect_head(
+        let head = StorageClient::connect_head(
             &server.socket,
             DEPLOYMENT,
             epoch,
@@ -271,7 +271,7 @@ fn a_layout_that_replicates_heads_states_host_regions_of_its_own_and_opens_besid
         if let Err(error) = head.open(open) {
             panic!("the epoch {epoch} is refused: {error:#}");
         }
-        if let Some(mut serving) = previous.replace(head) {
+        if let Some(serving) = previous.replace(head) {
             serving.close().unwrap();
         }
     }

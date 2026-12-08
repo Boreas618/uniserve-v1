@@ -184,10 +184,7 @@ pub(crate) fn derive(
     // published is granted to that epoch's processes alone, so it is neither a weight the load
     // maps in place nor a source a copy may read (`storage::protocol::TensorListing::maps_in`).
     let epoch = client.epoch();
-    let listing = client.call(
-        "listing the host's weights for their derivation",
-        |client| client.list(),
-    );
+    let listing = client.list("listing the host's weights for their derivation");
     let mut listing = match listing {
         Ok(listing) => listing,
         Err(error) => {
@@ -287,9 +284,12 @@ pub(crate) fn derive(
     }
     let taking = std::time::Instant::now();
     if shared.lender != member && !records.is_empty() {
-        let (found, _) = client.call("retaining the weights derived for the rank", |client| {
-            client.get(records.clone(), Mode::Read, vec![here])
-        })?;
+        let (found, _) = client.get(
+            "retaining the weights derived for the rank",
+            records.clone(),
+            Mode::Read,
+            vec![here],
+        )?;
         if found.tensors.len() != records.len() {
             return Err(Error::Invalid(format!(
                 "the host's derivation published {} of the rank's {} records",
@@ -523,9 +523,10 @@ fn open_migration_session(
         return None;
     }
     let gpus: Vec<Gpu> = gpus.into_iter().collect();
-    match client.call("opening transfer session for weight migration", |client| {
-        client.open_session(gpus.clone())
-    }) {
+    match client.open_transfer_session(
+        "opening transfer session for weight migration",
+        gpus.clone(),
+    ) {
         Ok(session) => Some(host::TransferSessionGuard::new(Arc::clone(client), session)),
         Err(error) => {
             tracing::debug!(
@@ -979,9 +980,10 @@ fn try_derive_local_copy(
     for (gpu, entries) in dst_by_gpu {
         let device = gpu_to_device[&gpu];
         let sizes: Vec<u64> = entries.iter().map(|(_, bytes)| *bytes).collect();
-        let batch = match client.call(
+        let batch = match client.allocate_batch(
             "allocating target weight storages for local P2P derive",
-            |c| c.allocate_batch(Location::Device { gpu }, sizes.clone()),
+            Location::Device { gpu },
+            sizes.clone(),
         ) {
             Ok(batch) => batch,
             Err(error) => {
@@ -1162,9 +1164,11 @@ fn try_derive_local_copy(
         })
         .collect();
     let _ = unpublished.take_all();
-    if let Err(error) = client.call("publishing locally derived weights", |c| {
-        c.put(all_storage_ids.clone(), published_tensors.clone())
-    }) {
+    if let Err(error) = client.put(
+        "publishing locally derived weights",
+        all_storage_ids.clone(),
+        published_tensors.clone(),
+    ) {
         let _ = store.free_storages(all_storage_ids);
         return Err(error);
     }
@@ -1197,9 +1201,11 @@ fn retain_sources(
         tensors: HashMap::new(),
     };
     for (at, keys) in read {
-        let (found, descriptors) = client.call(
+        let (found, descriptors) = client.get(
             "retaining the sources of the weights' derivations",
-            |client| client.get(keys.iter().copied().collect(), Mode::Read, vec![*at]),
+            keys.iter().copied().collect(),
+            Mode::Read,
+            vec![*at],
         )?;
         let got: BTreeSet<Key> = found.tensors.iter().map(|tensor| tensor.key).collect();
         // The client keeps what the epoch retains and where: an end of another retention
@@ -1493,9 +1499,7 @@ fn unpack_small_blob(
 fn held(store: &WeightStore, spans: &[Span]) -> String {
     let listing = store
         .client()
-        .call("listing a refused derivation's sources", |client| {
-            client.list()
-        });
+        .list("listing a refused derivation's sources");
     let sources: BTreeSet<(Key, Location)> = spans
         .iter()
         .filter_map(|span| match span.source {
@@ -1906,11 +1910,11 @@ fn convert_host_waves(
                                 let staging_keys: Vec<Key> =
                                     slice.stagings.iter().map(|(key, _)| *key).collect();
                                 if !staging_keys.is_empty() {
-                                    let (found, _) = client.call(
+                                    let (found, _) = client.get(
                                         "retaining wave conversion staging",
-                                        |client| {
-                                            client.get(staging_keys.clone(), Mode::Read, vec![here])
-                                        },
+                                        staging_keys.clone(),
+                                        Mode::Read,
+                                        vec![here],
                                     )?;
                                     if found.tensors.len() != staging_keys.len() {
                                         return Err(Error::Invalid(format!(
@@ -2455,9 +2459,9 @@ fn plan_host(
         &fingerprints,
         |endpoint| {
             client
-                .call(
+                .peer_weights(
                     &format!("reading retained weights from peer {endpoint}"),
-                    |client| client.peer_weights(endpoint.to_owned()),
+                    endpoint.to_owned(),
                 )
                 .map(|mut weights| {
                     weights.tensors.retain(|tensor| tensor.maps_in(epoch));
@@ -2506,15 +2510,12 @@ fn plan_host(
 
 /// The text of the host bytes retained under `key`, or `None` when the server retains none.
 fn read_host(store: &WeightStore, key: Key) -> Result<Option<String>> {
-    let (found, descriptors) = store
-        .client()
-        .call("reading a weights manifest", |client| {
-            client.get(
-                vec![key],
-                Mode::Read,
-                vec![Location::Host { numa_node: None }],
-            )
-        })?;
+    let (found, descriptors) = store.client().get(
+        "reading a weights manifest",
+        vec![key],
+        Mode::Read,
+        vec![Location::Host { numa_node: None }],
+    )?;
     let Some(tensor) = found.tensors.first() else {
         return Ok(None);
     };
