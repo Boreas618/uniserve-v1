@@ -275,6 +275,22 @@ pub trait ExclusiveStorage {
 /// Exclusive storage a process allocates for itself, which ends with it.
 pub struct LocalStorage;
 
+impl LocalStorage {
+    fn create_part(
+        config: &SegmentedConfig<'_>,
+        storage: &Storage,
+        index: usize,
+        part: &SegmentPart,
+    ) -> Result<()> {
+        if part.local && config.dual {
+            storage.create_segment_local(index)
+        } else {
+            storage.create_segment(index)?;
+            Ok(())
+        }
+    }
+}
+
 impl ExclusiveStorage for LocalStorage {
     fn exclusive(&self, configs: &[ExclusiveConfig<'_>]) -> Result<Vec<(Arc<Storage>, bool)>> {
         configs
@@ -301,11 +317,7 @@ impl ExclusiveStorage for LocalStorage {
             if !part.create || part.kind == SegmentKind::Guard {
                 continue;
             }
-            if part.local && config.dual {
-                storage.create_segment_local(index)?;
-            } else {
-                storage.create_segment(index)?;
-            }
+            Self::create_part(config, &storage, index, part)?;
             created[index] = true;
         }
 
@@ -349,11 +361,7 @@ impl ExclusiveStorage for LocalStorage {
             if part.kind == SegmentKind::Guard {
                 continue;
             }
-            if part.local && config.dual {
-                storage.create_segment_local(index)?;
-            } else {
-                storage.create_segment(index)?;
-            }
+            Self::create_part(config, storage, index, part)?;
         }
         Ok(())
     }

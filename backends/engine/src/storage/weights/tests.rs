@@ -74,13 +74,14 @@ fn a_store_and_its_client_are_shared_by_the_threads_of_a_rank() {
 /// granularity: the allocation is the length rounded up, and a multiple stays as it is.
 #[test]
 fn a_weight_of_its_own_takes_its_length_rounded_up_to_the_granularity() {
-    assert_eq!(allocation_bytes(130, 64), Some(192));
-    assert_eq!(allocation_bytes(128, 64), Some(128));
+    assert_eq!(rounded_allocation_bytes(0, 64), Some(0));
+    assert_eq!(rounded_allocation_bytes(130, 64), Some(192));
+    assert_eq!(rounded_allocation_bytes(128, 64), Some(128));
     assert_eq!(
-        allocation_bytes(622_329_856, 2_097_152),
+        rounded_allocation_bytes(622_329_856, 2_097_152),
         Some(297 * 2_097_152)
     );
-    assert_eq!(allocation_bytes(usize::MAX, 2_097_152), None);
+    assert_eq!(rounded_allocation_bytes(usize::MAX, 2_097_152), None);
 }
 
 /// Packed weights lie back to back at offsets a kernel can read from, and a weight that

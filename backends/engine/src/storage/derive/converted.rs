@@ -129,7 +129,9 @@ impl Form {
             return None;
         };
         if name == WIDENED {
-            return Some(Arc::new(Self::widened()));
+            static WIDENED_FORM: std::sync::LazyLock<Arc<Form>> =
+                std::sync::LazyLock::new(|| Arc::new(Form::widened()));
+            return Some(Arc::clone(&WIDENED_FORM));
         }
         let layout: weights::Layout = name.parse().ok()?;
         let dims: Vec<usize> = canonical
