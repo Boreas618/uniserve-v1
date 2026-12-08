@@ -275,7 +275,6 @@ proof fn lemma_move_request_body(pre: Contexts, post: Contexts, r: usize, group:
 /// A move preserves the invariant, keeps a running request running with every position it
 /// holds (C7), and changes no record (C11).
 #[verifier::spinoff_prover]
-#[verifier::rlimit(30)]
 proof fn lemma_move_preserves(pre: Contexts, post: Contexts, r: usize, group: usize)
     requires
         pre.state_wf(),
