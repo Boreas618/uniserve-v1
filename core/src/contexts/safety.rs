@@ -152,7 +152,6 @@ pub open(crate) spec fn spec_ran_step(req: Request, j: int) -> bool {
 /// position and the record the `k`-th leaves extend the request's own, lie within its
 /// reservation, and extend what every earlier step left.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(60)]
 pub(crate) proof fn lemma_step_chain_prefix(req: Request, k: int)
     requires
         (req.n as int) < req.rec@.len(),
