@@ -126,7 +126,7 @@ proof fn lemma_owner_table_transfer_sums(
 
 impl BufferPool {
     /// Whether any group has a deferred `Commit` waiting on block `bid`.
-    fn has_deferred_commit(&self, bid: BlockId) -> (res: bool)
+    pub(super) fn has_deferred_commit(&self, bid: BlockId) -> (res: bool)
         requires
             self.inv(),
         ensures
@@ -582,7 +582,7 @@ impl BufferPool {
     /// Whether the shared block `bid` is a device copy (or same-session imported dedup block) of
     /// class `class` usable by `group` of `client` (in place, in `group`'s region, memory and
     /// representation, and visible to `client`).
-    fn usable_block(
+    pub(super) fn usable_block(
         &self,
         client: ClientId,
         group: GroupId,
@@ -813,7 +813,7 @@ impl BufferPool {
 
     /// Whether a private committed block `bid` is readable in place by `group` of `client` for
     /// `class` (in `group`'s region, memory and representation).
-    fn private_usable(
+    pub(super) fn private_usable(
         &self,
         client: ClientId,
         group: GroupId,

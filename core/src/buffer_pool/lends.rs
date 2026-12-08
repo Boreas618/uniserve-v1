@@ -756,14 +756,15 @@ impl BufferPool {
         true
     }
 
-    /// Whether a group of `client` reads in place the blocks of group `group` of session
-    /// `session`: it addresses the same device memory, every class of `client` lies in the same
-    /// region in both groups, and each class has the same representation (tensors and encoding)
-    /// in both sessions. Such blocks serve `client` where they lie, so nothing copies them.
-    fn reads_in_place(&self, client: ClientId, session: u32, group: GroupId) -> bool
+    /// The groups of `client` that read group `group` of session `session` in place
+    /// ([`Self::group_reads_in_place`]): each addresses the same device memory, maps every class
+    /// to the same region (using `immutable_region` when opened in dual-arena mode), and shares
+    /// every class's representation.
+    fn in_place_groups(&self, client: ClientId, session: u32, group: GroupId) -> (res: Vec<GroupId>)
         requires
             self.inv(),
     {
+        let mut groups: Vec<GroupId> = Vec::new();
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
@@ -773,19 +774,76 @@ impl BufferPool {
         {
             let (asking, own) = *self.groups.key_at(gi);
             if asking == client && self.group_reads_in_place(client, own, session, group) {
-                return true;
+                groups.push(own);
             }
             gi = gi + 1;
+        }
+        groups
+    }
+
+    /// Whether any group in `in_place` (groups of `client` satisfying
+    /// [`Self::group_reads_in_place`] with the lender's group) can adopt committed block `held` of
+    /// `class` in place via [`Self::take_lent`], requiring zero bytes copied before handover.
+    ///
+    /// Evaluating readability per block yields the minimal-copy partition in dual-arena mode
+    /// (`[kv_rw, kv_ro]`): blocks already published in shared `kv_ro` pass `usable_block` and are
+    /// skipped (adopted zero-copy by `Request::Take`), whereas committed blocks still residing in
+    /// the predecessor's epoch-private `kv_rw` fail `block_in_foreign_dual_mutable` (and foreign
+    /// session-scoped imported dedup blocks fail `usable_block`), so [`Self::owners_of`] lists
+    /// them for pre-switch copy.
+    fn block_readable_in_place(
+        &self,
+        client: ClientId,
+        in_place: &[GroupId],
+        class: u8,
+        held: &Held,
+    ) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res ==> match *held {
+                Held::Shared(bid) => (
+                    (bid as int) < self.blocks@.len()
+                    && self.blocks@[bid as int].is_some()
+                    && super::block_seen_map(self.cache.map_view(), self.sessions.map_view(), bid, client)
+                ),
+                Held::Private(bid) => forall|gi: int, di: int|
+                    0 <= gi < self.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                    ==> match (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1 {
+                        Deferred::Commit { block, .. } => block != bid,
+                        _ => true,
+                    },
+            },
+    {
+        let mut i: usize = 0;
+        while i < in_place.len()
+            invariant
+                self.inv(),
+                0 <= i <= in_place@.len(),
+            decreases in_place@.len() - i,
+        {
+            let own = in_place[i];
+            let ok = match *held {
+                Held::Shared(bid) => self.usable_block(client, own, class, bid),
+                Held::Private(bid) => {
+                    self.private_usable(client, own, class, bid) && !self.has_deferred_commit(bid)
+                }
+            };
+            if ok {
+                return true;
+            }
+            i = i + 1;
         }
         false
     }
 
     /// See [`crate::storage::Request::Owners`]: the owners of the other sessions whose groups
     /// address a device memory that shares a device with a memory one of `client`'s groups
-    /// addresses ([`devices_meet`]), whose blocks no group of `client` reads in place
-    /// ([`Self::reads_in_place`]), neither lent nor importing, each run of consecutive positions
-    /// of a class it holds committed blocks at: shared blocks, and private ones a commit left with
-    /// it as duplicates of cached keys (`Block::committed`).
+    /// addresses ([`devices_meet`]), neither lent nor importing, each run of consecutive positions
+    /// of a class it holds committed blocks at (`Held::Shared`, or `Held::Private` with
+    /// `Block::committed`) that no group of `client` can adopt in place
+    /// ([`Self::block_readable_in_place`]).
     pub(crate) fn owners_of(&self, client: ClientId) -> (res: Completion)
         requires
             self.inv(),
@@ -857,38 +915,49 @@ impl BufferPool {
                 }
                 None => false,
             };
-            if session != client && addressed && !found.moving
-                && !self.reads_in_place(client, session, found.group)
-            {
+            if session != client && addressed && !found.moving {
+                let in_place = self.in_place_groups(client, session, found.group);
                 let tables = &found.tables;
                 let mut c: usize = 0;
                 while c < tables.len() && c < 256
                     invariant
+                        self.inv(),
                         0 <= c <= tables@.len(),
                     decreases tables@.len() - c,
                 {
-                    // Runs of consecutive positions whose blocks the owner holds committed: shared,
-                    // or private duplicates a commit left with it (`Block::committed`).
+                    // Runs of consecutive positions whose committed blocks no group of `client`
+                    // reads in place: cross-layout blocks, and same-layout dual-arena blocks still
+                    // sitting in a foreign epoch-private mutable arena (`kv_rw`).
                     let table = &tables[c];
                     let mut run: Option<(u32, u32)> = None;
                     let mut k: usize = 0;
                     while k < table.len()
                         invariant
+                            self.inv(),
                             0 <= k <= table@.len(),
                             c < 256,
                         decreases table@.len() - k,
                     {
                         let (position, ref held) = table[k];
                         let committed = !held.is_private() || self.block_committed(held.block_id());
+                        let needs_copy = committed
+                            && !self.block_readable_in_place(
+                                client,
+                                in_place.as_slice(),
+                                c as u8,
+                                held,
+                            );
                         run = match run {
-                            Some((at, count)) if committed && at as u64 + count as u64 == position as u64 => {
+                            Some((at, count))
+                                if needs_copy && at as u64 + count as u64 == position as u64 =>
+                            {
                                 Some((at, sat_add_u32(count, 1)))
                             }
                             Some((at, count)) => {
                                 runs.push((session, owner, c as u8, at, count));
-                                if committed { Some((position, 1)) } else { None }
+                                if needs_copy { Some((position, 1)) } else { None }
                             }
-                            None => if committed { Some((position, 1)) } else { None },
+                            None => if needs_copy { Some((position, 1)) } else { None },
                         };
                         k = k + 1;
                     }

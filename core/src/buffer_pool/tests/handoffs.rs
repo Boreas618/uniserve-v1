@@ -534,7 +534,10 @@ fn an_import_reads_a_running_owner_s_duplicate_committed_block() {
 
 /// A session that reads another session's blocks in place (the same memories, every class in the
 /// same region and of the same representation: an update that keeps the layout) is listed none
-/// of that session's running owners: nothing needs copying.
+/// of that session's running owners' blocks that are readable in place (both shared cached blocks
+/// and single-arena committed private duplicates), while still listing committed blocks that
+/// cannot be adopted in place (such as a block with a deferred commit or a foreign session-scoped
+/// block).
 #[test]
 fn owners_whose_blocks_a_session_reads_in_place_are_not_listed() {
     let mut fixture = Fixture::new();
@@ -543,6 +546,14 @@ fn owners_whose_blocks_a_session_reads_in_place_are_not_listed() {
     assert_eq!(
         fixture.commit(1, 0, 7, Vec::new()),
         Some(Completion::Committed)
+    );
+    // Owner 3 also holds a committed private duplicate of key 7 in the same shared single-arena
+    // region: `Request::Take` can adopt it in place, so `Request::Owners` skips it too.
+    fixture.attach(3, PREFILL);
+    fixture.allocate(3, 0, 1);
+    assert_eq!(
+        fixture.commit(3, 0, 7, Vec::new()),
+        Some(Completion::Duplicate)
     );
     let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
     fixture.pool.open(
