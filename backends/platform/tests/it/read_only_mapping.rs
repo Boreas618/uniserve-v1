@@ -10,8 +10,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 use platform::{
-    Device, DeviceAllocation, DualMapping, GuardPage, HandleType, LaunchConfig, Library,
-    PhysicalAllocation, PinnedBuffer, Protection, SegmentKind, SegmentedMapping, Stream,
+    Device, DeviceAllocation, DualMapping, HandleType, LaunchConfig, Library, PhysicalAllocation,
+    PinnedBuffer, Protection, SegmentKind, SegmentedMapping, Stream,
 };
 
 use crate::{at, locked};
@@ -19,6 +19,51 @@ use crate::{at, locked};
 use super::gpu::{DEVICE, exclusive_driver, read};
 
 const KERNELS: &[u8] = include_bytes!("fixtures/kernels.ptx");
+
+/// Payload segment index inside the 3-segment `[Guard, DualReadOnly, Guard]` test layout.
+const GUARDED_PAYLOAD: usize = 1;
+
+fn reserve_guarded(bytes: usize) -> DualMapping {
+    let g = HandleType::Descriptor.granularity(DEVICE).unwrap();
+    DualMapping::reserve(
+        DEVICE,
+        &[
+            (g, SegmentKind::Guard),
+            (bytes, SegmentKind::DualReadOnly),
+            (g, SegmentKind::Guard),
+        ],
+        &[],
+    )
+    .unwrap()
+}
+
+/// Duplicates `descriptor` without `FD_CLOEXEC`, spawns the named ignored child test with the
+/// inherited fd passed in `fd_env`, and closes the parent's duplicated fd afterward.
+fn spawn_child_with_fd(
+    test_name: &str,
+    fd_env: &str,
+    descriptor: &OwnedFd,
+    extra_envs: &[(&str, &str)],
+) -> std::process::ExitStatus {
+    // SAFETY: `descriptor` is a valid open file descriptor; `dup` returns a fresh fd.
+    let child_fd = unsafe { libc::dup(descriptor.as_raw_fd()) };
+    assert!(child_fd >= 0, "dup of VMM POSIX descriptor failed");
+    // SAFETY: clearing FD_CLOEXEC on our freshly duplicated fd for child inheritance.
+    let rc = unsafe { libc::fcntl(child_fd, libc::F_SETFD, 0) };
+    assert_eq!(rc, 0, "clearing FD_CLOEXEC failed");
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let mut cmd = Command::new(exe);
+    cmd.args(["--exact", test_name, "--ignored", "--nocapture"])
+        .env(fd_env, child_fd.to_string());
+    for &(key, val) in extra_envs {
+        cmd.env(key, val);
+    }
+    let status = cmd.status().expect("spawn child test process");
+    // SAFETY: parent closes its duplicated copy after the child exits.
+    unsafe { libc::close(child_fd) };
+    status
+}
 
 /// Child entry point invoked by [`writing_a_read_only_shared_block_faults_and_keeps_bytes`]:
 /// imports the inherited POSIX VMM descriptor read-only, launches `write` against it, and asserts
@@ -43,9 +88,9 @@ fn fault_writer_child() {
     let stream = Stream::with_least_priority(DEVICE).unwrap();
 
     let mut mapping = SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap();
-    mapping
-        .import_protected(0, &descriptor, Protection::ReadOnly)
-        .unwrap();
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    mapping.protect(&quiet, Protection::ReadOnly).unwrap();
+    mapping.import(0, &descriptor).unwrap();
 
     let mut out = mapping.address();
     let mut poison = 0xDEAD_BEEFu32;
@@ -98,31 +143,16 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
     stream.synchronize().unwrap();
 
     // Publish the block: switch its mapping to read-only in place.
-    mapping.protect_segment(0, Protection::ReadOnly).unwrap();
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    mapping.protect(&quiet, Protection::ReadOnly).unwrap();
 
-    // Duplicate the VMM descriptor without FD_CLOEXEC so the child process inherits it.
-    // SAFETY: `descriptor` is a valid open file descriptor; `dup` returns a fresh fd without
-    // FD_CLOEXEC set.
-    let child_fd = unsafe { libc::dup(descriptor.as_raw_fd()) };
-    assert!(child_fd >= 0, "dup of VMM POSIX descriptor failed");
-    // SAFETY: clearing FD_CLOEXEC on our freshly duplicated fd.
-    let rc = unsafe { libc::fcntl(child_fd, libc::F_SETFD, 0) };
-    assert_eq!(rc, 0, "clearing FD_CLOEXEC failed");
-
-    let exe = std::env::current_exe().expect("current test binary path");
-    let status = Command::new(exe)
-        .args([
-            "--exact",
-            "read_only_mapping::fault_writer_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("HLSE_FAULT_WRITER_FD", child_fd.to_string())
-        .env("HLSE_FAULT_WRITER_BYTES", granularity.to_string())
-        .status()
-        .expect("spawn the fault writer child");
-    // SAFETY: parent closes its duplicated copy after child exits.
-    unsafe { libc::close(child_fd) };
+    let bytes_str = granularity.to_string();
+    let status = spawn_child_with_fd(
+        "read_only_mapping::fault_writer_child",
+        "HLSE_FAULT_WRITER_FD",
+        &descriptor,
+        &[("HLSE_FAULT_WRITER_BYTES", &bytes_str)],
+    );
     assert!(
         status.success(),
         "the fault writer child did not observe the expected illegal-address fault: {status}"
@@ -180,16 +210,14 @@ fn same_process_dual_mapping_child() {
         SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap(),
         SegmentedMapping::reserve(DEVICE, &[bytes], &[]).unwrap(),
     );
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    ro.protect(&quiet, Protection::ReadOnly).unwrap();
     if ro_first {
-        ro.import_protected(0, &descriptor, Protection::ReadOnly)
-            .unwrap();
-        rw.import_protected(0, &descriptor, Protection::ReadWrite)
-            .unwrap();
+        ro.import(0, &descriptor).unwrap();
+        rw.import(0, &descriptor).unwrap();
     } else {
-        rw.import_protected(0, &descriptor, Protection::ReadWrite)
-            .unwrap();
-        ro.import_protected(0, &descriptor, Protection::ReadOnly)
-            .unwrap();
+        rw.import(0, &descriptor).unwrap();
+        ro.import(0, &descriptor).unwrap();
     }
     assert_ne!(
         rw.address(),
@@ -296,32 +324,20 @@ fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
     for order in ["rw_first", "ro_first"] {
         let (_phys, descriptor) = PhysicalAllocation::create(DEVICE, granularity).unwrap();
         let mut parent_ro = SegmentedMapping::reserve(DEVICE, &[granularity], &[]).unwrap();
-        parent_ro
-            .import_protected(0, &descriptor, Protection::ReadOnly)
-            .unwrap();
+        let quiet = platform::quiesce(DEVICE).unwrap();
+        parent_ro.protect(&quiet, Protection::ReadOnly).unwrap();
+        parent_ro.import(0, &descriptor).unwrap();
 
-        // SAFETY: duplicate descriptor without FD_CLOEXEC for child inheritance.
-        let child_fd = unsafe { libc::dup(descriptor.as_raw_fd()) };
-        assert!(child_fd >= 0, "dup of VMM POSIX descriptor failed");
-        // SAFETY: clear FD_CLOEXEC on freshly duplicated fd.
-        let rc = unsafe { libc::fcntl(child_fd, libc::F_SETFD, 0) };
-        assert_eq!(rc, 0, "clearing FD_CLOEXEC failed");
-
-        let exe = std::env::current_exe().expect("current test binary path");
-        let status = Command::new(exe)
-            .args([
-                "--exact",
-                "read_only_mapping::same_process_dual_mapping_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("HLSE_DUAL_MAP_FD", child_fd.to_string())
-            .env("HLSE_DUAL_MAP_BYTES", granularity.to_string())
-            .env("HLSE_DUAL_MAP_ORDER", order)
-            .status()
-            .expect("spawn dual-mapping child");
-        // SAFETY: close parent's duplicated fd after child exits.
-        unsafe { libc::close(child_fd) };
+        let bytes_str = granularity.to_string();
+        let status = spawn_child_with_fd(
+            "read_only_mapping::same_process_dual_mapping_child",
+            "HLSE_DUAL_MAP_FD",
+            &descriptor,
+            &[
+                ("HLSE_DUAL_MAP_BYTES", &bytes_str),
+                ("HLSE_DUAL_MAP_ORDER", order),
+            ],
+        );
         assert!(
             status.success(),
             "same-process DualMapping child ({order}) failed: {status}"
@@ -378,7 +394,7 @@ fn dual_mapping_guard_fault_child() {
     let read_copy = library.kernel("read_copy").unwrap();
     let stream = Stream::with_least_priority(DEVICE).unwrap();
 
-    let (fault_addr, is_read, _keep_dual, _keep_guard, _keep_dst) = match case.as_str() {
+    let (fault_addr, is_read, _keep_dual, _keep_dst) = match case.as_str() {
         "ro_write" => {
             let raw_fd: i32 = std::env::var("HLSE_DUAL_FAULT_FD")
                 .expect("HLSE_DUAL_FAULT_FD")
@@ -386,12 +402,12 @@ fn dual_mapping_guard_fault_child() {
                 .expect("valid fd");
             // SAFETY: parent cleared FD_CLOEXEC on this duplicated descriptor for this child.
             let descriptor = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-            let dual =
-                Arc::new(DualMapping::import_guarded(DEVICE, &descriptor, bytes, &[]).unwrap());
-            let rw = dual
-                .segment_write_lease(DualMapping::GUARDED_SEGMENT)
+            let mut dual = reserve_guarded(bytes);
+            dual.import_segments(&[(GUARDED_PAYLOAD, &descriptor)])
                 .unwrap();
-            let ro = dual.segment_ro_lease(DualMapping::GUARDED_SEGMENT).unwrap();
+            let dual = Arc::new(dual);
+            let rw = dual.segment_write_lease(GUARDED_PAYLOAD).unwrap();
+            let ro = dual.segment_ro_lease(GUARDED_PAYLOAD).unwrap();
 
             // Write 0x3C via base-private Lease<ReadWrite> and verify readback via RO Lease.
             platform::fill_u8(&rw, 0x3C, &stream)
@@ -411,31 +427,37 @@ fn dual_mapping_guard_fault_child() {
             assert!(host[16..].iter().all(|&b| b == 0x3C));
 
             let addr = ro.address();
-            (addr, false, Some(dual), None, None)
+            (addr, false, Some(dual), None)
         }
         "inline_lead_guard" => {
-            let dual = Arc::new(DualMapping::create_local_guarded(DEVICE, bytes, &[]).unwrap());
-            let ro = dual.segment_ro_lease(DualMapping::GUARDED_SEGMENT).unwrap();
-            // 4 bytes before payload lies inside segment 0 (leading GuardPage).
-            (ro.address() - 4, false, Some(dual), None, None)
+            let mut dual = reserve_guarded(bytes);
+            dual.create_segment_local(GUARDED_PAYLOAD).unwrap();
+            let dual = Arc::new(dual);
+            let ro = dual.segment_ro_lease(GUARDED_PAYLOAD).unwrap();
+            // 4 bytes before payload lies inside segment 0 (leading Guard hole).
+            (ro.address() - 4, false, Some(dual), None)
         }
         "inline_trail_guard" => {
-            let dual = Arc::new(DualMapping::create_local_guarded(DEVICE, bytes, &[]).unwrap());
-            let ro = dual.segment_ro_lease(DualMapping::GUARDED_SEGMENT).unwrap();
-            // Byte right after payload lies inside segment 2 (trailing GuardPage).
-            (ro.address() + bytes as u64, false, Some(dual), None, None)
+            let mut dual = reserve_guarded(bytes);
+            dual.create_segment_local(GUARDED_PAYLOAD).unwrap();
+            let dual = Arc::new(dual);
+            let ro = dual.segment_ro_lease(GUARDED_PAYLOAD).unwrap();
+            // Byte right after payload lies inside segment 2 (trailing Guard hole).
+            (ro.address() + bytes as u64, false, Some(dual), None)
         }
         "standalone_guard_write" => {
-            let page = GuardPage::reserve_min(DEVICE).unwrap();
-            assert!(!page.is_empty());
-            assert!(page.contains(page.address()));
-            assert!(!page.contains(page.address() + page.len() as u64));
-            (page.address(), false, None, Some(page), None)
+            let guard = Arc::new(
+                DualMapping::reserve(DEVICE, &[(bytes, SegmentKind::Guard)], &[]).unwrap(),
+            );
+            assert_eq!(guard.mapped_bytes(), 0);
+            (guard.kernel_address(), false, Some(guard), None)
         }
         "standalone_guard_read" => {
-            let page = GuardPage::reserve_min(DEVICE).unwrap();
+            let guard = Arc::new(
+                DualMapping::reserve(DEVICE, &[(bytes, SegmentKind::Guard)], &[]).unwrap(),
+            );
             let dst = Arc::new(DeviceAllocation::linear(DEVICE, 64).unwrap());
-            (page.address(), true, None, Some(page), Some(dst))
+            (guard.kernel_address(), true, Some(guard), Some(dst))
         }
         other => panic!("unexpected HLSE_DUAL_FAULT_CASE={other}"),
     };
@@ -501,34 +523,25 @@ fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
     let stream = Stream::with_least_priority(DEVICE).unwrap();
     let exe = std::env::current_exe().expect("current test binary path");
 
-    // 1. Single-handle DualMapping::create_guarded + child RO fault + parent byte integrity.
-    let (dual, descriptor) = DualMapping::create_guarded(DEVICE, g, &[]).unwrap();
+    // 1. Single-handle guarded DualMapping + child RO fault + parent byte integrity.
+    let mut dual = reserve_guarded(g);
+    let descriptor = dual.create_segment(GUARDED_PAYLOAD).unwrap();
     let dual = Arc::new(dual);
     assert_eq!(dual.mapped_bytes(), g);
 
-    // SAFETY: duplicate descriptor without FD_CLOEXEC for child inheritance.
-    let child_fd = unsafe { libc::dup(descriptor.as_raw_fd()) };
-    assert!(child_fd >= 0);
-    // SAFETY: clear FD_CLOEXEC on freshly duplicated fd.
-    assert_eq!(unsafe { libc::fcntl(child_fd, libc::F_SETFD, 0) }, 0);
-
-    let status = Command::new(&exe)
-        .args([
-            "--exact",
-            "read_only_mapping::dual_mapping_guard_fault_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("HLSE_DUAL_FAULT_CASE", "ro_write")
-        .env("HLSE_DUAL_FAULT_FD", child_fd.to_string())
-        .env("HLSE_DUAL_FAULT_BYTES", g.to_string())
-        .status()
-        .expect("spawn ro_write child");
-    // SAFETY: close parent's duplicated fd after child exits.
-    unsafe { libc::close(child_fd) };
+    let g_str = g.to_string();
+    let status = spawn_child_with_fd(
+        "read_only_mapping::dual_mapping_guard_fault_child",
+        "HLSE_DUAL_FAULT_FD",
+        &descriptor,
+        &[
+            ("HLSE_DUAL_FAULT_CASE", "ro_write"),
+            ("HLSE_DUAL_FAULT_BYTES", &g_str),
+        ],
+    );
     assert!(status.success(), "ro_write child failed: {status}");
 
-    let parent_ro = dual.segment_ro_lease(DualMapping::GUARDED_SEGMENT).unwrap();
+    let parent_ro = dual.segment_ro_lease(GUARDED_PAYLOAD).unwrap();
     let mut observed = vec![0u8; g];
     platform::copy_to_host(&mut observed, &parent_ro, &stream).unwrap();
     let head_words: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
@@ -586,7 +599,7 @@ fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
     let quiet = platform::quiesce(DEVICE).unwrap();
     assert!(
         arena
-            .protect_segment(0, Protection::ReadWrite, &quiet)
+            .protect_segments(&[0], Protection::ReadWrite, &quiet)
             .is_err()
     );
     arena

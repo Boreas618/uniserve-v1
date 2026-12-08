@@ -349,55 +349,6 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
 
 #[test]
 #[ignore = "requires a CUDA device"]
-fn a_parked_block_changes_access_in_place_and_keeps_its_address() {
-    let _driver = exclusive_driver();
-    let device = platform::Device::new(DEVICE).unwrap();
-    let budget = RecordingBudget::new(32 << 20);
-    let mut allocator = with_budget(&device, &budget);
-    allocator.reserve(PoolKind::Resident, 8 << 20).unwrap();
-    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
-
-    let block = allocator.allocate(PoolKind::Resident, 4096).unwrap();
-    let address = block.address();
-    let pattern: Vec<u8> = (0..16).map(|index| index as u8 + 1).collect();
-    let mut host = platform::PinnedBuffer::new(DEVICE, 16).unwrap();
-    // SAFETY: the host buffer is written before the copy and read after the
-    // synchronization.
-    unsafe { host.as_mut_slice() }.copy_from_slice(&pattern);
-    // SAFETY: both ranges hold the bytes and outlive the copy.
-    unsafe { platform::copy(&at(&block, 0, 16), &locked(&host, 0, 16), &stream).map(drop) }
-        .unwrap();
-    stream.synchronize().unwrap();
-
-    // Park: the block turns read-only at the same address and keeps what it
-    // holds, which is what keeps a captured graph that reads it valid.
-    allocator
-        .set_protection(&block, platform::Protection::ReadOnly)
-        .unwrap();
-    assert_eq!(block.address(), address);
-    // SAFETY: the block is mapped; the host buffer is as long as the copy.
-    unsafe { platform::copy(&locked(&host, 0, 16), &at(&block, 0, 16), &stream).map(drop) }
-        .unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(read(&host), pattern);
-
-    // Promote: writable again at the same address, and the write lands.
-    allocator
-        .set_protection(&block, platform::Protection::ReadWrite)
-        .unwrap();
-    assert_eq!(block.address(), address);
-    // SAFETY: the block is read-write again and holds the bytes.
-    unsafe { platform::fill_u8(&at(&block, 0, 16), 0x77, &stream).map(drop) }.unwrap();
-    stream.synchronize().unwrap();
-    // SAFETY: as above.
-    unsafe { platform::copy(&locked(&host, 0, 16), &at(&block, 0, 16), &stream).map(drop) }
-        .unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(read(&host), vec![0x77; 16]);
-}
-
-#[test]
-#[ignore = "requires a CUDA device"]
 fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
     let _driver = exclusive_driver();
     let device = platform::Device::new(DEVICE).unwrap();
@@ -724,47 +675,4 @@ fn an_exported_block_follows_the_storage_a_restore_maps() {
         block.export().unwrap().as_raw_fd() >= 0,
         "after the restore the block exports the storage the restore mapped"
     );
-}
-
-/// A block is given out read-write whatever its last holder asked the device
-/// for: the pool puts the access back when it hands the block on.
-///
-/// A read-only block passed on would fault the next holder's first write, and a
-/// device fault is a sticky error that kills the process rather than failing the
-/// call — so if the pool ever stops restoring the access, the fill below is what
-/// this test does to itself.
-#[test]
-#[ignore = "requires a CUDA device"]
-fn a_block_is_given_out_read_write_whatever_its_last_holder_asked_for() {
-    let _driver = exclusive_driver();
-    let device = platform::Device::new(DEVICE).unwrap();
-    let budget = RecordingBudget::new(8 << 20);
-    let mut allocator = with_budget(&device, &budget);
-    allocator.reserve(PoolKind::Resident, 8 << 20).unwrap();
-    let stream = platform::Stream::with_least_priority(device.id()).unwrap();
-
-    let parked = allocator.allocate(PoolKind::Resident, 4096).unwrap();
-    let address = parked.address();
-    allocator
-        .set_protection(&parked, platform::Protection::ReadOnly)
-        .unwrap();
-    allocator.free(parked);
-
-    let again = allocator.allocate(PoolKind::Resident, 4096).unwrap();
-    assert_eq!(
-        again.address(),
-        address,
-        "the freed block comes back at its address"
-    );
-    // SAFETY: a block from `allocate` is read-write, which is the invariant
-    // under test; the range lies inside the block.
-    unsafe { platform::fill_u8(&at(&again, 0, 16), 0x5b, &stream).map(drop) }.unwrap();
-    stream.synchronize().unwrap();
-    let host = platform::PinnedBuffer::new(DEVICE, 16).unwrap();
-    // SAFETY: the block is mapped and holds the bytes; the host buffer is as
-    // long as the copy.
-    unsafe { platform::copy(&locked(&host, 0, 16), &at(&again, 0, 16), &stream).map(drop) }
-        .unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(read(&host), vec![0x5b; 16]);
 }

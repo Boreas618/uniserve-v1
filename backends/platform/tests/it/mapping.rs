@@ -65,12 +65,16 @@ fn busy(stream: &Stream, buffer: &DeviceAllocation, rounds: usize) -> f32 {
 /// device to device, and repeats the frames' mapping while the device is busy with other work
 /// to see whether either side waits for the other.
 #[test]
-#[ignore = "requires a CUDA device; a measurement"]
+#[ignore = "requires a CUDA device"]
 fn frame_mapping_costs_against_copies() {
     let _driver = exclusive_driver();
+    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
+    assert!(granularity > 0, "VMM granularity must be positive");
     let lengths = vec![granularity; FRAMES];
     let all: Vec<usize> = (0..FRAMES).collect();
+    let check_bytes = 4096usize.min(granularity);
+    let last_offset = (FRAMES - 1) * granularity;
 
     // The frames, created in a range of their own and kept by their descriptors.
     let mut origin = SegmentedMapping::reserve(DEVICE, &lengths, &[]).unwrap();
@@ -85,7 +89,25 @@ fn frame_mapping_costs_against_copies() {
             descriptor
         })
         .collect();
+    assert_eq!(descriptors.len(), FRAMES);
+    assert!(origin.is_mapped(0));
+    assert!(origin.is_mapped(FRAMES - 1));
+
+    // Seed sentinel patterns into the first and last physical frames before releasing `origin` so
+    // importing their descriptors into `arena` verifies physical backing identity.
+    // SAFETY: both slices lie inside mapped segments of `origin`, synchronized before release.
+    unsafe {
+        platform::fill_u8(&at(&origin, 0, check_bytes), 0xA5, &stream)
+            .map(drop)
+            .unwrap();
+        platform::fill_u8(&at(&origin, last_offset, check_bytes), 0x5A, &stream)
+            .map(drop)
+            .unwrap();
+    }
+    stream.synchronize().unwrap();
     origin.release_many(&all).unwrap();
+    assert!(!origin.is_mapped(0));
+    assert!(!origin.is_mapped(FRAMES - 1));
 
     // One frame at a time into another range, and out again.
     let mut arena = SegmentedMapping::reserve(DEVICE, &lengths, &[]).unwrap();
@@ -95,13 +117,17 @@ fn frame_mapping_costs_against_copies() {
         arena.import(index, &descriptors[index]).unwrap();
         map.push(began.elapsed());
     }
+    assert!(arena.is_mapped(0));
+    assert!(arena.is_mapped(FRAMES - 1));
     for &index in &all {
         let began = Instant::now();
         arena.release(index).unwrap();
         unmap.push(began.elapsed());
     }
+    assert!(!arena.is_mapped(0));
+    assert!(!arena.is_mapped(FRAMES - 1));
 
-    // Every frame in one call, and out again in one call.
+    // Every frame in one call, verify sentinel integrity across the batch import, and unmap all.
     let imports: Vec<(usize, &OwnedFd)> = all
         .iter()
         .map(|&index| (index, &descriptors[index]))
@@ -109,9 +135,39 @@ fn frame_mapping_costs_against_copies() {
     let began = Instant::now();
     arena.import_many(&imports).unwrap();
     let map_many = began.elapsed();
+    assert!(arena.is_mapped(0));
+    assert!(arena.is_mapped(FRAMES - 1));
+
+    let mut first_got = vec![0u8; check_bytes];
+    let mut last_got = vec![0u8; check_bytes];
+    // SAFETY: `arena` has all frames mapped and outlives `copy_to_host`'s synchronization.
+    platform::copy_to_host(
+        &mut first_got,
+        &unsafe { at(&arena, 0, check_bytes) },
+        &stream,
+    )
+    .unwrap();
+    // SAFETY: as above for the last frame.
+    platform::copy_to_host(
+        &mut last_got,
+        &unsafe { at(&arena, last_offset, check_bytes) },
+        &stream,
+    )
+    .unwrap();
+    assert!(
+        first_got.iter().all(|&b| b == 0xA5),
+        "first imported frame must preserve sentinel bytes"
+    );
+    assert!(
+        last_got.iter().all(|&b| b == 0x5A),
+        "last imported frame must preserve sentinel bytes"
+    );
+
     let began = Instant::now();
     arena.release_many(&all).unwrap();
     let unmap_many = began.elapsed();
+    assert!(!arena.is_mapped(0));
+    assert!(!arena.is_mapped(FRAMES - 1));
 
     let (create_p50, create_p99) = percentiles(&mut create);
     let (map_p50, map_p99) = percentiles(&mut map);
@@ -127,10 +183,21 @@ fn frame_mapping_costs_against_copies() {
 
     // A copy of one recurrent state and of one frame, device to device, as a compaction that
     // moves bytes performs it.
-    let stream = Stream::with_least_priority(DEVICE).unwrap();
     let source = DeviceAllocation::linear(DEVICE, STATE_BYTES).unwrap();
     let destination = DeviceAllocation::linear(DEVICE, STATE_BYTES).unwrap();
+    // SAFETY: `source` and `destination` outlive every copy and readback below.
+    unsafe {
+        platform::fill_u8(&at(&source, 0, STATE_BYTES), 0x3C, &stream)
+            .map(drop)
+            .unwrap();
+    }
     for (name, bytes) in [("state", STATE_BYTES), ("frame", granularity)] {
+        // SAFETY: `destination` outlives the stream synchronization below.
+        unsafe {
+            platform::fill_u8(&at(&destination, 0, bytes), 0, &stream)
+                .map(drop)
+                .unwrap();
+        }
         let (start, end) = (timing(), timing());
         // Warm the copy engine first; time the second copy.
         for timed in [false, true] {
@@ -147,6 +214,22 @@ fn frame_mapping_costs_against_copies() {
         end.record(&stream).unwrap();
         stream.synchronize().unwrap();
         let ms = start.elapsed_ms(&end).unwrap();
+        assert!(
+            ms.is_finite() && ms >= 0.0,
+            "copy elapsed_ms must be non-negative and finite, got {ms}"
+        );
+        let mut verify = vec![0u8; check_bytes];
+        // SAFETY: `destination` holds at least `check_bytes` and outlives `copy_to_host`.
+        platform::copy_to_host(
+            &mut verify,
+            &unsafe { at(&destination, 0, check_bytes) },
+            &stream,
+        )
+        .unwrap();
+        assert!(
+            verify.iter().all(|&b| b == 0x3C),
+            "{name} copy must reproduce source pattern"
+        );
         println!(
             "{{\"copy\":\"{name}\",\"bytes\":{bytes},\"device_us\":{:.1},\"gb_per_s\":{:.0}}}",
             f64::from(ms) * 1e3,
@@ -190,6 +273,14 @@ fn frame_mapping_costs_against_copies() {
     let beside = busy(&stream, &buffer, rounds);
     running.store(false, Ordering::Release);
     let (mut map, mut unmap) = mapper.join().unwrap();
+
+    assert!(alone > 0.0 && alone.is_finite());
+    assert!(beside > 0.0 && beside.is_finite());
+    assert!(
+        !map.is_empty(),
+        "concurrent mapper thread must complete at least one import/release cycle"
+    );
+    assert_eq!(map.len(), unmap.len());
 
     let (map_p50, map_p99) = percentiles(&mut map);
     let (unmap_p50, unmap_p99) = percentiles(&mut unmap);

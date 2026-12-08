@@ -1,15 +1,19 @@
 //! Primary context retention and per-thread selection.
 
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::driver::{Handle, driver, in_context};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, Result};
 
-/// Whether [`PrimaryContext::reset_all`] already ran: the process's contexts are destroyed at
-/// most once, and a later call finds nothing to do.
-static RESET_LOCK: Mutex<bool> = Mutex::new(false);
+/// Serializes [`PrimaryContext::reset_all`] without blocking lock-free [`PrimaryContext::is_reset`]
+/// queries from reset hooks or deferred resource drops.
+static RESET_LOCK: Mutex<()> = Mutex::new(());
+
+/// Whether [`PrimaryContext::reset_all`] has begun tearing down primary contexts.
+static RESET_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// Cleanup hooks registered by caches that retain a [`PrimaryContext`] (such as
 /// the idle stream pool), drained before [`PrimaryContext::reset_all`] destroys
@@ -31,10 +35,9 @@ pub(crate) fn on_reset(hook: fn()) {
 ///
 /// Cloning shares one driver reference; the last clone releases it with
 /// `cuDevicePrimaryCtxRelease`. The driver destroys the primary context when
-/// its final reference (including PyTorch's) is released, so the worker keeps
-/// one `PrimaryContext` per placed device for its whole lifetime. PyTorch's
-/// reference outlives every owner here, so a process destroys its contexts
-/// explicitly at its end ([`PrimaryContext::reset_all`]).
+/// its final reference is released, so the worker keeps one `PrimaryContext`
+/// per placed device for its whole lifetime, and the process destroys its
+/// contexts explicitly at exit ([`PrimaryContext::reset_all`]).
 #[derive(Clone)]
 pub struct PrimaryContext {
     retained: Arc<ContextRetain>,
@@ -191,9 +194,10 @@ impl PrimaryContext {
         })
     }
 
-    /// Whether [`PrimaryContext::reset_all`] has already torn down this process's primary contexts.
+    /// Whether [`PrimaryContext::reset_all`] has begun or completed tearing down this process's
+    /// primary contexts. Lock-free so reset hooks and teardown drops never deadlock.
     pub fn is_reset() -> bool {
-        *RESET_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+        RESET_IN_PROGRESS.load(Ordering::Acquire)
     }
 
     /// Destroys every active primary context of this process with
@@ -206,9 +210,9 @@ impl PrimaryContext {
     /// object named for the process (`/dev/shm/cuda.shm.<uid>.<pid>.<n>`, ids
     /// in hexadecimal) and unlinks it only when the context is destroyed.
     /// Destroying the events does not unlink it, and neither does the
-    /// process's exit, by `exit` or `_exit`. A context the CUDA runtime
-    /// retains (PyTorch's) is never released before a rank process ends, so
-    /// the rank destroys its contexts as the last step of an orderly end.
+    /// process's exit, by `exit` or `_exit`. A context retained by an external
+    /// CUDA runtime library may remain alive until process exit, so the rank
+    /// destroys its contexts as the last step of an orderly end.
     ///
     /// Any release already in flight on the reclaimer finishes and queued
     /// releases are discarded before contexts are reset, since the process uses
@@ -225,19 +229,19 @@ impl PrimaryContext {
     /// # Safety
     ///
     /// Nothing in the process uses any device afterwards: every owner of
-    /// device state, in Rust or in a library such as PyTorch, has been
+    /// device state, in Rust or in any loaded native library, has been
     /// closed or is never used again, and no other thread makes driver
     /// calls meanwhile. The handles of every context's objects, including
     /// this crate's owners still alive, dangle once it is destroyed.
     pub unsafe fn reset_all() -> Result<Vec<DeviceId>> {
-        let mut reset_done = RESET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        if *reset_done {
+        let _reset_guard = RESET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        if RESET_IN_PROGRESS.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
         let Some(driver) = crate::driver::initialized() else {
             return Ok(Vec::new());
         };
-        *reset_done = true;
+        RESET_IN_PROGRESS.store(true, Ordering::Release);
 
         // Join `platform`'s own background daemon threads (`cupti-flush` and
         // `cuda-reclaim`) and run registered cache-reset hooks before calling
@@ -344,10 +348,10 @@ impl Drop for ContextRetain {
 
 /// Selects a device's primary context on the calling thread.
 ///
-/// A fresh host thread (for example one PyTorch never touched) has no current
-/// driver context, and driver calls that allocate or create objects need one.
-/// The guard pushes the primary context and pops it on drop, restoring the
-/// thread's previous context. It does not change any PyTorch stream selection.
+/// A fresh host thread has no current driver context, and driver calls that
+/// allocate or create objects need one. The guard pushes the primary context
+/// and pops it on drop, restoring the thread's previous context without
+/// affecting stream state.
 ///
 /// The guard is neither `Send` nor `Sync`: the context stack is per thread
 /// and must be popped by the thread that pushed it.
@@ -365,6 +369,9 @@ impl DeviceGuard {
 
 impl Drop for DeviceGuard {
     fn drop(&mut self) {
+        if crate::reclaim::discarding() {
+            return;
+        }
         if let Ok(driver) = driver() {
             let mut popped = std::ptr::null_mut();
             // SAFETY: pops the context this guard pushed on this thread.
@@ -382,5 +389,11 @@ mod tests {
         // SAFETY: no CUDA driver has been loaded in unit tests.
         let devices = unsafe { PrimaryContext::reset_all() }.unwrap();
         assert!(devices.is_empty());
+    }
+
+    #[test]
+    fn is_reset_does_not_deadlock_while_reset_lock_is_held() {
+        let _guard = RESET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!PrimaryContext::is_reset());
     }
 }

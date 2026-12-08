@@ -30,7 +30,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::vmm::{HandleType, OwnedAllocationHandle, Protection, ShareableHandle};
+use super::vmm::{HandleType, OwnedAllocationHandle, ShareableHandle};
 use crate::driver::{in_context, reserve_addresses};
 use crate::regions::Region;
 use crate::sys::cuda as sys;
@@ -197,6 +197,31 @@ impl Block {
     }
 }
 
+/// Mutually exclusive lifecycle state of a [`VirtualPool`] chunk.
+///
+/// Encoding `Live` / `Free` / `Retired` as one enum prevents a retired chunk from ever
+/// returning to `Free` or being reallocated before [`VirtualPool::release`] unmaps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkState {
+    Live,
+    Free,
+    Retired,
+}
+
+impl ChunkState {
+    fn free(self) -> Self {
+        match self {
+            Self::Live => Self::Free,
+            Self::Free => Self::Free,
+            Self::Retired => Self::Retired,
+        }
+    }
+
+    fn is_reusable(self) -> bool {
+        self == Self::Free
+    }
+}
+
 /// One chunk of the pool: `bytes` at `offset` of the reservation.
 struct Chunk {
     offset: u64,
@@ -205,15 +230,8 @@ struct Chunk {
     block: Option<Arc<Block>>,
     /// The chunk's contents while suspended.
     saved: Option<PinnedBuffer>,
-    /// What the chunk's device and peers may do with it now. A block is given
-    /// out read-write; a holder may park it read-only with
-    /// [`VirtualPool::protect`], and the pool puts it back before handing it to
-    /// the next holder.
-    protection: Protection,
-    free: bool,
-    /// Whether its holder gave it back ([`VirtualPool::retire`]): it is unmapped once no lease
-    /// of it is held, and a suspension leaves it mapped, since a lease of it may still be held.
-    retired: bool,
+    /// Mutually exclusive allocation state (`Live`, `Free`, or `Retired`).
+    state: ChunkState,
     /// The chunk's region in the process's permission map, asked before every unmap and remap
     /// of its addresses (`crate::regions`).
     region: Region,
@@ -227,7 +245,7 @@ struct Quota {
 }
 
 /// Device storage at stable addresses; see the module documentation.
-pub struct VirtualPool {
+pub(crate) struct VirtualPool {
     context: PrimaryContext,
     device: DeviceId,
     /// The ordinals granted access to the chunks: the device's, then each
@@ -249,24 +267,6 @@ pub struct VirtualPool {
 }
 
 impl VirtualPool {
-    /// Reserves `bytes` of virtual addresses on `device`, rounded up to the
-    /// allocation granularity, whose chunks every visible device that can
-    /// access `device`'s storage addresses; no physical storage is mapped yet.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the driver cannot reserve the range.
-    pub fn reserve(device: DeviceId, bytes: usize) -> Result<Self> {
-        let handle_type = HandleType::probe(device)?;
-        let mut peers = Vec::new();
-        for peer in (0..DeviceId::count()?).map(DeviceId) {
-            if peer != device && peer.can_access_peer(device)? {
-                peers.push(peer);
-            }
-        }
-        Self::with_handle_type(device, bytes, handle_type, &peers, None)
-    }
-
     /// Reserves `bytes` of virtual addresses on `device` for one of an
     /// allocator's pools: every block it maps uses `handle_type` handles, is
     /// reserved against `budget` as `kind` before its storage is created, and is
@@ -348,13 +348,13 @@ impl VirtualPool {
     ///
     /// An allocator's rollback uses this to park only the pools its own restore
     /// brought back, never one that was live all along.
-    pub fn is_suspended(&self) -> bool {
+    pub(crate) fn is_suspended(&self) -> bool {
         self.suspended
     }
 
     /// The bytes of physical storage the pool maps now: every block whose
     /// storage is mapped, and so exactly what its budget has reserved for it.
-    pub fn mapped_bytes(&self) -> usize {
+    pub(crate) fn mapped_bytes(&self) -> usize {
         self.chunks
             .iter()
             .filter(|chunk| chunk.block.as_ref().is_some_and(|block| block.is_mapped()))
@@ -391,19 +391,9 @@ impl VirtualPool {
         if let Some(index) = self
             .chunks
             .iter()
-            .position(|chunk| chunk.free && chunk.bytes == bytes)
+            .position(|chunk| chunk.state.is_reusable() && chunk.bytes == bytes)
         {
-            // A block is a block from the pool's point of view: the next holder
-            // gets it read-write whatever the last one asked the device for.
-            // A read-only block passed on would fault the new holder's first
-            // write, and a device fault is a sticky error that kills the
-            // process rather than failing the call.
-            if self.chunks[index].protection != Protection::ReadWrite {
-                let offset = self.chunks[index].offset;
-                self.set_access(offset, bytes, Protection::ReadWrite)?;
-                self.chunks[index].protection = Protection::ReadWrite;
-            }
-            self.chunks[index].free = false;
+            self.chunks[index].state = ChunkState::Live;
             let chunk = &self.chunks[index];
             let block = chunk
                 .block
@@ -439,32 +429,22 @@ impl VirtualPool {
             bytes,
             block: Some(Arc::clone(&block)),
             saved: None,
-            protection: Protection::ReadWrite,
-            free: false,
-            retired: false,
+            state: ChunkState::Live,
             region,
         });
         Ok((self.address + offset, block))
     }
 
     /// Returns the chunk at `address` to the pool, which keeps it mapped
-    /// and gives it out again. An address the pool did not give out is
-    /// ignored.
-    ///
-    /// A freed chunk's storage stays mapped on purpose: a block's physical
-    /// memory goes back to the driver only when the pool is suspended
-    /// ([`Self::suspend`], which keeps every address and every byte's contents
-    /// for [`Self::restore`]) or dropped. There is no partial shrink — a caller
-    /// that must give back part of a range while keeping its addresses needs a
-    /// new operation, with its own rules and its own test, not this one
-    /// quietly unmapping a tail.
-    pub fn free(&mut self, address: u64) {
+    /// and gives it out again. An address the pool did not give out, or one
+    /// already retired via [`Self::retire`], is ignored.
+    pub(crate) fn free(&mut self, address: u64) {
         if let Some(chunk) = self
             .chunks
             .iter_mut()
             .find(|chunk| self.address + chunk.offset == address)
         {
-            chunk.free = true;
+            chunk.state = chunk.state.free();
         }
     }
 
@@ -537,9 +517,7 @@ impl VirtualPool {
                 bytes,
                 block: Some(Arc::clone(&block)),
                 saved: None,
-                protection: Protection::ReadWrite,
-                free: false,
-                retired: false,
+                state: ChunkState::Live,
                 region,
             });
             given.push((self.address + offset, block));
@@ -563,7 +541,7 @@ impl VirtualPool {
             return Ok(());
         };
         chunk.region.retire()?;
-        chunk.retired = true;
+        chunk.state = ChunkState::Retired;
         Ok(())
     }
 
@@ -622,58 +600,6 @@ impl VirtualPool {
                 .unwrap_or(0);
         }
         released
-    }
-
-    /// Changes what the pool's device and its peers may do with the block at
-    /// `address`, at its unchanged address (`cuMemSetAccess`): a parked
-    /// standby's blocks become read-only and become read-write again when it
-    /// is promoted, and a captured graph that addresses them stays valid.
-    pub(crate) fn protect(&mut self, address: u64, protection: Protection) -> Result<()> {
-        let Some(chunk) = self
-            .chunks
-            .iter()
-            .find(|chunk| self.address + chunk.offset == address)
-        else {
-            return Err(Error::invalid(format!(
-                "the pool on {} gave out no block at {address:#x}",
-                self.device
-            )));
-        };
-        if !chunk.block.as_ref().is_some_and(|block| block.is_mapped()) {
-            return Err(Error::invalid(
-                "a suspended pool's block has no storage to change the access of",
-            ));
-        }
-        let (offset, bytes) = (chunk.offset, chunk.bytes);
-        self.set_access(offset, bytes, protection)?;
-        if let Some(chunk) = self
-            .chunks
-            .iter_mut()
-            .find(|chunk| self.address + chunk.offset == address)
-        {
-            chunk.protection = protection;
-        }
-        Ok(())
-    }
-
-    /// What the pool's device and its peers may do with the chunk at `offset`
-    /// (`cuMemSetAccess`), at its unchanged address.
-    fn set_access(&self, offset: u64, bytes: usize, protection: Protection) -> Result<()> {
-        let address = self.address + offset;
-        let access: Vec<sys::CUmemAccessDesc> = self
-            .access
-            .iter()
-            .map(|&id| sys::CUmemAccessDesc::device(id, protection.flags()))
-            .collect();
-        in_context(self.context.raw(), |driver| {
-            let _gate = crate::driver_gate::enter_driver_op("pool_set_access");
-            // SAFETY: the range is mapped by this pool; the descriptors are live
-            // for the call.
-            driver.check(
-                unsafe { driver.mem_set_access(address, bytes, access.as_ptr(), access.len()) },
-                "cuMemSetAccess",
-            )
-        })
     }
 
     /// Creates `bytes` of physical storage and maps it at `offset`, readable
@@ -753,7 +679,7 @@ impl VirtualPool {
     /// Fails when a copy, the permission map or an unmap refuses; the chunks
     /// suspended before the failure stay suspended and are restored by
     /// [`Self::restore`].
-    pub fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
+    pub(crate) fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
         if self.suspended {
             return Ok(());
         }
@@ -762,7 +688,7 @@ impl VirtualPool {
             let Some(block) = self.chunks[index].block.clone() else {
                 continue;
             };
-            if !block.is_mapped() || self.chunks[index].retired {
+            if !block.is_mapped() || self.chunks[index].state == ChunkState::Retired {
                 continue;
             }
             let bytes = self.chunks[index].bytes;
@@ -781,7 +707,7 @@ impl VirtualPool {
             stream.synchronize()?;
             self.chunks[index].region.suspend(quiet)?;
             // The trace holds a block as its holder's from its allocation until it is freed.
-            if !self.chunks[index].free {
+            if self.chunks[index].state == ChunkState::Live {
                 crate::trace::remap(crate::trace::Range::Address(address));
             }
             // The block stays with the chunk: a buffer given out before the suspension still
@@ -813,7 +739,7 @@ impl VirtualPool {
     /// nothing: the chunks this call had already mapped are released again
     /// before the error is returned, so the pool ends exactly as suspended as
     /// it began and every chunk keeps its saved contents.
-    pub fn restore(&mut self) -> Result<()> {
+    pub(crate) fn restore(&mut self) -> Result<()> {
         if !self.suspended {
             return Ok(());
         }
@@ -847,7 +773,6 @@ impl VirtualPool {
                         break;
                     }
                     let _ = mapped_chunk.commit();
-                    self.chunks[index].protection = Protection::ReadWrite;
                 }
                 None => {
                     let handle = mapped_chunk.commit();
@@ -857,7 +782,6 @@ impl VirtualPool {
                         self.handle_type,
                         self.context.clone(),
                     )));
-                    self.chunks[index].protection = Protection::ReadWrite;
                 }
             }
             mapped.push(index);
@@ -891,7 +815,7 @@ impl VirtualPool {
                 }
                 let mut restored = Ok(());
                 for index in mapped {
-                    if !self.chunks[index].free {
+                    if self.chunks[index].state == ChunkState::Live {
                         let address = self.address + self.chunks[index].offset;
                         crate::trace::remap(crate::trace::Range::Address(address));
                     }
@@ -1032,7 +956,8 @@ impl Drop for VirtualPool {
         let mut kept = 0;
         for chunk in std::mem::take(&mut self.chunks) {
             let block = crate::trace::Range::Address(address + chunk.offset);
-            if chunk.region.release_owned().is_err() {
+            if let Err((region, _)) = chunk.region.release_owned() {
+                region.leak();
                 kept += 1;
                 continue;
             }
@@ -1079,5 +1004,19 @@ impl Drop for VirtualPool {
             };
             result.and(restated)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChunkState;
+
+    #[test]
+    fn retired_chunk_state_cannot_transition_back_to_free_or_reusable() {
+        assert_eq!(ChunkState::Live.free(), ChunkState::Free);
+        assert!(ChunkState::Free.is_reusable());
+        assert!(!ChunkState::Live.is_reusable());
+        assert_eq!(ChunkState::Retired.free(), ChunkState::Retired);
+        assert!(!ChunkState::Retired.is_reusable());
     }
 }

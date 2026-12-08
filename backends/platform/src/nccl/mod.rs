@@ -3,6 +3,7 @@
 mod fabric;
 mod ffi;
 mod multicast;
+mod rendezvous;
 
 pub use multicast::{Fill, Reservation, SymmetricHeap, SymmetricWindow};
 
@@ -91,9 +92,9 @@ pub struct InitTiming {
     pub multicast_ms: u64,
 }
 
-/// RAII guard for a freshly created `ncclComm_t` during [`Communicator::init`] or
-/// [`Communicator::split`]. Dropping it without calling [`Self::into_raw`] aborts
-/// the handle via `ncclCommAbort` so early error returns never leak communicators.
+/// RAII guard for a freshly created `ncclComm_t` during [`Communicator::init`]. Dropping it
+/// without calling [`Self::into_raw`] aborts the handle via `ncclCommAbort` so early error returns
+/// never leak communicators.
 struct PendingCommunicator {
     api: &'static ffi::Api,
     raw: Handle,
@@ -102,10 +103,6 @@ struct PendingCommunicator {
 impl PendingCommunicator {
     const fn new(api: &'static ffi::Api, raw: Handle) -> Self {
         Self { api, raw }
-    }
-
-    fn is_null(&self) -> bool {
-        self.raw.is_null()
     }
 
     fn into_raw(mut self) -> Handle {
@@ -574,92 +571,57 @@ impl Communicator {
         Ok(())
     }
 
-    /// Splits a subgroup out of this communicator (`ncclCommSplit`), which is
-    /// how a world communicator becomes the TP, DP and expert groups the
-    /// deployment's blocks run on.
+    /// Destroys the communicator in place without consuming ownership on precondition failure.
     ///
-    /// `ranks` are the parent ranks of the subgroup this rank belongs to, in
-    /// the order their new ranks take; `rank` is this communicator's rank in
-    /// the parent. The colour is derived from the subgroup itself — its
-    /// smallest parent rank — so one call serves every subgroup of a world:
-    /// every member passes the same list, and disjoint subgroups get distinct
-    /// colours. A rank that is not in `ranks` still calls this, because the
-    /// split is collective over the parent; it passes `NCCL_SPLIT_NOCOLOR` and
-    /// returns `None`, since NCCL hands it no communicator.
+    /// Collective: every rank calls it after all work using the communicator, including graphs
+    /// that captured it, has retired. Every precondition (symmetric buffer leases idle, NCCL API
+    /// loaded, device context current) is checked before `ncclCommDestroy` runs; on failure (for
+    /// example [`Error::Leased`]), `self` retains its `ncclComm_t` so the caller can release
+    /// leases and retry instead of leaking the communicator.
     ///
-    /// The child is destroyed before its parent: a parent cannot retire while
-    /// a child still communicates. `ranks` must be non-empty and must contain
-    /// no duplicate.
-    pub fn split(&self, ranks: &[i32], rank: i32) -> Result<Option<Self>> {
-        let position = ranks.iter().position(|parent| *parent == rank);
-        let (color, key) = match position {
-            Some(position) => {
-                let smallest = ranks
-                    .iter()
-                    .copied()
-                    .min()
-                    .ok_or_else(|| Error::invalid("a split needs the ranks of its subgroup"))?;
-                (smallest, position as i32)
-            }
-            None => (sys::NCCL_SPLIT_NOCOLOR, 0),
-        };
-        let api = api()?;
-        let _guard = self.context.enter()?;
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: the parent is live; NCCL writes the child handle (NULL when
-        // this rank does not join) and reads no config because none is given.
-        let status =
-            unsafe { (api.comm_split)(self.raw, color, key, &mut raw, std::ptr::null_mut()) };
-        let pending = PendingCommunicator::new(api, raw);
-        api.check_comm(status, "ncclCommSplit", self.raw)?;
-        if pending.is_null() {
-            return Ok(None);
+    /// After `ncclCommDestroy` completes, settles `StorageTag::Process` via a post-barrier
+    /// [`crate::private::MeasuredWindow`] (mirroring [`Self::init_nccl`]).
+    pub fn try_destroy(&mut self) -> Result<()> {
+        if self.raw.is_null() {
+            return Ok(());
         }
-        let rank = position.ok_or_else(|| {
-            Error::invalid("NCCL returned a communicator to a rank that did not join")
-        })?;
-        let rank =
-            i32::try_from(rank).map_err(|_| Error::invalid("split subgroup rank exceeds i32"))?;
-        let size = i32::try_from(ranks.len())
-            .map_err(|_| Error::invalid("split subgroup size exceeds i32"))?;
-        Ok(Some(Self {
-            raw: pending.into_raw(),
-            context: self.context.clone(),
-            rank,
-            size,
-            symmetric: None,
-            init_timing: InitTiming::default(),
-        }))
-    }
-
-    /// Destroys the communicator. Collective: every rank calls it after all work
-    /// using the communicator, including graphs that captured it, has retired.
-    ///
-    /// Every precondition (symmetric buffer leases idle, NCCL API loaded, device
-    /// context current) is checked before `ncclCommDestroy` runs. A refused
-    /// precondition returns its error and drops the communicator without
-    /// destroying it, which leaks its `ncclComm_t` as any undestroyed
-    /// communicator does. If a symmetric buffer lease is still held, the call
-    /// returns [`Error::Leased`] and every leased symmetric buffer stays mapped
-    /// via its backing-coupled [`crate::Lender`] until the final lease drops.
-    pub fn destroy(self) -> Result<()> {
         if let Some(symmetric) = &self.symmetric {
             symmetric.require_idle()?;
         }
         let api = api()?;
+        let device = self.device();
         let _guard = self.context.enter()?;
 
+        drop(self.symmetric.take());
+        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
         // SAFETY: all preconditions hold; the communicator is owned and destroyed once.
-        api.check_comm(
-            unsafe { (api.comm_destroy)(self.raw) },
-            "ncclCommDestroy",
-            self.raw,
-        )
+        let res = api.check_comm(unsafe { (api.comm_destroy)(raw) }, "ncclCommDestroy", raw);
+
+        // Settle driver-attributed process memory after the collective barrier completes so
+        // holding `MeasuredWindow` cannot deadlock co-resident slots.
+        let prior_process = crate::private::process_bytes(device);
+        if let Ok(window) = crate::private::MeasuredWindow::enter(
+            device,
+            crate::private::StorageTag::Process,
+            prior_process,
+        ) {
+            let _ = window.settle_observed();
+        }
+        res
+    }
+
+    /// Destroys the communicator, consuming `self`. See [`Self::try_destroy`] when the caller
+    /// needs to retain ownership to retry after [`Error::Leased`].
+    pub fn destroy(mut self) -> Result<()> {
+        self.try_destroy()
     }
 
     /// Aborts the communicator locally without waiting on peers (used when another rank hit OOM
     /// during collective initialization and all ranks retry with a fresh [`UniqueId`]).
     pub fn abort(mut self) -> Result<()> {
+        if self.raw.is_null() {
+            return Ok(());
+        }
         // Release private VMM symmetric buffers before entering the measurement window so their
         // deferred teardown is flushed into the baseline before `ncclCommAbort`.
         drop(self.symmetric.take());
@@ -672,9 +634,10 @@ impl Communicator {
             prior,
         )?;
         let _guard = self.context.enter()?;
-        // SAFETY: `self` is consumed and never used again.
-        let status = unsafe { (api.comm_abort)(self.raw) };
-        let res = api.check_comm(status, "ncclCommAbort", self.raw);
+        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
+        // SAFETY: `raw` is consumed and never used again.
+        let status = unsafe { (api.comm_abort)(raw) };
+        let res = api.check_comm(status, "ncclCommAbort", raw);
         let _ = window.settle_observed();
         res
     }
@@ -772,12 +735,28 @@ fn pointer(lease: &Lease) -> Handle {
 
 /// Runs `submit` inside `ncclGroupStart` / `ncclGroupEnd`, so that its
 /// operations (for example matching sends and receives) launch together.
-/// The group is ended even if `submit` fails; its error is reported first.
+/// The group is ended even if `submit` returns an error or panics; `submit`'s error is reported
+/// first.
 pub fn group<R>(submit: impl FnOnce() -> Result<R>) -> Result<R> {
+    struct GroupGuard {
+        api: &'static ffi::Api,
+        active: bool,
+    }
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            if self.active {
+                // SAFETY: balances `ncclGroupStart` on the same thread during an unwind.
+                let _ = unsafe { (self.api.group_end)() };
+            }
+        }
+    }
+
     let api = api()?;
     // SAFETY: group calls take no arguments and nest per thread.
     api.check(unsafe { (api.group_start)() }, "ncclGroupStart")?;
+    let mut guard = GroupGuard { api, active: true };
     let result = submit();
+    guard.active = false;
     // SAFETY: balances the start above on the same thread.
     let ended = api.check(unsafe { (api.group_end)() }, "ncclGroupEnd");
     let value = result?;
