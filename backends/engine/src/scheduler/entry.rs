@@ -832,12 +832,12 @@ pub(super) struct Entry {
     pub(super) keeps: bool,
     /// The shared blocks the machine maps in its table, by `(context, index)`: those its
     /// admission and its commits mapped and those it published, until released.
-    pub(super) shared: BTreeMap<(usize, usize), Key>,
+    pub(super) shared: HashMap<(usize, usize), Key>,
     /// Subset of `shared` cells that entered the owner's BufferPool table via in-place
     /// `Request::Take` while `core::contexts` retained them as duplicate `Cell::Own`, storing
     /// `(group_index, key)` so release/forget/migration symmetrically decrements
     /// [`AdoptedHolders`].
-    pub(super) adopted_shared: BTreeMap<(usize, usize), (usize, Key)>,
+    pub(super) adopted_shared: HashMap<(usize, usize), (usize, Key)>,
     /// Whether its positions are being copied to another group of the scheduler (`Migrate`):
     /// it forms no step until the copy ends.
     pub(super) moving: bool,
@@ -931,8 +931,8 @@ impl Entry {
             warm_up,
             lent: None,
             keeps: false,
-            shared: BTreeMap::new(),
-            adopted_shared: BTreeMap::new(),
+            shared: HashMap::new(),
+            adopted_shared: HashMap::new(),
             moving: false,
             generated: Vec::new(),
             pins: 0,

@@ -318,12 +318,18 @@ impl Scheduler {
                 "blocks the machine knows are no longer in the pool: the machine forgets them"
             );
         }
-        for (block, digest) in gone {
+        let wave_cap = super::super::FORGET_WAVE_BLOCKS;
+        for (idx, (block, digest)) in gone.into_iter().enumerate() {
+            let is_tiered = tier.contains(&digest);
             self.vanished.insert(block);
-            if tier.contains(&digest) {
-                self.take(Input::Demote { block });
+            if idx < wave_cap {
+                if is_tiered {
+                    self.take(Input::Demote { block });
+                } else {
+                    self.take(Input::Reclaim { block });
+                }
             } else {
-                self.take(Input::Reclaim { block });
+                self.pending_forgets.push_back((block, is_tiered));
             }
         }
     }
@@ -945,6 +951,7 @@ impl Scheduler {
         if offload_drained {
             self.approach_bounds(None);
         }
+        self.advance_demote_unheld();
         self.reply_to_demote();
         self.yield_kept();
         self.respond_to_drain();
@@ -960,11 +967,9 @@ impl Scheduler {
         {
             let _ = reply.send(demoted);
         }
-        if self
-            .demoting_unheld
-            .as_ref()
-            .is_some_and(|demote| demote.pending.is_empty())
-            && let Some(demote) = self.demoting_unheld.take()
+        if self.demoting_unheld.as_ref().is_some_and(|demote| {
+            demote.reclaims.is_empty() && demote.demotes.is_empty() && demote.pending.is_empty()
+        }) && let Some(demote) = self.demoting_unheld.take()
         {
             let _ = demote.reply.send(super::super::types::DemotedUnheld {
                 blocks: demote.blocks,
@@ -2939,9 +2944,12 @@ mod tests {
         }
         sched.cache.insert(req_id, entry);
         sched.homes.insert(req_id, 0);
-        for (idx, &key) in shared_blocks.iter().enumerate() {
-            sched.track_adopted_holder(req_id, 0, 0, idx, key);
-        }
+        let entries: Vec<(usize, usize, Key)> = shared_blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, &key)| (0, idx, key))
+            .collect();
+        sched.track_adopted_holders(req_id, 0, &entries);
     }
 
     /// A resident overwritten snapshot shallower than the exact shared-prefix branch boundary
@@ -3666,5 +3674,252 @@ mod tests {
         assert_eq!(demoted2.bytes, 0);
         assert!(sched_nohost.blocks.id_of(&snap_live_2).is_some());
         assert!(sched_nohost.blocks.id_of(&snap_superseded_2).is_none());
+    }
+
+    /// Regression for P0-5 (batched superseded decode checkpoint reclamation): superseded
+    /// checkpoints buffer until `SUPERSEDED_RECLAIM_BATCH` accumulate (avoiding 1-by-1 RPCs),
+    /// then evict in one batch, skip reused checkpoints (`blocks.reused`), and force-flush any
+    /// remaining `< SUPERSEDED_RECLAIM_BATCH` checkpoints immediately on `Message::InspectTail`.
+    #[test]
+    fn superseded_decode_checkpoints_reclaim_in_batch_and_before_inspect_tail() {
+        let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let make_key = |i: u16| {
+            let mut b = [0u8; 32];
+            b[0] = 0xA1;
+            b[1] = (i >> 8) as u8;
+            b[2] = (i & 0xFF) as u8;
+            Key(b)
+        };
+        let keys: Vec<Key> = (0..20u16).map(make_key).collect();
+        sched.apply(Message::Relist);
+        finish_listing(
+            &mut sched,
+            &mut pool,
+            keys.iter()
+                .map(|&k| (k, 1u8, 16u16, 0u8, 1u64, 0u64))
+                .collect(),
+        );
+
+        // Queue 15 (< SUPERSEDED_RECLAIM_BATCH = 16) superseded checkpoints: non-forced flush
+        // must defer so we batch into a single `Request::Evict`.
+        for &k in &keys[..15] {
+            let id = sched.blocks.id_of(&k).expect("tracked");
+            sched.blocks.supersede(id);
+            sched.pending_superseded_reclaims.push(id);
+        }
+        sched.flush_superseded_reclaims(false);
+        sched.pair.post().unwrap();
+        let before_batch = drain_requests(&mut pool);
+        assert!(
+            before_batch
+                .iter()
+                .all(|(_, r)| !matches!(r, PoolRequest::Evict { .. })),
+            "fewer than SUPERSEDED_RECLAIM_BATCH checkpoints should buffer: {before_batch:?}"
+        );
+
+        // Mark key[0] reused (another request mapped it as a prefix) before the 16th arrives.
+        let reused_id = sched.blocks.id_of(&keys[0]).expect("tracked");
+        sched.blocks.reused(reused_id);
+
+        // 16th superseded checkpoint triggers one batched `Request::Evict` for the 15 still
+        // superseded checkpoints, leaving `keys[0]` intact.
+        let id15 = sched.blocks.id_of(&keys[15]).expect("tracked");
+        sched.blocks.supersede(id15);
+        sched.pending_superseded_reclaims.push(id15);
+        sched.flush_superseded_reclaims(false);
+        sched.pair.post().unwrap();
+        let batch_reqs = drain_requests(&mut pool);
+        let evicted: Vec<Key> = batch_reqs
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                PoolRequest::Evict { keys } => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(
+            evicted.len(),
+            15,
+            "expected 15 non-reused superseded keys evicted"
+        );
+        assert!(
+            !evicted.contains(&keys[0]),
+            "reused checkpoint must not be evicted"
+        );
+        assert!(sched.blocks.id_of(&keys[0]).is_some());
+
+        // Queue 2 more (< 16) and send `Message::InspectTail`: must force-flush before
+        // inspecting tail so zero dead checkpoints survive into `InspectTail` or Epoch 2.
+        for &k in &keys[16..18] {
+            let id = sched.blocks.id_of(&k).expect("tracked");
+            sched.blocks.supersede(id);
+            sched.pending_superseded_reclaims.push(id);
+        }
+        let (inspect_tx, inspect_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::InspectTail(
+            0,
+            0,
+            keys[16..20].to_vec(),
+            inspect_tx,
+        ));
+        sched.step();
+        let tail_state = inspect_rx.try_recv().expect("InspectTail replies");
+        assert_eq!(
+            tail_state.tail_by_class.get(1).copied(),
+            Some(2),
+            "only the 2 live snapshots (18, 19) should count in tail_by_class[1]: {:?}",
+            tail_state.tail_by_class
+        );
+        let inspect_evicts: Vec<Key> = drain_requests(&mut pool)
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                PoolRequest::Evict { keys } => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            inspect_evicts.contains(&keys[16]) && inspect_evicts.contains(&keys[17]),
+            "InspectTail must force-evict buffered superseded checkpoints: {inspect_evicts:?}"
+        );
+    }
+
+    /// Regression for P0-5 (`DemoteUnheld` wave streaming): offloading 150 unheld blocks must
+    /// stream in bounded `<= 64`-block waves rather than freezing one scheduler tick, keep the
+    /// reply pending until the final wave's stores complete, and report all 150 blocks offloaded.
+    #[test]
+    fn demote_unheld_streams_large_batch_in_bounded_waves() {
+        let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+        sched.step();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        let keys: Vec<Key> = (0..150u16)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[0] = 0xB2;
+                b[1] = (i >> 8) as u8;
+                b[2] = (i & 0xFF) as u8;
+                Key(b)
+            })
+            .collect();
+        sched.apply(Message::Relist);
+        finish_listing(
+            &mut sched,
+            &mut pool,
+            keys.iter()
+                .map(|&k| (k, 0u8, 16u16, 0u8, 1u64, 0u64))
+                .collect(),
+        );
+
+        let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DemoteUnheld(0, keys.clone(), demote_tx));
+
+        // First wave emitted inside `apply(DemoteUnheld)` must stay bounded (`<= 64` blocks)
+        // with remaining blocks queued and reply still pending.
+        let queued_after_wave1 = sched
+            .demoting_unheld
+            .as_ref()
+            .map(|d| d.reclaims.len() + d.demotes.len())
+            .expect("demoting_unheld active");
+        assert_eq!(
+            queued_after_wave1, 86,
+            "150 - 64 = 86 blocks should remain queued after wave 1"
+        );
+        assert!(
+            demote_rx.try_recv().is_err(),
+            "DemoteUnheld must not reply before all waves and stores complete"
+        );
+
+        // Drive all remaining waves and `Completion::Stored` completions.
+        let mut total_stored = 0usize;
+        for _ in 0..32 {
+            sched.step();
+            let reqs = drain_requests(&mut pool);
+            for (id, req) in reqs {
+                if let PoolRequest::Store { keys: batch, .. } = req {
+                    total_stored += batch.len();
+                    push_completion(&mut pool, id, Completion::Stored { keys: batch });
+                }
+            }
+            if let Ok(done) = demote_rx.try_recv() {
+                assert_eq!(done.blocks, 150);
+                assert_eq!(total_stored, 150);
+                return;
+            }
+        }
+        panic!("DemoteUnheld wave stream did not complete within 32 steps (stored={total_stored})");
+    }
+
+    /// Regression for P0-5 (`forget_unlisted` wave streaming): forgetting 300 vanished blocks
+    /// after a `Listing::Shrunk` catalogue reconciliation must bound each tick to
+    /// `FORGET_WAVE_BLOCKS` (128), queue the remainder in `pending_forgets`, emit zero `Evict`s,
+    /// and drain cleanly across subsequent ticks.
+    #[test]
+    fn forget_unlisted_streams_large_shrunk_listing_in_bounded_waves() {
+        let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let keys: Vec<Key> = (0..300u16)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[0] = 0xC3;
+                b[1] = (i >> 8) as u8;
+                b[2] = (i & 0xFF) as u8;
+                Key(b)
+            })
+            .collect();
+        sched.apply(Message::Relist);
+        finish_listing(
+            &mut sched,
+            &mut pool,
+            keys.iter()
+                .map(|&k| (k, 0u8, 16u16, 0u8, 1u64, 0u64))
+                .collect(),
+        );
+        assert_eq!(sched.blocks.published().len(), 300);
+
+        // Trigger `Listing::Shrunk` and answer with empty catalogue (all 300 vanished).
+        sched.relist_shrunk();
+        sched.pair.post().unwrap();
+        let reqs = drain_requests(&mut pool);
+        let list_id = reqs
+            .iter()
+            .find_map(|(id, r)| matches!(r, PoolRequest::List).then_some(*id))
+            .expect("relist_shrunk submits Request::List");
+        push_completion(&mut pool, list_id, Completion::Listing { keys: Vec::new() });
+
+        // First `step()` runs `forget_shrunk` (128 blocks) + `advance_pending_forgets` (128 blocks)
+        // leaving 44 queued (never forgetting all 300 in one synchronous burst!).
+        sched.step();
+        assert_eq!(
+            sched.pending_forgets.len(),
+            44,
+            "300 vanished blocks must stream across bounded 128-block waves"
+        );
+        let wave_reqs = drain_requests(&mut pool);
+        assert!(
+            wave_reqs
+                .iter()
+                .all(|(_, r)| !matches!(r, PoolRequest::Evict { .. })),
+            "vanished blocks must never emit Request::Evict: {wave_reqs:?}"
+        );
+
+        // Next `step()` finishes the remaining 44 blocks with zero Evicts.
+        sched.step();
+        assert!(sched.pending_forgets.is_empty());
+        assert!(sched.blocks.published().is_empty());
+        let final_reqs = drain_requests(&mut pool);
+        assert!(
+            final_reqs
+                .iter()
+                .all(|(_, r)| !matches!(r, PoolRequest::Evict { .. })),
+            "vanished blocks must never emit Request::Evict: {final_reqs:?}"
+        );
     }
 }

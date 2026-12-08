@@ -607,17 +607,18 @@ pub trait Runner: Forward {
         Event::pending(issued, Vec::new(), Vec::new())
     }
 
-    /// Makes request slot `slot`'s live blocks hold the state the request continues from,
-    /// before they leave the runner (a lend of the request to another engine): a runner that
-    /// keeps a request's recurrent state in other pages of its own returns it to the live blocks
-    /// behind every step launched before, and returns the pending work of that return, which the
-    /// worker observes before a copy of the live blocks reads them. The default keeps the state
-    /// in the live blocks always, and issues nothing.
+    /// Makes the live blocks of `slot` (or every active slot when `slot` is `None`) hold the
+    /// state each request continues from, before they leave the runner (a lend of one or more
+    /// requests to another engine): a runner that keeps a request's recurrent state in other
+    /// pages of its own returns it to the live blocks behind every step launched before, and
+    /// returns the pending work of that return, which the worker observes before a copy of the
+    /// live blocks reads them. The default keeps the state in the live blocks always, and issues
+    /// nothing.
     ///
     /// # Errors
     ///
     /// A slot outside the runner's; the driver's refusal.
-    fn settle_slot(&mut self, slot: u32) -> Result<Event<Pending>> {
+    fn settle_slot(&mut self, slot: Option<u32>) -> Result<Event<Pending>> {
         let _ = slot;
         Ok(Event::empty())
     }

@@ -262,6 +262,37 @@ const CATALOGUE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// the drain's deadline in time.
 const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// How long a lending shrinking drain waits without any `Completion::Returned` progress before
+/// running an eager mid-handoff `evict_past(0)` + tail-shrink pass (`Scheduler::give_back`): long
+/// enough that a healthy cross-layout cutover imports all lent requests without suffering a
+/// single-threaded `BufferPool::evict_past` freeze or concurrent VMM `SplitRelease`, while still
+/// breaking a tight-memory catch-22 automatically if the successor genuinely stalls for space.
+const LENT_GIVE_BACK_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Maximum time a same-layout dual-arena lending drain defers submitting `Request::Lend` while
+/// in-flight `kv_rw -> kv_ro` publish promotions finish (`Scheduler::lend` /
+/// `Scheduler::flush_deferred_lends`): one carrier round-trip on NVLink/HBM takes ~1–3 ms and
+/// ensures newly published GDN checkpoints land in shared `kv_ro` before Epoch 2 runs
+/// `Request::Take` (eliminating duplicate 64 MiB/req copies), while this cap guarantees cutover
+/// never stalls if a promotion move is delayed.
+pub(super) const DRAIN_PROMOTION_FLUSH_CAP: std::time::Duration =
+    std::time::Duration::from_millis(20);
+
+/// Number of superseded decode checkpoints accumulated before automatically triggering one
+/// batched `Input::Reclaim` -> `Request::Evict` pass on batch completion (`P0-5`), eliminating
+/// multi-GB accumulation of dead overwritten snapshots during steady-state decode and preventing
+/// them from leaking into a successor's `Request::List` / `cuMemHostRegister_v2`.
+pub(super) const SUPERSEDED_RECLAIM_BATCH: usize = 16;
+
+/// Maximum unheld blocks issued per scheduler tick by `Message::DemoteUnheld` (`P0-5`) so large
+/// switch-time host offloads stream smoothly between live decode batches instead of freezing one
+/// scheduler tick.
+const DEMOTE_UNHELD_WAVE_BLOCKS: usize = 64;
+
+/// Maximum unlisted blocks forgotten per scheduler tick by `Scheduler::forget_unlisted` (`P0-5`)
+/// so large shrink/relist catalogue reconciliations never stall live decode steps.
+pub(super) const FORGET_WAVE_BLOCKS: usize = 128;
+
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
 /// the deadline, or lends what still runs then; the reply is owed once it holds no request and
 /// every lend it made ended, and with `shrink` once every arena of the scheduler's groups
@@ -309,6 +340,15 @@ struct Drain {
     /// Whether the lending drain already ran a tail-shrink pass for the current `lent` set;
     /// cleared when `Completion::Returned` releases a lent owner.
     lent_shrunk: bool,
+    /// Last instant a lending drain entered the all-lent state or saw a `Completion::Returned`
+    /// reduce `lent`: gates premature mid-cutover `give_back()` (`LENT_GIVE_BACK_GRACE`).
+    lent_progress_at: Option<Instant>,
+    /// `Output::Lend` tokens deferred briefly on a same-layout dual-arena drain while pending
+    /// `kv_rw -> kv_ro` publish promotions finish so newly committed blocks are readable in place.
+    deferred_lends: Vec<hlse_core::serving::Lend>,
+    /// First instant `deferred_lends` started waiting for pending dual-arena promotions, bounded
+    /// by [`DRAIN_PROMOTION_FLUSH_CAP`].
+    deferred_lends_since: Option<Instant>,
 }
 
 /// Wire payload, arena byte needs, and latency timestamps of an active handoff import whose
@@ -363,10 +403,13 @@ enum Listing {
     Catalogue { forget: bool, asked: Instant },
 }
 
-/// In-flight `DemoteUnheld` offload tracking: replies with [`DemotedUnheld`] once all issued
-/// host-tier stores finish.
+/// In-flight `DemoteUnheld` offload tracking: streams queued reclaims and host-tier demotions in
+/// bounded [`DEMOTE_UNHELD_WAVE_BLOCKS`] waves and replies with [`DemotedUnheld`] once all queued
+/// actions and issued host stores finish.
 struct DemoteUnheld {
     reply: Sender<DemotedUnheld>,
+    reclaims: VecDeque<usize>,
+    demotes: VecDeque<(usize, storage::Key)>,
     pending: HashSet<storage::Key>,
     blocks: u32,
     bytes: u64,
@@ -652,6 +695,13 @@ pub struct Scheduler {
     /// A `DemoteUnheld`'s reply and pending keys: sent with `(demoted_blocks, demoted_bytes)`
     /// once every store it issued ended.
     demoting_unheld: Option<DemoteUnheld>,
+    /// Superseded decode checkpoint block IDs (`Blocks::supersede`) queued for batched
+    /// `Input::Reclaim` -> `Request::Evict` on batch completion (`SUPERSEDED_RECLAIM_BATCH`) or
+    /// immediately before `InspectTail` / `DemoteUnheld` / `Drain`.
+    pending_superseded_reclaims: Vec<usize>,
+    /// Unlisted blocks `(block_id, is_tiered)` queued for bounded-wave forgetting
+    /// (`FORGET_WAVE_BLOCKS`) after a large `Listing::Shrunk` / catalogue reconciliation.
+    pending_forgets: VecDeque<(usize, bool)>,
     /// While [`Scheduler::store_unoffered`] issues stores, the keys of those the machine gave.
     issuing: Option<HashSet<storage::Key>>,
     /// The sliding window of each context, in positions (0 for a context that keeps every
@@ -1120,6 +1170,8 @@ impl Scheduler {
             relist: false,
             demoting: None,
             demoting_unheld: None,
+            pending_superseded_reclaims: Vec::new(),
+            pending_forgets: VecDeque::new(),
             issuing: None,
             windows,
             preempted: HashSet::new(),
@@ -1382,8 +1434,10 @@ impl Scheduler {
                         self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
                     })
             });
+            let wave_work = !self.pending_forgets.is_empty() || self.demote_unheld_ready();
             ready = formed
                 || idle_moves
+                || wave_work
                 || (!self.stopped && !self.pair.arm(self.interest(), self.seen));
         }
     }
@@ -1422,6 +1476,7 @@ impl Scheduler {
             Message::Resume => self.resume(),
             Message::Relist => self.list_catalogue(true),
             Message::Drain(cause, deadline, shrink, lend, reply) => {
+                self.flush_superseded_reclaims(true);
                 self.relist = true;
                 self.draining = Some(Drain {
                     reply,
@@ -1438,6 +1493,9 @@ impl Scheduler {
                     giving: Vec::new(),
                     lent_evicted: HashSet::new(),
                     lent_shrunk: false,
+                    lent_progress_at: None,
+                    deferred_lends: Vec::new(),
+                    deferred_lends_since: None,
                 });
                 self.expand_take(ExpandInput::SetDraining { draining: true });
                 self.end_waiting(cause);
@@ -1580,9 +1638,13 @@ impl Scheduler {
                 self.start_seed_shared_prefixes(prefixes, reply);
             }
             Message::InspectTail(region, units, unheld_keys, reply) => {
+                self.flush_pending_forgets_all();
+                self.flush_superseded_reclaims(true);
                 self.inspect_tail(region, units, &unheld_keys, reply);
             }
             Message::DemoteUnheld(region, unheld_keys, reply) => {
+                self.flush_pending_forgets_all();
+                self.flush_superseded_reclaims(true);
                 self.demote_unheld(region, &unheld_keys, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
@@ -1740,6 +1802,8 @@ impl Scheduler {
             now: registry::clock::now(),
         });
         self.perform();
+        self.flush_deferred_lends();
+        self.give_back();
         self.retry_drain_shrink(false);
         self.retry_mapped_shrink();
         self.respond_to_drain();
@@ -1817,6 +1881,10 @@ impl Scheduler {
         for group in carry_groups {
             self.carry(group);
         }
+        // Advance bounded background maintenance waves after live batches have been dispatched so
+        // large catalogue forgets and switch-time host demotions interleave smoothly with decode.
+        self.advance_pending_forgets();
+        self.advance_demote_unheld();
         // The room the next steps place their pages in is made now, while the steps in flight
         // run, and its evictions leave with this step's requests.
         self.refill();
@@ -1952,7 +2020,11 @@ impl Scheduler {
             self.holders_until = Some(self.clock.now() + self.config.lease);
         }
         self.paused = false;
-        self.draining = None;
+        if let Some(drain) = self.draining.take() {
+            for lend in drain.deferred_lends {
+                self.take(lend.refused());
+            }
+        }
         self.expand_take(ExpandInput::SetDraining { draining: false });
         self.take(Input::Uncordon);
         for grow in std::mem::take(&mut self.deferred_places) {
@@ -1972,10 +2044,16 @@ impl Scheduler {
         if drain.flushing {
             return;
         }
+        if !self.pending_forgets.is_empty() {
+            self.flush_pending_forgets_all();
+        }
+        let Some(drain) = &self.draining else {
+            return;
+        };
         let shrink = drain.shrink;
         let flushed_published = drain.flushed_published;
         let flushed_aside = drain.flushed_aside;
-        let lent_empty = drain.lent.is_empty();
+        let lent_empty = drain.lent.is_empty() && drain.deferred_lends.is_empty();
         // Every terminal is sent before the reply: a migration that waits for its commits too.
         // The host tier's stores still copying are given their time: the next epoch loads what
         // they store. So are the blocks the pool kept for a release still retiring, and every
@@ -2194,6 +2272,20 @@ impl Scheduler {
             if drain.lent_shrunk {
                 return;
             }
+            // Defer mid-cutover `evict_past(0)` + tail shrink while lent owners are actively
+            // returning so the old engine neither freezes the single-threaded BufferPool loop nor
+            // contends on CUDA VMM locks during the successor's cutover `Import`/`LocalCopy` wave.
+            // If `lent` stalls with zero `Completion::Returned` progress past
+            // `LENT_GIVE_BACK_GRACE`, break the tight-memory catch-22 automatically.
+            let stalled = if let Some(drain) = self.draining.as_mut() {
+                let since = *drain.lent_progress_at.get_or_insert_with(Instant::now);
+                since.elapsed() >= LENT_GIVE_BACK_GRACE
+            } else {
+                false
+            };
+            if !stalled {
+                return;
+            }
             let mut started_evict = false;
             let mut submitted_shrink = false;
             for arena in self.context_arenas() {
@@ -2388,26 +2480,36 @@ impl Scheduler {
             .has_effective_unheld_named(self.serving.contexts(), group, ctx)
     }
 
-    /// Records that request `id` holds `key` at `(context, index)` on `group` via in-place
+    /// Records that request `id` holds each `(context, index, key)` on `group` via in-place
     /// `Request::Take` while `core::contexts` kept the cell as a duplicate `Cell::Own`.
-    pub(in crate::scheduler) fn track_adopted_holder(
+    pub(in crate::scheduler) fn track_adopted_holders(
         &mut self,
         id: RequestId,
         group: usize,
-        context: usize,
-        index: usize,
-        key: storage::Key,
+        entries: &[(usize, usize, storage::Key)],
     ) {
-        let Some(entry) = self.cache.get_mut(&id) else {
+        if entries.is_empty() {
             return;
-        };
-        if let Some((old_group, old_key)) =
-            entry.adopted_shared.insert((context, index), (group, key))
-        {
-            self.adopted_holders.decrement(old_group, context, old_key);
         }
-        self.adopted_holders.increment(group, context, key);
-        if !self.overwritten.is_empty() && self.first_appended() == Some(context) {
+        let first_appended = (!self.overwritten.is_empty())
+            .then(|| self.first_appended())
+            .flatten();
+        let mut touched_first_appended = false;
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.adopted_shared.reserve(entries.len());
+            for &(context, index, key) in entries {
+                if let Some((old_group, old_key)) =
+                    entry.adopted_shared.insert((context, index), (group, key))
+                {
+                    self.adopted_holders.decrement(old_group, context, old_key);
+                }
+                self.adopted_holders.increment(group, context, key);
+                if first_appended == Some(context) {
+                    touched_first_appended = true;
+                }
+            }
+        }
+        if touched_first_appended {
             self.shared_snapshot_anchors_dirty = true;
         }
     }
@@ -2620,10 +2722,93 @@ impl Scheduler {
         self.reply_to_demote();
     }
 
+    /// Reclaims queued superseded decode checkpoints (`pending_superseded_reclaims`) via batched
+    /// `Input::Reclaim` -> `Request::Evict` once [`SUPERSEDED_RECLAIM_BATCH`] accumulate (or
+    /// immediately when `force` is true before `InspectTail` / `DemoteUnheld` / `Drain`).
+    /// Skips any block reused by another request (`!is_superseded`) or still actively held.
+    pub(in crate::scheduler) fn flush_superseded_reclaims(&mut self, force: bool) {
+        if self.pending_superseded_reclaims.is_empty()
+            || (!force && self.pending_superseded_reclaims.len() < SUPERSEDED_RECLAIM_BATCH)
+        {
+            return;
+        }
+        let blocks = std::mem::take(&mut self.pending_superseded_reclaims);
+        let mut reclaimed = false;
+        for block in blocks {
+            if !self.blocks.is_superseded(block) {
+                continue;
+            }
+            let Some(key) = self.blocks.key_of(block) else {
+                continue;
+            };
+            if (0..self.groups.len()).all(|group| self.effective_holder_count(group, &key) == 0) {
+                self.take(Input::Reclaim { block });
+                reclaimed = true;
+            }
+        }
+        if reclaimed {
+            self.perform();
+            self.flush_evicts();
+        }
+    }
+
+    /// Processes up to [`FORGET_WAVE_BLOCKS`] queued unlisted blocks from `pending_forgets`.
+    pub(in crate::scheduler) fn advance_pending_forgets(&mut self) {
+        self.drain_pending_forgets(FORGET_WAVE_BLOCKS);
+    }
+
+    /// Processes all remaining queued unlisted blocks in `pending_forgets` before a
+    /// synchronization boundary (`admit` with waiting arrivals, `InspectTail`, `DemoteUnheld`, or
+    /// `respond_to_drain`).
+    pub(in crate::scheduler) fn flush_pending_forgets_all(&mut self) {
+        let len = self.pending_forgets.len();
+        if len > 0 {
+            self.drain_pending_forgets(len);
+        }
+    }
+
+    fn drain_pending_forgets(&mut self, limit: usize) {
+        let mut processed = 0usize;
+        while processed < limit {
+            let Some((block, is_tiered)) = self.pending_forgets.pop_front() else {
+                break;
+            };
+            if self.blocks.key_of(block).is_none() {
+                self.vanished.remove(&block);
+                continue;
+            }
+            self.vanished.insert(block);
+            if is_tiered {
+                self.take(Input::Demote { block });
+            } else {
+                self.take(Input::Reclaim { block });
+            }
+            processed += 1;
+        }
+        if processed > 0 {
+            self.perform();
+        }
+    }
+
+    fn queued_store_count(&self) -> usize {
+        self.pending_stores.values().map(VecDeque::len).sum()
+    }
+
+    /// Whether an active `DemoteUnheld` has queued work ready to run without exceeding the
+    /// bounded `pending_stores` backpressure window.
+    fn demote_unheld_ready(&self) -> bool {
+        let Some(demote) = self.demoting_unheld.as_ref() else {
+            return false;
+        };
+        !demote.reclaims.is_empty()
+            || (!demote.demotes.is_empty() && self.queued_store_count() < DEMOTE_UNHELD_WAVE_BLOCKS)
+    }
+
     /// `DemoteUnheld`: reclaims superseded decode checkpoints and sub-block tails in `unheld_keys`
     /// directly via `Input::Reclaim`, and offloads remaining **unheld** published full blocks
     /// (`holder_count == 0`) of classes in `hosted ∪ switch_hosted` to the host tier via
-    /// `Input::Demote`, replying with [`DemotedUnheld`] once all issued host stores finish.
+    /// `Input::Demote`, streaming in bounded [`DEMOTE_UNHELD_WAVE_BLOCKS`] waves and replying with
+    /// [`DemotedUnheld`] once all queued actions and host stores finish.
     fn demote_unheld(
         &mut self,
         _region: u8,
@@ -2641,28 +2826,10 @@ impl Scheduler {
                 by_class: earlier.by_class,
             });
         }
-        let pending = self.demote_unheld_blocks(unheld_keys);
-        self.demoting_unheld = Some(DemoteUnheld {
-            reply,
-            pending,
-            blocks: 0,
-            bytes: 0,
-            by_class: Vec::new(),
-        });
-        self.reply_to_demote();
-    }
-
-    /// Reclaims superseded decode checkpoints and sub-block tails in `unheld_keys` directly via
-    /// `Input::Reclaim` (matching [`Scheduler::can_demote_on_evict`]) and offloads remaining
-    /// unheld (`holder_count == 0`) published full blocks of classes with an active steady-state
-    /// or switch-temporary host tier via `Input::Demote`. Blocks not yet in the host tier copy to
-    /// host first and evict atomically upon `StoreEnd::Held`; blocks already in the host tier
-    /// evict from device immediately so they do not linger in a pinned reclaim tail.
-    fn demote_unheld_blocks(&mut self, unheld_keys: &[storage::Key]) -> HashSet<storage::Key> {
         let unheld_set: HashSet<storage::Key> = unheld_keys.iter().copied().collect();
-        let mut to_demote = Vec::new();
-        let mut to_reclaim = Vec::new();
-        let mut in_flight = HashSet::new();
+        let mut reclaims = VecDeque::new();
+        let mut demotes = VecDeque::new();
+        let mut pending = HashSet::new();
         let mut seen = HashSet::new();
         let contexts = self.serving.contexts();
         for group in 0..self.groups.len() {
@@ -2681,33 +2848,91 @@ impl Scheduler {
                     continue;
                 }
                 if self.blocks.is_superseded(block) || self.blocks.is_tail(block) {
-                    to_reclaim.push(block);
+                    reclaims.push_back(block);
                     continue;
                 }
                 if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
                     continue;
                 }
                 if self.storing.contains_key(&key) {
-                    in_flight.insert(key);
+                    pending.insert(key);
                 } else {
-                    to_demote.push((block, key));
+                    demotes.push_back((block, key));
                 }
             }
         }
-        self.issuing = Some(HashSet::new());
-        for block in to_reclaim {
-            self.take(Input::Reclaim { block });
+        self.demoting_unheld = Some(DemoteUnheld {
+            reply,
+            reclaims,
+            demotes,
+            pending,
+            blocks: 0,
+            bytes: 0,
+            by_class: Vec::new(),
+        });
+        self.advance_demote_unheld();
+    }
+
+    /// Advances an active [`DemoteUnheld`] by at most [`DEMOTE_UNHELD_WAVE_BLOCKS`] actions while
+    /// keeping queued host-tier stores bounded by [`DEMOTE_UNHELD_WAVE_BLOCKS`], then checks
+    /// completion via [`Scheduler::reply_to_demote`].
+    pub(in crate::scheduler) fn advance_demote_unheld(&mut self) {
+        if self.demoting_unheld.is_none() {
+            return;
         }
-        for (block, key) in to_demote {
-            self.offered.insert(key);
-            self.take(Input::Demote { block });
+        let store_budget = DEMOTE_UNHELD_WAVE_BLOCKS.saturating_sub(self.queued_store_count());
+        let mut wave_reclaims = Vec::new();
+        let mut wave_demotes = Vec::new();
+        if let Some(demote) = self.demoting_unheld.as_mut() {
+            while wave_reclaims.len() < DEMOTE_UNHELD_WAVE_BLOCKS {
+                let Some(block) = demote.reclaims.pop_front() else {
+                    break;
+                };
+                wave_reclaims.push(block);
+            }
+            let remaining = DEMOTE_UNHELD_WAVE_BLOCKS
+                .saturating_sub(wave_reclaims.len())
+                .min(store_budget);
+            while wave_demotes.len() < remaining {
+                let Some(item) = demote.demotes.pop_front() else {
+                    break;
+                };
+                wave_demotes.push(item);
+            }
         }
-        self.perform();
-        let mut issued = self.issuing.take().unwrap_or_default();
-        issued.extend(in_flight);
-        self.flush_stores();
-        self.flush_evicts();
-        issued
+        if !wave_reclaims.is_empty() || !wave_demotes.is_empty() {
+            let mut already_storing = Vec::new();
+            self.issuing = Some(HashSet::new());
+            for block in wave_reclaims {
+                if self.blocks.key_of(block).is_some() {
+                    self.take(Input::Reclaim { block });
+                }
+            }
+            for (block, key) in wave_demotes {
+                if self.blocks.key_of(block).is_none() {
+                    continue;
+                }
+                if self.storing.contains_key(&key) {
+                    already_storing.push(key);
+                    continue;
+                }
+                if (0..self.groups.len()).any(|group| self.effective_holder_count(group, &key) != 0)
+                {
+                    continue;
+                }
+                self.offered.insert(key);
+                self.take(Input::Demote { block });
+            }
+            self.perform();
+            let issued = self.issuing.take().unwrap_or_default();
+            if let Some(demote) = self.demoting_unheld.as_mut() {
+                demote.pending.extend(issued);
+                demote.pending.extend(already_storing);
+            }
+            self.flush_stores();
+            self.flush_evicts();
+        }
+        self.reply_to_demote();
     }
 
     /// Stores to the host tier every published block the write policy has not offered it; the
@@ -5972,6 +6197,352 @@ mod drain_tests {
         assert!(
             wave2_demoting > 0 && wave2_demoting <= expected_wave,
             "second refill wave must advance incrementally within the same bounded window (<={expected_wave}), got {wave2_demoting}"
+        );
+    }
+
+    /// Regression for cross-layout cutover freeze (`P0-2`): during a shrinking lending drain,
+    /// `give_back()` must NOT eagerly issue `Resize(0)` (`BufferPool::evict_past`) while lent
+    /// owners are actively returning; once `drain.lent` stalls past `LENT_GIVE_BACK_GRACE`, it
+    /// breaks a tight-memory catch-22 cleanly, and once the last `Completion::Returned` arrives it
+    /// enters the final shrink immediately.
+    #[test]
+    fn lending_drain_defers_give_back_during_active_cutover_and_breaks_stall() {
+        let (mut sched, mut pool, _submitted, _mapped) = make_scheduler();
+        let cached_key = Key([0x99; 32]);
+        finish_initial_listing(&mut sched, &mut pool, vec![(cached_key, 0, 16, 0, 1, 0)]);
+
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+        // Enter the drained serving state (`self.serving.drained() == true`), then simulate an
+        // active shrinking lending drain right after all running requests were lent
+        // (`!drain.lent.is_empty()`).
+        sched.take(Input::Drain {
+            deadline: Some(0),
+            lend: true,
+            fallback: None,
+            wave_limit: Some(usize::MAX),
+        });
+        sched.perform();
+        assert!(sched.serving.drained());
+
+        let lent_a = OwnerId(42);
+        let lent_b = OwnerId(43);
+        let mut lent = HashMap::new();
+        lent.insert(lent_a, 777);
+        lent.insert(lent_b, 778);
+        sched.draining = Some(Drain {
+            reply: reply_tx,
+            cause: MigrationCause::Drain,
+            lent,
+            shrink: true,
+            lend: true,
+            flushing: false,
+            flushed_published: false,
+            flushed_aside: false,
+            shrinking: None,
+            retry_shrink: Vec::new(),
+            retry_shrink_at: None,
+            giving: Vec::new(),
+            lent_evicted: HashSet::new(),
+            lent_shrunk: false,
+            lent_progress_at: None,
+            deferred_lends: Vec::new(),
+            deferred_lends_since: None,
+        });
+
+        // Immediately after lending completes, `step()` -> `give_back()` MUST defer `Resize(0)` so
+        // the old engine never freezes the BufferPool loop during the successor's cutover wave.
+        sched.step();
+        let immediate = drain_requests(&mut pool);
+        assert!(
+            immediate
+                .iter()
+                .all(|(_, req)| !matches!(req, Request::Resize { .. })),
+            "active cutover must not emit eager Resize(0) while lent owners are returning: {immediate:?}"
+        );
+        let armed = sched
+            .draining
+            .as_ref()
+            .and_then(|d| d.lent_progress_at)
+            .expect("give_back arms lent_progress_at on first entry");
+
+        // Age `lent_progress_at` near the deadline, then simulate `Completion::Returned` for
+        // `lent_a`: progress refreshes `lent_progress_at` and keeps `Resize(0)` deferred while
+        // `lent_b` is still returning.
+        let near_stale = armed - LENT_GIVE_BACK_GRACE + Duration::from_millis(5);
+        sched.draining.as_mut().unwrap().lent_progress_at = Some(near_stale);
+        push_completion(
+            &mut pool,
+            RequestId(0),
+            Completion::Returned { owner: lent_a },
+        );
+        sched.step();
+        let after_progress = drain_requests(&mut pool);
+        assert!(
+            after_progress
+                .iter()
+                .all(|(_, req)| !matches!(req, Request::Resize { .. })),
+            "active Completion::Returned progress must keep give_back deferred: {after_progress:?}"
+        );
+        assert!(
+            sched
+                .draining
+                .as_ref()
+                .and_then(|d| d.lent_progress_at)
+                .is_some_and(|t| t > near_stale),
+            "Completion::Returned must refresh lent_progress_at"
+        );
+
+        // If `Completion::Returned` stalls past `LENT_GIVE_BACK_GRACE` (tight-memory catch-22),
+        // `step()` -> `give_back()` breaks the stall automatically by issuing `Resize(0)`.
+        sched.draining.as_mut().unwrap().lent_progress_at =
+            Some(Instant::now() - LENT_GIVE_BACK_GRACE - Duration::from_millis(5));
+        sched.step();
+        let stalled = drain_requests(&mut pool);
+        assert!(
+            stalled
+                .iter()
+                .any(|(_, req)| matches!(req, Request::Resize { arena: 0, bytes: 0 })),
+            "stalled tight-memory catch-22 must emit Resize(0) after LENT_GIVE_BACK_GRACE: {stalled:?}"
+        );
+    }
+
+    /// Regression for P0-3 (`adopt_in_place` cross-layout `Request::Take` skip): when the Storage
+    /// Server reports `RegionSessions(kv_ro, 1)` for a foreign-session lend (`lend.session !=
+    /// self.session`), no other session shares `kv_ro` so `adopt_in_place` skips `Request::Take`
+    /// and submits `Request::Import` immediately. When `RegionSessions(kv_ro, 2)` is active
+    /// (same-layout shared `kv_ro`), `adopt_in_place` still submits `Request::Take` first.
+    #[test]
+    fn cross_layout_unshared_region_skips_in_place_take_while_shared_keeps_take() {
+        let make_lent_request = |req_id: u64, lent_owner: u64| proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(req_id),
+            trace: 0,
+            prompt_token_ids: vec![1; 3 * 16],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: lent_owner,
+                tokens: 40,
+                stored: 0,
+                root: None,
+            }),
+        };
+
+        // (a) Unshared cross-layout `kv_ro` (`RegionSessions(1, 1)`): skips `Request::Take` and
+        //     submits `Request::Import` directly.
+        let (mut sched_cross, mut pool_cross, _outputs_cross) = make_dual_scheduler(8, 8);
+        sched_cross
+            .transports
+            .push(storage::runtime::TransportCode(1));
+        sched_cross.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched_cross.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched_cross, &mut pool_cross, Vec::new());
+        sched_cross.apply(Message::RegionSessions(0, 1));
+        sched_cross.apply(Message::RegionSessions(1, 1));
+        sched_cross.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(make_lent_request(101, 501))),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched_cross.step();
+        let reqs_cross = drain_requests(&mut pool_cross);
+        assert!(
+            reqs_cross
+                .iter()
+                .all(|(_, r)| !matches!(r, Request::Take { .. })),
+            "unshared cross-layout kv_ro must skip Request::Take: {reqs_cross:?}"
+        );
+        assert!(
+            reqs_cross
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Import { .. })),
+            "unshared cross-layout kv_ro must proceed directly to Request::Import: {reqs_cross:?}"
+        );
+
+        // (b) Shared same-layout `kv_ro` (`RegionSessions(1, 2)`): still submits `Request::Take`.
+        let (mut sched_same, mut pool_same, _outputs_same) = make_dual_scheduler(8, 8);
+        sched_same
+            .transports
+            .push(storage::runtime::TransportCode(1));
+        sched_same.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched_same.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched_same, &mut pool_same, Vec::new());
+        sched_same.apply(Message::RegionSessions(0, 1));
+        sched_same.apply(Message::RegionSessions(1, 2));
+        sched_same.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(make_lent_request(102, 502))),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched_same.step();
+        let reqs_same = drain_requests(&mut pool_same);
+        assert!(
+            reqs_same
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Take { .. })),
+            "shared same-layout kv_ro must keep in-place Request::Take: {reqs_same:?}"
+        );
+    }
+
+    /// Regression for P0-4 (same-layout pre-drain `kv_rw -> kv_ro` promotion flush): on a
+    /// dual-arena same-layout lending drain (`shrink = false, lend = true`), `Scheduler::lend`
+    /// must briefly defer `Request::Lend` while in-flight `kv_rw -> kv_ro` promotions finish so
+    /// committed checkpoints land in shared `kv_ro` before Epoch 2 runs `Request::Take`, flush
+    /// all deferred lends as soon as promotions settle, and still respect
+    /// `DRAIN_PROMOTION_FLUSH_CAP` so cutover never stalls.
+    #[test]
+    fn same_layout_lending_drain_flushes_pending_dual_promotions_before_lend() {
+        // (a) Defer until active promotion carrier finishes, then immediately submit `Request::Lend`.
+        let (mut sched, mut pool, _outputs, stamped) = make_dual_scheduler_stamped(8, 8);
+        sched.transports.push(storage::runtime::TransportCode(1));
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        let owner = land_in_place_continuation(&mut sched, &mut pool, 201, &[1; 3 * 16], 40, 2);
+        stamped.lock().unwrap().clear();
+
+        // Queue a `kv_rw -> kv_ro` promotion move and let `step()` launch its carrier batch.
+        push_completion(
+            &mut pool,
+            RequestId(0),
+            Completion::Move {
+                id: 99,
+                page: Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                },
+                to: Location::Page(Page {
+                    arena: 1,
+                    offset: 0,
+                    bytes: PAGE,
+                }),
+                after: Vec::new(),
+            },
+        );
+        sched.paused = true;
+        sched.step();
+        sched.paused = false;
+        assert_eq!(
+            sched.groups[0].in_flight, 1,
+            "promotion move should launch one carrier batch"
+        );
+        let carrier_id = BatchId(sched.next_batch - 1);
+
+        // Start a same-layout lending drain (`shrink = false, lend = true`) with immediate deadline.
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(Instant::now()),
+            false,
+            true,
+            reply_tx,
+        ));
+        sched.step();
+
+        assert!(
+            stamped
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|req| !matches!(req, Request::Lend { .. })),
+            "same-layout drain must defer Request::Lend while dual-arena promotion carrier runs"
+        );
+        assert_eq!(
+            sched.draining.as_ref().map(|d| d.deferred_lends.len()),
+            Some(1),
+            "expected 1 deferred lend waiting on dual-arena promotion"
+        );
+
+        // Finish the carrier batch -> `has_pending_dual_promotions()` clears and `Request::Lend`
+        // flushes immediately.
+        let carrier_batch = ScheduleOutput {
+            id: carrier_id,
+            group: GroupId(0),
+            function: Cow::Borrowed("prefill"),
+            kernels: 1,
+            schedule: 1,
+            revision: 0,
+            copy_budget: 0,
+            shape: Shape {
+                function: Cow::Borrowed("prefill"),
+                mode: StepMode::default(),
+                rows: 0,
+                tokens: 0,
+                extent: BatchExtent::None,
+            },
+            requests: Vec::new(),
+            columns: crate::batch::Columns::default(),
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        };
+        sched.apply(Message::Output(
+            carrier_batch,
+            Ok(BatchOutput {
+                calls: Vec::new(),
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+        sched.step();
+
+        assert!(
+            sched
+                .draining
+                .as_ref()
+                .is_some_and(|d| d.deferred_lends.is_empty()),
+            "deferred lends must flush once promotion carrier completes"
+        );
+        assert!(
+            stamped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner)),
+            "flushed Request::Lend must target the drained owner"
+        );
+
+        // (b) Bounded wait (`DRAIN_PROMOTION_FLUSH_CAP`): if a promotion stays pending past the
+        //     cap, `step()` flushes `Request::Lend` anyway so cutover never stalls.
+        let (mut sched2, mut pool2, _outputs2, stamped2) = make_dual_scheduler_stamped(8, 8);
+        sched2.transports.push(storage::runtime::TransportCode(1));
+        sched2.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched2.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched2, &mut pool2, Vec::new());
+        let owner2 = land_in_place_continuation(&mut sched2, &mut pool2, 202, &[2; 3 * 16], 40, 2);
+        stamped2.lock().unwrap().clear();
+        sched2.groups[0].in_flight = 1;
+        let (reply_tx2, _reply_rx2) = crossbeam_channel::bounded(1);
+        sched2.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(Instant::now()),
+            false,
+            true,
+            reply_tx2,
+        ));
+        sched2.step();
+        assert_eq!(
+            sched2.draining.as_ref().map(|d| d.deferred_lends.len()),
+            Some(1)
+        );
+        sched2.draining.as_mut().unwrap().deferred_lends_since =
+            Some(Instant::now() - DRAIN_PROMOTION_FLUSH_CAP - Duration::from_millis(5));
+        sched2.step();
+        assert!(
+            stamped2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner2)),
+            "deferred lend must flush once DRAIN_PROMOTION_FLUSH_CAP elapses"
         );
     }
 }

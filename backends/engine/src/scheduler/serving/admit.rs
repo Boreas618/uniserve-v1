@@ -389,6 +389,9 @@ impl Scheduler {
         if self.waiting.is_empty() || self.paused || self.draining.is_some() {
             return;
         }
+        // Finish any wave-streamed unlisted-block forgets before a waiting arrival reads the
+        // prefix cache so new admissions never map a vanished block.
+        self.flush_pending_forgets_all();
         // The catalogue asked at the scheduler's construction is not answered yet: a request
         // admitted now would compute what the pool holds cached ([`Scheduler::new`]).
         if !self.catalogue_known {
