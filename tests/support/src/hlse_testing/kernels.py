@@ -8,11 +8,33 @@ types and judge sampled counts against expected distributions.
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import math
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import torch
+
+
+@functools.lru_cache(maxsize=1)
+def cuda_driver() -> ctypes.CDLL:
+    """Process-cached handle to ``libcuda.so.1`` for direct driver launches."""
+    return ctypes.CDLL("libcuda.so.1")
+
+
+def i32(values: list[int]) -> torch.Tensor:
+    """An I32 device tensor of ``values``."""
+    import torch
+
+    return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+
+def i64(values: list[int]) -> torch.Tensor:
+    """An I64 device tensor of ``values``."""
+    import torch
+
+    return torch.tensor(values, dtype=torch.int64, device="cuda")
 
 
 def u32(values: list[int]) -> torch.Tensor:

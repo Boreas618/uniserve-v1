@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 from hlse_testing.devices import check_cuda as _checked
-from hlse_testing.kernels import u32
+from hlse_testing.kernels import i32, u32
 
 torch = pytest.importorskip("torch")
 
@@ -101,11 +101,6 @@ def compact(tmp_path_factory):
             driver.cuModuleGetFunction(mod, b"hlse_compact_entries_u8")
         ),
     }
-
-
-def i32(values: list[int]) -> torch.Tensor:
-    """An I32 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int32).cuda()
 
 
 def ints(tensor: torch.Tensor) -> list:

@@ -108,11 +108,21 @@ def lease(
 
 
 @pytest.fixture(scope="session")
-def cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def cache(
+    tmp_path_factory: pytest.TempPathFactory,
+    request: pytest.FixtureRequest,
+) -> Path:
     """The run's cache directory (``XDG_CACHE_HOME`` of its daemons): where
     the base builds each deployment's module and the compile cache keeps
-    its kernels, shared by the run's cases.
+    its kernels, shared across all pytest-xdist workers of the run.
     """  # noqa: D205
+    if hasattr(request.config, "workerinput"):
+        # Under pytest-xdist every worker has its own basetemp child directory;
+        # place the shared build/kernel cache in the common parent directory so
+        # parallel workers build each deployment once instead of N times.
+        shared = tmp_path_factory.getbasetemp().parent / "shared-cache"
+        shared.mkdir(parents=True, exist_ok=True)
+        return shared
     return tmp_path_factory.mktemp("cache")
 
 

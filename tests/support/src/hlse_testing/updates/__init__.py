@@ -168,9 +168,11 @@ class Stream:
         """Start streaming `request` (its ``stream`` set) at the chat
         completions route of the client API at `base_url`.
         """  # noqa: D205
+        self.sent = time.monotonic()
         self.deltas: list[str] = []
         self.arrivals: list[float] = []
         self.reasons: list[str] = []
+        self.usage: dict[str, Any] | None = None
         #: The data frames read, whether or not they carry content.
         self.frames = 0
         #: What the reader raised, unless the caller closed the stream.
@@ -208,6 +210,14 @@ class Stream:
                 f"{what}: the stream ended after {len(self.deltas)} deltas "
                 f"(reader error: {self.error!r})"
             )
+
+    def first_token(self) -> float:
+        """Monotonic time the first content token arrived."""
+        self.wait_for(
+            lambda stream: bool(stream.arrivals),
+            "the stream ended with no token",
+        )
+        return self.arrivals[0]
 
     def join(self) -> None:
         """Wait until the stream ended."""
@@ -261,6 +271,8 @@ class Stream:
         moment = time.monotonic()
         with self._changed:
             self.frames += 1
+            if chunk.get("usage") is not None:
+                self.usage = chunk["usage"]
             for choice in chunk.get("choices", ()):
                 content = (choice.get("delta") or {}).get("content")
                 if content:

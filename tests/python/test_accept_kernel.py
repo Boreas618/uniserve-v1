@@ -33,7 +33,7 @@ from typing import Any
 
 import pytest
 from hlse_testing.devices import check_cuda as _checked
-from hlse_testing.kernels import chi_square_z, u32
+from hlse_testing.kernels import chi_square_z, i32, u32
 
 torch = pytest.importorskip("torch")
 
@@ -123,11 +123,6 @@ def commit_kernels(
         }
     finally:
         _checked(driver.cuModuleUnload(mod))
-
-
-def i32(values: list[int]) -> torch.Tensor:
-    """An I32 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int32).cuda()
 
 
 def ints(tensor: torch.Tensor) -> list[int]:

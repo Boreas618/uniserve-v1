@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 from hlse_testing.devices import check_cuda as checked
+from hlse_testing.kernels import i32, i64
 
 torch = pytest.importorskip("torch")
 
@@ -97,14 +98,6 @@ def prepare(tmp_path_factory):
 def u32(values) -> torch.Tensor:
     """A U32 operand on the device (held as int64 bits, viewed as uint32)."""
     return torch.tensor(values, dtype=torch.int64).to(torch.int32).cuda()
-
-
-def i32(values) -> torch.Tensor:
-    return torch.tensor(values, dtype=torch.int32).cuda()
-
-
-def i64(values) -> torch.Tensor:
-    return torch.tensor(values, dtype=torch.int64).cuda()
 
 
 def unsigned(tensor: torch.Tensor) -> list:
