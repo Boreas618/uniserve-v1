@@ -902,10 +902,24 @@ impl MainProcess {
             Input::Faulted(rank) => self.faulted(rank),
             Input::Terminate => {
                 tracing::info!("received SIGTERM; shutting down the engine in order");
+                if let Some(liveness) = self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.liveness.as_ref())
+                {
+                    liveness.begin_shutdown();
+                }
                 self.terminated = true;
                 self.ending.get_or_insert(Ok(()));
             }
             Input::LinkClosed(reason) => {
+                if self.terminated || self.ending.is_some() {
+                    tracing::info!(
+                        %reason,
+                        "a peer link closed after orderly shutdown began"
+                    );
+                    return;
+                }
                 let liveness = self
                     .engine
                     .as_ref()
