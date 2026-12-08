@@ -5,7 +5,7 @@ One set of constants -> one module.
 Compiles trtllm-gen's routed block-scaled first matrix (`PermuteGemm1::Runner`
 with MXFP8 activations, MXFP4 weights and an MXFP8 output, the activation
 fused) with the options :func:`mxfp4_options.up` selects, via
-`hlse_compile.trtllm.build_routed_gemm`. The constants are the block's
+`routed_gemm_build.build_routed_gemm`. The constants are the block's
 extents (`hidden`, `intermediate`, `experts`, `top`), the `activation`
 (`relu2` or `silu`) and the MMA `tile` and `cluster` (`quantized_moe.rs`).
 """
@@ -13,7 +13,7 @@ extents (`hidden`, `intermediate`, `experts`, `top`), the `activation`
 import json
 
 import mxfp4_options
-from hlse_compile import trtllm
+import routed_gemm_build
 
 
 def write_metadata(request):
@@ -65,7 +65,7 @@ def compile(request):
     """
     activation = request.field("activation")
     tile, _ = request.field("tile")
-    trtllm.build_routed_gemm(
+    routed_gemm_build.build_routed_gemm(
         request,
         "mxfp4_up.cu",
         mxfp4_options.up(tile, activation),

@@ -167,6 +167,105 @@ impl Cache {
         Ok(())
     }
 
+    /// Whether `directory` contains a regular file named `name` (single path component).
+    pub fn has_file(directory: &Path, name: &str) -> bool {
+        is_single_component(name) && directory.join(name).is_file()
+    }
+
+    /// Reads the regular file `name` (single path component) inside a verified module `directory`,
+    /// returning `Ok(None)` when the file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WorkspacePath`] when `name` is not a single path component; [`Error::Io`] on any
+    /// I/O error other than `NotFound`.
+    pub fn read_file(directory: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+        validate_component(name)?;
+        let path = directory.join(name);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::io(&path, error)),
+        }
+    }
+
+    /// Ensures a writable selection root directory exists (`ops::selection::set_roots`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when `writable` cannot be created.
+    pub fn prepare_selection_root(writable: &Path) -> Result<()> {
+        std::fs::create_dir_all(writable).map_err(|error| Error::io(writable, error))
+    }
+
+    /// Reads the first recorded kernel selection `(module, name)` from `read_only` roots in order
+    /// followed by `writable`, returning `Ok(None)` when absent in all roots.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WorkspacePath`] when `module` or `name` is not a single path component;
+    /// [`Error::Io`] when an existing selection file cannot be read.
+    pub fn read_selection(
+        read_only: &[PathBuf],
+        writable: &Path,
+        module: &str,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        validate_component(module)?;
+        validate_component(name)?;
+        for root in read_only
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(writable))
+        {
+            let path = root.join(module).join(name);
+            match std::fs::read(&path) {
+                Ok(choice) => return Ok(Some(choice)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::io(&path, error)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Atomically publishes `proposal` as the kernel selection `(module, name)` under `writable`
+    /// via fsynced temp file + `hard_link`, returning the first-published winner's bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WorkspacePath`] when `module` or `name` is not a single path component;
+    /// [`Error::Io`] when the selection cannot be created, linked, or read back.
+    pub fn publish_selection(
+        writable: &Path,
+        module: &str,
+        name: &str,
+        proposal: &[u8],
+    ) -> Result<Vec<u8>> {
+        validate_component(module)?;
+        validate_component(name)?;
+        let directory = writable.join(module);
+        std::fs::create_dir_all(&directory).map_err(|error| Error::io(&directory, error))?;
+        let path = directory.join(name);
+        let staged = directory.join(format!("{TEMPORARY}{}", seal::unique_tag()));
+
+        let written = File::create(&staged).and_then(|mut file| {
+            file.write_all(proposal)?;
+            file.sync_all()
+        });
+        let linked = written.and_then(|()| std::fs::hard_link(&staged, &path));
+        let _ = std::fs::remove_file(&staged);
+        match linked {
+            Ok(()) => {
+                seal::sync_dir(&directory).map_err(|error| Error::io(&directory, error))?;
+                Ok(proposal.to_vec())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::read(&path).map_err(|error| Error::io(&path, error))
+            }
+            Err(error) => Err(Error::io(&path, error)),
+        }
+    }
+
     /// The toolchain identities the first read-only root that records them was compiled with: what
     /// a host without a toolchain computes its keys against, so it finds the modules a release
     /// shipped.
@@ -309,6 +408,26 @@ impl Cache {
     }
 }
 
+/// Whether `name` is a single safe path component (no separators, traversal, or NUL).
+fn is_single_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn validate_component(name: &str) -> Result<()> {
+    if !is_single_component(name) {
+        return Err(Error::WorkspacePath {
+            path: name.to_owned(),
+            reason: "must be a single path component".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// What a module's seal is bound to: its key, so a module renamed to another key's place is no
 /// module of that key.
 fn context(key: &Key) -> String {
@@ -432,5 +551,48 @@ mod tests {
         assert_eq!(cache.publish(&key('d'), &second, &record()).unwrap(), place);
         assert_eq!(std::fs::read(place.join("module.cubin")).unwrap(), b"first");
         assert!(!second.exists());
+    }
+
+    #[test]
+    fn verified_file_and_selection_helpers_enforce_single_component_and_first_writer_wins() {
+        let ro = tempfile::tempdir().unwrap();
+        let rw = tempfile::tempdir().unwrap();
+        Cache::prepare_selection_root(rw.path()).unwrap();
+
+        assert!(!Cache::has_file(rw.path(), "metadata.json"));
+        assert_eq!(Cache::read_file(rw.path(), "metadata.json").unwrap(), None);
+        assert!(Cache::read_file(rw.path(), "../escape").is_err());
+
+        std::fs::write(rw.path().join("metadata.json"), b"{}").unwrap();
+        assert!(Cache::has_file(rw.path(), "metadata.json"));
+        assert_eq!(
+            Cache::read_file(rw.path(), "metadata.json").unwrap(),
+            Some(b"{}".to_vec())
+        );
+
+        let ro_roots = vec![ro.path().to_owned()];
+        assert_eq!(
+            Cache::read_selection(&ro_roots, rw.path(), "modkey", "0102").unwrap(),
+            None
+        );
+        assert_eq!(
+            Cache::publish_selection(rw.path(), "modkey", "0102", b"first").unwrap(),
+            b"first"
+        );
+        // Second publisher keeps the first-written choice.
+        assert_eq!(
+            Cache::publish_selection(rw.path(), "modkey", "0102", b"second").unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            Cache::read_selection(&ro_roots, rw.path(), "modkey", "0102").unwrap(),
+            Some(b"first".to_vec())
+        );
+        // Read-only root takes precedence over writable root.
+        Cache::publish_selection(ro.path(), "modkey", "0102", b"shipped").unwrap();
+        assert_eq!(
+            Cache::read_selection(&ro_roots, rw.path(), "modkey", "0102").unwrap(),
+            Some(b"shipped".to_vec())
+        );
     }
 }

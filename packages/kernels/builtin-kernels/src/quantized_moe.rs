@@ -57,6 +57,7 @@ const NVFP4_ALPHAS: Source = Source::Triton {
 const NVFP4_GATE_UP: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "moe/nvfp4_gate_up_build.py"),
+        hlse::kernel_file!("routed_gemm_build.py", "moe/routed_gemm_build.py"),
         hlse::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
         hlse::kernel_file!("nvfp4_gate_up.cu", "moe/nvfp4_gate_up.cu"),
         hlse::kernel_file!("nvfp4_gate_up.h", "moe/nvfp4_gate_up.h"),
@@ -68,6 +69,7 @@ const NVFP4_GATE_UP: Source = Source::Cuda {
 const NVFP4_DOWN: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "moe/nvfp4_down_build.py"),
+        hlse::kernel_file!("routed_gemm_build.py", "moe/routed_gemm_build.py"),
         hlse::kernel_file!("nvfp4_options.py", "moe/nvfp4_options.py"),
         hlse::kernel_file!("nvfp4_down.cu", "moe/nvfp4_down.cu"),
         hlse::kernel_file!("nvfp4_down.h", "moe/nvfp4_down.h"),
@@ -85,6 +87,7 @@ const MXFP8_ROWS: Source = Source::Triton {
 const MXFP4_UP: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "moe/mxfp4_up_build.py"),
+        hlse::kernel_file!("routed_gemm_build.py", "moe/routed_gemm_build.py"),
         hlse::kernel_file!("mxfp4_options.py", "moe/mxfp4_options.py"),
         hlse::kernel_file!("mxfp4_up.cu", "moe/mxfp4_up.cu"),
         hlse::kernel_file!("mxfp4_up.h", "moe/mxfp4_up.h"),
@@ -96,6 +99,7 @@ const MXFP4_UP: Source = Source::Cuda {
 const MXFP4_DOWN: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "moe/mxfp4_down_build.py"),
+        hlse::kernel_file!("routed_gemm_build.py", "moe/routed_gemm_build.py"),
         hlse::kernel_file!("mxfp4_options.py", "moe/mxfp4_options.py"),
         hlse::kernel_file!("mxfp4_down.cu", "moe/mxfp4_down.cu"),
         hlse::kernel_file!("mxfp4_down.h", "moe/mxfp4_down.h"),

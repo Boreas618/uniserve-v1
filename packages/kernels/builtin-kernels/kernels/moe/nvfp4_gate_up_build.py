@@ -5,7 +5,7 @@ One set of constants -> one module.
 Compiles trtllm-gen's routed block-scaled first matrix (`PermuteGemm1::Runner`
 with E2M1 activations, weights and output, the gated activation fused) with
 the options :func:`nvfp4_options.gate_up` selects, via
-`hlse_compile.trtllm.build_routed_gemm`. The constants are the block's
+`routed_gemm_build.build_routed_gemm`. The constants are the block's
 extents (`hidden`, `intermediate`, `experts`, `top`), the gated `activation`
 and the MMA `tile` and `cluster` (`quantized_moe.rs`).
 """
@@ -13,7 +13,7 @@ and the MMA `tile` and `cluster` (`quantized_moe.rs`).
 import json
 
 import nvfp4_options
-from hlse_compile import trtllm
+import routed_gemm_build
 
 
 def write_metadata(request):
@@ -67,7 +67,7 @@ def compile(request):
     """
     activation = request.field("activation")
     tile, _ = request.field("tile")
-    trtllm.build_routed_gemm(
+    routed_gemm_build.build_routed_gemm(
         request,
         "nvfp4_gate_up.cu",
         nvfp4_options.gate_up(tile, activation),

@@ -689,6 +689,17 @@ def cuda() -> dict[str, Any]:
     )
 
 
+def _cudnn_distribution() -> str:
+    """Derive the locked cuDNN wheel name from the locked CUDA runtime major."""
+    try:
+        major = importlib.metadata.version(CUDA_RUNTIME).split(".")[0]
+        if major.isdigit():
+            return f"nvidia-cudnn-cu{major}"
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    return CUDNN
+
+
 def cudnn(compiler: dict[str, Any]) -> dict[str, Any]:
     """The cuDNN of the release the lock fixes, as the host compiler finds it.
 
@@ -696,10 +707,11 @@ def cudnn(compiler: dict[str, Any]) -> dict[str, Any]:
     name the file and whose macros state the release; the library is the file
     the compiler driver resolves on the linker's search path.
     """
+    cudnn_dist = _cudnn_distribution()
     try:
-        locked = importlib.metadata.version(CUDNN).split(".")[0]
+        locked = importlib.metadata.version(cudnn_dist).split(".")[0]
     except importlib.metadata.PackageNotFoundError:
-        return missing(f"this environment locks no {CUDNN} release")
+        return missing(f"this environment locks no {cudnn_dist} release")
     if "available" not in compiler:
         return missing(
             f"no host C++ compiler finds cuDNN: {compiler['missing']}"

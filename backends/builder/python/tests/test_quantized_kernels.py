@@ -1301,6 +1301,7 @@ NVFP4_ALPHAS = {"nvfp4_alphas.py": "moe/nvfp4_alphas.py"}
 NVFP4_PRODUCTS = {
     product: {
         "build.py": f"moe/nvfp4_{product}_build.py",
+        "routed_gemm_build.py": "moe/routed_gemm_build.py",
         "nvfp4_options.py": "moe/nvfp4_options.py",
         f"nvfp4_{product}.cu": f"moe/nvfp4_{product}.cu",
         f"nvfp4_{product}.h": f"moe/nvfp4_{product}.h",
@@ -2150,6 +2151,7 @@ COMBINE_NORMED = {"combine_normed.py": "moe/combine_normed.py"}
 MXFP4_PRODUCTS = {
     product: {
         "build.py": f"moe/mxfp4_{product}_build.py",
+        "routed_gemm_build.py": "moe/routed_gemm_build.py",
         "mxfp4_options.py": "moe/mxfp4_options.py",
         f"mxfp4_{product}.cu": f"moe/mxfp4_{product}.cu",
         f"mxfp4_{product}.h": f"moe/mxfp4_{product}.h",
