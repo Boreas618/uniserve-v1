@@ -160,27 +160,25 @@ pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> R
             .try_for_each(|(read, part, at)| perform(shards, pieces, read, part, at));
     }
 
-    // The readers take the reads in order from one queue: a gather's reads are of similar
-    // lengths, so taking the next free one keeps every reader busy without a schedule.
+    // The readers take the reads in order from one queue through `service::fork_join` (nice 19):
+    // a gather's reads are of similar lengths, so taking the next free one keeps up to `READERS`
+    // Lustre streams busy without spawning threads directly in `weights`.
     let queue = Mutex::new(parts.into_iter());
     let failed = AtomicBool::new(false);
     let first_error = Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..readers {
-            scope.spawn(|| {
-                while !failed.load(Ordering::Relaxed) {
-                    let next = queue.lock().map(|mut queue| queue.next()).ok().flatten();
-                    let Some((read, part, at)) = next else {
-                        break;
-                    };
-                    if let Err(error) = perform(shards, pieces, read, part, at) {
-                        failed.store(true, Ordering::Relaxed);
-                        if let Ok(mut slot) = first_error.lock() {
-                            slot.get_or_insert(error);
-                        }
-                    }
+    const SLOTS: [(); READERS] = [(); READERS];
+    service::fork_join(&SLOTS[..readers], |()| {
+        while !failed.load(Ordering::Relaxed) {
+            let next = queue.lock().map(|mut queue| queue.next()).ok().flatten();
+            let Some((read, part, at)) = next else {
+                break;
+            };
+            if let Err(error) = perform(shards, pieces, read, part, at) {
+                failed.store(true, Ordering::Relaxed);
+                if let Ok(mut slot) = first_error.lock() {
+                    slot.get_or_insert(error);
                 }
-            });
+            }
         }
     });
 

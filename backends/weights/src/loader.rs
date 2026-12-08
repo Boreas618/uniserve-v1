@@ -1116,8 +1116,7 @@ impl<'l> VarBuilder<'l> {
         }
     }
 
-    /// The module path this builder names its tensors under: the path a module states its
-    /// profiler range with ([`ops::profiler::range`]).
+    /// The module path this builder names its tensors under.
     pub fn path(&self) -> &str {
         &self.path
     }

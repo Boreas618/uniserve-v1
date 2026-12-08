@@ -249,27 +249,28 @@ fn convert_layout(
         return Ok(out);
     }
 
-    // Parallel across the leading matrix stacks: each worker converts whole matrices.
-    let workers = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .clamp(1, matrices);
+    // Parallel across the leading matrix stacks via `service::fork_join` (nice 19): each worker
+    // claims one disjoint chunk of whole matrices.
+    let workers = service::FORK_JOIN_THREADS.min(matrices).max(1);
     let chunk_matrices = matrices.div_ceil(workers);
-    let convert_ref = &convert_matrix;
-    std::thread::scope(|scope| {
-        for (chunk_idx, target_chunk) in out.chunks_mut(chunk_matrices * target_matrix).enumerate()
-        {
+    let chunks: Vec<(&[u8], std::sync::Mutex<&mut [u8]>)> = out
+        .chunks_mut(chunk_matrices * target_matrix)
+        .enumerate()
+        .map(|(chunk_idx, target_chunk)| {
             let first = chunk_idx * chunk_matrices;
             let count = target_chunk.len() / target_matrix;
             let source_chunk = &bytes[first * source_matrix..(first + count) * source_matrix];
-            scope.spawn(move || {
-                for local in 0..count {
-                    convert_ref(
-                        &source_chunk[local * source_matrix..(local + 1) * source_matrix],
-                        &mut target_chunk[local * target_matrix..(local + 1) * target_matrix],
-                    );
-                }
-            });
+            (source_chunk, std::sync::Mutex::new(target_chunk))
+        })
+        .collect();
+    service::fork_join(&chunks, |(source_chunk, target_chunk)| {
+        let mut target_chunk = service::lock(target_chunk);
+        let count = target_chunk.len() / target_matrix;
+        for local in 0..count {
+            convert_matrix(
+                &source_chunk[local * source_matrix..(local + 1) * source_matrix],
+                &mut target_chunk[local * target_matrix..(local + 1) * target_matrix],
+            );
         }
     });
     Ok(out)
