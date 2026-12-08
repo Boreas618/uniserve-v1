@@ -479,12 +479,6 @@ impl FullDuplex {
     }
 
     fn window_begin(&self, gpu: [u8; 16]) -> storage::Result<()> {
-        if self.version < 51 {
-            return Err(storage::Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve window_begin (51 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::WindowBegin { gpu })?.0 {
             Response::WindowEntered => Ok(()),
             other => Err(unexpected_response("window_begin", &other)),
@@ -498,12 +492,6 @@ impl FullDuplex {
         tag: StorageTag,
         bytes: u64,
     ) -> storage::Result<Usage> {
-        if self.version < 51 {
-            return Err(storage::Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve window_end (51 required)",
-                self.version
-            )));
-        }
         match self
             .request(&Request::WindowEnd {
                 gpu,
@@ -519,12 +507,6 @@ impl FullDuplex {
     }
 
     fn request_reclaim(&self, gpu: [u8; 16], bytes: u64) -> storage::Result<u64> {
-        if self.version < 51 {
-            return Err(storage::Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve request_reclaim (51 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::RequestReclaim { gpu, bytes })?.0 {
             Response::ReclaimSettled { freed } => Ok(freed),
             other => Err(unexpected_response("request_reclaim", &other)),
@@ -1447,12 +1429,6 @@ impl StorageClient {
         if sizes.is_empty() {
             return Ok(Vec::new());
         }
-        let version = self.inner.transport.version();
-        if version < 53 {
-            return Err(storage::Error::Protocol(format!(
-                "allocate_batch requires protocol version 53 (agreed version {version})"
-            )));
-        }
         let expected = sizes.len();
         match self
             .inner
@@ -1519,12 +1495,6 @@ impl StorageClient {
     }
 
     fn unretain_raw(&self, keys: Vec<Key>, at: Vec<Location>) -> storage::Result<u64> {
-        let version = self.inner.transport.version();
-        if version < 56 {
-            return Err(storage::Error::Protocol(format!(
-                "unretain requires protocol version 56 (agreed version {version})"
-            )));
-        }
         match self
             .inner
             .transport
@@ -1631,16 +1601,6 @@ impl StorageClient {
 
     /// Reads the shared tensors and weights manifests retained by peer Storage Server `endpoint`.
     pub(crate) fn peer_weights(&self, what: &str, endpoint: String) -> Result<RetainedWeights> {
-        let version = self.inner.transport.version();
-        if version < 45 {
-            return Err(storage_error(
-                what,
-                storage::Error::Protocol(format!(
-                    "the server speaks protocol version {version}, which does not serve peer \
-                     weights (45 required)"
-                )),
-            ));
-        }
         match self
             .inner
             .transport
@@ -1846,51 +1806,15 @@ impl StorageClient {
         }
 
         let at = self.locations();
-        // Protocol v56+ supports `Request::Unretain`, sending only the dropped keys (~150 B)
-        // rather than resending every still-retained key (~1 MB of MessagePack arrays) or
-        // listing the entire Storage Server on the first give-back.
-        if self.inner.transport.version() >= 56 {
-            let dropped: Vec<Key> = keys.iter().copied().collect();
-            self.unretain_raw(dropped, at)
-                .map_err(|error| storage_error(doing, error))?;
-            let mut local = lock(&self.inner.local);
-            if local.retained_synced {
-                for key in keys {
-                    local.retained.remove(key);
-                }
+        let dropped: Vec<Key> = keys.iter().copied().collect();
+        self.unretain_raw(dropped, at)
+            .map_err(|error| storage_error(doing, error))?;
+        let mut local = lock(&self.inner.local);
+        if local.retained_synced {
+            for key in keys {
+                local.retained.remove(key);
             }
-            return Ok(());
         }
-
-        let synced_keep = {
-            let mut local = lock(&self.inner.local);
-            if local.retained_synced {
-                for key in keys {
-                    local.retained.remove(key);
-                }
-                Some(local.retained.iter().copied().collect::<Vec<_>>())
-            } else {
-                None
-            }
-        };
-        let keep = match synced_keep {
-            Some(keep) => keep,
-            None => {
-                let listing = self.list("listing the storage server")?;
-                let kept: BTreeSet<Key> = listing
-                    .tensors
-                    .iter()
-                    .filter(|tensor| self.retains(tensor) && !keys.contains(&tensor.key))
-                    .map(|tensor| tensor.key)
-                    .collect();
-                let mut local = lock(&self.inner.local);
-                local.retained = kept;
-                local.retained_synced = true;
-                local.retained.iter().copied().collect()
-            }
-        };
-
-        self.retain(doing, keep, at)?;
         Ok(())
     }
 
@@ -2058,7 +1982,6 @@ impl StorageClient {
                 (0..planes.len()).map(|_| Vec::new()).collect();
 
             let batch_gpu = if requests.len() > 1
-                && self.inner.transport.version() >= 53
                 && requests.iter().all(|&(plane_idx, part_idx, _)| {
                     planes[plane_idx].0.parts[part_idx].column == 3
                 }) {
@@ -2515,13 +2438,6 @@ impl StorageClient {
     /// Attaches a temporary switch-time host region to this head's open buffer pool session
     /// (Interface v19 `AttachHost`).
     pub(crate) fn attach_host(&self, attach: HostAttachment) -> anyhow::Result<(u8, u32)> {
-        let version = self.inner.transport.version();
-        if version < 51 {
-            bail!(
-                "the server speaks protocol version {version}, which does not serve attach_host \
-                 (51 required)"
-            );
-        }
         match self
             .inner
             .transport
@@ -2540,13 +2456,6 @@ impl StorageClient {
     /// Detaches a temporary switch-time host region from this head's open buffer pool session
     /// (Interface v19 `DetachHost`).
     pub(crate) fn detach_host(&self, region: String) -> anyhow::Result<bool> {
-        let version = self.inner.transport.version();
-        if version < 51 {
-            bail!(
-                "the server speaks protocol version {version}, which does not serve detach_host \
-                 (51 required)"
-            );
-        }
         match self
             .inner
             .transport
@@ -2562,16 +2471,8 @@ impl StorageClient {
         }
     }
 
-    /// Reports reclaim progress or exhaustion for `gpu` on this head's Storage Server connection
-    /// (Protocol v51 `Reclaimed`).
+    /// Reports reclaim progress or exhaustion for `gpu` on this head's Storage Server connection.
     pub(crate) fn reclaimed(&self, gpu: [u8; 16], exhausted: bool) -> anyhow::Result<()> {
-        let version = self.inner.transport.version();
-        if version < 51 {
-            bail!(
-                "the server speaks protocol version {version}, which does not serve reclaimed \
-                 (51 required)"
-            );
-        }
         match self
             .inner
             .transport
@@ -2592,7 +2493,6 @@ impl StorageClient {
         region: &str,
         segments: &[(Segment, u32, u32)],
     ) -> anyhow::Result<()> {
-        let version = self.inner.transport.version();
         let mut rest = segments;
         while let Some(&(head, first, _)) = rest.first() {
             // The run: the segments that each start where the one before it ends.
@@ -2610,49 +2510,37 @@ impl StorageClient {
                 .iter()
                 .map(|&(segment, _, units)| (segment, units))
                 .collect();
-            let send_grant = |from: u32,
-                              (segment, count): (Segment, u32),
-                              following: Vec<(Segment, u32)>|
-             -> storage::Result<()> {
+            if let Some((&(segment, count), following)) = units.split_first() {
                 match self
                     .inner
                     .transport
                     .request(&Request::Grant {
                         region: region.to_owned(),
                         segment,
-                        first: from,
+                        first,
                         units: count,
-                        following,
-                    })?
-                    .0
-                {
-                    Response::Granted => Ok(()),
-                    other => Err(unexpected_response("grant", &other)),
-                }
-            };
-            if let Some((&first_seg, following)) = units.split_first() {
-                if version < 49 {
-                    let mut from = first;
-                    for &(segment, count) in &units {
-                        send_grant(from, (segment, count), Vec::new()).with_context(|| {
-                            format!(
-                                "granting {} segments of region {region} from segment {}/{}",
-                                run.len(),
-                                head.epoch,
-                                head.ordinal
-                            )
-                        })?;
-                        from = from.saturating_add(count);
-                    }
-                } else {
-                    send_grant(first, first_seg, following.to_vec()).with_context(|| {
+                        following: following.to_vec(),
+                    })
+                    .with_context(|| {
                         format!(
                             "granting {} segments of region {region} from segment {}/{}",
                             run.len(),
                             head.epoch,
                             head.ordinal
                         )
-                    })?;
+                    })?
+                    .0
+                {
+                    Response::Granted => {}
+                    other => {
+                        return Err(anyhow::Error::new(unexpected_response("grant", &other))
+                            .context(format!(
+                                "granting {} segments of region {region} from segment {}/{}",
+                                run.len(),
+                                head.epoch,
+                                head.ordinal
+                            )));
+                    }
                 }
             }
 
@@ -2684,13 +2572,6 @@ impl StorageClient {
         &self,
         region: &str,
     ) -> anyhow::Result<(Segments, Option<u32>, Option<u32>)> {
-        let version = self.inner.transport.version();
-        if version < 54 {
-            bail!(
-                "the server speaks protocol version {version}, which does not serve segments \
-                 (54 required)"
-            );
-        }
         match self
             .inner
             .transport
@@ -2720,13 +2601,6 @@ impl StorageClient {
         region: &str,
         bound_bytes: u64,
     ) -> anyhow::Result<(u64, u64, Vec<storage::Key>)> {
-        let version = self.inner.transport.version();
-        if version < 55 {
-            bail!(
-                "the server speaks protocol version {version}, which does not serve tail state \
-                 (55 required)"
-            );
-        }
         match self
             .inner
             .transport
@@ -2836,7 +2710,6 @@ impl StorageClient {
         (endpoint, layout): (&str, Option<UnitLayout>),
         runs: &[UnitRun],
     ) -> anyhow::Result<()> {
-        let layout = layout.filter(|_| self.inner.transport.version() >= 49);
         match self
             .inner
             .transport
@@ -2924,7 +2797,6 @@ impl StorageClient {
         runs: &[UnitRun],
         layout: Option<UnitLayout>,
     ) -> Result<()> {
-        let layout = layout.filter(|_| self.inner.transport.version() >= 49);
         match self
             .inner
             .transport

@@ -330,7 +330,7 @@ impl Server {
                 caller_dep_epoch,
                 location,
                 (raises_bytes, in_quota),
-                Box::new(super::reclaim::QuotaWaiter {
+                super::reclaim::Waiter::Quota {
                     reserver: reserver.clone(),
                     gpu,
                     location,
@@ -338,7 +338,7 @@ impl Server {
                     limit,
                     outside_limit,
                     tags: items.to_vec(),
-                }),
+                },
             ) {
                 return Ok(held);
             }
@@ -376,7 +376,7 @@ impl Server {
                     caller_dep_epoch,
                     location,
                     (raises_bytes, in_quota),
-                    Box::new(super::reclaim::QuotaWaiter {
+                    super::reclaim::Waiter::Quota {
                         reserver,
                         gpu,
                         location,
@@ -384,7 +384,7 @@ impl Server {
                         limit,
                         outside_limit,
                         tags: items.to_vec(),
-                    }),
+                    },
                 ) {
                     Ok(held)
                 } else {
@@ -759,13 +759,13 @@ impl Server {
                     caller_dep_epoch,
                     location_id,
                     (physical_bytes, true),
-                    Box::new(super::reclaim::AllocateWaiter {
+                    super::reclaim::Waiter::Allocate {
                         location: location_id,
                         gpu,
                         bytes: physical_bytes,
                         segment,
                         settlement_retries: 0,
-                    }),
+                    },
                 ) {
                     return Ok(held);
                 }
@@ -797,13 +797,13 @@ impl Server {
                         caller_dep_epoch,
                         location_id,
                         (physical_bytes, true),
-                        Box::new(super::reclaim::AllocateWaiter {
+                        super::reclaim::Waiter::Allocate {
                             location: location_id,
                             gpu,
                             bytes: physical_bytes,
                             segment,
                             settlement_retries: 0,
-                        }),
+                        },
                     ) {
                         return Ok(held);
                     }
@@ -927,13 +927,13 @@ impl Server {
                     caller_dep_epoch,
                     location_id,
                     (physical_total, true),
-                    Box::new(super::reclaim::AllocateBatchWaiter {
+                    super::reclaim::Waiter::AllocateBatch {
                         location: location_id,
                         gpu,
                         sizes: physical_sizes.clone(),
                         total_bytes: physical_total,
                         settlement_retries: 0,
-                    }),
+                    },
                 ) {
                     return Ok(held);
                 }
@@ -965,13 +965,13 @@ impl Server {
                         caller_dep_epoch,
                         location_id,
                         (physical_total, true),
-                        Box::new(super::reclaim::AllocateBatchWaiter {
+                        super::reclaim::Waiter::AllocateBatch {
                             location: location_id,
                             gpu,
                             sizes: physical_sizes,
                             total_bytes: physical_total,
                             settlement_retries: 0,
-                        }),
+                        },
                     ) {
                         return Ok(held);
                     }
@@ -1293,13 +1293,13 @@ impl Server {
                         caller_dep_epoch,
                         loc,
                         (bytes, true),
-                        Box::new(super::reclaim::AllocateWaiter {
+                        super::reclaim::Waiter::Allocate {
                             location: loc,
                             gpu,
                             bytes,
                             segment,
                             settlement_retries: settlement_retries + 1,
-                        }),
+                        },
                     )
                 {
                     return;
@@ -1415,13 +1415,13 @@ impl Server {
                         caller_dep_epoch,
                         loc,
                         (observed_total, true),
-                        Box::new(super::reclaim::AllocateBatchWaiter {
+                        super::reclaim::Waiter::AllocateBatch {
                             location: loc,
                             gpu,
                             sizes: observed,
                             total_bytes: observed_total,
                             settlement_retries: settlement_retries + 1,
-                        }),
+                        },
                     ) {
                         return;
                     }

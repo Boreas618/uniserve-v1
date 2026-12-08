@@ -162,7 +162,7 @@ impl Server {
     }
 
     /// Inner implementation of [`Self::begin_derive`]. When invoked while resolving a FIFO head
-    /// [`DeriveWaiter`](super::reclaim::DeriveWaiter) entry on `dequeued_from`, that GPU's own head
+    /// [`Waiter::Derive`](super::reclaim::Waiter::Derive) entry on `dequeued_from`, that GPU's own head
     /// entry is not treated
     /// as a blocking queue ahead of itself (while any remaining target GPU with a shortfall or
     /// queue ahead is enqueued cleanly in deterministic `LocationId` order).
@@ -295,14 +295,14 @@ impl Server {
                     caller_dep_epoch,
                     loc,
                     (needed_bytes, true),
-                    Box::new(super::reclaim::DeriveWaiter {
+                    super::reclaim::Waiter::Derive {
                         location: loc,
                         deployment: deployment.to_owned(),
                         tensors: tensors.to_vec(),
                         spans: spans.to_vec(),
                         rounds: rounds.clone(),
                         needed_bytes,
-                    }),
+                    },
                 )
             {
                 return Ok(held);
@@ -360,14 +360,14 @@ impl Server {
                     caller_dep_epoch,
                     location_id,
                     (needed_bytes, true),
-                    Box::new(super::reclaim::DeriveWaiter {
+                    super::reclaim::Waiter::Derive {
                         location: location_id,
                         deployment: deployment.to_owned(),
                         tensors: tensors.to_vec(),
                         spans: spans.to_vec(),
                         rounds: rounds.clone(),
                         needed_bytes,
-                    }),
+                    },
                 )
             {
                 return Ok(held);

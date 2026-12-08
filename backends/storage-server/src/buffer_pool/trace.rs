@@ -26,24 +26,15 @@
 //! the crate's `verification` feature); an exec's successor reads the same records from the
 //! pool's log (`super::log`).
 
-#[cfg(feature = "verification")]
 use std::fs::{File, OpenOptions};
-#[cfg(feature = "verification")]
-use std::io::BufWriter;
-use std::io::{self, Write};
-#[cfg(feature = "verification")]
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "verification")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use storage::protocol::{Key, Segment};
-#[cfg(feature = "verification")]
-use storage::runtime::Completion;
-use storage::runtime::{GroupId, HostAttachment, Open, OwnerId, RequestId};
+use storage::runtime::{Completion, GroupId, HostAttachment, Open, OwnerId, RequestId};
 
-#[cfg(feature = "verification")]
-use super::BufferPool;
-use super::{ClientId, QueueId};
+use super::{BufferPool, ClientId, QueueId};
 
 /// A task: the queue pair and the number of the request that started it.
 pub(super) type Task = (QueueId, RequestId);
@@ -62,7 +53,6 @@ pub(super) const ROLL_BACK: u8 = 11;
 pub(super) const HOLD: u8 = 12;
 pub(super) const RELEASE_HOLDS: u8 = 13;
 /// The kind of the records of the completions beside the inputs.
-#[cfg(feature = "verification")]
 pub(super) const COMPLETION: u8 = 16;
 pub(super) const BORROW: u8 = 18;
 pub(super) const GIVE_BACK: u8 = 19;
@@ -74,12 +64,10 @@ pub(super) const WITHDRAW: u8 = 23;
 /// The kind of the records that state the host's real-time clock beside the pool's monotonic
 /// one: no input, but what places a trace's inputs on one time line with other hosts' traces and
 /// other processes' records (`super::plane`). A replay skips them.
-#[cfg(feature = "verification")]
 pub(super) const CLOCK: u8 = 24;
 /// The kind of the records that mark where the pool's holdings were read for the node's report
 /// to the cluster directory (`crate::directory`): no input either, which a replay skips; the data
 /// plane's model reads it as the node's report of the state its pool is in there.
-#[cfg(feature = "verification")]
 pub(super) const HOLDINGS: u8 = 25;
 pub(super) const LOST: u8 = 26;
 /// The kind of the records of a peer's connection that closed, whose borrows the pool holds
@@ -492,166 +480,152 @@ pub(super) fn frames(bytes: &[u8]) -> Result<Vec<Record<'_>>, String> {
     Ok(found)
 }
 
-#[cfg(feature = "verification")]
-mod recording {
-    use super::*;
-
-    /// The files of the trace of `deployment` in `directory`: its inputs, and
-    /// the completions beside them. A character of the deployment's name that a
-    /// file name may not hold safely is `_` there.
-    pub fn files(directory: &Path, deployment: &str) -> (PathBuf, PathBuf) {
-        let name: String = deployment
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || "-_.".contains(character) {
-                    character
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        (
-            directory.join(format!("{name}.inputs")),
-            directory.join(format!("{name}.completions")),
-        )
-    }
-
-    /// The trace of one deployment's buffer pool, being written: its inputs and,
-    /// beside them, the completions its pool produced. It writes from the buffer
-    /// pool's thread, through buffers of its own, never on a step's path.
-    pub(crate) struct Trace {
-        inputs: BufWriter<File>,
-        completions: BufWriter<File>,
-        /// Where the next record of the inputs begins, in bytes of their file.
-        position: u64,
-        /// The clock as the pool was last told it, and as the trace last
-        /// recorded it.
-        clock: (u64, u64),
-    }
-
-    impl Trace {
-        /// Starts the trace of `pool`, the pool of `deployment`, in `directory`, the node's
-        /// ([`super::node_directory`]): its files are appended to, and it begins with the pool's image.
-        ///
-        /// # Errors
-        ///
-        /// Fails when a file cannot be opened or written.
-        pub(crate) fn start(
-            directory: &Path,
-            deployment: &str,
-            pool: &BufferPool,
-        ) -> io::Result<Self> {
-            std::fs::create_dir_all(directory)?;
-            let (inputs, completions) = files(directory, deployment);
-            let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
-            let inputs = open(&inputs)?;
-            let position = inputs.metadata()?.len();
-            let mut trace = Self {
-                inputs: BufWriter::new(inputs),
-                completions: BufWriter::new(open(&completions)?),
-                position,
-                clock: (pool.now(), pool.now()),
-            };
-            let image = super::super::serde_image::to_vec(pool).map_err(io::Error::other)?;
-            trace.record(&Input::Image(image))?;
-            // A pool told no time yet (a new one) states no clock to pair with the real time.
-            if pool.now() > 0 {
-                trace.stamp(pool.now())?;
+/// The files of the trace of `deployment` in `directory`: its inputs, and
+/// the completions beside them. A character of the deployment's name that a
+/// file name may not hold safely is `_` there.
+pub fn files(directory: &Path, deployment: &str) -> (PathBuf, PathBuf) {
+    let name: String = deployment
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || "-_.".contains(character) {
+                character
+            } else {
+                '_'
             }
-            Ok(trace)
-        }
-
-        /// Appends an input, after the clock when the clock changed since the
-        /// trace last recorded it. Returns where the input's record begins.
-        ///
-        /// # Errors
-        ///
-        /// Fails when the record cannot be written.
-        pub(crate) fn record(&mut self, input: &Input) -> io::Result<u64> {
-            if let Input::Tick(now) = input {
-                self.clock = (*now, *now);
-                self.stamp(*now)?;
-            } else if self.clock.0 != self.clock.1 {
-                self.clock.1 = self.clock.0;
-                self.append(&Input::Tick(self.clock.0))?;
-                self.stamp(self.clock.0)?;
-            }
-            self.append(input)
-        }
-
-        /// Marks that the pool's holdings were read for the cluster directory, after the inputs
-        /// recorded so far: a record of the kind [`HOLDINGS`] with no body.
-        ///
-        /// # Errors
-        ///
-        /// Fails when the record cannot be written.
-        pub(crate) fn reported(&mut self) -> io::Result<()> {
-            self.position += frame(&mut self.inputs, HOLDINGS, &[])?;
-            Ok(())
-        }
-
-        /// States the real-time clock beside `now`, the pool's monotonic clock as the trace records
-        /// it: a record of the kind [`CLOCK`], `now` and the nanoseconds since the Unix epoch, both
-        /// little-endian `u64`s.
-        fn stamp(&mut self, now: u64) -> io::Result<()> {
-            let real = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| {
-                    u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-                });
-            let mut body = now.to_le_bytes().to_vec();
-            body.extend_from_slice(&real.to_le_bytes());
-            self.position += frame(&mut self.inputs, CLOCK, &body)?;
-            Ok(())
-        }
-
-        fn append(&mut self, input: &Input) -> io::Result<u64> {
-            let (kind, body) = input.encode()?;
-            let at = self.position;
-            self.position += frame(&mut self.inputs, kind, &body)?;
-            Ok(at)
-        }
-
-        /// The pool was told the time and no deadline passed: the trace states
-        /// the time before the next input.
-        pub(crate) fn clock(&mut self, now: u64) {
-            self.clock.0 = now;
-        }
-
-        /// Appends the completions the pool produced, in order.
-        ///
-        /// # Errors
-        ///
-        /// Fails when a record cannot be written.
-        pub(crate) fn completed(
-            &mut self,
-            produced: &[(QueueId, RequestId, Completion)],
-        ) -> io::Result<()> {
-            for (queue, request, completion) in produced {
-                let mut body = Vec::new();
-                queued(&mut body, *queue);
-                completion.encode(*request, &mut body);
-                frame(&mut self.completions, COMPLETION, &body)?;
-            }
-            Ok(())
-        }
-
-        /// Writes out what the trace buffers.
-        ///
-        /// # Errors
-        ///
-        /// Fails when a file cannot be written.
-        pub(crate) fn flush(&mut self) -> io::Result<()> {
-            self.inputs.flush()?;
-            self.completions.flush()
-        }
-    }
+        })
+        .collect();
+    (
+        directory.join(format!("{name}.inputs")),
+        directory.join(format!("{name}.completions")),
+    )
 }
 
-#[cfg(feature = "verification")]
-pub(crate) use recording::Trace;
-#[cfg(feature = "verification")]
-pub use recording::files;
+/// The trace of one deployment's buffer pool, being written: its inputs and,
+/// beside them, the completions its pool produced. It writes from the buffer
+/// pool's thread, through buffers of its own, never on a step's path.
+pub(crate) struct Trace {
+    inputs: BufWriter<File>,
+    completions: BufWriter<File>,
+    /// Where the next record of the inputs begins, in bytes of their file.
+    position: u64,
+    /// The clock as the pool was last told it, and as the trace last
+    /// recorded it.
+    clock: (u64, u64),
+}
+
+impl Trace {
+    /// Starts the trace of `pool`, the pool of `deployment`, in `directory`, the node's
+    /// ([`node_directory`]): its files are appended to, and it begins with the pool's image.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a file cannot be opened or written.
+    pub(crate) fn start(directory: &Path, deployment: &str, pool: &BufferPool) -> io::Result<Self> {
+        std::fs::create_dir_all(directory)?;
+        let (inputs, completions) = files(directory, deployment);
+        let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
+        let inputs = open(&inputs)?;
+        let position = inputs.metadata()?.len();
+        let mut trace = Self {
+            inputs: BufWriter::new(inputs),
+            completions: BufWriter::new(open(&completions)?),
+            position,
+            clock: (pool.now(), pool.now()),
+        };
+        let image = super::serde_image::to_vec(pool).map_err(io::Error::other)?;
+        trace.record(&Input::Image(image))?;
+        // A pool told no time yet (a new one) states no clock to pair with the real time.
+        if pool.now() > 0 {
+            trace.stamp(pool.now())?;
+        }
+        Ok(trace)
+    }
+
+    /// Appends an input, after the clock when the clock changed since the
+    /// trace last recorded it. Returns where the input's record begins.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be written.
+    pub(crate) fn record(&mut self, input: &Input) -> io::Result<u64> {
+        if let Input::Tick(now) = input {
+            self.clock = (*now, *now);
+            self.stamp(*now)?;
+        } else if self.clock.0 != self.clock.1 {
+            self.clock.1 = self.clock.0;
+            self.append(&Input::Tick(self.clock.0))?;
+            self.stamp(self.clock.0)?;
+        }
+        self.append(input)
+    }
+
+    /// Marks that the pool's holdings were read for the cluster directory, after the inputs
+    /// recorded so far: a record of the kind [`HOLDINGS`] with no body.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be written.
+    pub(crate) fn reported(&mut self) -> io::Result<()> {
+        self.position += frame(&mut self.inputs, HOLDINGS, &[])?;
+        Ok(())
+    }
+
+    /// States the real-time clock beside `now`, the pool's monotonic clock as the trace records
+    /// it: a record of the kind [`CLOCK`], `now` and the nanoseconds since the Unix epoch, both
+    /// little-endian `u64`s.
+    fn stamp(&mut self, now: u64) -> io::Result<()> {
+        let real = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            });
+        let mut body = now.to_le_bytes().to_vec();
+        body.extend_from_slice(&real.to_le_bytes());
+        self.position += frame(&mut self.inputs, CLOCK, &body)?;
+        Ok(())
+    }
+
+    fn append(&mut self, input: &Input) -> io::Result<u64> {
+        let (kind, body) = input.encode()?;
+        let at = self.position;
+        self.position += frame(&mut self.inputs, kind, &body)?;
+        Ok(at)
+    }
+
+    /// The pool was told the time and no deadline passed: the trace states
+    /// the time before the next input.
+    pub(crate) fn clock(&mut self, now: u64) {
+        self.clock.0 = now;
+    }
+
+    /// Appends the completions the pool produced, in order.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a record cannot be written.
+    pub(crate) fn completed(
+        &mut self,
+        produced: &[(QueueId, RequestId, Completion)],
+    ) -> io::Result<()> {
+        for (queue, request, completion) in produced {
+            let mut body = Vec::new();
+            queued(&mut body, *queue);
+            completion.encode(*request, &mut body);
+            frame(&mut self.completions, COMPLETION, &body)?;
+        }
+        Ok(())
+    }
+
+    /// Writes out what the trace buffers.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a file cannot be written.
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.inputs.flush()?;
+        self.completions.flush()
+    }
+}
 
 #[cfg(test)]
 mod tests {

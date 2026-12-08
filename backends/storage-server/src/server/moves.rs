@@ -94,7 +94,7 @@ impl Server {
     }
 
     /// Inner implementation of [`Self::begin_move`]. When resolving a FIFO head
-    /// [`RestoreWaiter`](super::reclaim::RestoreWaiter) entry on `dequeued_from`, that GPU's own
+    /// [`Waiter::Restore`](super::reclaim::Waiter::Restore) entry on `dequeued_from`, that GPU's own
     /// head entry is not treated as a blocking queue ahead of itself.
     pub(super) fn begin_move_inner(
         &mut self,
@@ -155,12 +155,12 @@ impl Server {
                         caller_dep_epoch,
                         loc,
                         (needed_bytes, true),
-                        Box::new(super::reclaim::RestoreWaiter {
+                        super::reclaim::Waiter::Restore {
                             location: loc,
                             deployment: deployment.to_owned(),
                             epoch,
                             needed_bytes,
-                        }),
+                        },
                     )
                 {
                     return Ok(held);

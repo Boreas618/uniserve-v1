@@ -23,9 +23,7 @@ use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 use super::super::{PoolTask, Session};
 use crate::buffer_pool::log::Log;
 use crate::buffer_pool::outstanding::{Outstanding, ReplyKind};
-use crate::buffer_pool::trace::Input;
-#[cfg(feature = "verification")]
-use crate::buffer_pool::trace::Trace;
+use crate::buffer_pool::trace::{Input, Trace};
 use crate::buffer_pool::{
     BufferPool, ClientId, ImportWork, Input as PoolInput, LentBlocks, NamedPage, Output, QueueId,
     Revoke, SpanEvent, Validity,
@@ -329,24 +327,21 @@ pub(in crate::server) struct Boundary {
 }
 
 /// What sees one pool's inputs at the thread's entry into the pool: the pool's log while an exec
-/// carries the pool to a successor (`crate::buffer_pool::log`), and, in a build with the
-/// `verification` feature, its trace.
+/// carries the pool to a successor (`crate::buffer_pool::log`), and its trace when configured
+/// (`storage_config.buffer_pool_trace`).
 struct Watch {
     /// The inputs since the snapshot an exec's successor restores, from the snapshot to the
     /// boundary ([`Deployment::snapshot`], [`Deployment::close_log`]).
     log: Option<Log>,
     /// A log that could not record an input: the boundary cannot be placed on it.
     log_failed: bool,
-    #[cfg(feature = "verification")]
     trace: Option<Trace>,
 }
 
 impl Watch {
     /// The watch of the pool of `deployment`: no log, and a trace in `trace`, from the pool's
-    /// image on, when the build records traces. A trace that cannot be started is logged and left
-    /// out.
+    /// image on, when configured. A trace that cannot be started is logged and left out.
     fn new(deployment: &str, pool: &BufferPool, trace: Option<&Path>) -> Self {
-        #[cfg(feature = "verification")]
         let trace = trace.and_then(|directory| match Trace::start(directory, deployment, pool) {
             Ok(trace) => Some(trace),
             Err(error) => {
@@ -354,47 +349,26 @@ impl Watch {
                 None
             }
         });
-        #[cfg(not(feature = "verification"))]
-        if let Some(directory) = trace {
-            let _ = pool;
-            tracing::warn!(
-                deployment,
-                path = %directory.display(),
-                "buffer_pool_trace is configured, but this build omits the `verification` feature; trace recording is disabled"
-            );
-        }
         Self {
             log: None,
             log_failed: false,
-            #[cfg(feature = "verification")]
             trace,
         }
     }
 
     /// Whether anything records the pool's inputs.
     fn watching(&self) -> bool {
-        #[cfg(feature = "verification")]
-        if self.trace.is_some() {
-            return true;
-        }
-        self.log.is_some()
+        self.log.is_some() || self.trace.is_some()
     }
 
     /// The pool's holdings were read for the cluster directory: the trace marks where, among
     /// its inputs, the node's report states the pool.
-    #[cfg_attr(
-        not(feature = "verification"),
-        expect(clippy::unused_self, reason = "only a trace marks reports")
-    )]
     fn reported(&mut self, deployment: &str) {
-        #[cfg(feature = "verification")]
         if let Some(trace) = &mut self.trace
             && let Err(error) = trace.reported()
         {
             self.stop(deployment, &error);
         }
-        #[cfg(not(feature = "verification"))]
-        let _ = deployment;
     }
 
     /// The pool acted on an input: the log and the trace record it. `input` is made only while
@@ -411,7 +385,6 @@ impl Watch {
             self.log = None;
             self.log_failed = true;
         }
-        #[cfg(feature = "verification")]
         if let Some(trace) = &mut self.trace
             && let Err(error) = trace.record(&input)
         {
@@ -429,33 +402,20 @@ impl Watch {
         if let Some(log) = &mut self.log {
             log.clock(now);
         }
-        #[cfg(feature = "verification")]
         if let Some(trace) = &mut self.trace {
             trace.clock(now);
         }
     }
 
     /// The trace keeps the completions the pool produced.
-    #[cfg_attr(
-        not(feature = "verification"),
-        expect(clippy::unused_self, reason = "only a trace keeps completions")
-    )]
     fn completed(&mut self, deployment: &str, produced: &[(QueueId, RequestId, Completion)]) {
-        #[cfg(feature = "verification")]
         if let Some(Err(error)) = self.trace.as_mut().map(|trace| trace.completed(produced)) {
             self.stop(deployment, &error);
         }
-        #[cfg(not(feature = "verification"))]
-        let _ = (deployment, produced);
     }
 
     /// The trace keeps a task the pool passed to whoever runs it.
-    #[cfg_attr(
-        not(feature = "verification"),
-        expect(clippy::unused_self, reason = "only a trace keeps started tasks")
-    )]
     fn started(&mut self, deployment: &str, task: (QueueId, RequestId)) {
-        #[cfg(feature = "verification")]
         if let Some(Err(error)) = self
             .trace
             .as_mut()
@@ -463,26 +423,16 @@ impl Watch {
         {
             self.stop(deployment, &error);
         }
-        #[cfg(not(feature = "verification"))]
-        let _ = (deployment, task);
     }
 
     /// The trace writes out what it buffers.
-    #[cfg_attr(
-        not(feature = "verification"),
-        expect(clippy::unused_self, reason = "only a trace buffers")
-    )]
     fn flush(&mut self, deployment: &str) {
-        #[cfg(feature = "verification")]
         if let Some(Err(error)) = self.trace.as_mut().map(Trace::flush) {
             self.stop(deployment, &error);
         }
-        #[cfg(not(feature = "verification"))]
-        let _ = deployment;
     }
 
     /// The trace failed: it records no more, and the pool goes on.
-    #[cfg(feature = "verification")]
     fn stop(&mut self, deployment: &str, error: &io::Error) {
         tracing::error!(deployment, %error, "the buffer pool's trace failed; it records no more");
         self.trace = None;
