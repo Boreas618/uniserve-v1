@@ -64,6 +64,47 @@ impl Default for CuDevResource {
     }
 }
 
+/// `CU_MULTICAST_GRANULARITY_MINIMUM`.
+pub(crate) const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
+
+/// CUDA 13 `CUmulticastObjectProp` layout (32 bytes on LP64).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CuMulticastObjectProp {
+    pub(crate) num_devices: u32,
+    pub(crate) _pad: u32,
+    pub(crate) size: usize,
+    pub(crate) handle_types: u64,
+    pub(crate) flags: u64,
+}
+
+/// Optional NVSwitch multicast driver entry points (CUDA 12.1+ / 13.0). Resolved dynamically
+/// alongside [`Driver`] from the single loaded `libcuda.so.1` handle.
+struct MulticastApi {
+    get_granularity:
+        unsafe extern "C" fn(*mut usize, *const CuMulticastObjectProp, u32) -> CuResult,
+    create: unsafe extern "C" fn(*mut u64, *const CuMulticastObjectProp) -> CuResult,
+    add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
+    bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
+    unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
+}
+
+impl MulticastApi {
+    fn resolve(library: &Library) -> Option<Self> {
+        // SAFETY: every signature matches CUDA 13 `<cuda.h>` multicast APIs; function pointers
+        // remain valid for the lifetime of `Driver::_library`.
+        unsafe {
+            Some(Self {
+                get_granularity: optional_symbol(library, "cuMulticastGetGranularity")?,
+                create: optional_symbol(library, "cuMulticastCreate")?,
+                add_device: optional_symbol(library, "cuMulticastAddDevice")?,
+                bind_mem: optional_symbol(library, "cuMulticastBindMem")?,
+                unbind: optional_symbol(library, "cuMulticastUnbind")?,
+            })
+        }
+    }
+}
+
 /// Optional CUDA Green Context driver entry points (CUDA 12.4+ / 13.0). Resolved dynamically via
 /// `libcuda.so.1` so older drivers and non-CUDA environments degrade gracefully to `None`.
 struct GreenCtxApi {
@@ -168,6 +209,8 @@ macro_rules! driver_table {
             $($tfield: unsafe extern "C" fn($($targ_ty),*) -> CuResult,)*
             /// Optional CUDA Green Context symbols (present on CUDA 12.4+ / 13.0 drivers).
             green_ctx: Option<GreenCtxApi>,
+            /// Optional NVSwitch multicast symbols (present on CUDA 12.1+ / 13.0 drivers).
+            multicast: Option<MulticastApi>,
             // Declared last: the library outlives every copied function pointer.
             _library: Library,
         }
@@ -178,10 +221,12 @@ macro_rules! driver_table {
                 // prototype of the named, versioned entry point.
                 unsafe {
                     let green_ctx = GreenCtxApi::resolve(&library);
+                    let multicast = MulticastApi::resolve(&library);
                     Ok(Self {
                         $($pfield: symbol(&library, $psymbol)?,)*
                         $($tfield: symbol(&library, $tsymbol)?,)*
                         green_ctx,
+                        multicast,
                         _library: library,
                     })
                 }
@@ -597,6 +642,94 @@ impl Driver {
         self.green_ctx.is_some()
     }
 
+    /// Reports whether the loaded driver exports the optional NVSwitch multicast symbols.
+    pub(crate) fn supports_multicast(&self) -> bool {
+        self.multicast.is_some()
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_get_granularity(
+        &self,
+        granularity: *mut usize,
+        prop: *const CuMulticastObjectProp,
+        option: u32,
+    ) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastGetGranularity", || {
+            // SAFETY: caller upholds `cuMulticastGetGranularity` contract.
+            unsafe { (api.get_granularity)(granularity, prop, option) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_create(
+        &self,
+        handle: *mut u64,
+        prop: *const CuMulticastObjectProp,
+    ) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastCreate", || {
+            // SAFETY: caller upholds `cuMulticastCreate` contract.
+            unsafe { (api.create)(handle, prop) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_add_device(&self, handle: u64, dev: i32) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastAddDevice", || {
+            // SAFETY: caller upholds `cuMulticastAddDevice` contract.
+            unsafe { (api.add_device)(handle, dev) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_bind_mem(
+        &self,
+        mc_handle: u64,
+        mc_offset: usize,
+        mem_handle: u64,
+        mem_offset: usize,
+        size: usize,
+        flags: u64,
+    ) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastBindMem", || {
+            // SAFETY: caller upholds `cuMulticastBindMem` contract.
+            unsafe { (api.bind_mem)(mc_handle, mc_offset, mem_handle, mem_offset, size, flags) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_unbind(
+        &self,
+        mc_handle: u64,
+        dev: i32,
+        mc_offset: usize,
+        size: usize,
+    ) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastUnbind", || {
+            // SAFETY: caller upholds `cuMulticastUnbind` contract.
+            unsafe { (api.unbind)(mc_handle, dev, mc_offset, size) }
+        })
+    }
+
     /// Splits an SM partition of `dev_handle` chosen by `select_sms(total, min_part, align)` and
     /// creates a CUDA Green Context for it, returning `(CUgreenCtx, provisioned_sm_count)`.
     #[track_caller]
@@ -806,6 +939,18 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(DRIVER_PACKAGE), "{text}");
+    }
+
+    #[test]
+    fn multicast_prop_matches_cuda13_abi() {
+        assert_eq!(std::mem::size_of::<CuMulticastObjectProp>(), 32);
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, num_devices), 0);
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, size), 8);
+        assert_eq!(
+            std::mem::offset_of!(CuMulticastObjectProp, handle_types),
+            16
+        );
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, flags), 24);
     }
 
     #[test]
