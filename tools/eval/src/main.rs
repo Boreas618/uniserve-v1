@@ -458,7 +458,7 @@ const MEASURE_LOCK: &str = "HLSE_MEASURE_LOCK";
 ///
 /// When the variable is unset, or another process holds the lock.
 fn measure_lock() -> Result<std::fs::File> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::fd::{AsFd as _, AsRawFd as _};
     use std::os::unix::fs::MetadataExt as _;
 
     let path = std::env::var_os(MEASURE_LOCK).with_context(|| {
@@ -485,19 +485,15 @@ fn measure_lock() -> Result<std::fs::File> {
                 .is_ok_and(|meta| meta.dev() == lock.dev() && meta.ino() == lock.ino())
         });
     let held = match inherited {
-        // SAFETY: dup(2) of a descriptor that is open in this process; the copy
-        // shares its open file, and so the lock that open file holds.
-        Some(fd) => unsafe {
-            let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
-            anyhow::ensure!(copy >= 0, "{}", std::io::Error::last_os_error());
-            std::fs::File::from_raw_fd(copy)
-        },
+        // Duplicate the inherited descriptor with FD_CLOEXEC; the copy shares
+        // its open file description, and therefore the flock that launcher holds.
+        Some(fd) => std::fs::File::from(service::dup_fd_cloexec(fd)?),
         None => file,
     };
-    // SAFETY: flock(2) on a descriptor this function owns.
-    let status = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let locked = service::try_lock_exclusive(held.as_fd())
+        .with_context(|| format!("locking the measurement lock {}", path.display()))?;
     anyhow::ensure!(
-        status == 0,
+        locked,
         "another process holds the measurement lock {}",
         path.display()
     );
