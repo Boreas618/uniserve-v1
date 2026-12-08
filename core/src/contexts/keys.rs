@@ -358,9 +358,9 @@ fn chain_next(prev: &Key, s: &[Token], x: &[Placeholder], k: usize, b: usize) ->
     ensures
         res.0@ == spec_sha256(spec_page_key_input(prev.0@, 0, 0, spec_block_words(s@, x@, k as nat, b as nat))),
 {
-    let len = s.len();
+    let _len = s.len();
     proof {
-        assert(s@.len() == len);
+        assert(s@.len() == _len);
         assert((k - 1) * b <= k * b) by (nonlinear_arith)
             requires k >= 1, b >= 1;
     }
@@ -472,14 +472,14 @@ pub(crate) fn block_digest(
     ensures
         res.0@ == spec_block_digest(ver as nat, c as nat, by_content, after as nat, salt, s@, x@, k as int, b as nat),
 {
-    let len = s.len();
+    let _len = s.len();
     proof {
         assert(((k + 1) as int) <= (s@.len() as int) / (b as int)) by (nonlinear_arith)
             requires (k + 1) * b + after <= s@.len(), b >= 1;
         assert((k as int) * (b as int) <= ((k + 1) as int) * (b as int)) by (nonlinear_arith)
             requires b >= 1, k >= 0;
         assert(((k + 1) as int) * (b as int) + (after as int) <= s@.len());
-        assert(s@.len() == len);
+        assert(s@.len() == _len);
     }
     if by_content {
         let one = chain_next(&chain[0], s, x, k + 1, b);
@@ -536,23 +536,23 @@ pub(crate) fn snap_digest(
     ver: usize,
     c: usize,
     Ghost(salt): Ghost<Seq<u8>>,
-    s: &[Token],
-    x: &[Placeholder],
+    Ghost(s): Ghost<Seq<Token>>,
+    Ghost(x): Ghost<Seq<Placeholder>>,
     chain: &Vec<Key>,
     d: usize,
     b: usize,
 ) -> (res: Key)
     requires
         b >= 1,
-        d <= s@.len(),
-        chain@.len() == (s@.len() as int) / (b as int) + 1,
-        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, s@, x@, j as nat, b as nat),
+        d <= s.len(),
+        chain@.len() == (s.len() as int) / (b as int) + 1,
+        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, s, x, j as nat, b as nat),
     ensures
-        res.0@ == spec_snap_digest(ver as nat, c as nat, salt, s@, x@, d as int, b as nat),
+        res.0@ == spec_snap_digest(ver as nat, c as nat, salt, s, x, d as int, b as nat),
 {
     proof {
-        assert((d as int) / (b as int) <= (s@.len() as int) / (b as int)) by (nonlinear_arith)
-            requires d <= s@.len(), b >= 1;
+        assert((d as int) / (b as int) <= (s.len() as int) / (b as int)) by (nonlinear_arith)
+            requires d <= s.len(), b >= 1;
     }
     let none: Vec<Token> = Vec::new();
     final_digest(ver, c, KeyForm::Snapshot, &chain[d / b], none.as_slice())
@@ -603,7 +603,7 @@ impl Chained {
             return None;
         }
         let chain = chain_of(salt.as_slice(), prompt.as_slice(), inputs.as_slice(), block_size);
-        let digests = Box::new(Digests::new(&salt, &prompt, &inputs, block_size, &chain, ver, decls));
+        let digests = Box::new(Digests::new(Ghost(salt@), &prompt, &inputs, block_size, &chain, ver, decls));
         Some(Chained { salt, prompt, inputs, block_size, chain, digests })
     }
 
@@ -626,7 +626,7 @@ impl Chained {
         proof {
             use_type_invariant(&self);
         }
-        if self.block_size != b || !same_bytes(self.salt.as_slice(), salt) || !same_tokens(self.prompt.as_slice(), prompt)
+        if self.block_size != b || !same_slice(self.salt.as_slice(), salt) || !same_slice(self.prompt.as_slice(), prompt)
             || !same_inputs(self.inputs.as_slice(), inputs)
         {
             return None;
@@ -726,7 +726,7 @@ impl Digests {
     /// The digests of every block of each context of `decls` that appends over the record
     /// `prompt` with placeholders `inputs` under `salt`, whose chain values are `chain`.
     fn new(
-        salt: &Vec<u8>,
+        Ghost(salt): Ghost<Seq<u8>>,
         prompt: &Vec<Token>,
         inputs: &Vec<Placeholder>,
         b: usize,
@@ -738,9 +738,9 @@ impl Digests {
             b >= 1,
             chain@.len() == (prompt@.len() as int) / (b as int) + 1,
             forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@
-                == spec_chain(salt@, prompt@, inputs@, j as nat, b as nat),
+                == spec_chain(salt, prompt@, inputs@, j as nat, b as nat),
         ensures
-            res.spec_for(salt@, prompt@, inputs@, b as nat),
+            res.spec_for(salt, prompt@, inputs@, b as nat),
     {
         let len = prompt.len();
         let mut by_content: Vec<bool> = Vec::with_capacity(decls.len());
@@ -753,14 +753,14 @@ impl Digests {
                 len == prompt@.len(),
                 chain@.len() == (prompt@.len() as int) / (b as int) + 1,
                 forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@
-                    == spec_chain(salt@, prompt@, inputs@, j as nat, b as nat),
+                    == spec_chain(salt, prompt@, inputs@, j as nat, b as nat),
                 c <= decls@.len(),
                 blocks@.len() == c,
                 by_content@.len() == c,
                 after@.len() == c,
                 forall|cc: int, k: int| 0 <= cc < c && 0 <= k < blocks@[cc]@.len()
                     ==> (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(ver as nat, cc as nat,
-                        by_content@[cc], after@[cc] as nat, salt@, prompt@, inputs@, k, b as nat),
+                        by_content@[cc], after@[cc] as nat, salt, prompt@, inputs@, k, b as nat),
             decreases decls@.len() - c,
         {
             let decl = &decls[c];
@@ -777,11 +777,11 @@ impl Digests {
                         count as int == (len - decl.after) as int / (b as int),
                         chain@.len() == (prompt@.len() as int) / (b as int) + 1,
                         forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@
-                            == spec_chain(salt@, prompt@, inputs@, j as nat, b as nat),
+                            == spec_chain(salt, prompt@, inputs@, j as nat, b as nat),
                         k <= count,
                         digests@.len() == k,
                         forall|i: int| 0 <= i < k ==> (#[trigger] digests@[i]).0@ == spec_block_digest(ver as nat, c as nat,
-                            decl.by_content, decl.after as nat, salt@, prompt@, inputs@, i, b as nat),
+                            decl.by_content, decl.after as nat, salt, prompt@, inputs@, i, b as nat),
                     decreases count - k,
                 {
                     proof {
@@ -792,7 +792,7 @@ impl Digests {
                                 b >= 1,
                                 decl.after <= len;
                     }
-                    let x = block_digest(ver, c, decl.by_content, decl.after, Ghost(salt@), prompt.as_slice(),
+                    let x = block_digest(ver, c, decl.by_content, decl.after, Ghost(salt), prompt.as_slice(),
                         inputs.as_slice(), chain, k, b);
                     digests.push(x);
                     k = k + 1;
@@ -804,7 +804,7 @@ impl Digests {
             proof {
                 assert forall|cc: int, k: int| 0 <= cc < c + 1 && 0 <= k < blocks@[cc]@.len()
                     implies (#[trigger] blocks@[cc]@[k]).0@ == spec_block_digest(ver as nat, cc as nat,
-                        by_content@[cc], after@[cc] as nat, salt@, prompt@, inputs@, k, b as nat)
+                        by_content@[cc], after@[cc] as nat, salt, prompt@, inputs@, k, b as nat)
                 by {
                     if cc == c {
                         assert(blocks@[cc]@ == digests@);
@@ -814,7 +814,7 @@ impl Digests {
             c = c + 1;
         }
         Digests {
-            salt: Ghost(salt@),
+            salt: Ghost(salt),
             record: Ghost(prompt@),
             inputs: Ghost(inputs@),
             block_size: Ghost(b as nat),
@@ -982,8 +982,8 @@ impl Clone for Digests {
     }
 }
 
-/// Whether `a` and `b` hold the same bytes.
-fn same_bytes(a: &[u8], b: &[u8]) -> (res: bool)
+/// Whether `a` and `b` hold the same elements.
+fn same_slice<T: TableKey>(a: &[T], b: &[T]) -> (res: bool)
     ensures
         res ==> a@ == b@,
 {
@@ -998,34 +998,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> (res: bool)
             forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
         decreases a@.len() - i,
     {
-        if a[i] != b[i] {
-            return false;
-        }
-        i = i + 1;
-    }
-    proof {
-        assert(a@ =~= b@);
-    }
-    true
-}
-
-/// Whether `a` and `b` hold the same tokens.
-fn same_tokens(a: &[Token], b: &[Token]) -> (res: bool)
-    ensures
-        res ==> a@ == b@,
-{
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    while i < a.len()
-        invariant
-            a@.len() == b@.len(),
-            i <= a@.len(),
-            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
-        decreases a@.len() - i,
-    {
-        if a[i] != b[i] {
+        if !a[i].key_eq(&b[i]) {
             return false;
         }
         i = i + 1;

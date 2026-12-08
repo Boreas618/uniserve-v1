@@ -1,4 +1,4 @@
-//! Spec-level safety: the invariant implies C1–C12, and the lemmas the actions share to carry
+//! Spec-level safety: the invariant implies C1–C16, and the lemmas the actions share to carry
 //! it across a transition.
 
 use vstd::prelude::*;
@@ -17,6 +17,42 @@ verus! {
 // ---------------------------------------------------------------------------
 // Positions and digests
 // ---------------------------------------------------------------------------
+
+/// `x / b` counts the whole blocks of `b` positions in `x`.
+pub(crate) proof fn lemma_div_floor(x: int, b: int)
+    requires
+        x >= 0,
+        b >= 1,
+    ensures
+        x / b >= 0,
+        (x / b) * b <= x,
+        x < (x / b) * b + b,
+        x < (x / b + 1) * b,
+{
+    let q = x / b;
+    assert(x == q * b + x % b && 0 <= x % b < b && 0 <= q) by (nonlinear_arith)
+        requires
+            b >= 1,
+            x >= 0,
+            q == x / b,
+    ;
+    assert((q + 1) * b == q * b + b) by (nonlinear_arith);
+}
+
+/// Block `k2` starts no earlier than block `k`.
+pub(crate) proof fn lemma_mul_le(k: int, k2: int, b: int)
+    requires
+        0 <= k <= k2,
+        b >= 0,
+    ensures
+        k * b <= k2 * b,
+{
+    assert(k * b <= k2 * b) by (nonlinear_arith)
+        requires
+            0 <= k <= k2,
+            b >= 0,
+    ;
+}
 
 /// A position below `ni` blocks of `b` lies in one of them, at one of its `b` slots.
 pub(crate) proof fn lemma_block_in_range(i: int, b: int, ni: int)
@@ -78,7 +114,7 @@ pub(crate) proof fn lemma_block_digest_extend(
         k >= 0,
         (k + 1) * (b as int) + (after as int) <= s1.len(),
         s1.len() <= s2.len(),
-        s2.subrange(0, s1.len() as int) == s1,
+        s2.subrange(0, s1.len() as int) =~= s1,
     ensures
         spec_block_digest(ver, c, by_content, after, salt, s1, x, k, b)
             == spec_block_digest(ver, c, by_content, after, salt, s2, x, k, b),

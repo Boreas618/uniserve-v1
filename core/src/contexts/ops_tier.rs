@@ -1,4 +1,4 @@
-//! Shared block lifecycle and host tier: `Learned`, `Reclaim`, `Store`, `Load`, `Demote` and `TierLearned` (`Contexts.tla` `Store`, `Load`,
+//! Shared block lifecycle and host tier: `Reclaim`, `Store`, `Load`, `Demote`, `TierLearned` and `TierEvict` (`Contexts.tla` `Store`, `Load`,
 //! `Demote`, `TierLearned`), and the query of the tier blocks a waiting request would map once
 //! they are loaded.
 //!
@@ -1362,7 +1362,7 @@ impl Contexts {
                 if d > len {
                     return None;
                 }
-                Some(snap_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, d, b))
+                Some(snap_digest(self.ver, c, Ghost(req.salt@), Ghost(req.rec@), Ghost(req.inputs@), &req.chain, d, b))
             },
         }
     }

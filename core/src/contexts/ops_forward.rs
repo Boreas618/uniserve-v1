@@ -10,10 +10,12 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
+use super::ops_basic::vacant_request;
 #[cfg(verus_keep_ghost)]
 use super::safety::{
     lemma_digests_frame, lemma_free_hint_frame, lemma_held_inv_frame, lemma_id_index_frame,
-    lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_same_shared, spec_snaps_kept,
+    lemma_shared_same_views, lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_same_shared,
+    spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -304,25 +306,6 @@ proof fn lemma_pos_content_extend(
     }
 }
 
-/// `Forward` leaves the shared blocks as they were: every group knows the same blocks.
-proof fn lemma_forward_shared(pre: Contexts, post: Contexts)
-    requires
-        post.shared@.len() == pre.shared@.len(),
-        spec_shared_same(pre, post),
-    ensures
-        forall|g: int, d: crate::key::Key| #[trigger] post.has(g, d) == pre.has(g, d),
-        forall|g: int, d: crate::key::Key| #[trigger] post.has(g, d) ==> post.entry(g, d) == pre.entry(g, d),
-{
-    assert forall|g: int, d: crate::key::Key| #[trigger] post.has(g, d) == pre.has(g, d) by {
-        if 0 <= g < pre.shared@.len() {
-            assert(spec_group_same(pre, post, g));
-        }
-    };
-    assert forall|g: int, d: crate::key::Key| #[trigger] post.has(g, d) implies post.entry(g, d) == pre.entry(g, d) by {
-        assert(spec_group_same(pre, post, g));
-    };
-}
-
 /// The request `Forward` changes keeps everything but the step it records and its private
 /// contents: its steps are its old ones with step `i` run, so the device's progress is now step
 /// `i`'s, and its reservation (`Upper(r)`) is unchanged.
@@ -427,7 +410,7 @@ proof fn lemma_forward_config(pre: Contexts, post: Contexts, r: usize, tokens: S
     let q = post.reqs@[r as int];
     let nc = pre.decls@.len() as int;
     let ni = pre.num_indices as int;
-    lemma_forward_shared(pre, post);
+    lemma_shared_same_views(pre, post);
 
     assert(spec_req_shape(q, nc, ni, pre.block_size as nat));
     assert forall|rr: int| 0 <= rr < post.reqs@.len() implies {
@@ -474,7 +457,7 @@ proof fn lemma_forward_req(pre: Contexts, post: Contexts, r: usize, tokens: Seq<
         post.req_inv(),
 {
     reveal(spec_forward);
-    lemma_forward_shared(pre, post);
+    lemma_shared_same_views(pre, post);
     lemma_forward_step_facts(pre, r as int);
     lemma_forward_progress(pre, post, r, tokens);
     let p = pre.reqs@[r as int];
@@ -928,29 +911,6 @@ proof fn lemma_forward_stutter(pre: Contexts, mid: Contexts, post: Contexts, r: 
 // The operation
 // ---------------------------------------------------------------------------
 
-/// An empty request that holds a slot of `Contexts::reqs` while its request is changed in place
-/// (allocates nothing).
-fn placeholder_request() -> Request {
-    Request {
-        state: RequestState::Free,
-        rec: Vec::new(),
-        inputs: Vec::new(),
-        salt: Ghost(Seq::empty()),
-        skip_reading_prefix_cache: false,
-        no_write: false,
-        n: 0,
-        group: 0,
-        chain: Vec::new(),
-        digests: None,
-        tab: Vec::new(),
-        snap_slot: Vec::new(),
-        live: Vec::new(),
-        steps: Vec::new(),
-        pval: Ghost(Seq::empty()),
-        lval: Ghost(Seq::empty()),
-    }
-}
-
 impl Contexts {
     /// `Input::Forward`: the device ran `request`'s oldest step that had not run, from the
     /// device's progress (`spec_dev_n`, `spec_dev_rec`) through the step's bound, and reports
@@ -1040,7 +1000,7 @@ impl Contexts {
         // Record the step as run, in place: take the request out of its slot, replace step `i`
         // (moving the reported delta in), set the ghost contents the device wrote, and put the
         // request back.
-        let mut req = placeholder_request();
+        let mut req = vacant_request();
         self.reqs.set_and_swap(request, &mut req);
         proof {
             assert(req == p);

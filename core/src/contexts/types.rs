@@ -576,7 +576,7 @@ pub fn cell_eq(a: &Cell, b: &Cell) -> (res: bool)
 } // verus!
 
 // ---------------------------------------------------------------------------
-// Plain-Rust trait impls, constructors and runtime `check()`
+// Plain-Rust trait impls and constructors
 // (outside `verus!`, zero `external_body`, zero `serde`, zero exec `.unwrap()`)
 // ---------------------------------------------------------------------------
 

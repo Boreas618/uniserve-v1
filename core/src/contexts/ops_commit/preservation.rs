@@ -510,7 +510,7 @@ pub(super) proof fn lemma_commit_filled(pre: Contexts, post: Contexts, r: int, s
         assert(pre.decl_ok(decl));
         assert((k + 1) * b + decl.after as int <= p.rec@.len());
         assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
-        lemma_block_digest_prefix(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
+        lemma_block_digest_extend(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
         assert(spec_own_digest(pre, p, c, k) == spec_own_digest(post, q, c, k));
         assert(pre.pubs@.contains(spec_own_digest(pre, p, c, k)));
         assert(post.pubs@.contains(spec_own_digest(post, q, c, k)));
@@ -894,9 +894,9 @@ proof fn lemma_commit_content_shared(pre: Contexts, post: Contexts, r: int, snap
                 assert(pre.decl_ok(decl));
                 assert((k + 1) * b <= p.n as int);
                 assert(k >= 0);
-                lemma_block_digest_prefix(
-                    pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
                 assert(r2.subrange(0, p.rec@.len() as int) =~= p.rec@);
+                lemma_block_digest_extend(
+                    pre.ver as nat, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, r2, p.inputs@, k, b as nat);
             }
         }
     };

@@ -212,28 +212,6 @@ spec fn admit_cell(s: Contexts, salt: Seq<u8>, rec: Seq<Token>, inputs: Seq<Plac
 // Arithmetic of block-aligned depths
 // ---------------------------------------------------------------------------
 
-/// Position `x` lies in block `x / b`.
-proof fn lemma_floor(x: int, b: int)
-    requires
-        0 <= x,
-        1 <= b,
-    ensures
-        0 <= x / b,
-        (x / b) * b <= x,
-        x < (x / b + 1) * b,
-{
-    lemma_fundamental_div_mod(x, b);
-    lemma_mod_pos_bound(x, b);
-    lemma_div_pos_is_pos(x, b);
-    let q = x / b;
-    let m = x % b;
-    assert(q * b <= x && x < (q + 1) * b) by (nonlinear_arith)
-        requires
-            x == b * q + m,
-            0 <= m < b,
-    ;
-}
-
 /// Scaling by a positive block size preserves order.
 proof fn lemma_scale(x: int, y: int, b: int)
     requires
@@ -298,7 +276,7 @@ proof fn lemma_window(k: int, b: int, t: int)
     ensures
         ((k + 1) * b > t) == (k >= t / b),
 {
-    lemma_floor(t, b);
+    lemma_div_floor(t, b);
     lemma_scale(k + 1, t / b + 1, b);
     lemma_scale(k + 1, t / b, b);
 }
@@ -314,7 +292,7 @@ proof fn lemma_below(i: int, d: int, b: int)
         (i / b + 1) * b <= d,
         i < (i / b + 1) * b,
 {
-    lemma_floor(i, b);
+    lemma_div_floor(i, b);
     lemma_aligned(d, b);
     lemma_scale(i / b, d / b, b);
     lemma_scale(i / b + 1, d / b, b);
@@ -616,7 +594,7 @@ proof fn lemma_admit_snap_inv(pre: Contexts, post: Contexts, r: usize)
     let ni = pre.num_indices as int;
     let e = q.n as int;
     let d = (e / b) * b;
-    lemma_floor(e, b);
+    lemma_div_floor(e, b);
     assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != ri implies
         #[trigger] post.reqs@[rr] == pre.reqs@[rr]
     by {};
@@ -711,7 +689,7 @@ proof fn lemma_admit_depths(pre: Contexts, post: Contexts, r: usize)
     reveal(spec_admit);
     let b = pre.block_size as int;
     let e = post.reqs@[r as int].n as int;
-    lemma_floor(e, b);
+    lemma_div_floor(e, b);
     lemma_depth(e / b, b);
     assert((e / b + 1) * b == (e / b) * b + b) by (nonlinear_arith);
 }
@@ -1397,6 +1375,7 @@ impl Contexts {
     /// there, which a step ending there produces for them; and the digests of the
     /// blocks of each appended context its scan computed or `given` held (`block_memos`), which
     /// mapping the blocks below it reuses rather than hashing each block again.
+    #[verifier::spinoff_prover]
     fn start_depth(&self, r: usize, given: Vec<Vec<Key>>) -> (res: (usize, usize, Vec<Vec<Key>>))
         requires
             self.wf(),
@@ -1633,7 +1612,7 @@ impl Contexts {
             decreases j as int + if reached { 0int } else { 1int },
         {
             proof {
-                lemma_floor(len as int - 1, b as int);
+                lemma_div_floor(len as int - 1, b as int);
                 lemma_scale(j as int, (len as int - 1) / (b as int), b as int);
                 lemma_depth(j as int, b as int);
                 lemma_scale(1, j as int, b as int);
@@ -1654,7 +1633,7 @@ impl Contexts {
 
         proof {
             let bi = b as int;
-            lemma_floor(len as int - 1, bi);
+            lemma_div_floor(len as int - 1, bi);
             lemma_scale(j as int, (len as int - 1) / bi, bi);
             lemma_depth(j as int, bi);
             if !reached {
@@ -1696,7 +1675,7 @@ impl Contexts {
         }
         proof {
             let bi = b as int;
-            lemma_floor(len as int - 1, bi);
+            lemma_div_floor(len as int - 1, bi);
             lemma_scale(k as int, (len as int - 1) / bi, bi);
             lemma_scale(j as int, k as int, bi);
             lemma_depth(k as int, bi);
@@ -1772,13 +1751,13 @@ impl Contexts {
         hide(crate::collections::seqs_to_map);
         let ghost s = *self;
         let ghost g = self.reqs@[r as int].group as int;
-        let len = self.reqs[r].rec.len();
+        let _len = self.reqs[r].rec.len();
         let b = self.block_size;
         let w = self.decls[c].window;
         proof {
             lemma_reaches_zero(s, r as int, g, c as int);
-            lemma_div_pos_is_pos(len - 1, b as int);
-            lemma_floor(len - 1, b as int);
+            lemma_div_pos_is_pos(_len - 1, b as int);
+            lemma_div_floor(_len - 1, b as int);
             lemma_scan_start(s, r as int, g, c as int);
         }
 
@@ -1796,12 +1775,12 @@ impl Contexts {
                 self.decls@[c as int].after <= 1,
                 w == self.decls@[c as int].window,
                 spec_chain_ok(self.reqs@[r as int], b as nat),
-                len == self.reqs@[r as int].rec@.len(),
-                len >= 1,
+                _len == self.reqs@[r as int].rec@.len(),
+                _len >= 1,
                 b == self.block_size,
                 b >= 1,
-                depths as int == (len - 1) / (b as int) + 1,
-                ((len - 1) / (b as int)) * (b as int) <= len - 1,
+                depths as int == (_len - 1) / (b as int) + 1,
+                ((_len - 1) / (b as int)) * (b as int) <= _len - 1,
                 0 <= k < depths,
                 ok@.len() == depths,
                 missing_ok(s, r as int, g, c as int, k as int, missing),
@@ -1820,7 +1799,7 @@ impl Contexts {
             decreases depths - k,
         {
             proof {
-                lemma_scale(k as int + 1, (len - 1) / (b as int), b as int);
+                lemma_scale(k as int + 1, (_len - 1) / (b as int), b as int);
             }
             missing = self.scan_block(r, c, k, missing, memo);
 
@@ -1845,6 +1824,7 @@ impl Contexts {
                     let ghost m_idx = missing.unwrap() as int;
                     clear_ok_from(ok, k + 2);
                     proof {
+                        reveal(missing_ok);
                         lemma_unbounded_none_past(s, r as int, g, c as int, m_idx, k as int + 2, depths as int);
                         assert(0 * (b as int) == 0);
                         assert forall|j: int| 0 <= j < depths implies
@@ -1950,7 +1930,7 @@ impl Contexts {
         let ghost g = self.reqs@[r as int].group as int;
         let req = &self.reqs[r];
         let group = req.group;
-        let rec = req.rec.as_slice();
+        let ghost rec = req.rec@;
         let b = self.block_size;
         let ver = self.ver;
         let nc = self.decls.len();
@@ -1965,20 +1945,20 @@ impl Contexts {
                 group == req.group,
                 0 <= g < self.shared@.len(),
                 self.shared@[g].wf(),
-                rec@ == req.rec@,
+                rec == req.rec@,
                 spec_chain_ok(*req, b as nat),
                 b == self.block_size,
                 b >= 1,
                 ver == self.ver,
                 nc == self.decls@.len(),
-                0 < d < rec@.len(),
+                0 < d < rec.len(),
                 0 <= c <= nc,
                 forall|cc: int| 0 <= cc < c && s.decls@[cc].kind == Kind::Overwrite
                     ==> #[trigger] spec_reaches(s, r as int, g, cc, d as int),
             decreases nc - c,
         {
             if matches!(self.decls[c].kind, Kind::Overwrite) {
-                let x = snap_digest(ver, c, Ghost(req.salt@), rec, req.inputs.as_slice(), &req.chain, d, b);
+                let x = snap_digest(ver, c, Ghost(req.salt@), Ghost(rec), Ghost(req.inputs@), &req.chain, d, b);
                 let known = self.shared[group].contains_key(&x);
                 proof {
                     lemma_found_key(s, g, x);
@@ -2644,7 +2624,7 @@ impl Contexts {
                         assert(top >= 1) by (nonlinear_arith)
                             requires (top as int) * (b as int) == d as int, d > 0;
                     }
-                    let x = snap_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, d, b);
+                    let x = snap_digest(self.ver, c, Ghost(req.salt@), Ghost(req.rec@), Ghost(req.inputs@), &req.chain, d, b);
                     row.set(top - 1, Cell::Shared(x));
                     inc_held_cell(
                         held_map,
@@ -3315,7 +3295,7 @@ impl Contexts {
         let index = n / b;
         proof {
             assert((p.n as int) < p.rec@.len());
-            lemma_floor(n as int, b as int);
+            lemma_div_floor(n as int, b as int);
         }
         // The block's start: `index * b <= n`.
         let d = index * b;

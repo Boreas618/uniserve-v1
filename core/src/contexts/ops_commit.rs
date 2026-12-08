@@ -37,15 +37,16 @@ use super::keys;
 use super::keys::*;
 #[cfg(verus_keep_ghost)]
 use super::ops_basic::spec_active_bounds;
-use super::ops_reserve::{split_emptied, unplaced_marks};
+use super::ops_basic::vacant_request;
+use super::ops_reserve::{split_emptied, sum_step_bounds, unplaced_marks};
 use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_digests_frame, lemma_digests_same_reqs, lemma_free_hint_frame,
-    lemma_free_hint_same_reqs, lemma_group_tails_same, lemma_group_unheld_insert_unnamed,
-    lemma_group_unheld_same_named, lemma_held_inv_frame, lemma_held_inv_same_reqs,
-    lemma_id_index_frame, lemma_snap_digest_extend, lemma_snap_slot_frame,
-    lemma_snap_slot_same_reqs, lemma_tier_ever,
+    has_holder, lemma_block_digest_extend, lemma_digests_frame, lemma_digests_same_reqs,
+    lemma_div_floor, lemma_free_hint_frame, lemma_free_hint_same_reqs, lemma_group_tails_same,
+    lemma_group_unheld_insert_unnamed, lemma_group_unheld_same_named, lemma_held_inv_frame,
+    lemma_held_inv_same_reqs, lemma_id_index_frame, lemma_snap_digest_extend,
+    lemma_snap_slot_frame, lemma_snap_slot_same_reqs, lemma_tier_ever,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -231,24 +232,6 @@ pub(crate) proof fn lemma_key_ext(x: Key, y: Key)
     assert(x.0 == y.0);
 }
 
-/// `x / b` counts the whole blocks of `b` positions in `x`.
-pub(crate) proof fn lemma_div_floor(x: int, b: int)
-    requires
-        x >= 0,
-        b >= 1,
-    ensures
-        x / b >= 0,
-        (x / b) * b <= x,
-        x < (x / b) * b + b,
-{
-    lemma_fundamental_div_mod(x, b);
-    lemma_mod_pos_bound(x, b);
-    let q = x / b;
-    assert(q * b == b * q) by (nonlinear_arith);
-    assert(q >= 0) by (nonlinear_arith)
-        requires x == b * q + x % b, 0 <= x % b < b, b >= 1, x >= 0;
-}
-
 /// What the invariant states of the landing step of running request `r`.
 pub(crate) proof fn lemma_landing(pre: Contexts, r: int)
     requires
@@ -384,50 +367,6 @@ pub(crate) proof fn lemma_commit_dev(pre: Contexts, r: int, q: Request)
         if rc >= 2 {
             assert(q.steps@[rc - 2] == p.steps@[rc - 1]);
         }
-    }
-}
-
-/// A block digest depends on the record's tokens through the block and the `after` past it.
-pub(crate) proof fn lemma_block_digest_prefix(
-    ver: nat,
-    c: nat,
-    by_content: bool,
-    after: nat,
-    salt: Seq<u8>,
-    s1: Seq<Token>,
-    s2: Seq<Token>,
-    x: Seq<Placeholder>,
-    k: int,
-    b: nat,
-)
-    requires
-        b >= 1,
-        k >= 0,
-        (k + 1) * (b as int) + (after as int) <= s1.len(),
-        s1.len() <= s2.len(),
-        s2.subrange(0, s1.len() as int) =~= s1,
-    ensures
-        spec_block_digest(ver, c, by_content, after, salt, s1, x, k, b) == spec_block_digest(ver, c, by_content, after, salt, s2, x, k, b),
-{
-    let bi = b as int;
-    let e = (k + 1) * bi;
-    assert(k * bi >= 0 && k * bi + bi == e) by (nonlinear_arith)
-        requires k >= 0, bi >= 1, e == (k + 1) * bi;
-    assert forall|i: int| 0 <= i < s1.len() implies s2[i] == s1[i] by {
-        assert(s2.subrange(0, s1.len() as int)[i] == s2[i]);
-    };
-    if by_content {
-        let kk = (k + 1) as nat;
-        assert(((kk - 1) * b) as int == k * bi && (kk * b) as int == e) by (nonlinear_arith)
-            requires kk as int == k + 1, bi == b as int, k >= 0, e == (k + 1) * bi;
-        assert(s1.subrange(k * bi, e) =~= s2.subrange(k * bi, e));
-        assert(spec_block_words(s1, x, kk, b) == spec_block_words(s2, x, kk, b));
-    } else {
-        assert(((k + 1) as nat * b) as int == e) by (nonlinear_arith)
-            requires k >= 0, e == (k + 1) * bi, bi == b as int;
-        assert(s1.subrange(0, e) =~= s2.subrange(0, e));
-        lemma_chain_prefix(salt, s1, s2, x, (k + 1) as nat, b);
-        assert(s1.subrange(e, e + after as int) =~= s2.subrange(e, e + after as int));
     }
 }
 
@@ -907,27 +846,10 @@ impl Contexts {
         let b = self.block_size;
         let ver = self.ver;
         let nc = self.decls.len();
-        let ni = self.num_indices;
+        let ghost ni = self.num_indices;
 
         // Take the request out of its slot; it goes back once it landed.
-        let mut req = Request {
-            state: RequestState::Free,
-            rec: Vec::new(),
-            inputs: Vec::new(),
-            salt: Ghost(Seq::empty()),
-            skip_reading_prefix_cache: false,
-            no_write: false,
-            n: 0,
-            group: 0,
-            chain: Vec::new(),
-            digests: None,
-            tab: Vec::new(),
-            snap_slot: Vec::new(),
-            live: Vec::new(),
-            steps: Vec::new(),
-            pval: Ghost(Seq::empty()),
-            lval: Ghost(Seq::empty()),
-        };
+        let mut req = vacant_request();
         self.reqs.set_and_swap(r, &mut req);
         proof {
             assert(req == p);
@@ -960,8 +882,11 @@ impl Contexts {
         keys::extend_chain(&mut req.chain, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), b);
 
         // The positions the steps still in flight reserve past the landing one.
-        let rest_bound = Self::sum_bounds(&req.steps, Ghost(pre.max_len as nat));
         let rest_len = req.steps.len();
+        let rest_bound = sum_step_bounds(&req.steps, rest_len, Ghost(pre.max_len as nat));
+        proof {
+            assert(req.steps@.subrange(0, rest_len as int) =~= req.steps@);
+        }
         let upper = n + landed.bound + rest_bound;
         let done = req.rec.len() >= self.max_len;
 
@@ -1164,8 +1089,8 @@ impl Contexts {
                     &mut held_map,
                     &mut unheld_map,
                     &mut g_holders,
-                    &req.rec,
-                    &req.inputs,
+                    Ghost(req.rec@),
+                    Ghost(req.inputs@),
                     &req.chain,
                     ver,
                     b,
@@ -1525,38 +1450,6 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         }
     };
 }
-
-/// The sum of the bounds of `steps` (`spec_sum_bounds`), at most `cap`.
-    fn sum_bounds(steps: &Vec<Step>, Ghost(cap): Ghost<nat>) -> (res: usize)
-        requires
-            spec_sum_bounds(steps@) <= cap,
-            cap <= usize::MAX,
-        ensures
-            res as int == spec_sum_bounds(steps@),
-    {
-        let mut sum: usize = 0;
-        let mut i: usize = 0;
-        while i < steps.len()
-            invariant
-                0 <= i <= steps@.len(),
-                spec_sum_bounds(steps@) <= cap,
-                cap <= usize::MAX,
-                sum as int == spec_sum_bounds(steps@.subrange(0, i as int)),
-            decreases steps@.len() - i,
-        {
-            proof {
-                lemma_sum_bounds_subrange_mono(steps@, i as int + 1, steps@.len() as int);
-                assert(steps@.subrange(0, steps@.len() as int) =~= steps@);
-                assert(steps@.subrange(0, i as int + 1).drop_last() =~= steps@.subrange(0, i as int));
-            }
-            sum = sum + steps[i].bound;
-            i = i + 1;
-        }
-        proof {
-            assert(steps@.subrange(0, steps@.len() as int) =~= steps@);
-        }
-        sum
-    }
 
     /// Walks the cells of appended context `c` across the two active sub-ranges inside
     /// `commit_lo .. commit_hi`: for a sliding window (`w > 0`), the front range sliding out of
@@ -2265,8 +2158,8 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
         held_map: &mut DenseMap<Key, usize>,
         unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
-        rec: &Vec<Token>,
-        inputs: &Vec<Placeholder>,
+        Ghost(rec): Ghost<Seq<Token>>,
+        Ghost(inputs): Ghost<Seq<Placeholder>>,
         chain: &Vec<Key>,
         ver: usize,
         b: usize,
@@ -2288,10 +2181,10 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             boundary as int == commit_boundary(pre, pre.reqs@[r]),
             old(row)@ == pre.reqs@[r].tab@[c as int]@,
             row_snap_slot_ok(old(row)@, prev_snap, pre.num_indices as int),
-            rec@ == pre.reqs@[r].steps@[0].record@,
-            inputs@ == pre.reqs@[r].inputs@,
-            chain@.len() == (rec@.len() as int) / (b as int) + 1,
-            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
+            rec == pre.reqs@[r].steps@[0].record@,
+            inputs == pre.reqs@[r].inputs@,
+            chain@.len() == (rec.len() as int) / (b as int) + 1,
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec, inputs, j as nat, b as nat),
             old(map).wf(),
             old(inserted).wf(),
             Contexts::group_held_ok(*old(held_map), old(g_holders)@, pre.reqs@.len() as int, pre.decls@.len() as int, pre.num_indices as int),
@@ -2357,9 +2250,9 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             assert(((idx + 1) as int) * bi == boundary as int);
         }
 
-        let d = keys::snap_digest(ver, c, Ghost(pre.reqs@[r].salt@), rec.as_slice(), inputs.as_slice(), chain, boundary, b);
+        let d = keys::snap_digest(ver, c, Ghost(pre.reqs@[r].salt@), Ghost(rec), Ghost(inputs), chain, boundary, b);
         let ghost m0 = map.map_view();
-        let ghost tokens = rec@.subrange(0, boundary as int);
+        let ghost tokens = rec.subrange(0, boundary as int);
         if map.contains_key(&d) {
             // The group holds the snapshot's key: the cell names the group's block, and the
             // request's own checkpoint there goes to the pool under the key all the same, which
@@ -2377,7 +2270,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 form: KeyForm::Snapshot,
                 id: None,
                 tokens: Ghost(tokens),
-                val: Ghost(live_val_seq(b as nat, state_at(ver as nat, c as nat, rec@, boundary as int))),
+                val: Ghost(live_val_seq(b as nat, state_at(ver as nat, c as nat, rec, boundary as int))),
             };
             proof {
                 lemma_map_at_absent(pre, p, snaps, m0, c as int, 0, d);
