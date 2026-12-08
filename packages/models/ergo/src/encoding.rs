@@ -21,11 +21,13 @@
 
 use chat::{
     ToolCallFormat,
-    conversation::{thinking_enabled, truthy},
+    conversation::{
+        Content, ContentPart, Conversation, GenerationPromptMode, Message, Tool, ToolCall,
+        thinking_enabled,
+    },
     output::CONTROL,
 };
 use hlse::processor::{Messages, Piece, Prompt, Refusal};
-use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// The system turn of a conversation whose client sent none.
@@ -42,42 +44,6 @@ const CLOSE: &str = "<ctrl100>";
 /// The label of the assistant's turns, which the generation prompt opens.
 const ASSISTANT: &str = "Assistant";
 
-/// A conversation to encode, as the base states it ([`Messages`]).
-#[derive(Debug, Deserialize)]
-struct Conversation {
-    messages: Vec<Message>,
-    /// The tools the model may call; absent when it may call none.
-    tools: Option<Vec<Value>>,
-    chat_template_kwargs: Option<Map<String, Value>>,
-    reasoning_effort: Option<String>,
-    continue_final_message: Option<bool>,
-}
-
-/// One message, with the fields the encoding reads.
-#[derive(Debug, Deserialize)]
-struct Message {
-    role: String,
-    content: Option<Value>,
-    reasoning_content: Option<String>,
-    tool_calls: Option<Vec<Call>>,
-    tool_call_id: Option<String>,
-}
-
-/// A call an earlier assistant turn made.
-#[derive(Debug, Deserialize)]
-struct Call {
-    id: Option<String>,
-    function: Function,
-}
-
-/// The function of a call: its name, and its arguments as the JSON text or the object the
-/// client sent.
-#[derive(Debug, Deserialize)]
-struct Function {
-    name: String,
-    arguments: Option<Value>,
-}
-
 /// The prompt `messages` encode into: the conversation's pieces, ended by the generation prompt
 /// or by the final assistant message it continues, and whether the completion begins in the
 /// assistant's reasoning.
@@ -93,23 +59,31 @@ struct Function {
 /// than text, a history tool call whose arguments are no JSON object, and a tool whose
 /// parameters are no object; each naming the request's field at fault.
 pub(crate) fn encode(messages: &Messages) -> Result<Prompt, Refusal> {
-    let conversation: Conversation = serde_json::from_slice(messages.json())
-        .map_err(|error| Refusal::new(format!("invalid conversation: {error}")))?;
-    let thinking = thinking(&conversation);
+    let conversation = Conversation::read(messages)?;
+    if !conversation.images.is_empty() {
+        return Err(Refusal::of(
+            "messages",
+            "Ergo content supports text parts only",
+        ));
+    }
 
-    let turns = conversation
-        .messages
-        .into_iter()
-        .map(|message| Ok((speaker(&message.role)?, message)))
-        .collect::<Result<Vec<_>, Refusal>>()?;
-    let ordered = order_tool_results(turns);
-    let has_system = ordered.iter().any(|(label, _)| *label == "System");
-    let continues_last = conversation.continue_final_message == Some(true)
-        && ordered.last().is_some_and(|(label, _)| *label == ASSISTANT);
+    let thinking = thinking_enabled(
+        conversation.render.template_kwargs.as_ref(),
+        &["thinking"],
+        conversation.render.reasoning_effort.as_deref(),
+        false,
+    );
+
+    let ordered = order_tool_results(conversation.render.messages);
+    let has_system = ordered
+        .iter()
+        .any(|message| matches!(message, Message::System { .. } | Message::Developer { .. }));
+    let continues_last = conversation.mode == GenerationPromptMode::ContinueFinalAssistant
+        && matches!(ordered.last(), Some(Message::Assistant { .. }));
 
     let mut pieces = Vec::new();
     // The tool definitions go on the first system turn only.
-    let mut tools = conversation.tools.unwrap_or_default();
+    let mut tools = conversation.render.tools.unwrap_or_default();
     let mut emitted = false;
     if !has_system {
         text(&mut pieces, "System");
@@ -123,24 +97,37 @@ pub(crate) fn encode(messages: &Messages) -> Result<Prompt, Refusal> {
         emitted = true;
     }
 
-    for (index, (label, message)) in ordered.iter().enumerate() {
+    for (index, message) in ordered.iter().enumerate() {
         if emitted {
             text(&mut pieces, "\n");
         }
         emitted = true;
-        text(&mut pieces, label);
+        text(&mut pieces, speaker(message));
         special(&mut pieces, OPEN);
 
-        if *label == ASSISTANT {
-            assistant(&mut pieces, message)?;
-        } else {
-            let mut body = content(message.content.as_ref())?;
-            if *label == "System" && !tools.is_empty() {
-                // One text: a system prompt ending in "\n" merges with the block's leading "\n"
-                // into one token, as in the model's training data.
-                body.push_str(&tool_definitions(&std::mem::take(&mut tools))?);
+        match message {
+            Message::Assistant {
+                content,
+                reasoning,
+                tool_calls,
+            } => assistant(
+                &mut pieces,
+                content.as_ref(),
+                reasoning.as_deref(),
+                tool_calls,
+            )?,
+            Message::System { content } | Message::Developer { content, .. } => {
+                let mut body = text_content(content)?;
+                if !tools.is_empty() {
+                    // One text: a system prompt ending in "\n" merges with the block's leading
+                    // "\n" into one token, as in the model's training data.
+                    body.push_str(&tool_definitions(&std::mem::take(&mut tools))?);
+                }
+                text(&mut pieces, &body);
             }
-            text(&mut pieces, &body);
+            Message::User { content } | Message::Tool { content, .. } => {
+                text(&mut pieces, &text_content(content)?);
+            }
         }
 
         if !(continues_last && index == ordered.len() - 1) {
@@ -166,36 +153,13 @@ pub(crate) fn encode(messages: &Messages) -> Result<Prompt, Refusal> {
     })
 }
 
-/// Whether the model reasons before it answers: the request's `thinking` template argument, else
-/// a reasoning effort other than `none` (which the reference's request schema turns into that
-/// argument), else not.
-fn thinking(conversation: &Conversation) -> bool {
-    thinking_enabled(
-        conversation.chat_template_kwargs.as_ref(),
-        &["thinking"],
-        conversation.reasoning_effort.as_deref(),
-        false,
-    )
-}
-
-/// Maps a message's role to its Ergo speaker label in one pass (`user` case-sensitively, other
-/// OpenAI roles case-insensitively, refusing speakerless or unknown roles).
-fn speaker(raw: &str) -> Result<&'static str, Refusal> {
-    if raw == "user" {
-        return Ok("User");
-    }
-    match raw.to_ascii_lowercase().as_str() {
-        "system" | "developer" => Ok("System"),
-        "assistant" => Ok(ASSISTANT),
-        "tool" | "function" => Ok("CodeExecutor"),
-        other @ ("latest_reminder" | "root") => Err(Refusal::of(
-            "messages",
-            format!("Unsupported Ergo chat role: {other:?}"),
-        )),
-        _ => Err(Refusal::of(
-            "messages",
-            format!("unsupported message role {raw:?}"),
-        )),
+/// Maps a parsed conversation [`Message`] to its Ergo speaker label.
+const fn speaker(message: &Message) -> &'static str {
+    match message {
+        Message::System { .. } | Message::Developer { .. } => "System",
+        Message::User { .. } => "User",
+        Message::Assistant { .. } => ASSISTANT,
+        Message::Tool { .. } => "CodeExecutor",
     }
 }
 
@@ -206,33 +170,35 @@ fn speaker(raw: &str) -> Result<&'static str, Refusal> {
 /// may send results in completion order. A result matching no call keeps its place after the
 /// others; results keep their order among themselves (a stable sort), and of two calls with one
 /// identifier, a result answers the later.
-fn order_tool_results(turns: Vec<(&'static str, Message)>) -> Vec<(&'static str, Message)> {
+fn order_tool_results(turns: Vec<Message>) -> Vec<Message> {
     let mut ordered = Vec::with_capacity(turns.len());
     let mut turns = turns.into_iter().peekable();
-    while let Some((label, message)) = turns.next() {
-        let calls: Vec<Option<String>> = message
-            .tool_calls
-            .iter()
-            .flatten()
-            .map(|call| call.id.clone())
-            .collect();
-        let made_calls = label == ASSISTANT && !calls.is_empty();
-        ordered.push((label, message));
-        if !made_calls {
+    while let Some(message) = turns.next() {
+        let calls: Vec<String> = match &message {
+            Message::Assistant { tool_calls, .. } => {
+                tool_calls.iter().map(|call| call.id.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        ordered.push(message);
+        if calls.is_empty() {
             continue;
         }
 
-        let position = |id: &Option<String>| {
+        let position = |id: &str| {
             calls
                 .iter()
                 .rposition(|call| call == id)
                 .unwrap_or(calls.len())
         };
         let mut results = Vec::new();
-        while let Some(result) = turns.next_if(|(next_label, _)| *next_label == "CodeExecutor") {
+        while let Some(result) = turns.next_if(|next| matches!(next, Message::Tool { .. })) {
             results.push(result);
         }
-        results.sort_by_key(|(_, result)| position(&result.tool_call_id));
+        results.sort_by_key(|result| match result {
+            Message::Tool { tool_call_id, .. } => position(tool_call_id),
+            _ => calls.len(),
+        });
         ordered.extend(results);
     }
     ordered
@@ -240,20 +206,24 @@ fn order_tool_results(turns: Vec<(&'static str, Message)>) -> Vec<(&'static str,
 
 /// The pieces of an assistant turn's body: its reasoning, empty when it reasoned none, its
 /// content, and each call's JSON.
-fn assistant(pieces: &mut Vec<Piece>, message: &Message) -> Result<(), Refusal> {
+fn assistant(
+    pieces: &mut Vec<Piece>,
+    content: Option<&Content>,
+    reasoning: Option<&str>,
+    tool_calls: &[ToolCall],
+) -> Result<(), Refusal> {
     special(pieces, CONTROL.open);
-    text(
-        pieces,
-        message.reasoning_content.as_deref().unwrap_or_default(),
-    );
+    text(pieces, reasoning.unwrap_or_default());
     special(pieces, CONTROL.close);
-    text(pieces, &content(message.content.as_ref())?);
+    if let Some(content) = content {
+        text(pieces, &text_content(content)?);
+    }
 
     let (open, close) = ToolCallFormat::ControlJson.delimiters();
-    for call in message.tool_calls.iter().flatten() {
+    for call in tool_calls {
         let payload = serde_json::json!({
             "name": call.function.name,
-            "arguments": arguments(call.function.arguments.as_ref())?,
+            "arguments": arguments(call.function.arguments.as_deref())?,
         });
         special(pieces, open);
         text(
@@ -265,51 +235,42 @@ fn assistant(pieces: &mut Vec<Piece>, message: &Message) -> Result<(), Refusal> 
     Ok(())
 }
 
-/// A history call's arguments: the object its JSON text states, or the object itself; an empty
-/// object when it states none.
-fn arguments(arguments: Option<&Value>) -> Result<Value, Refusal> {
+/// A history call's arguments: the JSON object its text states, or an empty object when absent.
+fn arguments(raw: Option<&str>) -> Result<Value, Refusal> {
     let refused = |message: &str| Refusal::of("messages", message.to_owned());
-    let arguments = match arguments {
-        None | Some(Value::Null) => return Ok(Value::Object(Map::new())),
-        Some(Value::String(text)) => serde_json::from_str(text)
-            .map_err(|_| refused("Assistant tool call function.arguments must be valid JSON."))?,
-        Some(other) => other.clone(),
+    let Some(raw) = raw else {
+        return Ok(Value::Object(Map::new()));
     };
-    match arguments {
-        Value::Object(_) => Ok(arguments),
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|_| refused("Assistant tool call function.arguments must be valid JSON."))?;
+    match parsed {
+        Value::Object(_) => Ok(parsed),
         _ => Err(refused(
             "Assistant tool call function.arguments must be a JSON object.",
         )),
     }
 }
 
-/// A message's content as one text: a string, or its text parts joined; none is empty.
-fn content(content: Option<&Value>) -> Result<String, Refusal> {
-    let refused = |message: String| Refusal::of("messages", message);
+/// Flattens a parsed [`Content`] to one text string, refusing image parts.
+fn text_content(content: &Content) -> Result<String, Refusal> {
     match content {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(text)) => Ok(text.clone()),
-        Some(Value::Array(parts)) => parts
+        Content::Text(text) => Ok(text.clone()),
+        Content::Parts(parts) => parts
             .iter()
-            .map(|part| match part.get("type").and_then(Value::as_str) {
-                Some("text") => part
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| refused("a text part must state its `text`".to_owned())),
-                kind => Err(refused(format!(
-                    "Ergo content supports text parts only, got {kind:?}"
-                ))),
+            .map(|part| match part {
+                ContentPart::Text { text } => Ok(text.as_str()),
+                ContentPart::Image => Err(Refusal::of(
+                    "messages",
+                    "Ergo content supports text parts only",
+                )),
             })
             .collect(),
-        Some(_) => Err(refused(
-            "Ergo content must be a string or a list of parts".to_owned(),
-        )),
     }
 }
 
 /// The tool definitions block the first system turn ends with: each tool's name, description and
 /// complete parameters schema in the client's key order, as compact JSON.
-fn tool_definitions(tools: &[Value]) -> Result<String, Refusal> {
+fn tool_definitions(tools: &[Tool]) -> Result<String, Refusal> {
     let definitions = tools
         .iter()
         .map(tool_definition)
@@ -323,22 +284,16 @@ fn tool_definitions(tools: &[Value]) -> Result<String, Refusal> {
 /// One tool's definition: its function's name, its description (empty when it states none) and
 /// its parameters schema, `"type": "object"` first and `"properties": {}` after `type` where the
 /// schema states neither.
-fn tool_definition(tool: &Value) -> Result<Value, Refusal> {
-    let function = tool.get("function").filter(|function| truthy(function));
-    let field = |name: &str| function.and_then(|function| function.get(name));
-
-    let name = field("name").cloned().unwrap_or(Value::Null);
-    let description = field("description")
-        .filter(|description| truthy(description))
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let parameters = match field("parameters") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(parameters)) => parameters.clone(),
-        Some(_) => {
+fn tool_definition(tool: &Tool) -> Result<Value, Refusal> {
+    let Tool::Function { function } = tool;
+    let description = function.description.as_deref().unwrap_or("");
+    let parameters = match &function.parameters {
+        Value::Null => Map::new(),
+        Value::Object(parameters) => parameters.clone(),
+        _ => {
             return Err(Refusal::of(
                 "tools",
-                format!("tool {name}: parameters must be a JSON object"),
+                format!("tool {}: parameters must be a JSON object", function.name),
             ));
         }
     };
@@ -361,7 +316,11 @@ fn tool_definition(tool: &Value) -> Result<Value, Refusal> {
 
     Ok(serde_json::json!({
         "type": "function",
-        "function": {"name": name, "description": description, "parameters": schema},
+        "function": {
+            "name": function.name,
+            "description": description,
+            "parameters": schema,
+        },
     }))
 }
 
@@ -379,6 +338,8 @@ fn special(pieces: &mut Vec<Piece>, piece: &str) {
 
 #[cfg(test)]
 mod tests {
+    use serde::Deserialize;
+
     use super::*;
 
     /// One case of the reference serving's encodings (`tests/prompts.json`, written by
@@ -470,8 +431,9 @@ mod tests {
         assert_eq!(image.param.as_deref(), Some("messages"));
 
         let root = refusal(serde_json::json!({"messages": [{"role": "root", "content": "x"}]}));
+        assert_eq!(root.param.as_deref(), Some("messages"));
         assert!(
-            root.message.contains("Unsupported Ergo chat role"),
+            root.message.contains("unsupported message role"),
             "{root:?}"
         );
 

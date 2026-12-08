@@ -16,7 +16,7 @@ use hlse::request::{
     AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
 };
 use hlse::{Error as SdkError, Result as SdkResult};
-use qwen3_vl::ProcessorConfig;
+use layers::vision::ProcessorConfig;
 use serde_json::{Map, Value, json};
 
 use super::prompt::present;

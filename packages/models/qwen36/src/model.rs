@@ -5,7 +5,7 @@ use layers::nn::{
     attention_context, sample,
 };
 use layers::prelude::*;
-use qwen3_vl::{ImageRules, VisionConfig, VisionTower};
+use layers::vision::{ENCODE, ImageRules, VisionConfig, VisionTower, place};
 
 use crate::attention::AttentionCoords;
 use crate::config::Config;
@@ -240,7 +240,7 @@ impl Model for Qwen36 {
     /// A step of the language model (prefill, decode, or speculative verification with embedded
     /// MTP drafting), or the `encode` of an image's rows into the context keyed by content.
     fn forward(&self, batch: &mut Batch<Qwen36State>) -> Result<Outputs> {
-        if batch.function() == qwen3_vl::ENCODE {
+        if batch.function() == ENCODE {
             self.visual
                 .encode(batch.requests, &mut batch.contexts.image)?;
             return Ok(Outputs::default());
@@ -248,8 +248,7 @@ impl Model for Qwen36 {
 
         // A prefill's image tokens take the rows and M-RoPE coordinates their images encoded to.
         let embedded = self.embed_tokens.forward(batch.ids)?;
-        let (hidden, positions) =
-            qwen3_vl::place(embedded, batch.positions, &mut batch.contexts.image)?;
+        let (hidden, positions) = place(embedded, batch.positions, &mut batch.contexts.image)?;
 
         // Every attention layer turns its queries and keys by the factors of the batch's
         // positions, over the leading channels of each head.

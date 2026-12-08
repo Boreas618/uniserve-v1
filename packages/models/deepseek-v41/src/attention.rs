@@ -210,6 +210,7 @@ impl Rope {
             call::<InvFreq>(InvFreqArgs {
                 theta,
                 dim: config.qk_rope_head_dim,
+                axes: 1,
                 out: &mut out,
             })?;
             Ok(out)

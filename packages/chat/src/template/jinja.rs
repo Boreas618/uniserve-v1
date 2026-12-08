@@ -70,9 +70,10 @@ fn generation_blocks(source: &str) -> Result<String> {
         else {
             continue;
         };
+        // Equal-length replacements keep byte and column offsets intact for Jinja diagnostics.
         let block = match *name {
-            "generation" => "if true",
-            "endgeneration" => "endif",
+            "generation" => "if true   ",
+            "endgeneration" => "endif        ",
             _ => continue,
         };
         let (start, end) = (span.start_offset as usize, span.end_offset as usize);

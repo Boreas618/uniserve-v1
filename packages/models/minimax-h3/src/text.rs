@@ -20,7 +20,7 @@ use layers::nn::{Embedding, Heads, Linear, Mlp, Partial, RmsNorm, Rotary, RowLin
 use layers::ops::{DenseAttentionVarlen, DenseAttentionVarlenArgs, QkNormRope, QkNormRopeArgs};
 use layers::prelude::*;
 use layers::quantization::Quantization;
-use qwen3_vl::{ImageRules, VisionConfig, VisionTower, rope_index, vision_rows};
+use layers::vision::{ImageRules, VisionConfig, VisionTower, rope_index, vision_rows};
 use serde::Deserialize;
 use serde_json::Value;
 
