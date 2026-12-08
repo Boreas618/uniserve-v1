@@ -157,6 +157,7 @@ const CUDA: Library = Library {
         "CUmemcpy3DOperand",
         "CUmemcpy3DOperandType",
         "CUDA_MEMCPY3D_BATCH_OP",
+        "CUDA_MEMCPY3D_PEER",
         "CUDA_MEMCPY2D",
         "CUmemorytype",
         "CUlaunchAttribute",
@@ -168,8 +169,10 @@ const CUDA: Library = Library {
         "CUgraphEdgeData",
         "CUgraphDependencyType",
         "CUgraphNodeType",
+        "CUgraphMem_attribute",
         "CUstreamCaptureStatus",
         "CUstreamCaptureMode",
+        "CUstreamUpdateCaptureDependencies_flags",
         "CUstreamWaitValue_flags",
         "CUstream_flags",
         "CUevent_flags",
@@ -177,15 +180,11 @@ const CUDA: Library = Library {
         "CUevent_wait_flags",
         "CUfunction_attribute",
         "CUuuid",
-        "CUtensorMap",
-        "CUtensorMapInterleave",
-        "CUtensorMapSwizzle",
-        "CUtensorMapL2promotion",
-        "CUtensorMapFloatOOBfill",
     ],
     constants: &[
         "CUDA_VERSION",
         "CU_MEMHOSTALLOC_PORTABLE",
+        "CU_MEMHOSTALLOC_DEVICEMAP",
         "CU_MEMHOSTREGISTER_PORTABLE",
         "CU_MEMHOSTREGISTER_READ_ONLY",
         "CU_GRAPH_KERNEL_NODE_PORT_DEFAULT",
@@ -237,15 +236,9 @@ const NCCL: Library = Library {
     ],
 };
 
-/// The CUPTI headers: callback domains and ids, activity kinds and flags, and the configuration
-/// codes of the profiling APIs.
+/// The CUPTI headers: callback domains and ids, activity kinds, flags, and record layouts.
 const CUPTI: Library = Library {
-    headers: &[
-        "cupti.h",
-        "cupti_pcsampling.h",
-        "cupti_pmsampling.h",
-        "cupti_profiler_target.h",
-    ],
+    headers: &["cupti.h"],
     families: &[PkgFamily::Cuda],
     types: &[
         "CUptiResult",
@@ -256,16 +249,13 @@ const CUPTI: Library = Library {
         "CUpti_ActivityKind",
         "CUpti_ActivityFlag",
         "CUpti_ActivityAttribute",
-        "CUpti_PCSamplingConfigurationAttributeType",
-        "CUpti_PCSamplingCollectionMode",
-        "CUpti_PCSamplingOutputDataFormat",
-        "CUpti_PmSampling_TriggerMode",
-        "CUpti_PmSampling_HardwareBuffer_AppendMode",
-        "CUpti_PmSampling_DecodeStopReason",
-        "CUpti_ProfilerRange",
-        "CUpti_ProfilerReplayMode",
+        "CUpti_ActivityKernel10",
+        "CUpti_ActivityMemcpy6",
+        "CUpti_ActivityMemcpyPtoP4",
+        "CUpti_ActivityMemset4",
+        "CUpti_ActivityGraphTrace2",
     ],
-    constants: &["CUPTI_API_VERSION", "CUPTI_STALL_REASON_STRING_SIZE"],
+    constants: &["CUPTI_API_VERSION"],
 };
 
 fn main() -> ExitCode {

@@ -10,10 +10,9 @@ use platform::nccl::{Communicator, Fill, ReduceOp, Reservation, SymmetricHeap, U
 use platform::{
     Capture, CaptureMode, CaptureStatus, Cluster, CopyBatch, CudaEvent, Device, DeviceAllocation,
     DeviceAttribute, DeviceId, DeviceRange, Error, Event, EventFlags, FunctionAttribute,
-    HandleType, Interleave, L2Promotion, LaunchConfig, Lease, Lender, Library, Nvml, OobFill,
-    PeerMapping, PhysicalAllocation, PinnedBuffer, Pitched, PitchedBatch, Point, PrimaryContext,
-    Protection, SegmentedMapping, ShareableHandle, Stream, Swizzle, TensorMap, TensorMapSpec,
-    WaitValue, fence, reclaim, resume,
+    HandleType, LaunchConfig, Lease, Lender, Library, Nvml, PeerMapping, PhysicalAllocation,
+    PinnedBuffer, Pitched, PitchedBatch, Point, PrimaryContext, Protection, SegmentedMapping,
+    ShareableHandle, Stream, WaitValue, fence, reclaim, resume,
 };
 
 use crate::{Kept, at, locked};
@@ -1596,57 +1595,6 @@ fn libraries_load_a_binary_image_and_launch_its_kernel() {
     assert_eq!(words(&host), vec![3; 8]);
 }
 
-/// A function reports the parameters of its own signature as the driver
-/// declares them: the byte offset each value sits at in the packed layout a
-/// captured kernel node stores, and the bytes it occupies. A caller that
-/// publishes an entry point to another process takes the declaration from the
-/// driver instead of copying a header.
-#[test]
-#[ignore = "requires a CUDA device"]
-fn a_function_reports_the_parameters_of_its_signature() {
-    let _driver = exclusive_driver();
-    let device = Device::new(DEVICE).unwrap();
-    let library = kernels(&device);
-
-    // `write(.param .u64 out, .param .u32 value)`: eight bytes, then four.
-    let write = library.kernel("write").unwrap();
-    let parameters = write.parameters().unwrap();
-    let layout: Vec<(usize, usize)> = parameters
-        .iter()
-        .map(|parameter| (parameter.offset(), parameter.size()))
-        .collect();
-    assert_eq!(layout, vec![(0, 8), (8, 4)]);
-    assert_eq!(write.parameter(1).unwrap(), Some(parameters[1]));
-    assert_eq!(write.parameter(2).unwrap(), None);
-
-    // `report(.param .u64 out)`: one eight-byte parameter.
-    let report = library.kernel("report").unwrap();
-    let declared = report.parameters().unwrap();
-    let layout: Vec<(usize, usize)> = declared
-        .iter()
-        .map(|parameter| (parameter.offset(), parameter.size()))
-        .collect();
-    assert_eq!(layout, vec![(0, 8)]);
-
-    // A kernel that takes nothing reports an empty signature rather than
-    // failing at the end of its traversal.
-    let nothing = library.kernel("nothing").unwrap();
-    assert!(nothing.parameters().unwrap().is_empty());
-    assert_eq!(nothing.parameter(0).unwrap(), None);
-
-    // The declaration comes from the loaded image, not from the PTX text: a
-    // kernel of a cubin image reports the same layout.
-    let cubin = Library::load(&device, &add_constant_cubin(&device)).unwrap();
-    let add_constant = cubin.kernel("add_constant").unwrap();
-    let layout: Vec<(usize, usize)> = add_constant
-        .parameters()
-        .unwrap()
-        .iter()
-        .map(|parameter| (parameter.offset(), parameter.size()))
-        .collect();
-    assert_eq!(layout, vec![(0, 8), (8, 4)]);
-}
-
 /// One launch carries a three-dimensional grid and block, the dynamic
 /// shared-memory size its program asks for, a thread-block cluster with its
 /// scheduling policy, programmatic dependent launch and cooperative launch;
@@ -2048,86 +1996,6 @@ fn instantiation_and_update_costs_by_node_count() {
             update.as_micros()
         );
     }
-}
-
-/// A tensor map encodes the layout a TMA kernel moves: the driver encodes a
-/// two-dimensional description of device storage, a one-dimensional tensor
-/// reaches it as rank two with a trailing dimension of one, and a rank the
-/// driver refuses is named before the driver sees it.
-#[test]
-#[ignore = "requires a CUDA device"]
-fn tensor_maps_encode_tiled_descriptors() {
-    let _driver = exclusive_driver();
-    // The device's retained context is what the allocation belongs to.
-    let device = Device::new(DEVICE).unwrap();
-    let storage = DeviceAllocation::linear(DEVICE, 4096).unwrap();
-
-    // A one-dimensional tensor of 64 elements, as the rank the driver takes.
-    let one_dimensional_strides = [64 * 4];
-    let one_dimensional = TensorMapSpec {
-        // CU_TENSOR_MAP_DATA_TYPE_FLOAT32
-        data_type: 7,
-        global_address: storage.address(),
-        global_dim: &[64, 1],
-        global_strides: &one_dimensional_strides,
-        box_dim: &[4, 1],
-        element_strides: &[1, 1],
-        interleave: Interleave::None,
-        swizzle: Swizzle::None,
-        l2_promotion: L2Promotion::None,
-        oob_fill: OobFill::None,
-    };
-    let encoded = TensorMap::encode_tiled(&device, &one_dimensional).unwrap();
-    assert!(
-        encoded.as_bytes().iter().any(|byte| *byte != 0),
-        "the driver encoded the descriptor"
-    );
-
-    let strides = [16 * 4];
-    let rank_two = TensorMapSpec {
-        // CU_TENSOR_MAP_DATA_TYPE_FLOAT32
-        data_type: 7,
-        global_address: storage.address(),
-        global_dim: &[16, 16],
-        global_strides: &strides,
-        box_dim: &[4, 4],
-        element_strides: &[1, 1],
-        interleave: Interleave::None,
-        swizzle: Swizzle::B128,
-        l2_promotion: L2Promotion::B128,
-        oob_fill: OobFill::NanRequestZeroFma,
-    };
-    TensorMap::encode_tiled(&device, &rank_two).unwrap();
-
-    let missing_stride = TensorMapSpec {
-        global_strides: &[16, 32],
-        ..rank_two
-    };
-    assert!(matches!(
-        TensorMap::encode_tiled(&device, &missing_stride),
-        Err(Error::InvalidArgument(_))
-    ));
-    let rank_zero = TensorMapSpec {
-        global_dim: &[],
-        ..one_dimensional
-    };
-    assert!(matches!(
-        TensorMap::encode_tiled(&device, &rank_zero),
-        Err(Error::InvalidArgument(_))
-    ));
-    // The driver on this platform encodes no rank-one map, so the API states
-    // the rank it takes instead of handing the description over.
-    let rank_one = TensorMapSpec {
-        global_dim: &[64],
-        global_strides: &[],
-        box_dim: &[4],
-        element_strides: &[1],
-        ..one_dimensional
-    };
-    assert!(matches!(
-        TensorMap::encode_tiled(&device, &rank_one),
-        Err(Error::InvalidArgument(_))
-    ));
 }
 
 #[test]

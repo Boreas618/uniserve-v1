@@ -274,15 +274,6 @@ driver_table! {
         graph_kernel_node_get_params = "cuGraphKernelNodeGetParams_v2": fn(
             Handle, *mut sys::CUDA_KERNEL_NODE_PARAMS,
         );
-        func_get_param_info = "cuFuncGetParamInfo": fn(
-            Handle, usize, *mut usize, *mut usize,
-        );
-
-        tensor_map_encode_tiled = "cuTensorMapEncodeTiled": fn(
-            *mut sys::CUtensorMap, i32, u32, *mut c_void, *const u64, *const u64, *const u32,
-            *const u32, sys::CUtensorMapInterleave, sys::CUtensorMapSwizzle,
-            sys::CUtensorMapL2promotion, sys::CUtensorMapFloatOOBfill,
-        );
     }
     timed {
         stream_synchronize = "cuStreamSynchronize": fn(stream: Handle);
