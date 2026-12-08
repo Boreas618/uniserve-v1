@@ -15,11 +15,11 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 
 use super::TaskRequest;
-use crate::record::{Clock, Record};
+use crate::record::{Clock, Record, text_of};
 use crate::spec::VideoBackend;
 
 /// The headers a synchronous route reports its timings in.
@@ -49,17 +49,19 @@ pub enum Native {
 /// When the request carries no video settings, or its backend cannot be sent
 /// its references as the same work: in their order, or with a field it lacks.
 pub fn native_request(request: &TaskRequest) -> Result<Native> {
-    let video = request
-        .video
-        .as_ref()
-        .context("a video request carries its point's video settings")?;
-    let payload = request.payload.clone();
+    let TaskRequest::Video {
+        payload,
+        video,
+        shape,
+        reference_media,
+        ..
+    } = request
+    else {
+        bail!("a video request carries its point's video settings");
+    };
     if video.backend == VideoBackend::Hlse {
-        return Ok(Native::Json(payload));
+        return Ok(Native::Json(payload.clone()));
     }
-    let shape = request
-        .video_shape
-        .context("a baseline video request needs its video shape")?;
     let references: Vec<Map<String, Value>> = payload
         .get("input_references")
         .and_then(Value::as_array)
@@ -68,7 +70,7 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
     let task = family_task(&references)?;
     let field = |key: &str| payload.get(key).cloned().unwrap_or(Value::Null);
     match video.backend {
-        VideoBackend::Hlse => Ok(Native::Json(request.payload.clone())),
+        VideoBackend::Hlse => unreachable!("handled above"),
         VideoBackend::Sglang => {
             // Native admission names its resolution by the short edge and an aspect
             // ratio and its frames by a duration, which the point states as the
@@ -159,14 +161,10 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
                 extra.insert("start_time_seconds".into(), json!(starts));
             }
             extra.extend(video.extra_params.clone());
-            let text = |value: &Value| match value {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            };
             let fields = vec![
-                ("model".to_owned(), text(&field("model"))),
-                ("prompt".to_owned(), text(&field("prompt"))),
-                ("seed".to_owned(), text(&field("seed"))),
+                ("model".to_owned(), text_of(&field("model"))),
+                ("prompt".to_owned(), text_of(&field("prompt"))),
+                ("seed".to_owned(), text_of(&field("seed"))),
                 ("width".to_owned(), shape.width.to_string()),
                 ("height".to_owned(), shape.height.to_string()),
                 (
@@ -183,8 +181,7 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
                 ),
                 ("extra_params".to_owned(), serde_json::to_string(&extra)?),
             ];
-            let files = request
-                .reference_media
+            let files = reference_media
                 .iter()
                 .map(|media| {
                     let name = std::path::Path::new(&media.path)
@@ -235,10 +232,10 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
             }
             let mut typed: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
             ensure!(
-                references.len() == request.reference_media.len(),
+                references.len() == reference_media.len(),
                 "every FastVideo reference names its media"
             );
-            for (reference, media) in references.iter().zip(&request.reference_media) {
+            for (reference, media) in references.iter().zip(reference_media) {
                 ensure!(
                     !reference.contains_key("frame_index"),
                     "FastVideo takes references without keyframes"
@@ -254,7 +251,8 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
                 let (field, key) = match reference.get("type").and_then(Value::as_str) {
                     Some("image") => ("image_reference", "image_url"),
                     Some("video") => ("video_reference", "video_url"),
-                    _ => ("audio_reference", "audio_url"),
+                    Some("audio") => ("audio_reference", "audio_url"),
+                    other => bail!("unknown FastVideo reference type {other:?}"),
                 };
                 typed
                     .entry(field)
@@ -299,13 +297,17 @@ pub fn family_task(references: &[Map<String, Value>]) -> Result<&'static str> {
 /// A type-grouping backend presents images, then videos, then audio: the
 /// references must already be in that order.
 fn type_order(backend: VideoBackend, references: &[Map<String, Value>]) -> Result<()> {
-    let rank = |reference: &Map<String, Value>| match reference.get("type").and_then(Value::as_str)
-    {
-        Some("image") => 0,
-        Some("video") => 1,
-        _ => 2,
-    };
-    let order: Vec<u8> = references.iter().map(rank).collect();
+    let order: Vec<u8> = references
+        .iter()
+        .map(
+            |reference| match reference.get("type").and_then(Value::as_str) {
+                Some("image") => Ok(0),
+                Some("video") => Ok(1),
+                Some("audio") => Ok(2),
+                other => bail!("unknown video reference type {other:?}"),
+            },
+        )
+        .collect::<Result<_>>()?;
     ensure!(
         order.windows(2).all(|pair| pair[0] <= pair[1]),
         "{backend:?} presents images, then videos, then audio; the request's references must already be in that order"
@@ -322,11 +324,13 @@ pub async fn receive(
     request: &TaskRequest,
     record: &mut Record,
 ) -> Result<()> {
-    let video = request
-        .video
-        .as_ref()
-        .context("a video request carries its point's video settings")?;
-    let url = format!("{}{}", base_url.trim_end_matches('/'), request.endpoint);
+    let TaskRequest::Video {
+        endpoint, video, ..
+    } = request
+    else {
+        bail!("a video request carries its point's video settings");
+    };
+    let url = format!("{}{endpoint}", base_url.trim_end_matches('/'));
     let native = native_request(request)?;
     let build = |builder: reqwest::RequestBuilder| -> Result<reqwest::RequestBuilder> {
         Ok(match &native {
@@ -346,7 +350,7 @@ pub async fn receive(
             }
         })
     };
-    if request.endpoint.ends_with("/sync") {
+    if endpoint.ends_with("/sync") {
         return media_body(build(client.post(&url))?, clock, record).await;
     }
     let response = build(client.post(&url))?.send().await?;
@@ -372,7 +376,15 @@ pub async fn receive(
                 record.mark_failure("video_job_failed", Some(text_of(&error)));
                 return Ok(());
             }
-            _ => {}
+            Some("queued" | "in_progress" | "running" | "pending" | "processing") => {}
+            other => {
+                record.close_now(clock);
+                record.mark_failure(
+                    "video_job_unknown_status",
+                    Some(format!("unexpected video job status {other:?}")),
+                );
+                return Ok(());
+            }
         }
         tokio::time::sleep(std::time::Duration::from_secs_f64(video.poll_interval_s)).await;
         let response = client.get(&poll).send().await?;
@@ -447,13 +459,6 @@ async fn media_body(
     Ok(())
 }
 
-fn text_of(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
 /// Percent-escapes a path segment.
 fn url_escape(segment: &str) -> String {
     segment
@@ -481,4 +486,20 @@ fn join_url(base: &str, relative: &str) -> String {
         return format!("{}/{path}", origin.map_or(base, |end| &base[..end]));
     }
     format!("{base}/{relative}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_order_rejects_unknown_reference_type() {
+        let refs: Vec<Map<String, Value>> = vec![
+            serde_json::from_value(json!({"type": "image"})).unwrap(),
+            serde_json::from_value(json!({"type": "subtitle"})).unwrap(),
+        ];
+        let err = type_order(VideoBackend::Fastvideo, &refs)
+            .expect_err("unknown reference type must fail");
+        assert!(err.to_string().contains("unknown video reference type"));
+    }
 }

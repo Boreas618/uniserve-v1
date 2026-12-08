@@ -17,7 +17,7 @@ use futures::StreamExt;
 use serde_json::{Map, Value};
 
 use crate::record::{Clock, Example, Record, VideoShape};
-use crate::spec::{IMAGES_GENERATIONS, Video};
+use crate::spec::Video;
 
 /// A reference's media file, read before the request is measured.
 #[derive(Debug, Clone)]
@@ -30,34 +30,70 @@ pub struct ReferenceMedia {
     pub data: Vec<u8>,
 }
 
-/// An endpoint payload and its streaming mode.
-///
-/// A video request's `payload` is HLSE's `/v1/videos` body, which the
-/// video transport sends to HLSE as is and translates into each
-/// baseline's form; `video` names the backend and the fields a baseline needs
-/// beyond the body, `video_shape` the stated shape the output is held to, and
-/// `reference_media` the body's `file://` references' files in order, for
-/// backends that take uploads or plain paths.
+/// One prepared HTTP request, typed by the transport it uses.
 #[derive(Debug, Clone)]
-pub struct TaskRequest {
-    pub endpoint: String,
-    pub payload: Map<String, Value>,
-    pub stream: bool,
-    pub video: Option<Video>,
-    pub video_shape: Option<VideoShape>,
-    pub reference_media: Vec<ReferenceMedia>,
+pub enum TaskRequest {
+    /// A chat-completions request, streamed or whole.
+    Chat {
+        endpoint: String,
+        payload: Map<String, Value>,
+        stream: bool,
+    },
+    /// An image-generations request.
+    Images {
+        endpoint: String,
+        payload: Map<String, Value>,
+    },
+    /// A video generation request.
+    ///
+    /// `payload` is HLSE's `/v1/videos` body, which the video transport sends
+    /// to HLSE as is and translates into each baseline's form; `video` names
+    /// the backend and the fields a baseline needs beyond the body, `shape`
+    /// is the stated shape the output is held to, and `reference_media` holds
+    /// the body's `file://` references' files in order, for backends that take
+    /// uploads or plain paths.
+    Video {
+        endpoint: String,
+        payload: Map<String, Value>,
+        video: Box<Video>,
+        shape: VideoShape,
+        reference_media: Vec<ReferenceMedia>,
+    },
 }
 
 impl TaskRequest {
-    /// A request of a chat or image task.
-    pub fn new(endpoint: &str, payload: Map<String, Value>, stream: bool) -> Self {
-        Self {
+    /// A chat-completions request.
+    pub fn chat(endpoint: &str, payload: Map<String, Value>, stream: bool) -> Self {
+        Self::Chat {
             endpoint: endpoint.to_owned(),
             payload,
             stream,
-            video: None,
-            video_shape: None,
-            reference_media: Vec::new(),
+        }
+    }
+
+    /// An images-generations request.
+    pub fn images(endpoint: &str, payload: Map<String, Value>) -> Self {
+        Self::Images {
+            endpoint: endpoint.to_owned(),
+            payload,
+        }
+    }
+
+    /// The endpoint path this request targets.
+    pub fn endpoint(&self) -> &str {
+        match self {
+            Self::Chat { endpoint, .. }
+            | Self::Images { endpoint, .. }
+            | Self::Video { endpoint, .. } => endpoint,
+        }
+    }
+
+    /// The JSON payload of this request.
+    pub fn payload(&self) -> &Map<String, Value> {
+        match self {
+            Self::Chat { payload, .. }
+            | Self::Images { payload, .. }
+            | Self::Video { payload, .. } => payload,
         }
     }
 }
@@ -78,41 +114,23 @@ pub struct Send<'a> {
     pub timeout: Duration,
 }
 
-/// Sends one request through its transport: a video request (one that carries
-/// its point's video settings) through the video API, an image-generation one
-/// through the images API, the others as a streamed or a whole chat completion.
+/// Sends one request through its typed transport.
 ///
 /// The returned record is closed. HTTP and content failures carry their own
 /// classifiers; the request's one deadline is `request_deadline`, any other
 /// error `transport_failure`.
 pub async fn send(send: Send<'_>, request: &TaskRequest) -> Record {
-    // A JSON null field is left out of the body.
-    let payload: Map<String, Value> = request
-        .payload
-        .iter()
-        .filter(|(_, value)| !value.is_null())
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let url = format!(
-        "{}{}",
-        send.base_url.trim_end_matches('/'),
-        request.endpoint
-    );
-    let initial_prompt = if request.video.is_some() {
-        send.prompt_len
-    } else {
-        0
+    let endpoint = request.endpoint();
+    let url = format!("{}{endpoint}", send.base_url.trim_end_matches('/'));
+    let (initial_prompt, initial_shape) = match request {
+        TaskRequest::Video { shape, .. } => (send.prompt_len, Some(*shape)),
+        TaskRequest::Chat { .. } | TaskRequest::Images { .. } => (0, None),
     };
-    let initial_shape = request
-        .video
-        .is_some()
-        .then_some(request.video_shape)
-        .flatten();
     let mut record = Record::start(
         send.example,
         send.task,
         send.clock,
-        &request.endpoint,
+        endpoint,
         send.base_url,
         send.scheduled_time,
         initial_prompt,
@@ -120,14 +138,24 @@ pub async fn send(send: Send<'_>, request: &TaskRequest) -> Record {
         initial_shape,
     );
     let result = tokio::time::timeout(send.timeout, async {
-        if request.video.is_some() {
-            video::receive(send.client, send.clock, send.base_url, request, &mut record).await
-        } else if request.endpoint == IMAGES_GENERATIONS {
-            images::generations(send.client, send.clock, &url, &payload, &mut record).await
-        } else if request.stream {
-            chat_stream(&send, &url, &payload, &mut record).await
-        } else {
-            chat(&send, &url, &payload, &mut record).await
+        match request {
+            TaskRequest::Video { .. } => {
+                video::receive(send.client, send.clock, send.base_url, request, &mut record).await
+            }
+            TaskRequest::Images { payload, .. } => {
+                let payload = strip_nulls(payload);
+                images::generations(send.client, send.clock, &url, &payload, &mut record).await
+            }
+            TaskRequest::Chat {
+                payload, stream, ..
+            } => {
+                let payload = strip_nulls(payload);
+                if *stream {
+                    chat_stream(&send, &url, &payload, &mut record).await
+                } else {
+                    chat(&send, &url, &payload, &mut record).await
+                }
+            }
         }
     })
     .await;
@@ -137,6 +165,15 @@ pub async fn send(send: Send<'_>, request: &TaskRequest) -> Record {
         Err(_) => record.mark_deadline(send.timeout),
     }
     record
+}
+
+/// Omits JSON null fields before sending a chat or images request body.
+fn strip_nulls(payload: &Map<String, Value>) -> Map<String, Value> {
+    payload
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// A complete response: its status, body and content type.
@@ -322,18 +359,25 @@ impl Fold {
         record: &mut Record,
         status: &mut sse::Status,
     ) {
-        status.observe(event);
         self.last_event = Some(self.last_event.map_or(time, |last| last.max(time)));
         let payload = match event {
-            sse::Event::Done => return,
+            sse::Event::Done => {
+                status.observe(event, false);
+                return;
+            }
             sse::Event::ParseError(_) => {
+                status.observe(event, false);
                 record.add_chunk(time);
                 return;
             }
             sse::Event::Json(Value::Object(payload)) => payload,
-            sse::Event::Json(_) => return,
+            sse::Event::Json(_) => {
+                status.observe(event, false);
+                return;
+            }
         };
         record.add_chunk(time);
+        let mut has_tool_calls = false;
         for choice in payload
             .get("choices")
             .and_then(Value::as_array)
@@ -343,7 +387,7 @@ impl Fold {
             if let Some(choice) = choice.as_object() {
                 record.apply_choice(choice);
                 record.add_tokens(choice, Some(time));
-                record.add_tool_calls(choice);
+                has_tool_calls |= record.add_tool_calls(choice);
             }
         }
         if let Some(usage) = payload.get("usage").and_then(Value::as_object) {
@@ -351,6 +395,8 @@ impl Fold {
         }
         let content = sse::delta_text(payload);
         let images = sse::delta_images(payload);
+        let has_output = !content.is_empty() || !images.is_empty() || has_tool_calls;
+        status.observe(event, has_output);
         if !content.is_empty() {
             record.add_text(&content, Some(time), self.last_text, !self.image_since_text);
             self.last_text = Some(time);

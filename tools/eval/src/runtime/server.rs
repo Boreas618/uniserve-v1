@@ -1,11 +1,13 @@
 //! The processes of a deployment, from their launch until they and everything
 //! they started have ended.
 //!
-//! Each process runs as the leader of its own session, so its group (which its
-//! workers inherit) is signalled as a whole when it stops. Every process of a
-//! deployment runs with `XDG_RUNTIME_DIR` set to a directory the deployment
-//! creates, so the host services its processes start belong to it alone; they
-//! are stopped after the processes, their logs kept beside the first process's,
+//! Each process runs as the leader of its own session, so every process group
+//! in its session is signalled when it stops. Every process of a deployment
+//! runs with `XDG_RUNTIME_DIR` set to a private temporary directory the
+//! deployment creates, so every descendant and helper process (including
+//! `setsid` engine, transfer, and connector children) inherits ownership of
+//! that runtime directory; remaining processes owned by that runtime directory
+//! are stopped after the leaders, their logs kept beside the first process's,
 //! and the directory removed.
 //!
 //! A process whose profile states `ready_fd` is passed the write end of a pipe
@@ -19,19 +21,91 @@
 //! hold.
 
 use std::fs::File;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::spec::{Launch, Server};
 
-/// How long a stopped group, or a host service, may take to exit after SIGTERM
-/// before it is sent SIGKILL.
+/// How long a stopped session, or remaining runtime-owned processes, may take
+/// to exit after SIGTERM before SIGKILL is sent.
 const STOP_GRACE: Duration = Duration::from_secs(60);
+
+/// Poll interval for the bounded readiness-pipe reader thread so stop/cancel
+/// joins promptly without leaking a thread blocked for `Duration::MAX`.
+const READY_POLL: Duration = Duration::from_millis(200);
+
+/// Bounded background reader for a process's `--ready-fd` pipe.
+struct ReadyStream {
+    receiver: mpsc::Receiver<Result<Record, String>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ReadyStream {
+    fn spawn(read: OwnedFd) -> Result<Self> {
+        let (sender, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("eval-ready-fd".to_owned())
+            .spawn(move || {
+                let mut reader = service::ReadyReader::new(read);
+                while !stop_flag.load(Ordering::Acquire) {
+                    match reader.next::<serde_json::Value>(READY_POLL) {
+                        Ok(Some(record)) => {
+                            let serving = record.state == service::State::Serving;
+                            if sender.send(Ok(record)).is_err() || serving {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
+                        Err(error) => {
+                            let _ = sender.send(Err(error.to_string()));
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("starting readiness reader thread")?;
+        Ok(Self {
+            receiver,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop_sync(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    async fn stop_async(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = thread.join();
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for ReadyStream {
+    fn drop(&mut self) {
+        self.stop_sync();
+    }
+}
 
 /// One server process.
 struct Process {
@@ -39,11 +113,12 @@ struct Process {
     launch: Launch,
     log: PathBuf,
     child: Option<Child>,
+    exit_status: Option<ExitStatus>,
     started: Option<Instant>,
     /// Seconds from the launch until the process was first found ready.
     startup_s: Option<f64>,
     /// The readiness records of a process that reports them, as they arrive.
-    records: Option<mpsc::Receiver<Record>>,
+    records: Option<ReadyStream>,
     /// The admin socket the record that states it serves names.
     admin: Option<PathBuf>,
     /// The client endpoint the record that states it serves names, as an HTTP
@@ -53,33 +128,6 @@ struct Process {
 
 /// A readiness record, its settings kept as the server wrote them.
 type Record = service::Readiness<serde_json::Value>;
-
-/// A pipe for readiness records: its read end and its write end, both
-/// close-on-exec.
-fn pipe() -> Result<(OwnedFd, OwnedFd)> {
-    let mut ends = [0; 2];
-    // SAFETY: pipe2(2) writes two descriptors into the array it is given.
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: both descriptors were just created and nothing else owns them.
-    Ok(unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) })
-}
-
-/// Reads records from `read` on a thread of its own until the server closes
-/// its end, which it does once it serves or when it ends.
-fn read_records(read: OwnedFd) -> mpsc::Receiver<Record> {
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut reader = service::ReadyReader::new(read);
-        while let Ok(Some(record)) = reader.next::<serde_json::Value>(Duration::MAX) {
-            if sender.send(record).is_err() {
-                break;
-            }
-        }
-    });
-    receiver
-}
 
 impl Process {
     fn start(&mut self) -> Result<()> {
@@ -98,32 +146,20 @@ impl Process {
             .stdout(log.try_clone()?)
             .stderr(log);
         let ready = if self.profile.ready_fd {
-            let (read, write) = pipe()?;
+            let (read, write) = service::pipe_cloexec().context("creating readiness pipe")?;
             command.args(["--ready-fd", &write.as_raw_fd().to_string()]);
             Some((read, write))
         } else {
             None
         };
-        // The descriptor the child inherits, its close-on-exec flag cleared
-        // in the child alone.
-        let inherited = ready.as_ref().map(|(_, write)| write.as_raw_fd());
-        // A new session makes the process the leader of its own group.
-        // SAFETY: setsid(2) and fcntl(2) are async-signal-safe, the only calls
-        // made between fork and exec.
-        unsafe {
-            std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(fd) = inherited
-                    && libc::fcntl(fd, libc::F_SETFD, 0) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        // A new session makes the process the leader of its own session/group,
+        // and the child alone inherits the readiness pipe's write end.
+        service::lead_session(&mut command);
+        if let Some((_, write)) = &ready {
+            service::inherit(&mut command, [write.as_fd()]);
         }
         self.started = Some(Instant::now());
+        self.exit_status = None;
         self.child = Some(
             command
                 .spawn()
@@ -132,39 +168,78 @@ impl Process {
         // The write end is the child's alone now, so its exit ends the reader.
         if let Some((read, write)) = ready {
             drop(write);
-            self.records = Some(read_records(read));
+            self.records = Some(ReadyStream::spawn(read)?);
         }
         Ok(())
+    }
+
+    async fn finish_ready_reader(&mut self) {
+        if let Some(mut records) = self.records.take() {
+            records.stop_async().await;
+        }
     }
 
     /// Ready: a process that reports readiness records has reported that it
     /// serves; any other's listener accepts a connection and, when the profile
     /// names a readiness path, that path responds 200 (a server that listens
     /// before it can serve responds to an error status there until it can).
-    async fn ready(&mut self) -> bool {
-        if let Some(records) = &self.records {
-            while let Ok(record) = records.try_recv() {
-                if record.state == service::State::Serving {
-                    self.admin = record
-                        .endpoints
-                        .admin
-                        .as_ref()
-                        .and_then(|endpoint| endpoint.path())
-                        .map(Path::to_path_buf);
-                    self.client = record
-                        .endpoints
-                        .client
-                        .as_ref()
-                        .and_then(|endpoint| origin(endpoint, &self.profile.host));
-                    self.records = None;
-                    return true;
+    ///
+    /// # Errors
+    ///
+    /// Immediately when a `ready_fd` process closes its readiness pipe or sends
+    /// a malformed record before reporting `serving`.
+    async fn ready(&mut self, client: &reqwest::Client) -> Result<bool> {
+        if self.records.is_some() {
+            loop {
+                let recv = self
+                    .records
+                    .as_ref()
+                    .map(|stream| stream.receiver.try_recv());
+                match recv {
+                    Some(Ok(Ok(record))) => {
+                        if record.state == service::State::Serving {
+                            self.admin = record
+                                .endpoints
+                                .admin
+                                .as_ref()
+                                .and_then(|endpoint| endpoint.path())
+                                .map(Path::to_path_buf);
+                            self.client = record
+                                .endpoints
+                                .client
+                                .as_ref()
+                                .and_then(|endpoint| origin(endpoint, &self.profile.host));
+                            self.finish_ready_reader().await;
+                            return Ok(true);
+                        }
+                    }
+                    Some(Ok(Err(error))) => {
+                        self.finish_ready_reader().await;
+                        bail!(
+                            "reading readiness record failed ({error}); see {}",
+                            self.log.display()
+                        );
+                    }
+                    Some(Err(mpsc::TryRecvError::Empty)) => return Ok(false),
+                    Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
+                        self.finish_ready_reader().await;
+                        if let Some(status) = self.poll_exit() {
+                            bail!(
+                                "server exited with {status} before serving; see {}",
+                                self.log.display()
+                            );
+                        }
+                        bail!(
+                            "server closed its readiness descriptor before serving; see {}",
+                            self.log.display()
+                        );
+                    }
                 }
             }
-            return false;
         }
         if self.profile.ready_fd {
             // Its serving record was read before.
-            return true;
+            return Ok(true);
         }
         let address = format!("{}:{}", self.profile.host, self.profile.port);
         let connected = tokio::time::timeout(
@@ -173,46 +248,84 @@ impl Process {
         )
         .await;
         if !matches!(connected, Ok(Ok(_))) {
-            return false;
+            return Ok(false);
         }
         let Some(path) = &self.profile.ready_path else {
-            return true;
+            return Ok(true);
         };
-        let client = reqwest::Client::new();
-        matches!(
-            client.get(format!("http://{address}{path}")).timeout(Duration::from_secs(5)).send().await,
+        Ok(matches!(
+            client
+                .get(format!("http://{address}{path}"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await,
             Ok(response) if response.status().as_u16() == 200
-        )
+        ))
+    }
+
+    fn poll_exit(&mut self) -> Option<ExitStatus> {
+        if self.exit_status.is_some() {
+            return self.exit_status;
+        }
+        let status = self.child.as_mut()?.try_wait().ok().flatten()?;
+        self.exit_status = Some(status);
+        Some(status)
     }
 
     fn exited(&mut self) -> bool {
-        match &mut self.child {
-            None => true,
-            Some(child) => child.try_wait().ok().flatten().is_some(),
+        if self.child.is_none() {
+            return true;
         }
+        self.poll_exit().is_some()
     }
 
-    /// Stops the process's group: SIGTERM whether or not the process still
-    /// runs (its workers inherit the group, and after an abrupt exit nothing
-    /// else stops them), SIGKILL to what remains after the grace period.
-    fn stop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        // The process's pid names its group; the kernel reuses it only once the
-        // group is empty.
-        let group = child.id() as i32;
-        signal_group(group, libc::SIGTERM);
-        let deadline = Instant::now() + STOP_GRACE;
-        while (child.try_wait().ok().flatten().is_none() || group_exists(group))
-            && Instant::now() < deadline
+    /// Stops every process group in the process's session asynchronously:
+    /// SIGTERM, then SIGKILL to what remains after the grace period.
+    async fn stop_async(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let leader = child.id() as libc::pid_t;
+            let mut reaped = self.exit_status.is_some();
+            if !reaped {
+                service::session::signal(leader, libc::SIGTERM);
+                let deadline = Instant::now() + STOP_GRACE;
+                loop {
+                    if !reaped && let Ok(Some(status)) = child.try_wait() {
+                        self.exit_status = Some(status);
+                        reaped = true;
+                    }
+                    if reaped && service::session::members(leader).is_empty() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if !reaped || !service::session::members(leader).is_empty() {
+                    service::session::signal(leader, libc::SIGKILL);
+                }
+                if !reaped {
+                    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+                }
+            }
+        }
+        self.finish_ready_reader().await;
+    }
+
+    /// Emergency synchronous stop used only by [`Drop`] outside a multi-thread
+    /// Tokio runtime when a caller drops [`Deployment`] without awaiting
+    /// [`Deployment::stop`].
+    fn force_stop_on_drop(&mut self) {
+        if let Some(mut child) = self.child.take()
+            && self.exit_status.is_none()
         {
-            std::thread::sleep(Duration::from_millis(100));
+            let leader = child.id() as libc::pid_t;
+            service::session::signal(leader, libc::SIGKILL);
+            let _ = child.wait();
         }
-        if child.try_wait().ok().flatten().is_none() || group_exists(group) {
-            signal_group(group, libc::SIGKILL);
+        if let Some(mut records) = self.records.take() {
+            records.stop_sync();
         }
-        let _ = child.wait();
     }
 }
 
@@ -232,18 +345,6 @@ fn origin(endpoint: &service::Endpoint, profile_host: &str) -> Option<String> {
     } else {
         format!("http://{host}:{port}")
     })
-}
-
-fn signal_group(group: i32, signal: i32) {
-    // SAFETY: killpg(2) takes a group and a signal and touches no memory.
-    unsafe {
-        libc::killpg(group, signal);
-    }
-}
-
-fn group_exists(group: i32) -> bool {
-    // SAFETY: as above; signal 0 only tests for members.
-    unsafe { libc::killpg(group, 0) == 0 }
 }
 
 /// Every process of one deployment: replicas launch together so their loading
@@ -281,6 +382,7 @@ impl Deployment {
                         launch,
                         log,
                         child: None,
+                        exit_status: None,
                         started: None,
                         startup_s: None,
                         records: None,
@@ -292,7 +394,7 @@ impl Deployment {
             runtime: Some(runtime),
         };
         if let Err(error) = deployment.ready(timeout).await {
-            deployment.stop()?;
+            deployment.stop().await?;
             return Err(error);
         }
         Ok(deployment)
@@ -302,21 +404,19 @@ impl Deployment {
         for process in &mut self.processes {
             process.start()?;
         }
+        let client = reqwest::Client::new();
         let deadline = Instant::now() + timeout;
         for process in &mut self.processes {
             loop {
                 if process.exited() {
-                    let code = process
-                        .child
-                        .as_mut()
-                        .and_then(|child| child.try_wait().ok().flatten());
+                    let code = process.exit_status;
                     bail!(
                         "server exited with {}; see {}",
                         code.map_or("an unknown status".into(), |status| status.to_string()),
                         process.log.display()
                     );
                 }
-                if process.ready().await {
+                if process.ready(&client).await? {
                     process.startup_s = process
                         .started
                         .map(|started| started.elapsed().as_secs_f64());
@@ -383,20 +483,16 @@ impl Deployment {
     }
 
     /// The deployment's processes in increasing order: the members of each
-    /// server's group, every descendant of a server (which includes the
-    /// processes it starts in groups of their own), and the host services serving
-    /// inside its runtime directory, which run in sessions of their own.
+    /// server's group or session, every descendant of a server, and every
+    /// process owned by the deployment's temporary runtime directory.
     pub fn pids(&self) -> Vec<u32> {
         let roots: Vec<u32> = self
             .processes
             .iter()
             .filter_map(|process| process.child.as_ref().map(Child::id))
             .collect();
-        let runtime = self
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.path().join("hlse"));
-        deployment_pids(&roots, runtime.as_deref())
+        let runtime = self.runtime.as_ref().map(tempfile::TempDir::path);
+        deployment_pids(&roots, runtime)
     }
 
     /// A reader of [`Deployment::pids`] that a timeline's changes call at their
@@ -410,26 +506,48 @@ impl Deployment {
         let runtime = self
             .runtime
             .as_ref()
-            .map(|runtime| runtime.path().join("hlse"));
+            .map(|runtime| runtime.path().to_path_buf());
         move || deployment_pids(&roots, runtime.as_deref())
     }
 
-    /// Stops every process, then the host services they started, keeping each
-    /// service's log beside the first process's as `<log stem>.<service>.log`.
+    /// Stops every server session asynchronously, then any remaining processes
+    /// owned by the deployment's runtime directory (such as orphaned `setsid`
+    /// engine, transfer, or connector helpers), keeping service logs beside the
+    /// first process's as `<log stem>.<name>`.
     ///
     /// # Errors
     ///
-    /// When a host service still runs after SIGKILL: it holds the deployment's
-    /// storage, so no later point may start on this host.
-    pub fn stop(&mut self) -> Result<()> {
+    /// When a runtime-owned process still runs after SIGKILL: it may still hold
+    /// device storage, so no later point may start on this host.
+    pub async fn stop(&mut self) -> Result<()> {
         for process in &mut self.processes {
-            process.stop();
+            process.stop_async().await;
         }
         let Some(runtime) = self.runtime.take() else {
             return Ok(());
         };
-        let services = runtime.path().join("hlse");
-        let stopped = stop_services(&services);
+        let stopped = stop_runtime_processes_async(runtime.path()).await;
+        self.keep_service_logs(runtime.path());
+        drop(runtime);
+        stopped
+    }
+
+    fn force_stop_on_drop(&mut self) {
+        for process in &mut self.processes {
+            process.force_stop_on_drop();
+        }
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        for pid in runtime_pids(runtime.path()) {
+            let _ = super::load::send_signal(pid, libc::SIGKILL);
+        }
+        self.keep_service_logs(runtime.path());
+        drop(runtime);
+    }
+
+    fn keep_service_logs(&self, runtime_dir: &Path) {
+        let services = runtime_dir.join("hlse");
         if let Some(first) = self.processes.first()
             && let Ok(entries) = std::fs::read_dir(&services)
         {
@@ -461,25 +579,38 @@ impl Deployment {
                 }
             }
         }
-        drop(runtime);
-        stopped
     }
 }
 
 impl Drop for Deployment {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let active = self.runtime.is_some()
+            || self
+                .processes
+                .iter()
+                .any(|process| process.child.is_some() || process.records.is_some());
+        if !active {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            let _ = tokio::task::block_in_place(|| handle.block_on(self.stop()));
+        } else {
+            self.force_stop_on_drop();
+        }
     }
 }
 
-/// One `/proc/<pid>/stat`'s parent and group.
-fn stat(pid: u32) -> Option<(u32, u32, char)> {
+/// One `/proc/<pid>/stat`'s parent, process group, session, and state.
+fn stat(pid: u32) -> Option<(u32, u32, u32, char)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // After the parenthesized command name: the state, the parent, the group.
+    // After the parenthesized command name: state, ppid, pgrp, session.
     let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
     Some((
         fields.get(1)?.parse().ok()?,
         fields.get(2)?.parse().ok()?,
+        fields.get(3)?.parse().ok()?,
         fields.first()?.chars().next()?,
     ))
 }
@@ -493,15 +624,18 @@ fn processes() -> Vec<u32> {
         .collect()
 }
 
-fn deployment_pids(roots: &[u32], services: Option<&Path>) -> Vec<u32> {
+fn deployment_pids(roots: &[u32], runtime_dir: Option<&Path>) -> Vec<u32> {
     let mut parents = std::collections::BTreeMap::new();
     let mut members = std::collections::BTreeSet::new();
     for pid in processes() {
-        let Some((parent, group, _)) = stat(pid) else {
+        let Some((parent, group, session, state)) = stat(pid) else {
             continue;
         };
+        if matches!(state, 'Z' | 'X') {
+            continue;
+        }
         parents.insert(pid, parent);
-        if roots.contains(&group) {
+        if roots.contains(&group) || roots.contains(&session) {
             members.insert(pid);
         }
     }
@@ -527,59 +661,77 @@ fn deployment_pids(roots: &[u32], services: Option<&Path>) -> Vec<u32> {
             members.insert(pid);
         }
     }
-    if let Some(services) = services {
-        members.extend(service_pids(services));
+    if let Some(runtime_dir) = runtime_dir {
+        members.extend(runtime_pids(runtime_dir));
     }
     members.into_iter().collect()
 }
 
-/// The processes serving a socket inside `services`: a host service runs as
-/// `<executable> <service> serve --socket <path>`.
-fn service_pids(services: &Path) -> Vec<u32> {
-    let prefix = format!("{}/", services.display());
+/// Live processes belonging to this deployment's private temporary
+/// `XDG_RUNTIME_DIR`: any process (other than this evaluator) inheriting
+/// `XDG_RUNTIME_DIR=<runtime_dir>` or referencing a path inside
+/// `<runtime_dir>/hlse/` on its command line. This catches orphaned `setsid`
+/// children (engine, transfer server, Mooncake connector, media helper)
+/// without matching legacy `serve --socket` command lines.
+fn runtime_pids(runtime_dir: &Path) -> Vec<u32> {
+    let own = std::process::id();
+    let env_entry = format!("XDG_RUNTIME_DIR={}", runtime_dir.display());
+    let hlse_prefix = format!("{}/", runtime_dir.join("hlse").display());
     processes()
         .into_iter()
-        .filter(|pid| {
-            let Ok(command) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-                return false;
-            };
-            let arguments: Vec<&[u8]> = command.split(|byte| *byte == 0).collect();
-            arguments.contains(&b"serve".as_slice())
-                && arguments
-                    .iter()
-                    .any(|argument| argument.starts_with(prefix.as_bytes()))
+        .filter(|&pid| pid != own && alive(pid))
+        .filter(|&pid| {
+            let owns_env = std::fs::read(format!("/proc/{pid}/environ"))
+                .map(|bytes| {
+                    bytes
+                        .split(|byte| *byte == 0)
+                        .any(|entry| entry == env_entry.as_bytes())
+                })
+                .unwrap_or(false);
+            if owns_env {
+                return true;
+            }
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|bytes| {
+                    bytes
+                        .split(|byte| *byte == 0)
+                        .any(|arg| arg.starts_with(hlse_prefix.as_bytes()))
+                })
+                .unwrap_or(false)
         })
         .collect()
 }
 
 fn alive(pid: u32) -> bool {
-    stat(pid).is_some_and(|(_, _, state)| state != 'Z')
+    stat(pid).is_some_and(|(_, _, _, state)| !matches!(state, 'Z' | 'X'))
 }
 
-/// Stops every host service serving inside `services` and waits for it: SIGTERM,
-/// then SIGKILL to one still running after the grace period. The services are
-/// not children of this process, so their exit is their disappearance from
-/// `/proc`.
-fn stop_services(services: &Path) -> Result<()> {
-    let mut pids = service_pids(services);
+/// Stops every remaining process owned by `runtime_dir` asynchronously:
+/// SIGTERM, then SIGKILL to any process still running after [`STOP_GRACE`].
+async fn stop_runtime_processes_async(runtime_dir: &Path) -> Result<()> {
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        for pid in &pids {
-            // SAFETY: kill(2) touches no memory of this process.
-            unsafe {
-                libc::kill(*pid as i32, signal);
-            }
+        let mut pids = runtime_pids(runtime_dir);
+        if pids.is_empty() {
+            return Ok(());
+        }
+        for &pid in &pids {
+            let _ = super::load::send_signal(pid, signal);
         }
         let deadline = Instant::now() + STOP_GRACE;
         while !pids.is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(100)).await;
             pids.retain(|pid| alive(*pid));
         }
         if pids.is_empty() {
             return Ok(());
         }
     }
+    let remaining = runtime_pids(runtime_dir);
+    if remaining.is_empty() {
+        return Ok(());
+    }
     bail!(
-        "host services {pids:?} of {} did not exit after SIGKILL",
-        services.display()
+        "deployment processes {remaining:?} of {} did not exit after SIGKILL",
+        runtime_dir.display()
     )
 }
