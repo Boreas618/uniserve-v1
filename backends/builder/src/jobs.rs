@@ -121,15 +121,6 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
-/// The `builder_config.peak_memory` option that bounds a compile job of toolchain `kind`.
-const fn option(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Triton => "triton",
-        Kind::CuteDsl => "cute_dsl",
-        Kind::Nvcc => "cuda",
-    }
-}
-
 /// The reservation of one compile job of toolchain `kind` under `peak_memory`.
 const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
     match kind {
@@ -340,16 +331,7 @@ fn read_misses(misses: &Path) -> Vec<Miss> {
     let found: BTreeSet<Miss> = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Miss>(line).ok())
-        .filter(|miss| {
-            miss.pin
-                .bytes()
-                .next()
-                .is_some_and(|first| first.is_ascii_alphanumeric())
-                && miss
-                    .pin
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-        })
+        .filter(|miss| crate::cargo::is_safe_name(&miss.pin))
         .collect();
     found.into_iter().collect()
 }
@@ -486,41 +468,96 @@ impl Jobs {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let order = lpt_order(requests);
+
+        // Fast path & deduplication: satisfy cache hits immediately without spawning threads, and
+        // group cache misses by `Key` so duplicate requests in one batch compile once.
+        let mut results: Vec<Option<PathBuf>> = vec![None; requests.len()];
+        let mut unique_misses: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut by_key: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
+        for (index, request) in requests.iter().enumerate() {
+            if let Some(found) = self.cache.find(&request.key) {
+                results[index] = Some(found);
+                continue;
+            }
+            if let Some(&slot) = by_key.get(&request.key) {
+                unique_misses[slot].1.push(index);
+            } else {
+                let slot = unique_misses.len();
+                by_key.insert(request.key.clone(), slot);
+                unique_misses.push((index, vec![index]));
+            }
+        }
+        if unique_misses.is_empty() {
+            return Ok(results.into_iter().flatten().collect());
+        }
+
+        let miss_requests: Vec<&Request> = unique_misses
+            .iter()
+            .map(|(rep, _)| &requests[*rep])
+            .collect();
+        let order = lpt_order(&miss_requests);
+        let workers = self.max_jobs.clamp(1, unique_misses.len());
+        // Divide the global `max_jobs` budget across concurrent workers so total compiler
+        // processes never oversubscribe by `max_jobs^2`.
+        let per_job_jobs = (self.max_jobs / workers).max(1);
         let next = AtomicUsize::new(0);
-        let found: Mutex<Vec<Option<Result<PathBuf>>>> =
-            Mutex::new((0..requests.len()).map(|_| None).collect());
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let outcomes: Mutex<Vec<Option<Result<PathBuf>>>> =
+            Mutex::new((0..unique_misses.len()).map(|_| None).collect());
 
         std::thread::scope(|scope| {
-            for _ in 0..self.max_jobs.clamp(1, requests.len().max(1)) {
+            for _ in 0..workers {
                 scope.spawn(|| {
                     loop {
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
                         let pos = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&index) = order.get(pos) else {
+                        let Some(&slot) = order.get(pos) else {
                             break;
                         };
-                        let result = self.one(&requests[index]);
-                        found
+                        let result = self.one(miss_requests[slot], per_job_jobs);
+                        if result.is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
+                        outcomes
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)[index] =
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] =
                             Some(result);
                     }
                 });
             }
         });
 
-        found
+        let outcomes = outcomes
             .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut first_error: Option<Error> = None;
+        for (slot, outcome) in outcomes.into_iter().enumerate() {
+            match outcome {
+                Some(Ok(path)) => {
+                    for &index in &unique_misses[slot].1 {
+                        results[index] = Some(path.clone());
+                    }
+                }
+                Some(Err(error)) if first_error.is_none() => {
+                    first_error = Some(error);
+                }
+                Some(Err(_)) | None => {}
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+
+        results
             .into_iter()
-            .map(|result| {
-                result.unwrap_or_else(|| Err(Error::Constants("a request was not run".to_owned())))
-            })
+            .map(|path| path.ok_or_else(|| Error::Constants("a request was not run".to_owned())))
             .collect()
     }
 
     /// The module of one request: found, or compiled by a job once this process holds its key.
-    fn one(&self, request: &Request) -> Result<PathBuf> {
+    fn one(&self, request: &Request, per_job_jobs: usize) -> Result<PathBuf> {
         if let Some(found) = self.cache.find(&request.key) {
             return Ok(found);
         }
@@ -551,9 +588,9 @@ impl Jobs {
             let workspace = staged.with_extension("work");
             let misses = staged.with_extension("misses");
             let compiled = self.run(
-                environment,
-                toolchain,
+                (environment, toolchain),
                 request,
+                per_job_jobs,
                 &workspace,
                 &staged,
                 &misses,
@@ -602,9 +639,9 @@ impl Jobs {
     /// and its output in the log, recording each pinned file the cache lacks in `misses`.
     fn run(
         &self,
-        environment: &Environment,
-        toolchain: &Toolchain,
+        (environment, toolchain): (&Environment, &Toolchain),
         request: &Request,
+        per_job_jobs: usize,
         workspace: &Path,
         output: &Path,
         misses: &Path,
@@ -634,7 +671,7 @@ impl Jobs {
             package: workspace,
             output,
             target: serde_json::Value::Object(target),
-            jobs: self.max_jobs,
+            jobs: per_job_jobs,
             cache: &self.pins,
             misses,
             toolchain,
@@ -689,7 +726,7 @@ impl Jobs {
                 "compile job exceeded memory limit ({observed} bytes > {limit} bytes) and was \
                  killed: a package whose module needs more states it as \
                  `builder_config.peak_memory.{}`",
-                option(request.source.kind())
+                request.source.kind().name()
             ))),
         }
     }
@@ -770,11 +807,11 @@ fn schedule_weight(request: &Request) -> (u8, usize, usize) {
 }
 
 /// Indices `0..requests.len()` sorted by descending [`schedule_weight`] with stable tie-breaking.
-fn lpt_order(requests: &[Request]) -> Vec<usize> {
+fn lpt_order<R: std::borrow::Borrow<Request>>(requests: &[R]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..requests.len()).collect();
     order.sort_by(|&a, &b| {
-        schedule_weight(&requests[b])
-            .cmp(&schedule_weight(&requests[a]))
+        schedule_weight(requests[b].borrow())
+            .cmp(&schedule_weight(requests[a].borrow()))
             .then_with(|| a.cmp(&b))
     });
     order

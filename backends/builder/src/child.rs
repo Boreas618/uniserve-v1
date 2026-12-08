@@ -310,9 +310,17 @@ impl Child {
             envp.iter().map(|entry| entry.as_ptr()).collect();
         envp_pointers.push(std::ptr::null());
 
-        // The program's CPU time is bounded beside its wall-clock time, a bound that holds for
-        // each of its processes even if every other bound failed.
-        let seconds = self.timeout.as_secs().saturating_add(1).max(1);
+        // `RLIMIT_CPU` counts cumulative CPU seconds across all threads of a process, so scale
+        // the safety-net ceiling by host parallelism to avoid SIGXCPU killing a multi-threaded
+        // compiler (`nvcc`/`rustc`) before the wall-clock timeout expires.
+        let threads =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) as u64;
+        let seconds = self
+            .timeout
+            .as_secs()
+            .saturating_add(1)
+            .max(1)
+            .saturating_mul(threads);
         let prepared = Prepared {
             program: program.as_ptr(),
             argv: argv_pointers.as_ptr(),
@@ -356,6 +364,8 @@ impl Child {
         // Until the program executed, the tree's resident pages are the base's (the module's
         // documentation), so its memory is read only from then on.
         let mut executed = false;
+        let mut last_memory_check: Option<Instant> = None;
+        const MEMORY_POLL: Duration = Duration::from_millis(100);
         loop {
             streams.pump(POLL);
             if reaped(reaper) {
@@ -372,7 +382,8 @@ impl Child {
                 });
             } else if self.memory > 0 {
                 executed = executed || ended(&exec_read);
-                if executed {
+                if executed && last_memory_check.is_none_or(|prev| prev.elapsed() >= MEMORY_POLL) {
+                    last_memory_check = Some(Instant::now());
                     let observed = held_memory(reaper as u32);
                     if observed > self.memory {
                         limited = Some(Outcome::MemoryExceeded {
@@ -658,8 +669,9 @@ unsafe fn start(prepared: &Prepared) -> ! {
 unsafe fn kill_tree(program: libc::pid_t, status: &mut Option<libc::c_int>) {
     // SAFETY: as in `reap`: async-signal-safe system calls, reading into a stack buffer.
     unsafe {
-        libc::kill(-program, libc::SIGKILL);
         loop {
+            libc::kill(-program, libc::SIGKILL);
+            let mut signalled = false;
             let listed = libc::open(CHILDREN.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
             if listed >= 0 {
                 let mut buffer = [0_u8; 512];
@@ -677,6 +689,8 @@ unsafe fn kill_tree(program: libc::pid_t, status: &mut Option<libc::c_int>) {
                         } else {
                             if pid > 0 {
                                 libc::kill(pid, libc::SIGKILL);
+                                libc::kill(-pid, libc::SIGKILL);
+                                signalled = true;
                             }
                             pid = 0;
                         }
@@ -684,21 +698,53 @@ unsafe fn kill_tree(program: libc::pid_t, status: &mut Option<libc::c_int>) {
                 }
                 if pid > 0 {
                     libc::kill(pid, libc::SIGKILL);
+                    libc::kill(-pid, libc::SIGKILL);
+                    signalled = true;
                 }
                 libc::close(listed);
             }
 
-            let mut raw = 0;
-            let reaped = libc::waitpid(-1, &mut raw, 0);
-            if reaped < 0 {
-                if errno() == libc::EINTR {
+            // Reap all currently terminated children without blocking forever if a grandchild
+            // was reparented after reading `/proc/thread-self/children`; if living children
+            // remain and none exited yet, loop immediately after a short nanosleep to re-signal.
+            let mut reaped_any = false;
+            loop {
+                let mut raw = 0;
+                let reaped = libc::waitpid(-1, &mut raw, libc::WNOHANG);
+                if reaped > 0 {
+                    reaped_any = true;
+                    if reaped == program && status.is_none() {
+                        *status = Some(raw);
+                    }
                     continue;
                 }
-                // `ECHILD`: the tree is gone.
+                if reaped < 0 {
+                    if errno() == libc::EINTR {
+                        continue;
+                    }
+                    // `ECHILD`: every descendant in the subreaper tree is gone.
+                    return;
+                }
                 break;
             }
-            if reaped == program && status.is_none() {
-                *status = Some(raw);
+            if !reaped_any {
+                if !signalled {
+                    // Nothing left in `/proc/thread-self/children`, wait once for any straggler.
+                    let mut raw = 0;
+                    let reaped = libc::waitpid(-1, &mut raw, 0);
+                    if reaped < 0 && errno() != libc::EINTR {
+                        return;
+                    }
+                    if reaped == program && status.is_none() {
+                        *status = Some(raw);
+                    }
+                } else {
+                    let pause = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 1_000_000,
+                    };
+                    libc::nanosleep(&pause, std::ptr::null_mut());
+                }
             }
         }
     }
@@ -733,25 +779,53 @@ unsafe fn close_others(keep: &[RawFd]) {
     let sorted = &mut sorted[..count];
     sorted.sort_unstable();
 
+    let mut close_range_ok = true;
     let mut first: libc::c_uint = 0;
     for &fd in sorted.iter() {
         let fd = fd as libc::c_uint;
         if fd > first {
             // SAFETY: closes descriptors of this process alone, none of them one it keeps.
-            unsafe {
-                libc::syscall(libc::SYS_close_range, first, fd - 1, 0 as libc::c_uint);
+            if unsafe { libc::syscall(libc::SYS_close_range, first, fd - 1, 0 as libc::c_uint) } < 0
+            {
+                close_range_ok = false;
+                break;
             }
         }
         first = fd + 1;
     }
-    // SAFETY: closes every descriptor above the last one this process keeps.
-    unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            first,
-            libc::c_uint::MAX,
-            0 as libc::c_uint,
-        );
+    if close_range_ok {
+        // SAFETY: closes every descriptor above the last one this process keeps.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            )
+        } == 0
+        {
+            return;
+        }
+    }
+
+    // Fallback when `SYS_close_range` is unavailable (`ENOSYS`/seccomp): close up to `RLIMIT_NOFILE`.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: reads this process's own fd limit and closes descriptors not in `sorted`.
+    let upper = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        (limit.rlim_cur as RawFd).clamp(0, 65536)
+    } else {
+        4096
+    };
+    for fd in 0..upper {
+        if !sorted.contains(&fd) {
+            // SAFETY: closes a descriptor not in `keep`.
+            unsafe {
+                libc::close(fd);
+            }
+        }
     }
 }
 
@@ -869,6 +943,10 @@ fn without_profiler(mut environment: Vec<(OsString, OsString)>) -> Vec<(OsString
     environment.retain(|(key, _)| {
         let key = key.as_bytes();
         !(key == b"CUDA_INJECTION64_PATH"
+            || key == b"LD_AUDIT"
+            || key == b"PYTHONPATH"
+            || key == b"PYTHONSTARTUP"
+            || key == b"PYTHONHOME"
             || key.starts_with(b"NSYS_")
             || key.starts_with(b"QUADD_"))
     });
@@ -1152,7 +1230,7 @@ fn ended(fd: &OwnedFd) -> bool {
 
 /// The Landlock ruleset of a child: what it may write and read.
 mod landlock {
-    use std::ffi::CString;
+    use std::ffi::{CString, OsStr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -1312,16 +1390,24 @@ mod landlock {
             }
         }
         for directory in ways {
+            let is_cache_root = protected.iter().any(|dir| {
+                dir.parent() == Some(directory) && dir.file_name() == Some(OsStr::new(".keys"))
+            });
             let Ok(entries) = std::fs::read_dir(directory) else {
                 continue;
             };
             for entry in entries.flatten() {
+                // Inside a writable compile cache root (the parent of `.keys`), skip compiled
+                // module directories (64-hex keys), staging dirs, locks, and logs: no toolchain
+                // child reads other compiled modules, and skipping them eliminates O(N_modules)
+                // `open(O_PATH)` + `stat` + `landlock_add_rule` RPC storms on shared NFS caches.
+                if is_cache_root && is_cache_internal_entry(&entry.file_name()) {
+                    continue;
+                }
                 // An entry that leads into a protected directory, or above one (the next
                 // directory on its way, a symbolic link to it, or to one of the directories that
                 // hold it), would grant it. `directory` is canonical, as every directory on the
-                // way to a canonical one is, so only a symbolic link needs resolving: a writable
-                // root on a network file system lists a module per entry, each resolution a
-                // round trip per component.
+                // way to a canonical one is, so only a symbolic link needs resolving.
                 let real = match entry.file_type() {
                     Ok(kind) if !kind.is_symlink() => entry.path(),
                     _ => match entry.path().canonicalize() {
@@ -1339,6 +1425,19 @@ mod landlock {
             }
         }
         Ok(())
+    }
+
+    /// Whether `name` is an internal entry of a compile cache writable root that no compile child
+    /// needs read rules for: a 64-hex compiled module key, `.staged-*`, `.locks`, or `.logs`.
+    fn is_cache_internal_entry(name: &OsStr) -> bool {
+        let bytes = name.as_bytes();
+        bytes == b".locks"
+            || bytes == b".logs"
+            || bytes.starts_with(b".staged-")
+            || (bytes.len() == 64
+                && bytes
+                    .iter()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
     }
 
     /// Adds the rule granting `rights` beneath `path` (on `path` itself for a file); a path that
@@ -1362,7 +1461,12 @@ mod landlock {
         }
         // SAFETY: `fd` was just opened and is owned by nothing else.
         let parent = unsafe { OwnedFd::from_raw_fd(fd) };
-        let directory = std::fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+        // Query file mode via `fstat` on the already-open `O_PATH` fd rather than issuing a
+        // second path-based `stat` RPC.
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fstat` initializes `st` on success for the valid owned descriptor `parent`.
+        let directory = unsafe { libc::fstat(parent.as_raw_fd(), st.as_mut_ptr()) } == 0
+            && unsafe { (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFDIR };
         let rights = match directory {
             true => rights,
             false => rights & FILE_RIGHTS,

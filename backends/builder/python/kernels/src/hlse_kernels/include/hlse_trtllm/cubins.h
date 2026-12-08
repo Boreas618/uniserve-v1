@@ -181,6 +181,12 @@ extern "C" int32_t hlse_load(hlse_load_call* call, void* /* stream */) {
   }
   auto& stated = hlse::trtllm::directory();
   std::lock_guard<std::mutex> held(stated.mutex);
+  if (!stated.path.empty() && stated.path != call->directory) {
+    std::snprintf(call->error, sizeof(call->error),
+                  "hlse_load directory mismatch: already bound to %s, got %s",
+                  stated.path.c_str(), call->directory);
+    return 1;
+  }
   stated.path = call->directory;
   return 0;
 }

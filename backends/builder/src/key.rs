@@ -164,31 +164,57 @@ impl Key {
     ///
     /// # Errors
     ///
-    /// [`Error::Constants`] when two constants share a name: a compilation binds a name once.
+    /// [`Error::Constants`] when two files share a path, two constants share a name, or a float
+    /// constant is non-finite (`NaN`/`±Inf`).
     pub fn of<S: AsRef<str>>(
         (kind, module, kernel): (Kind, &str, Option<&str>),
         files: &[(&str, String)],
         constants: &[(S, Value)],
         build: &Build,
     ) -> Result<Self> {
+        let source_name = || match kernel {
+            Some(kernel) => format!("{module}.{kernel}"),
+            None => module.to_owned(),
+        };
         let mut files: Vec<(&str, String)> = files.to_vec();
-        files.sort_unstable();
-
-        let mut named: Vec<(&str, &Value)> = constants
-            .iter()
-            .map(|(name, value)| (name.as_ref(), value))
-            .collect();
-        named.sort_by(|left, right| left.0.cmp(right.0));
-        if let Some(window) = named.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            let name = match kernel {
-                Some(kernel) => format!("{module}.{kernel}"),
-                None => module.to_owned(),
-            };
+        files.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        if let Some(window) = files.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(Error::Constants(format!(
-                "{name} is compiled with the constant {} twice",
+                "{} states the source file {} twice",
+                source_name(),
                 window[0].0
             )));
         }
+
+        // Validate float finiteness and canonicalize `-0.0` to `0.0` so distinct non-finite
+        // values never collide onto JSON `null` and equal floats produce identical keys.
+        let mut normalized: Vec<(&str, Value)> = Vec::with_capacity(constants.len());
+        for (name, value) in constants {
+            let value = match value {
+                Value::Float(number) if !number.is_finite() => {
+                    return Err(Error::Constants(format!(
+                        "{} is compiled with non-finite float constant {}={number}",
+                        source_name(),
+                        name.as_ref()
+                    )));
+                }
+                Value::Float(number) if *number == 0.0 => Value::Float(0.0),
+                other => other.clone(),
+            };
+            normalized.push((name.as_ref(), value));
+        }
+        normalized.sort_by(|left, right| left.0.cmp(right.0));
+        if let Some(window) = normalized.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::Constants(format!(
+                "{} is compiled with the constant {} twice",
+                source_name(),
+                window[0].0
+            )));
+        }
+        let named: Vec<(&str, &Value)> = normalized
+            .iter()
+            .map(|(name, value)| (*name, value))
+            .collect();
 
         let inputs = Inputs {
             kind: kind.name(),
@@ -200,10 +226,10 @@ impl Key {
             target: &build.target,
             device: &build.device,
         };
-        // Serializing plain strings, numbers and arrays cannot fail.
+        // Serializing plain strings, finite numbers and arrays cannot fail.
         #[expect(
             clippy::expect_used,
-            reason = "strings, numbers and arrays always serialize"
+            reason = "strings, finite numbers and arrays always serialize"
         )]
         let canonical = serde_json::to_vec(&inputs).expect("a key's inputs serialize");
         Ok(Self(hex(&Sha256::digest(&canonical))))
@@ -240,7 +266,26 @@ impl fmt::Display for Key {
 /// The digest a key states of a file: the lowercase hexadecimal SHA-256 of its bytes. A
 /// package's kernel source is named by it wherever it is recorded, read or sent.
 pub fn digest(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
+    hex(&sha256(bytes))
+}
+
+/// Raw 32-byte SHA-256 digest of `bytes`.
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Parses a 64-character lowercase hexadecimal SHA-256 digest into its 32 raw bytes.
+pub(crate) fn parse_digest(text: &str) -> std::result::Result<[u8; 32], String> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if pairs.len() != 32 || !remainder.is_empty() {
+        return Err(format!("{text:?} is no digest"));
+    }
+    let mut digest = [0_u8; 32];
+    for (byte, pair) in digest.iter_mut().zip(pairs) {
+        let pair = std::str::from_utf8(pair).map_err(|_| format!("{text:?} is no digest"))?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| format!("{text:?} is no digest"))?;
+    }
+    Ok(digest)
 }
 
 /// `bytes` in lowercase hexadecimal.
@@ -273,6 +318,28 @@ mod tests {
 
     fn build() -> Build {
         Build::new("t", "sm_100a", "NVIDIA GB200")
+    }
+
+    #[test]
+    fn non_finite_floats_and_duplicate_files_are_refused_and_signed_zeros_match() {
+        let pos_zero = Key::new(&SOURCE, &[("EPS", Value::Float(0.0))], &build()).unwrap();
+        let neg_zero = Key::new(&SOURCE, &[("EPS", Value::Float(-0.0))], &build()).unwrap();
+        assert_eq!(pos_zero, neg_zero);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(Key::new(&SOURCE, &[("EPS", Value::Float(bad))], &build()).is_err());
+        }
+
+        let dup_files = [("norm.py", "a".repeat(64)), ("norm.py", "b".repeat(64))];
+        assert!(
+            Key::of::<&str>(
+                (Kind::Triton, "norm", Some("kernel")),
+                &dup_files,
+                &[],
+                &build()
+            )
+            .is_err()
+        );
     }
 
     #[test]

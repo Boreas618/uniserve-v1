@@ -89,20 +89,18 @@ _SELF_DIGESTED_PACKAGES = ("hlse_compile", KERNELS)
 #: Any file not listed here (and not under ``pins/``) is included in every kind
 #: so newly added shared helpers fail closed rather than escaping cache keys.
 _COMMON_DRIVER_FILES = frozenset(
-    {"__init__.py", "__main__.py", "request.py", "targets.toml"}
+    {"__init__.py", "__main__.py", "request.py", "targets.toml", "toolchain.py"}
 )
 _TRITON_DRIVER_FILES = frozenset({"triton.py"})
 _CUDA_SHARED_DRIVER_FILES = frozenset({"cuda.py", "pdl.py", "fetch.py"})
 _CUTE_DSL_DRIVER_FILES = frozenset({"cute_dsl.py"})
 _NVCC_DRIVER_FILES = frozenset({"trtllm.py"})
-_METADATA_ONLY_DRIVER_FILES = frozenset({"toolchain.py"})
 _KNOWN_DRIVER_FILES = (
     _COMMON_DRIVER_FILES
     | _TRITON_DRIVER_FILES
     | _CUDA_SHARED_DRIVER_FILES
     | _CUTE_DSL_DRIVER_FILES
     | _NVCC_DRIVER_FILES
-    | _METADATA_ONLY_DRIVER_FILES
 )
 
 #: Pattern matching a uv/pip long-path POSIX ``/bin/sh`` exec wrapper whose
@@ -563,16 +561,6 @@ def _update_framed(hasher: Any, name: str, data: bytes) -> None:
     hasher.update(b"\0")
     hasher.update(len(data).to_bytes(8, "little"))
     hasher.update(data)
-
-
-def digest(package: str) -> str:
-    """The SHA-256 of an installed package's files, framed by names and
-    lengths.
-    """  # noqa: D205
-    hasher = hashlib.sha256()
-    for name, entry in _files(importlib.resources.files(package)):
-        _update_framed(hasher, name, entry.read_bytes())
-    return hasher.hexdigest()
 
 
 def driver_digests() -> tuple[str, dict[str, str]]:

@@ -192,19 +192,27 @@ class Files:
     def fetch(
         self, pin: Pin, cache: Path, wanted: dict[str, str], jobs: int
     ) -> None:
-        def one(name: str, digest: str) -> None:
-            url = self.base + name
-            _place(
-                pin.directory(cache) / name,
-                lambda staged: _download(url, staged),
-                digest,
-                url,
-            )
-
+        workers = max(1, jobs)
         failures: list[str] = []
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, jobs)
-        ) as pool:
+        with (
+            urllib3.PoolManager(
+                num_pools=workers,
+                maxsize=workers,
+                retries=RETRIES,
+                timeout=TIMEOUT,
+            ) as http,
+            concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool,
+        ):
+
+            def one(name: str, digest: str) -> None:
+                url = self.base + name
+                _place(
+                    pin.directory(cache) / name,
+                    lambda staged: _download(url, staged, http=http),
+                    digest,
+                    url,
+                )
+
             futures = [
                 pool.submit(one, name, digest)
                 for name, digest in wanted.items()
@@ -356,7 +364,8 @@ def _pin(name: str, stated: dict[str, Any], machine: str) -> Pin | None:
 def _ast_string_value(expr: ast.expr | None) -> str | None:
     if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
         return expr.value
-    # Handle `os.environ.get("ENV_VAR", "default")` in FlashInfer cubin loader.
+    # Extract the static default from `os.environ.get("ENV_VAR", "default")`
+    # without consulting the host environment so pinned metadata stays pure.
     if (
         isinstance(expr, ast.Call)
         and isinstance(expr.func, ast.Attribute)
@@ -367,7 +376,7 @@ def _ast_string_value(expr: ast.expr | None) -> str | None:
         and isinstance(expr.args[1], ast.Constant)
         and isinstance(expr.args[1].value, str)
     ):
-        return os.environ.get(expr.args[0].value, expr.args[1].value)
+        return expr.args[1].value
     return None
 
 
@@ -511,7 +520,12 @@ def parse_manifest(text: str, where: str) -> dict[str, str]:
     return files
 
 
-def _download(url: str, destination: Path) -> None:
+def _download(
+    url: str,
+    destination: Path,
+    *,
+    http: urllib3.PoolManager | None = None,
+) -> None:
     """Fetches ``url`` into ``destination`` whole.
 
     Each request follows the :data:`RETRIES` policy, and a transient error
@@ -523,10 +537,12 @@ def _download(url: str, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + PATIENCE
     pause = 1.0
-    with urllib3.PoolManager(retries=RETRIES, timeout=TIMEOUT) as http:
+
+    def run_with(client: urllib3.PoolManager) -> None:
+        nonlocal pause
         while True:
             try:
-                _transfer(http, url, destination)
+                _transfer(client, url, destination)
                 return
             except urllib3.exceptions.HTTPError as error:
                 if time.monotonic() + pause > deadline:
@@ -543,6 +559,12 @@ def _download(url: str, destination: Path) -> None:
                 )
                 time.sleep(pause)
                 pause = min(pause * 2, PAUSE_MAX)
+
+    if http is not None:
+        run_with(http)
+    else:
+        with urllib3.PoolManager(retries=RETRIES, timeout=TIMEOUT) as owned:
+            run_with(owned)
 
 
 def _transfer(http: urllib3.PoolManager, url: str, destination: Path) -> None:
@@ -601,7 +623,14 @@ def _place(
     try:
         write(staged)
         _verified(staged, digest, where)
+        with staged.open("rb") as handle:
+            os.fsync(handle.fileno())
         staged.replace(path)
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     finally:
         staged.unlink(missing_ok=True)
 

@@ -30,7 +30,9 @@
 //! finds its module keeps it ([`Cache::publish`]).
 
 use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +64,9 @@ const LOGS: &str = ".logs";
 /// The directory of a root that holds its modules' kernel selections ([`Cache::selection_roots`]);
 /// no key is spelled so, so it is never taken for a module.
 const SELECTIONS: &str = "selections";
+
+/// Age after which an orphaned `.staged-*` directory left by a crashed build is swept on startup.
+const STALE_STAGED_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// What a committed module's record states: what built it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,6 +107,7 @@ impl Cache {
             std::fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
         }
         let key = SealKey::in_directory(&writable.join(KEYS))?;
+        sweep_stale_staged(&writable);
         Ok(Self {
             read_only,
             writable,
@@ -178,23 +184,28 @@ impl Cache {
     ///
     /// [`Error::Io`] when the record cannot be written.
     pub fn record_toolchain(&self, toolchains: &Toolchains) -> Result<()> {
-        // Each record stages its own file: two threads of one process may record at once, and a
-        // staged file another record renamed away would leave this one nothing to rename.
-        static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.writable.join(TOOLCHAIN);
-        let staged = self.writable.join(format!(
-            "{TOOLCHAIN}.{}.{}",
-            std::process::id(),
-            STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
         #[expect(
             clippy::expect_used,
             reason = "Toolchains contains only strings and always serializes"
         )]
         let bytes = serde_json::to_vec_pretty(toolchains).expect("toolchains serialize");
-        std::fs::write(&staged, bytes)
+        // Skip rewriting when the on-disk record already matches to avoid unnecessary shared-FS churn.
+        if std::fs::read(&path).is_ok_and(|existing| existing == bytes) {
+            return Ok(());
+        }
+        let staged = self
+            .writable
+            .join(format!(".{TOOLCHAIN}.{}", seal::unique_tag()));
+        let written = File::create(&staged)
+            .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
             .and_then(|()| std::fs::rename(&staged, &path))
-            .map_err(|error| Error::io(&path, error))
+            .and_then(|()| seal::sync_dir(&self.writable));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&staged);
+            return Err(Error::io(&path, error));
+        }
+        Ok(())
     }
 
     /// Holds the compilation of `key` for this process until the guard drops, waiting for
@@ -219,7 +230,7 @@ impl Cache {
         let staged = self.writable.join(format!(
             "{TEMPORARY}{}-{}",
             key.as_str(),
-            std::process::id()
+            seal::unique_tag()
         ));
         seal::remove_tree(&staged).map_err(|error| Error::io(&staged, error))?;
         std::fs::create_dir_all(&staged).map_err(|error| Error::io(&staged, error))?;
@@ -266,21 +277,34 @@ impl Cache {
             return Ok(place);
         }
         if std::fs::symlink_metadata(&place).is_ok() {
-            // No module, and in the way of one: moved aside in one step, so no reader finds it
-            // half removed, then removed.
+            // No module, and in the way of one: moved aside in one step under a globally unique
+            // name so another host sharing NFS never collides, then removed.
             let aside = self.writable.join(format!(
                 "{TEMPORARY}{}-{}-replaced",
                 key.as_str(),
-                std::process::id()
+                seal::unique_tag()
             ));
             seal::remove_tree(&aside).map_err(|error| Error::io(&aside, error))?;
-            std::fs::rename(&place, &aside).map_err(|error| Error::io(&place, error))?;
-            seal::remove_tree(&aside).map_err(|error| Error::io(&aside, error))?;
+            match std::fs::rename(&place, &aside) {
+                Ok(()) => {
+                    seal::remove_tree(&aside).map_err(|error| Error::io(&aside, error))?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::io(&place, error)),
+            }
         }
-        std::fs::rename(staged, &place).map_err(|error| Error::io(&place, error))?;
-        File::open(&self.writable)
-            .and_then(|root| root.sync_all())
-            .map_err(|error| Error::io(&self.writable, error))?;
+        if let Err(error) = std::fs::rename(staged, &place) {
+            // Another host on shared NFS without cross-host flock may have published a valid
+            // module for the same key first: verify and keep the winner idempotently.
+            if place.join(COMMITTED).is_file()
+                && seal::verify_tree(&place, &context(key), Trust::Key(&self.key)).is_ok()
+            {
+                let _ = seal::remove_tree(staged);
+                return Ok(place);
+            }
+            return Err(Error::io(&place, error));
+        }
+        seal::sync_dir(&self.writable).map_err(|error| Error::io(&self.writable, error))?;
         Ok(place)
     }
 }
@@ -289,6 +313,36 @@ impl Cache {
 /// module of that key.
 fn context(key: &Key) -> String {
     format!("compiled module {}", key.as_str())
+}
+
+/// Best-effort cleanup of orphaned `.staged-*` directories left behind by crashed compile jobs
+/// older than [`STALE_STAGED_AGE`].
+fn sweep_stale_staged(writable: &Path) {
+    let Ok(entries) = std::fs::read_dir(writable) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(TEMPORARY) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_STAGED_AGE);
+        if stale {
+            let _ = seal::remove_tree(&path);
+        }
+    }
 }
 
 /// Syncs every file under `directory` and the directory itself: a sealed directory, which holds

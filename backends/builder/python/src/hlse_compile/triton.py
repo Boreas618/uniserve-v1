@@ -181,26 +181,42 @@ def build(request: Request) -> None:
     """  # noqa: D205
     if request.kernel is None:
         raise SystemExit(f"{request.key}: a Triton source names its kernel")
+    previous_cache = (
+        triton.knobs.cache.home_dir,
+        triton.knobs.cache.dir,
+        triton.knobs.cache.dump_dir,
+        triton.knobs.cache.override_dir,
+    )
     workspace_caches(request.package)
-    compilation = stated(
-        importlib.import_module(request.module),
-        request.kernel,
-        request.fields,
-        request.target,
-        request.key,
-    )
-    signature = compilation["signature"]
-    target = request.target
-    compiled = triton.compile(
-        ASTSource(
-            compilation["kernel"],
-            signature,
-            compilation["constexprs"],
-            compilation["attributes"],
-        ),
-        target=GPUTarget(target.backend, target.capability, target.warp_size),
-        options=compilation["options"],
-    )
+    try:
+        compilation = stated(
+            importlib.import_module(request.module),
+            request.kernel,
+            request.fields,
+            request.target,
+            request.key,
+        )
+        signature = compilation["signature"]
+        target = request.target
+        compiled = triton.compile(
+            ASTSource(
+                compilation["kernel"],
+                signature,
+                compilation["constexprs"],
+                compilation["attributes"],
+            ),
+            target=GPUTarget(
+                target.backend, target.capability, target.warp_size
+            ),
+            options=compilation["options"],
+        )
+    finally:
+        (
+            triton.knobs.cache.home_dir,
+            triton.knobs.cache.dir,
+            triton.knobs.cache.dump_dir,
+            triton.knobs.cache.override_dir,
+        ) = previous_cache
 
     out = request.output
     (out / "module.cubin").write_bytes(compiled.asm["cubin"])
