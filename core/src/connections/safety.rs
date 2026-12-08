@@ -55,6 +55,13 @@ pub open spec fn spec_c3_survival(pre: Connections, post: Connections) -> bool {
         && spec_is_prefix(pre.spec_tx_buf(c), post.spec_tx_buf(c))
 }
 
+/// C4 (`C4_HandoverHoldsTaken` in `ConnectionsSafety.tla`): while an exec hands the machine over,
+/// intake is stopped and every take and dial has settled.
+pub open spec fn spec_c4_handover_holds_taken(m: ConnectionsModel) -> bool {
+    m.state.spec_execing()
+        ==> (!m.state.spec_intake_open() && m.state.spec_taking() == 0 && m.state.spec_dialing() == 0)
+}
+
 /// C5 (`C5_PeekedPrefix` in `ConnectionsSafety.tla`): for every connection `c`, the bytes its
 /// handler holds are exactly the unread bytes from `rx_off` (no byte handed twice, none skipped,
 /// none committed before), and the machine's peek offset counts no more bytes than it holds, so
@@ -227,7 +234,8 @@ pub proof fn lemma_conn_init_implies_inv(m: ConnectionsModel)
     };
 }
 
-/// Safety implication (`IndInv => C1 /\ C2 /\ C3_ListenersKept`, matching `ConnectionsProof.tla`).
+/// Safety implication (`IndInv => C1 /\ C2 /\ C3_ListenersKept /\ C4 /\ C5`, matching
+/// `ConnectionsProof.tla`).
 pub proof fn lemma_conn_inv_implies_safety(m: ConnectionsModel)
     requires
         spec_model_inv(m),
@@ -235,9 +243,11 @@ pub proof fn lemma_conn_inv_implies_safety(m: ConnectionsModel)
         spec_c1_inbound_order(m),
         spec_c2_outbound_order(m),
         spec_c3_listeners_kept(m),
+        spec_c4_handover_holds_taken(m),
         spec_c5_peeked_prefix(m),
         spec_c5_new_bytes(m),
 {
+    m.state.lemma_inv_c4();
 }
 
 /// Helper lemma: concatenating `buf[off..off+n]` onto `buf[0..off]` yields `buf[0..off+n]`
@@ -347,11 +357,11 @@ pub proof fn lemma_conn_next_preserves_inv(
         (post.state.spec_rx_off(c) as int) <= post.state.spec_rx_buf(c).len()
         && (post.state.spec_tx_off(c) as int) <= post.state.spec_tx_buf(c).len()
     by {
-        if conns_to_map(post.state.connections@).dom().contains(c) {
-            lemma_conns_dom_index(post.state.connections@, c);
+        if entries_to_map(post.state.connections@).dom().contains(c) {
+            lemma_entries_dom_index(post.state.connections@, c);
             let idx = choose|idx: int| 0 <= idx < post.state.connections@.len()
                 && post.state.connections@[idx].0 == c;
-            lemma_conns_map_at(post.state.connections@, idx);
+            lemma_entries_map_at(post.state.connections@, idx);
             post.state.lemma_inv_conn_at(idx);
         } else if post.state.ghost_closed@.dom().contains(c) {
             let g = post.state.ghost_closed@[c];
