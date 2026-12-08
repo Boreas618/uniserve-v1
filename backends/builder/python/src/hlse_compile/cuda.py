@@ -1,15 +1,8 @@
 """The CUDA compile driver: nvcc from the request's toolchain description.
 
-Every CUDA package's module is compiled here, one way:
-
-- a package that declares its compilation in its request is compiled by
-  :func:`build` from the request alone, with no code of its own;
-- a package whose compilation is computed from what it compiles against (a
-  vendor's kernel table it selects from, a launcher another compiler exports,
-  a pinned source tree) keeps a build module, ``src/build.py``, whose
-  ``compile(request)`` decides its translation units, their definitions and
-  include directories, and hands them to this module's routines instead of
-  writing a command line.
+Every CUDA package's module keeps a build module whose ``compile(request)``
+decides its translation units, their definitions and include directories, and
+hands them to this module's routines instead of writing a command line.
 
 The routines are this module's stable interface:
 
@@ -80,6 +73,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator, Mapping, Sequence
 
 from hlse_compile import pdl
@@ -292,27 +286,41 @@ def compile_command(
 
 
 def run(request: Request, steps: Sequence[tuple[list[str], str]]) -> None:
-    """Run each ``(command, what)`` step, the request's ``jobs`` at once.
+    """Run each ``(command, what)`` step, at most ``request.jobs`` at once.
 
-    Each command and its whole output are printed into the build's log when it
-    ends, so concurrent steps do not interleave; the first step that failed
-    refuses the build, naming what it was.
+    Each command and its output are printed atomically when it finishes so
+    concurrent logs never interleave. On the first failing step, unstarted
+    steps are skipped (fail-fast) and the build is refused naming that step.
     """
+    cancelled = threading.Event()
+    log_lock = threading.Lock()
+    failed: str | None = None
 
-    def one(step: tuple[list[str], str]) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            step[0], capture_output=True, text=True, check=False
+    def one(
+        step: tuple[list[str], str],
+    ) -> tuple[list[str], str, subprocess.CompletedProcess | None]:
+        command, what = step
+        if cancelled.is_set():
+            return command, what, None
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False
         )
+        if result.returncode != 0:
+            cancelled.set()
+        return command, what, result
 
     with concurrent.futures.ThreadPoolExecutor(max(1, request.jobs)) as pool:
-        completed = list(pool.map(one, steps))
-    failed = None
-    for (command, what), result in zip(steps, completed, strict=True):
-        print(" ".join(command), file=sys.stderr)
-        print(result.stdout, end="", file=sys.stderr)
-        print(result.stderr, end="", file=sys.stderr, flush=True)
-        if result.returncode != 0 and failed is None:
-            failed = f"{what} failed with {result.returncode}"
+        futures = [pool.submit(one, step) for step in steps]
+        for future in concurrent.futures.as_completed(futures):
+            command, what, result = future.result()
+            if result is None:
+                continue
+            with log_lock:
+                print(" ".join(command), file=sys.stderr)
+                print(result.stdout, end="", file=sys.stderr)
+                print(result.stderr, end="", file=sys.stderr, flush=True)
+            if result.returncode != 0 and failed is None:
+                failed = f"{what} failed with {result.returncode}"
     if failed is not None:
         raise SystemExit(failed)
 
@@ -329,7 +337,10 @@ def kept(
     (``<stem>.compute_100a.ptx``); one into a cubin compiles device code
     alone and does not (``<stem>.ptx``).
     """  # noqa: D205
-    architecture = request.target.name.replace("sm_", "compute_", 1)
+    name = request.target.name
+    if not name.startswith("sm_"):
+        raise SystemExit(f"expected an sm_* CUDA target, got {name!r}")
+    architecture = f"compute_{name.removeprefix('sm_')}"
     found = sorted(keep.glob(f"*.{architecture}.{suffix}"))
     if not found and not any(keep.glob("*.compute_*")):
         found = sorted(keep.glob(f"*.{suffix}"))

@@ -55,6 +55,9 @@ const ENTRIES: usize = 1 << 17;
 /// The manifests' facts the index keeps at most, the least recently confirmed dropped first.
 const MANIFESTS: usize = 1 << 12;
 
+/// The resolved path graphs the index keeps at most, the least recently confirmed dropped first.
+const GRAPHS: usize = 1 << 10;
+
 /// What `stat` states of a file that an entry is keyed by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Stat {
@@ -115,8 +118,10 @@ pub(super) struct Graph {
     pub(super) directories: Vec<PathBuf>,
     /// Whether the root package reaches the interface crate (`super::INTERFACE`) through its
     /// normal dependencies, directly or through another package: whether it has a module.
-    #[serde(default = "stated")]
     pub(super) interface: bool,
+    /// The save that last confirmed this graph, as [`Entry::confirmed`]: bounds `Index::graphs`.
+    #[serde(default)]
+    pub(super) confirmed: u64,
 }
 
 /// What the base reads of a manifest (`Cargo.toml`), kept by the SHA-256 of its bytes: what
@@ -137,23 +142,14 @@ pub(super) struct Manifest {
     pub(super) name: Option<String>,
     /// Whether it states a dependency its module is built with (`[dependencies]`, or a
     /// target's): a package that states none cannot reach the interface crate, has no module
-    /// and needs no resolution. `None` only in a record kept before the index read this fact,
-    /// which [`manifest`] does not return, so the manifest is parsed again.
-    #[serde(default)]
-    pub(super) dependencies: Option<bool>,
+    /// and needs no resolution.
+    pub(super) dependencies: bool,
     /// `package.include` and `package.exclude`, each pattern as stated; `None` when unstated or
     /// empty.
     pub(super) include: Option<Vec<String>>,
     pub(super) exclude: Option<Vec<String>>,
     /// The save that last confirmed it, as [`Entry::confirmed`]: set by the index.
-    #[serde(default)]
     pub(super) confirmed: u64,
-}
-
-/// The value of [`Graph::interface`] in a graph kept before the index recorded it: true, since
-/// only a root whose own `[dependencies]` named the interface crate had its graph kept then.
-fn stated() -> bool {
-    true
 }
 
 /// The index as a process holds it.
@@ -161,16 +157,18 @@ fn stated() -> bool {
 struct Index {
     entries: HashMap<PathBuf, Entry>,
     /// The path graph of each root package's directory resolved on this host.
-    #[serde(default)]
     graphs: HashMap<PathBuf, Graph>,
     /// What the base read of each manifest, by the lowercase hexadecimal SHA-256 of its bytes.
-    #[serde(default)]
     manifests: HashMap<String, Manifest>,
     /// The number of the last save.
     saves: u64,
     /// Whether an entry changed since the index was last saved.
     #[serde(skip)]
     dirty: bool,
+    /// Whether a background thread is currently flushing the index (protected by the same mutex as
+    /// `dirty` so checking `!dirty` and clearing `saving` happen atomically with no lost-dirty gap).
+    #[serde(skip)]
+    saving: bool,
 }
 
 /// The process's index, read from the user's cache directory at its first use.
@@ -190,6 +188,7 @@ fn path() -> Option<PathBuf> {
 /// The index the user's cache directory holds, when a base process sealed it.
 fn load() -> Option<Index> {
     let path = path()?;
+    let _held = crate::seal::hold_tree(&path, false).ok()?;
     let bytes = crate::seal::read_file(&path, CONTEXT).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -207,7 +206,7 @@ pub(super) fn digest(path: &Path) -> anyhow::Result<(u64, [u8; 32])> {
 }
 
 /// Length, SHA-256 digest, and optional file bytes returned when a cold miss read the file.
-pub(super) type DigestRead = (u64, [u8; 32], Option<Vec<u8>>);
+type DigestRead = (u64, [u8; 32], Option<Vec<u8>>);
 
 /// Like [`digest`], returning the file's bytes when a cache miss required reading them from disk
 /// so callers (`manifest_at`, `keep_kernel_file`) can reuse those bytes without a second open and
@@ -305,10 +304,7 @@ pub(super) fn digest_if_present_with_bytes(
 pub(super) fn manifest(digest: &[u8; 32]) -> Option<Manifest> {
     let mut index = service::lock(index());
     let confirmed = index.saves + 1;
-    let manifest = index
-        .manifests
-        .get_mut(&crate::key::hex(digest))
-        .filter(|manifest| manifest.dependencies.is_some())?;
+    let manifest = index.manifests.get_mut(&crate::key::hex(digest))?;
     manifest.confirmed = confirmed;
     Some(manifest.clone())
 }
@@ -324,18 +320,20 @@ pub(super) fn keep_manifest(digest: &[u8; 32], mut manifest: Manifest) {
 /// The path graph last resolved for the root package in `base`, which its caller checks against
 /// the lockfile and the manifests it records before it stands.
 pub(super) fn graph(base: &Path) -> Option<Graph> {
-    service::lock(index()).graphs.get(base).cloned()
+    let mut index = service::lock(index());
+    let confirmed = index.saves + 1;
+    let graph = index.graphs.get_mut(base)?;
+    graph.confirmed = confirmed;
+    Some(graph.clone())
 }
 
 /// Records `graph`, resolved for the root package in `base`.
-pub(super) fn keep_graph(base: &Path, graph: Graph) {
+pub(super) fn keep_graph(base: &Path, mut graph: Graph) {
     let mut index = service::lock(index());
+    graph.confirmed = index.saves + 1;
     index.graphs.insert(base.to_owned(), graph);
     index.dirty = true;
 }
-
-/// Whether a thread saves the index ([`save`]).
-static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Saves the index when an entry changed since it was last saved, sealed, into the user's
 /// cache directory, on a thread of its own: the index is a cache, which no read waits to be
@@ -344,36 +342,47 @@ static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// since its last save. A save that fails, or one a process that ends first never completes, leaves the
 /// index unsaved: a process that starts later digests those files again.
 pub(super) fn save() {
-    use std::sync::atomic::Ordering;
-
     let Some(path) = path() else {
         return;
     };
-    if !service::lock(index()).dirty || SAVING.swap(true, Ordering::AcqRel) {
-        return;
+    {
+        let mut guard = service::lock(index());
+        if !guard.dirty || guard.saving {
+            return;
+        }
+        guard.saving = true;
     }
     let spawned = std::thread::Builder::new()
         .name("package-index".to_owned())
         .spawn(move || {
-            while let Some(bytes) = snapshot() {
-                if let Err(error) = crate::seal::write_file(&path, &bytes, CONTEXT) {
+            while let Some(bytes) = snapshot_or_finish() {
+                let written = crate::seal::hold_tree(&path, true)
+                    .map_err(|error| anyhow::anyhow!(error))
+                    .and_then(|_held| {
+                        crate::seal::write_file(&path, &bytes, CONTEXT)
+                            .map_err(|error| anyhow::anyhow!(error))
+                    });
+                if let Err(error) = written {
                     tracing::warn!("saving the package index failed: {error:#}");
-                    service::lock(index()).dirty = true;
+                    let mut guard = service::lock(index());
+                    guard.dirty = true;
+                    guard.saving = false;
                     break;
                 }
             }
-            SAVING.store(false, Ordering::Release);
         });
     if spawned.is_err() {
-        SAVING.store(false, Ordering::Release);
+        service::lock(index()).saving = false;
     }
 }
 
 /// The index's bytes as its file holds them when an entry changed since the last snapshot, the
-/// least recently confirmed entries beyond the bounds dropped; `None` when nothing changed.
-fn snapshot() -> Option<Vec<u8>> {
+/// least recently confirmed entries beyond the bounds dropped; clears `saving` and returns `None`
+/// atomically under the index mutex when nothing changed.
+fn snapshot_or_finish() -> Option<Vec<u8>> {
     let mut index = service::lock(index());
     if !index.dirty {
+        index.saving = false;
         return None;
     }
     index.saves += 1;
@@ -399,6 +408,12 @@ fn snapshot() -> Option<Vec<u8>> {
             .manifests
             .retain(|_, manifest| manifest.confirmed >= oldest);
     }
+    if index.graphs.len() > GRAPHS {
+        let mut ages: Vec<u64> = index.graphs.values().map(|graph| graph.confirmed).collect();
+        ages.sort_unstable();
+        let oldest = ages[ages.len() - GRAPHS];
+        index.graphs.retain(|_, graph| graph.confirmed >= oldest);
+    }
     match serde_json::to_vec(&*index) {
         Ok(bytes) => {
             index.dirty = false;
@@ -406,6 +421,7 @@ fn snapshot() -> Option<Vec<u8>> {
         }
         Err(error) => {
             tracing::warn!("printing the package index failed: {error:#}");
+            index.saving = false;
             None
         }
     }

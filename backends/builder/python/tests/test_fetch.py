@@ -296,3 +296,15 @@ def test_a_file_whose_connection_breaks_is_resumed_until_it_verifies(
     assert first is None
     assert len(resumed) == 2
     assert all(wanted.startswith("bytes=") for wanted in resumed)
+
+
+def test_filtered_header_rejects_missing_markers():
+    """Missing table markers fail loudly instead of truncating."""
+    from hlse_compile import trtllm
+
+    with pytest.raises(ValueError, match="missing expected marker"):
+        trtllm.filtered_header("namespace x { }\n", [])
+    with pytest.raises(ValueError, match="missing closing"):
+        trtllm.filtered_header(
+            "static constexpr size_t tllmGenBatchedGemmListLen = 0;\n", []
+        )

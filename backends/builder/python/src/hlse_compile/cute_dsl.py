@@ -151,9 +151,14 @@ def build(request: Request, spec: Spec) -> None:
     """Compile the source and constants ``request`` names into its output
     directory.
     """  # noqa: D205
+    envar = CuTeDSL._get_dsl().envar
+    previous_arch = envar.arch
     configure(request.target)
-    stated = spec(request)
-    compiled = stated["compile"]()
+    try:
+        stated = spec(request)
+        compiled = stated["compile"]()
+    finally:
+        envar.arch = previous_arch
 
     # The entry unit, the source's C++ file that defines the module's C entry.
     unit = stated["unit"]

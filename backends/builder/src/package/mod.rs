@@ -24,7 +24,7 @@ use anyhow::{Context as _, bail, ensure};
 use serde::Deserialize;
 use sha2::Digest as _;
 
-use crate::key::hex;
+use crate::key::{hex, sha256};
 
 /// The package's manifest.
 pub use crate::MANIFEST;
@@ -95,30 +95,35 @@ const METADATA_MEMORY: u64 = 4 << 30;
 /// hold no package, with the toolchain channel the package pins read by the base
 /// ([`crate::cargo`]); and it runs as a toolchain child ([`crate::child`]), within time and
 /// memory limits, writing nothing but the lockfile.
-fn metadata(directory: &Path, lockfile: &Path) -> anyhow::Result<Vec<u8>> {
+/// `cargo metadata --offline` of the package in `directory`.
+///
+/// When `locked` is true, runs strictly read-only (`--locked`) without touching `<root>/Cargo.lock`.
+/// When `locked` is false (caller holds the per-root exclusive lockfile guard), permits cargo to
+/// write `lockfile` in place.
+fn metadata(directory: &Path, lockfile: &Path, locked: bool) -> anyhow::Result<Vec<u8>> {
     let manifest = directory.join(MANIFEST);
-    // cargo writes the lockfile in place, so a workspace that has none gets an empty one first,
-    // which cargo reads as recording nothing.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lockfile)
-        .with_context(|| format!("creating {}", lockfile.display()))?;
-    let resolved = crate::cargo::child(directory, METADATA_TIMEOUT, METADATA_MEMORY)
+    let mut child = crate::cargo::child(directory, METADATA_TIMEOUT, METADATA_MEMORY)
         .map_err(|error| anyhow::anyhow!(error))
         .with_context(|| format!("resolving {}", manifest.display()))?
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--offline",
-            "--manifest-path",
-        ])
+        .args(["metadata", "--format-version", "1", "--offline"]);
+    if locked {
+        child = child.arg("--locked");
+    } else {
+        // cargo writes the lockfile in place, so a workspace that has none gets an empty one first,
+        // which cargo reads as recording nothing.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lockfile)
+            .with_context(|| format!("creating {}", lockfile.display()))?;
+        child = child.writable_file(lockfile);
+    }
+    let resolved = child
+        .arg("--manifest-path")
         .arg(&manifest)
         .stdout(crate::child::Sink::Capture)
         .stderr(crate::child::Sink::Capture)
-        .writable_file(lockfile)
         .run()
         .context("running cargo metadata")?;
     match resolved.outcome {
@@ -138,9 +143,16 @@ fn metadata(directory: &Path, lockfile: &Path) -> anyhow::Result<Vec<u8>> {
     }
 }
 
-/// Computes the SHA-256 hash of `bytes`.
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    sha2::Sha256::digest(bytes).into()
+/// Acquires an exclusive process lock under the user's cache (or temp) directory for mutating the
+/// workspace `root`'s `Cargo.lock` without writing any `.lock` file into the user's source tree.
+fn hold_lockfile_mutation(root: &Path) -> anyhow::Result<std::fs::File> {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let key = hex(&sha256(canonical.as_os_str().as_encoded_bytes()));
+    let lock_dir = service::cache_directory()
+        .unwrap_or_else(|_| std::env::temp_dir().join("hlse"))
+        .join("lockfile-locks");
+    crate::seal::hold_tree(&lock_dir.join(key), true)
+        .with_context(|| format!("locking lockfile updates for {}", root.display()))
 }
 
 /// The SHA-256 of the lockfile at `path` by its stat ([`index::digest`]), or of empty bytes when
@@ -223,7 +235,7 @@ fn read_manifest(bytes: &[u8]) -> anyhow::Result<index::Manifest> {
             .and_then(|package| package.get("name"))
             .and_then(toml::Value::as_str)
             .map(str::to_owned),
-        dependencies: Some(states_dependencies(&table)),
+        dependencies: states_dependencies(&table),
         include: patterns("include")?,
         exclude: patterns("exclude")?,
         confirmed: 0,
@@ -312,7 +324,7 @@ fn resolve_path_graph(
         root_manifest.package,
         "the manifest is a virtual workspace, not a package"
     );
-    if root_manifest.dependencies != Some(true) {
+    if !root_manifest.dependencies {
         return Ok((workspace_root(base), vec![base.to_path_buf()], false));
     }
 
@@ -335,8 +347,24 @@ fn resolve_path_graph(
     }
 
     let root = workspace_root(base);
-    seed_lock(&root, sysroot)?;
-    let response = metadata(directory, &root.join(LOCKFILE))?;
+    let lockfile = root.join(LOCKFILE);
+    // Prefer strictly read-only `--locked` resolution when `Cargo.lock` already exists so read
+    // paths never mutate the user's source tree; fall back to serialized atomic seeding + write
+    // only when `Cargo.lock` is missing or out of date.
+    let response = if lockfile.is_file() {
+        match metadata(directory, &lockfile, true) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let _guard = hold_lockfile_mutation(&root)?;
+                seed_lock(&root, sysroot)?;
+                metadata(directory, &lockfile, false)?
+            }
+        }
+    } else {
+        let _guard = hold_lockfile_mutation(&root)?;
+        seed_lock(&root, sysroot)?;
+        metadata(directory, &lockfile, false)?
+    };
     let metadata: Metadata =
         serde_json::from_slice(&response).context("reading cargo metadata's response")?;
     let resolve = metadata
@@ -418,6 +446,7 @@ fn resolve_path_graph(
             manifests,
             directories: directories.clone(),
             interface,
+            confirmed: 0,
         },
     );
     Ok((metadata.workspace_root, directories, interface))
@@ -493,7 +522,20 @@ fn seed_lock(root: &Path, sysroot: &Path) -> anyhow::Result<()> {
         toml::Value::Array(packages.into_iter().map(toml::Value::Table).collect()),
     );
     let text = toml::to_string(&lock).context("writing the seeded lockfile")?;
-    std::fs::write(&lock_path, text).with_context(|| format!("writing {}", lock_path.display()))
+    let staged = root.join(format!(".{LOCKFILE}.{}", crate::seal::unique_tag()));
+    let written = std::fs::File::create(&staged)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+        })
+        .and_then(|()| std::fs::rename(&staged, &lock_path))
+        .and_then(|()| crate::seal::sync_dir(root));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error).with_context(|| format!("writing {}", lock_path.display()));
+    }
+    Ok(())
 }
 
 /// The lockfile at `path` as a TOML table, `None` when there is none.
@@ -633,8 +675,8 @@ impl Content {
     ///
     /// The file cannot be read, or no longer holds the bytes the source's digest covers: the
     /// package changed since it was read.
-    pub fn bytes(self) -> anyhow::Result<Vec<u8>> {
-        let (Self::File { path, digest } | Self::Workspace { path, digest, .. }) = &self;
+    pub fn bytes(&self) -> anyhow::Result<Vec<u8>> {
+        let (Self::File { path, digest } | Self::Workspace { path, digest, .. }) = self;
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         ensure!(
             sha256(&bytes) == *digest,
@@ -645,7 +687,7 @@ impl Content {
             Self::File { .. } => Ok(bytes),
             Self::Workspace {
                 path, directories, ..
-            } => workspace_of(&bytes, &path, &directories)
+            } => workspace_of(&bytes, path, directories)
                 .with_context(|| format!("reading {}", path.display())),
         }
     }
@@ -805,12 +847,7 @@ pub fn source(directory: &Path, sysroot: &Path) -> anyhow::Result<Read> {
             .filter(|manifest| !source.contains_key(&placed(manifest)))
             .collect();
     for ancestor in base.ancestors() {
-        for name in [
-            "rust-toolchain.toml",
-            "rust-toolchain",
-            ".cargo/config.toml",
-            ".cargo/config",
-        ] {
+        for name in ["rust-toolchain.toml", ".cargo/config.toml"] {
             let file = ancestor.join(name);
             if file.is_file() {
                 beside.insert(file);
@@ -991,17 +1028,24 @@ pub fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
 ///
 /// As [`keep_kernel`], or a file that cannot be read or changed since it was digested.
 fn keep_kernel_file(digest: &str, file: &Path, already_read: Option<&[u8]>) -> anyhow::Result<()> {
-    // A kept kernel source is never removed, so one this process found kept is not looked up
-    // again.
+    // Bounded in-process cache verified against on-disk presence so external cache pruning never
+    // leaves a stale trust hit.
     static KEPT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
+    let kept = service::kernel_source(digest).context("naming a kernel source")?;
     let known = KEPT.get_or_init(Default::default);
     if service::lock(known).contains(digest) {
-        return Ok(());
+        if kept.is_file() {
+            return Ok(());
+        }
+        service::lock(known).remove(digest);
     }
-    let kept = service::kernel_source(digest).context("naming a kernel source")?;
     if kept.is_file() {
-        service::lock(known).insert(digest.to_owned());
+        let mut guard = service::lock(known);
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(digest.to_owned());
         return Ok(());
     }
     if let Some(contents) = already_read {
@@ -1094,7 +1138,7 @@ mod tests {
         let directory = copy::relative(&builtins.directory).unwrap();
         let copy = placed.path().join(directory);
         let lockfile = workspace_root(&copy).join(LOCKFILE);
-        metadata(&copy, &lockfile).unwrap();
+        metadata(&copy, &lockfile, false).unwrap();
     }
 
     /// A package outside the sysroot resolves offline to the registry versions the sysroot's

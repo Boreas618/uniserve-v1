@@ -33,10 +33,10 @@ use crate::{Error, Result};
 pub const PROJECT: &str = "backends/builder/python";
 
 /// The program of the compile environment.
-pub(crate) const PROGRAM: &str = "hlse-compile";
+const PROGRAM: &str = "hlse-compile";
 
 /// uv, which creates the environment from its project's lock.
-pub(crate) const UV: &str = "uv";
+const UV: &str = "uv";
 
 /// The environment's directory in its project: uv's default, the project's own `.venv`.
 const DIRECTORY: &str = ".venv";
@@ -139,8 +139,12 @@ impl Environment {
         // The project's own `.venv`, whatever environment the caller runs in: `uv run` names its
         // own project's environment in `VIRTUAL_ENV`, and `UV_PROJECT_ENVIRONMENT` would move
         // this project's.
+        // Bound `uv sync` to a wall-clock ceiling so a stalled network/registry fetch never hangs
+        // engine startup indefinitely, without introducing polling sleeps.
+        const SYNC_TIMEOUT: Duration = Duration::from_secs(600);
         let sync = |reinstall: &[String]| -> Result<()> {
-            let synced = Command::new(uv)
+            let mut command = Command::new(uv);
+            command
                 .args(["sync", "--locked", "--project"])
                 .arg(&project)
                 .args(
@@ -150,14 +154,41 @@ impl Environment {
                 )
                 .env_remove("VIRTUAL_ENV")
                 .env_remove("UV_PROJECT_ENVIRONMENT")
-                .output()
-                .map_err(|error| {
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let child = command.spawn().map_err(|error| {
+                missing(format!(
+                    "the compile environment cannot be created: {} cannot be run ({error}); \
+                     install uv",
+                    uv.display()
+                ))
+            })?;
+            let child_pid = child.id();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(child.wait_with_output());
+            });
+            let synced = match rx.recv_timeout(SYNC_TIMEOUT) {
+                Ok(output) => output.map_err(|error| {
                     missing(format!(
-                        "the compile environment cannot be created: {} cannot be run ({error}); \
-                         install uv",
+                        "the compile environment cannot be created: waiting for {} failed \
+                         ({error})",
                         uv.display()
                     ))
-                })?;
+                })?,
+                Err(_) => {
+                    // SAFETY: kills the spawned `uv` child process whose PID we still hold.
+                    unsafe {
+                        libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
+                    }
+                    return Err(missing(format!(
+                        "{} sync --locked --project {} timed out after {}s",
+                        uv.display(),
+                        project.display(),
+                        SYNC_TIMEOUT.as_secs()
+                    )));
+                }
+            };
             if !synced.status.success() {
                 return Err(missing(format!(
                     "{} sync --locked --project {} failed with {}: {}",
@@ -173,7 +204,12 @@ impl Environment {
 
         // A distribution an interrupted sync left without some of its files is installed again,
         // once; one still incomplete after that is an environment uv cannot make whole.
-        let partial = incomplete(&directory);
+        let partial = incomplete(&directory).map_err(|error| {
+            missing(format!(
+                "inspecting the compile environment {} failed ({error})",
+                directory.display()
+            ))
+        })?;
         if !partial.is_empty() {
             tracing::warn!(
                 distributions = ?partial,
@@ -181,7 +217,12 @@ impl Environment {
                  installing them again"
             );
             sync(&partial)?;
-            let partial = incomplete(&directory);
+            let partial = incomplete(&directory).map_err(|error| {
+                missing(format!(
+                    "inspecting the compile environment {} failed ({error})",
+                    directory.display()
+                ))
+            })?;
             if !partial.is_empty() {
                 return Err(missing(format!(
                     "the compile environment {} holds distributions without all the files \
@@ -192,18 +233,25 @@ impl Environment {
             }
         }
 
-        // Written whole before it is named, so a reader finds either no record or the complete
-        // digest.
-        let written = directory.join(format!("{COMPLETE_LOCK}.{}", std::process::id()));
-        std::fs::write(&written, &digest)
+        // Written whole, fsynced, and renamed under a globally unique staged name so concurrent
+        // NFS hosts never collide and crashes never leave a half-written record.
+        let written = directory.join(format!(".{COMPLETE_LOCK}.{}", crate::seal::unique_tag()));
+        let persisted = std::fs::File::create(&written)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                file.write_all(digest.as_bytes())
+                    .and_then(|()| file.sync_all())
+            })
             .and_then(|()| std::fs::rename(&written, &record))
-            .map_err(|error| {
-                missing(format!(
-                    "the lock the compile environment was synced to cannot be recorded in {} \
-                     ({error})",
-                    record.display()
-                ))
-            })?;
+            .and_then(|()| crate::seal::sync_dir(&directory));
+        if let Err(error) = persisted {
+            let _ = std::fs::remove_file(&written);
+            return Err(missing(format!(
+                "the lock the compile environment was synced to cannot be recorded in {} \
+                 ({error})",
+                record.display()
+            )));
+        }
         drop(guard);
         Ok(environment)
     }
@@ -472,11 +520,15 @@ impl Toolchain {
             Entry::Missing(_) => "none",
         };
 
+        // Canonical deterministic encoding of `self.distributions` (never Rust's `Debug` format,
+        // which is not a stability contract across compiler versions).
+        let distributions = canonical_distributions(&self.distributions);
+
         // The interpreter's and the libraries' paths are where this host installed them, which
         // the versions and digests already name; a key is the same on every host and sysroot path
         // that holds the same toolchain.
         let all_text = format!(
-            "driver {}; kernels {}; triton {}; cute_dsl {}; cuda {}; cudnn {}; distributions {:?}; \
+            "driver {}; kernels {}; triton {}; cute_dsl {}; cuda {}; cudnn {}; distributions {}; \
              installed {}",
             self.driver,
             kernels_all,
@@ -484,35 +536,35 @@ impl Toolchain {
             version(&self.cute_dsl),
             cuda_ver,
             cudnn_ver,
-            self.distributions,
+            distributions,
             self.installed,
         );
         let triton_text = format!(
-            "kind triton; driver {}; kernels {}; triton {}; distributions {:?}; installed {}",
+            "kind triton; driver {}; kernels {}; triton {}; distributions {}; installed {}",
             driver_for(Kind::Triton),
             kernels_python,
             version(&self.triton),
-            self.distributions,
+            distributions,
             self.installed,
         );
         let cute_dsl_text = format!(
-            "kind cute_dsl; driver {}; kernels {}; cute_dsl {}; cuda {}; cudnn {}; distributions {:?}; \
+            "kind cute_dsl; driver {}; kernels {}; cute_dsl {}; cuda {}; cudnn {}; distributions {}; \
              installed {}",
             driver_for(Kind::CuteDsl),
             kernels_all,
             version(&self.cute_dsl),
             cuda_ver,
             cudnn_ver,
-            self.distributions,
+            distributions,
             self.installed,
         );
         let cuda_text = format!(
-            "kind cuda; driver {}; kernels {}; cuda {}; cudnn {}; distributions {:?}; installed {}",
+            "kind cuda; driver {}; kernels {}; cuda {}; cudnn {}; distributions {}; installed {}",
             driver_for(Kind::Nvcc),
             kernels_all,
             cuda_ver,
             cudnn_ver,
-            self.distributions,
+            distributions,
             self.installed,
         );
 
@@ -523,6 +575,19 @@ impl Toolchain {
             cuda: Some(hex(&Sha256::digest(cuda_text.as_bytes()))),
         }
     }
+}
+
+/// Canonical key=value encoding of a `BTreeMap` of distribution versions for stable hashing.
+fn canonical_distributions(distributions: &BTreeMap<String, String>) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (name, ver) in distributions {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        let _ = write!(out, "{}={}", name.escape_default(), ver.escape_default());
+    }
+    out
 }
 
 /// A compiler's version, or `none`.
@@ -540,31 +605,35 @@ fn version(entry: &Entry<String>) -> &str {
 /// rows names a path that is not there. A distribution is named as its `METADATA` names it, or
 /// else by its directory's name before the version.
 ///
-/// A row's size is not compared: distributions install files at the same path (a top-level
-/// `build_backend.py`), the one installed last holding it, so a whole environment holds files
-/// of other sizes than an earlier distribution's `RECORD` states. A file a sync was copying when
-/// it ended is of the distribution whose `INSTALLER` is not yet written.
-fn incomplete(directory: &Path) -> Vec<String> {
+/// Propagates directory-read I/O errors so a transient filesystem failure cannot misclassify a
+/// broken environment as complete.
+fn incomplete(directory: &Path) -> std::io::Result<Vec<String>> {
     let lib = directory.join("lib");
-    let site_packages = std::fs::read_dir(&lib)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path().join("site-packages"))
-        .filter(|path| path.is_dir());
+    let entries = match std::fs::read_dir(&lib) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut site_packages_dirs = Vec::new();
+    for entry in entries {
+        let candidate = entry?.path().join("site-packages");
+        if candidate.is_dir() {
+            site_packages_dirs.push(candidate);
+        }
+    }
 
     let mut partial = Vec::new();
-    for site_packages in site_packages {
-        let mut metadata: Vec<PathBuf> = std::fs::read_dir(&site_packages)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "dist-info")
-            })
-            .collect();
+    for site_packages in site_packages_dirs {
+        let mut metadata: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(&site_packages)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "dist-info")
+            {
+                metadata.push(path);
+            }
+        }
         metadata.sort();
 
         for dist_info in metadata {
@@ -576,7 +645,7 @@ fn incomplete(directory: &Path) -> Vec<String> {
             }
         }
     }
-    partial
+    Ok(partial)
 }
 
 /// Whether the environment holds the path the `RECORD` row `row` (`path,hash,size`, the path
