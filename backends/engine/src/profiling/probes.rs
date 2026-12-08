@@ -32,6 +32,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -39,13 +40,12 @@ use crossbeam_channel::{Receiver, Sender, TrySendError};
 use hlse::probe::Function;
 use proto::config::Package;
 use registry::{Budget, Closed, Module, Probes, Runtime, Sample};
-use service::lock;
+use service::{lock, wait};
 
-use crate::stats::Dropped;
+use crate::stats::{Dropped, Store};
 
 /// The most step spans waiting for the probe thread: a probe slower than the calls it observes
-/// drops the step spans beyond, counted ([`crate::stats::SPANS_DROPPED`]), and never slows the
-/// loop.
+/// drops the step spans beyond, counted in the owning [`Store`], and never slows the loop.
 const QUEUE: usize = 1 << 16;
 
 /// Bounded capacity of the request lane so a stalled probe thread cannot grow memory unboundedly.
@@ -58,46 +58,217 @@ const CLOSE_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum cached `(builtins, package) -> device probe points` entries.
 const MAX_DEVICE_CACHE: usize = 64;
 
+type PendingLoad = (Package, Option<Package>);
+
 /// Coalesced background loader slot: `start()` and `serve()` enqueue the latest
 /// `(builtins, package)` pair here without running WASM compilation on the probe thread, so
 /// `close_sync` is never head-of-line blocked behind module builds.
 struct LoadSlot {
-    pending: Mutex<Option<(Package, Option<Package>)>>,
+    /// `(pending_reload, closed)`: once `closed` is set, [`Self::take`] returns `None` so the
+    /// background loader thread exits cleanly on [`Probing`] drop.
+    state: Mutex<(Option<PendingLoad>, bool)>,
     ready: Condvar,
 }
 
 impl LoadSlot {
     fn new() -> Self {
         Self {
-            pending: Mutex::new(None),
+            state: Mutex::new((None, false)),
             ready: Condvar::new(),
         }
     }
 
     fn enqueue(&self, builtins: Package, package: Option<Package>) {
-        *lock(&self.pending) = Some((builtins, package));
+        let mut guard = lock(&self.state);
+        if guard.1 {
+            return;
+        }
+        guard.0 = Some((builtins, package));
         self.ready.notify_one();
     }
 
-    fn take(&self) -> (Package, Option<Package>) {
-        let mut guard = lock(&self.pending);
+    fn close(&self) {
+        let mut guard = lock(&self.state);
+        guard.1 = true;
+        guard.0 = None;
+        self.ready.notify_all();
+    }
+
+    fn take(&self) -> Option<(Package, Option<Package>)> {
+        let mut guard = lock(&self.state);
         loop {
-            if let Some(pair) = guard.take() {
-                return pair;
+            if let Some(pair) = guard.0.take() {
+                return Some(pair);
             }
-            guard = self
-                .ready
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.1 {
+                return None;
+            }
+            guard = wait(&self.ready, guard);
         }
     }
 }
 
-/// The process's probe runtime: the thread's two lanes, background loader, and attached probes.
-struct Probing {
-    lanes: Lanes,
+/// Owned probe runtime: two span lanes, background WASM loader thread, attached probe set, and
+/// per-instance device-point cache. Dropping a [`Probing`] signals the background loader and
+/// probe threads to drain and exit cleanly.
+pub(crate) struct Probing {
+    lanes: Option<Lanes>,
     attached: Arc<ArcSwap<Probes>>,
     loader: Arc<LoadSlot>,
+    device_cache: Mutex<DevicePointsCache>,
+    store: Arc<Store>,
+    egress: Arc<dyn registry::Egress>,
+    loader_thread: Option<JoinHandle<()>>,
+    probes_thread: Option<JoinHandle<()>>,
+}
+
+impl Probing {
+    /// Starts an isolated probe runtime backed by `store` and `egress` over `builtins` and
+    /// `package`: built-in probes attach immediately, and deployment probes compile off-thread.
+    pub(crate) fn start(
+        builtins: &Package,
+        package: Option<&Package>,
+        store: Arc<Store>,
+        egress: Arc<dyn registry::Egress>,
+    ) -> Self {
+        let (lanes, received) = Lanes::new(QUEUE, store.spans_dropped());
+        let initial = loaded(builtins, None, &store, &egress);
+        let initial_attached = initial
+            .as_ref()
+            .map(|runtime| runtime.probes().clone())
+            .unwrap_or_default();
+        let attached = Arc::new(ArcSwap::from_pointee(initial_attached));
+        let published = Arc::clone(&attached);
+        let publish_store = Arc::clone(&store);
+        let probes_thread =
+            match std::thread::Builder::new()
+                .name("probes".to_owned())
+                .spawn(move || {
+                    run(initial, &received, &published, |lane, samples| match lane {
+                        Lane::Requests => publish_store.write_requests(samples),
+                        Lane::Steps => publish_store.write(samples),
+                    });
+                }) {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to spawn probes thread");
+                    None
+                }
+            };
+
+        let loader = Arc::new(LoadSlot::new());
+        let loader_slot = Arc::clone(&loader);
+        let install_tx = lanes.requests.clone();
+        let loader_store = Arc::clone(&store);
+        let loader_egress = Arc::clone(&egress);
+        let loader_thread = match std::thread::Builder::new()
+            .name("probes-loader".to_owned())
+            .spawn(move || {
+                while let Some((builtins, package)) = loader_slot.take() {
+                    if let Some(runtime) =
+                        loaded(&builtins, package.as_ref(), &loader_store, &loader_egress)
+                        && install_tx
+                            .send(Message::Install(Box::new(runtime)))
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!(%error, "failed to spawn probes-loader thread");
+                None
+            }
+        };
+
+        let probing = Self {
+            lanes: Some(lanes),
+            attached,
+            loader,
+            device_cache: Mutex::new(DevicePointsCache::default()),
+            store,
+            egress,
+            loader_thread,
+            probes_thread,
+        };
+        if package.is_some() {
+            probing.serve(builtins, package);
+        }
+        probing
+    }
+
+    /// Schedules an asynchronous probe-runtime reload for `builtins` and `package`.
+    pub(crate) fn serve(&self, builtins: &Package, package: Option<&Package>) {
+        self.loader.enqueue(builtins.clone(), package.cloned());
+    }
+
+    /// Whether a probe of this runtime is currently attached to `function`.
+    pub(crate) fn attached(&self, function: &str) -> bool {
+        self.attached.load().attached(function)
+    }
+
+    /// Hands `closed` (a step-loop span) to this runtime's probe thread, or counts it dropped
+    /// when the bounded step lane is full.
+    pub(crate) fn close(&self, closed: Closed) {
+        if let Some(lanes) = self.lanes.as_ref() {
+            lanes.close(closed);
+        }
+    }
+
+    /// Hands `closed` (a request span) to this runtime's probe thread without waiting.
+    pub(crate) fn close_request(&self, closed: Closed) {
+        if let Some(lanes) = self.lanes.as_ref() {
+            lanes.close_request(closed);
+        }
+    }
+
+    /// Closes `closed` (a request span) on this runtime's probe thread and waits for its samples.
+    pub(crate) fn close_sync(&self, closed: Closed) -> Vec<Sample> {
+        self.lanes
+            .as_ref()
+            .map_or_else(Vec::new, |lanes| lanes.close_sync(closed))
+    }
+
+    /// Returns the device functions that `builtins` and `package` attach probes to, caching results
+    /// on this runtime instance rather than in a process-wide static.
+    pub(crate) fn device(
+        &self,
+        builtins: &Package,
+        package: Option<&Package>,
+    ) -> Arc<BTreeSet<String>> {
+        cached_device_points(
+            &self.device_cache,
+            builtins,
+            package,
+            &self.store,
+            &self.egress,
+        )
+    }
+
+    /// Returns the module functions of `builtins` and `package` that probes attach to.
+    pub(crate) fn module_functions(
+        &self,
+        builtins: &Package,
+        package: Option<&Package>,
+    ) -> Vec<String> {
+        module_functions_from(&self.device(builtins, package))
+    }
+}
+
+impl Drop for Probing {
+    fn drop(&mut self) {
+        // Stop the loader first so its `requests` sender clone drops before closing the lanes;
+        // then drop the remaining senders so the `probes` thread drains and exits cleanly.
+        self.loader.close();
+        if let Some(handle) = self.loader_thread.take() {
+            let _ = handle.join();
+        }
+        drop(self.lanes.take());
+        if let Some(handle) = self.probes_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// The sending sides of the probe thread's lanes.
@@ -105,7 +276,7 @@ struct Lanes {
     requests: Sender<Message>,
     steps: Sender<Box<Closed>>,
     /// Where the spans the lanes drop are counted.
-    dropped: &'static Dropped,
+    dropped: Arc<Dropped>,
 }
 
 /// The receiving sides of the probe thread's lanes ([`run`]).
@@ -113,11 +284,11 @@ struct Received {
     requests: Receiver<Message>,
     steps: Receiver<Box<Closed>>,
     /// Where the spans no runtime observed are counted.
-    dropped: &'static Dropped,
+    dropped: Arc<Dropped>,
 }
 
 /// The lane a span came on, and what its samples are written as: a request's samples reach the
-/// daemon whatever the step loop wrote ([`crate::stats::write_requests`]).
+/// daemon whatever the step loop wrote ([`Store::write_requests`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     Requests,
@@ -137,64 +308,21 @@ enum Message {
 
 static PROBING: OnceLock<Probing> = OnceLock::new();
 
-/// Starts the process's probe runtime over the first generation's built-in packages `builtins`
-/// and deployment's package `package`: the built-in probes at once (loaded a single time and
-/// handed directly to the probe thread), and the deployment module's off-thread once it builds.
+/// Starts the process's default probe runtime over `builtins` and `package`: built-in probes
+/// attach immediately, and deployment probes compile off-thread.
 pub(crate) fn start(builtins: &Package, package: Option<&Package>) {
     let mut initialized_here = false;
     let probing = PROBING.get_or_init(|| {
         initialized_here = true;
-        let (lanes, received) = Lanes::new(QUEUE, &crate::stats::SPANS_DROPPED);
-        let initial = loaded(builtins, None);
-        let initial_attached = initial
-            .as_ref()
-            .map(|runtime| runtime.probes().clone())
-            .unwrap_or_default();
-        let attached = Arc::new(ArcSwap::from_pointee(initial_attached));
-        let published = Arc::clone(&attached);
-        if let Err(error) = std::thread::Builder::new()
-            .name("probes".to_owned())
-            .spawn(move || {
-                run(initial, &received, &published, |lane, samples| match lane {
-                    Lane::Requests => crate::stats::write_requests(samples),
-                    Lane::Steps => crate::stats::write(samples),
-                });
-            })
-        {
-            tracing::warn!(%error, "failed to spawn probes thread");
-        }
-
-        let loader = Arc::new(LoadSlot::new());
-        let loader_slot = Arc::clone(&loader);
-        let install_tx = lanes.requests.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("probes-loader".to_owned())
-            .spawn(move || {
-                loop {
-                    let (builtins, package) = loader_slot.take();
-                    if let Some(runtime) = loaded(&builtins, package.as_ref())
-                        && install_tx
-                            .send(Message::Install(Box::new(runtime)))
-                            .is_err()
-                    {
-                        return;
-                    }
-                }
-            })
-        {
-            tracing::warn!(%error, "failed to spawn probes-loader thread");
-        }
-
-        Probing {
-            lanes,
-            attached,
-            loader,
-        }
+        Probing::start(
+            builtins,
+            package,
+            Arc::clone(crate::stats::store()),
+            crate::stats::egress(),
+        )
     });
-    // When `start` just initialized with `builtins` alone and `package` is `None`, the built-in
-    // runtime is already installed on the probe thread; avoid compiling it a second time.
-    if !initialized_here || package.is_some() {
-        probing.loader.enqueue(builtins.clone(), package.cloned());
+    if !initialized_here {
+        probing.serve(builtins, package);
     }
 }
 
@@ -202,20 +330,20 @@ pub(crate) fn start(builtins: &Package, package: Option<&Package>) {
 /// of the generation that serves from now on.
 pub(crate) fn serve(builtins: &Package, package: Option<&Package>) {
     if let Some(probing) = PROBING.get() {
-        probing.loader.enqueue(builtins.clone(), package.cloned());
+        probing.serve(builtins, package);
     }
 }
 
 impl Lanes {
     /// The lanes, a step lane of `capacity` spans, and the receiving sides the probe thread
     /// reads ([`run`]); the spans dropped are counted in `dropped`.
-    fn new(capacity: usize, dropped: &'static Dropped) -> (Self, Received) {
+    fn new(capacity: usize, dropped: Arc<Dropped>) -> (Self, Received) {
         let (requests, requests_received) = crossbeam_channel::bounded(REQUEST_QUEUE);
         let (steps, steps_received) = crossbeam_channel::bounded(capacity);
         let lanes = Self {
             requests,
             steps,
-            dropped,
+            dropped: Arc::clone(&dropped),
         };
         let received = Received {
             requests: requests_received,
@@ -277,14 +405,14 @@ impl Lanes {
 pub(crate) fn attached(function: &str) -> bool {
     PROBING
         .get()
-        .is_some_and(|probing| probing.attached.load().attached(function))
+        .is_some_and(|probing| probing.attached(function))
 }
 
 /// Hands `closed`, a span of the step loop, to the probe thread, or drops it, counted, when the
 /// thread is behind by [`QUEUE`] step spans.
 pub(crate) fn close(closed: Closed) {
     if let Some(probing) = PROBING.get() {
-        probing.lanes.close(closed);
+        probing.close(closed);
     }
 }
 
@@ -292,7 +420,7 @@ pub(crate) fn close(closed: Closed) {
 /// every one; the caller does not wait for it. Its samples leave with the next report.
 pub(crate) fn close_request(closed: Closed) {
     if let Some(probing) = PROBING.get() {
-        probing.lanes.close_request(closed);
+        probing.close_request(closed);
     }
 }
 
@@ -306,7 +434,7 @@ pub(crate) fn close_request(closed: Closed) {
 pub(crate) fn close_sync(closed: Closed) -> Vec<Sample> {
     PROBING
         .get()
-        .map_or_else(Vec::new, |probing| probing.lanes.close_sync(closed))
+        .map_or_else(Vec::new, |probing| probing.close_sync(closed))
 }
 
 /// The probe thread: closes the spans of the lanes `received`, loads the runtime again when the
@@ -391,7 +519,12 @@ fn next(requests: &Receiver<Message>, steps: &Receiver<Box<Closed>>) -> Next {
 /// that does not build or load leaves the built-in probes attached alone, and a probe that fails
 /// attaching attaches to nothing ([`registry::Probes::attach`]); `None`, logged, only when the
 /// built-in packages' module does not load.
-fn loaded(builtins: &Package, package: Option<&Package>) -> Option<Runtime> {
+fn loaded(
+    builtins: &Package,
+    package: Option<&Package>,
+    store: &Arc<Store>,
+    egress: &Arc<dyn registry::Egress>,
+) -> Option<Runtime> {
     let builtins = crate::modules::module(builtins)
         .inspect_err(|error| tracing::warn!("the built-in probes do not load: {error}"))
         .ok()?;
@@ -408,25 +541,30 @@ fn loaded(builtins: &Package, package: Option<&Package>) -> Option<Runtime> {
     });
 
     let Some((package, module)) = deployment else {
-        return runtime(&builtins, None);
+        return runtime(&builtins, None, store, egress);
     };
-    runtime(&builtins, Some((package, &module))).or_else(|| {
+    runtime(&builtins, Some((package, &module)), store, egress).or_else(|| {
         tracing::warn!("the built-in probes attach without the deployment's");
-        runtime(&builtins, None)
+        runtime(&builtins, None, store, egress)
     })
 }
 
 /// The runtime of the probes of the built-in packages' module `builtins` and of the deployment's
 /// module `deployment` (its package and its module), attached to every function the engine
 /// knows of them ([`functions`]); `None`, logged, when the modules do not load.
-fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option<Runtime> {
+fn runtime(
+    builtins: &Module,
+    deployment: Option<(&Package, &Module)>,
+    store: &Arc<Store>,
+    egress: &Arc<dyn registry::Egress>,
+) -> Option<Runtime> {
     let functions = functions(builtins, deployment);
     Runtime::new(
         builtins,
         deployment.map(|(_, module)| module),
         &functions,
-        Arc::clone(crate::stats::store()) as Arc<dyn registry::Series>,
-        crate::stats::egress(),
+        Arc::clone(store) as Arc<dyn registry::Series>,
+        Arc::clone(egress),
         Budget::MODEL,
     )
     .inspect_err(|error| tracing::warn!("the engine's probes do not load: {error}"))
@@ -524,22 +662,21 @@ impl DevicePointsCache {
     }
 }
 
-/// The device functions the probes of the built-in packages `builtins` and of `package` attach
-/// to: the kernels, the built-in module's functions, and the deployment module's functions whose
-/// calls inside `forward` a generation of those packages captures with stamps. Empty when their
-/// probes attach to none.
-pub(crate) fn device(builtins: &Package, package: Option<&Package>) -> Arc<BTreeSet<String>> {
-    static DEVICE: OnceLock<Mutex<DevicePointsCache>> = OnceLock::new();
-
+fn cached_device_points(
+    cache: &Mutex<DevicePointsCache>,
+    builtins: &Package,
+    package: Option<&Package>,
+    store: &Arc<Store>,
+    egress: &Arc<dyn registry::Egress>,
+) -> Arc<BTreeSet<String>> {
     let key = (builtins.clone(), package.cloned());
-    let cache = DEVICE.get_or_init(Mutex::default);
     if let Some(points) = lock(cache).entries.get(&key).cloned() {
         return points;
     }
 
     // Build outside the lock so concurrent callers do not stall behind WASM compilation.
     let computed = Arc::new(
-        loaded(builtins, package)
+        loaded(builtins, package, store, egress)
             .map(|runtime| points(&runtime))
             .unwrap_or_default(),
     );
@@ -549,6 +686,25 @@ pub(crate) fn device(builtins: &Package, package: Option<&Package>) -> Arc<BTree
     }
     known.insert(key, Arc::clone(&computed));
     computed
+}
+
+/// The device functions the probes of the built-in packages `builtins` and of `package` attach
+/// to: the kernels, the built-in module's functions, and the deployment module's functions whose
+/// calls inside `forward` a generation of those packages captures with stamps. Empty when their
+/// probes attach to none.
+pub(crate) fn device(builtins: &Package, package: Option<&Package>) -> Arc<BTreeSet<String>> {
+    if let Some(probing) = PROBING.get() {
+        return probing.device(builtins, package);
+    }
+    static DEVICE: OnceLock<Mutex<DevicePointsCache>> = OnceLock::new();
+    let cache = DEVICE.get_or_init(Mutex::default);
+    cached_device_points(
+        cache,
+        builtins,
+        package,
+        crate::stats::store(),
+        &crate::stats::egress(),
+    )
 }
 
 /// The functions `runtime`'s probes attach to that no interface the loop calls by clock holds:
@@ -566,26 +722,39 @@ fn points(runtime: &Runtime) -> BTreeSet<String> {
         .collect()
 }
 
-/// The functions of the deployment's module or of the built-in packages' module that the probes
-/// of `builtins` and `package` attach to, in the order a probed copy numbers them: what a rank's
-/// instance runs bracketed.
-pub(crate) fn module_functions(builtins: &Package, package: Option<&Package>) -> Vec<String> {
+fn module_functions_from(points: &BTreeSet<String>) -> Vec<String> {
     let kernel_prefix = registry::kernel_function("");
-    device(builtins, package)
+    points
         .iter()
         .filter(|function| !function.starts_with(kernel_prefix.name()))
         .cloned()
         .collect()
 }
 
+/// The functions of the deployment's module or of the built-in packages' module that the probes
+/// of `builtins` and `package` attach to, in the order a probed copy numbers them: what a rank's
+/// instance runs bracketed.
+pub(crate) fn module_functions(builtins: &Package, package: Option<&Package>) -> Vec<String> {
+    match PROBING.get() {
+        Some(probing) => probing.module_functions(builtins, package),
+        None => module_functions_from(&device(builtins, package)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_egress() -> Arc<dyn registry::Egress> {
+        Arc::new(registry::Unreachable)
+    }
+
     #[test]
     fn builtin_probes_attach_to_handler_respond_without_device_stamps() {
         let builtins = registry::tree_builtins().expect("the built-in packages build");
-        let rt = runtime(builtins, None).expect("built-in probe runtime loads");
+        let store = Arc::new(Store::new());
+        let egress = test_egress();
+        let rt = runtime(builtins, None, &store, &egress).expect("built-in probe runtime loads");
         assert!(
             rt.probes().attached("Handler::respond"),
             "request-probes must attach to Handler::respond"
@@ -645,9 +814,11 @@ mod tests {
     /// lane is counted dropped.
     #[test]
     fn a_request_s_spans_are_observed_once_while_step_spans_overflow() {
-        static DROPPED: Dropped = Dropped::new("dropped_total", "spans were dropped");
-        let (lanes, received) = Lanes::new(2, &DROPPED);
-        let built = loaded(&testkit::builtins::package(), None)
+        let dropped = Arc::new(Dropped::new("dropped_total", "spans were dropped"));
+        let (lanes, received) = Lanes::new(2, Arc::clone(&dropped));
+        let store = Arc::new(Store::new());
+        let egress = test_egress();
+        let built = loaded(&testkit::builtins::package(), None, &store, &egress)
             .expect("built-in probe runtime loads for test");
         lanes.install(built);
 
@@ -680,9 +851,44 @@ mod tests {
         assert_eq!(count("time_to_first_token_seconds"), 1, "{published:?}");
         assert_eq!(count("inter_token_latency_seconds"), 1, "{published:?}");
         assert_eq!(count("request_success_total"), 1, "{published:?}");
-        let dropped = DROPPED
+        let dropped = dropped
             .sample()
             .expect("the dropped step spans are counted");
         assert_eq!(dropped.value, 3.0);
+    }
+
+    /// Two owned [`Probing`] runtimes isolate their samples into their own [`Store`]s and shut
+    /// down their background threads cleanly on drop without leaking or touching global state.
+    #[test]
+    fn owned_probing_isolates_store_and_shuts_down_on_drop() {
+        let builtins = testkit::builtins::package();
+        let store_a = Arc::new(Store::new());
+        let store_b = Arc::new(Store::new());
+
+        let probing_a = Probing::start(&builtins, None, Arc::clone(&store_a), test_egress());
+        let probing_b = Probing::start(&builtins, None, Arc::clone(&store_b), test_egress());
+        assert!(probing_a.attached("Handler::respond"));
+        assert!(probing_b.attached("Handler::respond"));
+
+        probing_a.close_request(respond(10_000_000, vec![11], 1, 1));
+        let sync_samples = probing_a.close_sync(respond(12_000_000, Vec::new(), 1, 0));
+        assert!(
+            sync_samples
+                .iter()
+                .any(|s| s.name == "request_success_total"),
+            "{sync_samples:?}"
+        );
+
+        drop(probing_a);
+        drop(probing_b);
+
+        let samples_a = store_a.take();
+        assert!(
+            samples_a
+                .iter()
+                .any(|s| s.name == "time_to_first_token_seconds"),
+            "{samples_a:?}"
+        );
+        assert!(store_b.take().is_empty());
     }
 }

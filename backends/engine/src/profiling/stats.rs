@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use proto::request::wire;
 use proto::series::{Instrument, Value, Window};
@@ -20,10 +20,14 @@ use service::lock;
 /// reads the buckets of its last `RETENTION`.
 pub(crate) const RETENTION: Duration = Duration::from_secs(15 * 60);
 
-/// The most metric values the process holds for the daemon between two reports: a value written
-/// beyond it is dropped and counted in the log, so a process whose schedulers report nothing
+/// The most step-loop metric values a store holds for the daemon between two reports: a value
+/// written beyond it is dropped and counted in the log, so a slot whose schedulers report nothing
 /// holds bounded memory.
 const WRITTEN: usize = 1 << 16;
+
+/// Bounded capacity for request-lane probe samples so request observations are never starved by
+/// step-loop traffic while still preventing unbounded memory growth if reporting stalls.
+const REQUEST_WRITTEN: usize = WRITTEN;
 
 /// One metric's buckets, by start (nanoseconds since the UNIX epoch).
 struct Metric {
@@ -31,24 +35,71 @@ struct Metric {
     buckets: BTreeMap<i64, Value>,
 }
 
-/// The deployment's time series as the leader daemon last handed them: each metric's buckets,
-/// every label set and revision combined, as the observation store's `Series::window` combines
-/// them.
-#[derive(Default)]
+/// Per-slot store of deployment time series, buffered package/probe metric samples, and drop
+/// counters. Can be owned explicitly per `EpochSlot` / `Engine` or accessed through the
+/// process-default [`store`] singleton during staged migration.
 pub(crate) struct Store {
     metrics: RwLock<HashMap<String, Metric>>,
+    written: Mutex<Vec<Sample>>,
+    request_written: Mutex<Vec<Sample>>,
+    spans_dropped: Arc<Dropped>,
+    values_dropped: Dropped,
+    last_gpu_warn_ns: AtomicU64,
+    suppressed_gpu_warns: AtomicU64,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Store {
+    /// Creates an isolated stats store with empty series, bounded sample queues, and zeroed drop
+    /// counters.
+    pub(crate) fn new() -> Self {
+        Self {
+            metrics: RwLock::new(HashMap::new()),
+            written: Mutex::new(Vec::new()),
+            request_written: Mutex::new(Vec::new()),
+            spans_dropped: Arc::new(Dropped::new(
+                "hlse_probe_spans_dropped_total",
+                "the probe thread is behind: probe spans were dropped",
+            )),
+            values_dropped: Dropped::new(
+                "hlse_metric_values_dropped_total",
+                "no report took the packages' metrics: metric values were dropped",
+            ),
+            last_gpu_warn_ns: AtomicU64::new(0),
+            suppressed_gpu_warns: AtomicU64::new(0),
+        }
+    }
+
+    /// Acquires the metrics map for reading, matching [`service::lock`]'s poison-panic contract.
+    fn read_metrics(&self) -> RwLockReadGuard<'_, HashMap<String, Metric>> {
+        self.metrics
+            .read()
+            .unwrap_or_else(|_| panic!("a lock is poisoned"))
+    }
+
+    /// Acquires the metrics map for writing, matching [`service::lock`]'s poison-panic contract.
+    fn write_metrics(&self) -> RwLockWriteGuard<'_, HashMap<String, Metric>> {
+        self.metrics
+            .write()
+            .unwrap_or_else(|_| panic!("a lock is poisoned"))
+    }
+
+    /// Returns the shared probe-span drop counter owned by this store.
+    pub(crate) fn spans_dropped(&self) -> Arc<Dropped> {
+        Arc::clone(&self.spans_dropped)
+    }
+
     /// Takes the buckets of `series`, each replacing the one held of its metric and start, and
     /// drops every bucket that began more than [`RETENTION`] before `now` (nanoseconds since the
     /// UNIX epoch).
     pub(crate) fn feed(&self, series: wire::Series, now: u64) {
         let horizon = nanos(now).saturating_sub(nanos_of(RETENTION));
-        let mut metrics = self
-            .metrics
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut metrics = self.write_metrics();
 
         for metric in series.metrics {
             let instrument = Instrument::from(metric.instrument());
@@ -75,14 +126,142 @@ impl Store {
         metrics.retain(|_, metric| !metric.buckets.is_empty());
     }
 
+    /// Buffers `samples` written by packages or step probes for the next report, dropping values
+    /// past [`WRITTEN`] and recording them in `values_dropped`.
+    pub(crate) fn write(&self, samples: impl IntoIterator<Item = Sample>) {
+        self.push_bounded(&self.written, WRITTEN, samples);
+    }
+
+    /// Buffers request-lane probe `samples` in a dedicated queue bounded by [`REQUEST_WRITTEN`]
+    /// so step-loop traffic cannot starve request observations while reporting stalls still stay
+    /// memory-bounded.
+    pub(crate) fn write_requests(&self, samples: impl IntoIterator<Item = Sample>) {
+        self.push_bounded(&self.request_written, REQUEST_WRITTEN, samples);
+    }
+
+    fn push_bounded(
+        &self,
+        queue: &Mutex<Vec<Sample>>,
+        limit: usize,
+        samples: impl IntoIterator<Item = Sample>,
+    ) {
+        let mut held = lock(queue);
+        let mut dropped = 0u64;
+        for sample in samples {
+            if held.len() < limit {
+                held.push(sample);
+            } else {
+                dropped += 1;
+            }
+        }
+        drop(held);
+        self.values_dropped.add(dropped);
+    }
+
+    /// Drains all buffered request and step metric samples along with any non-zero drop counters.
+    pub(crate) fn take(&self) -> Vec<Sample> {
+        let mut taken = std::mem::take(&mut *lock(&self.request_written));
+        taken.extend(std::mem::take(&mut *lock(&self.written)));
+        taken.extend(
+            [self.spans_dropped.as_ref(), &self.values_dropped]
+                .into_iter()
+                .filter_map(Dropped::sample),
+        );
+        taken
+    }
+
+    /// Records one landed batch's per-step GPU 3-stage timings (`queue_delay`, `gpu_exec`,
+    /// `inter_step_gap`) into this store as Prometheus histograms and emits a rate-limited
+    /// warning if any stage breaches its stall threshold.
+    pub(crate) fn record_gpu_step(
+        &self,
+        queue_delay_s: f64,
+        gpu_exec_s: f64,
+        inter_step_gap_s: Option<f64>,
+        is_progress: bool,
+        batch_id: u64,
+    ) {
+        static QUEUE_THRESH: OnceLock<u64> = OnceLock::new();
+        static EXEC_THRESH: OnceLock<u64> = OnceLock::new();
+        static GAP_THRESH: OnceLock<u64> = OnceLock::new();
+
+        let samples = gpu_step_samples(queue_delay_s, gpu_exec_s, inter_step_gap_s, is_progress);
+        if !samples.is_empty() {
+            self.write(samples);
+        }
+
+        let to_us = |secs: f64| -> u64 {
+            if !secs.is_finite() || secs <= 0.0 {
+                0
+            } else {
+                (secs * 1e6).round() as u64
+            }
+        };
+        let queue_us = to_us(queue_delay_s);
+        let exec_us = to_us(gpu_exec_s);
+        let gap_us = inter_step_gap_s
+            .filter(|&gap| is_active_inter_step_gap(gap, is_progress))
+            .map(to_us)
+            .unwrap_or(0);
+
+        let q_thresh = *QUEUE_THRESH
+            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_QUEUE_US", DEFAULT_GPU_QUEUE_WARN_US));
+        let e_thresh = *EXEC_THRESH
+            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_EXEC_US", DEFAULT_GPU_EXEC_WARN_US));
+        let g_thresh = *GAP_THRESH
+            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_GAP_US", DEFAULT_GPU_GAP_WARN_US));
+
+        let worst = if gap_us >= g_thresh {
+            Some(("gpu_inter_step_gap", gap_us))
+        } else if queue_us >= q_thresh {
+            Some(("gpu_queue_delay", queue_us))
+        } else if exec_us >= e_thresh {
+            Some(("gpu_exec", exec_us))
+        } else {
+            None
+        };
+        if let Some((stage, wall_us)) = worst
+            && let Some(suppressed) = service::allow_slow_warn(
+                &self.last_gpu_warn_ns,
+                &self.suppressed_gpu_warns,
+                wall_us,
+            )
+        {
+            tracing::warn!(
+                target: "hlse::stall",
+                component = "worker",
+                op = stage,
+                batch = batch_id,
+                progress = is_progress,
+                queue_delay_us = queue_us,
+                gpu_exec_us = exec_us,
+                inter_step_gap_us = gap_us,
+                suppressed,
+                "slow GPU step stage"
+            );
+        }
+    }
+
+    /// Returns this store as a [`registry::Sink`] handle for explicit WASM host assembly.
+    pub(crate) fn sink(self: &Arc<Self>) -> Arc<dyn registry::Sink> {
+        Arc::clone(self) as Arc<dyn registry::Sink>
+    }
+
+    /// Builds a WASM host [`Objects`] table backed explicitly by this store and `egress` without
+    /// consulting process-global singletons.
+    pub(crate) fn objects(self: &Arc<Self>, egress: Arc<dyn registry::Egress>) -> Objects {
+        Objects::new(
+            Arc::clone(self) as Arc<dyn registry::Series>,
+            self.sink(),
+            egress,
+        )
+    }
+
     /// The buckets of `name` that began within the last `span` before `now` (nanoseconds since
     /// the UNIX epoch): the empty window of no instrument when the store holds none.
     fn window(&self, name: &str, span: Duration, now: u64) -> Window {
         let start = nanos(now).saturating_sub(nanos_of(span));
-        let metrics = self
-            .metrics
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let metrics = self.read_metrics();
         let Some(metric) = metrics.get(name) else {
             return Window::new(None, span);
         };
@@ -92,6 +271,12 @@ impl Store {
             window.merge_bucket(*at, value, metric.instrument);
         }
         window
+    }
+}
+
+impl registry::Sink for Store {
+    fn write(&self, sample: Sample) {
+        Store::write(self, [sample]);
     }
 }
 
@@ -137,44 +322,24 @@ fn nanos_of(span: Duration) -> i64 {
     i64::try_from(span.as_nanos()).unwrap_or(i64::MAX)
 }
 
-/// The process's store of the deployment's series.
+/// Monotonic nanoseconds since process start (1-based so `0` unambiguously means "never logged"),
+/// immune to wall-clock / NTP backward jumps.
+fn monotonic_now_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed =
+        u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
+    elapsed.saturating_add(1)
+}
+
+/// The process's default store of deployment series and buffered samples.
 pub(crate) fn store() -> &'static Arc<Store> {
     static STORE: OnceLock<Arc<Store>> = OnceLock::new();
-    STORE.get_or_init(Arc::default)
+    STORE.get_or_init(|| Arc::new(Store::new()))
 }
 
 /// Takes the buckets the leader daemon handed the process (`EngineCommand::series`).
 pub(crate) fn feed(series: wire::Series) {
     store().feed(series, registry::clock::now());
-}
-
-/// The metric values the process's packages wrote since the last [`take`], in the order written.
-fn written() -> &'static Mutex<Vec<Sample>> {
-    static WRITTEN: OnceLock<Mutex<Vec<Sample>>> = OnceLock::new();
-    WRITTEN.get_or_init(Mutex::default)
-}
-
-/// Holds `samples`, written by the process's packages, for the next report; a value beyond
-/// [`WRITTEN`] is dropped, counted ([`VALUES_DROPPED`]).
-pub(crate) fn write(samples: impl IntoIterator<Item = Sample>) {
-    let mut written = lock(written());
-    let mut dropped = 0u64;
-    for sample in samples {
-        if written.len() < WRITTEN {
-            written.push(sample);
-        } else {
-            dropped += 1;
-        }
-    }
-    drop(written);
-    VALUES_DROPPED.add(dropped);
-}
-
-/// Holds `samples`, what the probes wrote observing requests' spans (`Handler::respond`), for the
-/// next report, beyond [`WRITTEN`] too: each request's observations reach the daemon once. They
-/// are bounded by the requests a scheduler serves, whose reports take them every period.
-pub(crate) fn write_requests(samples: impl IntoIterator<Item = Sample>) {
-    lock(written()).extend(samples);
 }
 
 /// Default thresholds (`us`) for GPU 3-stage slow-step warnings (`HLSE_STALL_GPU_*_US`).
@@ -200,8 +365,8 @@ fn is_active_inter_step_gap(gap_s: f64, is_progress: bool) -> bool {
 }
 
 /// Records one landed batch's per-step GPU 3-stage timings (`queue_delay`, `gpu_exec`,
-/// `inter_step_gap`) as Prometheus histograms via [`write`] and emits a rate-limited warning if
-/// any stage breaches its stall threshold.
+/// `inter_step_gap`) into the process-default store as Prometheus histograms and emits a
+/// rate-limited warning if any stage breaches its stall threshold.
 pub(crate) fn record_gpu_step(
     queue_delay_s: f64,
     gpu_exec_s: f64,
@@ -209,64 +374,13 @@ pub(crate) fn record_gpu_step(
     is_progress: bool,
     batch_id: u64,
 ) {
-    static QUEUE_THRESH: OnceLock<u64> = OnceLock::new();
-    static EXEC_THRESH: OnceLock<u64> = OnceLock::new();
-    static GAP_THRESH: OnceLock<u64> = OnceLock::new();
-    static LAST_WARN_NS: AtomicU64 = AtomicU64::new(0);
-    static SUPPRESSED_WARNS: AtomicU64 = AtomicU64::new(0);
-
-    let samples = gpu_step_samples(queue_delay_s, gpu_exec_s, inter_step_gap_s, is_progress);
-    if !samples.is_empty() {
-        write(samples);
-    }
-
-    let to_us = |secs: f64| -> u64 {
-        if !secs.is_finite() || secs <= 0.0 {
-            0
-        } else {
-            (secs * 1e6).round() as u64
-        }
-    };
-    let queue_us = to_us(queue_delay_s);
-    let exec_us = to_us(gpu_exec_s);
-    let gap_us = inter_step_gap_s
-        .filter(|&gap| is_active_inter_step_gap(gap, is_progress))
-        .map(to_us)
-        .unwrap_or(0);
-
-    let q_thresh = *QUEUE_THRESH
-        .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_QUEUE_US", DEFAULT_GPU_QUEUE_WARN_US));
-    let e_thresh = *EXEC_THRESH
-        .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_EXEC_US", DEFAULT_GPU_EXEC_WARN_US));
-    let g_thresh = *GAP_THRESH
-        .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_GAP_US", DEFAULT_GPU_GAP_WARN_US));
-
-    let worst = if gap_us >= g_thresh {
-        Some(("gpu_inter_step_gap", gap_us))
-    } else if queue_us >= q_thresh {
-        Some(("gpu_queue_delay", queue_us))
-    } else if exec_us >= e_thresh {
-        Some(("gpu_exec", exec_us))
-    } else {
-        None
-    };
-    if let Some((stage, wall_us)) = worst
-        && let Some(suppressed) =
-            service::allow_slow_warn(&LAST_WARN_NS, &SUPPRESSED_WARNS, wall_us)
-    {
-        tracing::warn!(
-            target: "hlse::stall",
-            component = "worker",
-            op = stage,
-            batch = batch_id,
-            progress = is_progress,
-            queue_delay_us = queue_us,
-            gpu_exec_us = exec_us,
-            inter_step_gap_us = gap_us,
-            suppressed,
-            "slow GPU step stage"
-        );
-    }
+    store().record_gpu_step(
+        queue_delay_s,
+        gpu_exec_s,
+        inter_step_gap_s,
+        is_progress,
+        batch_id,
+    );
 }
 
 fn gpu_step_samples(
@@ -307,36 +421,16 @@ fn gpu_step_samples(
 /// The metric values the process's packages wrote since the last take, with what the process
 /// dropped of its observations since then ([`Dropped`]), as counters.
 pub(crate) fn take() -> Vec<Sample> {
-    let mut taken = std::mem::take(&mut *lock(written()));
-    taken.extend(
-        [&SPANS_DROPPED, &VALUES_DROPPED]
-            .into_iter()
-            .filter_map(Dropped::sample),
-    );
-    taken
+    store().take()
 }
 
 /// How long the log goes without a line about a kind of drop: one line states every drop of its
 /// period.
 const DROPS_LOGGED: Duration = Duration::from_secs(10);
 
-/// The probe spans the process dropped: step spans beyond the probe thread's step lane
-/// (`crate::probes`), and spans closed before a probe runtime loaded.
-pub(crate) static SPANS_DROPPED: Dropped = Dropped::new(
-    "hlse_probe_spans_dropped_total",
-    "the probe thread is behind: probe spans were dropped",
-);
-
-/// The metric values the process dropped: values written beyond [`WRITTEN`] while no report
-/// took them.
-pub(crate) static VALUES_DROPPED: Dropped = Dropped::new(
-    "hlse_metric_values_dropped_total",
-    "no report took the packages' metrics: metric values were dropped",
-);
-
-/// Observations the process dropped by design, which nothing loses silently: each is counted,
-/// leaves as a counter with the next report ([`take`]), and is stated in the log as a warning, one
-/// line per [`DROPS_LOGGED`] at most.
+/// Observations dropped by design, which nothing loses silently: each is counted, leaves as a
+/// counter with the next report ([`Store::take`]), and is stated in the log as a warning, one
+/// line per [`DROPS_LOGGED`] monotonic interval at most.
 pub(crate) struct Dropped {
     /// The counter's name.
     name: &'static str,
@@ -346,7 +440,8 @@ pub(crate) struct Dropped {
     unreported: AtomicU64,
     /// Dropped since the last log line.
     unlogged: AtomicU64,
-    /// When the last line was logged, nanoseconds since the UNIX epoch; 0 before the first.
+    /// When the last line was logged, monotonic nanoseconds from [`monotonic_now_ns`]; `0` before
+    /// the first log line.
     logged_at: AtomicU64,
 }
 
@@ -362,7 +457,7 @@ impl Dropped {
     }
 
     /// Counts `count` more dropped, and logs every drop not yet logged once the last line is
-    /// [`DROPS_LOGGED`] old.
+    /// [`DROPS_LOGGED`] monotonic time old.
     pub(crate) fn add(&self, count: u64) {
         if count == 0 {
             return;
@@ -370,7 +465,7 @@ impl Dropped {
         self.unreported.fetch_add(count, Ordering::Relaxed);
         self.unlogged.fetch_add(count, Ordering::Relaxed);
 
-        let now = registry::clock::now();
+        let now = monotonic_now_ns();
         let last = self.logged_at.load(Ordering::Relaxed);
         let period = u64::try_from(DROPS_LOGGED.as_nanos()).unwrap_or(u64::MAX);
         let due = last == 0 || now.saturating_sub(last) >= period;
@@ -398,12 +493,12 @@ impl Dropped {
     }
 }
 
-/// The sink of every host of the process but the probes', whose values [`write`] holds.
+/// The sink of every host of the process using the process-default store.
 pub(crate) struct Written;
 
 impl registry::Sink for Written {
     fn write(&self, sample: Sample) {
-        write([sample]);
+        store().write([sample]);
     }
 }
 
@@ -424,15 +519,11 @@ pub(crate) fn install_egress(relay: Arc<dyn registry::Egress>) {
     let _ = EGRESS.set(relay);
 }
 
-/// The object table every host of the process builds on ([`registry::Objects::new`]): its
-/// packages read the series of [`store`], write their metrics for the next report, and dial
-/// through the process's link to its daemon ([`egress`]).
+/// The object table every host of the process builds on ([`Store::objects`]): its packages read
+/// the series of [`store`], write their metrics for the next report, and dial through the
+/// process's link to its daemon ([`egress`]).
 pub(crate) fn objects() -> Objects {
-    Objects::new(
-        Arc::clone(store()) as Arc<dyn registry::Series>,
-        Arc::new(Written),
-        egress(),
-    )
+    store().objects(egress())
 }
 
 #[cfg(test)]
@@ -569,5 +660,51 @@ mod tests {
                 "hlse_step_gpu_inter_step_gap_seconds",
             ]
         );
+    }
+
+    #[test]
+    fn stores_isolate_samples_and_bound_request_writes() {
+        let store_a = Arc::new(Store::new());
+        let store_b = Arc::new(Store::new());
+
+        let sample = |name: &str, value: f64| Sample {
+            kind: registry::Kind::Counter,
+            name: name.to_owned(),
+            labels: Vec::new(),
+            value,
+        };
+
+        store_a.write([sample("step_metric", 1.0)]);
+        store_b.write_requests([sample("req_metric", 2.0)]);
+
+        let taken_a = store_a.take();
+        assert_eq!(taken_a.len(), 1);
+        assert_eq!(taken_a[0].name, "step_metric");
+
+        let taken_b = store_b.take();
+        assert_eq!(taken_b.len(), 1);
+        assert_eq!(taken_b[0].name, "req_metric");
+
+        // Request-lane queue is bounded rather than growing unboundedly if reporting stalls.
+        store_a.write_requests((0..REQUEST_WRITTEN + 5).map(|i| sample("req_overflow", i as f64)));
+        let drained = store_a.take();
+        let req_count = drained.iter().filter(|s| s.name == "req_overflow").count();
+        let drop_sample = drained
+            .iter()
+            .find(|s| s.name == "hlse_metric_values_dropped_total")
+            .expect("request overflow must be counted in values_dropped");
+        assert_eq!(req_count, REQUEST_WRITTEN);
+        assert_eq!(drop_sample.value, 5.0);
+    }
+
+    #[test]
+    fn dropped_counter_uses_monotonic_clock_and_reports_once() {
+        let dropped = Dropped::new("test_dropped_total", "test drop");
+        dropped.add(3);
+        dropped.add(4);
+        assert!(dropped.logged_at.load(Ordering::Relaxed) > 0);
+        let sample = dropped.sample().expect("accumulated drops reported");
+        assert_eq!(sample.value, 7.0);
+        assert!(dropped.sample().is_none());
     }
 }
