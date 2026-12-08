@@ -1163,7 +1163,7 @@ impl SymmetricHeap {
         let lease = |address: u64, bytes: usize| {
             // SAFETY: the ranges are the buffer's mappings and this rank's allocation, which the
             // team keeps while any lease holds the buffer's mark and the communicator lives; its
-            // destruction asks the heap's lender first (`Communicator::destroy`), which every
+            // destruction asks the heap's lender first (`Communicator::try_destroy`), which every
             // lease of `lender` holds a lease of.
             unsafe {
                 lender.lease_symmetric(DeviceRange::new(DevicePtr::from_address(address), bytes))

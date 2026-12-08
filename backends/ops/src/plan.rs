@@ -60,7 +60,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use platform::{Lease, Stream};
 
@@ -77,6 +77,10 @@ pub const PLAN_ENTRY: &str = "hlse_plan";
 /// [`Plan::scratch_bytes`] without enqueuing device work, so a growing planning region can
 /// reallocate to that exact size and retry the entry.
 pub const NEED_SCRATCH: i32 = 2;
+
+/// Maximum scratch reallocations permitted for a single [`PLAN_ENTRY`] call (`initial attempt +
+/// up to 2 growths`), bounding retry iterations against misbehaving native modules.
+const MAX_SCRATCH_GROWS: usize = 2;
 
 /// The signature of a module's [`PLAN_ENTRY`].
 pub type Entry =
@@ -170,56 +174,77 @@ impl Planner {
         call: *mut c_void,
         message: &dyn Fn() -> Option<String>,
     ) -> Result<()> {
-        if image.plan_entry().is_none() {
+        let Some(entry) = image.plan_entry() else {
             return Ok(());
-        }
-        let began = Instant::now();
-        let mut scratch = self.scratch.lease(0)?;
-        let plan = loop {
-            let offered = scratch.bytes();
-            // SAFETY: forwarded from the caller.
-            let Some((status, plan)) =
-                (unsafe { enter(image, call, &self.stream, Some(&scratch)) })?
-            else {
-                return Ok(());
-            };
-            if status == 0 {
-                break plan;
-            }
-            if status == NEED_SCRATCH && plan.runs == 0 {
-                let wanted = u64::try_from(plan.scratch_bytes).unwrap_or(0);
-                if wanted > offered {
-                    match self.scratch.lease(wanted) {
-                        Ok(grown) if grown.bytes() >= wanted => {
-                            scratch = grown;
-                            continue;
-                        }
-                        Ok(_) | Err(Error::OutOfMemory { .. }) => {}
-                        Err(other) => return Err(other),
-                    }
-                }
-            }
-            return Err(Error::Native {
-                entry: format!("{} ({PLAN_ENTRY})", image.name()),
-                status,
-                message: message(),
-            });
         };
-
-        // A run may load a kernel library, which no later run loads behind: the walk waits for
-        // the stream here, and the wait is the run's time on the device.
+        let (plan, elapsed) = run_with_bounded_scratch(
+            image.name(),
+            |needed| self.scratch.lease(needed),
+            Lease::bytes,
+            |scratch| {
+                // SAFETY: forwarded from the caller; `entry` comes from `image`.
+                unsafe { enter_entry(entry, call, &self.stream, Some(scratch)) }
+            },
+            message,
+        )?;
         let runs = u64::try_from(plan.runs).unwrap_or(0);
-        if runs > 0 {
-            self.stream.synchronize()?;
-        }
         let mut planned = self.planned.lock().unwrap_or_else(PoisonError::into_inner);
         planned.calls += 1;
         if runs > 0 {
             planned.runs += runs;
-            planned.run_time += began.elapsed();
+            planned.run_time += elapsed;
         }
         Ok(())
     }
+}
+
+/// Runs a native plan entry with bounded [`NEED_SCRATCH`] retries (at most [`MAX_SCRATCH_GROWS`]
+/// scratch reallocations), accumulating elapsed wall-clock time reported by the backend runner.
+fn run_with_bounded_scratch<L>(
+    name: &str,
+    mut lease: impl FnMut(u64) -> Result<L>,
+    offered_bytes: impl Fn(&L) -> u64,
+    mut invoke: impl FnMut(&L) -> Result<(i32, Plan, Duration)>,
+    message: &dyn Fn() -> Option<String>,
+) -> Result<(Plan, Duration)> {
+    let mut scratch = lease(0)?;
+    let mut total_elapsed = Duration::ZERO;
+    for attempt in 0..=MAX_SCRATCH_GROWS {
+        let offered = offered_bytes(&scratch);
+        let (status, plan, elapsed) = invoke(&scratch)?;
+        total_elapsed += elapsed;
+        if status == 0 {
+            return Ok((plan, total_elapsed));
+        }
+        if attempt < MAX_SCRATCH_GROWS && status == NEED_SCRATCH && plan.runs == 0 {
+            let wanted = u64::try_from(plan.scratch_bytes).unwrap_or(0);
+            if wanted > offered {
+                match lease(wanted) {
+                    Ok(grown) if offered_bytes(&grown) >= wanted => {
+                        scratch = grown;
+                        continue;
+                    }
+                    Ok(_) | Err(Error::OutOfMemory { .. }) => {}
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+        let detail = message().or_else(|| {
+            (status == NEED_SCRATCH && attempt == MAX_SCRATCH_GROWS).then(|| {
+                format!(
+                    "plan entry still requested more scratch ({} bytes) after \
+                     {MAX_SCRATCH_GROWS} growths",
+                    plan.scratch_bytes
+                )
+            })
+        });
+        return Err(Error::Native {
+            entry: format!("{name} ({PLAN_ENTRY})"),
+            status,
+            message: detail,
+        });
+    }
+    unreachable!("bounded loop exits on final attempt")
 }
 
 /// The bytes of device workspace a launch of the native call at `call` of `image` takes, which
@@ -239,10 +264,11 @@ pub(crate) unsafe fn workspace(
     message: &dyn Fn() -> Option<String>,
     stream: &Stream,
 ) -> Result<u64> {
-    // SAFETY: forwarded from the caller.
-    let Some((status, plan)) = (unsafe { enter(image, call, stream, None) })? else {
+    let Some(entry) = image.plan_entry() else {
         return Ok(0);
     };
+    // SAFETY: forwarded from the caller; `entry` comes from `image`.
+    let (status, plan, _) = unsafe { enter_entry(entry, call, stream, None) }?;
     if status != 0 {
         return Err(Error::Native {
             entry: format!("{} ({PLAN_ENTRY})", image.name()),
@@ -263,22 +289,20 @@ pub(crate) unsafe fn workspace(
     Ok(plan.workspace_bytes.unsigned_abs())
 }
 
-/// Calls the plan entry of `image` for the call at `call` on `stream`, with `scratch` as the
-/// memory its runs write (none: it may run nothing), and returns its raw status and what the
-/// entry wrote; `None` for a module that exports no plan entry.
+/// Calls a module's plan `entry` for `call` on `stream` via [`Stream::run_plan`], which holds the
+/// stream's CUDA context, enforces driver-gate capture/plan ordering, and synchronizes `stream`
+/// when `scratch.is_some()` and the entry succeeded with `plan.runs > 0` (so no later kernel
+/// library loads behind an in-flight calibration run and `scratch` stays live until completion).
 ///
 /// # Safety
 ///
 /// As [`Planner::plan`].
-unsafe fn enter(
-    image: &Image,
+unsafe fn enter_entry(
+    entry: Entry,
     call: *mut c_void,
     stream: &Stream,
     scratch: Option<&Lease>,
-) -> Result<Option<(i32, Plan)>> {
-    let Some(entry) = image.plan_entry() else {
-        return Ok(None);
-    };
+) -> Result<(i32, Plan, Duration)> {
     let mut plan = Plan {
         scratch: scratch.map_or(0, Lease::address),
         // No device region reaches past `i64::MAX` bytes.
@@ -288,19 +312,92 @@ unsafe fn enter(
         runs: 0,
         workspace_bytes: 0,
     };
-    // The stream's context is current for the call, as it is for a launch: the libraries an
-    // entry calls read the device from the calling thread. Gate native plan calls (which may load
-    // vendor cubins or raise function attributes under NVIDIA's process-wide driver lock) against
-    // both concurrent stream captures (when not already inside a read-only workspace query under
-    // capture) and collective graph submissions.
-    let _plan_gate = (scratch.is_some() || !platform::driver_gate::in_capture())
-        .then(|| platform::driver_gate::enter_plan("ops_plan"));
-    let _gate = platform::driver_gate::enter_driver_op("ops_plan");
-    let status = stream
-        .with_context(|| {
-            // SAFETY: forwarded from the caller; `plan` outlives the call.
-            unsafe { entry(call.cast_const(), &mut plan, stream.raw() as *mut c_void) }
-        })
+    let has_scratch = scratch.is_some();
+    let ((status, plan), elapsed) = stream
+        .run_plan(
+            has_scratch,
+            || {
+                // SAFETY: forwarded from the caller; `plan` outlives the call.
+                let status =
+                    unsafe { entry(call.cast_const(), &mut plan, stream.raw() as *mut c_void) };
+                (status, plan)
+            },
+            |&(status, ref plan)| has_scratch && status == 0 && plan.runs > 0,
+        )
         .map_err(Error::Platform)?;
-    Ok(Some((status, plan)))
+    Ok((status, plan, elapsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_plan(scratch_bytes: i64, runs: i32) -> Plan {
+        Plan {
+            scratch: 0,
+            scratch_bytes,
+            runs,
+            workspace_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn scratch_retry_succeeds_within_bound_and_rejects_runaway_growth() {
+        // Two growths succeed on the 3rd attempt (attempt index == MAX_SCRATCH_GROWS).
+        let mut calls = 0usize;
+        let (plan, elapsed) = run_with_bounded_scratch(
+            "test_mod",
+            |needed| Ok(needed.max(64)),
+            |&bytes| bytes,
+            |&bytes| {
+                calls += 1;
+                if bytes < 1024 {
+                    Ok((
+                        NEED_SCRATCH,
+                        empty_plan((bytes * 4) as i64, 0),
+                        Duration::from_millis(1),
+                    ))
+                } else {
+                    Ok((0, empty_plan(bytes as i64, 1), Duration::from_millis(5)))
+                }
+            },
+            &|| None,
+        )
+        .expect("two growths within bound must succeed");
+        assert_eq!(calls, 3);
+        assert_eq!(plan.runs, 1);
+        assert_eq!(elapsed, Duration::from_millis(7));
+
+        // A native module that keeps demanding larger scratch past MAX_SCRATCH_GROWS fails cleanly
+        // instead of looping until OOM.
+        let mut runaway_calls = 0usize;
+        let err = run_with_bounded_scratch(
+            "runaway_mod",
+            |needed| Ok(needed.max(64)),
+            |&bytes| bytes,
+            |&bytes| {
+                runaway_calls += 1;
+                Ok((
+                    NEED_SCRATCH,
+                    empty_plan((bytes * 2) as i64, 0),
+                    Duration::from_millis(1),
+                ))
+            },
+            &|| None,
+        )
+        .err()
+        .expect("runaway NEED_SCRATCH must fail at MAX_SCRATCH_GROWS");
+        assert_eq!(runaway_calls, MAX_SCRATCH_GROWS + 1);
+        match err {
+            Error::Native {
+                status,
+                message: Some(msg),
+                ..
+            } => {
+                assert_eq!(status, NEED_SCRATCH);
+                assert!(msg.contains("growths"), "unexpected message: {msg}");
+            }
+            other => panic!("expected Error::Native with growth bound detail, got {other:?}"),
+        }
+    }
 }

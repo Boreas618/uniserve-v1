@@ -1486,7 +1486,7 @@ impl Group {
     }
 
     /// Destroys the group's communicator once its side stream completed
-    /// ([`Communicator::destroy`]), which releases what NCCL holds for it: its device buffers,
+    /// ([`Communicator::try_destroy`]), which releases what NCCL holds for it: its device buffers,
     /// its proxy threads and the host shared memory its ranks on this host exchange through.
     ///
     /// The caller is the communicator's owner in an orderly end: every member destroys its own
@@ -1507,10 +1507,10 @@ impl Group {
                 operation: "destroying a group's communicator",
                 reason: "a group beside it still holds the communicator".to_owned(),
             })?;
-        let communicator = communicator
+        let mut communicator = communicator
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(communicator.destroy()?)
+        Ok(communicator.try_destroy()?)
     }
 
     /// Runs `issue` on the side stream, ordered after everything `stream` issued so far, and

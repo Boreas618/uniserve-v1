@@ -31,7 +31,7 @@
 //! | Device storage, mapped from a pool | [`Allocator`], [`Buffer`] | `cuMemUnmap` and `cuMemRelease` only when the pool is destroyed or shrunk; a freed block stays mapped for reuse |
 //! | Device storage, standalone | [`DeviceAllocation`], [`PeerMapping`] | deferred to the reclaimer |
 //! | Host storage | [`PinnedBuffer`] (deferred), [`HostRegistration`] (synchronous) | on drop |
-//! | NCCL | [`Communicator`] | explicit `destroy`, and only after every graph that captured one of its collectives is gone |
+//! | NCCL | [`Communicator`] | explicit `try_destroy`, and only after every graph that captured one of its collectives is gone |
 //! | NVML | [`Nvml`] | `nvmlShutdown` on drop |
 //! | A share of a range of device memory | [`Lease`], [`Lender`] | the owner's release waits until no lease is held |
 //! | One position of a stream | [`Point`], [`Observed`] | `cuEventDestroy` on drop |
