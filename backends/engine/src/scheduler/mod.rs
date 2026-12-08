@@ -125,6 +125,10 @@ pub enum Message {
     /// ([`Scheduler::list_catalogue`]). The catalogue learned at the start lacks the blocks the
     /// predecessor committed after it, and may name blocks the predecessor's evictions took.
     Relist,
+    /// Configures the lending concurrency bound for the next `Drain` (`Some(4)` for a
+    /// same-layout successor whose private `kv_rw` suffix blocks transfer during drain;
+    /// `Some(usize::MAX)` / `None` for single-wave full-concurrency handoff after precopy).
+    LendConcurrency(Option<usize>),
     /// Admit nothing new; running requests end or migrate for the cause by the deadline, and with
     /// no deadline every request held runs to its end, the queued ones admitted in their turn;
     /// with `true`, give device memory back by `Resize`. With the second `true`, a request still
@@ -723,6 +727,8 @@ pub struct Scheduler {
     boundary: Vec<Sender<()>>,
     /// The drain under way, from its `Drain` to its reply.
     draining: Option<Drain>,
+    /// Optional lending concurrency bound staged for the next `Message::Drain`.
+    lend_concurrency: Option<usize>,
     next_batch: u64,
     step: u64,
     /// The scheduler's data-parallel rank, its index in the session.
@@ -1130,6 +1136,7 @@ impl Scheduler {
             stopped: false,
             boundary: Vec::new(),
             draining: None,
+            lend_concurrency: None,
             next_batch: rank << 40,
             step: 0,
             index,
@@ -1329,6 +1336,9 @@ impl Scheduler {
             }
             Message::Resume => self.resume(),
             Message::Relist => self.list_catalogue(true),
+            Message::LendConcurrency(limit) => {
+                self.lend_concurrency = limit;
+            }
             Message::Drain(cause, deadline, shrink, lend, reply) => {
                 self.relist = true;
                 self.draining = Some(Drain {
@@ -1366,11 +1376,11 @@ impl Scheduler {
                 } else {
                     None
                 };
-                // Hand off all running requests in one full-concurrency wave: cross-layout
-                // precopy and same-layout in-place sharing have already moved KV ahead of the
-                // drain, so avoiding multi-round serial waves eliminates dual-engine NVLS
-                // contention on the shared GPUs.
-                let wave_limit = lend.then_some(usize::MAX);
+                // Hand off all running requests in one full-concurrency wave when cross-layout
+                // precopy has already moved KV (`usize::MAX`), or in bounded concurrent waves
+                // (`LendConcurrency(Some(4))`) when a same-layout successor shares `kv_ro` and
+                // must copy un-precopied `kv_rw` suffix blocks while peer requests keep decoding.
+                let wave_limit = lend.then(|| self.lend_concurrency.take().unwrap_or(usize::MAX));
                 self.take(Input::Drain {
                     deadline,
                     lend,
@@ -1880,6 +1890,7 @@ impl Scheduler {
         }
         self.paused = false;
         self.draining = None;
+        self.lend_concurrency = None;
         self.expand_take(ExpandInput::SetDraining { draining: false });
         self.take(Input::Uncordon);
         for grow in std::mem::take(&mut self.deferred_places) {
