@@ -612,106 +612,103 @@ impl BufferPool {
         let key = match self.block_key(bid) {
             Some(k) => k,
             None => {
-                // Not in `cache`: check same-session `imported_sources` (strictly `key.client == client`).
-                let mut ii: usize = 0;
-                while ii < self.imported_sources.len()
-                    invariant
-                        self.inv(),
-                        0 <= ii <= self.imported_sources.keys_spec().len(),
-                    decreases self.imported_sources.keys_spec().len() - ii,
+                // Not in `cache`: check same-session `imported_sources` in O(1) (`key.client == client`).
+                let ik = match self.imported_source_key(bid) {
+                    Some(k) => k,
+                    None => return false,
+                };
+                let placed = if paged {
+                    self.block_paged(bid)
+                } else {
+                    self.block_region(bid) == region
+                };
+                let held = self.block_encoding(bid);
+                if ik.client == client
+                    && ik.class == class
+                    && placed
+                    && bytes32_eq(&held.0, &wanted.0)
+                    && bytes32_eq(&held.1, &wanted.1)
+                    && self.block_valid(bid).meets(memory)
+                    && !self.block_in_foreign_dual_mutable(client, bid)
                 {
-                    if *self.imported_sources.val_at(ii) == bid {
-                        let ik = *self.imported_sources.key_at(ii);
-                        let placed = if paged {
-                            self.block_paged(bid)
-                        } else {
-                            self.block_region(bid) == region
+                    proof {
+                        self.imported_sources.lemma_wf_lens();
+                        let ii = choose|i: int|
+                            0 <= i < self.imported_sources.keys_spec().len()
+                                && self.imported_sources.keys_spec()[i] == ik;
+                        self.imported_sources.lemma_map_view_at(ii);
+                        assert(self.imported_sources.vals_spec()[ii] == bid);
+                        lemma_seq_sum_at(
+                            self.imported_sources.vals_spec(),
+                            ii,
+                            super::f_bid_count(bid),
+                        );
+                        assert(block_roles_ok_fields(
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.holds.vals_spec(),
+                            self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
+                            self.ghost_held@,
+                            self.ghost_priv@,
+                            self.ghost_commit@,
+                            bid,
+                        ));
+                        self.lemma_held_is_live(bid);
+                        // `imp >= 1 ==> cr == 0`: absent from `cache`, so `block_seen_map` is vacuous.
+                        assert forall|k: Key, d: int|
+                            self.cache.map_view().dom().contains(k)
+                                && 0 <= d < self.cache.map_view()[k].device@.len()
+                                && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
+                            implies spec_visible_client(
+                                self.sessions.map_view(),
+                                self.cache.map_view()[k].device@[d].1,
+                                client,
+                            )
+                        by {
+                            self.cache.lemma_wf_lens();
+                            let c2 = choose|c: int|
+                                0 <= c < self.cache.keys_spec().len()
+                                    && self.cache.keys_spec()[c] == k;
+                            self.cache.lemma_map_view_at(c2);
+                            lemma_seq_sum_at(
+                                self.cache.vals_spec()[c2].device@,
+                                d,
+                                f_device_refs(bid),
+                            );
+                            lemma_seq_sum_at(
+                                self.cache.vals_spec(),
+                                c2,
+                                f_entry_device_refs(bid),
+                            );
                         };
-                        let held = self.block_encoding(bid);
-                        if ik.client == client
-                            && ik.class == class
-                            && placed
-                            && bytes32_eq(&held.0, &wanted.0)
-                            && bytes32_eq(&held.1, &wanted.1)
-                            && self.block_valid(bid).meets(memory)
-                            && !self.block_in_foreign_dual_mutable(client, bid)
-                        {
-                            proof {
-                                lemma_seq_sum_at(
-                                    self.imported_sources.vals_spec(),
-                                    ii as int,
-                                    super::f_bid_count(bid),
-                                );
-                                assert(block_roles_ok_fields(
-                                    self.cache.vals_spec(),
-                                    self.owners.vals_spec(),
-                                    self.groups.vals_spec(),
-                                    self.holds.vals_spec(),
-                                    self.copies.vals_spec(),
-                                    self.imported_sources.vals_spec(),
-                                    self.ghost_held@,
-                                    self.ghost_priv@,
-                                    self.ghost_commit@,
-                                    bid,
-                                ));
-                                self.lemma_held_is_live(bid);
-                                // `imp >= 1 ==> cr == 0`: absent from `cache`, so `block_seen_map` is vacuous.
-                                assert forall|k: Key, d: int|
-                                    self.cache.map_view().dom().contains(k)
-                                        && 0 <= d < self.cache.map_view()[k].device@.len()
-                                        && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
-                                    implies spec_visible_client(
-                                        self.sessions.map_view(),
-                                        self.cache.map_view()[k].device@[d].1,
-                                        client,
-                                    )
-                                by {
-                                    self.cache.lemma_wf_lens();
-                                    let c2 = choose|c: int|
-                                        0 <= c < self.cache.keys_spec().len()
-                                            && self.cache.keys_spec()[c] == k;
-                                    self.cache.lemma_map_view_at(c2);
-                                    lemma_seq_sum_at(
-                                        self.cache.vals_spec()[c2].device@,
-                                        d,
-                                        f_device_refs(bid),
+                        // `imp <= 1`: `ii` is the unique entry in `imported_sources` for `bid`.
+                        assert forall|j: int|
+                            0 <= j < self.imported_sources.keys_spec().len()
+                                && self.imported_sources.vals_spec()[j] == bid
+                            implies (#[trigger] self.imported_sources.keys_spec()[j]).client == client
+                        by {
+                            if j != ii {
+                                if j < ii {
+                                    crate::collections::lemma_seq_sum_two_at(
+                                        self.imported_sources.vals_spec(),
+                                        j,
+                                        ii,
+                                        super::f_bid_count(bid),
                                     );
-                                    lemma_seq_sum_at(
-                                        self.cache.vals_spec(),
-                                        c2,
-                                        f_entry_device_refs(bid),
+                                } else {
+                                    crate::collections::lemma_seq_sum_two_at(
+                                        self.imported_sources.vals_spec(),
+                                        ii,
+                                        j,
+                                        super::f_bid_count(bid),
                                     );
-                                };
-                                // `imp <= 1`: `ii` is the unique entry in `imported_sources` for `bid`.
-                                assert forall|j: int|
-                                    0 <= j < self.imported_sources.keys_spec().len()
-                                        && self.imported_sources.vals_spec()[j] == bid
-                                    implies (#[trigger] self.imported_sources.keys_spec()[j]).client == client
-                                by {
-                                    if j != ii as int {
-                                        if j < ii as int {
-                                            crate::collections::lemma_seq_sum_two_at(
-                                                self.imported_sources.vals_spec(),
-                                                j,
-                                                ii as int,
-                                                super::f_bid_count(bid),
-                                            );
-                                        } else {
-                                            crate::collections::lemma_seq_sum_two_at(
-                                                self.imported_sources.vals_spec(),
-                                                ii as int,
-                                                j,
-                                                super::f_bid_count(bid),
-                                            );
-                                        }
-                                    }
-                                };
+                                }
                             }
-                            return true;
-                        }
-                        return false;
+                        };
                     }
-                    ii = ii + 1;
+                    return true;
                 }
                 return false;
             }

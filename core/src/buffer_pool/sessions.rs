@@ -10,6 +10,7 @@ use crate::collections::{
     lemma_seq_sum_concat, lemma_seq_sum_ext, lemma_seq_sum_le, lemma_seq_sum_push,
     lemma_seq_sum_update, seq_sum,
 };
+#[cfg(verus_keep_ghost)]
 use crate::key::Key;
 use crate::storage::{GROUPS, GroupId, Location, Medium, Open, OwnerId, Segment, Segments};
 
@@ -1896,65 +1897,7 @@ impl BufferPool {
         if (region as usize) >= self.regions.len() {
             return;
         }
-        let mut cached: Vec<(Key, u8)> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.cache.len()
-            invariant
-                self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                super::keeps_outputs(*old(self), *self),
-                0 <= i <= self.cache.keys_spec().len(),
-            decreases self.cache.keys_spec().len() - i,
-        {
-            let entry = self.cache.val_at(i);
-            if let Some((hid, _, _)) = entry.host {
-                if self.block_region(hid) == region {
-                    cached.push((*self.cache.key_at(i), region));
-                }
-            }
-            let mut d: usize = 0;
-            while d < entry.device.len()
-                invariant
-                    self.inv(),
-                    i < self.cache.keys_spec().len(),
-                    entry == self.cache.vals_spec()[i as int],
-                    0 <= d <= entry.device@.len(),
-                decreases entry.device@.len() - d,
-            {
-                let id = entry.device[d].0;
-                let blk_region = self.block_region(id);
-                let in_region = if self.block_paged(id) {
-                    self.block_has_page_in(id, region as u32)
-                        || (blk_region == region
-                            && !self.block_published_elsewhere(id, region as u32))
-                } else {
-                    blk_region == region
-                };
-                if in_region {
-                    cached.push((*self.cache.key_at(i), blk_region));
-                }
-                d = d + 1;
-            }
-            i = i + 1;
-        }
-        let mut ci: usize = 0;
-        while ci < cached.len()
-            invariant
-                self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                0 <= ci <= cached@.len(),
-            decreases cached@.len() - ci,
-        {
-            let _ = self.evict_in(&cached[ci].0, cached[ci].1);
-            ci = ci + 1;
-        }
+        let _ = self.evict_region_slice(region, 0, true, false, 0, usize::MAX, false);
         self.close_region_and_return_quota(region);
     }
 
@@ -4960,6 +4903,7 @@ impl BufferPool {
         self.close_ledgers(client, &group_ids);
         self.numbers_remove_client(client);
         self.lends_remove_client(client);
+        self.maintenance_remove_client(client);
         let ghost before = *self;
         self.completions_remove_client(client);
         proof {
@@ -4975,6 +4919,253 @@ impl BufferPool {
         self.settle();
         proof {
             assert(super::keeps_outputs(dropped, *self));
+        }
+    }
+
+    /// Clears trial maker `Some(epoch)` on cache entry at index `i`, appending promoted device
+    /// blocks to `promoted`. Shared by [`Self::commit_update`] and bounded
+    /// [`Self::commit_update_slice`].
+    pub(crate) fn commit_update_entry(
+        &mut self,
+        i: usize,
+        epoch: u64,
+        promoted: &mut Vec<(BlockId, u8)>,
+    )
+        requires
+            old(self).inv(),
+            i < old(self).cache.keys_spec().len(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).trial == old(self).trial,
+            final(self).cache.keys_spec() == old(self).cache.keys_spec(),
+            final(self).cache.vals_spec().len() == old(self).cache.vals_spec().len(),
+            forall|c: int|
+                0 <= c < final(self).cache.vals_spec().len() && c != i as int
+                    ==> #[trigger] final(self).cache.vals_spec()[c] == old(self).cache.vals_spec()[c],
+            {
+                let e = final(self).cache.vals_spec()[i as int];
+                &&& (forall|d: int| 0 <= d < e.device@.len() ==> (#[trigger] e.device@[d]).1 != Some(epoch))
+                &&& match e.host {
+                    Some((_, m, _)) => m != Some(epoch),
+                    None => true,
+                }
+            },
+    {
+        let ghost pre_cache = self.cache.vals_spec();
+        let ghost pre_map = self.cache.map_view();
+        let ghost pre_entry = pre_cache[i as int];
+        let mut entry = super::Entry {
+            class: 0,
+            device: Vec::new(),
+            host: None,
+            tokens: 0,
+            remote: false,
+        };
+        self.cache.swap_val(i, &mut entry);
+        let ghost orig_dev = entry.device@;
+        let dlen = entry.device.len();
+        let mut d: usize = 0;
+        while d < dlen
+            invariant
+                dlen == entry.device@.len(),
+                dlen == orig_dev.len(),
+                0 <= d <= dlen,
+                forall|q: int| 0 <= q < dlen ==> (#[trigger] entry.device@[q]).0 == orig_dev[q].0,
+                forall|q: int| 0 <= q < d ==> (#[trigger] entry.device@[q]).1 != Some(epoch),
+                forall|q: int| 0 <= q < dlen
+                    ==> #[trigger] entry.device@[q] == orig_dev[q] || entry.device@[q].1 is None,
+            decreases dlen - d,
+        {
+            if entry.device[d].1 == Some(epoch) {
+                let bid = entry.device[d].0;
+                entry.device.set(d, (bid, None));
+                promoted.push((bid, entry.class));
+            }
+            d = d + 1;
+        }
+        if let Some((hid, maker, enc)) = entry.host {
+            if maker == Some(epoch) {
+                entry.host = Some((hid, None, enc));
+            }
+        }
+        let ghost new_entry = entry;
+        self.cache.swap_val(i, &mut entry);
+        proof {
+            let key = self.cache.keys_spec()[i as int];
+            self.cache.lemma_wf_lens();
+            self.cache.lemma_map_view_at(i as int);
+            assert(pre_map.dom().contains(key));
+            assert(pre_map[key] == pre_entry);
+            assert(self.cache.map_view() =~= pre_map.insert(key, new_entry));
+            assert forall|q: int| 0 <= q < new_entry.device@.len()
+            implies (exists|d2: int| 0 <= d2 < pre_map[key].device@.len()
+                    && pre_map[key].device@[d2] == #[trigger] new_entry.device@[q])
+                || super::device_pins_visible(
+                    self.owners.map_view(),
+                    self.sessions.map_view(),
+                    new_entry.device@[q],
+                )
+            by {
+                if new_entry.device@[q] == orig_dev[q] {
+                    assert(pre_map[key].device@[q] == new_entry.device@[q]);
+                }
+            };
+            super::lemma_pins_visible_entry(
+                self.owners.map_view(),
+                pre_map,
+                self.sessions.map_view(),
+                key,
+                new_entry,
+            );
+            assert(pre_entry.device@ == orig_dev);
+            super::lemma_cache_entry_kept(pre_map, key, new_entry, None);
+            super::lemma_fills_visible_cache(
+                self.copies.map_view(),
+                pre_map,
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                None,
+            );
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    self.ghost_held@,
+                    pre_cache,
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    b,
+                ));
+                assert forall|q: int| 0 <= q < orig_dev.len() implies
+                    f_device_refs(b)(new_entry.device@[q]) == f_device_refs(b)(orig_dev[q])
+                by {};
+                crate::collections::lemma_seq_sum_eq(new_entry.device@, orig_dev, f_device_refs(b));
+                assert(entry_refs(new_entry, b) == entry_refs(pre_entry, b));
+                assert(self.cache.vals_spec() =~= pre_cache.update(i as int, new_entry));
+                lemma_seq_sum_update(pre_cache, i as int, new_entry, f_entry_refs(b));
+            };
+            assert forall|b: BlockId|
+                seq_sum(self.cache.vals_spec(), f_entry_device_refs(b))
+                    == seq_sum(pre_cache, f_entry_device_refs(b))
+                && seq_sum(self.cache.vals_spec(), f_entry_host_refs(b))
+                    == seq_sum(pre_cache, f_entry_host_refs(b))
+            by {
+                assert forall|q: int| 0 <= q < orig_dev.len() implies
+                    f_device_refs(b)(new_entry.device@[q]) == f_device_refs(b)(orig_dev[q])
+                by {};
+                crate::collections::lemma_seq_sum_eq(new_entry.device@, orig_dev, f_device_refs(b));
+                assert(self.cache.vals_spec() =~= pre_cache.update(i as int, new_entry));
+                lemma_seq_sum_update(pre_cache, i as int, new_entry, f_entry_device_refs(b));
+                lemma_seq_sum_update(pre_cache, i as int, new_entry, f_entry_host_refs(b));
+            };
+            assert(roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+            )) by {
+                assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ) by {
+                    assert(block_roles_ok_fields(
+                        pre_cache,
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        self.holds.vals_spec(),
+                        self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.ghost_held@,
+                        self.ghost_priv@,
+                        self.ghost_commit@,
+                        b,
+                    ));
+                };
+            };
+            assert(cache_entries_wf(self.cache.vals_spec(), self.blocks@)) by {
+                assert forall|ci: int| 0 <= ci < self.cache.vals_spec().len() implies {
+                    let dev = (#[trigger] self.cache.vals_spec()[ci]).device@;
+                    &&& forall|d2: int| 0 <= d2 < dev.len() ==> {
+                        let b2 = (#[trigger] dev[d2]).0;
+                        (b2 as int) < self.blocks@.len()
+                            && self.blocks@[b2 as int].is_some()
+                            && self.blocks@[b2 as int].unwrap().valid.nonempty_spec()
+                            && self.blocks@[b2 as int].unwrap().has_storage_spec()
+                    }
+                    &&& forall|d1: int, d2: int|
+                        #![trigger dev[d1], dev[d2]]
+                        0 <= d1 < d2 < dev.len() ==> {
+                            let b1 = dev[d1].0;
+                            let b2 = dev[d2].0;
+                            self.blocks@[b1 as int].unwrap().region_spec()
+                                != self.blocks@[b2 as int].unwrap().region_spec()
+                        }
+                } by {
+                    if ci == i as int {
+                        let dev = self.cache.vals_spec()[ci].device@;
+                        assert(pre_cache[ci].device@ =~= orig_dev);
+                        assert forall|d2: int| 0 <= d2 < dev.len() implies {
+                            let b2 = (#[trigger] dev[d2]).0;
+                            (b2 as int) < self.blocks@.len()
+                                && self.blocks@[b2 as int].is_some()
+                                && self.blocks@[b2 as int].unwrap().valid.nonempty_spec()
+                                && self.blocks@[b2 as int].unwrap().has_storage_spec()
+                        } by {
+                            assert(dev[d2].0 == orig_dev[d2].0);
+                        };
+                        assert forall|d1: int, d2: int|
+                            #![trigger dev[d1], dev[d2]]
+                            0 <= d1 < d2 < dev.len() implies {
+                                let b1 = dev[d1].0;
+                                let b2 = dev[d2].0;
+                                self.blocks@[b1 as int].unwrap().region_spec()
+                                    != self.blocks@[b2 as int].unwrap().region_spec()
+                            }
+                        by {
+                            assert(dev[d1].0 == orig_dev[d1].0);
+                            assert(dev[d2].0 == orig_dev[d2].0);
+                        };
+                    } else {
+                        assert(self.cache.vals_spec()[ci] == pre_cache[ci]);
+                    }
+                };
+            };
+            assert(fill_copies_cache_wf(self.copies.vals_spec(), self.cache.vals_spec()));
         }
     }
 
@@ -4996,6 +5187,9 @@ impl BufferPool {
         }
         let mut promoted: Vec<(BlockId, u8)> = Vec::new();
         let mut i: usize = 0;
+        proof {
+            self.cache.lemma_wf_lens();
+        }
         while i < self.cache.len()
             invariant
                 self.inv(),
@@ -5005,8 +5199,8 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                old(self).trial.dom_spec().contains(epoch)
-                    ==> self.trial.dom_spec().contains(epoch) && !self.trial.map_view()[epoch],
+                self.trial_cleared_spec(epoch),
+                self.cache.keys_spec().len() == self.cache.vals_spec().len(),
                 0 <= i <= self.cache.keys_spec().len(),
                 forall|c: int|
                     #![trigger self.cache.vals_spec()[c]]
@@ -5021,217 +5215,24 @@ impl BufferPool {
             decreases self.cache.keys_spec().len() - i,
         {
             let ghost pre_cache = self.cache.vals_spec();
-            let ghost pre_map = self.cache.map_view();
-            let ghost pre_entry = pre_cache[i as int];
-            let mut entry = super::Entry {
-                class: 0,
-                device: Vec::new(),
-                host: None,
-                tokens: 0,
-                remote: false,
-            };
-            self.cache.swap_val(i, &mut entry);
-            let ghost orig_dev = entry.device@;
-            let dlen = entry.device.len();
-            let mut d: usize = 0;
-            while d < dlen
-                invariant
-                    dlen == entry.device@.len(),
-                    dlen == orig_dev.len(),
-                    0 <= d <= dlen,
-                    forall|q: int| 0 <= q < dlen ==> (#[trigger] entry.device@[q]).0 == orig_dev[q].0,
-                    forall|q: int| 0 <= q < d ==> (#[trigger] entry.device@[q]).1 != Some(epoch),
-                    forall|q: int| 0 <= q < dlen
-                        ==> #[trigger] entry.device@[q] == orig_dev[q] || entry.device@[q].1 is None,
-                decreases dlen - d,
-            {
-                if entry.device[d].1 == Some(epoch) {
-                    let bid = entry.device[d].0;
-                    entry.device.set(d, (bid, None));
-                    promoted.push((bid, entry.class));
-                }
-                d = d + 1;
-            }
-            if let Some((hid, maker, enc)) = entry.host {
-                if maker == Some(epoch) {
-                    entry.host = Some((hid, None, enc));
-                }
-            }
-            let ghost new_entry = entry;
-            self.cache.swap_val(i, &mut entry);
+            self.commit_update_entry(i, epoch, &mut promoted);
             proof {
-                // Clearing a maker makes a copy visible to every session: every pin stays visible (P5).
-                let key = self.cache.keys_spec()[i as int];
                 self.cache.lemma_wf_lens();
-                self.cache.lemma_map_view_at(i as int);
-                assert(pre_map.dom().contains(key));
-                assert(pre_map[key] == pre_entry);
-                assert(self.cache.map_view() =~= pre_map.insert(key, new_entry));
-                assert forall|q: int| 0 <= q < new_entry.device@.len()
-                implies (exists|d2: int| 0 <= d2 < pre_map[key].device@.len()
-                        && pre_map[key].device@[d2] == #[trigger] new_entry.device@[q])
-                    || super::device_pins_visible(
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
-                        new_entry.device@[q],
-                    )
+                assert forall|c: int|
+                    #![trigger self.cache.vals_spec()[c]]
+                    0 <= c < i + 1 implies {
+                        let e = self.cache.vals_spec()[c];
+                        &&& (forall|d: int| 0 <= d < e.device@.len() ==> (#[trigger] e.device@[d]).1 != Some(epoch))
+                        &&& match e.host {
+                            Some((_, m, _)) => m != Some(epoch),
+                            None => true,
+                        }
+                    }
                 by {
-                    if new_entry.device@[q] == orig_dev[q] {
-                        assert(pre_map[key].device@[q] == new_entry.device@[q]);
+                    if c < i as int {
+                        assert(self.cache.vals_spec()[c] == pre_cache[c]);
                     }
                 };
-                super::lemma_pins_visible_entry(
-                    self.owners.map_view(),
-                    pre_map,
-                    self.sessions.map_view(),
-                    key,
-                    new_entry,
-                );
-                // Every device copy keeps its position and block, so every load fill stays
-                // visible.
-                assert(pre_entry.device@ == orig_dev);
-                super::lemma_cache_entry_kept(pre_map, key, new_entry, None);
-                super::lemma_fills_visible_cache(
-                    self.copies.map_view(),
-                    pre_map,
-                    self.cache.map_view(),
-                    self.sessions.map_view(),
-                    None,
-                );
-                assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    b,
-                ) by {
-                    assert(block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        pre_cache,
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        b,
-                    ));
-                    assert forall|q: int| 0 <= q < orig_dev.len() implies
-                        f_device_refs(b)(new_entry.device@[q]) == f_device_refs(b)(orig_dev[q])
-                    by {};
-                    crate::collections::lemma_seq_sum_eq(new_entry.device@, orig_dev, f_device_refs(b));
-                    assert(entry_refs(new_entry, b) == entry_refs(pre_entry, b));
-                    assert(self.cache.vals_spec() =~= pre_cache.update(i as int, new_entry));
-                    lemma_seq_sum_update(pre_cache, i as int, new_entry, f_entry_refs(b));
-                };
-                assert forall|b: BlockId|
-                    seq_sum(self.cache.vals_spec(), f_entry_device_refs(b))
-                        == seq_sum(pre_cache, f_entry_device_refs(b))
-                    && seq_sum(self.cache.vals_spec(), f_entry_host_refs(b))
-                        == seq_sum(pre_cache, f_entry_host_refs(b))
-                by {
-                    assert forall|q: int| 0 <= q < orig_dev.len() implies
-                        f_device_refs(b)(new_entry.device@[q]) == f_device_refs(b)(orig_dev[q])
-                    by {};
-                    crate::collections::lemma_seq_sum_eq(new_entry.device@, orig_dev, f_device_refs(b));
-                    assert(self.cache.vals_spec() =~= pre_cache.update(i as int, new_entry));
-                    lemma_seq_sum_update(pre_cache, i as int, new_entry, f_entry_device_refs(b));
-                    lemma_seq_sum_update(pre_cache, i as int, new_entry, f_entry_host_refs(b));
-                };
-                assert(roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
-                )) by {
-                    assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
-                        b,
-                    ) by {
-                        assert(block_roles_ok_fields(
-                            pre_cache,
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
-                            self.ghost_held@,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
-                            b,
-                        ));
-                    };
-                };
-                assert(cache_entries_wf(self.cache.vals_spec(), self.blocks@)) by {
-                    assert forall|ci: int| 0 <= ci < self.cache.vals_spec().len() implies {
-                        let dev = (#[trigger] self.cache.vals_spec()[ci]).device@;
-                        &&& forall|d2: int| 0 <= d2 < dev.len() ==> {
-                            let b2 = (#[trigger] dev[d2]).0;
-                            (b2 as int) < self.blocks@.len()
-                                && self.blocks@[b2 as int].is_some()
-                                && self.blocks@[b2 as int].unwrap().valid.nonempty_spec()
-                                && self.blocks@[b2 as int].unwrap().has_storage_spec()
-                        }
-                        &&& forall|d1: int, d2: int|
-                            #![trigger dev[d1], dev[d2]]
-                            0 <= d1 < d2 < dev.len() ==> {
-                                let b1 = dev[d1].0;
-                                let b2 = dev[d2].0;
-                                self.blocks@[b1 as int].unwrap().region_spec()
-                                    != self.blocks@[b2 as int].unwrap().region_spec()
-                            }
-                    } by {
-                        if ci == i as int {
-                            let dev = self.cache.vals_spec()[ci].device@;
-                            assert(pre_cache[ci].device@ =~= orig_dev);
-                            assert forall|d2: int| 0 <= d2 < dev.len() implies {
-                                let b2 = (#[trigger] dev[d2]).0;
-                                (b2 as int) < self.blocks@.len()
-                                    && self.blocks@[b2 as int].is_some()
-                                    && self.blocks@[b2 as int].unwrap().valid.nonempty_spec()
-                                    && self.blocks@[b2 as int].unwrap().has_storage_spec()
-                            } by {
-                                assert(dev[d2].0 == orig_dev[d2].0);
-                            };
-                            assert forall|d1: int, d2: int|
-                                #![trigger dev[d1], dev[d2]]
-                                0 <= d1 < d2 < dev.len() implies {
-                                    let b1 = dev[d1].0;
-                                    let b2 = dev[d2].0;
-                                    self.blocks@[b1 as int].unwrap().region_spec()
-                                        != self.blocks@[b2 as int].unwrap().region_spec()
-                                }
-                            by {
-                                assert(dev[d1].0 == orig_dev[d1].0);
-                                assert(dev[d2].0 == orig_dev[d2].0);
-                            };
-                        } else {
-                            assert(self.cache.vals_spec()[ci] == pre_cache[ci]);
-                        }
-                    };
-                };
-                assert(fill_copies_cache_wf(self.copies.vals_spec(), self.cache.vals_spec()));
             }
             i = i + 1;
         }
@@ -5284,39 +5285,7 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        let on_trial = match self.trial_find(epoch) {
-            Some(idx) => *self.trial.val_at(idx),
-            None => false,
-        };
-        if on_trial && self.session(epoch).is_none() {
-            if let Some(idx) = self.trial_find(epoch) {
-                proof {
-                    self.trial.lemma_map_view_at(idx as int);
-                }
-                let ghost pre = *self;
-                let _ = self.trial.remove_at(idx);
-                proof {
-                    // No session is of `epoch`, so every session's epoch stays on record.
-                    assert forall|c: ClientId| #[trigger] self.sessions.map_view().dom().contains(c)
-                        implies self.trial.map_view().dom().contains(self.sessions.map_view()[c])
-                    by {
-                        assert(pre.sessions.dom_spec().contains(c));
-                        assert(pre.sessions.map_view()[c] != epoch);
-                    };
-                    assert(super::sessions_meta_wf(
-                        self.sessions.map_view(),
-                        self.trial.map_view(),
-                        self.groups.map_view(),
-                        self.owners.map_view(),
-                        self.copies.map_view(),
-                        self.imports.dom_spec(),
-                        self.ghost_closing@,
-                    ));
-                }
-            }
-            self.sweep();
-            self.return_due();
-        }
+        self.roll_back_budgeted(epoch, usize::MAX);
     }
 }
 

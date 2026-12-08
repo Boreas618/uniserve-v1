@@ -3692,7 +3692,6 @@ impl ContextsDriver {
         let tier = self
             .machine
             .tier_blocks()
-            .into_iter()
             .map(|(digest, _)| self.key_of(&digest).json())
             .collect();
 

@@ -62,6 +62,7 @@ pub(super) fn vacant_request() -> (res: Request) {
         chain: Vec::new(),
         digests: None,
         tab: Vec::new(),
+        snap_slot: Vec::new(),
         live: Vec::new(),
         steps: Vec::new(),
         pval: Ghost(Seq::empty()),
@@ -702,6 +703,7 @@ impl Contexts {
             reveal(Contexts::snap_inv);
             reveal(Contexts::id_index_inv);
             reveal(Contexts::held_inv);
+            reveal(Contexts::snap_slot_inv);
             reveal(tier_inv);
             reveal(tier_wf);
             assert forall|c: int| 0 <= c < res.decls@.len() implies res.decl_ok(#[trigger] res.decls@[c]) by {
@@ -1023,6 +1025,7 @@ impl Contexts {
                 chain,
                 digests,
                 tab,
+                snap_slot: Vec::new(),
                 live,
                 steps: Vec::new(),
                 pval: Ghost(blank_cells(contexts as nat, indices as nat, self.block_size as nat)),
@@ -1060,6 +1063,22 @@ impl Contexts {
                 assert(self.reqs@[rr] == old(self).reqs@[rr]);
             };
             lemma_held_inv_frame(*old(self), *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < old(self).reqs@.len()
+                &&& old(self).reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == old(self).reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == old(self).reqs@[rr].tab@[c]@[k]
+            } by {
+                assert(rr != r as int);
+                assert(self.reqs@[rr] == old(self).reqs@[rr]);
+            };
+            lemma_snap_slot_frame(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Added { request: r });
@@ -1119,6 +1138,22 @@ impl Contexts {
                 assert(self.reqs@[rr] == old(self).reqs@[rr]);
             };
             lemma_held_inv_frame(*old(self), *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < old(self).reqs@.len()
+                &&& old(self).reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == old(self).reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == old(self).reqs@[rr].tab@[c]@[k]
+            } by {
+                assert(rr != request as int);
+                assert(self.reqs@[rr] == old(self).reqs@[rr]);
+            };
+            lemma_snap_slot_frame(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Forgotten { request });
@@ -1220,6 +1255,7 @@ impl Contexts {
         proof {
             reveal(Contexts::id_index_inv);
             reveal(Contexts::held_inv);
+            reveal(Contexts::snap_slot_inv);
         }
         if let Some(prev_id) = old_id {
             if prev_id != block {
@@ -1311,6 +1347,7 @@ impl Contexts {
                 }
             };
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Learned { group, block, digest });
@@ -1673,6 +1710,14 @@ impl Contexts {
                 };
             };
             assert(self.held_inv());
+            assert(self.snap_slot_inv()) by {
+                reveal(Contexts::snap_slot_inv);
+                assert forall|rr: int|
+                    0 <= rr < self.reqs@.len()
+                implies (#[trigger] self.reqs@[rr]).state != RequestState::Running by {
+                    assert(spec_replaced(pre.reqs@[rr], self.reqs@[rr], contexts as int, ni as int, b));
+                };
+            };
         }
         let ghost mid = *self;
         let ver = self.ver;
@@ -1754,6 +1799,23 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(after_release, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < old(self).reqs@.len()
+                &&& old(self).reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == old(self).reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == old(self).reqs@[rr].tab@[c]@[k]
+            } by {
+                assert(rr != request as int);
+                assert(self.reqs@[rr] == after_release.reqs@[rr]);
+                assert(after_release.reqs@[rr] == old(self).reqs@[rr]);
+            };
+            lemma_snap_slot_frame(*old(self), *self);
         }
         let ghost all = emptied@;
         let b = self.block_size;
@@ -1830,6 +1892,23 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(after_release, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < old(self).reqs@.len()
+                &&& old(self).reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == old(self).reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == old(self).reqs@[rr].tab@[c]@[k]
+            } by {
+                assert(rr != request as int);
+                assert(self.reqs@[rr] == after_release.reqs@[rr]);
+                assert(after_release.reqs@[rr] == old(self).reqs@[rr]);
+            };
+            lemma_snap_slot_frame(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Preempted { request, released });

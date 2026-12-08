@@ -1396,6 +1396,33 @@ pub(crate) struct WaveDrain {
     pub(crate) max: usize,
 }
 
+/// One queued or in-progress bulk catalogue/tier task held inside [`Serving`].
+#[derive(Debug)]
+pub(crate) enum PendingWork {
+    /// Bulk `Input::Learned` (`blocks` popped from the back).
+    LearnBlocks {
+        group: GroupId,
+        blocks: Vec<(usize, BlockKey)>,
+    },
+    /// Bulk `Input::Listed` (`request: Some(_)`) or `Input::Catalogued` (`request: None`).
+    LearnCatalogue {
+        group: GroupId,
+        request: Option<RequestId>,
+        blocks: Vec<(usize, Key, usize, KeyForm)>,
+        tiered: Vec<(Key, usize, KeyForm)>,
+    },
+    /// Bulk `Input::ForgetTier`.
+    ForgetTier {
+        digests: Vec<Key>,
+    },
+    /// Bulk `Input::Migrated` (`blocks[next..]` scanned forward without reordering).
+    MigrateBlocks {
+        group: GroupId,
+        blocks: Vec<(usize, Key)>,
+        next: usize,
+    },
+}
+
 /// The serving machine of one scheduler.
 #[derive(Debug)]
 pub struct Serving {
@@ -1438,6 +1465,10 @@ pub struct Serving {
     /// Each changed nothing of what it named.
     pub(crate) refused: u64,
     pub(crate) outputs: FifoQueue<Output>,
+    /// Active bounded-step bulk catalogue/tier item being advanced across [`Self::step_pending`].
+    pub(crate) active_work: Option<PendingWork>,
+    /// FIFO queue of pending bounded-step bulk catalogue/tier items.
+    pub(crate) pending_work: FifoQueue<PendingWork>,
 }
 
 /// Whether every request id in `s` appears at most once (`LendAtMostOnce` wave selection).
@@ -1496,6 +1527,7 @@ impl Serving {
         &&& self.scheduler.inv()
         &&& self.ids.wf()
         &&& self.outputs.wf()
+        &&& self.pending_work.wf()
         &&& self.spec_wave_inv()
     }
 
@@ -1825,6 +1857,8 @@ impl Serving {
             now: 0,
             refused: 0,
             outputs: FifoQueue::new(),
+            active_work: None,
+            pending_work: FifoQueue::new(),
         })
     }
 }

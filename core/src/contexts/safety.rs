@@ -193,8 +193,13 @@ pub(crate) proof fn lemma_step_chain_prefix(req: Request, k: int)
         let prev = spec_prev_record(req, k - 1);
         let cur = s.record@;
         assert(spec_prev_record(req, k) == cur);
+        assert(spec_prev_n(req, k) == s.committed_pos as int);
+        assert(s.base as int == spec_prev_n(req, k - 1));
         assert(req.steps@.subrange(0, k).drop_last() =~= req.steps@.subrange(0, k - 1));
         assert(req.steps@.subrange(0, k).last() == s);
+        assert(spec_sum_bounds(req.steps@.subrange(0, k))
+            == spec_sum_bounds(req.steps@.subrange(0, k - 1)) + s.bound as nat);
+        assert(prev.len() <= cur.len());
         assert(cur.subrange(0, req.rec@.len() as int) =~= req.rec@) by {
             assert forall|i: int| 0 <= i < req.rec@.len() implies cur[i] == req.rec@[i] by {
                 assert(prev.subrange(0, req.rec@.len() as int)[i] == req.rec@[i]);
@@ -212,11 +217,18 @@ pub(crate) proof fn lemma_step_chain_prefix(req: Request, k: int)
             let sj = req.steps@[j];
             lemma_sum_bounds_subrange_mono(req.steps@, j + 1, len);
             if j < k - 1 {
+                assert((sj.committed_pos as int) <= spec_prev_n(req, k - 1));
+                assert((sj.committed_pos as int) <= s.base as int);
+                assert(sj.record@.len() <= prev.len());
                 assert forall|i: int| 0 <= i < sj.record@.len() implies cur[i] == sj.record@[i] by {
                     assert(prev.subrange(0, sj.record@.len() as int)[i] == sj.record@[i]);
                 };
                 assert(cur.subrange(0, sj.record@.len() as int) =~= sj.record@);
             } else {
+                assert(j == k - 1);
+                assert(sj == s);
+                assert(req.n as int <= s.base as int);
+                assert((s.top as int) <= req.n as int + spec_sum_bounds(req.steps@.subrange(0, k)) as int);
                 assert(cur.subrange(0, cur.len() as int) =~= cur);
             }
         };
@@ -1207,6 +1219,62 @@ pub(crate) proof fn lemma_held_inv_same_reqs(pre: Contexts, post: Contexts)
         if post.unheld_named@ == pre.unheld_named@ {
             assert(pre.unheld_named@[g].wf());
         }
+    };
+}
+
+/// `snap_slot_inv` holds across any step that leaves `decls`, `num_indices`, and `reqs` unchanged.
+pub(crate) proof fn lemma_snap_slot_same_reqs(pre: Contexts, post: Contexts)
+    requires
+        pre.snap_slot_inv(),
+        post.decls@ == pre.decls@,
+        post.num_indices == pre.num_indices,
+        post.reqs@ == pre.reqs@,
+    ensures
+        post.snap_slot_inv(),
+{
+    reveal(Contexts::snap_slot_inv);
+}
+
+/// `snap_slot_inv` holds across any step that leaves `decls` and `num_indices` unchanged and
+/// preserves `snap_slot` and every `Kind::Overwrite` cell of every running request in `post`.
+pub(crate) proof fn lemma_snap_slot_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.snap_slot_inv(),
+        post.decls@ == pre.decls@,
+        post.num_indices == pre.num_indices,
+        forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).state == RequestState::Running ==> {
+            &&& r < pre.reqs@.len()
+            &&& pre.reqs@[r].state == RequestState::Running
+            &&& post.reqs@[r].snap_slot@ == pre.reqs@[r].snap_slot@
+            &&& forall|c: int, k: int|
+                0 <= c < post.decls@.len()
+                && post.decls@[c].kind == Kind::Overwrite
+                && 0 <= k < post.num_indices as int
+                ==> (#[trigger] post.reqs@[r].tab@[c]@[k]) == pre.reqs@[r].tab@[c]@[k]
+        },
+    ensures
+        post.snap_slot_inv(),
+{
+    reveal(Contexts::snap_slot_inv);
+    assert forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).state == RequestState::Running implies {
+        let req = post.reqs@[r];
+        &&& req.snap_slot@.len() == post.decls@.len()
+        &&& forall|c: int, k: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Overwrite
+            && 0 <= k < post.num_indices as int
+            && (#[trigger] req.tab@[c]@[k]) != Cell::Empty
+            ==> req.snap_slot@[c] == Some(k as usize)
+    } by {
+        assert(pre.reqs@[r].state == RequestState::Running);
+        assert forall|c: int, k: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Overwrite
+            && 0 <= k < post.num_indices as int
+            && (#[trigger] post.reqs@[r].tab@[c]@[k]) != Cell::Empty
+        implies post.reqs@[r].snap_slot@[c] == Some(k as usize) by {
+            assert(pre.reqs@[r].tab@[c]@[k] == post.reqs@[r].tab@[c]@[k]);
+        };
     };
 }
 

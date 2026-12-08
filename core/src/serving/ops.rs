@@ -660,27 +660,25 @@ impl Serving {
     }
 }
 
-impl Machine for Serving {
-    type Input = Input;
-    type Output = Output;
-
-    /// Every machine's invariant, and the agreements between them (`links.rs`).
-    open spec fn inv(&self) -> bool {
-        self.spec_inv()
-    }
-
-    /// Every input steps each machine only through its own transitions, so each machine's
-    /// invariant holds after it; the agreements hold after it too (`inv`).
-    open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
-        Serving::spec_composed(pre, post)
-    }
-
-    fn take(&mut self, input: Input) {
+impl Serving {
+    /// Takes `input` with bounded work `budget` for bulk catalogue/tier inputs (`Learned`,
+    /// `Listed`, `Catalogued`, `ForgetTier`).
+    ///
+    /// At most `budget` context-layer updates run inline (`0` = enqueue without executing); any
+    /// remainder is queued internally and advanced via [`Self::step_pending`]. All other inputs
+    /// execute immediately. [`Machine::take`] delegates to `take_budgeted(input, usize::MAX)`.
+    pub fn take_budgeted(&mut self, input: Input, budget: usize)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            Serving::spec_composed(*old(self), *final(self)),
+    {
         match input {
             Input::Arrived(arrival) => self.arrive(arrival),
-            Input::Listed(listed) => self.listed(listed),
-            Input::Catalogued(catalogue) => self.catalogued(catalogue),
-            Input::ForgetTier { digests } => self.forget_tier(digests),
+            Input::Listed(listed) => self.listed_budgeted(listed, budget),
+            Input::Catalogued(catalogue) => self.catalogued_budgeted(catalogue, budget),
+            Input::ForgetTier { digests } => self.forget_tier_budgeted(digests, budget),
             Input::Lend { request } => self.lend(request),
             Input::Lent(lent) => self.lent(lent),
             Input::Imported(imported) => self.imported(imported),
@@ -697,14 +695,14 @@ impl Machine for Serving {
             Input::Withdraw => self.withdraw(),
             Input::Invalidate => self.invalidate(),
             Input::Defer { request } => self.defer(request),
-            Input::Migrated(migrated) => self.migrated(migrated),
+            Input::Migrated(migrated) => self.migrated_budgeted(migrated, budget),
             Input::Tick { now } => self.tick(now),
             Input::Reclaim { block } => self.reclaim(block),
             Input::Nexted(nexted) => self.nexted(nexted),
             Input::Grown(grown) => self.grown(grown),
             Input::Finished(finished) => self.finished(finished),
             Input::Lost(lost) => self.lost(lost),
-            Input::Learned(learned) => self.learned(learned),
+            Input::Learned(learned) => self.learned_budgeted(learned, budget),
             Input::Store { block } => self.store(block, false),
             Input::Demote { block } => self.store(block, true),
             Input::Stored(stored) => self.stored(stored),
@@ -721,6 +719,26 @@ impl Machine for Serving {
         self.try_launch();
         // Past a lending drain's deadline, a request lends with the input that made it idle.
         self.lend_due();
+    }
+}
+
+impl Machine for Serving {
+    type Input = Input;
+    type Output = Output;
+
+    /// Every machine's invariant, and the agreements between them (`links.rs`).
+    open spec fn inv(&self) -> bool {
+        self.spec_inv()
+    }
+
+    /// Every input steps each machine only through its own transitions, so each machine's
+    /// invariant holds after it; the agreements hold after it too (`inv`).
+    open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
+        Serving::spec_composed(pre, post)
+    }
+
+    fn take(&mut self, input: Input) {
+        self.take_budgeted(input, usize::MAX);
     }
 
     fn next(&mut self) -> Option<Output> {

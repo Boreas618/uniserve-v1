@@ -362,63 +362,7 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
     {
-        let mut copies: Vec<(Key, u8)> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.cache.len()
-            invariant
-                self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                super::keeps_outputs(*old(self), *self),
-                0 <= i <= self.cache.keys_spec().len(),
-            decreases self.cache.keys_spec().len() - i,
-        {
-            let key = *self.cache.key_at(i);
-            let entry = self.cache.val_at(i);
-            let mut di: usize = 0;
-            while di < entry.device.len()
-                invariant
-                    self.inv(),
-                    self.ghost_held@ == old(self).ghost_held@,
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
-                    super::keeps_outputs(*old(self), *self),
-                    0 <= di <= entry.device@.len(),
-                decreases entry.device@.len() - di,
-            {
-                let (bid, maker) = entry.device[di];
-                if let Some(ep) = maker {
-                    if self.trial_find(ep).is_none() {
-                        copies.push((key, self.block_region(bid)));
-                    }
-                }
-                di = di + 1;
-            }
-            if let Some((hid, Some(ep), _)) = entry.host {
-                if self.trial_find(ep).is_none() {
-                    copies.push((key, self.block_region(hid)));
-                }
-            }
-            i = i + 1;
-        }
-        let mut ci: usize = 0;
-        while ci < copies.len()
-            invariant
-                self.inv(),
-                super::held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                0 <= ci <= copies@.len(),
-            decreases copies@.len() - ci,
-        {
-            let (key, region) = copies[ci];
-            let _ = self.evict_in(&key, region);
-            ci = ci + 1;
-        }
+        let _ = self.sweep_slice(0, usize::MAX);
     }
 
     /// Whether a crossing of the owner waits or runs.

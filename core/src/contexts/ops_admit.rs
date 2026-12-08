@@ -1813,6 +1813,7 @@ impl Contexts {
             spec_admit(*old(self), *final(self), r),
             final(self).id_index_inv(),
             final(self).held_inv(),
+            final(self).snap_slot_inv(),
             final(self).outputs == old(self).outputs,
     {
         let ghost pre = *self;
@@ -1831,6 +1832,7 @@ impl Contexts {
             chain: Vec::new(),
             digests: None,
             tab: Vec::new(),
+            snap_slot: Vec::new(),
             live: Vec::new(),
             steps: Vec::new(),
             pval: Ghost(Seq::empty()),
@@ -1963,6 +1965,28 @@ impl Contexts {
                     assert(pre.unheld_named@[gg].wf());
                 }
             };
+            assert(self.held_inv());
+            assert(self.snap_slot_inv()) by {
+                reveal(Contexts::snap_slot_inv);
+                assert(pre.snap_slot_inv());
+                assert forall|rr: int|
+                    0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+                implies {
+                    let q = self.reqs@[rr];
+                    &&& q.snap_slot@.len() == self.decls@.len()
+                    &&& forall|c: int, k: int|
+                        0 <= c < self.decls@.len()
+                        && self.decls@[c].kind == Kind::Overwrite
+                        && 0 <= k < self.num_indices as int
+                        && (#[trigger] q.tab@[c]@[k]) != Cell::Empty
+                        ==> q.snap_slot@[c] == Some(k as usize)
+                } by {
+                    if rr != r as int {
+                        assert(self.reqs@[rr] == pre.reqs@[rr]);
+                        assert(pre.reqs@[rr].state == RequestState::Running);
+                    }
+                };
+            };
         }
         res
     }
@@ -2052,6 +2076,13 @@ impl Contexts {
                 } else {
                     None
                 },
+            final(req).snap_slot@.len() == self.decls@.len(),
+            forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Overwrite
+                && 0 <= k < self.num_indices as int
+                && (#[trigger] final(req).tab@[c]@[k]) != Cell::Empty
+                ==> final(req).snap_slot@[c] == Some(k as usize),
     {
         let ghost s = *self;
         let ghost p = *req;
@@ -2071,6 +2102,7 @@ impl Contexts {
         let mut mapped: Vec<(usize, usize, Key)> = Vec::new();
         let mut live: Vec<usize> = Vec::new();
         let mut cloned: Vec<(usize, usize, Key)> = Vec::new();
+        let mut snap_slot: Vec<Option<usize>> = Vec::with_capacity(nc);
         let mut c: usize = 0;
         while c < nc
             invariant
@@ -2131,6 +2163,13 @@ impl Contexts {
                         None
                     },
                 forall|cc: int| c <= cc < nc ==> (#[trigger] req.lval@[cc]).is_none(),
+                snap_slot@.len() == c,
+                forall|cc: int, k: int|
+                    0 <= cc < c
+                    && self.decls@[cc].kind == Kind::Overwrite
+                    && 0 <= k < ni
+                    && (#[trigger] req.tab@[cc]@[k]) != Cell::Empty
+                    ==> snap_slot@[cc] == Some(k as usize),
                 block_memos(s, p.salt@, p.rec@, p.inputs@, memos@),
             decreases nc - c,
         {
@@ -2161,6 +2200,7 @@ impl Contexts {
                 if let Some(x) = clone {
                     cloned.push((c, top, x));
                 }
+                snap_slot.push(None);
             } else {
                 // A declaration with an overwritten context keeps no tail: the request starts
                 // at `d`.
@@ -2180,6 +2220,9 @@ impl Contexts {
                     row.set(top - 1, Cell::Shared(x));
                     inc_held_cell(held_map, unheld_map, shared_g, g_holders, x, Ghost((r, c as int, (top - 1) as int)));
                     mapped.push((c, top - 1, x));
+                    snap_slot.push(Some(top - 1));
+                } else {
+                    snap_slot.push(None);
                 }
                 req.live.set(c, true);
                 let ghost value = state_at(self.ver as nat, c as nat, req.rec@, d as int);
@@ -2253,6 +2296,7 @@ impl Contexts {
                 (#[trigger] req.pval@[cc][k]).len() == b as int
             by {};
         }
+        req.snap_slot = snap_slot;
         (mapped, live, cloned)
     }
 
@@ -2938,6 +2982,7 @@ impl Contexts {
                 assert(self.unheld_named@[gg] == pre.unheld_named@[gg]);
             };
             lemma_held_inv_same_reqs(pre, *self);
+            lemma_snap_slot_same_reqs(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::TailKept { request, tokens: n - d, published });
