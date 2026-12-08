@@ -165,3 +165,72 @@ fn a_reloaded_deployment_keeps_every_registration_it_covers() {
     assert!(!registry.resolves_in_deployment("Kernel", "k"));
     assert_eq!(launch(&mut registry, "k"), Ok(Vec::new()));
 }
+
+/// Taking down a prefix registration via a subkey unregisters the covering path (not the subkey)
+/// and records the registered path in `taken_down`.
+#[test]
+fn take_down_via_prefix_subkey_unregisters_covering_path() {
+    let mut registry = registry();
+    assert!(registry.resolves_in_deployment("Kernel", "k/sub/variant"));
+    assert!(registry.take_down("Kernel", "k/sub/variant"));
+    assert!(!registry.resolves_in_deployment("Kernel", "k"));
+    assert!(!registry.resolves_in_deployment("Kernel", "k/sub/variant"));
+    assert_eq!(
+        registry.taken_down(),
+        [("Kernel".to_owned(), "k".to_owned())]
+    );
+}
+
+/// Repeated `reinstantiate_deployment` rebuilds the wasmtime `Store` and reclaims old instances
+/// and memories, succeeding far past `StoreLimits::instances(16)`.
+#[test]
+fn twenty_reinstantiations_do_not_exhaust_store_limits() {
+    let mut registry = registry();
+    for _ in 0..20 {
+        launch(&mut registry, "trap").expect_err("deployment kernel traps");
+        assert!(registry.deployment_ended().is_some());
+        registry
+            .reinstantiate_deployment()
+            .expect("reinstantiation succeeds cleanly");
+        assert!(registry.deployment_ended().is_none());
+    }
+}
+
+/// `Argument::Borrow` on a tensor participates in joint borrow checking with `Argument::Write`
+/// and triggers `Fault::Aliased`, and `Objects::inherit` is atomic on an invalid caller handle.
+#[test]
+fn borrow_argument_aliases_write_and_inherit_is_atomic() {
+    use registry::{Access, Extent, Fault, Term, check_operator_arguments};
+
+    let mut objects = Objects::empty();
+    let caller = objects.instantiate().unwrap();
+    let callee = objects.instantiate().unwrap();
+    objects.enter(caller);
+    let h = objects
+        .lend_payload(
+            Objects::TENSOR_INTERFACE,
+            1_u64,
+            Extent::whole(),
+            Access::Write,
+            Term::Mount,
+        )
+        .unwrap();
+
+    // Borrow + Write on the same tensor must be refused as `Fault::Aliased`.
+    let err = check_operator_arguments(
+        objects.handles(),
+        &[Argument::Borrow(h), Argument::Write(h)],
+    )
+    .expect_err("Borrow + Write on same tensor must alias");
+    assert!(
+        matches!(err, Fault::Aliased(handle) if handle == h),
+        "{err:?}"
+    );
+
+    // `inherit` onto a bogus caller handle must leave the callee's handle intact.
+    let there = objects.reborrow(caller, callee, h, Access::Read).unwrap();
+    assert!(objects.inherit(callee, caller, there, 999_999).is_err());
+    objects.enter(callee);
+    assert!(objects.handles().info(there).is_ok());
+    objects.inherit(callee, caller, there, h).unwrap();
+}

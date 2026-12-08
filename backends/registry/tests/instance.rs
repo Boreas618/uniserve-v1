@@ -12,9 +12,11 @@
 
 #![cfg(test)]
 
-use std::path::PathBuf;
-use std::process::Command;
+mod common;
+
 use std::sync::{Arc, Mutex, OnceLock};
+
+use common::build_package_wasm;
 
 use hlse::abi::{dtype_code, dtype_of};
 use hlse::context::Context;
@@ -30,41 +32,11 @@ use hlse::tensor::DType;
 use hlse::tier::Key;
 use hlse::time::Instant;
 use registry::{
-    Access, Argument, Budget, Error, Extent, Fault, Handle, Handles, HostObject, Instance, Module,
+    Access, Argument, Budget, Error, Extent, Fault, Handle, Handles, HostObject, Module,
     ObjectEntry, Objects, Registry, Span, Term, module_extra_borrows, ok_reply,
     tensor_extra_borrows,
 };
 use serde::Deserialize;
-
-fn build_package_wasm(manifest_path: Option<&str>, package: &str, bin_name: &str) -> Vec<u8> {
-    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["build", "--release", "--offline", "--quiet"])
-        .args(["--target", "wasm32-unknown-unknown"])
-        .args([
-            "--config",
-            r#"target.wasm32-unknown-unknown.rustflags=["--cfg", "getrandom_backend=\"custom\""]"#,
-        ]);
-    if let Some(manifest) = manifest_path {
-        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(manifest);
-        cmd.arg("--manifest-path").arg(workspace_root);
-    }
-    let build = cmd
-        .args(["--package", package])
-        .arg("--target-dir")
-        .arg(&target)
-        .output()
-        .expect("cargo runs");
-    assert!(
-        build.status.success(),
-        "building {package}: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    std::fs::read(target.join(format!("wasm32-unknown-unknown/release/{bin_name}.wasm")))
-        .expect("the build wrote the module")
-}
 
 /// The test deployment's module, built once for wasm32 with the cargo that runs the test.
 fn module() -> Module {
@@ -799,8 +771,8 @@ fn forward(
 #[test]
 fn main_registers_every_implementation_at_its_key() {
     let objects = model_objects(Arc::default());
-    let instance = Instance::new(&module(), objects, BUDGET).expect("instantiates");
-    let table = instance.table();
+    let registry = Registry::new(None, Some(&module()), objects, BUDGET).expect("instantiates");
+    let table = registry.table();
 
     assert!(table.resolve("Model", "ToyForCausalLM").is_some());
     assert_eq!(
@@ -1740,9 +1712,10 @@ fn probes_attach_rewrite_and_close_spans_without_host_trait() {
     probe_objects.set_probe(move |function, exit| {
         observed.lock().expect("points").push((function, exit));
     });
-    let mut instance = Instance::new(&probed, probe_objects, BUDGET).expect("instantiates");
+    let mut registry =
+        Registry::new(None, Some(&probed), probe_objects, BUDGET).expect("instantiates");
     let batches = pick(
-        &mut |method, input| instance.invoke("Schedule", "schedule", method, input),
+        &mut |method, input| registry.invoke("Schedule", "schedule", method, input),
         &[1, 2],
     )
     .expect("probed schedule picks");

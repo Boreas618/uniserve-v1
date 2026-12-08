@@ -9,13 +9,13 @@ use wasmtime::{Caller, Linker, Memory, TypedFunc};
 
 use super::store::{
     Entry, KERNEL, ModuleExports, Origin, Span, StoreState, clear_replenished, exchange_respond,
-    memory_slice, observe, take_replenished,
+    memory_slice, observe, peek_trap, take_replenished,
 };
 use crate::objects::Objects;
 use crate::{Error, Result};
 
 /// The name of the base's function a rewritten function calls at its entry and exit.
-pub const PROBE: &str = "probe";
+pub(crate) const PROBE: &str = "probe";
 
 /// Process-wide pre-linked `hlse` boundary import linker shared across instantiations.
 pub(crate) fn shared_linker() -> Result<&'static Linker<StoreState>> {
@@ -140,6 +140,7 @@ fn check_raw_operator_arguments(
     let mut inline = [(0 as Handle, Access::Read); INLINE_BORROWS];
     let mut len = 0usize;
     let mut overflow: Option<Vec<(Handle, Access)>> = None;
+    let mut non_tensor: Vec<(&'static str, Vec<(Handle, Access)>)> = Vec::new();
 
     for entry in bytes.as_chunks::<ARG_ENTRY>().0 {
         let (kind, value) = entry_of(entry);
@@ -149,13 +150,23 @@ fn check_raw_operator_arguments(
             Some(ArgKind::Write | ArgKind::Clobber) => (value as u32, Access::Write),
             Some(ArgKind::Borrow) => {
                 let handle = value as u32;
-                let checked = handles
-                    .interface_of(handle)
-                    .and_then(|interface| handles.check(handle, interface, Access::Read).map(drop));
-                if let Err(fault) = checked {
-                    return Ok(Err(fault));
+                let interface = match handles.interface_of(handle) {
+                    Ok(interface) => interface,
+                    Err(fault) => return Ok(Err(fault)),
+                };
+                if interface == Objects::TENSOR_INTERFACE {
+                    (handle, Access::Read)
+                } else {
+                    if let Some((_, list)) = non_tensor
+                        .iter_mut()
+                        .find(|(existing, _)| *existing == interface)
+                    {
+                        list.push((handle, Access::Read));
+                    } else {
+                        non_tensor.push((interface, vec![(handle, Access::Read)]));
+                    }
+                    continue;
                 }
-                continue;
             }
             Some(ArgKind::Float | ArgKind::Integer | ArgKind::Output | ArgKind::Text) => continue,
             None => return Err(wasmtime::Error::msg(format!("an argument of kind {kind}"))),
@@ -174,12 +185,20 @@ fn check_raw_operator_arguments(
     }
 
     if let Some(vec) = overflow {
-        Ok(handles.borrow(Objects::TENSOR_INTERFACE, &vec))
-    } else if len == 0 {
-        Ok(Ok(()))
-    } else {
-        Ok(handles.borrow(Objects::TENSOR_INTERFACE, &inline[..len]))
+        if let Err(fault) = handles.borrow(Objects::TENSOR_INTERFACE, &vec) {
+            return Ok(Err(fault));
+        }
+    } else if len > 0
+        && let Err(fault) = handles.borrow(Objects::TENSOR_INTERFACE, &inline[..len])
+    {
+        return Ok(Err(fault));
     }
+    for (interface, borrows) in non_tensor {
+        if let Err(fault) = handles.borrow(interface, &borrows) {
+            return Ok(Err(fault));
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// Decodes operator call arguments from `entries` directly out of the caller's linear memory.
@@ -352,7 +371,15 @@ fn launch_cross_instance(
             _ => Argument::Borrow(callee_handle),
         });
     }
-    let input = abi::encode(&listed).map_err(|error| wasmtime::Error::msg(error.to_string()))?;
+    let input = match abi::encode(&listed) {
+        Ok(input) => input,
+        Err(error) => {
+            let state = caller.data_mut();
+            inherit(state, (here, there), &lent);
+            state.activate(previous);
+            return Err(wasmtime::Error::msg(error.to_string()));
+        }
+    };
 
     caller.data_mut().activate(entry.origin);
     let reply = exchange_respond(&mut *caller, &exports, entry, 1, &input);
@@ -482,13 +509,13 @@ fn compared_module(
     // runs over the real tensors, so every rank goes on to the same next launch, collectives
     // included, and the diagnostic forward is never left behind a collective that one rank
     // skipped.
-    let candidate = match lent {
+    let launched = match lent {
         Ok(()) => {
             let start = caller.data().observer.is_some().then(Clock::now);
-            let launched = if same_instance {
-                launch_same_instance(caller, entry, typed)?
+            let res = if same_instance {
+                launch_same_instance(caller, entry, typed)
             } else {
-                launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key)?
+                launch_cross_instance(caller, caller_mem, entry, arguments, outputs, key)
             };
             if let Some(start) = start {
                 observe(
@@ -503,20 +530,28 @@ fn compared_module(
                     },
                 );
             }
-            launched
+            res
         }
-        Err(error) => Err(error),
+        Err(error) => Ok(Err(error)),
     };
 
+    // Always restore real tensor handles before propagating any candidate trap so the caller's
+    // handle table is never left pointing at temporary shadow outputs.
+    let restored = {
+        let (handles, compare) = caller.data_mut().objects.handles_and_sanitizer_compare();
+        match compare {
+            Some(compare) => compare.restore(handles, &written),
+            None => Err("this host does not compare updates".to_owned()),
+        }
+    };
+    let candidate = launched?;
+    if let Err(error) = restored {
+        return Ok(Err(error));
+    }
     let (handles, compare) = caller.data_mut().objects.handles_and_sanitizer_compare();
     let Some(compare) = compare else {
         return Ok(Err("this host does not compare updates".to_owned()));
     };
-    // The real tensors are bound again whatever the candidate did; a restore that fails leaves
-    // the call's tensors unknown, which no reference can go on from.
-    if let Err(error) = compare.restore(handles, &written) {
-        return Ok(Err(error));
-    }
     if !compare.reruns(key) {
         return Ok(match candidate {
             Ok(()) => compare.compare(handles, key, arguments, &written),
@@ -654,10 +689,12 @@ fn object(
         let (data, state) = memory.data_and_store_mut(&mut caller);
         let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
         let input = memory_slice(data, input_ptr, input_len)?;
-        // A charged backend bounds its wait by what the call's deadline leaves.
-        crate::egress::set_remaining(state.wasm_remaining_ticks.map(|ticks| {
-            std::time::Duration::from_millis(ticks.saturating_mul(crate::EPOCH_TICK_MS))
-        }));
+        // A charged backend bounds its wait by what the call's deadline leaves, restored by RAII
+        // even on unwind.
+        let _remaining_guard =
+            crate::egress::with_remaining(state.wasm_remaining_ticks.map(|ticks| {
+                std::time::Duration::from_millis(ticks.saturating_mul(crate::EPOCH_TICK_MS))
+            }));
         let outcome = state
             .objects
             .dispatch_object(handle, interface, method, input);
@@ -671,10 +708,16 @@ fn object(
         }
         outcome
     };
-    // The object delivered a batch of the call's input: the call's budget starts over.
+    // The object delivered a batch of the call's input: record fuel spent so far and reset the
+    // call's budget.
     if take_replenished()
         && let Some(budget) = caller.data().budget
     {
+        let left = caller.get_fuel().unwrap_or(0);
+        caller.data_mut().fuel_accumulated = caller
+            .data()
+            .fuel_accumulated
+            .saturating_add(budget.fuel.saturating_sub(left));
         caller.set_fuel(budget.fuel)?;
         let state = caller.data_mut();
         state.wasm_remaining_ticks = budget.epoch_ticks();
@@ -767,10 +810,18 @@ fn call(
         .data()
         .table
         .resolve_with_path("Kernel", key)
-        .map(|(path, entry)| (needs_path.then(|| path.to_owned()), *entry));
+        .map(|(path, entry)| {
+            let keep_path = needs_path || entry.origin == Origin::Deployment;
+            (keep_path.then(|| path.to_owned()), *entry)
+        });
 
     let (path, module, result) = match resolved {
         Some((path, entry)) => {
+            if entry.origin == Origin::Deployment
+                && let Some(ended) = caller.data().deployment_ended.clone()
+            {
+                return Ok(failed(&mut caller, ended.to_string()));
+            }
             let path_str = path.as_deref().unwrap_or("");
             if let Some(tracer) = caller.data_mut().objects.tracer_mut()
                 && let Err(error) = tracer.begin_call(key, path_str)
@@ -834,7 +885,7 @@ fn call(
             let result = launched.inspect_err(|_| {
                 let state = caller.data_mut();
                 if entry.origin == Origin::Deployment && state.unwound.is_none() {
-                    state.unwound = Some(key.to_owned());
+                    state.unwound = Some(path.clone().unwrap_or_else(|| key.to_owned()));
                 }
             })?;
 
@@ -933,6 +984,11 @@ fn invoke_mounted(
             ),
         );
     }
+    if entry.origin == Origin::Deployment
+        && let Some(ended) = caller.data().deployment_ended.clone()
+    {
+        return failure(&mut caller, ended.to_string());
+    }
     let Some(exports) = caller.data().exports(entry.origin) else {
         return failure(
             &mut caller,
@@ -962,14 +1018,25 @@ fn invoke_mounted(
     state.activate(previous);
     state.calls.pop();
 
-    // A call that trapped ended without an answer: its mount point falls back, and the
-    // trap goes on unwinding its caller.
+    // A call that trapped ended without an answer: its mount point falls back, its takedown is
+    // recorded, and a deployment trap marks the deployment instance ended before unwinding.
     let revealed = match &reply {
         Ok(_) => state.mount_table.returned(lease),
-        Err(_) => state.mount_table.expired(lease),
+        Err(err) => {
+            if entry.origin == Origin::Deployment {
+                if state.deployment_ended.is_none() {
+                    state.deployment_ended = Some(peek_trap(state, err));
+                }
+                if interface == KERNEL && state.unwound.is_none() {
+                    state.unwound = Some(path.clone());
+                }
+            }
+            state.mount_table.expired(lease)
+        }
     };
     for (interface, path, _) in revealed {
         state.table.unregister(&interface, &path);
+        state.taken_down.push((interface, path));
     }
     match reply? {
         Ok(value) => Ok(give(&mut caller, &value)? as i64),
