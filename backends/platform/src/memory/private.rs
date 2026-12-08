@@ -1009,7 +1009,8 @@ where
 
 /// Whether `device` currently has a registered [`StorageAccounting`] backend.
 ///
-/// Alias for [`is_registered`] kept for Wave-1 `engine` callers (scheduled for Wave-2 removal).
+/// Alias for [`is_registered`] kept solely for `backends/engine/src/process/topology/binding/ledger.rs`
+/// (`:245`, `:303`, `:389`) until the Wave-2 merge switches those callers to [`is_registered`].
 pub fn has_accounting(device: DeviceId) -> bool {
     is_registered(device)
 }
@@ -1104,7 +1105,7 @@ mod tests {
         let backend = Arc::new(MockAccounting::new(4096, Vec::new()));
 
         let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
-        assert!(has_accounting(dev));
+        assert!(is_registered(dev));
         assert_eq!(reserved_bytes(dev), 0);
         assert_eq!(nvml_counted_bytes(dev), 0);
 
