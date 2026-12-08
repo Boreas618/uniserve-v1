@@ -7,23 +7,16 @@ use super::*;
 verus! {
 
 impl<T> Handles<T> {
-    /// Lends `object` to the instance until `term` ends: an argument the interface function
-    /// borrows by `&T` is lent with [`Access::Read`], one it borrows by `&mut T` with
-    /// [`Access::Write`]; `extent` is the bytes of the object the handle names. A handle lent for
-    /// a call ([`Term::Call`]) ends when the innermost call in progress returns; one lent with
-    /// [`Term::Mount`] (what the instance made, what the base lends it for its life) when the
-    /// instance releases it or ends.
-    ///
-    /// # Errors
-    ///
-    /// [`Fault::Full`], changing nothing, when the table is full.
-    pub fn lend(
+    /// Internal lending primitive preserving `origin` when deriving views from an existing
+    /// handle, or assigning the new `loan` generation as the root `origin` for fresh lends.
+    pub(super) fn lend_with_origin(
         &mut self,
         interface: &'static str,
         object: T,
         extent: Extent,
         access: Access,
         term: Term,
+        origin_opt: Option<Generation>,
     ) -> (res: Result<Handle, Fault>)
         requires
             old(self).wf(),
@@ -32,6 +25,11 @@ impl<T> Handles<T> {
             final(self).spec_depth() == old(self).spec_depth(),
             match res {
                 Ok(handle) => {
+                    let loan = (final(self).spec_next() - 1) as Generation;
+                    let origin = match origin_opt {
+                        Some(o) => o,
+                        None => loan,
+                    };
                     &&& old(self).spec_can_lend()
                     &&& handle != 0
                     &&& !old(self).view_map().dom().contains(handle)
@@ -45,7 +43,8 @@ impl<T> Handles<T> {
                             access,
                             term,
                             frame: old(self).spec_depth(),
-                            loan: (final(self).spec_next() - 1) as Generation,
+                            loan,
+                            origin,
                             reborrowed: false,
                         },
                     )
@@ -73,6 +72,10 @@ impl<T> Handles<T> {
         }
         let loan = self.next;
         self.next = self.next + 1;
+        let origin = match origin_opt {
+            Some(o) => o,
+            None => loan,
+        };
         let entry = Entry {
             object,
             interface,
@@ -81,6 +84,7 @@ impl<T> Handles<T> {
             term,
             frame: self.depth,
             loan,
+            origin,
             reborrowed: false,
         };
         let ghost entry_ghost = entry;
@@ -101,6 +105,64 @@ impl<T> Handles<T> {
             old(self).lemma_insert_abstraction(self, idx);
         }
         Ok(handle)
+    }
+
+    /// Lends `object` to the instance until `term` ends: an argument the interface function
+    /// borrows by `&T` is lent with [`Access::Read`], one it borrows by `&mut T` with
+    /// [`Access::Write`]; `extent` is the bytes of the object the handle names. A handle lent for
+    /// a call ([`Term::Call`]) ends when the innermost call in progress returns; one lent with
+    /// [`Term::Mount`] (what the instance made, what the base lends it for its life) when the
+    /// instance releases it or ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Full`], changing nothing, when the table is full.
+    pub fn lend(
+        &mut self,
+        interface: &'static str,
+        object: T,
+        extent: Extent,
+        access: Access,
+        term: Term,
+    ) -> (res: Result<Handle, Fault>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_depth() == old(self).spec_depth(),
+            match res {
+                Ok(handle) => {
+                    let loan = (final(self).spec_next() - 1) as Generation;
+                    &&& old(self).spec_can_lend()
+                    &&& handle != 0
+                    &&& !old(self).view_map().dom().contains(handle)
+                    &&& old(self).spec_next() < final(self).spec_next()
+                    &&& final(self).view_map() =~= old(self).view_map().insert(
+                        handle,
+                        Entry {
+                            object,
+                            interface,
+                            extent,
+                            access,
+                            term,
+                            frame: old(self).spec_depth(),
+                            loan,
+                            origin: loan,
+                            reborrowed: false,
+                        },
+                    )
+                }
+                Err(Fault::Full) => {
+                    &&& !old(self).spec_can_lend()
+                    &&& final(self).view_map() =~= old(self).view_map()
+                    &&& final(self).spec_next() == old(self).spec_next()
+                }
+                Err(_) => false,
+            },
+            forall|h: Handle| old(self).stale(h) ==> final(self).stale(h),
+            old(self).reachable(final(self)),
+    {
+        self.lend_with_origin(interface, object, extent, access, term, None)
     }
 
     /// Names a view of `source`'s object (a narrowed or reshaped tensor) for the instance, its
@@ -140,6 +202,7 @@ impl<T> Handles<T> {
                             term: src.term,
                             frame: old(self).spec_depth(),
                             loan: (final(self).spec_next() - 1) as Generation,
+                            origin: src.origin,
                             reborrowed: false,
                         },
                     )
@@ -176,8 +239,8 @@ impl<T> Handles<T> {
         proof {
             old(self).lemma_reachable_refl();
         }
-        let (interface, outer, held, term) = match self.entry(source) {
-            Ok(e) => (e.interface, e.extent, e.access, e.term),
+        let (interface, outer, held, term, origin) = match self.entry(source) {
+            Ok(e) => (e.interface, e.extent, e.access, e.term, e.origin),
             Err(fault) => return Err(fault),
         };
         if access_lt(held, access) {
@@ -186,7 +249,7 @@ impl<T> Handles<T> {
         if !extent.subset_of(&outer) {
             return Err(Fault::OutOfRange(source));
         }
-        self.lend(interface, object, extent, access, term)
+        self.lend_with_origin(interface, object, extent, access, term, Some(origin))
     }
 
     /// Ends the instance's right to write the object `handle` names: what `open` computed is
@@ -292,6 +355,7 @@ impl<T> Handles<T> {
                 &&& new_e.extent == old_e.extent
                 &&& new_e.term == old_e.term
                 &&& new_e.frame == old_e.frame
+                &&& new_e.origin == old_e.origin
                 &&& new_e.reborrowed == old_e.reborrowed
                 &&& (new_e.access == old_e.access && new_e.loan == old_e.loan) || (
                     old_e.interface@ == interface@
@@ -328,6 +392,7 @@ impl<T> Handles<T> {
                     &&& new_e.extent == old_e.extent
                     &&& new_e.term == old_e.term
                     &&& new_e.frame == old_e.frame
+                    &&& new_e.origin == old_e.origin
                     &&& new_e.reborrowed == old_e.reborrowed
                     &&& (new_e.access == old_e.access && new_e.loan == old_e.loan) || (
                         old_e.interface@ == interface@
@@ -375,6 +440,7 @@ impl<T> Handles<T> {
                 &&& new_e.extent == old_e.extent
                 &&& new_e.term == old_e.term
                 &&& new_e.frame == old_e.frame
+                &&& new_e.origin == old_e.origin
                 &&& new_e.reborrowed == old_e.reborrowed
                 &&& (new_e.access == old_e.access && new_e.loan == old_e.loan) || (
                     old_e.interface@ == interface@
@@ -526,6 +592,7 @@ impl<T> Handles<T> {
                 && post.slots@[idx].unwrap().term == self.slots@[idx].unwrap().term
                 && post.slots@[idx].unwrap().frame == self.slots@[idx].unwrap().frame
                 && post.slots@[idx].unwrap().loan == self.slots@[idx].unwrap().loan
+                && post.slots@[idx].unwrap().origin == self.slots@[idx].unwrap().origin
                 && post.slots@[idx].unwrap().reborrowed == self.slots@[idx].unwrap().reborrowed
             ==> {
                 let old_e = self.view_map()[self.handle_at(idx)];
@@ -556,6 +623,7 @@ impl<T> Handles<T> {
             && post.slots@[idx].unwrap().term == self.slots@[idx].unwrap().term
             && post.slots@[idx].unwrap().frame == self.slots@[idx].unwrap().frame
             && post.slots@[idx].unwrap().loan == self.slots@[idx].unwrap().loan
+            && post.slots@[idx].unwrap().origin == self.slots@[idx].unwrap().origin
             && post.slots@[idx].unwrap().reborrowed == self.slots@[idx].unwrap().reborrowed
         implies {
             let old_e = self.view_map()[self.handle_at(idx)];
@@ -662,7 +730,8 @@ impl<T> Handles<T> {
     }
 
     /// Checks the handles one call names together, as Rust checks the borrows of one call: each
-    /// by itself ([`Handles::check`]), and no object named twice when one of the two writes it.
+    /// by itself ([`Handles::check`]), and no overlapping byte extent of the same underlying
+    /// object named twice when either use writes it.
     ///
     /// # Errors
     ///
@@ -680,8 +749,8 @@ impl<T> Handles<T> {
                 Ok(()) => self.borrow_spec(interface, arguments@),
                 Err(Fault::Aliased(h)) => exists|i: int, j: int|
                     0 <= i < j < arguments@.len()
-                    && arguments@[i].0 == h
                     && arguments@[j].0 == h
+                    && self.handles_alias_spec(arguments@[i].0, arguments@[j].0)
                     && (arguments@[i].1 == Access::Write || arguments@[j].1 == Access::Write),
                 Err(_) => !self.borrow_spec(interface, arguments@),
             },
@@ -696,7 +765,8 @@ impl<T> Handles<T> {
                 forall|i: int| 0 <= i < index as int ==>
                     self.check_spec(#[trigger] arguments@[i].0, interface, arguments@[i].1),
                 forall|i: int, j: int|
-                    0 <= i < j < index as int && arguments@[i].0 == arguments@[j].0 ==>
+                    0 <= i < j < index as int
+                        && self.handles_alias_spec(arguments@[i].0, arguments@[j].0) ==>
                         arguments@[i].1 == Access::Read && arguments@[j].1 == Access::Read,
             decreases n - index,
         {
@@ -704,6 +774,10 @@ impl<T> Handles<T> {
             if let Err(fault) = self.check(handle, interface, access) {
                 return Err(fault);
             }
+            let (origin, extent) = match self.entry(handle) {
+                Ok(e) => (e.origin, e.extent),
+                Err(_) => vstd::pervasive::unreached(),
+            };
 
             let mut other_idx: usize = 0;
             while other_idx < index
@@ -713,28 +787,65 @@ impl<T> Handles<T> {
                     n == arguments@.len(),
                     (handle, access) == arguments@[index as int],
                     self.check_spec(handle, interface, access),
+                    origin == self.view_map()[handle].origin,
+                    extent == self.view_map()[handle].extent,
                     forall|i: int| 0 <= i < index as int ==>
                         self.check_spec(#[trigger] arguments@[i].0, interface, arguments@[i].1),
                     forall|i: int, j: int|
-                        0 <= i < j < index as int && arguments@[i].0 == arguments@[j].0 ==>
+                        0 <= i < j < index as int
+                            && self.handles_alias_spec(arguments@[i].0, arguments@[j].0) ==>
                             arguments@[i].1 == Access::Read && arguments@[j].1 == Access::Read,
-                    forall|k: int| 0 <= k < other_idx as int && arguments@[k].0 == handle ==>
+                    forall|k: int| 0 <= k < other_idx as int
+                        && self.handles_alias_spec(arguments@[k].0, handle) ==>
                         arguments@[k].1 == Access::Read && access == Access::Read,
                 decreases index - other_idx,
             {
                 let (other, other_access) = arguments[other_idx];
+                let (other_origin, other_extent) = match self.entry(other) {
+                    Ok(e) => (e.origin, e.extent),
+                    Err(_) => vstd::pervasive::unreached(),
+                };
                 let writes = matches!(access, Access::Write) || matches!(other_access, Access::Write);
-                if other == handle && writes {
+                let aliases = other == handle
+                    || (other_origin == origin && extent.overlaps(&other_extent));
+                if aliases && writes {
                     proof {
-                        assert(arguments@[other_idx as int].0 == handle);
+                        assert(arguments@[other_idx as int].0 == other);
                         assert(arguments@[index as int].0 == handle);
-                        assert(!Self::no_write_alias_spec(arguments@));
+                        assert(self.handles_alias_spec(other, handle));
+                        assert(!self.no_derived_write_alias_spec(arguments@));
                     }
                     return Err(Fault::Aliased(handle));
                 }
                 other_idx += 1;
             }
             index += 1;
+        }
+        proof {
+            assert(Self::no_write_alias_spec(arguments@)) by {
+                assert forall|i: int, j: int|
+                    0 <= i < arguments@.len() && 0 <= j < arguments@.len() && i != j
+                        && arguments@[i].0 == arguments@[j].0
+                    implies arguments@[i].1 == Access::Read && arguments@[j].1 == Access::Read by {
+                    if i < j {
+                        assert(self.handles_alias_spec(arguments@[i].0, arguments@[j].0));
+                    } else {
+                        assert(self.handles_alias_spec(arguments@[j].0, arguments@[i].0));
+                    }
+                };
+            };
+            assert(self.no_derived_write_alias_spec(arguments@)) by {
+                assert forall|i: int, j: int|
+                    0 <= i < arguments@.len() && 0 <= j < arguments@.len() && i != j
+                        && self.handles_alias_spec(arguments@[i].0, arguments@[j].0)
+                    implies arguments@[i].1 == Access::Read && arguments@[j].1 == Access::Read by {
+                    if i < j {
+                        assert(self.handles_alias_spec(arguments@[i].0, arguments@[j].0));
+                    } else {
+                        assert(self.handles_alias_spec(arguments@[j].0, arguments@[i].0));
+                    }
+                };
+            };
         }
         Ok(())
     }
@@ -953,17 +1064,21 @@ impl<T> Handles<T> {
         proof {
             old(self).lemma_reachable_refl();
         }
-        if let Err(fault) = self.check(handle, interface, Access::Read) {
-            return Err(fault);
-        }
         let idx = match self.visible_index(handle) {
             Ok(idx) => idx,
             Err(fault) => return Err(fault),
         };
-        let lent = match &self.slots[idx] {
-            Some(entry) => is_call(entry.term),
-            None => false,
+        let (found_interface, lent) = match &self.slots[idx] {
+            Some(entry) => (entry.interface, is_call(entry.term)),
+            None => vstd::pervasive::unreached(),
         };
+        if found_interface != interface {
+            return Err(Fault::WrongInterface {
+                handle,
+                expected: interface.to_owned(),
+                found: found_interface.to_owned(),
+            });
+        }
         let ghost mut at: int = 0;
         if lent {
             let place = self.lent_index(handle);

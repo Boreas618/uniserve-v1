@@ -430,11 +430,11 @@ impl Sha256 {
             }
 
             if self.buffered == 64 {
-                let block = self.buffer;
-                compress(&mut self.state, &block);
+                compress(&mut self.state, &self.buffer, 0);
                 self.buffered = 0;
                 proof {
-                    assert(block@ =~= prev_buf + data@.subrange(0, take as int));
+                    assert(self.buffer@.subrange(0, 64) =~= self.buffer@);
+                    assert(self.buffer@ =~= prev_buf + data@.subrange(0, take as int));
                     lemma_absorb_exact_block(
                         prev_h,
                         prev_buf,
@@ -476,35 +476,22 @@ impl Sha256 {
         {
             let ghost prev_h = self.state@;
             let ghost prev_total = self.total_bytes;
-            let mut block = [0u8; 64];
-            let mut k: usize = 0;
-            while k < 64
-                invariant
-                    k <= 64,
-                    data_len == data@.len(),
-                    offset + 64 <= data@.len(),
-                    block@.subrange(0, k as int) =~= data@.subrange(offset as int, (offset + k) as int),
-                decreases 64 - k,
-            {
-                block[k] = data[offset + k];
-                k += 1;
-            }
-            compress(&mut self.state, &block);
+            compress(&mut self.state, data, offset);
             self.total_bytes = self.total_bytes.wrapping_add(64u64);
             let ghost old_offset = offset;
             offset = offset + 64;
 
             proof {
-                assert(block@ =~= data@.subrange(old_offset as int, offset as int));
+                let block_seq = data@.subrange(old_offset as int, offset as int);
                 assert(self.buffer@.subrange(0, 0) =~= Seq::<u8>::empty());
-                lemma_absorb_exact_block(prev_h, Seq::empty(), prev_total, block@);
-                assert(Seq::<u8>::empty() + block@ =~= block@);
+                lemma_absorb_exact_block(prev_h, Seq::empty(), prev_total, block_seq);
+                assert(Seq::<u8>::empty() + block_seq =~= block_seq);
                 lemma_absorb_concat(
                     orig_state,
                     data@.subrange(0, old_offset as int),
-                    block@,
+                    block_seq,
                 );
-                assert(data@.subrange(0, old_offset as int) + block@
+                assert(data@.subrange(0, old_offset as int) + block_seq
                     =~= data@.subrange(0, offset as int));
             }
         }
@@ -587,11 +574,11 @@ impl Sha256 {
                 self.buffer[i] = 0;
                 i += 1;
             }
-            let block = self.buffer;
-            compress(&mut self.state, &block);
+            compress(&mut self.state, &self.buffer, 0);
             proof {
                 let pad1 = Seq::new((64 - with_marker.len()) as nat, |_j: int| 0u8);
-                assert(block@ =~= with_marker + pad1);
+                assert(self.buffer@.subrange(0, 64) =~= self.buffer@);
+                assert(self.buffer@ =~= with_marker + pad1);
             }
             // The buffer is cleared byte by byte: what the proof below needs of it is stated by
             // the loop, whatever the solver derives of an array literal.
@@ -640,8 +627,7 @@ impl Sha256 {
         self.buffer[62] = ((total_bits >> 8) & 0xff) as u8;
         self.buffer[63] = (total_bits & 0xff) as u8;
 
-        let block = self.buffer;
-        compress(&mut self.state, &block);
+        compress(&mut self.state, &self.buffer, 0);
 
         proof {
             let (spec_h1, spec_prefix) = if with_marker.len() > 56 {
@@ -653,7 +639,8 @@ impl Sha256 {
             };
             assert(h1 =~= spec_h1);
             assert(block_prefix =~= spec_prefix);
-            assert(block@ =~= spec_prefix + spec_u64_to_be_bytes(total_bits));
+            assert(self.buffer@.subrange(0, 64) =~= self.buffer@);
+            assert(self.buffer@ =~= spec_prefix + spec_u64_to_be_bytes(total_bits));
             assert(self.state@ =~= spec_compress(spec_h1, spec_prefix + spec_u64_to_be_bytes(total_bits)));
             assert(spec_finalize(orig_state) == spec_state_bytes(self.state@));
         }
@@ -690,30 +677,37 @@ fn state_to_be_bytes(state: &[u32; 8]) -> (out: [u8; 32])
     out
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8; 64])
+fn compress(state: &mut [u32; 8], data: &[u8], base: usize)
+    requires
+        base + 64 <= data@.len(),
     ensures
-        final(state)@ =~= spec_compress(old(state)@, block@),
+        final(state)@ =~= spec_compress(old(state)@, data@.subrange(base as int, (base + 64) as int)),
 {
+    let _data_len = data.len();
+    let ghost block = data@.subrange(base as int, (base + 64) as int);
     let mut w = [0u32; 64];
     let mut i: usize = 0;
     while i < 16
         invariant
             i <= 16,
-            forall|j: int| 0 <= j < i as int ==> w@[j] == spec_schedule_word(block@, j as nat),
+            _data_len == data@.len(),
+            base + 64 <= _data_len,
+            block == data@.subrange(base as int, (base + 64) as int),
+            forall|j: int| 0 <= j < i as int ==> w@[j] == spec_schedule_word(block, j as nat),
         decreases 16 - i,
     {
-        let off = i * 4;
-        w[i] = ((block[off] as u32) << 24)
-            | ((block[off + 1] as u32) << 16)
-            | ((block[off + 2] as u32) << 8)
-            | (block[off + 3] as u32);
+        let off = base + i * 4;
+        w[i] = ((data[off] as u32) << 24)
+            | ((data[off + 1] as u32) << 16)
+            | ((data[off + 2] as u32) << 8)
+            | (data[off + 3] as u32);
         i += 1;
     }
 
     while i < 64
         invariant
             16 <= i <= 64,
-            forall|j: int| 0 <= j < i as int ==> w@[j] == spec_schedule_word(block@, j as nat),
+            forall|j: int| 0 <= j < i as int ==> w@[j] == spec_schedule_word(block, j as nat),
         decreases 64 - i,
     {
         let w15 = w[i - 15];
@@ -740,8 +734,8 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64])
     while r < 64
         invariant
             r <= 64,
-            forall|j: int| 0 <= j < 64 ==> w@[j] == spec_schedule_word(block@, j as nat),
-            (a, b, c, d, e, f, g, h) == spec_rounds(state@, block@, r as nat),
+            forall|j: int| 0 <= j < 64 ==> w@[j] == spec_schedule_word(block, j as nat),
+            (a, b, c, d, e, f, g, h) == spec_rounds(state@, block, r as nat),
         decreases 64 - r,
     {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
