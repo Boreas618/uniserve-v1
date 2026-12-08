@@ -8,7 +8,7 @@
 //! it at an aligned boundary of its prompt.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use engine::batch::cache::ContextPolicy;
 use engine::batch::{ScheduleOutput, StateCopy};
@@ -819,7 +819,7 @@ fn a_request_of_the_target_s_prompt_reads_no_block_past_the_rolled_back_epoch_s_
     let mut serving = Deployment::tokens().kv_units(16).kv_limit(64).build();
     serving.submit(token(1, 40, 1));
     serving.settle(100);
-    let replied = serving.drain(Instant::now() + Duration::from_secs(60));
+    let replied = serving.drain(serving.now() + Duration::from_secs(60));
     serving.run_until(50, |_| replied.try_recv().is_ok());
 
     let mut target = serving.beside(Deployment::tokens().kv_units(64));
@@ -876,7 +876,7 @@ fn short_pins(harness: &Harness, owner: OwnerId) -> usize {
 /// Returns it.
 fn rolled_back_after_eviction(serving: Harness, deployment: impl Fn() -> Deployment) -> Harness {
     let mut serving = serving;
-    let replied = serving.drain(Instant::now() + Duration::from_secs(60));
+    let replied = serving.drain(serving.now() + Duration::from_secs(60));
     serving.run_until(50, |_| replied.try_recv().is_ok());
 
     let mut target = serving.beside(deployment());

@@ -30,7 +30,7 @@ COMMIT_SIGNATURE = {
     "vocabulary": "i64",
     "width": "i32",
     "stands_all": "i32",
-    "proposes": "i32",
+    "proposal_cols": "i32",
     "history_len": "i32",
     "ring": "i32",
 }
@@ -44,6 +44,7 @@ DISTRIBUTIONS_SIGNATURE = {
     "slots": "i64",
     "vocabulary": "i64",
     "width": "i64",
+    "proposal_cols": "i64",
     "block_elems": "i64",
 }
 

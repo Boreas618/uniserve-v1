@@ -430,8 +430,12 @@ fn completion_ids_follow_header_then_body_then_generated() {
                 7,
             )
             .unwrap();
-        let assigned = Request::new(hlse::request::RequestId(request_id), None)
-            .with_extra(FIELDS, request.extra(FIELDS).unwrap());
+        assert!(
+            request.extras().is_empty(),
+            "built-in completions handler must keep internal fields in Request::state, not extras"
+        );
+        let mut assigned = Request::new(hlse::request::RequestId(request_id), None);
+        assigned.keep(request.state().to_vec());
         Fields::read(&assigned).unwrap().id
     };
 

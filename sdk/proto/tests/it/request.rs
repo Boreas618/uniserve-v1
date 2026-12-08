@@ -1,13 +1,15 @@
 //! Every request and event value comes back from its message as it went in,
 //! and a message naming a value this build does not know is refused.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proto::request::{
     ArtifactEvent, ArtifactMedia, CachePolicy, Event, FinishReason, GenerationFeatures,
-    GenerationLimits, GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput, MediaKind,
-    MigrationCause, MultimodalInputs, PositionLogprobs, RejectionKind, Request, RequestId,
-    SamplingParams, StopReason, TokenLogprob, wire,
+    GenerationLimits, GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput,
+    MAX_REQUEST_EXTRAS, MAX_REQUEST_EXTRAS_BYTES, MediaKind, MigrationCause, MultimodalInputs,
+    PositionLogprobs, RejectionKind, Request, RequestId, SamplingParams, StopReason, TokenLogprob,
+    wire,
 };
 
 /// A generation request with every field away from its default.
@@ -86,6 +88,10 @@ fn generation() -> GenerationRequest {
             stored: 0,
             root: None,
         }),
+        extras: BTreeMap::from([
+            ("session".to_owned(), "s-42".to_owned()),
+            ("tier".to_owned(), "gold".to_owned()),
+        ]),
     }
 }
 
@@ -94,6 +100,33 @@ fn requests_come_back_from_their_messages_unchanged() {
     let request = Request::from(generation());
     let message = request.to_wire();
     assert_eq!(Request::from_wire(message).unwrap(), request);
+    assert_eq!(
+        Request::decode_wire(&request.encode_wire()).unwrap(),
+        request
+    );
+}
+
+#[test]
+fn wire_decoding_rejects_oversized_request_extras() {
+    let mut too_many = Request::from(generation()).to_wire();
+    if let Some(wire::request::Kind::Generation(generation)) = too_many.kind.as_mut() {
+        generation.extras.clear();
+        for i in 0..=MAX_REQUEST_EXTRAS {
+            generation.extras.insert(format!("k{i:02}"), "v".to_owned());
+        }
+    }
+    let error = Request::from_wire(too_many).unwrap_err();
+    assert!(error.to_string().contains("exceeding maximum"), "{error}");
+
+    let mut too_large = Request::from(generation()).to_wire();
+    if let Some(wire::request::Kind::Generation(generation)) = too_large.kind.as_mut() {
+        generation.extras.clear();
+        generation
+            .extras
+            .insert("k".to_owned(), "x".repeat(MAX_REQUEST_EXTRAS_BYTES));
+    }
+    let error = Request::from_wire(too_large).unwrap_err();
+    assert!(error.to_string().contains("exceeding maximum"), "{error}");
 }
 
 /// A media request comes back from the request interface's message as it went in: its identity,

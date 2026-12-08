@@ -61,7 +61,13 @@ impl Scheduler {
                 return;
             }
         };
-        let mut entry = Entry::new(*request, self.epoch, Instant::now(), window.get(), warm_up);
+        let mut entry = Entry::new(
+            *request,
+            self.epoch,
+            self.clock.now(),
+            window.get(),
+            warm_up,
+        );
         let laid = self.lay_out_images(&mut entry);
         let refusal = if let Some(drain) = &self.draining {
             // A drain admits nothing: the request continues elsewhere, having computed nothing.
@@ -840,6 +846,7 @@ impl Scheduler {
     /// Reads the scheduler's bounds on `clock` from now on.
     pub fn set_clock(&mut self, clock: super::super::Clock) {
         self.clock = clock;
+        self.published = self.clock.now();
     }
 
     /// Sets aside each row of the open answer the pool has not placed one step after the
@@ -1132,7 +1139,7 @@ impl Scheduler {
 
         // A request the decision reserved positions for (or admitted) made progress; one it
         // passed over keeps the instant since which every decision has.
-        let now = Instant::now();
+        let now = self.clock.now();
         for (id, reached_before) in before {
             if reached(&self.serving, id) != reached_before {
                 self.passed_over.remove(&RequestId(id));

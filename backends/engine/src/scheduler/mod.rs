@@ -1131,6 +1131,7 @@ impl Scheduler {
             }
         }
         let clock = Clock::default();
+        let published = clock.now();
         let served_shapes = Self::compute_served_shapes(&workers);
         let mut scheduler = Self {
             config,
@@ -1264,7 +1265,7 @@ impl Scheduler {
             outbox: None,
             stats: stats::empty(),
             committed: stats::Committed::default(),
-            published: Instant::now(),
+            published,
             stats_dirty: false,
             generations,
             numerics,
@@ -1888,9 +1889,9 @@ impl Scheduler {
         // An import waiting for room is submitted once its group's arenas hold its pages.
         self.submit_roomed_imports();
 
-        // The machine's time: a drain's deadline is stated on the same clock.
+        // The machine's time: a drain's deadline is stated on the scheduler's clock.
         self.take(Input::Tick {
-            now: registry::clock::now(),
+            now: registry::clock::at(self.clock.now()),
         });
         self.perform();
         self.flush_deferred_lends();
@@ -1990,7 +1991,7 @@ impl Scheduler {
         }
         self.reply_at_boundary();
         self.report_idle();
-        let now = Instant::now();
+        let now = self.clock.now();
         // A step that reports closes a flush when the scheduler states its blocks' changes, so
         // its KV events publisher binds, admits subscribers and answers replays at least once a
         // report period while no block changes; the passes that change blocks flush as they do.
@@ -2026,24 +2027,21 @@ impl Scheduler {
         self.groups.iter().map(|group| group.submitted).sum()
     }
 
-    /// Until when the loop may block after a step that formed no batch, combining wall-clock
-    /// deadlines (`stats_due`, `DRAIN_TICK`, caller-supplied `bounds_due`) with `self.clock`
-    /// internal timers (`mapped_shrink_retry_at`, `precopy_due`, `prefix_seed_due`,
-    /// `withheld_due`, `pair.copy_due`).
+    /// Until when the loop may block after a step that formed no batch, converting all
+    /// `self.clock` deadlines (`stats_due`, `bounds_due`, `mapped_shrink_retry_at`,
+    /// `precopy_due`, `prefix_seed_due`, `withheld_due`, `pair.copy_due`) into a single wall-clock
+    /// wake target beside `DRAIN_TICK`.
     fn next_deadline(&self) -> Instant {
         let wall_now = Instant::now();
         let clock_now = self.clock.now();
-        let mut deadline = self.stats_due();
+        let mut deadline = wall_now + self.stats_due().saturating_duration_since(clock_now);
         // A drain evicts at its deadline, which the machine reads at the next step's tick: the
         // loop wakes at least every tick period while one is under way.
         if self.draining.is_some() {
             deadline = deadline.min(wall_now + DRAIN_TICK);
         }
-        // A bound still owed carries a caller-supplied wall-clock deadline.
-        if let Some(due) = self.bounds_due() {
-            deadline = deadline.min(due);
-        }
         for due in [
+            self.bounds_due(),
             self.mapped_shrink_retry_at,
             self.precopy_due(),
             self.prefix_seed_due(),
@@ -2237,7 +2235,7 @@ impl Scheduler {
         }
         if let Some(drain) = self.draining.take() {
             if self.stats_dirty {
-                self.publish_stats_now(Instant::now());
+                self.publish_stats_now(self.clock.now());
             }
             self.expand_take(ExpandInput::SetDraining { draining: false });
             self.paused = true;
@@ -2376,9 +2374,10 @@ impl Scheduler {
             // contends on CUDA VMM locks during the successor's cutover `Import`/`LocalCopy` wave.
             // If `lent` stalls with zero `Completion::Returned` progress past
             // `LENT_GIVE_BACK_GRACE`, break the tight-memory catch-22 automatically.
+            let now = self.clock.now();
             let stalled = if let Some(drain) = self.draining.as_mut() {
-                let since = *drain.lent_progress_at.get_or_insert_with(Instant::now);
-                since.elapsed() >= LENT_GIVE_BACK_GRACE
+                let since = *drain.lent_progress_at.get_or_insert(now);
+                now.saturating_duration_since(since) >= LENT_GIVE_BACK_GRACE
             } else {
                 false
             };
@@ -4810,6 +4809,7 @@ mod drain_tests {
                 stored: 0,
                 root: None,
             }),
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(lent)),
@@ -4949,6 +4949,7 @@ mod drain_tests {
                 stored: 0,
                 root: None,
             }),
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(lent)),
@@ -5211,6 +5212,7 @@ mod drain_tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(req)),
@@ -5455,6 +5457,7 @@ mod drain_tests {
                 stored: 0,
                 root: Some(root),
             }),
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(lent)),
@@ -5535,6 +5538,7 @@ mod drain_tests {
                 stored: 0,
                 root: Some(root),
             }),
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(lent)),
@@ -5738,6 +5742,7 @@ mod drain_tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(fresh)),
@@ -5828,6 +5833,7 @@ mod drain_tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(unrelated)),
@@ -6211,6 +6217,7 @@ mod drain_tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(req)),
@@ -6450,6 +6457,7 @@ mod drain_tests {
                 stored: 0,
                 root: None,
             }),
+            extras: Default::default(),
         };
 
         // (a) Unshared cross-layout `kv_ro` (`RegionSessions(1, 1)`): skips `Request::Take` and
@@ -6710,6 +6718,7 @@ mod drain_tests {
                 stored: 0,
                 root: None,
             }),
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(handed_in)),

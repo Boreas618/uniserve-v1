@@ -317,6 +317,7 @@ impl Harness {
     fn add(&mut self, request: proto::request::Request) -> RequestId {
         let id = request.request_id();
         self.submitted.push(id);
+        self.clock.advance(Duration::from_nanos(1));
         self.apply(Message::AddRequest(request, EVENT_WINDOW, Vec::new()));
         id
     }
@@ -494,23 +495,27 @@ impl Harness {
         reports.collect()
     }
 
-    /// Takes steps, 100 ms apart, until the scheduler sent its next statistics report, which it
-    /// sends once a second has passed since the last, and returns that report.
+    /// Current instant on the scheduler's driven clock.
+    pub(crate) fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    /// Takes steps advancing the scheduler's driven clock until the next statistics report is
+    /// emitted, and returns that report without sleeping on wall time.
     ///
     /// # Panics
     ///
-    /// When no report is sent within five seconds.
+    /// When no report is sent within five simulated seconds.
     pub(crate) fn next_report(&mut self) -> SchedulerStats {
         let sent = self.reports().len();
-        let started = Instant::now();
-        while self.reports().len() == sent {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "no report was sent"
-            );
-            std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..50 {
+            if self.reports().len() > sent {
+                break;
+            }
+            self.clock.advance(Duration::from_millis(100));
             self.step();
         }
+        assert!(self.reports().len() > sent, "no report was sent");
         let reports = self.reports();
         reports[sent].clone()
     }

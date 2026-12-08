@@ -435,10 +435,20 @@ impl ShapeHost {
         (objects, host)
     }
 
-    /// Serves the request `waiting` states to the model's `next` until [`Self::end_next`].
-    pub(crate) fn begin_next(&mut self, waiting: crate::package::Waiting) {
+    /// Serves the request `waiting` states and its opaque `extras` to the model's `next` until
+    /// [`Self::end_next`].
+    pub(crate) fn begin_next(
+        &mut self,
+        waiting: crate::package::Waiting,
+        extras: &std::collections::BTreeMap<String, String>,
+    ) {
+        let extra = if extras.is_empty() {
+            HashMap::new()
+        } else {
+            extras.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
         self.record = Some(Record {
-            extra: HashMap::new(),
+            extra,
             media: waiting.media,
             generated: u64::from(waiting.generated),
             pending: u64::from(waiting.uncomputed),

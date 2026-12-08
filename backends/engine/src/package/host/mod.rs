@@ -1406,8 +1406,20 @@ impl TensorHost {
         self.lend(handles, hidden.clone(), Access::Read)
     }
 
+    /// Begins a call with per-row request records, returning the [`hlse::request::Request`] views
+    /// whose `extra`/`media`/progress queries resolve against `records` until [`Self::end_lending`]
+    /// or [`Self::end_media_call`].
+    pub(crate) fn begin_requests(&mut self, records: Vec<Record>) -> Vec<hlse::request::Request> {
+        let count = records.len();
+        self.requests = records;
+        (0..count)
+            .map(|index| hlse::request::Request::new(hlse::request::RequestId(index as u64), None))
+            .collect()
+    }
+
     /// Begins a call of one media request, whose record is `record`: what the call's request
-    /// view reads (`Request::media`, `Request::computed`). Returns the view the call lends.
+    /// view reads (`Request::media`, `Request::computed`, `Request::extra`). Returns the view the
+    /// call lends.
     pub(crate) fn begin_media_call(&mut self, record: Record) -> [hlse::request::Request; 1] {
         self.launched = 0;
         self.requests = vec![record];

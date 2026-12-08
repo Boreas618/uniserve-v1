@@ -60,6 +60,36 @@ pub(super) fn media_model() -> Arc<weights::Checkpoint> {
     )
 }
 
+/// The architecture of the suite's variable-step token model (`tests/deployment`), whose
+/// `Model::next` reads `Request::extra("step_width")` to pick per-request `(function, positions)`.
+pub(crate) const ADAPTIVE_ARCHITECTURE: &str = "TestkitAdaptiveToken";
+
+fn adaptive_checkpoint() -> std::path::PathBuf {
+    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+
+    DIR.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("adaptive-checkpoint-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("the checkpoint's directory is made");
+        let config = format!("{{\"architectures\": [\"{ADAPTIVE_ARCHITECTURE}\"]}}");
+        std::fs::write(dir.path().join("config.json"), config)
+            .expect("the checkpoint's config is written");
+        dir
+    })
+    .path()
+    .to_path_buf()
+}
+
+/// The config-only checkpoint for [`ADAPTIVE_ARCHITECTURE`].
+pub(super) fn adaptive_model() -> Arc<weights::Checkpoint> {
+    static MODEL: OnceLock<Arc<weights::Checkpoint>> = OnceLock::new();
+
+    Arc::clone(
+        MODEL.get_or_init(|| Arc::new(weights::Checkpoint::config_only(&adaptive_checkpoint()))),
+    )
+}
+
 /// A media request of `steps` denoising steps, which writes no cache and reads none, as the
 /// daemon submits a video request a model's processor lowered.
 pub(crate) fn media_request(id: u64, steps: u32) -> proto::request::MediaRequest {
@@ -266,6 +296,7 @@ pub(crate) fn token(id: u64, prompt_tokens: u32, max_tokens: usize) -> Generatio
         adapter: 0,
         transfer: false,
         lend: None,
+        extras: Default::default(),
     }
 }
 

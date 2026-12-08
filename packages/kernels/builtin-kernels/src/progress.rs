@@ -419,16 +419,32 @@ impl Kernel<Commit> for CommitCuda {
                 "a proposal's tokens and parents are lent together".to_owned(),
             ));
         }
-        let proposal = [Some(rows), Some(width - 1)];
-        if proposes {
+        let max_proposal = width - 1;
+        let proposal_cols = if proposes {
+            let cols = args.proposal.shape().get(1).copied().unwrap_or(usize::MAX);
+            if cols > max_proposal {
+                return Err(refused(
+                    Commit::NAME,
+                    format!(
+                        "a proposal of {cols} tokens a row exceeds the slots' capacity of \
+                         {max_proposal}"
+                    ),
+                ));
+            }
+            let proposal = [Some(rows), Some(cols)];
             operand("the proposal", args.proposal, DType::U32, &proposal)?;
             let parents = args.proposal_parents;
             operand("the proposal's parents", parents, DType::I32, &proposal)?;
-        }
+            cols
+        } else {
+            0
+        };
         // The distributions a row's proposed tokens were drawn from and the slots' table of
-        // them, `[rows, width − 1, vocabulary]` and `[slots + 1, width − 1, vocabulary]`: copied
-        // when both are lent, nothing otherwise.
-        let distributed = args.proposal_distributions.is_bound() && args.distributions.is_some();
+        // them, `[rows, proposal_cols, vocabulary]` and `[slots + 1, width − 1, vocabulary]`:
+        // copied when both are lent and `proposal_cols > 0`, nothing otherwise.
+        let distributed = proposal_cols > 0
+            && args.proposal_distributions.is_bound()
+            && args.distributions.is_some();
         if args.proposal_distributions.is_bound() && !proposes {
             return Err(refused(
                 Commit::NAME,
@@ -436,12 +452,12 @@ impl Kernel<Commit> for CommitCuda {
             ));
         }
         if distributed {
-            let shape = [Some(rows), Some(width - 1), Some(args.vocabulary)];
+            let shape = [Some(rows), Some(proposal_cols), Some(args.vocabulary)];
             let drawn = args.proposal_distributions;
             operand("the proposal's distributions", drawn, DType::F32, &shape)?;
         }
         if let Some(table) = args.distributions.as_deref() {
-            let shape = [Some(slots + 1), Some(width - 1), Some(args.vocabulary)];
+            let shape = [Some(slots + 1), Some(max_proposal), Some(args.vocabulary)];
             operand("the draft distributions", table, DType::F32, &shape)?;
         }
         operand("the positions", args.positions, DType::I32, &[Some(tokens)])?;
@@ -533,8 +549,12 @@ impl Kernel<Commit> for CommitCuda {
                 Arg::Read(args.sampled),
                 Arg::Read(args.tokens),
                 Arg::Read(stand_in(args.commit, !stands_all, args.tokens)),
-                Arg::Read(stand_in(args.proposal, proposes, args.tokens)),
-                Arg::Read(stand_in(args.proposal_parents, proposes, args.positions)),
+                Arg::Read(stand_in(args.proposal, proposal_cols > 0, args.tokens)),
+                Arg::Read(stand_in(
+                    args.proposal_parents,
+                    proposal_cols > 0,
+                    args.positions,
+                )),
                 Arg::Read(args.positions),
                 Arg::Read(args.drawn),
                 Arg::Read(args.parents),
@@ -561,7 +581,7 @@ impl Kernel<Commit> for CommitCuda {
                 Arg::from(args.vocabulary),
                 Arg::from(width as i32),
                 Arg::from(i32::from(stands_all)),
-                Arg::from(i32::from(proposes)),
+                Arg::from(proposal_cols as i32),
                 Arg::from(history as i32),
                 Arg::from(args.ring as i32),
             ],
@@ -573,7 +593,7 @@ impl Kernel<Commit> for CommitCuda {
         let (Some(table), true) = (args.distributions, distributed) else {
             return Ok(());
         };
-        if width < 2 {
+        if proposal_cols == 0 || width < 2 {
             return Ok(());
         }
         let module = compute::module(
@@ -584,7 +604,7 @@ impl Kernel<Commit> for CommitCuda {
             &module,
             Grid::new([
                 rows,
-                width - 1,
+                proposal_cols,
                 args.vocabulary.div_ceil(DISTRIBUTION_BLOCK),
             ]),
             &mut [
@@ -596,6 +616,7 @@ impl Kernel<Commit> for CommitCuda {
                 Arg::from(slots),
                 Arg::from(args.vocabulary),
                 Arg::from(width),
+                Arg::from(proposal_cols),
                 Arg::from(DISTRIBUTION_BLOCK),
             ],
         )
