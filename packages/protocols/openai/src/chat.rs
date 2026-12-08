@@ -21,11 +21,12 @@ use hlse::request::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::{document, failure, refusal};
+use crate::error::{failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, build_generate_request, event,
-    now_nanos, parse_post_json, response_id, stop_reason,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, build_generate_request,
+    json_response, now_nanos, parse_post_json, resolve_response_id, sse_failure, sse_json,
+    stated_response_id, stop_reason,
 };
 use crate::stop::{self, GenerationFields, StopCriteria, merge_generation_defaults};
 
@@ -38,12 +39,18 @@ const FIELDS: &str = "openai.chat";
 /// What a response states of its request, read once when the request is accepted.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Fields {
-    /// The response's identifier, `chatcmpl-` and the request's.
+    /// The response's identifier, `chatcmpl-` and the request's (empty until resolved from the
+    /// host-assigned [`hlse::request::RequestId`] when the client stated none).
+    #[serde(default)]
     id: String,
     /// The model the request named, which the response names back.
     model: String,
     /// When the response was created, in seconds since the UNIX epoch; every chunk repeats it.
     created: u64,
+    /// Exact nanosecond creation timestamp used to format fallback response IDs without global
+    /// mutable sequence state.
+    #[serde(default)]
+    created_ns: u64,
     /// Whether the client asked for server-sent events (`stream: true`).
     #[serde(default)]
     stream: bool,
@@ -65,8 +72,8 @@ struct Fields {
 }
 
 impl Fields {
-    /// The fields of the chat completion request `body`, named `id`, created at `created`.
-    fn of(body: &Value, id: String, created: u64, stream: bool, stop: StopCriteria) -> Self {
+    /// The fields of the chat completion request `body`, named `id`, created at `created_ns`.
+    fn of(body: &Value, id: String, created_ns: u64, stream: bool, stop: StopCriteria) -> Self {
         let flag = |name: &str| body.get(name).and_then(Value::as_bool);
 
         Self {
@@ -76,7 +83,8 @@ impl Fields {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            created,
+            created: created_ns / 1_000_000_000,
+            created_ns,
             stream,
             include_usage: body
                 .pointer("/stream_options/include_usage")
@@ -113,6 +121,10 @@ impl GenerationFields for Fields {
         1
     }
 
+    fn resolve_id(&mut self, request_id: u64) {
+        resolve_response_id("chatcmpl", &mut self.id, self.created_ns, request_id);
+    }
+
     fn completion(&self, outputs: &[Output]) -> http::Response {
         completion(self, outputs)
     }
@@ -127,13 +139,8 @@ fn render_sse(fields: &Fields, outputs: &[Output]) -> Vec<u8> {
     let mut body = Vec::new();
     for chunk in chunks(fields, outputs) {
         match chunk {
-            Event::Chunk(chunk) => {
-                event(&mut body, &serde_json::to_vec(&chunk).unwrap_or_default())
-            }
-            Event::Failed(failed) => {
-                event(&mut body, &document(&failed));
-                body.extend_from_slice(DONE);
-            }
+            Event::Chunk(chunk) => sse_json(&mut body, &chunk),
+            Event::Failed(failed) => sse_failure(&mut body, &failed),
             Event::Done => body.extend_from_slice(DONE),
         }
     }
@@ -173,11 +180,10 @@ impl ChatCompletions {
         let stop = StopCriteria::parse(&body)?;
         merge_generation_defaults(&mut body, generation_defaults, true);
 
-        let id = response_id("chatcmpl", &[http.header("x-request-id")], now_ns);
-        let created = now_ns / 1_000_000_000;
+        let id = stated_response_id("chatcmpl", &[http.header("x-request-id")]);
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         let incremental = stream || stop.is_active();
-        let fields = Fields::of(&body, id, created, stream, stop);
+        let fields = Fields::of(&body, id, now_ns, stream, stop);
 
         let generate = generate::chat(&body).map_err(|refused| failure(&refused))?;
         build_generate_request(generate, FIELDS, &fields, incremental)
@@ -203,6 +209,74 @@ enum Event {
     Done,
 }
 
+/// Maps a delta-producing output (`Text`, `Reasoning`, `ToolCall`, `Arguments`) into a
+/// [`ChoiceDelta`], returning `None` for empty or hidden outputs.
+fn delta_of(output: &Output, include_reasoning: bool) -> Option<ChoiceDelta> {
+    match output {
+        Output::Text(text) if !text.is_empty() => Some(ChoiceDelta {
+            content: Some(text.clone()),
+            ..ChoiceDelta::default()
+        }),
+        Output::Reasoning(text) if include_reasoning && !text.is_empty() => Some(ChoiceDelta {
+            reasoning: Some(text.clone()),
+            ..ChoiceDelta::default()
+        }),
+        Output::ToolCall { index, id, name } => Some(ChoiceDelta {
+            tool_calls: Some(vec![ChoiceDeltaToolCall::opened(*index, id, name)]),
+            ..ChoiceDelta::default()
+        }),
+        Output::Arguments { index, text } => Some(ChoiceDelta {
+            tool_calls: Some(vec![ChoiceDeltaToolCall::arguments(*index, text)]),
+            ..ChoiceDelta::default()
+        }),
+        _ => None,
+    }
+}
+
+/// Builds a token-metadata SSE chunk for `Output::Tokens`, merging any pending step deltas when
+/// `merged` is enabled.
+fn tokens_chunk(
+    fields: &Fields,
+    merged: bool,
+    pending: &mut ChoiceDelta,
+    ids: &[u32],
+    logprobs: Option<&[Vec<Logprob>]>,
+    reasoning: bool,
+) -> Option<ChatCompletionChunk> {
+    // The metadata of hidden reasoning is hidden with it.
+    let shown = fields.include_reasoning || !reasoning;
+    let logprobs = logprobs
+        .filter(|_| shown && fields.logprobs)
+        .map(|positions| content(positions, fields));
+    let token_ids = (shown && fields.return_token_ids && !ids.is_empty()).then(|| ids.to_vec());
+
+    if merged {
+        let delta = std::mem::take(pending);
+        if delta.is_empty() && logprobs.is_none() && token_ids.is_none() {
+            return None;
+        }
+        return Some(ChatCompletionChunk::new(
+            fields,
+            vec![ChunkChoice {
+                delta,
+                logprobs,
+                token_ids,
+                ..ChunkChoice::default()
+            }],
+        ));
+    }
+
+    logprobs.map(|logprobs| {
+        ChatCompletionChunk::new(
+            fields,
+            vec![ChunkChoice {
+                logprobs: Some(logprobs),
+                ..ChunkChoice::default()
+            }],
+        )
+    })
+}
+
 /// The chunks one step's `outputs` make.
 fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
     // With token metadata asked for, a step's deltas wait for its tokens, so one chunk carries
@@ -222,6 +296,14 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
     };
 
     for output in outputs {
+        if let Some(delta) = delta_of(output, fields.include_reasoning) {
+            if merged {
+                pending.extend(delta);
+            } else {
+                emit(&mut events, delta);
+            }
+            continue;
+        }
         match output {
             Output::Prompt { token_ids, .. } => {
                 let mut chunk = ChatCompletionChunk::new(
@@ -239,86 +321,21 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
                 }
                 events.push(Event::Chunk(chunk));
             }
-            Output::Text(text) if !text.is_empty() => {
-                let delta = ChoiceDelta {
-                    content: Some(text.clone()),
-                    ..ChoiceDelta::default()
-                };
-                if merged {
-                    pending.extend(delta)
-                } else {
-                    emit(&mut events, delta)
-                }
-            }
-            Output::Reasoning(text) if fields.include_reasoning && !text.is_empty() => {
-                let delta = ChoiceDelta {
-                    reasoning: Some(text.clone()),
-                    ..ChoiceDelta::default()
-                };
-                if merged {
-                    pending.extend(delta)
-                } else {
-                    emit(&mut events, delta)
-                }
-            }
-            Output::ToolCall { index, id, name } => {
-                let delta = ChoiceDelta {
-                    tool_calls: Some(vec![ChoiceDeltaToolCall::opened(*index, id, name)]),
-                    ..ChoiceDelta::default()
-                };
-                if merged {
-                    pending.extend(delta)
-                } else {
-                    emit(&mut events, delta)
-                }
-            }
-            Output::Arguments { index, text } => {
-                let delta = ChoiceDelta {
-                    tool_calls: Some(vec![ChoiceDeltaToolCall::arguments(*index, text)]),
-                    ..ChoiceDelta::default()
-                };
-                if merged {
-                    pending.extend(delta)
-                } else {
-                    emit(&mut events, delta)
-                }
-            }
             Output::Tokens {
                 ids,
                 logprobs,
                 reasoning,
                 ..
             } => {
-                // The metadata of hidden reasoning is hidden with it.
-                let shown = fields.include_reasoning || !reasoning;
-                let logprobs = logprobs
-                    .as_ref()
-                    .filter(|_| shown && fields.logprobs)
-                    .map(|positions| content(positions, fields));
-                let token_ids = Some(ids.clone())
-                    .filter(|ids| shown && fields.return_token_ids && !ids.is_empty());
-
-                if merged {
-                    let delta = std::mem::take(&mut pending);
-                    if !delta.is_empty() || logprobs.is_some() || token_ids.is_some() {
-                        events.push(Event::Chunk(ChatCompletionChunk::new(
-                            fields,
-                            vec![ChunkChoice {
-                                delta,
-                                logprobs,
-                                token_ids,
-                                ..ChunkChoice::default()
-                            }],
-                        )));
-                    }
-                } else if let Some(logprobs) = logprobs {
-                    events.push(Event::Chunk(ChatCompletionChunk::new(
-                        fields,
-                        vec![ChunkChoice {
-                            logprobs: Some(logprobs),
-                            ..ChunkChoice::default()
-                        }],
-                    )));
+                if let Some(chunk) = tokens_chunk(
+                    fields,
+                    merged,
+                    &mut pending,
+                    ids,
+                    logprobs.as_deref(),
+                    *reasoning,
+                ) {
+                    events.push(Event::Chunk(chunk));
                 }
             }
             Output::Finished {
@@ -356,6 +373,8 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
             Output::Choice(_)
             | Output::Text(_)
             | Output::Reasoning(_)
+            | Output::ToolCall { .. }
+            | Output::Arguments { .. }
             | Output::Job(_)
             | Output::Media { .. }
             | Output::Idle => {}
@@ -364,68 +383,83 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
     events
 }
 
+/// Accumulated fields of a non-streaming chat completion gathered across all `Output`s.
+#[derive(Default)]
+struct GatheredChat<'a> {
+    text: String,
+    reasoning: String,
+    calls: Vec<ChatCompletionMessageToolCall>,
+    prompt_token_ids: Vec<u32>,
+    prompt_logprobs: Option<Vec<Vec<Logprob>>>,
+    token_ids: Vec<u32>,
+    positions: Option<Vec<Vec<Logprob>>>,
+    finished: Option<(&'a str, &'a Option<hlse::handler::Stop>, u32)>,
+    usage: Option<&'a hlse::handler::Usage>,
+}
+
+impl<'a> GatheredChat<'a> {
+    fn collect(outputs: &'a [Output]) -> Result<Self, &'a Failure> {
+        let mut g = Self::default();
+        for output in outputs {
+            match output {
+                Output::Prompt {
+                    token_ids,
+                    logprobs,
+                    ..
+                } => {
+                    g.prompt_token_ids.clone_from(token_ids);
+                    g.prompt_logprobs.clone_from(logprobs);
+                }
+                Output::Text(delta) => g.text.push_str(delta),
+                Output::Reasoning(delta) => g.reasoning.push_str(delta),
+                Output::ToolCall { id, name, .. } => g.calls.push(ChatCompletionMessageToolCall {
+                    id: id.clone(),
+                    kind: "function",
+                    function: Function {
+                        name: name.clone(),
+                        arguments: Some(String::new()),
+                    },
+                }),
+                Output::Arguments { index, text } => {
+                    if let Some(call) = usize::try_from(*index)
+                        .ok()
+                        .and_then(|index| g.calls.get_mut(index))
+                        && let Some(arguments) = call.function.arguments.as_mut()
+                    {
+                        arguments.push_str(text);
+                    }
+                }
+                Output::Tokens { ids, logprobs, .. } => {
+                    g.token_ids.extend_from_slice(ids);
+                    if let Some(logprobs) = logprobs {
+                        g.positions
+                            .get_or_insert_with(Vec::new)
+                            .extend(logprobs.iter().cloned());
+                    }
+                }
+                Output::Finished {
+                    reason,
+                    stop,
+                    tool_calls,
+                    ..
+                } => g.finished = Some((reason, stop, *tool_calls)),
+                Output::Done(total) => g.usage = Some(total),
+                Output::Failed(failed) => return Err(failed),
+                Output::Choice(_) | Output::Job(_) | Output::Media { .. } | Output::Idle => {}
+            }
+        }
+        Ok(g)
+    }
+}
+
 /// The one document of a response that does not stream, from every output of its request.
 fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let mut calls: Vec<ChatCompletionMessageToolCall> = Vec::new();
-    let mut prompt_token_ids = Vec::new();
-    let mut prompt_logprobs = None;
-    let mut token_ids = Vec::new();
-    let mut positions: Option<Vec<Vec<Logprob>>> = None;
-    let mut finished = None;
-    let mut usage = None;
+    let g = match GatheredChat::collect(outputs) {
+        Ok(gathered) => gathered,
+        Err(failed) => return failure(failed),
+    };
 
-    for output in outputs {
-        match output {
-            Output::Prompt {
-                token_ids,
-                logprobs,
-                ..
-            } => {
-                prompt_token_ids.clone_from(token_ids);
-                prompt_logprobs.clone_from(logprobs);
-            }
-            Output::Text(delta) => text.push_str(delta),
-            Output::Reasoning(delta) => reasoning.push_str(delta),
-            Output::ToolCall { id, name, .. } => calls.push(ChatCompletionMessageToolCall {
-                id: id.clone(),
-                kind: "function",
-                function: Function {
-                    name: name.clone(),
-                    arguments: Some(String::new()),
-                },
-            }),
-            Output::Arguments { index, text } => {
-                if let Some(call) = usize::try_from(*index)
-                    .ok()
-                    .and_then(|index| calls.get_mut(index))
-                    && let Some(arguments) = call.function.arguments.as_mut()
-                {
-                    arguments.push_str(text);
-                }
-            }
-            Output::Tokens { ids, logprobs, .. } => {
-                token_ids.extend_from_slice(ids);
-                if let Some(logprobs) = logprobs {
-                    positions
-                        .get_or_insert_with(Vec::new)
-                        .extend(logprobs.iter().cloned());
-                }
-            }
-            Output::Finished {
-                reason,
-                stop,
-                tool_calls,
-                ..
-            } => finished = Some((reason, stop, *tool_calls)),
-            Output::Done(total) => usage = Some(total),
-            Output::Failed(failed) => return failure(failed),
-            Output::Choice(_) | Output::Job(_) | Output::Media { .. } | Output::Idle => {}
-        }
-    }
-
-    let (Some((reason, stop, tool_calls)), Some(usage)) = (finished, usage) else {
+    let (Some((reason, stop, tool_calls)), Some(usage)) = (g.finished, g.usage) else {
         return failure(&refusal(
             500,
             "server_error",
@@ -435,8 +469,8 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
 
     // Token metadata covers every generated token: with reasoning hidden, a message that has
     // reasoning lists none of it rather than expose the reasoning's tokens.
-    let shown = fields.include_reasoning || reasoning.is_empty();
-    let logprobs = match (fields.logprobs && shown, positions) {
+    let shown = fields.include_reasoning || g.reasoning.is_empty();
+    let logprobs = match (fields.logprobs && shown, g.positions) {
         (false, _) => None,
         (true, Some(positions)) => Some(content(&positions, fields)),
         (true, None) => {
@@ -447,7 +481,7 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
             ));
         }
     };
-    let prompt_logprobs = match (fields.prompt_logprobs, prompt_logprobs) {
+    let prompt_logprobs = match (fields.prompt_logprobs, g.prompt_logprobs) {
         (false, _) => None,
         (true, Some(positions)) => Some(prompt_maps(&positions)),
         (true, None) => {
@@ -468,24 +502,22 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
             index: 0,
             message: ChatCompletionMessage {
                 role: "assistant",
-                content: Some(text).filter(|text| !text.is_empty()),
-                tool_calls: Some(calls).filter(|calls| !calls.is_empty()),
-                reasoning: Some(reasoning)
+                content: Some(g.text).filter(|text| !text.is_empty()),
+                tool_calls: Some(g.calls).filter(|calls| !calls.is_empty()),
+                reasoning: Some(g.reasoning)
                     .filter(|text| fields.include_reasoning && !text.is_empty()),
             },
             logprobs,
             finish_reason: Some(finish_reason(reason, tool_calls)),
             stop_reason: stop.as_ref().map(stop_reason),
-            token_ids: (fields.return_token_ids && shown).then_some(token_ids),
+            token_ids: (fields.return_token_ids && shown).then_some(g.token_ids),
         }],
         usage: Some(CompletionUsage::of(usage)),
         prompt_logprobs,
-        prompt_token_ids: fields.return_token_ids.then_some(prompt_token_ids),
+        prompt_token_ids: fields.return_token_ids.then_some(g.prompt_token_ids),
     };
 
-    http::Response::new(200)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&document).unwrap_or_default())
+    json_response(&document)
 }
 
 /// The `finish_reason` of a choice that ended for `reason` (vLLM's name) after `tool_calls`
@@ -826,6 +858,12 @@ mod tests {
                 1_700_000_000_000_000_000,
             )
             .expect("accept with blank x-request-id");
+        let assigned = |req: &Request, id: u64| {
+            Request::new(hlse::request::RequestId(id), None)
+                .with_extra(FIELDS, req.extra(FIELDS).unwrap())
+        };
+        let req1 = assigned(&req1, 1);
+        let req2 = assigned(&req2, 2);
 
         let body1 = http_json_body(
             &ChatCompletions

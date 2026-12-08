@@ -417,7 +417,7 @@ fn malformed_requests_are_refused_before_computing() {
 /// body states, else a generated identifier unique to it.
 #[test]
 fn completion_ids_follow_header_then_body_then_generated() {
-    let id = |headers: Vec<(String, String)>, body: Value| {
+    let id = |headers: Vec<(String, String)>, body: Value, request_id: u64| {
         let request = Completions
             .accept_http_with(
                 &http::Request::new(
@@ -430,20 +430,26 @@ fn completion_ids_follow_header_then_body_then_generated() {
                 7,
             )
             .unwrap();
-        Fields::read(&request).unwrap().id
+        let assigned = Request::new(hlse::request::RequestId(request_id), None)
+            .with_extra(FIELDS, request.extra(FIELDS).unwrap());
+        Fields::read(&assigned).unwrap().id
     };
 
     let header = vec![("x-request-id".to_owned(), "req-1".to_owned())];
     assert_eq!(
-        id(header, json!({"prompt": "hi", "request_id": "body-1"})),
+        id(header, json!({"prompt": "hi", "request_id": "body-1"}), 1),
         "cmpl-req-1"
     );
     assert_eq!(
-        id(Vec::new(), json!({"prompt": "hi", "request_id": "body-1"})),
+        id(
+            Vec::new(),
+            json!({"prompt": "hi", "request_id": "body-1"}),
+            2
+        ),
         "cmpl-body-1"
     );
-    let first = id(Vec::new(), json!({"prompt": "hi"}));
-    let second = id(Vec::new(), json!({"prompt": "hi"}));
+    let first = id(Vec::new(), json!({"prompt": "hi"}), 3);
+    let second = id(Vec::new(), json!({"prompt": "hi"}), 4);
     assert!(first.starts_with("cmpl-") && first.len() > "cmpl-".len());
     assert_ne!(first, second);
 }

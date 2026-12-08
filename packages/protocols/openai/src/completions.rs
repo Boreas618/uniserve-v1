@@ -32,11 +32,12 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
-use crate::error::{document, failure, refusal};
+use crate::error::{failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, build_generate_request, event,
-    now_nanos, parse_post_json, response_id, stop_reason,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, build_generate_request,
+    json_response, now_nanos, parse_post_json, resolve_response_id, sse_failure, sse_json,
+    stated_response_id, stop_reason,
 };
 use crate::stop::{
     self, GenerationFields, StopCriteria, merge_generation_defaults, state_completion_max_tokens,
@@ -58,12 +59,18 @@ fn default_one() -> u32 {
 /// What a response states of its request, read once when the request is accepted.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Fields {
-    /// The response's identifier, `cmpl-` and the request's.
+    /// The response's identifier, `cmpl-` and the request's (empty until resolved from the
+    /// host-assigned [`hlse::request::RequestId`] when the client stated none).
+    #[serde(default)]
     id: String,
     /// The model the request named, which the response names back.
     model: String,
     /// When the response was created, in seconds since the UNIX epoch; every chunk repeats it.
     created: u64,
+    /// Exact nanosecond creation timestamp used to format fallback response IDs without global
+    /// mutable sequence state.
+    #[serde(default)]
+    created_ns: u64,
     /// Whether the client asked for server-sent events (`stream: true`).
     #[serde(default)]
     stream: bool,
@@ -86,8 +93,8 @@ struct Fields {
 }
 
 impl Fields {
-    /// The fields of the completion request `body`, named `id`, created at `created`.
-    fn of(body: &Value, id: String, created: u64, stream: bool, stop: StopCriteria) -> Self {
+    /// The fields of the completion request `body`, named `id`, created at `created_ns`.
+    fn of(body: &Value, id: String, created_ns: u64, stream: bool, stop: StopCriteria) -> Self {
         let flag = |name: &str| body.get(name).and_then(Value::as_bool).unwrap_or(false);
         let prompts: u32 = match body.get("prompt") {
             Some(Value::Array(items)) if !items.is_empty() => {
@@ -111,7 +118,8 @@ impl Fields {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
-            created,
+            created: created_ns / 1_000_000_000,
+            created_ns,
             stream,
             include_usage: body
                 .pointer("/stream_options/include_usage")
@@ -150,6 +158,10 @@ impl GenerationFields for Fields {
         self.total_choices
     }
 
+    fn resolve_id(&mut self, request_id: u64) {
+        resolve_response_id("cmpl", &mut self.id, self.created_ns, request_id);
+    }
+
     fn completion(&self, outputs: &[Output]) -> http::Response {
         completion(self, outputs)
     }
@@ -164,8 +176,7 @@ fn render_sse(fields: &Fields, outputs: &[Output]) -> Vec<u8> {
     let split = Split::of(outputs);
     let mut body = Vec::new();
     if let Some(failed) = split.failed {
-        event(&mut body, &document(failed));
-        body.extend_from_slice(DONE);
+        sse_failure(&mut body, failed);
         return body;
     }
 
@@ -194,7 +205,7 @@ fn render_sse(fields: &Fields, outputs: &[Output]) -> Vec<u8> {
                 token_ids: fields.return_token_ids.then(|| gathered.ids.clone()),
             }],
         };
-        event(&mut body, &serde_json::to_vec(&chunk).unwrap_or_default());
+        sse_json(&mut body, &chunk);
     }
 
     // The end, once every choice finished: the usage chunk
@@ -209,7 +220,7 @@ fn render_sse(fields: &Fields, outputs: &[Output]) -> Vec<u8> {
                 "choices": [],
                 "usage": CompletionUsage::of(usage),
             });
-            event(&mut body, chunk.to_string().as_bytes());
+            sse_json(&mut body, &chunk);
         }
         body.extend_from_slice(DONE);
     }
@@ -255,11 +266,10 @@ impl Completions {
             http.header("x-request-id"),
             body.get("request_id").and_then(Value::as_str),
         ];
-        let id = response_id("cmpl", &stated, now_ns);
-        let created = now_ns / 1_000_000_000;
+        let id = stated_response_id("cmpl", &stated);
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         let incremental = stream || stop.is_active();
-        let fields = Fields::of(&body, id, created, stream, stop);
+        let fields = Fields::of(&body, id, now_ns, stream, stop);
 
         let generate = generate::completion(&body).map_err(|refused| failure(&refused))?;
         build_generate_request(generate, FIELDS, &fields, incremental)
@@ -500,9 +510,7 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
         usage: CompletionUsage::of(usage),
     };
 
-    http::Response::new(200)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&document).unwrap_or_default())
+    json_response(&document)
 }
 
 /// `text_completion`, as vLLM's `CompletionResponse` names its fields.

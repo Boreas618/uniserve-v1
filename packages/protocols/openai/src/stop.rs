@@ -32,14 +32,19 @@ pub(crate) trait GenerationFields: Sized + DeserializeOwned {
     fn stop(&self) -> &StopCriteria;
     /// Expected choice count for stop-criteria completion tracking.
     fn total_choices(&self) -> u32;
+    /// Fills any client-unstated response ID from the host-assigned monotonic request ID.
+    fn resolve_id(&mut self, request_id: u64);
     /// Formats a non-streaming HTTP JSON document from `outputs`.
     fn completion(&self, outputs: &[Output]) -> http::Response;
     /// Formats one step's SSE payload body from `outputs`.
     fn render_sse(&self, outputs: &[Output]) -> Vec<u8>;
 
-    /// Reads these fields from `request`'s persisted [`Self::EXTRA`] entry.
+    /// Reads these fields from `request`'s persisted [`Self::EXTRA`] entry and binds its
+    /// host-assigned request ID when the client did not state one.
     fn read(request: &Request) -> Result<Self, Failure> {
-        accepted(request, Self::EXTRA)
+        let mut fields: Self = accepted(request, Self::EXTRA)?;
+        fields.resolve_id(request.id().0);
+        Ok(fields)
     }
 
     /// Whether the outbound wire format is SSE chunks rather than a single JSON document.
@@ -85,16 +90,7 @@ pub(crate) fn respond<F: GenerationFields>(request: &Request, outputs: &[Output]
         return Response::more(bytes).keeping(request.state().to_vec());
     }
     if fields.stop().is_active() {
-        let is_sse = fields.is_sse(request);
-        return fields.stop().respond(
-            request,
-            outputs,
-            is_sse,
-            fields.total_choices(),
-            F::PRESERVE_CHOICE,
-            |out| fields.completion(out),
-            |out| fields.render_sse(out),
-        );
+        return fields.stop().respond(&fields, request, outputs);
     }
     wire(request, outputs, &format_http(&fields, request, outputs))
 }
@@ -212,20 +208,13 @@ impl StopCriteria {
     /// `/v1/completions` (`total_choices = prompts * n`, `emit_choices = true`) route step-by-step
     /// stop filtering through this single state machine so stop-string cutting, stop-token
     /// counting, usage accumulation, and streaming prefix holdback stay uniform across endpoints.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "endpoint formatters plus choice configuration"
-    )]
-    pub(crate) fn respond(
+    pub(crate) fn respond<F: GenerationFields>(
         &self,
+        fields: &F,
         request: &Request,
         outputs: &[Output],
-        is_sse: bool,
-        total_choices: u32,
-        emit_choices: bool,
-        format_document: impl FnOnce(&[Output]) -> http::Response,
-        format_stream_chunk: impl FnOnce(&[Output]) -> Vec<u8>,
     ) -> Response {
+        let is_sse = fields.is_sse(request);
         if outputs.is_empty() {
             let head = if is_sse {
                 Response::more(stream_head().to_http1_stream_head())
@@ -239,19 +228,21 @@ impl StopCriteria {
             Ok(state) => state,
             Err(err) => return failed(&err, is_sse),
         };
-        let expected_choices = total_choices.max(1) as usize;
+        let expected_choices = fields.total_choices().max(1) as usize;
 
         if !is_sse {
             return self.respond_document(
                 &mut state,
                 outputs,
                 expected_choices,
-                emit_choices,
-                format_document,
+                F::PRESERVE_CHOICE,
+                |out| fields.completion(out),
             );
         }
 
-        self.respond_stream(&mut state, outputs, expected_choices, format_stream_chunk)
+        self.respond_stream(&mut state, outputs, expected_choices, |out| {
+            fields.render_sse(out)
+        })
     }
 
     fn respond_document(

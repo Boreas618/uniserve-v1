@@ -19,6 +19,32 @@ pub struct Snapshot {
     pub events: Vec<EventRow>,
 }
 
+/// Hard limit on recursive expression/subquery evaluation depth, matching [`crate::parser::MAX_EXPR_DEPTH`].
+const MAX_EVAL_DEPTH: usize = crate::parser::MAX_EXPR_DEPTH;
+
+/// Error returned when scanning observation tables or executing a SQL statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryError {
+    /// Host observation storage read or decode failure (maps to HTTP 500 `snapshot_error`).
+    Storage(String),
+    /// Invalid SQL statement or runtime evaluation error (maps to HTTP 400 `sql_error`).
+    Query(String),
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(msg) | Self::Query(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for QueryError {
+    fn from(msg: String) -> Self {
+        Self::Query(msg)
+    }
+}
+
 /// The rows of the observation tables a statement reads, handed to its execution through scans,
 /// as a DataFusion `TableProvider` hands an executor a table's rows: a scan visits each row once,
 /// and the statement keeps of them only what its result needs (the rows it projects, or each
@@ -37,8 +63,8 @@ pub trait TableProvider {
         &self,
         table: &str,
         filter: &[String],
-        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
-    ) -> Result<(), String>;
+        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError>;
 }
 
 impl TableProvider for Snapshot {
@@ -46,8 +72,8 @@ impl TableProvider for Snapshot {
         &self,
         table: &str,
         _filter: &[String],
-        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), String>,
-    ) -> Result<(), String> {
+        visit: &mut dyn FnMut(Map<String, Value>) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
         match table.to_ascii_lowercase().as_str() {
             "stats" => self
                 .stats
@@ -57,9 +83,9 @@ impl TableProvider for Snapshot {
                 .events
                 .iter()
                 .try_for_each(|row| visit(event_columns(row))),
-            other => Err(format!(
+            other => Err(QueryError::Query(format!(
                 "unknown table `{other}` (expected `stats` or `events`)"
-            )),
+            ))),
         }
     }
 }
@@ -317,7 +343,7 @@ pub fn execute(sql: &str, tables: &dyn TableProvider) -> Result<Rows, String> {
 }
 
 /// Executes a pre-parsed read-only SQL [`Statement`] over `tables`.
-pub fn execute_statement(stmt: &Statement, tables: &dyn TableProvider) -> Result<Rows, String> {
+pub fn execute_statement(stmt: &Statement, tables: &dyn TableProvider) -> Result<Rows, QueryError> {
     execute_statement_at(stmt, tables, now_nanos())
 }
 
@@ -325,7 +351,7 @@ pub fn execute_statement(stmt: &Statement, tables: &dyn TableProvider) -> Result
 /// since the Unix epoch).
 pub fn execute_at(sql: &str, tables: &dyn TableProvider, now_ns: i64) -> Result<Rows, String> {
     let stmt = parse(sql)?;
-    execute_statement_at(&stmt, tables, now_ns)
+    execute_statement_at(&stmt, tables, now_ns).map_err(|error| error.to_string())
 }
 
 /// Executes a pre-parsed read-only SQL [`Statement`] with `now()` pinned to `now_ns`.
@@ -333,8 +359,8 @@ pub fn execute_statement_at(
     stmt: &Statement,
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Rows, String> {
-    let listed = |listed: Vec<Value>| {
+) -> Result<Rows, QueryError> {
+    let listed = |listed: Vec<Value>| -> Result<Rows, QueryError> {
         let mut rows = Rows::default();
         for row in &listed {
             rows.push(row)?;
@@ -361,11 +387,11 @@ pub fn execute_statement_at(
                 json!({"column": "fields", "type": "Map<Utf8, Utf8>"}),
                 json!({"column": "revision", "type": "UInt64"}),
             ]),
-            other => Err(format!(
+            other => Err(QueryError::Query(format!(
                 "unknown table `{other}` (expected `stats` or `events`)"
-            )),
+            ))),
         },
-        Statement::Select(select) => exec_select(select, tables, now_ns),
+        Statement::Select(select) => exec_select(select, tables, now_ns, 0),
     }
 }
 
@@ -517,7 +543,7 @@ fn order_keys(
                 .and_then(|index| row.cols.get(index))
                 .cloned()
                 .unwrap_or(Value::Null),
-            None => eval_scalar(expr, &row.order_ctx, tables, now_ns).unwrap_or(Value::Null),
+            None => eval_scalar(expr, &row.order_ctx, tables, now_ns, 0).unwrap_or(Value::Null),
         })
         .collect()
 }
@@ -540,13 +566,13 @@ impl Produced<'_> {
         row: &ProjectedRow,
         tables: &dyn TableProvider,
         now_ns: i64,
-    ) -> Result<(), String> {
+    ) -> Result<(), QueryError> {
         self.first_width.get_or_insert(row.cols.len());
         if !self.order_by.is_empty() {
             self.keys
                 .push(order_keys(self.order_by, row, tables, now_ns));
         }
-        self.rows.push(&row.output)
+        self.rows.push(&row.output).map_err(QueryError::Query)
     }
 }
 
@@ -580,12 +606,25 @@ fn append_wildcard(
     }
 }
 
+fn check_eval_depth(depth: usize) -> Result<usize, QueryError> {
+    if depth >= MAX_EVAL_DEPTH {
+        return Err(QueryError::Query(format!(
+            "SQL evaluation nesting exceeds maximum depth ({MAX_EVAL_DEPTH})"
+        )));
+    }
+    Ok(depth + 1)
+}
+
 fn eval_scalar_subquery(
     sub: &SelectStmt,
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Value, String> {
-    exec_select(sub, tables, now_ns)?.first_value()
+    depth: usize,
+) -> Result<Value, QueryError> {
+    let next = check_eval_depth(depth)?;
+    exec_select(sub, tables, now_ns, next)?
+        .first_value()
+        .map_err(QueryError::Query)
 }
 
 fn value_to_expr(value: Value) -> Expr {
@@ -617,7 +656,9 @@ fn resolve_subqueries(
     expr: &Expr,
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Expr, String> {
+    depth: usize,
+) -> Result<Expr, QueryError> {
+    let next = check_eval_depth(depth)?;
     match expr {
         Expr::Null
         | Expr::Bool(_)
@@ -626,24 +667,24 @@ fn resolve_subqueries(
         | Expr::String(_)
         | Expr::Ident(_) => Ok(expr.clone()),
         Expr::ScalarSubquery(sub) => {
-            let value = eval_scalar_subquery(sub, tables, now_ns)?;
+            let value = eval_scalar_subquery(sub, tables, now_ns, next)?;
             Ok(value_to_expr(value))
         }
         Expr::MapIndex { map, key } => Ok(Expr::MapIndex {
-            map: Box::new(resolve_subqueries(map, tables, now_ns)?),
-            key: Box::new(resolve_subqueries(key, tables, now_ns)?),
+            map: Box::new(resolve_subqueries(map, tables, now_ns, next)?),
+            key: Box::new(resolve_subqueries(key, tables, now_ns, next)?),
         }),
         Expr::Unary { op, expr } => Ok(Expr::Unary {
             op: *op,
-            expr: Box::new(resolve_subqueries(expr, tables, now_ns)?),
+            expr: Box::new(resolve_subqueries(expr, tables, now_ns, next)?),
         }),
         Expr::Binary { left, op, right } => Ok(Expr::Binary {
-            left: Box::new(resolve_subqueries(left, tables, now_ns)?),
+            left: Box::new(resolve_subqueries(left, tables, now_ns, next)?),
             op: *op,
-            right: Box::new(resolve_subqueries(right, tables, now_ns)?),
+            right: Box::new(resolve_subqueries(right, tables, now_ns, next)?),
         }),
         Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
-            expr: Box::new(resolve_subqueries(expr, tables, now_ns)?),
+            expr: Box::new(resolve_subqueries(expr, tables, now_ns, next)?),
             negated: *negated,
         }),
         Expr::InList {
@@ -651,10 +692,10 @@ fn resolve_subqueries(
             list,
             negated,
         } => {
-            let resolved_expr = resolve_subqueries(expr, tables, now_ns)?;
+            let resolved_expr = resolve_subqueries(expr, tables, now_ns, next)?;
             let mut resolved_list = Vec::with_capacity(list.len());
             for item in list {
-                resolved_list.push(resolve_subqueries(item, tables, now_ns)?);
+                resolved_list.push(resolve_subqueries(item, tables, now_ns, next)?);
             }
             Ok(Expr::InList {
                 expr: Box::new(resolved_expr),
@@ -663,7 +704,7 @@ fn resolve_subqueries(
             })
         }
         Expr::Cast { expr, target } => Ok(Expr::Cast {
-            expr: Box::new(resolve_subqueries(expr, tables, now_ns)?),
+            expr: Box::new(resolve_subqueries(expr, tables, now_ns, next)?),
             target: target.clone(),
         }),
         Expr::Call {
@@ -673,7 +714,7 @@ fn resolve_subqueries(
         } => {
             let mut resolved_args = Vec::with_capacity(args.len());
             for arg in args {
-                resolved_args.push(resolve_subqueries(arg, tables, now_ns)?);
+                resolved_args.push(resolve_subqueries(arg, tables, now_ns, next)?);
             }
             Ok(Expr::Call {
                 name: name.clone(),
@@ -688,20 +729,22 @@ fn exec_select(
     select: &SelectStmt,
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Rows, String> {
+    depth: usize,
+) -> Result<Rows, QueryError> {
+    let next = check_eval_depth(depth)?;
     // Evaluate all uncorrelated scalar subqueries once up front (including nested ones, since
     // each inner `exec_select` runs the same pass) before scanning `raw_rows`.
     let filter = select
         .filter
         .as_ref()
-        .map(|expr| resolve_subqueries(expr, tables, now_ns))
+        .map(|expr| resolve_subqueries(expr, tables, now_ns, next))
         .transpose()?;
     let mut projection = Vec::with_capacity(select.projection.len());
     for item in &select.projection {
         match item {
             SelectItem::Wildcard => projection.push(SelectItem::Wildcard),
             SelectItem::Expr { expr, alias } => projection.push(SelectItem::Expr {
-                expr: resolve_subqueries(expr, tables, now_ns)?,
+                expr: resolve_subqueries(expr, tables, now_ns, next)?,
                 alias: alias.clone(),
             }),
         }
@@ -718,15 +761,15 @@ fn exec_select(
                 match column {
                     Some(SelectItem::Expr { expr, .. }) => expr,
                     _ => {
-                        return Err(format!(
+                        return Err(QueryError::Query(format!(
                             "GROUP BY ordinal {ordinal} names no column of the projection"
-                        ));
+                        )));
                     }
                 }
             }
             expr => expr,
         };
-        group_by.push(resolve_subqueries(expr, tables, now_ns)?);
+        group_by.push(resolve_subqueries(expr, tables, now_ns, next)?);
     }
     // Preserve whether each ORDER BY item was syntactically an integer column ordinal before
     // substituting scalar subqueries that might evaluate to an integer constant.
@@ -736,7 +779,7 @@ fn exec_select(
             Expr::Int(n) => Some(n),
             _ => None,
         };
-        let resolved = resolve_subqueries(&item.expr, tables, now_ns)?;
+        let resolved = resolve_subqueries(&item.expr, tables, now_ns, next)?;
         order_by.push((ordinal, resolved, item.desc));
     }
 
@@ -775,12 +818,12 @@ fn exec_select(
         .then_some(select.limit)
         .flatten();
     {
-        let mut accept = |row: Map<String, Value>| -> Result<(), String> {
+        let mut accept = |row: Map<String, Value>| -> Result<(), QueryError> {
             if enough.is_some_and(|limit| produced.rows.len() >= limit) {
                 return Ok(());
             }
             let keep = match &filter {
-                Some(filter) => truthy(&eval_scalar(filter, &row, tables, now_ns)?),
+                Some(filter) => truthy(&eval_scalar(filter, &row, tables, now_ns, next)?),
                 None => true,
             };
             if !keep {
@@ -793,8 +836,8 @@ fn exec_select(
                     select.from.as_deref(),
                     tables,
                     now_ns,
-                    ordinals,
-                    expressions,
+                    (ordinals, expressions),
+                    next,
                 )?;
                 return produced.push(&projected, tables, now_ns);
             }
@@ -805,19 +848,20 @@ fn exec_select(
                 if index > 0 {
                     key.push(0x1f);
                 }
-                let value = eval_borrowed(expr, &row, tables, now_ns)?;
-                serde_json::to_writer(&mut key, &*value).map_err(|error| error.to_string())?;
+                let value = eval_borrowed(expr, &row, tables, now_ns, next)?;
+                serde_json::to_writer(&mut key, &*value)
+                    .map_err(|error| QueryError::Query(error.to_string()))?;
             }
             if let Some(group) = groups.get_mut(key.as_slice()) {
                 for (accumulator, call) in group.accumulators.iter_mut().zip(&aggregates) {
-                    accumulator.update(call, &row, tables, now_ns)?;
+                    accumulator.update(call, &row, tables, now_ns, next)?;
                 }
                 return Ok(());
             }
             // A new group keeps its first row, which its unaggregated columns read.
             let mut group = Group::new(&aggregates, None)?;
             for (accumulator, call) in group.accumulators.iter_mut().zip(&aggregates) {
-                accumulator.update(call, &row, tables, now_ns)?;
+                accumulator.update(call, &row, tables, now_ns, next)?;
             }
             group.first = Some(row);
             groups.insert(key.clone(), group);
@@ -856,7 +900,7 @@ fn exec_select(
                     }
                     SelectItem::Expr { expr, alias } => {
                         let name = alias.clone().unwrap_or_else(|| default_col_name(expr, idx));
-                        let val = eval_group(expr, &group, &aggregates, tables, now_ns)?;
+                        let val = eval_group(expr, &group, &aggregates, tables, now_ns, next)?;
                         cols.push(val.clone());
                         obj.insert(name, val);
                     }
@@ -889,16 +933,18 @@ fn exec_select(
         for (ordinal, _, _) in &order_by {
             if let Some(ordinal) = *ordinal {
                 if ordinal < 1 {
-                    return Err(format!("ORDER BY ordinal {ordinal} must be >= 1"));
+                    return Err(QueryError::Query(format!(
+                        "ORDER BY ordinal {ordinal} must be >= 1"
+                    )));
                 }
                 let col_idx = usize::try_from(ordinal - 1)
                     .map_err(|_| format!("ORDER BY ordinal {ordinal} out of range"))?;
                 if let Some(width) = first_width
                     && col_idx >= width
                 {
-                    return Err(format!(
+                    return Err(QueryError::Query(format!(
                         "ORDER BY ordinal {ordinal} out of range (query projects {width} columns)"
-                    ));
+                    )));
                 }
             }
         }
@@ -1011,9 +1057,9 @@ fn project(
     from: Option<&str>,
     tables: &dyn TableProvider,
     now_ns: i64,
-    ordinals: bool,
-    expressions: bool,
-) -> Result<ProjectedRow, String> {
+    (ordinals, expressions): (bool, bool),
+    depth: usize,
+) -> Result<ProjectedRow, QueryError> {
     let mut obj = Map::new();
     let mut cols = Vec::new();
     for (idx, item) in projection.iter().enumerate() {
@@ -1021,7 +1067,7 @@ fn project(
             SelectItem::Wildcard => append_wildcard(row, from, &mut obj, &mut cols),
             SelectItem::Expr { expr, alias } => {
                 let name = alias.clone().unwrap_or_else(|| default_col_name(expr, idx));
-                let val = eval_scalar(expr, row, tables, now_ns)?;
+                let val = eval_scalar(expr, row, tables, now_ns, depth)?;
                 cols.push(val.clone());
                 obj.insert(name, val);
             }
@@ -1141,13 +1187,14 @@ impl Accumulator {
         row: &Map<String, Value>,
         tables: &dyn TableProvider,
         now_ns: i64,
-    ) -> Result<(), String> {
+        depth: usize,
+    ) -> Result<(), QueryError> {
         let Expr::Call { args, wildcard, .. } = call else {
             return Ok(());
         };
         // The argument as the row holds it: a value is copied only into a minimum or maximum.
         let argument = || match args.first() {
-            Some(arg) => eval_borrowed(arg, row, tables, now_ns),
+            Some(arg) => eval_borrowed(arg, row, tables, now_ns, depth),
             None => Ok(Cow::Owned(Value::Null)),
         };
         match self {
@@ -1207,9 +1254,11 @@ fn eval_group(
     aggregates: &[&Expr],
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Value, String> {
+    depth: usize,
+) -> Result<Value, QueryError> {
+    let next = check_eval_depth(depth)?;
     let first_row = |expr: &Expr| match &group.first {
-        Some(first) => eval_scalar(expr, first, tables, now_ns),
+        Some(first) => eval_scalar(expr, first, tables, now_ns, next),
         None => Ok(Value::Null),
     };
     match expr {
@@ -1220,7 +1269,7 @@ fn eval_group(
                 .map_or(Value::Null, |index| group.accumulators[index].value())),
             "COALESCE" => {
                 for arg in args {
-                    let v = eval_group(arg, group, aggregates, tables, now_ns)?;
+                    let v = eval_group(arg, group, aggregates, tables, now_ns, next)?;
                     if !v.is_null() {
                         return Ok(v);
                     }
@@ -1229,28 +1278,28 @@ fn eval_group(
             }
             "NOW" => {
                 if !args.is_empty() {
-                    return Err("NOW() takes no arguments".to_owned());
+                    return Err(QueryError::Query("NOW() takes no arguments".to_owned()));
                 }
                 Ok(json!(now_ns))
             }
             _ => first_row(expr),
         },
         Expr::Cast { expr, target } => {
-            let v = eval_group(expr, group, aggregates, tables, now_ns)?;
-            apply_cast(v, target)
+            let v = eval_group(expr, group, aggregates, tables, now_ns, next)?;
+            apply_cast(v, target).map_err(QueryError::Query)
         }
         Expr::IsNull { expr, negated } => {
-            let is_null = eval_group(expr, group, aggregates, tables, now_ns)?.is_null();
+            let is_null = eval_group(expr, group, aggregates, tables, now_ns, next)?.is_null();
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::Binary { left, op, right } => {
-            let l = eval_group(left, group, aggregates, tables, now_ns)?;
-            let r = eval_group(right, group, aggregates, tables, now_ns)?;
-            apply_binary(*op, &l, &r)
+            let l = eval_group(left, group, aggregates, tables, now_ns, next)?;
+            let r = eval_group(right, group, aggregates, tables, now_ns, next)?;
+            apply_binary(*op, &l, &r).map_err(QueryError::Query)
         }
         Expr::Unary { op, expr } => {
-            let v = eval_group(expr, group, aggregates, tables, now_ns)?;
-            apply_unary(*op, &v)
+            let v = eval_group(expr, group, aggregates, tables, now_ns, next)?;
+            apply_unary(*op, &v).map_err(QueryError::Query)
         }
         _ => first_row(expr),
     }
@@ -1265,15 +1314,17 @@ fn eval_borrowed<'r>(
     row: &'r Map<String, Value>,
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Cow<'r, Value>, String> {
+    depth: usize,
+) -> Result<Cow<'r, Value>, QueryError> {
+    let next = check_eval_depth(depth)?;
     match expr {
         Expr::Ident(name) => Ok(row.get(name).map_or(Cow::Owned(Value::Null), Cow::Borrowed)),
         Expr::MapIndex { map, key } => {
-            let key = eval_scalar(key, row, tables, now_ns)?;
+            let key = eval_scalar(key, row, tables, now_ns, next)?;
             let Some(key) = key.as_str() else {
                 return Ok(Cow::Owned(Value::Null));
             };
-            Ok(match eval_borrowed(map, row, tables, now_ns)? {
+            Ok(match eval_borrowed(map, row, tables, now_ns, next)? {
                 Cow::Borrowed(Value::Object(map)) => {
                     map.get(key).map_or(Cow::Owned(Value::Null), Cow::Borrowed)
                 }
@@ -1283,7 +1334,7 @@ fn eval_borrowed<'r>(
                 _ => Cow::Owned(Value::Null),
             })
         }
-        other => eval_scalar(other, row, tables, now_ns).map(Cow::Owned),
+        other => eval_scalar(other, row, tables, now_ns, next).map(Cow::Owned),
     }
 }
 
@@ -1292,7 +1343,9 @@ fn eval_scalar(
     row: &Map<String, Value>,
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Value, String> {
+    depth: usize,
+) -> Result<Value, QueryError> {
+    let next = check_eval_depth(depth)?;
     match expr {
         Expr::Null => Ok(Value::Null),
         Expr::Bool(b) => Ok(Value::Bool(*b)),
@@ -1300,19 +1353,19 @@ fn eval_scalar(
         Expr::Float(n) => Ok(json!(n)),
         Expr::String(s) => Ok(Value::String(s.clone())),
         Expr::Ident(_) | Expr::MapIndex { .. } => {
-            eval_borrowed(expr, row, tables, now_ns).map(Cow::into_owned)
+            eval_borrowed(expr, row, tables, now_ns, next).map(Cow::into_owned)
         }
         Expr::Unary { op, expr } => {
-            let v = eval_borrowed(expr, row, tables, now_ns)?;
-            apply_unary(*op, &v)
+            let v = eval_borrowed(expr, row, tables, now_ns, next)?;
+            apply_unary(*op, &v).map_err(QueryError::Query)
         }
         Expr::Binary { left, op, right } => {
-            let l = eval_borrowed(left, row, tables, now_ns)?;
-            let r = eval_borrowed(right, row, tables, now_ns)?;
-            apply_binary(*op, &l, &r)
+            let l = eval_borrowed(left, row, tables, now_ns, next)?;
+            let r = eval_borrowed(right, row, tables, now_ns, next)?;
+            apply_binary(*op, &l, &r).map_err(QueryError::Query)
         }
         Expr::IsNull { expr, negated } => {
-            let is_null = eval_borrowed(expr, row, tables, now_ns)?.is_null();
+            let is_null = eval_borrowed(expr, row, tables, now_ns, next)?.is_null();
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::InList {
@@ -1320,10 +1373,10 @@ fn eval_scalar(
             list,
             negated,
         } => {
-            let target = eval_borrowed(expr, row, tables, now_ns)?;
+            let target = eval_borrowed(expr, row, tables, now_ns, next)?;
             let mut found = false;
             for item in list {
-                let candidate = eval_scalar(item, row, tables, now_ns)?;
+                let candidate = eval_scalar(item, row, tables, now_ns, next)?;
                 if values_equal(&target, &candidate) {
                     found = true;
                     break;
@@ -1332,22 +1385,24 @@ fn eval_scalar(
             Ok(Value::Bool(if *negated { !found } else { found }))
         }
         Expr::Cast { expr, target } => {
-            let v = eval_scalar(expr, row, tables, now_ns)?;
-            apply_cast(v, target)
+            let v = eval_scalar(expr, row, tables, now_ns, next)?;
+            apply_cast(v, target).map_err(QueryError::Query)
         }
         Expr::Call { name, args, .. } => match name.as_str() {
             "NOW" => {
                 if !args.is_empty() {
-                    return Err("NOW() takes no arguments".to_owned());
+                    return Err(QueryError::Query("NOW() takes no arguments".to_owned()));
                 }
                 Ok(json!(now_ns))
             }
             "DATE_TRUNC" => {
                 if args.len() != 2 {
-                    return Err("DATE_TRUNC requires two arguments: (unit, timestamp)".to_owned());
+                    return Err(QueryError::Query(
+                        "DATE_TRUNC requires two arguments: (unit, timestamp)".to_owned(),
+                    ));
                 }
-                let unit_val = eval_scalar(&args[0], row, tables, now_ns)?;
-                let ts_val = eval_scalar(&args[1], row, tables, now_ns)?;
+                let unit_val = eval_scalar(&args[0], row, tables, now_ns, next)?;
+                let ts_val = eval_scalar(&args[1], row, tables, now_ns, next)?;
                 let Some(unit) = unit_val.as_str() else {
                     return Ok(Value::Null);
                 };
@@ -1362,14 +1417,18 @@ fn eval_scalar(
                     "minute" | "minutes" => 60 * 1_000_000_000,
                     "hour" | "hours" => 3_600 * 1_000_000_000,
                     "day" | "days" => 86_400 * 1_000_000_000,
-                    other => return Err(format!("unsupported DATE_TRUNC unit `{other}`")),
+                    other => {
+                        return Err(QueryError::Query(format!(
+                            "unsupported DATE_TRUNC unit `{other}`"
+                        )));
+                    }
                 };
                 Ok(json!(ts.div_euclid(quantum) * quantum))
             }
             "LOWER" => {
                 let v = args
                     .first()
-                    .map(|a| eval_scalar(a, row, tables, now_ns))
+                    .map(|a| eval_scalar(a, row, tables, now_ns, next))
                     .transpose()?
                     .unwrap_or(Value::Null);
                 Ok(v.as_str()
@@ -1378,7 +1437,7 @@ fn eval_scalar(
             "UPPER" => {
                 let v = args
                     .first()
-                    .map(|a| eval_scalar(a, row, tables, now_ns))
+                    .map(|a| eval_scalar(a, row, tables, now_ns, next))
                     .transpose()?
                     .unwrap_or(Value::Null);
                 Ok(v.as_str()
@@ -1386,16 +1445,18 @@ fn eval_scalar(
             }
             "COALESCE" => {
                 for arg in args {
-                    let v = eval_scalar(arg, row, tables, now_ns)?;
+                    let v = eval_scalar(arg, row, tables, now_ns, next)?;
                     if !v.is_null() {
                         return Ok(v);
                     }
                 }
                 Ok(Value::Null)
             }
-            other => Err(format!("unsupported SQL function `{other}`")),
+            other => Err(QueryError::Query(format!(
+                "unsupported SQL function `{other}`"
+            ))),
         },
-        Expr::ScalarSubquery(sub) => eval_scalar_subquery(sub, tables, now_ns),
+        Expr::ScalarSubquery(sub) => eval_scalar_subquery(sub, tables, now_ns, next),
     }
 }
 

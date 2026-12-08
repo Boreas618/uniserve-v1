@@ -91,14 +91,24 @@ impl ExportCursor {
         (p, e)
     }
 
-    /// Advances the cursor past the pushed batch.
-    pub fn advance(&mut self, points: &[StatRow], events: &[EventRow]) {
+    /// Advances the metrics cursor past the pushed points.
+    pub fn advance_metrics(&mut self, points: &[StatRow]) {
         if let Some(max_end) = points.iter().map(|pt| pt.end_ns).max() {
             self.from_ns = self.from_ns.max(max_end);
         }
+    }
+
+    /// Advances the events cursor past the pushed events.
+    pub fn advance_events(&mut self, events: &[EventRow]) {
         if let Some(max_id) = events.iter().map(|ev| ev.id).max() {
             self.after_event_id = self.after_event_id.max(max_id);
         }
+    }
+
+    /// Advances both cursors past the pushed batch.
+    pub fn advance(&mut self, points: &[StatRow], events: &[EventRow]) {
+        self.advance_metrics(points);
+        self.advance_events(events);
     }
 }
 

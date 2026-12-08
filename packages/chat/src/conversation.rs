@@ -488,3 +488,43 @@ fn data_url(url: &str) -> Result<Image, Refusal> {
     }
     Ok(Image { mime, bytes })
 }
+
+/// Python truthiness for JSON values in `chat_template_kwargs`: `false`, `null`, numeric `0`,
+/// empty strings, empty arrays, and empty objects are false; all other values are true.
+pub fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(num) => num
+            .as_i64()
+            .map(|n| n != 0)
+            .or_else(|| num.as_u64().map(|n| n != 0))
+            .or_else(|| num.as_f64().map(|n| n != 0.0))
+            .unwrap_or(false),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+/// Resolves whether a chat request enables thinking mode from `chat_template_kwargs` (checking
+/// `keys` in order with Python [`truthy`] semantics) and optional `reasoning_effort` (any value
+/// other than `"none"` enables thinking). Returns `default` when neither is stated.
+pub fn thinking_enabled(
+    kwargs: Option<&Map<String, Value>>,
+    keys: &[&str],
+    reasoning_effort: Option<&str>,
+    default: bool,
+) -> bool {
+    if let Some(map) = kwargs {
+        for key in keys {
+            if let Some(value) = map.get(*key) {
+                return truthy(value);
+            }
+        }
+    }
+    if let Some(effort) = reasoning_effort {
+        return !effort.eq_ignore_ascii_case("none");
+    }
+    default
+}
