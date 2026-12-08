@@ -191,11 +191,8 @@ pub fn take() {
     let section = std::env::var(SECTION_VARIABLE)
         .ok()
         .map_or(Some(0), |value| value.parse::<u64>().ok());
-    // SAFETY: no other thread exists yet to read the environment (the caller's obligation).
-    unsafe {
-        std::env::remove_var(VARIABLE);
-        std::env::remove_var(SECTION_VARIABLE);
-    }
+    crate::os::remove_env_if_single_threaded(VARIABLE);
+    crate::os::remove_env_if_single_threaded(SECTION_VARIABLE);
     let (Some(descriptor), Some(section @ (0 | 1))) = (descriptor, section) else {
         return;
     };
