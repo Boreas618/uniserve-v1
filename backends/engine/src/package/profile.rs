@@ -170,11 +170,6 @@ fn recorded_step(
     recording
 }
 
-/// Returns `launches` recorded for one profiled step of `what`.
-fn model_launches(_what: &str, launches: Vec<Launch>) -> Vec<Launch> {
-    launches
-}
-
 /// A model loaded for a profile run.
 type Model = Arc<crate::package::PackageModel>;
 
@@ -344,7 +339,7 @@ fn assert_steps_profile(
                         .map(drop)
                 });
                 moved = moved.max(recording.host_bytes);
-                model_launches(what, recording.launches)
+                recording.launches
             },
         );
     }
@@ -850,7 +845,7 @@ fn the_qwen36_package_prefills_image_rows() {
     profiled(
         "a prefill of 2 rows of 256 tokens holding image rows",
         || {
-            let launches = step(&package, &batch, &[], |stated, ids, pages, state| {
+            step(&package, &batch, &[], |stated, ids, pages, state| {
                 let sampling = meta((rows, 4), DType::F32);
                 package
                     .step(
@@ -861,8 +856,7 @@ fn the_qwen36_package_prefills_image_rows() {
                         None,
                     )
                     .map(drop)
-            });
-            model_launches("the package", launches)
+            })
         },
     );
 }
@@ -1058,10 +1052,13 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     assert!(refusal.contains("kv_cache_config.dtype"), "{refusal}");
 }
 
-/// Ergo's DSpark drafter as the hosts hold it (`Amazon-FMR/Ergo-dspark`, revision dd6ea892), a
-/// checkpoint of its own that a deployment composes as the drafter component
-/// (`speculative_config.model`).
-const ERGO_DRAFTER: &str = "/workspace/models/Ergo-dspark";
+/// Ergo's DSpark drafter checkpoint path (`ERGO_DRAFTER_DIR` or the host default).
+fn ergo_drafter_path() -> std::path::PathBuf {
+    std::env::var_os("ERGO_DRAFTER_DIR").map_or_else(
+        || std::path::PathBuf::from("/workspace/models/Ergo-dspark"),
+        std::path::PathBuf::from,
+    )
+}
 
 /// The drafts Ergo's DSpark deployment proposes a step (`num_draft_tokens`), its drafter's block.
 const ERGO_DRAFTS: u32 = 8;
@@ -1078,8 +1075,9 @@ fn ergo_drafting(
         draft_tokens: drafts,
         ..*split
     };
+    let drafter = ergo_drafter_path();
     loaded_accepting(
-        deployment_checkpoint_with("ergo", Some(Path::new(ERGO_DRAFTER))),
+        deployment_checkpoint_with("ergo", Some(&drafter)),
         Some("ergo"),
         &split,
         acceptance,
@@ -1121,7 +1119,7 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
             drafts + 1
         ),
         || {
-            let launches = step(model, &lent, axes, |stated, ids, pages, state| {
+            step(model, &lent, axes, |stated, ids, pages, state| {
                 let sampling = meta((tokens, 8), DType::F32);
                 model
                     .step(
@@ -1132,8 +1130,7 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
                         None,
                     )
                     .map(drop)
-            });
-            model_launches(what, launches)
+            })
         },
     );
 }

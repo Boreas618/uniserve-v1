@@ -99,9 +99,7 @@ pub(super) fn cached_probe(
         acceptance_bits: acceptance.rates.iter().copied().map(f32::to_bits).collect(),
     };
     let cache = shape_cache();
-    if cache.len() >= MAX_CACHED_SHAPES {
-        cache.clear_ready();
-    }
+    cache.evict_ready_to(MAX_CACHED_SHAPES);
     let probed = cache
         .resolve_one(shape_key, || {
             probe_shapes(

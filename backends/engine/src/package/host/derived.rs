@@ -373,7 +373,8 @@ impl DerivedGraph {
             {
                 continue;
             }
-            self.finalize_group(root, &live, loader, opened)?;
+            let mut visiting = BTreeSet::new();
+            self.finalize_group(root, &live, &mut visiting, loader, opened)?;
         }
         Ok(())
     }
@@ -387,17 +388,34 @@ impl DerivedGraph {
         loader: &CheckpointLoader<'_>,
         opened: &mut HashMap<String, Tensor>,
     ) -> Result<Tensor, String> {
+        let mut visiting = BTreeSet::new();
+        self.materialize_writable_inner(buffer, &mut visiting, loader, opened)
+    }
+
+    fn materialize_writable_inner(
+        &mut self,
+        buffer: usize,
+        visiting: &mut BTreeSet<usize>,
+        loader: &CheckpointLoader<'_>,
+        opened: &mut HashMap<String, Tensor>,
+    ) -> Result<Tensor, String> {
         if let Some(existing) = self.buffers[buffer].cell.get() {
             return Ok(existing.clone());
         }
         let root = self.find(buffer);
+        if !visiting.insert(root) {
+            return Err(format!(
+                "cyclic derived weight dependency involving write group {root}"
+            ));
+        }
         // First materialize any external pending dependencies so inputs are ready.
         let deps = self.external_pending_deps(root);
         for dep in deps {
             if self.buffers[dep].cell.get().is_none() {
-                self.materialize_writable(dep, loader, opened)?;
+                self.materialize_writable_inner(dep, visiting, loader, opened)?;
             }
         }
+        visiting.remove(&root);
 
         let members = self.groups[root]
             .as_ref()
@@ -455,6 +473,7 @@ impl DerivedGraph {
         &mut self,
         root: usize,
         live: &[bool],
+        visiting: &mut BTreeSet<usize>,
         loader: &CheckpointLoader<'_>,
         opened: &mut HashMap<String, Tensor>,
     ) -> Result<(), String> {
@@ -464,6 +483,11 @@ impl DerivedGraph {
             .is_none_or(|group| group.finalized)
         {
             return Ok(());
+        }
+        if !visiting.insert(root) {
+            return Err(format!(
+                "cyclic derived weight dependency involving write group {root}"
+            ));
         }
 
         // Finalize any external live dependency groups before calling `loader.derive` so their
@@ -478,9 +502,10 @@ impl DerivedGraph {
                 .as_ref()
                 .is_some_and(|group| group.members.iter().any(|&m| live[m]));
             if dep_has_live {
-                self.finalize_group(dep_root, live, loader, opened)?;
+                self.finalize_group(dep_root, live, visiting, loader, opened)?;
             }
         }
+        visiting.remove(&root);
 
         let members = self.groups[root]
             .as_ref()
@@ -547,7 +572,8 @@ impl DerivedGraph {
     }
 
     /// Executes `root`'s recorded steps on a Storage Server cache miss, allocating ephemeral
-    /// scratch storage only for dead intermediate temporaries and freeing it after synchronizing.
+    /// scratch storage only for dead intermediate temporaries and freeing it after synchronizing
+    /// the active stream.
     fn run_group_on_miss(
         &self,
         root: usize,
@@ -556,20 +582,24 @@ impl DerivedGraph {
         writable_live: &[Tensor],
     ) -> Result<(), String> {
         let mut ephemeral_storage: Vec<Arc<Storage>> = Vec::new();
+        let mut pending_fills: Vec<platform::Event<platform::Recording>> = Vec::new();
         let mut ephemeral_tensors: HashMap<usize, Tensor> = HashMap::new();
         let mut visited_dead: BTreeSet<usize> = BTreeSet::new();
+        let mut visiting_dead: BTreeSet<usize> = BTreeSet::new();
 
         // Populate dead external dependency groups recursively in topological order.
         self.materialize_dead_deps(
             root,
             &mut visited_dead,
+            &mut visiting_dead,
             &mut ephemeral_storage,
+            &mut pending_fills,
             &mut ephemeral_tensors,
         )?;
 
         // Allocate transient scratch for any dead members inside `root` itself.
         for &dead in dead_members {
-            let tensor = self.alloc_ephemeral(dead, &mut ephemeral_storage)?;
+            let tensor = self.alloc_ephemeral(dead, &mut ephemeral_storage, &mut pending_fills)?;
             ephemeral_tensors.insert(dead, tensor);
         }
 
@@ -585,14 +615,22 @@ impl DerivedGraph {
             self.execute_step(step, &ephemeral_tensors)?;
         }
 
-        // Synchronize the active CUDA stream before dropping any ephemeral device storage so no
-        // kernel still reads freed scratch buffers.
-        if !ephemeral_storage.is_empty()
-            && let Ok(Some(device)) = ops::compute::device()
-        {
-            ops::cuda(device.0 as usize)
-                .synchronize()
-                .map_err(|error| format!("synchronizing derived weight scratch: {error}"))?;
+        // Synchronize only the active CUDA stream (not the entire device) before dropping any
+        // ephemeral device storage so no kernel still reads freed scratch buffers.
+        if !ephemeral_storage.is_empty() {
+            if let Some(stream) = ops::context::current_stream() {
+                stream
+                    .synchronize()
+                    .map_err(|error| format!("synchronizing derived weight scratch: {error}"))?;
+            } else if let Ok(Some(device)) = ops::compute::device() {
+                ops::cuda(device.0 as usize)
+                    .synchronize()
+                    .map_err(|error| format!("synchronizing derived weight scratch: {error}"))?;
+            }
+            for fill in pending_fills {
+                fill.wait()
+                    .map_err(|error| format!("completing derived temporary zero: {error}"))?;
+            }
         }
         drop(ephemeral_tensors);
         drop(ephemeral_storage);
@@ -605,7 +643,9 @@ impl DerivedGraph {
         &self,
         group_root: usize,
         visited: &mut BTreeSet<usize>,
+        visiting: &mut BTreeSet<usize>,
         ephemeral_storage: &mut Vec<Arc<Storage>>,
+        pending_fills: &mut Vec<platform::Event<platform::Recording>>,
         ephemeral_tensors: &mut HashMap<usize, Tensor>,
     ) -> Result<(), String> {
         let deps = self.external_pending_deps_const(group_root);
@@ -614,16 +654,33 @@ impl DerivedGraph {
                 continue;
             }
             let dep_root = self.find_const(dep);
-            if dep_root == group_root || !visited.insert(dep_root) {
+            if dep_root == group_root {
                 continue;
             }
-            self.materialize_dead_deps(dep_root, visited, ephemeral_storage, ephemeral_tensors)?;
+            if visiting.contains(&dep_root) {
+                return Err(format!(
+                    "cyclic derived weight dependency involving dead group {dep_root}"
+                ));
+            }
+            if !visited.insert(dep_root) {
+                continue;
+            }
+            visiting.insert(dep_root);
+            self.materialize_dead_deps(
+                dep_root,
+                visited,
+                visiting,
+                ephemeral_storage,
+                pending_fills,
+                ephemeral_tensors,
+            )?;
+            visiting.remove(&dep_root);
 
             let dep_group = self.groups[dep_root]
                 .as_ref()
                 .ok_or_else(|| "missing dead dependency group".to_owned())?;
             for &member in &dep_group.members {
-                let tensor = self.alloc_ephemeral(member, ephemeral_storage)?;
+                let tensor = self.alloc_ephemeral(member, ephemeral_storage, pending_fills)?;
                 ephemeral_tensors.insert(member, tensor);
             }
             for (_, step) in &dep_group.steps {
@@ -640,6 +697,7 @@ impl DerivedGraph {
         &self,
         buf_id: usize,
         storages: &mut Vec<Arc<Storage>>,
+        pending_fills: &mut Vec<platform::Event<platform::Recording>>,
     ) -> Result<Tensor, String> {
         let buf = &self.buffers[buf_id];
         let shape = Shape::from(buf.shape.clone());
@@ -658,18 +716,18 @@ impl DerivedGraph {
                 let storage = Storage::linear(device, bytes.max(1))
                     .map_err(|error| format!("allocating derived temporary: {error}"))?;
                 if bytes > 0 {
-                    let stream = platform::Stream::with_least_priority(device)
-                        .map_err(|error| format!("creating scratch zero stream: {error}"))?;
+                    // Reuse the active execution stream so zeroing is ordered ahead of the
+                    // replay kernels without creating a fresh stream or stalling per buffer.
+                    let stream = ops::context::current_stream().ok_or_else(|| {
+                        "allocating derived temporary requires an active CUDA stream".to_owned()
+                    })?;
                     let zeroed = storage
                         .lease()
                         .slice(0, bytes as u64)
                         .map_err(|error| format!("slicing derived temporary lease: {error}"))?;
-                    platform::fill_u8(&zeroed, 0, &stream)
-                        .map_err(|error| format!("zeroing derived temporary: {error}"))?
-                        .wait()
-                        .map_err(|error| {
-                            format!("synchronizing derived temporary zero: {error}")
-                        })?;
+                    let event = platform::fill_u8(&zeroed, 0, &stream)
+                        .map_err(|error| format!("zeroing derived temporary: {error}"))?;
+                    pending_fills.push(event);
                 }
                 let tensor = ops::retained(
                     &storage.lease(),
@@ -691,11 +749,7 @@ impl DerivedGraph {
     /// Executes one recorded `Step` against `local` (the writable/ephemeral buffers of this
     /// replay) and already-populated `self.buffers[i].cell`s.
     fn execute_step(&self, step: &Step, local: &HashMap<usize, Tensor>) -> Result<(), String> {
-        let active_device = match ops::compute::device() {
-            Ok(Some(id)) => Some(ops::cuda(id.0 as usize)),
-            Ok(None) => Some(ops::meta()),
-            Err(_) => None,
-        };
+        let active_device = super::launch::active_device();
         let resolve_pending = |buf_id: usize, views: &[ViewOp]| -> Result<Tensor, String> {
             let base = local
                 .get(&buf_id)
@@ -782,24 +836,27 @@ impl DerivedGraph {
                 let src = src
                     .to_dtype(*to_dtype)
                     .map_err(|error| format!("copy to dtype: {error}"))?;
-                let dst_op = ops::operand(&dst).map_err(|error| error.to_string())?;
-                let src_op = ops::operand(&src).map_err(|error| error.to_string())?;
-                ops::call::<ops::copy_strided::CopyStrided>(ops::copy_strided::Args {
-                    source: src_op,
-                    destination: dst_op,
-                })
-                .map_err(|error| format!("copy_strided: {error}"))
+                super::launch::run_copy_strided(&src, &dst)
             }
         }
     }
 
     /// Computes the deterministic SHA-256 digest identifying `buf_id`'s exact output bytes.
     fn buffer_digest(&mut self, buf_id: usize) -> Result<[u8; 32], String> {
+        let mut visiting = BTreeSet::new();
+        self.buffer_digest_inner(buf_id, &mut visiting)
+    }
+
+    fn buffer_digest_inner(
+        &mut self,
+        buf_id: usize,
+        visiting: &mut BTreeSet<usize>,
+    ) -> Result<[u8; 32], String> {
         if let Some(origin) = self.buffers[buf_id].origin {
             return Ok(origin);
         }
         let root = self.find(buf_id);
-        let group_digest = self.group_digest(root)?;
+        let group_digest = self.group_digest_inner(root, visiting)?;
         let member_index = self.groups[root]
             .as_ref()
             .and_then(|group| group.members.iter().position(|&m| m == buf_id))
@@ -813,10 +870,19 @@ impl DerivedGraph {
     }
 
     /// Computes and caches the canonical SHA-256 digest of write-group `root`'s complete recipe.
-    fn group_digest(&mut self, root: usize) -> Result<[u8; 32], String> {
+    fn group_digest_inner(
+        &mut self,
+        root: usize,
+        visiting: &mut BTreeSet<usize>,
+    ) -> Result<[u8; 32], String> {
         let root = self.find(root);
         if let Some(digest) = self.groups[root].as_ref().and_then(|group| group.digest) {
             return Ok(digest);
+        }
+        if !visiting.insert(root) {
+            return Err(format!(
+                "cyclic derived weight dependency involving write group {root}"
+            ));
         }
 
         // Precompute digests for all external pending inputs first so we can hash `root` without
@@ -824,8 +890,9 @@ impl DerivedGraph {
         let deps = self.external_pending_deps(root);
         let mut dep_digests: HashMap<usize, [u8; 32]> = HashMap::with_capacity(deps.len());
         for dep in deps {
-            dep_digests.insert(dep, self.buffer_digest(dep)?);
+            dep_digests.insert(dep, self.buffer_digest_inner(dep, visiting)?);
         }
+        visiting.remove(&root);
 
         let group = self.groups[root]
             .as_ref()

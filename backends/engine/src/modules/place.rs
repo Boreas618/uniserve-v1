@@ -157,8 +157,9 @@ impl Placement {
     }
 
     /// The bytes of the manifest `manifest` (an absolute path on the leader) as staged under
-    /// `stage_root`: each path that names a package by an absolute path, or by a relative one
-    /// into another root, names it at its staged directory; `None` when no path changes.
+    /// `stage_root`: each dependency or `[package].workspace` path that names a package by an
+    /// absolute path, or by a relative one into another root, names it at its staged directory;
+    /// `None` when no path changes.
     pub(super) fn manifest(
         &self,
         manifest: &Path,
@@ -166,33 +167,65 @@ impl Placement {
         stage_root: &Path,
     ) -> Option<Vec<u8>> {
         let text = std::str::from_utf8(bytes).ok()?;
-        let table = text.parse::<toml::Table>().ok()?;
+        let mut table = text.parse::<toml::Table>().ok()?;
         let directory = manifest.parent()?;
         let (_, own_root) = self.rooted(manifest)?;
 
-        let mut paths = Vec::new();
-        collect_paths(&table, &mut paths);
-        let mut replaced = text.to_owned();
-        let mut changed = false;
-        for stated in paths {
-            let named = Path::new(&stated);
+        let rewrite = |value: &mut toml::Value| -> bool {
+            let Some(stated) = value.as_str() else {
+                return false;
+            };
+            let named = Path::new(stated);
             let target = normalize(&directory.join(named));
             let Some((staged, root)) = self.rooted(&target) else {
-                continue;
+                return false;
             };
             if !named.is_absolute() && root == own_root {
-                continue;
+                return false;
             }
-            let new = toml::Value::String(stage_root.join(staged).to_string_lossy().into_owned())
-                .to_string();
-            for quoted in [format!("\"{stated}\""), format!("'{stated}'")] {
-                if replaced.contains(&quoted) {
-                    replaced = replaced.replace(&quoted, &new);
-                    changed = true;
+            let updated = stage_root.join(staged).to_string_lossy().into_owned();
+            if updated == stated {
+                return false;
+            }
+            *value = toml::Value::String(updated);
+            true
+        };
+
+        let mut changed = false;
+        if let Some(pkg) = table.get_mut("package").and_then(toml::Value::as_table_mut)
+            && let Some(workspace) = pkg.get_mut("workspace")
+        {
+            changed |= rewrite(workspace);
+        }
+        changed |= rewrite_dependency_tables(&mut table, &rewrite);
+        if let Some(workspace) = table
+            .get_mut("workspace")
+            .and_then(toml::Value::as_table_mut)
+            && let Some(deps) = workspace
+                .get_mut("dependencies")
+                .and_then(toml::Value::as_table_mut)
+        {
+            changed |= rewrite_dep_entries(deps, &rewrite);
+        }
+        if let Some(targets) = table.get_mut("target").and_then(toml::Value::as_table_mut) {
+            for (_, target) in targets.iter_mut() {
+                if let Some(target) = target.as_table_mut() {
+                    changed |= rewrite_dependency_tables(target, &rewrite);
                 }
             }
         }
-        changed.then(|| replaced.into_bytes())
+        if let Some(patches) = table.get_mut("patch").and_then(toml::Value::as_table_mut) {
+            for (_, patch) in patches.iter_mut() {
+                if let Some(patch) = patch.as_table_mut() {
+                    changed |= rewrite_dep_entries(patch, &rewrite);
+                }
+            }
+        }
+
+        if !changed {
+            return None;
+        }
+        toml::to_string(&table).ok().map(String::into_bytes)
     }
 }
 
@@ -225,35 +258,40 @@ fn declares_workspace(bytes: &[u8]) -> bool {
         .is_some_and(|table| table.contains_key("workspace"))
 }
 
-/// Every string a manifest states a directory of a package by: each `path` key's value
-/// anywhere in it (a dependency's, a patch's, a target's), and the `workspace` key of its
-/// `package` table.
-fn collect_paths(table: &toml::Table, paths: &mut Vec<String>) {
-    for (key, value) in table {
-        match value {
-            toml::Value::String(path) if key == "path" => paths.push(path.clone()),
-            toml::Value::Table(inner) => {
-                if key == "package"
-                    && let Some(toml::Value::String(path)) = inner.get("workspace")
-                {
-                    paths.push(path.clone());
-                }
-                collect_paths(inner, paths);
-            }
-            toml::Value::Array(items) => {
-                for item in items {
-                    if let toml::Value::Table(inner) = item {
-                        collect_paths(inner, paths);
-                    }
-                }
-            }
-            _ => {}
+/// Rewrites `path` keys in `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]`
+/// tables of `table`.
+fn rewrite_dependency_tables(
+    table: &mut toml::Table,
+    rewrite: &impl Fn(&mut toml::Value) -> bool,
+) -> bool {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let mut changed = false;
+    for kind in KINDS {
+        if let Some(deps) = table.get_mut(kind).and_then(toml::Value::as_table_mut) {
+            changed |= rewrite_dep_entries(deps, rewrite);
         }
     }
+    changed
+}
+
+/// Rewrites each dependency entry's `path` key inside a dependency or patch table.
+fn rewrite_dep_entries(
+    deps: &mut toml::Table,
+    rewrite: &impl Fn(&mut toml::Value) -> bool,
+) -> bool {
+    let mut changed = false;
+    for (_, dep) in deps.iter_mut() {
+        if let Some(dep) = dep.as_table_mut()
+            && let Some(path) = dep.get_mut("path")
+        {
+            changed |= rewrite(path);
+        }
+    }
+    changed
 }
 
 /// `path` with its `.` and `..` components resolved lexically.
-fn normalize(path: &Path) -> PathBuf {
+pub(super) fn normalize(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {

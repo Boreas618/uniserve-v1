@@ -999,3 +999,88 @@ fn with_reference_clears_every_lent_pointer_including_sampling() {
         "end_reference must clear sampling pointer"
     );
 }
+
+#[test]
+fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_state() {
+    let blocks = std::collections::BTreeMap::from([(
+        "transformer".to_owned(),
+        hlse::mesh::DeviceMesh::WHOLE,
+    )]);
+    let mut host = TensorHost::new(Files::at(std::path::PathBuf::new())).placed_in(blocks.clone());
+    host.comparing = true;
+
+    let cloned = host.cloned_from(
+        Files::at(std::path::PathBuf::new()),
+        Vec::new(),
+        hlse::mesh::DeviceMesh::WHOLE,
+        ops::family::ExpertOrder::new(),
+    );
+    assert_eq!(cloned.blocks, Some(blocks.clone()));
+
+    let mut handles = Handles::new();
+    let dummy = ops::meta_tensor(tensor::Shape::from(vec![1]), DType::F32).unwrap();
+    let h = host.lend(&mut handles, dummy.clone(), registry::Access::Write);
+    host.lent.push((h, dummy));
+    host.end_lending(&mut handles);
+    assert!(!host.comparing);
+    assert!(host.lent.is_empty());
+    assert!(host.saved.is_empty());
+    assert!(host.entered.is_empty());
+
+    let reopened = host.reopened_from(
+        Files::at(std::path::PathBuf::new()),
+        Vec::new(),
+        hlse::mesh::DeviceMesh::WHOLE,
+        ops::family::ExpertOrder::new(),
+    );
+    assert_eq!(reopened.blocks, Some(blocks));
+}
+
+#[test]
+fn shape_host_abi_supports_normal_and_start_along_and_files_reject_overflow() {
+    let checkpoint =
+        std::sync::Arc::new(weights::Checkpoint::config_only(std::path::Path::new(".")));
+    let (mut objects, _) = super::ShapeHost::new(checkpoint).into_objects();
+    let instance = objects.instantiate().unwrap();
+    objects.enter(instance);
+    let device_handle = objects.startup("Device").expect("Device service handle");
+
+    // Device::normal (method 12) returns one meta F32 tensor per requested shape.
+    let handles: Vec<u32> = call(
+        &mut objects,
+        (device_handle, "Device"),
+        12,
+        &(vec![vec![2u64, 8u64], vec![16u64]], 42u64),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(handles.len(), 2);
+
+    // Module::start_along (method 3) returns 0 handle cleanly on the meta backend.
+    let module_handle: u32 = call(
+        &mut objects,
+        (device_handle, "Device"),
+        3,
+        &(b"".as_slice()),
+    )
+    .unwrap()
+    .unwrap();
+    let started: u32 = call(
+        &mut objects,
+        (module_handle, "Module"),
+        3,
+        &(0u32, [1u64, 1, 1], Vec::<registry::Argument>::new()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(started, 0);
+
+    // Overflowing host_tensor shapes and selection ranges return errors without panicking.
+    assert!(super::files::host_tensor(&[usize::MAX, 2], DType::F32, &[]).is_err());
+    assert!(
+        super::files::concatenated(&[("w".to_owned(), vec![(0, vec![(u64::MAX, 2)])])], |_| {
+            Some(vec![16])
+        },)
+        .is_err()
+    );
+}

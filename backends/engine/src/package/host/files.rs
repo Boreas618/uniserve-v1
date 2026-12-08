@@ -425,23 +425,30 @@ pub(super) fn selected(
                 "axis {axis} of a tensor of {rank} axes, or named twice"
             ));
         }
-        if let Some((start, len)) = listed
-            .iter()
-            .find(|(start, len)| start + len > dims[axis] as u64)
-        {
+        if let Some((start, len)) = listed.iter().find(|(start, len)| {
+            start
+                .checked_add(*len)
+                .is_none_or(|end| end > dims[axis] as u64)
+        }) {
             return Err(format!(
-                "entries {start}..{} of {}",
-                start + len,
+                "entries {start}..+{len} out of bounds for extent {}",
                 dims[axis]
             ));
         }
         runs[axis] = listed.clone();
     }
 
-    let extents: Vec<usize> = runs
-        .iter()
-        .map(|axis| axis.iter().map(|(_, len)| *len as usize).sum())
-        .collect();
+    let mut extents = Vec::with_capacity(rank);
+    for axis in &runs {
+        let mut sum = 0_usize;
+        for &(_, len) in axis {
+            let len = usize::try_from(len).map_err(|_| "selection extent overflows usize")?;
+            sum = sum
+                .checked_add(len)
+                .ok_or_else(|| "selection extent overflows usize".to_owned())?;
+        }
+        extents.push(sum);
+    }
     let &[(column, columns)] = runs.last().map_or(&[][..], Vec::as_slice) else {
         return Err("the last axis is read whole or in one run".to_owned());
     };
@@ -449,7 +456,9 @@ pub(super) fn selected(
     // Each axis's stride in elements of the stored tensor, row-major.
     let mut strides = vec![1u64; rank];
     for axis in (0..rank.saturating_sub(1)).rev() {
-        strides[axis] = strides[axis + 1] * dims[axis + 1] as u64;
+        strides[axis] = strides[axis + 1]
+            .checked_mul(dims[axis + 1] as u64)
+            .ok_or_else(|| format!("tensor shape {dims:?} overflows element stride"))?;
     }
     let row_stride = dims[rank - 1] as u64;
 
@@ -459,31 +468,44 @@ pub(super) fn selected(
     let mut offsets = vec![0u64];
     for axis in 0..outer {
         let stride = strides[axis];
-        offsets = offsets
-            .iter()
-            .flat_map(|offset| {
-                runs[axis].iter().flat_map(move |(start, len)| {
-                    (*start..start + len).map(move |entry| offset + entry * stride)
-                })
-            })
-            .collect();
+        let mut next = Vec::new();
+        for &offset in &offsets {
+            for &(start, len) in &runs[axis] {
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| format!("selection range {start}..+{len} overflows"))?;
+                for entry in start..end {
+                    let delta = entry
+                        .checked_mul(stride)
+                        .and_then(|d| offset.checked_add(d))
+                        .ok_or_else(|| "selection element offset overflows".to_owned())?;
+                    next.push(delta);
+                }
+            }
+        }
+        offsets = next;
     }
     let rows: Vec<(u64, u64)> = match rank {
         1 => vec![(0, 1)],
         _ => runs[rank - 2].clone(),
     };
 
-    let blocks = offsets
-        .iter()
-        .flat_map(|offset| {
-            rows.iter().map(move |(start, len)| PartBlock {
-                start: offset + start * row_stride + column,
-                rows: *len,
+    let mut blocks = Vec::with_capacity(offsets.len().saturating_mul(rows.len()));
+    for &offset in &offsets {
+        for &(start, len) in &rows {
+            let start = start
+                .checked_mul(row_stride)
+                .and_then(|s| offset.checked_add(s))
+                .and_then(|s| s.checked_add(column))
+                .ok_or_else(|| "selection block start overflows".to_owned())?;
+            blocks.push(PartBlock {
+                start,
+                rows: len,
                 columns,
                 row_stride,
-            })
-        })
-        .collect();
+            });
+        }
+    }
     Ok((extents, blocks))
 }
 
@@ -513,7 +535,9 @@ pub(super) fn concatenated(
         extents = match extents {
             None => Some(shape),
             Some(mut sum) if sum.get(1..) == shape.get(1..) && !shape.is_empty() => {
-                sum[0] += shape[0];
+                sum[0] = sum[0]
+                    .checked_add(shape[0])
+                    .ok_or_else(|| format!("concatenated `{name}` extent overflows"))?;
                 Some(sum)
             }
             Some(sum) => {
@@ -531,11 +555,16 @@ pub(super) fn concatenated(
 
 /// Constructs a CPU-resident [`Tensor`] of `shape` and `dtype` from raw little-endian `bytes`.
 pub(super) fn host_tensor(shape: &[usize], dtype: DType, bytes: &[u8]) -> Result<Tensor, String> {
-    let count: usize = shape.iter().product();
+    let count = shape
+        .iter()
+        .try_fold(1_usize, |acc, &dim| acc.checked_mul(dim))
+        .ok_or_else(|| format!("host_tensor shape {shape:?} overflows element count"))?;
+    let width = dtype
+        .size_in_bytes()
+        .ok_or_else(|| format!("{dtype:?} has no whole-byte host representation"))?;
     let expected = count
-        * dtype
-            .size_in_bytes()
-            .ok_or_else(|| format!("{dtype:?} has no whole-byte host representation"))?;
+        .checked_mul(width)
+        .ok_or_else(|| format!("host_tensor {shape:?} {dtype:?} overflows byte length"))?;
     if bytes.len() != expected {
         return Err(format!(
             "{} bytes for {shape:?} {dtype:?} (expected {expected})",
@@ -543,68 +572,28 @@ pub(super) fn host_tensor(shape: &[usize], dtype: DType, bytes: &[u8]) -> Result
         ));
     }
     let shape = Shape::from(shape.to_vec());
+    macro_rules! from_le {
+        ($ty:ty, $n:literal) => {{
+            let values: Vec<$ty> = bytes
+                .as_chunks::<$n>()
+                .0
+                .iter()
+                .copied()
+                .map(<$ty>::from_le_bytes)
+                .collect();
+            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
+        }};
+    }
     match dtype {
-        DType::F32 => {
-            let values: Vec<f32> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(f32::from_le_bytes)
-                .collect();
-            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
-        }
-        DType::U32 => {
-            let values: Vec<u32> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes)
-                .collect();
-            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
-        }
-        DType::I32 => {
-            let values: Vec<i32> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(i32::from_le_bytes)
-                .collect();
-            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
-        }
-        DType::I64 => {
-            let values: Vec<i64> = bytes
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .copied()
-                .map(i64::from_le_bytes)
-                .collect();
-            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
-        }
+        DType::F32 => from_le!(f32, 4),
+        DType::F64 => from_le!(f64, 8),
+        DType::U32 => from_le!(u32, 4),
+        DType::I16 => from_le!(i16, 2),
+        DType::I32 => from_le!(i32, 4),
+        DType::I64 => from_le!(i64, 8),
         DType::U8 => Tensor::from_vec(bytes.to_vec(), shape, &tensor::Device::Cpu),
-        DType::BF16 => {
-            let values: Vec<half::bf16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(half::bf16::from_le_bytes)
-                .collect();
-            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
-        }
-        DType::F16 => {
-            let values: Vec<half::f16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(half::f16::from_le_bytes)
-                .collect();
-            Tensor::from_vec(values, shape, &tensor::Device::Cpu)
-        }
+        DType::BF16 => from_le!(half::bf16, 2),
+        DType::F16 => from_le!(half::f16, 2),
         other => {
             return Err(format!(
                 "host_tensor does not support element type {other:?}"
@@ -621,44 +610,26 @@ pub(super) fn read_bytes_of(tensor: &Tensor) -> Result<Vec<u8>, String> {
         .and_then(|t| t.flatten_all())
         .and_then(|t| t.contiguous())
         .map_err(|error| format!("read_bytes: {error}"))?;
+    macro_rules! to_le {
+        ($ty:ty) => {{
+            Ok(cpu
+                .to_vec1::<$ty>()
+                .map_err(|e| format!("read_bytes: {e}"))?
+                .into_iter()
+                .flat_map(<$ty>::to_le_bytes)
+                .collect())
+        }};
+    }
     match cpu.dtype() {
-        DType::F32 => Ok(cpu
-            .to_vec1::<f32>()
-            .map_err(|e| format!("read_bytes: {e}"))?
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect()),
-        DType::U32 => Ok(cpu
-            .to_vec1::<u32>()
-            .map_err(|e| format!("read_bytes: {e}"))?
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect()),
-        DType::I32 => Ok(cpu
-            .to_vec1::<i32>()
-            .map_err(|e| format!("read_bytes: {e}"))?
-            .into_iter()
-            .flat_map(i32::to_le_bytes)
-            .collect()),
-        DType::I64 => Ok(cpu
-            .to_vec1::<i64>()
-            .map_err(|e| format!("read_bytes: {e}"))?
-            .into_iter()
-            .flat_map(i64::to_le_bytes)
-            .collect()),
+        DType::F32 => to_le!(f32),
+        DType::F64 => to_le!(f64),
+        DType::U32 => to_le!(u32),
+        DType::I16 => to_le!(i16),
+        DType::I32 => to_le!(i32),
+        DType::I64 => to_le!(i64),
         DType::U8 => cpu.to_vec1::<u8>().map_err(|e| format!("read_bytes: {e}")),
-        DType::BF16 => Ok(cpu
-            .to_vec1::<half::bf16>()
-            .map_err(|e| format!("read_bytes: {e}"))?
-            .into_iter()
-            .flat_map(half::bf16::to_le_bytes)
-            .collect()),
-        DType::F16 => Ok(cpu
-            .to_vec1::<half::f16>()
-            .map_err(|e| format!("read_bytes: {e}"))?
-            .into_iter()
-            .flat_map(half::f16::to_le_bytes)
-            .collect()),
+        DType::BF16 => to_le!(half::bf16),
+        DType::F16 => to_le!(half::f16),
         other => Err(format!("read_bytes does not support dtype {other:?}")),
     }
 }

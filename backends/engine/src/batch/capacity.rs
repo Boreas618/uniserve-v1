@@ -6,7 +6,7 @@
 //! carries what its ranks state (`MainProcessResponse::Placed`).
 
 use std::collections::BTreeMap;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::sync::OnceLock;
 
 use proto::config::KvCacheConfig;
@@ -193,12 +193,10 @@ impl Capacity {
         if self.is_encoder(function) {
             return true;
         }
-        let symbol = self.buckets.symbol(function);
-        if symbol.is_some_and(|symbol| symbol.host) {
-            return true;
-        }
-
-        let largest = symbol.map_or(0, |symbol| symbol.rows);
+        let largest = self
+            .buckets
+            .symbol(function)
+            .map_or(0, |symbol| symbol.rows);
         let rows = u32::try_from(batch.requests.len()).unwrap_or(u32::MAX);
         rows < largest.min(self.slots).max(1)
     }
@@ -278,6 +276,12 @@ impl CapturedShapes {
         })
     }
 
+    /// Appends one captured shape, invalidating the derived symbol table.
+    pub fn push(&mut self, shape: Shape) {
+        self.symbols.take();
+        self.shapes.push(shape);
+    }
+
     /// The shapes, without the table derived from them.
     pub fn into_inner(self) -> Vec<Shape> {
         self.shapes
@@ -289,14 +293,6 @@ impl Deref for CapturedShapes {
 
     fn deref(&self) -> &Vec<Shape> {
         &self.shapes
-    }
-}
-
-/// A write to the shapes drops the table derived from them; the next read derives it again.
-impl DerefMut for CapturedShapes {
-    fn deref_mut(&mut self) -> &mut Vec<Shape> {
-        self.symbols.take();
-        &mut self.shapes
     }
 }
 

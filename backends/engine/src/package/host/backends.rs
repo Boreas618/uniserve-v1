@@ -359,28 +359,9 @@ impl HostObject for TensorBackend {
                 handles.release(handle);
                 ok_reply(&())
             }
-            5 => {
-                let (from,): (u32,) = hlse::abi::decode(input)?;
-                reply(host.copy(handles, handle, from))
-            }
             6 => {
                 let (axis,): (u32,) = hlse::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| host.all_reduce(handles, axis, handle)))
-            }
-            7 => {
-                let (axis, send): (u32, u32) = hlse::abi::decode(input)?;
-                reply(axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle)))
-            }
-            8 => {
-                let (axis, send): (u32, u32) = hlse::abi::decode(input)?;
-                reply(axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle)))
-            }
-            9 => {
-                let (axis, send): (u32, u32) = hlse::abi::decode(input)?;
-                reply(
-                    axis_of(axis)
-                        .and_then(|axis| host.start_all_to_all(handles, axis, send, handle)),
-                )
             }
             10 => {
                 let (axis, own, first, count): (u32, u64, u64, u64) = hlse::abi::decode(input)?;
@@ -419,18 +400,9 @@ impl HostObject for TensorBackend {
                 let (layer, name): (u64, &str) = decode_borrowed(input)?;
                 reply(host.context_pages(handles, handle, layer, name))
             }
-            21 => {
-                let (axis, ids, weights): (u32, u32, u32) = hlse::abi::decode(input)?;
-                reply(
-                    axis_of(axis)
-                        .and_then(|axis| host.dispatch(handles, axis, (handle, ids, weights))),
-                )
-            }
-            22 => {
-                let (axis, sums): (u32, u32) = hlse::abi::decode(input)?;
-                reply(axis_of(axis).and_then(|axis| host.combine(handles, axis, (sums, handle))))
-            }
             23 => reply(host.content_fields(handles, handle)),
+            // Methods 5, 7..=9, 21, 22 are always intercepted by `dispatch()` for multi-handle
+            // borrow checking.
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
@@ -593,37 +565,14 @@ impl HostObject for ModuleBackend {
 
     fn call(
         &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        handle: Handle,
+        _handles: &mut Handles<ObjectEntry>,
+        _handle: Handle,
         method: u32,
-        input: &[u8],
+        _input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
-        let mut host = lock(&self.0);
-        match method {
-            0 => {
-                let (grid, arguments): ([u64; 3], Vec<Argument>) = hlse::abi::decode(input)?;
-                reply(host.launch_module(handles, handle, grid, &arguments))
-            }
-            1 => {
-                let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
-                    hlse::abi::decode(input)?;
-                reply(host.launch_along(handles, (handle, axis), grid, &arguments))
-            }
-            2 => {
-                let (grid, arguments): ([u64; 3], Vec<Argument>) = hlse::abi::decode(input)?;
-                reply(host.start_module(handles, handle, grid, &arguments))
-            }
-            3 => {
-                let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
-                    hlse::abi::decode(input)?;
-                reply(host.start_along(handles, (handle, axis), grid, &arguments))
-            }
-            4 => {
-                let (arguments,): (Vec<Argument>,) = hlse::abi::decode(input)?;
-                reply(host.plan_module(handles, handle, &arguments))
-            }
-            other => Err(hlse::interface::unknown(self.interface(), other)),
-        }
+        // Every known `Module` method (`0..=4`) is handled by `dispatch()` after argument
+        // handle validation.
+        Err(hlse::interface::unknown(self.interface(), method))
     }
 }
 

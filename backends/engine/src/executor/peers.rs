@@ -16,8 +16,8 @@
 //! ([`MainProcessResponse::Placed`]).
 //!
 //! **The jobs.** From then on each connection carries the jobs of the groups whose ranks the
-//! peer holds, as [`Route`] hands them to every rank: [`MainProcessRequest::Submit`] and
-//! `Shadow` with a batch and the number the scheduler node gave it, `Map` with a completion of
+//! peer holds, as [`Route`] hands them to every rank: [`MainProcessRequest::Submit`] with a batch
+//! and the number the scheduler node gave it, `Map` with a completion of
 //! the buffer pool for the ranks' device block tables, `Stamp` with requests to apply and stamp,
 //! and a generation's `Switch`, `Commit` and `Rollback`, which reach every rank of the peer in
 //! the order of every group's jobs. The peer hands each to its own ranks and responds with
@@ -86,6 +86,14 @@ use service::lock;
 /// by then waits on a device or a host that does not respond, and the daemons end it.
 pub const PEER_CLOSE: Duration = Duration::from_secs(60);
 
+/// Recorded peer-loss reason and whether only orderly `Closing` frames were observed.
+/// Protected by one mutex so abrupt `lose()` always overrides `peer_closing()` atomically.
+#[derive(Default)]
+struct LivenessState {
+    reason: Option<String>,
+    peer_closed_in_order: bool,
+}
+
 /// Whether the processes at the far ends of an engine process's peer links still serve, and the
 /// first reason one stopped.
 ///
@@ -96,12 +104,9 @@ pub const PEER_CLOSE: Duration = Duration::from_secs(60);
 /// epoch's end and calls the same callback, and the peer's control thread ends in order.
 pub struct Liveness {
     lost: AtomicBool,
-    reason: Mutex<Option<String>>,
+    state: Mutex<LivenessState>,
     /// The scheduler node closed this peer's link in order.
     closed: AtomicBool,
-    /// A peer engine sent [`MainProcessResponse::Closing`] before disconnecting in order, and no
-    /// abrupt peer loss has been observed on this epoch.
-    peer_closed_in_order: AtomicBool,
     /// This engine slot entered orderly shutdown (`StopEpoch` / `Input::Terminate`), shared with
     /// [`crate::process::control::host`] so `EngineHost` flips it synchronously before queuing
     /// `Input::Terminate` and eliminates the wakeup race with peer socket closes.
@@ -122,9 +127,8 @@ impl Liveness {
     pub(crate) fn with_shutdown(callback: Waker, shutting_down: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             lost: AtomicBool::new(false),
-            reason: Mutex::new(None),
+            state: Mutex::new(LivenessState::default()),
             closed: AtomicBool::new(false),
-            peer_closed_in_order: AtomicBool::new(false),
             shutting_down,
             callback,
         })
@@ -148,7 +152,7 @@ impl Liveness {
         if !self.lost.load(Ordering::Acquire) {
             return None;
         }
-        lock(&self.reason).clone()
+        lock(&self.state).reason.clone()
     }
 
     /// Whether the scheduler node closed this peer's link in order: the epoch ends, and the peer
@@ -161,7 +165,10 @@ impl Liveness {
     /// explicit [`MainProcessResponse::Closing`] orderly-close frame (never from an abrupt crash
     /// or `SIGKILL`).
     pub(crate) fn peer_closed_in_order(&self) -> bool {
-        self.peer_closed_in_order.load(Ordering::Acquire)
+        if !self.lost.load(Ordering::Acquire) {
+            return false;
+        }
+        lock(&self.state).peer_closed_in_order
     }
 
     /// Records that the scheduler node closed this peer's link in order, and calls the control
@@ -186,19 +193,19 @@ impl Liveness {
             return;
         }
         let first = {
-            let mut slot = lock(&self.reason);
-            let first = slot.is_none();
+            let mut state = lock(&self.state);
+            let first = state.reason.is_none();
             if first {
                 tracing::info!(
                     %reason,
                     "a peer engine process closed its link in order"
                 );
-                *slot = Some(reason);
-                self.peer_closed_in_order.store(true, Ordering::Release);
+                state.reason = Some(reason);
+                state.peer_closed_in_order = true;
+                self.lost.store(true, Ordering::Release);
             }
             first
         };
-        self.lost.store(true, Ordering::Release);
         if first {
             (self.callback)();
         }
@@ -220,21 +227,48 @@ impl Liveness {
         }
         // An abrupt peer loss always overrides any earlier orderly peer close so a real crash on
         // another peer host is never classified as orderly retirement.
-        let was_orderly = self.peer_closed_in_order.swap(false, Ordering::AcqRel);
         let first = {
-            let mut slot = lock(&self.reason);
-            let first = slot.is_none();
+            let mut state = lock(&self.state);
+            let first = state.reason.is_none();
+            let was_orderly = std::mem::replace(&mut state.peer_closed_in_order, false);
             if first || was_orderly {
                 tracing::error!(%reason, "a peer link of this engine process was lost");
-                *slot = Some(reason);
+                state.reason = Some(reason);
             }
+            self.lost.store(true, Ordering::Release);
             first
         };
-        self.lost.store(true, Ordering::Release);
         if first {
             (self.callback)();
         }
     }
+}
+
+/// Sends `message` on `channel` and flushes it before `deadline` so handshake frames are never
+/// left stranded in the user-space outbox while the caller blocks waiting on another socket.
+fn deliver_until<M: service::Message>(
+    channel: &mut Connection,
+    message: &M,
+    deadline: Instant,
+    context: &str,
+) -> Result<()> {
+    channel
+        .send(message)
+        .map_err(|error| Error::transport_source(context, error))?;
+    while !channel
+        .try_flush()
+        .map_err(|error| Error::transport_source(context, error))?
+    {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::transport(format!(
+                "{context}: timed out flushing handshake frame"
+            )));
+        }
+        let mut writable = [service::poll_fd(channel.as_raw_fd(), libc::POLLOUT)];
+        let _ = service::wait_ready(&mut writable, Some(left));
+    }
+    Ok(())
 }
 
 /// Accepts on `listener` the registrations of `expected` peers, each of the epoch whose scheduler
@@ -299,9 +333,12 @@ pub fn accept(
             }
 
             let rank = registration.rank;
-            channel.send(&PeerAccepted { rank }).map_err(|error| {
-                Error::transport_source("accepting a peer's registration", error)
-            })?;
+            deliver_until(
+                &mut channel,
+                &PeerAccepted { rank },
+                deadline,
+                "accepting a peer's registration",
+            )?;
             tracing::info!(rank, "a peer engine process registered");
             accepted.push((rank, channel));
         }
@@ -340,6 +377,7 @@ pub fn accept(
 /// When the connection is refused, or the scheduler node does not accept the registration within
 /// `timeout`.
 pub fn register(address: &str, rank: u32, engine: u64, timeout: Duration) -> Result<Connection> {
+    let deadline = Instant::now() + timeout;
     let endpoint: service::Endpoint = address.parse().map_err(|error| {
         Error::transport_source(
             format!("the scheduler node's peer listener {address}"),
@@ -353,16 +391,20 @@ pub fn register(address: &str, rank: u32, engine: u64, timeout: Duration) -> Res
         )
     })?;
 
-    channel
-        .send(&PeerRegistration {
+    deliver_until(
+        &mut channel,
+        &PeerRegistration {
             rank,
             engine,
             version: proto::ENGINE_BUILD.to_owned(),
-        })
-        .map_err(|error| Error::transport_source("sending this process's registration", error))?;
+        },
+        deadline,
+        "sending this process's registration",
+    )?;
 
+    let remaining = deadline.saturating_duration_since(Instant::now());
     let accepted = channel
-        .recv::<PeerAccepted>(timeout)
+        .recv::<PeerAccepted>(remaining)
         .map_err(|error| Error::transport_source("awaiting the registration's response", error))?
         .ok_or_else(|| {
             Error::transport(format!(
@@ -406,32 +448,50 @@ pub(crate) fn session(channel: &mut Connection) -> Result<(u64, Open, Opened)> {
     }
 }
 
-/// The submissions a peer has not completed yet, by the number of the frame they were sent in:
-/// each with, for a job of a group, the watermark of its group and the rank the peer reports
-/// there as; none for a generation's switch, commit or rollback, which addresses no group.
-type Pending = Mutex<HashMap<u64, (Arc<SubmissionState>, Option<(Arc<Watermark>, usize)>)>>;
-
 /// What a peer responds to a request that is no job of a group (the relayed session, a data plane's
 /// operation): its response, or why there is none.
 pub(crate) type PendingResponse = Receiver<std::result::Result<MainProcessResponse, String>>;
 
-/// The requests that are no job of a group a peer has not responded to yet, by the number of their
-/// frame.
-type Asked = Mutex<HashMap<u64, Sender<std::result::Result<MainProcessResponse, String>>>>;
+/// One in-flight group job or generation lifecycle submission paired with its optional watermark
+/// reporter.
+type PendingSubmission = (Arc<SubmissionState>, Option<(Arc<Watermark>, usize)>);
+
+/// All in-flight submissions and non-group requests awaiting a response on one peer link, paired
+/// with the terminal close reason once the link stops accepting work. Keeping both maps and the
+/// terminal state under one mutex closes the TOCTOU window where an entry could be inserted after
+/// `fail_open` drained the maps or after `end_epoch` queued `Close`.
+#[derive(Default)]
+struct InFlight {
+    /// Group jobs and generation lifecycle calls awaiting completion, keyed by frame id.
+    pending: HashMap<u64, PendingSubmission>,
+    /// Non-group requests (session relay, data-plane operations) awaiting a response, by frame id.
+    asked: HashMap<u64, Sender<std::result::Result<MainProcessResponse, String>>>,
+    /// Set once `end_epoch` queues `Close` or the link fails and drains open entries.
+    closed: Option<String>,
+}
 
 /// Delivery state for unsolicited reclaim notifications arriving from a peer host: buffers
 /// early signals until the control thread attaches its handler in `MainProcess::started`.
 enum ReclaimSink {
     Pending(Vec<PeerReclaim>),
-    Attached(Box<dyn Fn(PeerReclaim) + Send + Sync>),
+    Attached(Arc<dyn Fn(PeerReclaim) + Send + Sync>),
 }
 
-impl ReclaimSink {
-    fn deliver(&mut self, signal: PeerReclaim) {
-        match self {
-            Self::Pending(buffered) => buffered.push(signal),
-            Self::Attached(callback) => callback(signal),
+/// Delivers `signal` to an attached reclaim callback outside the sink lock, or buffers it while
+/// startup has not attached a callback yet.
+fn deliver_reclaim(reclaim: &Mutex<ReclaimSink>, signal: PeerReclaim) {
+    let callback = {
+        let mut sink = lock(reclaim);
+        match &mut *sink {
+            ReclaimSink::Pending(buffered) => {
+                buffered.push(signal);
+                None
+            }
+            ReclaimSink::Attached(callback) => Some(Arc::clone(callback)),
         }
+    };
+    if let Some(callback) = callback {
+        callback(signal);
     }
 }
 
@@ -442,8 +502,7 @@ pub struct Remote {
     rank: u32,
     outbox: Sender<ToPeer>,
     wake: service::Wake,
-    pending: Arc<Pending>,
-    asked: Arc<Asked>,
+    in_flight: Arc<Mutex<InFlight>>,
     reclaim: Arc<Mutex<ReclaimSink>>,
     /// The number of the next frame.
     next: AtomicU64,
@@ -464,16 +523,14 @@ impl Remote {
     /// When the thread cannot start.
     pub fn spawn(rank: u32, channel: Connection, liveness: Arc<Liveness>) -> Result<Arc<Self>> {
         let (outbox, queued) = crossbeam_channel::unbounded();
-        let pending: Arc<Pending> = Arc::default();
-        let asked: Arc<Asked> = Arc::default();
+        let in_flight: Arc<Mutex<InFlight>> = Arc::default();
         let reclaim = Arc::new(Mutex::new(ReclaimSink::Pending(Vec::new())));
         let closing = Arc::new(AtomicBool::new(false));
         let ending = Arc::new(Mutex::new(Instant::now()));
         let wake = channel.wake();
 
         let thread = {
-            let pending = Arc::clone(&pending);
-            let asked = Arc::clone(&asked);
+            let in_flight = Arc::clone(&in_flight);
             let reclaim = Arc::clone(&reclaim);
             let liveness = Arc::clone(&liveness);
             let closing = Arc::clone(&closing);
@@ -486,7 +543,7 @@ impl Remote {
                         rank,
                         channel,
                         &queued,
-                        (&pending, &asked, &reclaim),
+                        (&in_flight, &reclaim),
                         &liveness,
                         (&closing, &ending),
                     );
@@ -498,8 +555,7 @@ impl Remote {
             rank,
             outbox,
             wake,
-            pending,
-            asked,
+            in_flight,
             reclaim,
             next: AtomicU64::new(1),
             liveness,
@@ -513,16 +569,16 @@ impl Remote {
     /// `Event::LiftReclaim` signals relayed from this peer's local Storage Server, immediately
     /// delivering any signals that arrived while the engine was starting.
     pub(crate) fn on_reclaim(&self, callback: impl Fn(PeerReclaim) + Send + Sync + 'static) {
-        let mut sink = lock(&self.reclaim);
-        let buffered =
-            match std::mem::replace(&mut *sink, ReclaimSink::Attached(Box::new(callback))) {
+        let callback: Arc<dyn Fn(PeerReclaim) + Send + Sync> = Arc::new(callback);
+        let buffered = {
+            let mut sink = lock(&self.reclaim);
+            match std::mem::replace(&mut *sink, ReclaimSink::Attached(Arc::clone(&callback))) {
                 ReclaimSink::Pending(buffered) => buffered,
                 ReclaimSink::Attached(_) => Vec::new(),
-            };
-        if let ReclaimSink::Attached(cb) = &*sink {
-            for signal in buffered {
-                cb(signal);
             }
+        };
+        for signal in buffered {
+            callback(signal);
         }
     }
 
@@ -557,13 +613,20 @@ impl Remote {
     fn ask(&self, request: MainProcessRequest) -> Result<PendingResponse> {
         self.live()?;
 
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (response, responded) = crossbeam_channel::bounded(1);
-        lock(&self.asked).insert(id, response);
-
-        if self.outbox.send(ToPeer { id, request }).is_err() {
-            lock(&self.asked).remove(&id);
-            return Err(Error::State("the peer link's thread has ended"));
+        {
+            let mut in_flight = lock(&self.in_flight);
+            if let Some(reason) = &in_flight.closed {
+                return Err(Error::transport(format!(
+                    "the peer link of rank {} is closed: {reason}",
+                    self.rank
+                )));
+            }
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            if self.outbox.send(ToPeer { id, request }).is_err() {
+                return Err(Error::State("the peer link's thread has ended"));
+            }
+            in_flight.asked.insert(id, response);
         }
         self.wake.wake();
         Ok(responded)
@@ -595,21 +658,30 @@ impl Remote {
     ) -> Result<Submission> {
         self.live()?;
 
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (submission, state) = Submission::pending(SubmissionId(id));
         let reporting = reporting.map(|(watermark, rank)| (Arc::clone(watermark), rank));
-        lock(&self.pending).insert(id, (state, reporting));
-
-        self.outbox
-            .send(ToPeer { id, request })
-            .map_err(|_| Error::State("the peer link's thread has ended"))?;
+        let submission = {
+            let mut in_flight = lock(&self.in_flight);
+            if let Some(reason) = &in_flight.closed {
+                return Err(Error::transport(format!(
+                    "the peer link of rank {} is closed: {reason}",
+                    self.rank
+                )));
+            }
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            let (submission, state) = Submission::pending(SubmissionId(id));
+            if self.outbox.send(ToPeer { id, request }).is_err() {
+                return Err(Error::State("the peer link's thread has ended"));
+            }
+            in_flight.pending.insert(id, (state, reporting));
+            submission
+        };
         self.wake.wake();
         Ok(submission)
     }
 
     /// Ends the epoch on the peer: sends the `Close`, which the peer reads as the epoch's end and
     /// ends in order on, and has the link wait up to `bound` from now for the peer to close the
-    /// connection, which it does at the end of its orderly close ([`PEER_CLOSE`]). Returns at
+    /// connection, which it does at the end of its own orderly close ([`PEER_CLOSE`]). Returns at
     /// once; [`Remote::close`] waits for the link. A second call changes nothing.
     pub fn end_epoch(&self, bound: Duration) {
         if self.closing.swap(true, Ordering::AcqRel) {
@@ -617,11 +689,19 @@ impl Remote {
         }
         *lock(&self.ending) = Instant::now() + bound;
 
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let _ = self.outbox.send(ToPeer {
-            id,
-            request: MainProcessRequest::close(),
-        });
+        // Mark closed and enqueue `Close` under the same `in_flight` lock as `send`/`ask` so no
+        // caller can enqueue a request after `Close` and hang after `fail_open` drains the maps.
+        {
+            let mut in_flight = lock(&self.in_flight);
+            in_flight.closed.get_or_insert_with(|| {
+                "the epoch's scheduler node closed its peer links".to_owned()
+            });
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            let _ = self.outbox.send(ToPeer {
+                id,
+                request: MainProcessRequest::close(),
+            });
+        }
         self.wake.wake();
     }
 
@@ -677,7 +757,7 @@ fn remote_link(
     rank: u32,
     mut channel: Connection,
     queued: &Receiver<ToPeer>,
-    (pending, asked, reclaim): (&Pending, &Asked, &Mutex<ReclaimSink>),
+    (in_flight, reclaim): (&Mutex<InFlight>, &Mutex<ReclaimSink>),
     liveness: &Liveness,
     (closing, ending): (&AtomicBool, &Mutex<Instant>),
 ) {
@@ -696,8 +776,7 @@ fn remote_link(
                 // closed it at the end of its own close or the bound passed.
                 let _ = channel.flush();
                 fail_open(
-                    pending,
-                    asked,
+                    in_flight,
                     "the epoch's scheduler node closed its peer links",
                 );
                 let deadline = *lock(ending);
@@ -728,7 +807,7 @@ fn remote_link(
                     ));
                     break;
                 }
-                Ok(Some(frame)) => settle(rank, pending, asked, reclaim, frame),
+                Ok(Some(frame)) => settle(rank, in_flight, reclaim, frame),
                 Ok(None) => break,
                 Err(error) => {
                     failed = Some(format!("rank {rank}'s engine process: {error}"));
@@ -747,7 +826,7 @@ fn remote_link(
         }
     };
 
-    fail_open(pending, asked, &failure);
+    fail_open(in_flight, &failure);
 
     // A close this side asked for is not a loss of the peer.
     if !closing.load(Ordering::Acquire) {
@@ -785,25 +864,25 @@ fn peer_closed(channel: &mut Connection, deadline: Instant) -> bool {
 /// unsolicited peer Storage Server reclaim notification to `reclaim`.
 fn settle(
     rank: u32,
-    pending: &Pending,
-    asked: &Asked,
+    in_flight: &Mutex<InFlight>,
     reclaim: &Mutex<ReclaimSink>,
     FromPeer { id, response }: FromPeer,
 ) {
     match response {
         MainProcessResponse::Reclaim { gpu, bytes } => {
-            lock(reclaim).deliver(PeerReclaim::Reclaim { gpu, bytes });
+            deliver_reclaim(reclaim, PeerReclaim::Reclaim { gpu, bytes });
             return;
         }
         MainProcessResponse::LiftReclaim { gpu } => {
-            lock(reclaim).deliver(PeerReclaim::LiftReclaim { gpu });
+            deliver_reclaim(reclaim, PeerReclaim::LiftReclaim { gpu });
             return;
         }
         _ => {}
     }
 
     // A response to a request that is no job of a group, or its refusal, settles that request.
-    if let Some(question) = lock(asked).remove(&id) {
+    let question = lock(in_flight).asked.remove(&id);
+    if let Some(question) = question {
         let _ = question.send(match response {
             MainProcessResponse::Error { error, .. } => Err(error.message),
             response => Ok(response),
@@ -854,7 +933,8 @@ fn settle(
         }
     };
 
-    match lock(pending).remove(&id) {
+    let entry = lock(in_flight).pending.remove(&id);
+    match entry {
         Some((state, reporting)) => {
             // The group's word covers what the peer's ranks ended before anyone reads the job's
             // status.
@@ -871,12 +951,21 @@ fn settle(
     }
 }
 
-/// Fails every submission and request the peer left open with `reason`.
-fn fail_open(pending: &Pending, asked: &Asked, reason: &str) {
-    for (_, (state, _)) in lock(pending).drain() {
+/// Marks the link closed and fails every submission and request the peer left open with `reason`.
+/// Waiter callbacks run outside `in_flight` so user wakers cannot deadlock on `Remote`.
+fn fail_open(in_flight: &Mutex<InFlight>, reason: &str) {
+    let (pending, asked) = {
+        let mut guard = lock(in_flight);
+        guard.closed.get_or_insert_with(|| reason.to_owned());
+        (
+            guard.pending.drain().collect::<Vec<_>>(),
+            guard.asked.drain().collect::<Vec<_>>(),
+        )
+    };
+    for (_, (state, _)) in pending {
         state.finish(Status::Failed(fault(Error::transport(reason.to_owned()))));
     }
-    for (_, question) in lock(asked).drain() {
+    for (_, question) in asked {
         let _ = question.send(Err(reason.to_owned()));
     }
 }
@@ -1007,6 +1096,51 @@ mod tests {
         wait_until(&|| liveness.lost().is_some());
         assert!(!liveness.peer_closed_in_order());
         assert_eq!(wakes.load(Ordering::Acquire), 1);
+        remote.close();
+    }
+
+    #[test]
+    fn send_and_ask_reject_after_end_epoch_instead_of_orphaning_waiters() {
+        let (a, b) = UnixStream::pair().expect("unix stream pair");
+        let head = Connection::new(a).expect("head connection");
+        let _peer = Connection::new(b).expect("peer connection");
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let remote = Remote::spawn(4, head, liveness).expect("spawn remote");
+
+        // Pre-close submission must fail promptly once `end_epoch` fires.
+        let in_flight = remote
+            .send(
+                crate::executor::messages::MainProcessRequest::Commit { generation: 1 },
+                None,
+            )
+            .expect("send before end_epoch");
+        remote.end_epoch(Duration::from_millis(50));
+
+        // Any call arriving after `end_epoch` must fail synchronously rather than inserting into
+        // `in_flight` after `fail_open` drained it.
+        assert!(
+            remote
+                .send(
+                    crate::executor::messages::MainProcessRequest::Commit { generation: 2 },
+                    None,
+                )
+                .is_err(),
+            "send after end_epoch must fail immediately"
+        );
+        assert!(
+            remote
+                .operate(crate::executor::messages::DataOperation::SegmentTables {
+                    groups: Vec::new(),
+                    region: 0,
+                })
+                .is_err(),
+            "operate after end_epoch must fail immediately"
+        );
+
+        assert!(matches!(
+            in_flight.wait(),
+            crate::worker::completion::Status::Failed(_)
+        ));
         remote.close();
     }
 }

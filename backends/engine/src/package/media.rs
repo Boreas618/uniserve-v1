@@ -444,7 +444,11 @@ pub(crate) fn condition_decoding(
     match (decoding, &condition.decode) {
         (Decoding::Pixels(_), Decode::Image { resized, crop }) => {
             let (_, _, width, height) = *crop;
-            let mut out = vec![0_u8; count(u64::from(width) * u64::from(height) * 3)?];
+            let bytes_len = u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|pixels| pixels.checked_mul(3))
+                .ok_or_else(|| Error::new("image crop dimensions overflow"))?;
+            let mut out = vec![0_u8; count(bytes_len)?];
             let transform = ImageTransform {
                 resized: *resized,
                 window: *crop,
@@ -474,7 +478,11 @@ pub(crate) fn condition_decoding(
                 vae_frames: *frames,
                 start_frame: *start_frame,
             };
-            let elements = u64::from(*frames) * u64::from(*width) * u64::from(*height) * 3;
+            let elements = u64::from(*frames)
+                .checked_mul(u64::from(*width))
+                .and_then(|v| v.checked_mul(u64::from(*height)))
+                .and_then(|v| v.checked_mul(3))
+                .ok_or_else(|| Error::new("video dimensions overflow"))?;
             let mut out = vec![0_u8; count(elements)?];
             read_video(container, &clip, &mut out).map_err(failed)?;
             Ok((
@@ -498,7 +506,11 @@ pub(crate) fn condition_decoding(
                 samples: count(track.samples)?,
                 rate: track.target_rate,
             };
-            let mut planar = vec![0.0_f32; transform.samples * 2];
+            let total_samples = transform
+                .samples
+                .checked_mul(2)
+                .ok_or_else(|| Error::new("audio sample count overflows"))?;
+            let mut planar = vec![0.0_f32; total_samples];
             read_audio(bytes, &transform, &mut planar).map_err(failed)?;
             let out = planar
                 .iter()
@@ -577,6 +589,51 @@ mod tests {
             media
                 .encode_video(&[0; 3], u32::MAX, u32::MAX, u32::MAX, 24)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn condition_decoding_rejects_overflowing_extents() {
+        let file = tempfile::tempfile().unwrap();
+        let conditions = vec![
+            hlse::request::Condition {
+                role: hlse::request::Role::Reference,
+                frames: 0,
+                height: 0,
+                width: 0,
+                audio_samples: 0,
+                decode: hlse::request::Decode::Video {
+                    fps: 24,
+                    width: u32::MAX,
+                    height: u32::MAX,
+                    start_frame: 0,
+                    frames: u32::MAX,
+                    soundtrack: None,
+                },
+                vision: None,
+            },
+            hlse::request::Condition {
+                role: hlse::request::Role::Reference,
+                frames: 0,
+                height: 0,
+                width: 0,
+                audio_samples: 0,
+                decode: hlse::request::Decode::Audio(hlse::request::AudioDecode {
+                    native_rate: 16_000,
+                    target_rate: 16_000,
+                    start_sample: 0,
+                    source_samples: 1,
+                    samples: usize::MAX as u64,
+                }),
+                vision: None,
+            },
+        ];
+
+        assert!(
+            condition_decoding(&conditions, hlse::model::Decoding::Pixels(0), &file, b"").is_err()
+        );
+        assert!(
+            condition_decoding(&conditions, hlse::model::Decoding::Samples(1), &file, b"").is_err()
         );
     }
 }

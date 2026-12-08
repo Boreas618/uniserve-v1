@@ -131,7 +131,7 @@ impl WorkerExecutor {
         let mut built = Self {
             route,
             waiters: Vec::with_capacity(groups.len()),
-            threads: Vec::with_capacity(groups.len()),
+            threads: Vec::with_capacity(groups.len() * 2),
         };
         for &group in groups {
             let jobs = built.waiter(group, format!("group-{}", group.0), &inbox)?;

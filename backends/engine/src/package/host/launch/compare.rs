@@ -69,7 +69,6 @@ impl TensorHost {
     fn state_elements(
         overwritten: &[Overwritten],
         (present, identity): (u32, Option<Koid>),
-        _layer: u64,
         field: &str,
     ) -> Result<usize, String> {
         overwritten
@@ -180,13 +179,12 @@ impl TensorHost {
         &mut self,
         handles: &Handles<ObjectEntry>,
         present: u32,
-        layer: u64,
         name: &str,
         dtype: DType,
         (pages, kept, token_pages, arena): (&Tensor, &Tensor, Option<&Tensor>, &Tensor),
     ) -> Result<(), String> {
         let identity = koid(handles, present);
-        let elements = Self::state_elements(&self.overwritten, (present, identity), layer, name)?;
+        let elements = Self::state_elements(&self.overwritten, (present, identity), name)?;
         let element = dtype
             .size_in_bytes()
             .ok_or_else(|| format!("field `{name}`: a state of no whole-byte elements"))?;
@@ -230,9 +228,19 @@ impl TensorHost {
             return Ok(None);
         };
         let step = self.lent_step();
+        struct KeepGuard(bool);
+        impl Drop for KeepGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    let _ = ops::comparison::keep(false);
+                }
+            }
+        }
         ops::comparison::keep(true).map_err(|error| error.to_string())?;
+        let mut keep = KeepGuard(true);
         let launched =
             replaced.launch_reference(key, arguments, handles, &mut self.launched, &step);
+        keep.0 = false;
         ops::comparison::keep(false).map_err(|error| error.to_string())?;
         launched
     }
@@ -316,6 +324,7 @@ impl TensorHost {
                 .map_err(|fault| fault.to_string())?;
             self.lent.push((handle, tensor));
         }
+        self.comparing = true;
         Ok(())
     }
 
@@ -537,13 +546,26 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         written: &[u32],
     ) -> Result<(), String> {
+        self.comparing = false;
         let written = &self.outputs(handles, written);
+        let mut first_error: Option<String> = None;
+        let mut record_err = |outcome: Result<(), String>| {
+            if let Err(error) = outcome
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        };
+
         if !self.saved.is_empty() {
-            let stream = ops::comparison::current()
-                .map(|(_, stream)| stream)
-                .ok_or_else(|| "a comparison lends no stream".to_owned())?;
-            for (arena, pages, snapshot) in std::mem::take(&mut self.saved) {
-                Self::page_scatter(&arena, &pages, &snapshot, &stream)?;
+            let saved = std::mem::take(&mut self.saved);
+            match ops::comparison::current() {
+                Some((_, stream)) => {
+                    for (arena, pages, snapshot) in saved {
+                        record_err(Self::page_scatter(&arena, &pages, &snapshot, &stream));
+                    }
+                }
+                None => record_err(Err("a comparison lends no stream".to_owned())),
             }
         }
         if let Some((comparison, stream)) = ops::comparison::current() {
@@ -553,18 +575,31 @@ impl TensorHost {
                     self.tensor(handles, handle)
                         .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
                 })
-                .collect::<Result<Vec<_>, String>>()?;
-            ops::comparison::lock(&comparison)
-                .candidate(&left, &stream)
-                .map_err(|error| error.to_string())?;
+                .collect::<Result<Vec<_>, String>>();
+            match left {
+                Ok(left) => record_err(
+                    ops::comparison::lock(&comparison)
+                        .candidate(&left, &stream)
+                        .map_err(|error| error.to_string()),
+                ),
+                Err(error) => record_err(Err(error)),
+            }
         }
+        // Always restore every shadowed handle back to its original tensor even if an earlier
+        // scatter or candidate capture failed.
         for (handle, tensor) in std::mem::take(&mut self.lent) {
             debug_assert!(written.contains(&handle));
-            handles
-                .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(tensor))))
-                .map_err(|fault| fault.to_string())?;
+            record_err(
+                handles
+                    .replace_object(handle, ObjectEntry::Payload(Box::new(Slot::Bound(tensor))))
+                    .map(drop)
+                    .map_err(|fault| fault.to_string()),
+            );
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// The call at `key` whose candidate failed with `reason` (its lend, launch or restore): its

@@ -21,7 +21,7 @@
 //! (`hlse::kernel::Query`, [`Kernels::answer`]) is answered in the same instance on the host,
 //! with a value: it lends no tensor and launches nothing.
 //!
-//! A diagnostic forward of the resident shadow sandbox (`process::shadow`) compares a call of a
+//! A diagnostic comparison forward compares a call of a
 //! function the update changed as the model's instance compares its own calls
 //! (`host::TensorHost::lend_compare`): the candidate writes shadow outputs, and the reference is
 //! the kernels of the model the update replaces, or the call's own kernel launched again under
@@ -133,12 +133,21 @@ impl ops::Packages for Kernels {
                  which computes over the tensors it is lent and calls no operator of the base"
             )));
         }
+        struct CallingGuard;
+        impl Drop for CallingGuard {
+            fn drop(&mut self) {
+                CALLING.with(|calling| {
+                    calling.borrow_mut().pop();
+                });
+            }
+        }
         CALLING.with(|calling| calling.borrow_mut().push(instance));
+        let _calling = CallingGuard;
         let launched = {
             let mut loaded = lock(&self.0.0);
             launch(&mut loaded, key, arguments, extents)
         };
-        CALLING.with(|calling| calling.borrow_mut().pop());
+        drop(_calling);
         let (path, deferred) = launched.map_err(refused)?;
         if let Some(deferred) = deferred {
             deferred.run().map_err(refused)?;
@@ -268,12 +277,22 @@ pub(super) fn compute(
 
     // An update that keeps the model computes the reference by the call's own kernel launched
     // again over the real tensors, under the kept generation, whose modules it replaces.
+    struct KeepGuard(bool);
+    impl Drop for KeepGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = ops::comparison::keep(false);
+            }
+        }
+    }
     ops::comparison::keep(true).map_err(|error| error.to_string())?;
+    let mut keep = KeepGuard(true);
     let reference = loaded
         .registry
         .call::<_, Vec<u32>>("Kernel", key, host::LAUNCH_ARGUMENTS, &arguments)
         .map(drop)
         .map_err(|error| error.to_string());
+    keep.0 = false;
     ops::comparison::keep(false).map_err(|error| error.to_string())?;
     let mut host = lock(&loaded.host);
     let handles = loaded.registry.objects_mut().handles_mut();

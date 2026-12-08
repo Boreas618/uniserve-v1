@@ -102,11 +102,23 @@ fn recorded(module: Module, wasm: &Path) -> Module {
 /// slice beside it when it is known; the slice is written first, so an artifact a reader finds
 /// has its slice recorded whenever its build knew it.
 fn keep(wasm: &Path, module: &Module) {
-    if let Some(slice) = module.slice() {
-        let _ =
-            builder::seal::write_file(&slice_path(wasm), slice.as_bytes(), &slice_context(wasm));
+    if let Some(slice) = module.slice()
+        && let Err(error) =
+            builder::seal::write_file(&slice_path(wasm), slice.as_bytes(), &slice_context(wasm))
+    {
+        tracing::warn!(
+            path = %slice_path(wasm).display(),
+            %error,
+            "failed to persist sealed device slice"
+        );
     }
-    let _ = builder::seal::write_file(wasm, module.bytes(), &wasm_context(wasm));
+    if let Err(error) = builder::seal::write_file(wasm, module.bytes(), &wasm_context(wasm)) {
+        tracing::warn!(
+            path = %wasm.display(),
+            %error,
+            "failed to persist sealed wasm artifact"
+        );
+    }
 }
 
 /// The file of a staging root that records what it holds ([`Staged`]).
@@ -337,8 +349,8 @@ static MODULES: OnceLock<Mutex<HashMap<(String, String), Module>>> = OnceLock::n
 
 /// Drops every module of [`MODULES`] that nothing beside the map holds any more
 /// (`registry::Module::holders`), and returns how many it dropped: called at a generation
-/// boundary (a commit, a rollback, a discarded preparation, the shadow sandbox's release of a
-/// candidate), once the superseded generation released its handles.
+/// boundary (a commit, a rollback, or a discarded preparation), once the superseded generation
+/// released its handles.
 pub(crate) fn release_unused_modules() -> usize {
     let mut modules = lock(MODULES.get_or_init(Mutex::default));
     let before = modules.len();
@@ -474,7 +486,7 @@ fn held(package: &proto::config::Package) -> weights::Result<bool> {
     let cache = service::cache_directory()
         .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?
         .join("packages");
-    if cached_wasm_path(&cache, &package.digest).is_some_and(|path| path.is_file()) {
+    if cached_wasm_path(&cache, &package.digest).is_some_and(|path| sealed_wasm(&path).is_some()) {
         return Ok(true);
     }
     let manifest = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
@@ -533,7 +545,7 @@ fn package_key(package: &proto::config::Package) -> String {
                 .filter_map(|path| Some((path.clone(), read(path)?)))
                 .collect();
             let placement = place::Placement::of(&files, &manifests);
-            build_key("copy", directory, read, normalized, |root| {
+            build_key("copy", directory, read, place::normalize, |root| {
                 placement
                     .directory(root)
                     .unwrap_or_else(|| root.to_path_buf())
@@ -543,7 +555,10 @@ fn package_key(package: &proto::config::Package) -> String {
             "directory",
             directory,
             |path| fs::read(path).ok(),
-            |path| path.canonicalize().unwrap_or_else(|_| normalized(path)),
+            |path| {
+                path.canonicalize()
+                    .unwrap_or_else(|_| place::normalize(path))
+            },
             Path::to_path_buf,
         ),
     }
@@ -669,23 +684,6 @@ fn path_dependencies(table: &toml::Table) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `path` with its `.` components dropped and each `..` taking off the component before it,
-/// without reading the file system: how a path of a copy, which names no file on this host, is
-/// placed.
-fn normalized(path: &Path) -> PathBuf {
-    let mut placed = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                placed.pop();
-            }
-            other => placed.push(other),
-        }
-    }
-    placed
-}
-
 /// Acquires the cross-process build lock for the package identified by `key` under `cache`.
 fn lock_package_build(cache: &Path, key: &str) -> weights::Result<fs::File> {
     let locks = cache.join("locks");
@@ -747,6 +745,24 @@ fn record_slice(package: &proto::config::Package, digest: &str) {
     }
 }
 
+/// Loads a sealed `.wasm` artifact from `path`, attaches any sealed device slice beside it, and
+/// inserts the resulting [`Module`] into [`MODULES`].
+fn load_cached_wasm(
+    package: &proto::config::Package,
+    path: &Path,
+    cache: &Path,
+) -> weights::Result<Option<Module>> {
+    let Some(bytes) = sealed_wasm(path) else {
+        return Ok(None);
+    };
+    let module = recorded(
+        service::logging::timed("wasm", || Module::cached(&bytes, cache)).map_err(refused)?,
+        path,
+    );
+    lock(MODULES.get_or_init(Mutex::default)).insert(kept(package), module.clone());
+    Ok(Some(module))
+}
+
 /// The module built from the root package `package`, a deployment's or the built-in packages',
 /// compiled once per process for each digest of its source, so an edit in the same directory
 /// builds and loads again. A generation's built-in packages' module and its deployment's module
@@ -780,14 +796,8 @@ pub(crate) fn module(package: &proto::config::Package) -> weights::Result<Module
     // Fast path: reuse a previously compiled `.wasm` artifact for this exact source digest
     // without invoking Cargo or contending on the build lock.
     if let Some(path) = &wasm_cache
-        && let Some(bytes) = sealed_wasm(path)
+        && let Some(module) = load_cached_wasm(package, path, &cache)?
     {
-        let module = recorded(
-            service::logging::timed("wasm", || Module::cached(&bytes, &cache)).map_err(refused)?,
-            path,
-        );
-        let mut modules = lock(MODULES.get_or_init(Mutex::default));
-        modules.insert(kept(package), module.clone());
         return Ok(module);
     }
 
@@ -808,14 +818,8 @@ pub(crate) fn module(package: &proto::config::Package) -> weights::Result<Module
     }
 
     if let Some(path) = &wasm_cache
-        && let Some(bytes) = sealed_wasm(path)
+        && let Some(module) = load_cached_wasm(package, path, &cache)?
     {
-        let module = recorded(
-            service::logging::timed("wasm", || Module::cached(&bytes, &cache)).map_err(refused)?,
-            path,
-        );
-        let mut modules = lock(MODULES.get_or_init(Mutex::default));
-        modules.insert(kept(package), module.clone());
         return Ok(module);
     }
 
@@ -944,9 +948,15 @@ pub fn slice(package: Option<&proto::config::Package>) -> weights::Result<Option
     let digest =
         service::logging::timed("slice", || Module::build_slice(&directory, &target, &cache))
             .map_err(refused)?;
-    if let Some(path) = &wasm_cache {
-        let _ =
-            builder::seal::write_file(&slice_path(path), digest.as_bytes(), &slice_context(path));
+    if let Some(path) = &wasm_cache
+        && let Err(error) =
+            builder::seal::write_file(&slice_path(path), digest.as_bytes(), &slice_context(path))
+    {
+        tracing::warn!(
+            path = %slice_path(path).display(),
+            %error,
+            "failed to persist sealed device slice"
+        );
     }
     drop(lock_file);
     record_slice(package, &digest);
@@ -993,12 +1003,9 @@ pub(crate) fn numerics(
     )
 }
 
-/// Whether a generation of the packages `target` (the built-in packages and the deployment's)
-/// computes on the devices as one of `serving` does, so that replacing `serving` with `target`
-/// is a program, which changes host code alone: every layer's module has the same device slice
-/// ([`slice`]), and the probes of the two attach to the same device functions, whose stamps a
-/// capture records ([`crate::probes::device`]). The kernel sources the packages record are the
-/// caller's to compare, as the configuration states them.
+/// Whether the device slices of `target` (the built-in packages and the deployment's) match
+/// `serving`'s ([`slice`]). Callers deciding whether an update is host-only must also compare
+/// kernel sources and device probe attachments (`crate::probes::device`).
 ///
 /// # Errors
 ///
@@ -1138,7 +1145,7 @@ mod tests {
         let roots = dependency_roots(
             Path::new("/tree/pkg"),
             |path| manifests.get(path).map(|text| text.as_bytes().to_vec()),
-            normalized,
+            place::normalize,
         );
         let expected: BTreeSet<PathBuf> = ["/tree", "/tree/sdk/hlse", "/tree/sdk/macros"]
             .into_iter()
@@ -1773,6 +1780,57 @@ mod tests {
         assert_ne!(
             package_key(&one),
             package_key(&package_in(Path::new("/launch/one/pkg")))
+        );
+    }
+
+    #[test]
+    fn manifest_rewrite_updates_only_dependency_and_workspace_paths() {
+        let files = vec![
+            PathBuf::from("/work/pkg/Cargo.toml"),
+            PathBuf::from("/work/pkg/src/main.rs"),
+            PathBuf::from("/ckpt/sdk/hlse/Cargo.toml"),
+            PathBuf::from("/ckpt/sdk/hlse/src/lib.rs"),
+        ];
+        let pkg_manifest = "\
+[package]
+name = \"p\"
+
+[[bin]]
+name = \"p\"
+path = \"src/main.rs\"
+
+[package.metadata.note]
+path = \"/ckpt/sdk/hlse\"
+
+[dependencies]
+hlse = { path = \"/ckpt/sdk/hlse\" }
+";
+        let manifests = std::collections::BTreeMap::from([
+            (
+                PathBuf::from("/work/pkg/Cargo.toml"),
+                pkg_manifest.as_bytes().to_vec(),
+            ),
+            (
+                PathBuf::from("/ckpt/sdk/hlse/Cargo.toml"),
+                b"[package]\nname = \"hlse\"\n".to_vec(),
+            ),
+        ]);
+        let placement = place::Placement::of(&files, &manifests);
+        let rewritten = placement
+            .manifest(
+                Path::new("/work/pkg/Cargo.toml"),
+                pkg_manifest.as_bytes(),
+                Path::new("/stage"),
+            )
+            .expect("dependency path should be rewritten");
+        let parsed: toml::Table = std::str::from_utf8(&rewritten).unwrap().parse().unwrap();
+        let dep_path = parsed["dependencies"]["hlse"]["path"].as_str().unwrap();
+        assert!(dep_path.starts_with("/stage/"), "got {dep_path}");
+        // Non-dependency path keys must remain untouched.
+        assert_eq!(parsed["bin"][0]["path"].as_str(), Some("src/main.rs"));
+        assert_eq!(
+            parsed["package"]["metadata"]["note"]["path"].as_str(),
+            Some("/ckpt/sdk/hlse")
         );
     }
 }

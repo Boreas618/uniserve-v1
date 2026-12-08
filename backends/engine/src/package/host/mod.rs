@@ -431,7 +431,7 @@ impl<const N: usize> Lending<N> {
 /// `slots[t]` it reads on the device, so the launch ABI gives it one address for the field and
 /// no per-block access. Which blocks a write reaches is bounded by the slots the base computes
 /// (read-only here) and by the kernel; the only device-level protection of shared blocks is
-/// the pool's read-only mapping of the value plane (`memory::pool::planes`).
+/// the pool's read-only mapping of the value plane (`storage::pool::planes`).
 pub(crate) const PAGES: Lending<11> = Lending {
     access: [
         Access::Write,
@@ -582,6 +582,10 @@ pub(crate) struct TensorHost {
     module_handles: HashMap<String, Vec<Handle>>,
     lent: Vec<(u32, Tensor)>,
     saved: Vec<(Tensor, Vec<u64>, Tensor)>,
+    /// Whether a compared candidate call is actively executing (`lend_compare`..`restore_compare`),
+    /// tracked independently of `lent` so pure-context-write kernels with empty `outputs` still
+    /// snapshot overwritten recurrent state before mutating it.
+    comparing: bool,
     /// The slots of each index-key field lent to the step in progress, by the field's identity.
     index_planes: HashMap<Koid, (Tensor, usize)>,
     replaced: Option<Weak<dyn Replaced>>,
@@ -630,6 +634,7 @@ impl TensorHost {
             module_handles: HashMap::new(),
             lent: Vec::new(),
             saved: Vec::new(),
+            comparing: false,
             index_planes: HashMap::new(),
             replaced: None,
             rows: None,
@@ -931,6 +936,10 @@ impl TensorHost {
         self.overwritten.clear();
         self.index_planes.clear();
         self.rows = None;
+        self.entered.clear();
+        self.lent.clear();
+        self.saved.clear();
+        self.comparing = false;
         handles.end_call();
     }
 
@@ -1354,11 +1363,13 @@ impl TensorHost {
         order: ExpertOrder,
     ) -> Self {
         let replaced = self.replaced.clone();
+        let blocks = self.blocks.clone();
         let opened = self.take_opened();
         let mut host = Self::reopened(files, opened)
             .bracketing(bracketed)
             .placed(mesh, order);
         host.replaced = replaced;
+        host.blocks = blocks;
         host
     }
 
@@ -1372,11 +1383,13 @@ impl TensorHost {
         order: ExpertOrder,
     ) -> Self {
         let replaced = self.replaced.clone();
+        let blocks = self.blocks.clone();
         let opened = self.clone_opened();
         let mut host = Self::reopened(files, opened)
             .bracketing(bracketed)
             .placed(mesh, order);
         host.replaced = replaced;
+        host.blocks = blocks;
         host
     }
 

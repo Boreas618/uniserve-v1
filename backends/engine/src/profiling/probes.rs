@@ -30,8 +30,9 @@
 //! graph again, and one whose packages attach no probe to a device function captures the graphs
 //! with no stamp.
 
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
@@ -47,17 +48,56 @@ use crate::stats::Dropped;
 /// loop.
 const QUEUE: usize = 1 << 16;
 
-/// The process's probe runtime: the thread's two lanes and what its probes attached to.
-///
-/// A request's spans (`Handler::respond`) and the runtime's loads go on the request lane, which
-/// holds every message: a request's first tokens are observed exactly once, whatever the step
-/// loop closes meanwhile, and no response waits for the probes. Its length is bounded by the
-/// responses written while the thread is behind, a few spans per request step. The loop's spans
-/// (`Schedule::pick`, `Runner::run`, block events) go on the step lane, bounded by [`QUEUE`]. The
-/// thread takes the request lane first.
+/// Bounded capacity of the request lane so a stalled probe thread cannot grow memory unboundedly.
+const REQUEST_QUEUE: usize = 1 << 16;
+
+/// Maximum time an HTTP response waits for `close_sync` before returning empty samples rather
+/// than hanging the request indefinitely.
+const CLOSE_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum cached `(builtins, package) -> device probe points` entries.
+const MAX_DEVICE_CACHE: usize = 64;
+
+/// Coalesced background loader slot: `start()` and `serve()` enqueue the latest
+/// `(builtins, package)` pair here without running WASM compilation on the probe thread, so
+/// `close_sync` is never head-of-line blocked behind module builds.
+struct LoadSlot {
+    pending: Mutex<Option<(Package, Option<Package>)>>,
+    ready: Condvar,
+}
+
+impl LoadSlot {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, builtins: Package, package: Option<Package>) {
+        *lock(&self.pending) = Some((builtins, package));
+        self.ready.notify_one();
+    }
+
+    fn take(&self) -> (Package, Option<Package>) {
+        let mut guard = lock(&self.pending);
+        loop {
+            if let Some(pair) = guard.take() {
+                return pair;
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// The process's probe runtime: the thread's two lanes, background loader, and attached probes.
 struct Probing {
     lanes: Lanes,
     attached: Arc<ArcSwap<Probes>>,
+    loader: Arc<LoadSlot>,
 }
 
 /// The sending sides of the probe thread's lanes.
@@ -85,9 +125,9 @@ enum Lane {
 }
 
 enum Message {
-    /// The serving generation's packages changed: the runtime is loaded again from its built-in
-    /// packages (`.0`) and its deployment's package (`.1`).
-    Load(Package, Option<Package>),
+    /// Replaces the probe thread's runtime with one already built off-thread so WASM compilation
+    /// never head-of-line blocks `CloseSync`.
+    Install(Box<Runtime>),
     /// A request's span, which no response waits for.
     Close(Box<Closed>),
     /// A request's span whose samples the caller waits for: they leave with its response, so the
@@ -98,33 +138,71 @@ enum Message {
 static PROBING: OnceLock<Probing> = OnceLock::new();
 
 /// Starts the process's probe runtime over the first generation's built-in packages `builtins`
-/// and deployment's package `package`: the built-in probes at once, and the deployment module's
-/// once it is built, on the probe thread.
+/// and deployment's package `package`: the built-in probes at once (loaded a single time and
+/// handed directly to the probe thread), and the deployment module's off-thread once it builds.
 pub(crate) fn start(builtins: &Package, package: Option<&Package>) {
+    let mut initialized_here = false;
     let probing = PROBING.get_or_init(|| {
+        initialized_here = true;
         let (lanes, received) = Lanes::new(QUEUE, &crate::stats::SPANS_DROPPED);
-        let attached = loaded(builtins, None).map(|runtime| runtime.probes().clone());
-        let attached = Arc::new(ArcSwap::from_pointee(attached.unwrap_or_default()));
+        let initial = loaded(builtins, None);
+        let initial_attached = initial
+            .as_ref()
+            .map(|runtime| runtime.probes().clone())
+            .unwrap_or_default();
+        let attached = Arc::new(ArcSwap::from_pointee(initial_attached));
         let published = Arc::clone(&attached);
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("probes".to_owned())
             .spawn(move || {
-                run(&received, &published, |lane, samples| match lane {
+                run(initial, &received, &published, |lane, samples| match lane {
                     Lane::Requests => crate::stats::write_requests(samples),
                     Lane::Steps => crate::stats::write(samples),
                 });
             })
-            .ok();
-        Probing { lanes, attached }
+        {
+            tracing::warn!(%error, "failed to spawn probes thread");
+        }
+
+        let loader = Arc::new(LoadSlot::new());
+        let loader_slot = Arc::clone(&loader);
+        let install_tx = lanes.requests.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("probes-loader".to_owned())
+            .spawn(move || {
+                loop {
+                    let (builtins, package) = loader_slot.take();
+                    if let Some(runtime) = loaded(&builtins, package.as_ref())
+                        && install_tx
+                            .send(Message::Install(Box::new(runtime)))
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+        {
+            tracing::warn!(%error, "failed to spawn probes-loader thread");
+        }
+
+        Probing {
+            lanes,
+            attached,
+            loader,
+        }
     });
-    probing.lanes.load(builtins, package);
+    // When `start` just initialized with `builtins` alone and `package` is `None`, the built-in
+    // runtime is already installed on the probe thread; avoid compiling it a second time.
+    if !initialized_here || package.is_some() {
+        probing.loader.enqueue(builtins.clone(), package.cloned());
+    }
 }
 
 /// Loads the runtime again from `builtins` and `package`, the built-in packages and the package
 /// of the generation that serves from now on.
 pub(crate) fn serve(builtins: &Package, package: Option<&Package>) {
     if let Some(probing) = PROBING.get() {
-        probing.lanes.load(builtins, package);
+        probing.loader.enqueue(builtins.clone(), package.cloned());
     }
 }
 
@@ -132,7 +210,7 @@ impl Lanes {
     /// The lanes, a step lane of `capacity` spans, and the receiving sides the probe thread
     /// reads ([`run`]); the spans dropped are counted in `dropped`.
     fn new(capacity: usize, dropped: &'static Dropped) -> (Self, Received) {
-        let (requests, requests_received) = crossbeam_channel::unbounded();
+        let (requests, requests_received) = crossbeam_channel::bounded(REQUEST_QUEUE);
         let (steps, steps_received) = crossbeam_channel::bounded(capacity);
         let lanes = Self {
             requests,
@@ -147,10 +225,9 @@ impl Lanes {
         (lanes, received)
     }
 
-    fn load(&self, builtins: &Package, package: Option<&Package>) {
-        let _ = self
-            .requests
-            .send(Message::Load(builtins.clone(), package.cloned()));
+    #[cfg(test)]
+    fn install(&self, runtime: Runtime) {
+        let _ = self.requests.send(Message::Install(Box::new(runtime)));
     }
 
     /// Hands a step span to the thread, or counts it dropped when the thread is behind by the
@@ -161,22 +238,37 @@ impl Lanes {
         }
     }
 
-    /// Hands a request's span to the thread; the request lane takes every one.
+    /// Hands a request's span to the thread; drops and counts if the bounded queue is full.
     fn close_request(&self, closed: Closed) {
-        let _ = self.requests.send(Message::Close(Box::new(closed)));
+        if let Err(TrySendError::Full(_)) = self.requests.try_send(Message::Close(Box::new(closed)))
+        {
+            self.dropped.add(1);
+        }
     }
 
-    /// Closes a request's span on the thread and waits for the samples it produced.
+    /// Closes a request's span on the thread and waits up to [`CLOSE_SYNC_TIMEOUT`] for the
+    /// samples it produced.
     fn close_sync(&self, closed: Closed) -> Vec<Sample> {
         let (reply, replied) = std::sync::mpsc::sync_channel(1);
         if self
             .requests
-            .send(Message::CloseSync(Box::new(closed), reply))
+            .try_send(Message::CloseSync(Box::new(closed), reply))
             .is_err()
         {
+            self.dropped.add(1);
             return Vec::new();
         }
-        replied.recv().unwrap_or_default()
+        match replied.recv_timeout(CLOSE_SYNC_TIMEOUT) {
+            Ok(samples) => samples,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout_ms = CLOSE_SYNC_TIMEOUT.as_millis() as u64,
+                    "timed out waiting for probe close_sync"
+                );
+                Vec::new()
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        }
     }
 }
 
@@ -225,12 +317,11 @@ pub(crate) fn close_sync(closed: Closed) -> Vec<Sample> {
 /// It holds no runtime until the first [`Message::Load`], which [`start`] sends before any span:
 /// a span closed before a runtime loaded is observed by none and counted dropped.
 fn run(
+    mut runtime: Option<Runtime>,
     received: &Received,
     attached: &ArcSwap<Probes>,
     mut publish: impl FnMut(Lane, Vec<Sample>),
 ) {
-    let mut runtime: Option<Runtime> = None;
-
     // Hands `closed` to the runtime's probes and returns what they wrote; a span no runtime
     // observes yet is counted dropped.
     let close = |runtime: Option<&mut Runtime>, closed: Closed| {
@@ -255,16 +346,14 @@ fn run(
             Next::Message(Message::CloseSync(closed, reply)) => {
                 let _ = reply.send(close(runtime.as_mut(), *closed));
             }
-            Next::Message(Message::Load(builtins, package)) => {
-                if let Some(loaded) = loaded(&builtins, package.as_ref()) {
-                    attached.store(Arc::new(loaded.probes().clone()));
-                    tracing::info!(
-                        probes = ?loaded.probes().probes(),
-                        functions = ?loaded.probes().functions().collect::<Vec<_>>(),
-                        "the engine's probes are attached"
-                    );
-                    runtime = Some(loaded);
-                }
+            Next::Message(Message::Install(loaded)) => {
+                attached.store(Arc::new(loaded.probes().clone()));
+                tracing::info!(
+                    probes = ?loaded.probes().probes(),
+                    functions = ?loaded.probes().functions().collect::<Vec<_>>(),
+                    "the engine's probes are attached"
+                );
+                runtime = Some(*loaded);
             }
             Next::Ended => return,
         }
@@ -410,27 +499,56 @@ fn operator(path: &str) -> &str {
     path.split('/').next().unwrap_or(path)
 }
 
+/// Bounded cache of `(builtins, package) -> device probe points` that computes misses outside
+/// the mutex so concurrent callers never block on WASM loading under a global lock.
+#[derive(Default)]
+struct DevicePointsCache {
+    entries: HashMap<(Package, Option<Package>), Arc<BTreeSet<String>>>,
+    order: VecDeque<(Package, Option<Package>)>,
+}
+
+impl DevicePointsCache {
+    fn insert(&mut self, key: (Package, Option<Package>), value: Arc<BTreeSet<String>>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_DEVICE_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
 /// The device functions the probes of the built-in packages `builtins` and of `package` attach
 /// to: the kernels, the built-in module's functions, and the deployment module's functions whose
 /// calls inside `forward` a generation of those packages captures with stamps. Empty when their
 /// probes attach to none.
 pub(crate) fn device(builtins: &Package, package: Option<&Package>) -> Arc<BTreeSet<String>> {
-    /// The device functions of each pair of packages seen, by the pair.
-    type Points = std::collections::HashMap<(Package, Option<Package>), Arc<BTreeSet<String>>>;
-    static DEVICE: OnceLock<Mutex<Points>> = OnceLock::new();
+    static DEVICE: OnceLock<Mutex<DevicePointsCache>> = OnceLock::new();
 
     let key = (builtins.clone(), package.cloned());
-    let mut known = lock(DEVICE.get_or_init(Mutex::default));
-    if let Some(points) = known.get(&key) {
-        return Arc::clone(points);
+    let cache = DEVICE.get_or_init(Mutex::default);
+    if let Some(points) = lock(cache).entries.get(&key).cloned() {
+        return points;
     }
-    let points = Arc::new(
+
+    // Build outside the lock so concurrent callers do not stall behind WASM compilation.
+    let computed = Arc::new(
         loaded(builtins, package)
             .map(|runtime| points(&runtime))
             .unwrap_or_default(),
     );
-    known.insert(key, Arc::clone(&points));
-    points
+    let mut known = lock(cache);
+    if let Some(existing) = known.entries.get(&key).cloned() {
+        return existing;
+    }
+    known.insert(key, Arc::clone(&computed));
+    computed
 }
 
 /// The functions `runtime`'s probes attach to that no interface the loop calls by clock holds:
@@ -452,9 +570,10 @@ fn points(runtime: &Runtime) -> BTreeSet<String> {
 /// of `builtins` and `package` attach to, in the order a probed copy numbers them: what a rank's
 /// instance runs bracketed.
 pub(crate) fn module_functions(builtins: &Package, package: Option<&Package>) -> Vec<String> {
+    let kernel_prefix = registry::kernel_function("");
     device(builtins, package)
         .iter()
-        .filter(|function| !function.starts_with("kernel::"))
+        .filter(|function| !function.starts_with(kernel_prefix.name()))
         .cloned()
         .collect()
 }
@@ -528,7 +647,9 @@ mod tests {
     fn a_request_s_spans_are_observed_once_while_step_spans_overflow() {
         static DROPPED: Dropped = Dropped::new("dropped_total", "spans were dropped");
         let (lanes, received) = Lanes::new(2, &DROPPED);
-        lanes.load(&testkit::builtins::package(), None);
+        let built = loaded(&testkit::builtins::package(), None)
+            .expect("built-in probe runtime loads for test");
+        lanes.install(built);
 
         // The thread is behind: five step spans arrive at a lane of two.
         for step in 0..5 {
@@ -542,7 +663,7 @@ mod tests {
 
         let attached = ArcSwap::from_pointee(Probes::default());
         let mut published = Vec::new();
-        run(&received, &attached, |lane, samples| {
+        run(None, &received, &attached, |lane, samples| {
             assert!(
                 samples.is_empty() || lane == Lane::Requests,
                 "only the request spans write here: {samples:?}"
