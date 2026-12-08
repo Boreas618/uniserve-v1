@@ -27,19 +27,21 @@
 //! warmup, or hot generation updates — while preserving the full [`SymmetricWindow`] contract
 //! (`unicast`, `multicast`, contiguous `peers`, and per-rank `local`).
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use super::multicast::{
-    CU_MULTICAST_GRANULARITY_MINIMUM, CuMulticastObjectProp, Fill, MulticastApi, NOMINAL_BYTES,
-    RENDEZVOUS_TIMEOUT, Reservation, SymmetricHeap, SymmetricWindow, fill_device_memory, lcm,
-    map_and_grant_at, wait_condvar_timeout,
+    Fill, NOMINAL_BYTES, Reservation, SymmetricHeap, SymmetricWindow, fill_device_memory, lcm,
+    map_and_grant_at,
 };
+use super::rendezvous::{DEFAULT_RENDEZVOUS_TIMEOUT, LocalRendezvous};
 use super::{Communicator, DataType, HostExchange, ReduceOp, UniqueId};
-use crate::driver::{Driver, driver, in_context};
+use crate::driver::{
+    CU_MULTICAST_GRANULARITY_MINIMUM, CuMulticastObjectProp, Driver, driver, in_context,
+};
 use crate::memory::copy::{copy_from_host, copy_to_host, memset_d8};
 use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
 use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
@@ -52,7 +54,7 @@ use crate::{
 /// Default per-rank MNNVL fabric multicast arena extent (384 MiB = 192 × 2 MiB granules): covers
 /// all built-in and model symmetric collective buffers plus zero-barrier 3-ring peer-unicast
 /// Lamport 2-shot rings (`<= 120 MiB`) with spare granules for hot updates while using < 0.2% of HBM.
-const ARENA_BYTES: usize = 384 * 1024 * 1024;
+const DEFAULT_ARENA_BYTES: usize = 384 * 1024 * 1024;
 
 /// Byte length of a CUDA `CUmemFabricHandle`.
 const FABRIC_HANDLE_BYTES: usize = 64;
@@ -249,7 +251,7 @@ impl FabricTransport<'_> {
         match self {
             Self::Host { exchange, size } => {
                 let expected = size_of::<u64>() * *size;
-                let gathered = exchange.all_gather(&value.to_ne_bytes())?;
+                let gathered = exchange.all_gather(&value.to_le_bytes())?;
                 if gathered.len() != expected {
                     return Err(Error::invalid(format!(
                         "fabric host all_reduce_min returned {} bytes, expected {expected}",
@@ -264,7 +266,7 @@ impl FabricTransport<'_> {
                 }
                 let mut minimum = u64::MAX;
                 for &chunk in chunks {
-                    minimum = minimum.min(u64::from_ne_bytes(chunk));
+                    minimum = minimum.min(u64::from_le_bytes(chunk));
                 }
                 Ok(minimum)
             }
@@ -308,28 +310,165 @@ struct CarvedBuffer {
     team: u64,
     /// Zeroed private memory for each local rank (indexed by `local_idx`), `None` if `local_bytes == 0`.
     locals: Vec<Option<PrivateAllocation>>,
+    /// Per local rank, weak lease marker tracking whether any live window references this buffer.
+    marks: Vec<Weak<()>>,
+    /// Team clock when carved and when last reserved (for superseded retirement).
+    made: u64,
+    used: u64,
+}
+
+impl CarvedBuffer {
+    fn idle(&self) -> bool {
+        self.marks.iter().all(|mark| mark.strong_count() == 0)
+    }
+}
+
+/// Inserts `[first, first + count)` into sorted non-overlapping `free_ranges`, coalescing any
+/// immediately adjacent spans.
+fn free_granule_range(free_ranges: &mut Vec<(usize, usize)>, first: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let pos = free_ranges.partition_point(|&(start, _)| start < first);
+    free_ranges.insert(pos, (first, count));
+    // Merge with next if contiguous.
+    if pos + 1 < free_ranges.len()
+        && free_ranges[pos].0 + free_ranges[pos].1 == free_ranges[pos + 1].0
+    {
+        free_ranges[pos].1 += free_ranges[pos + 1].1;
+        free_ranges.remove(pos + 1);
+    }
+    // Merge with previous if contiguous.
+    if pos > 0 && free_ranges[pos - 1].0 + free_ranges[pos - 1].1 == free_ranges[pos].0 {
+        free_ranges[pos - 1].1 += free_ranges[pos].1;
+        free_ranges.remove(pos);
+    }
+}
+
+/// Deterministic lowest-offset first-fit allocation of `count` contiguous granules from
+/// `free_ranges`.
+fn alloc_granule_range(free_ranges: &mut Vec<(usize, usize)>, count: usize) -> Option<usize> {
+    let idx = free_ranges.iter().position(|&(_, len)| len >= count)?;
+    let (start, len) = free_ranges[idx];
+    if len == count {
+        free_ranges.remove(idx);
+    } else {
+        free_ranges[idx] = (start + count, len - count);
+    }
+    Some(start)
+}
+
+/// Queues bounded-chunk teardown of retired `CarvedBuffer` team VAs (without releasing the
+/// arena's persistent physical granule handles).
+fn defer_retired_carved(
+    first_ctx: Option<PrimaryContext>,
+    ranks: usize,
+    gran: usize,
+    retired: Vec<CarvedBuffer>,
+) {
+    if retired.is_empty() || reclaim::discarding() {
+        return;
+    }
+    reclaim::defer(move || {
+        if reclaim::discarding() {
+            return Ok(());
+        }
+        let driver = driver()?;
+        let mut result = Ok(());
+        for carved in retired {
+            if reclaim::discarding() {
+                return result;
+            }
+            let total_granules = ranks * carved.granules;
+            let runs = unmap_chunk_runs(carved.team, total_granules, gran, UNMAP_CHUNK_GRANULES);
+            let step = |driver: &'static Driver| {
+                let mut local = Ok(());
+                for (addr, bytes) in runs {
+                    if reclaim::discarding() {
+                        return local;
+                    }
+                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                    // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside `carved.team`.
+                    local = local
+                        .and(driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"));
+                }
+                if !reclaim::discarding() {
+                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    // SAFETY: all slices of `carved.team` were unmapped above.
+                    local = local.and(driver.check(
+                        unsafe { driver.mem_address_free(carved.team, ranks * carved.bytes) },
+                        "cuMemAddressFree",
+                    ));
+                }
+                local
+            };
+            result = result.and(match first_ctx.as_ref() {
+                Some(ctx) => in_context(ctx.raw(), step),
+                None => step(driver),
+            });
+            drop(carved.locals);
+        }
+        result
+    });
 }
 
 struct FabricState {
     next_granule: usize,
+    /// Sorted, coalesced retired granule spans `(first_granule, count)` available for deterministic
+    /// lowest-offset reuse when superseded buffers are retired.
+    free_ranges: Vec<(usize, usize)>,
+    clock: u64,
     /// Per-rank granule handles (`[ranks][num_granules]`): local ranks' handles are populated at
     /// init; remote ranks' handles are lazily imported from `remote_fabrics` on first carve.
     phys_handles: Vec<Vec<u64>>,
-    /// Every buffer carved under each name, one per reservation ([`SymmetricHeap::reserve`]).
+    /// Every active buffer carved under each name, one per reservation ([`SymmetricHeap::reserve`]).
     ///
-    /// A buffer a later reservation of its name superseded keeps its granules for the team's
-    /// life. Every process carves the same granules for the same reservations, in the order
-    /// its ranks reserve them, with no exchange between the processes; which buffers a
-    /// process's generations still lease is its own, so a carving decided by it could differ
-    /// between processes. The arena's spare granules hold the buffers a generation update
-    /// resizes, and a reservation past the arena is refused, naming it.
+    /// Every process carves the same granules for the same canonical reservation sequence; when
+    /// the bump cursor reaches `num_granules`, superseded idle buffers retire into `free_ranges`
+    /// for lowest-offset reuse, and [`FabricTeam::layout_digest`] verifies cross-host agreement.
     map: BTreeMap<String, Vec<CarvedBuffer>>,
+}
+
+impl FabricState {
+    fn find_mut(&mut self, name: &str, reservation: &Reservation) -> Option<&mut CarvedBuffer> {
+        self.clock += 1;
+        let clock = self.clock;
+        let carved = self
+            .map
+            .get_mut(name)?
+            .iter_mut()
+            .find(|carved| carved.reservation == *reservation)?;
+        carved.used = clock;
+        Some(carved)
+    }
+
+    /// Retires superseded idle buffers (matching `multicast::Buffers::retire`) and returns their
+    /// `CarvedBuffer`s for deferred VA teardown while inserting their granule ranges into
+    /// `free_ranges`.
+    fn retire_superseded(&mut self) -> Vec<CarvedBuffer> {
+        let mut all_retired = Vec::new();
+        for buffers in self.map.values_mut() {
+            let Some(newest) = buffers.iter().map(|c| c.made).max() else {
+                continue;
+            };
+            let (retired, kept): (Vec<CarvedBuffer>, Vec<CarvedBuffer>) = std::mem::take(buffers)
+                .into_iter()
+                .partition(|c| c.made < newest && c.used < newest && c.idle());
+            *buffers = kept;
+            for buf in retired {
+                free_granule_range(&mut self.free_ranges, buf.first_granule, buf.granules);
+                all_retired.push(buf);
+            }
+        }
+        all_retired
+    }
 }
 
 /// Process-shared MNNVL fabric multicast arena backing all local ranks of a multi-process
 /// communicator.
 pub(super) struct FabricTeam {
-    api: &'static MulticastApi,
     ranks: usize,
     granularity: usize,
     num_granules: usize,
@@ -344,6 +483,10 @@ pub(super) struct FabricTeam {
     local_slices: Vec<LocalSlice>,
     /// Read-write access descriptors for every local device in this process.
     local_access: Vec<sys::CUmemAccessDesc>,
+    /// Serializes cold buffer carves while keeping [`Self::state`] unlocked across driver VMM
+    /// imports, mappings, and fills so concurrent [`Self::reserved`] and [`Self::layout_digest`]
+    /// queries never stall.
+    carve_lock: Mutex<()>,
     state: Mutex<FabricState>,
 }
 
@@ -373,38 +516,130 @@ impl FabricTeam {
         local_idx: usize,
         lender: &Lender,
     ) -> Result<SymmetricWindow> {
-        let mut state = lock(&self.state);
-        if let Some(carved) = Self::find(&state, name, &reservation) {
-            return Ok(self.window(carved, rank, local_idx, lender));
+        {
+            let mut state = lock(&self.state);
+            if let Some(carved) = state.find_mut(name, &reservation) {
+                return Ok(self.window(carved, rank, local_idx, lender));
+            }
+        }
+
+        let _carving = lock(&self.carve_lock);
+        {
+            let mut state = lock(&self.state);
+            if let Some(carved) = state.find_mut(name, &reservation) {
+                return Ok(self.window(carved, rank, local_idx, lender));
+            }
         }
 
         let bytes = self.extent(reservation.bytes)?;
         let granules = bytes / self.granularity;
-        let first_granule = state.next_granule;
-        let end_granule = first_granule.checked_add(granules).ok_or_else(|| {
-            Error::invalid(format!(
-                "symmetric buffer `{name}` ({bytes} bytes) overflows fabric arena"
-            ))
-        })?;
-        if end_granule > self.num_granules {
-            return Err(Error::invalid(format!(
-                "symmetric buffer `{name}` ({reservation}: {bytes} bytes at granule \
-                 {first_granule}) exceeds the {}-byte fabric multicast arena, whose granules hold \
-                 every buffer carved in the communicator's life",
-                self.arena_bytes
-            )));
-        }
 
-        let carved = self.carve(
-            &mut state.phys_handles,
+        // Allocate granule span under short `self.state` lock; if the bump cursor would overflow
+        // the arena, flush deferred drops outside the lock and retire superseded idle buffers.
+        let (first_granule, from_free_list, snapshot_handles) = {
+            let try_checkout = |state: &mut FabricState| -> Option<(usize, bool)> {
+                if let Some(first) = alloc_granule_range(&mut state.free_ranges, granules) {
+                    return Some((first, true));
+                }
+                let end = state.next_granule.checked_add(granules)?;
+                if end <= self.num_granules {
+                    let first = state.next_granule;
+                    state.next_granule = end;
+                    return Some((first, false));
+                }
+                None
+            };
+
+            let initial = {
+                let mut state = lock(&self.state);
+                if let Some(carved) = state.find_mut(name, &reservation) {
+                    return Ok(self.window(carved, rank, local_idx, lender));
+                }
+                try_checkout(&mut state).map(|(first, reused)| {
+                    let handles: Vec<Vec<u64>> = state
+                        .phys_handles
+                        .iter()
+                        .take(self.ranks)
+                        .map(|r| r[first..first + granules].to_vec())
+                        .collect();
+                    (first, reused, handles)
+                })
+            };
+
+            match initial {
+                Some(checked_out) => checked_out,
+                None => {
+                    reclaim::flush()?;
+                    let (retired, checked_out) = {
+                        let mut state = lock(&self.state);
+                        if let Some(carved) = state.find_mut(name, &reservation) {
+                            return Ok(self.window(carved, rank, local_idx, lender));
+                        }
+                        let retired = state.retire_superseded();
+                        let checked_out = try_checkout(&mut state).map(|(first, reused)| {
+                            let handles: Vec<Vec<u64>> = state
+                                .phys_handles
+                                .iter()
+                                .take(self.ranks)
+                                .map(|r| r[first..first + granules].to_vec())
+                                .collect();
+                            (first, reused, handles)
+                        });
+                        (retired, checked_out)
+                    };
+                    let first_ctx = self.local_slices.first().map(|s| s.context.clone());
+                    defer_retired_carved(first_ctx, self.ranks, self.granularity, retired);
+                    checked_out.ok_or_else(|| {
+                        Error::invalid(format!(
+                            "symmetric buffer `{name}` ({reservation}: {bytes} bytes) exceeds the \
+                             {}-byte fabric multicast arena",
+                            self.arena_bytes
+                        ))
+                    })?
+                }
+            }
+        };
+
+        // Run all CUDA VMM imports, mappings, fills, and local allocations OUTSIDE `self.state`.
+        let carved_res = self.carve_unlocked(
+            snapshot_handles,
             first_granule,
             granules,
+            from_free_list,
             reservation,
-        )?;
-        let window = self.window(&carved, rank, local_idx, lender);
-        state.next_granule = end_granule;
-        state.map.entry(name.to_owned()).or_default().push(carved);
-        Ok(window)
+        );
+
+        let mut state = lock(&self.state);
+        match carved_res {
+            Ok((mut carved, newly_imported)) => {
+                for (r, g, owned) in newly_imported {
+                    if state.phys_handles[r][g] == 0 {
+                        state.phys_handles[r][g] = owned.into_raw();
+                    }
+                }
+                state.clock += 1;
+                carved.made = state.clock;
+                carved.used = state.clock;
+                let window = self.window(&mut carved, rank, local_idx, lender);
+                state.map.entry(name.to_owned()).or_default().push(carved);
+                Ok(window)
+            }
+            Err((err, newly_imported)) => {
+                // Keep any validly imported remote fabric handles cached for future carves and
+                // return the uncommitted granule range back to `state`.
+                for (r, g, owned) in newly_imported {
+                    if state.phys_handles[r][g] == 0 {
+                        state.phys_handles[r][g] = owned.into_raw();
+                    }
+                }
+                if !from_free_list && first_granule + granules == state.next_granule {
+                    state.next_granule = first_granule;
+                } else {
+                    free_granule_range(&mut state.free_ranges, first_granule, granules);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Deterministic 64-bit FNV-1a digest of every carved buffer's identity and granule range in
@@ -427,19 +662,6 @@ impl FabricTeam {
         )
     }
 
-    /// The buffer of `name` that `reservation` states, when one was carved.
-    fn find<'a>(
-        state: &'a FabricState,
-        name: &str,
-        reservation: &Reservation,
-    ) -> Option<&'a CarvedBuffer> {
-        state
-            .map
-            .get(name)?
-            .iter()
-            .find(|carved| carved.reservation == *reservation)
-    }
-
     pub(super) fn reserved(
         &self,
         name: &str,
@@ -448,60 +670,77 @@ impl FabricTeam {
         local_idx: usize,
         lender: &Lender,
     ) -> Option<SymmetricWindow> {
-        let state = lock(&self.state);
-        let carved = Self::find(&state, name, &reservation)?;
+        let mut state = lock(&self.state);
+        let carved = state.find_mut(name, &reservation)?;
         Some(self.window(carved, rank, local_idx, lender))
     }
 
-    fn carve(
+    /// Carves `[first_granule .. first_granule + granules)` OUTSIDE `self.state`, returning any
+    /// newly imported remote fabric handles on both `Ok` and `Err` so they are never leaked.
+    #[allow(clippy::type_complexity)]
+    fn carve_unlocked(
         &self,
-        phys_handles: &mut [Vec<u64>],
+        mut handles: Vec<Vec<u64>>,
         first_granule: usize,
         granules: usize,
+        reused: bool,
         reservation: Reservation,
-    ) -> Result<CarvedBuffer> {
+    ) -> std::result::Result<
+        (CarvedBuffer, Vec<(usize, usize, OwnedAllocationHandle)>),
+        (Error, Vec<(usize, usize, OwnedAllocationHandle)>),
+    > {
         let gran = self.granularity;
         let bytes = granules * gran;
-        let team_bytes = bytes
-            .checked_mul(self.ranks)
-            .ok_or_else(|| Error::invalid("fabric symmetric team range size overflow"))?;
+        let Some(team_bytes) = bytes.checked_mul(self.ranks) else {
+            return Err((
+                Error::invalid("fabric symmetric team range size overflow"),
+                Vec::new(),
+            ));
+        };
         let first_ctx = self.local_slices[0].context.raw();
+        let mut newly_imported: Vec<(usize, usize, OwnedAllocationHandle)> = Vec::new();
 
         // Lazily import any remote rank's fabric handles needed for `[first_granule .. end)`.
-        in_context(first_ctx, |driver| {
-            for (rank_handles, rank_fabrics) in phys_handles
+        let import_res = in_context(first_ctx, |driver| {
+            let _background = crate::driver_gate::enter_background("fabric_vmm_setup");
+            for (r, (rank_handles, rank_fabrics)) in handles
                 .iter_mut()
                 .zip(&self.remote_fabrics)
                 .take(self.ranks)
+                .enumerate()
             {
-                for (handle, fab) in rank_handles
-                    .iter_mut()
-                    .zip(rank_fabrics)
-                    .skip(first_granule)
-                    .take(granules)
-                {
+                for (j, handle) in rank_handles.iter_mut().enumerate() {
                     if *handle == 0 {
-                        let imported = import_fabric(driver, fab)?;
-                        *handle = imported.into_raw();
+                        let g = first_granule + j;
+                        let imported = import_fabric(driver, &rank_fabrics[g])?;
+                        *handle = imported.raw();
+                        newly_imported.push((r, g, imported));
                     }
                 }
             }
             Ok(())
-        })?;
+        });
+        if let Err(err) = import_res {
+            return Err((err, newly_imported));
+        }
 
-        let reserved = in_context(first_ctx, |driver| {
+        let reserved = match in_context(first_ctx, |driver| {
+            let _background = crate::driver_gate::enter_background("fabric_vmm_setup");
             ReservedAddress::reserve(driver, team_bytes, gran)
-        })?;
+        }) {
+            Ok(reserved) => reserved,
+            Err(err) => return Err((err, newly_imported)),
+        };
         let team = reserved.address();
 
         // Map each rank's `granules` granule handles contiguously at `team + r * bytes + j * gran`
         // with `offset = 0, size = gran` (matching CUDA VMM's whole-handle `cuMemMap` contract).
         let mut mapped_addrs: Vec<u64> = Vec::with_capacity(self.ranks * granules);
         let map_result = in_context(first_ctx, |driver| {
-            for (r, rank_handles) in phys_handles.iter().enumerate() {
-                for j in 0..granules {
+            for (r, rank_handles) in handles.iter().enumerate() {
+                let _background = crate::driver_gate::enter_background("fabric_vmm_setup");
+                for (j, &handle) in rank_handles.iter().enumerate() {
                     let addr = team + (r * bytes + j * gran) as u64;
-                    let handle = rank_handles[first_granule + j];
                     map_and_grant_at(driver, addr, gran, 0, handle, &self.local_access)?;
                     mapped_addrs.push(addr);
                 }
@@ -511,6 +750,7 @@ impl FabricTeam {
         let unmap_all = |addrs: &[u64]| {
             let _ = in_context(first_ctx, |driver| {
                 for &addr in addrs {
+                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: every address in `addrs` was mapped for `gran` bytes above.
                     let _ = unsafe { driver.mem_unmap(addr, gran) };
@@ -521,12 +761,13 @@ impl FabricTeam {
         if let Err(err) = map_result {
             unmap_all(&mapped_addrs);
             drop(reserved);
-            return Err(err);
+            return Err((err, newly_imported));
         }
 
-        // `Fill::Zero` was already applied and barrier-synchronized across all hosts during
-        // `rendezvous_fabric`. Non-zero patterns fill each local rank's own slice here.
-        if reservation.fill != Fill::Zero {
+        // Fresh granules were zeroed and barrier-synchronized across all hosts during
+        // `rendezvous_fabric`. Non-zero fills and any granules recycled from `free_ranges` are
+        // filled here on each local rank's own slice.
+        if reused || reservation.fill != Fill::Zero {
             for slice in &self.local_slices {
                 let uc_addr = team + (slice.rank * bytes) as u64;
                 let fill_res = in_context(slice.context.raw(), |_| {
@@ -535,7 +776,7 @@ impl FabricTeam {
                 if let Err(err) = fill_res {
                     unmap_all(&mapped_addrs);
                     drop(reserved);
-                    return Err(err);
+                    return Err((err, newly_imported));
                 }
             }
         }
@@ -559,24 +800,30 @@ impl FabricTeam {
                 Err(err) => {
                     unmap_all(&mapped_addrs);
                     drop(reserved);
-                    return Err(err);
+                    return Err((err, newly_imported));
                 }
             }
         }
 
-        Ok(CarvedBuffer {
-            reservation,
-            first_granule,
-            granules,
-            bytes,
-            team: reserved.into_raw(),
-            locals,
-        })
+        Ok((
+            CarvedBuffer {
+                reservation,
+                first_granule,
+                granules,
+                bytes,
+                team: reserved.into_raw(),
+                locals,
+                marks: self.local_slices.iter().map(|_| Weak::new()).collect(),
+                made: 0,
+                used: 0,
+            },
+            newly_imported,
+        ))
     }
 
     fn window(
         &self,
-        carved: &CarvedBuffer,
+        carved: &mut CarvedBuffer,
         rank: usize,
         local_idx: usize,
         lender: &Lender,
@@ -588,11 +835,27 @@ impl FabricTeam {
             .as_ref()
             .map_or(0, PrivateAllocation::address);
         let local_bytes = carved.reservation.local_bytes;
+
+        let mark = carved.marks[local_idx].upgrade().unwrap_or_else(|| {
+            let mark = Arc::new(());
+            carved.marks[local_idx] = Arc::downgrade(&mark);
+            mark
+        });
+        // SAFETY: `carved.team` lives inside `FabricTeam` until the buffer retires (once all
+        // `marks` drop) or the team drops (after `lender` drains).
+        let held = unsafe {
+            lender.lease_symmetric(DeviceRange::new(
+                DevicePtr::from_address(carved.team),
+                self.ranks * carved.bytes,
+            ))
+        };
+        let buf_lender = Lender::keeping((held, mark));
         let lease = |address: u64, bytes: usize| {
-            // SAFETY: the ranges live inside `FabricTeam`, which `lender` keeps alive via
-            // `Lender::keeping(Arc::clone(&team))` until the last lease drops.
+            // SAFETY: ranges stay mapped while any lease holds `buf_lender` (which keeps both
+            // `mark` and `lender` alive).
             unsafe {
-                lender.lease_symmetric(DeviceRange::new(DevicePtr::from_address(address), bytes))
+                buf_lender
+                    .lease_symmetric(DeviceRange::new(DevicePtr::from_address(address), bytes))
             }
         };
         let local_lease = if local_bytes == 0 {
@@ -624,9 +887,9 @@ impl Drop for FabricTeam {
         let Some(mc_handle) = self.mc_handle.take() else {
             return;
         };
-        let api = self.api;
         let ranks = self.ranks;
         let gran = self.granularity;
+        let num_granules = self.num_granules;
         let arena_bytes = self.arena_bytes;
         let local_slices = std::mem::take(&mut self.local_slices);
         let (phys_handles, buffers) = {
@@ -646,7 +909,7 @@ impl Drop for FabricTeam {
             let first_ctx = local_slices.first().map(|s| s.context.raw());
 
             // 1. Unmap every carved buffer's contiguous `peers` range in bounded chunks under
-            // `driver_gate` and free its virtual address reservation.
+            // `enter_background()` + `driver_gate` and free its virtual address reservation.
             for carved in buffers.into_values().flatten() {
                 if reclaim::discarding() {
                     return result;
@@ -654,26 +917,24 @@ impl Drop for FabricTeam {
                 let total_granules = ranks * carved.granules;
                 let runs =
                     unmap_chunk_runs(carved.team, total_granules, gran, UNMAP_CHUNK_GRANULES);
-                let run_count = runs.len();
                 let step = |driver: &'static Driver| {
                     let mut local = Ok(());
-                    for (idx, (addr, bytes)) in runs.into_iter().enumerate() {
-                        {
-                            let _background =
-                                crate::driver_gate::enter_background("fabric_vmm_teardown");
-                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                            // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside
-                            // `carved.team` mapped in `carve`.
-                            local = local.and(
-                                driver
-                                    .check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
-                            );
+                    for (addr, bytes) in runs {
+                        if reclaim::discarding() {
+                            return local;
                         }
-                        if idx + 1 < run_count {
-                            std::thread::yield_now();
-                        }
+                        let _background =
+                            crate::driver_gate::enter_background("fabric_vmm_teardown");
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                        // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside
+                        // `carved.team` mapped in `carve_unlocked`.
+                        local = local.and(
+                            driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
+                        );
                     }
-                    {
+                    if !reclaim::discarding() {
+                        let _background =
+                            crate::driver_gate::enter_background("fabric_vmm_teardown");
                         let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                         // SAFETY: all slices of `carved.team` were unmapped above.
                         local = local.and(driver.check(
@@ -689,24 +950,35 @@ impl Drop for FabricTeam {
                 });
             }
 
-            // 2. Unmap multicast views and unbind local devices from the multicast object.
+            // 2. Unmap multicast views and unbind local devices in bounded <= 32 MiB chunks.
             for slice in &local_slices {
                 if reclaim::discarding() {
                     return result;
                 }
                 let step = in_context(slice.context.raw(), |driver| {
-                    let _background = crate::driver_gate::enter_background("multicast_vmm");
                     let mut local = Ok(());
                     if slice.mc_base != 0 {
-                        {
+                        for (addr, bytes) in unmap_chunk_runs(
+                            slice.mc_base,
+                            num_granules,
+                            gran,
+                            UNMAP_CHUNK_GRANULES,
+                        ) {
+                            if reclaim::discarding() {
+                                return local;
+                            }
+                            let _background =
+                                crate::driver_gate::enter_background("fabric_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                            // SAFETY: `mc_base` was mapped over `arena_bytes`.
-                            local = local.and(driver.check(
-                                unsafe { driver.mem_unmap(slice.mc_base, arena_bytes) },
-                                "cuMemUnmap",
-                            ));
+                            // SAFETY: `[addr, addr + bytes)` is a mapped chunk of `mc_base`.
+                            local = local.and(
+                                driver
+                                    .check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
+                            );
                         }
-                        {
+                        if !reclaim::discarding() {
+                            let _background =
+                                crate::driver_gate::enter_background("fabric_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                             // SAFETY: `mc_base` was reserved for `arena_bytes`.
                             local = local.and(driver.check(
@@ -715,12 +987,24 @@ impl Drop for FabricTeam {
                             ));
                         }
                     }
+                    for (offset, bytes) in
+                        unmap_chunk_runs(0, num_granules, gran, UNMAP_CHUNK_GRANULES)
                     {
+                        if reclaim::discarding() {
+                            return local;
+                        }
+                        let _background =
+                            crate::driver_gate::enter_background("fabric_vmm_teardown");
                         let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
-                        // SAFETY: this device bound its granules covering `[0, arena_bytes)` onto `mc_handle`.
+                        // SAFETY: this device bound `[offset, offset + bytes)` onto `mc_handle`.
                         local = local.and(driver.check(
                             unsafe {
-                                api.unbind(mc_handle.raw(), slice.dev_handle, 0, arena_bytes)
+                                driver.multicast_unbind(
+                                    mc_handle.raw(),
+                                    slice.dev_handle,
+                                    offset as usize,
+                                    bytes,
+                                )
                             },
                             "cuMulticastUnbind",
                         ));
@@ -728,12 +1012,11 @@ impl Drop for FabricTeam {
                     local
                 });
                 result = result.and(step);
-                std::thread::yield_now();
             }
 
             // 3. Release all physical handles (local + imported remote references) in bounded
-            // batches under `driver_gate`, then drop `mc_handle` so `OwnedAllocationHandle::drop`
-            // releases it after every unbind.
+            // batches under `enter_background()` + `driver_gate`, then drop `mc_handle` so
+            // `OwnedAllocationHandle::drop` releases it after every unbind.
             if !reclaim::discarding() {
                 let all_handles: Vec<u64> = phys_handles
                     .into_iter()
@@ -742,24 +1025,18 @@ impl Drop for FabricTeam {
                     .collect();
                 let release_all = |driver: &'static Driver| {
                     let mut local = Ok(());
-                    let chunks: Vec<&[u64]> = all_handles.chunks(RELEASE_BATCH_HANDLES).collect();
-                    let chunk_count = chunks.len();
-                    for (idx, chunk) in chunks.into_iter().enumerate() {
-                        {
-                            let _background =
-                                crate::driver_gate::enter_background("fabric_vmm_teardown");
-                            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-                            for &handle in chunk {
-                                // SAFETY: owned by this process and unbound/unmapped above.
-                                local =
-                                    local.and(driver.check(
-                                        unsafe { driver.mem_release(handle) },
-                                        "cuMemRelease",
-                                    ));
-                            }
+                    for chunk in all_handles.chunks(RELEASE_BATCH_HANDLES) {
+                        if reclaim::discarding() {
+                            return local;
                         }
-                        if idx + 1 < chunk_count {
-                            std::thread::yield_now();
+                        let _background =
+                            crate::driver_gate::enter_background("fabric_vmm_teardown");
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+                        for &handle in chunk {
+                            // SAFETY: owned by this process and unbound/unmapped above.
+                            local = local.and(
+                                driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease"),
+                            );
                         }
                     }
                     local
@@ -778,131 +1055,10 @@ impl Drop for FabricTeam {
     }
 }
 
-/// Process-local multi-GPU gathering barrier used between cross-host phases (never held across
-/// cross-host communication).
-struct LocalGatherState {
-    items: Vec<Option<Box<dyn std::any::Any + Send>>>,
-    arrived: usize,
-    done: bool,
-    aborted: bool,
-    result: Option<Arc<dyn std::any::Any + Send + Sync>>,
-}
-
-struct LocalGatherSlot {
-    state: Mutex<LocalGatherState>,
-    ready: Condvar,
-}
-
-type LocalGatherKey = ([u8; 128], u8);
-type LocalGatherTable = Mutex<HashMap<LocalGatherKey, Arc<LocalGatherSlot>>>;
-
-fn local_gather_table() -> &'static LocalGatherTable {
-    static TABLE: OnceLock<LocalGatherTable> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn local_gather<T, R>(
-    key: LocalGatherKey,
-    local_count: usize,
-    local_idx: usize,
-    item: T,
-    build: impl FnOnce(Vec<T>) -> Option<Arc<R>>,
-) -> Option<Arc<R>>
-where
-    T: Send + 'static,
-    R: Send + Sync + 'static,
-{
-    if local_count == 1 {
-        return build(vec![item]);
-    }
-
-    let slot = {
-        let mut table = lock(local_gather_table());
-        Arc::clone(table.entry(key).or_insert_with(|| {
-            Arc::new(LocalGatherSlot {
-                state: Mutex::new(LocalGatherState {
-                    items: (0..local_count).map(|_| None).collect(),
-                    arrived: 0,
-                    done: false,
-                    aborted: false,
-                    result: None,
-                }),
-                ready: Condvar::new(),
-            })
-        }))
-    };
-
-    let collected = {
-        let mut state = lock(&slot.state);
-        if state.aborted {
-            drop(state);
-            lock(local_gather_table()).remove(&key);
-            return None;
-        }
-        state.items[local_idx] = Some(Box::new(item));
-        state.arrived += 1;
-        if state.arrived == local_count {
-            let mut out = Vec::with_capacity(local_count);
-            for slot_item in &mut state.items {
-                let boxed = slot_item.take()?;
-                out.push(*boxed.downcast::<T>().ok()?);
-            }
-            Some(out)
-        } else {
-            None
-        }
-    };
-
-    if let Some(items) = collected {
-        let built = build(items);
-        let mut state = lock(&slot.state);
-        state.result = built
-            .as_ref()
-            .map(|r| Arc::clone(r) as Arc<dyn std::any::Any + Send + Sync>);
-        state.done = true;
-        slot.ready.notify_all();
-        drop(state);
-        lock(local_gather_table()).remove(&key);
-        return built;
-    }
-
-    let deadline = Instant::now() + RENDEZVOUS_TIMEOUT;
-    let mut state = lock(&slot.state);
-    while !state.done && !state.aborted {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            state.aborted = true;
-            slot.ready.notify_all();
-            break;
-        };
-        if remaining.is_zero() {
-            state.aborted = true;
-            slot.ready.notify_all();
-            break;
-        }
-        let wait_res;
-        (state, wait_res) = wait_condvar_timeout(&slot.ready, state, remaining);
-        if wait_res.timed_out() && !state.done {
-            state.aborted = true;
-            slot.ready.notify_all();
-            break;
-        }
-    }
-    if state.aborted {
-        drop(state);
-        lock(local_gather_table()).remove(&key);
-        return None;
-    }
-    state
-        .result
-        .as_ref()
-        .and_then(|r| Arc::clone(r).downcast::<R>().ok())
-}
-
 /// RAII guard for one local rank's bound granule handles + multicast mapping prior to handover
 /// into [`FabricTeam`]: if any peer fails during Phase 3/4, `Drop` unmaps `mc_base`, unbinds the
-/// device's bound bytes from `mc_handle`, and drops all granule handles cleanly.
+/// device's bound bytes from `mc_handle` in bounded chunks, and drops all granule handles cleanly.
 struct BoundLocal {
-    api: &'static MulticastApi,
     mc_handle: Arc<OwnedAllocationHandle>,
     rank: usize,
     device: DeviceId,
@@ -943,12 +1099,20 @@ impl Drop for BoundLocal {
         }
         let _ = in_context(self.context.raw(), |driver| {
             if self.mc_base != 0 {
-                {
+                let total_granules = self.arena_bytes / self.gran;
+                for (addr, bytes) in unmap_chunk_runs(
+                    self.mc_base,
+                    total_granules,
+                    self.gran,
+                    UNMAP_CHUNK_GRANULES,
+                ) {
+                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                    // SAFETY: `mc_base` was mapped over `arena_bytes`.
-                    let _ = unsafe { driver.mem_unmap(self.mc_base, self.arena_bytes) };
+                    // SAFETY: `[addr, addr + bytes)` was mapped inside `mc_base`.
+                    let _ = unsafe { driver.mem_unmap(addr, bytes) };
                 }
                 {
+                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `arena_bytes`.
                     let _ = unsafe { driver.mem_address_free(self.mc_base, self.arena_bytes) };
@@ -956,13 +1120,21 @@ impl Drop for BoundLocal {
                 self.mc_base = 0;
             }
             if self.bound_granules > 0 {
-                let bound_bytes = self.bound_granules * self.gran;
-                let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
-                // SAFETY: granules `[0 .. bound_granules)` were bound onto `mc_handle`.
-                let _ = unsafe {
-                    self.api
-                        .unbind(self.mc_handle.raw(), self.dev_handle, 0, bound_bytes)
-                };
+                for (offset, bytes) in
+                    unmap_chunk_runs(0, self.bound_granules, self.gran, UNMAP_CHUNK_GRANULES)
+                {
+                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
+                    let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
+                    // SAFETY: granules `[0 .. bound_granules)` were bound onto `mc_handle`.
+                    let _ = unsafe {
+                        driver.multicast_unbind(
+                            self.mc_handle.raw(),
+                            self.dev_handle,
+                            offset as usize,
+                            bytes,
+                        )
+                    };
+                }
                 self.bound_granules = 0;
             }
             Ok(())
@@ -971,18 +1143,11 @@ impl Drop for BoundLocal {
     }
 }
 
-/// Shared handle holder passed from Phase 2c (`local_gather`) to Phase 3a.
-struct SharedMcHandle {
-    handle: Arc<OwnedAllocationHandle>,
-}
-
 /// Probe local device's fabric multicast support and return `Some(local_gran)` when capable.
-fn probe_local_fabric(
-    api: &'static MulticastApi,
-    driver: &'static Driver,
-    device: DeviceId,
-    size: usize,
-) -> Option<usize> {
+fn probe_local_fabric(driver: &'static Driver, device: DeviceId, size: usize) -> Option<usize> {
+    if !driver.supports_multicast() {
+        return None;
+    }
     if device.attribute(DeviceAttribute::MulticastSupported).ok()? == 0 {
         return None;
     }
@@ -1006,7 +1171,11 @@ fn probe_local_fabric(
         .check(
             // SAFETY: driver reads `mc_prop` and writes minimum multicast granularity.
             unsafe {
-                api.get_granularity(&mut mc_gran, &mc_prop, CU_MULTICAST_GRANULARITY_MINIMUM)
+                driver.multicast_get_granularity(
+                    &mut mc_gran,
+                    &mc_prop,
+                    CU_MULTICAST_GRANULARITY_MINIMUM,
+                )
             },
             "cuMulticastGetGranularity",
         )
@@ -1049,7 +1218,15 @@ pub(super) fn rendezvous_fabric_with_exchange(
         exchange,
         size: size_usize,
     };
-    rendezvous_fabric(device, size, rank, &transport, id)
+    rendezvous_fabric(
+        device,
+        size,
+        rank,
+        &transport,
+        id,
+        DEFAULT_ARENA_BYTES,
+        DEFAULT_RENDEZVOUS_TIMEOUT,
+    )
 }
 
 /// Establish a cross-process / multi-host MNNVL fabric [`SymmetricHeap`] over an already-initialized
@@ -1064,7 +1241,15 @@ pub(super) fn rendezvous_fabric_over_nccl(
 ) -> Option<SymmetricHeap> {
     let stream = Stream::with_least_priority(device).ok()?;
     let transport = FabricTransport::Nccl { comm, stream };
-    rendezvous_fabric(device, size, rank, &transport, id)
+    rendezvous_fabric(
+        device,
+        size,
+        rank,
+        &transport,
+        id,
+        DEFAULT_ARENA_BYTES,
+        DEFAULT_RENDEZVOUS_TIMEOUT,
+    )
 }
 
 /// Establish a cross-process / multi-host MNNVL fabric [`SymmetricHeap`] over `transport`.
@@ -1081,24 +1266,31 @@ fn rendezvous_fabric(
     rank: i32,
     transport: &FabricTransport<'_>,
     id: &UniqueId,
+    requested_arena_bytes: usize,
+    timeout: Duration,
 ) -> Option<SymmetricHeap> {
+    type McGatherItem = (DeviceId, i32, Option<OwnedAllocationHandle>);
+    static PHASE2C_GATHER: LazyLock<
+        LocalRendezvous<[u8; 128], McGatherItem, OwnedAllocationHandle>,
+    > = LazyLock::new(LocalRendezvous::new);
+    static PHASE4A_GATHER: LazyLock<LocalRendezvous<[u8; 128], BoundLocal, FabricTeam>> =
+        LazyLock::new(LocalRendezvous::new);
+
     let size_usize = usize::try_from(size).ok()?;
     let rank_usize = usize::try_from(rank).ok()?;
-    if size_usize < 2 || rank_usize >= size_usize {
+    if size_usize < 2 || rank_usize >= size_usize || requested_arena_bytes == 0 {
         return None;
     }
-    let api = MulticastApi::get();
     let driver_res = driver().ok();
 
-    // Phase 1: Exchange `(ok, local_gran, proc_tag)` across all ranks.
+    // Phase 1: Exchange `(ok, local_gran, proc_tag)` across all ranks in explicit little-endian
+    // wire order so heterogeneous hosts never misinterpret metadata.
     let my_tag = process_tag();
-    let local_gran = api
-        .zip(driver_res)
-        .and_then(|(a, d)| probe_local_fabric(a, d, device, size_usize));
+    let local_gran = driver_res.and_then(|d| probe_local_fabric(d, device, size_usize));
     let mut send_p1 = [0_u8; 24];
-    send_p1[0..8].copy_from_slice(&(u64::from(local_gran.is_some())).to_ne_bytes());
-    send_p1[8..16].copy_from_slice(&(local_gran.unwrap_or(0) as u64).to_ne_bytes());
-    send_p1[16..24].copy_from_slice(&my_tag.to_ne_bytes());
+    send_p1[0..8].copy_from_slice(&(u64::from(local_gran.is_some())).to_le_bytes());
+    send_p1[8..16].copy_from_slice(&(local_gran.unwrap_or(0) as u64).to_le_bytes());
+    send_p1[16..24].copy_from_slice(&my_tag.to_le_bytes());
 
     let mut recv_p1 = vec![0_u8; size_usize * 24];
     transport.all_gather(&send_p1, &mut recv_p1).ok()?;
@@ -1107,9 +1299,9 @@ fn rendezvous_fabric(
     let mut local_ranks = Vec::new();
     for r in 0..size_usize {
         let base = r * 24;
-        let ok = u64::from_ne_bytes(recv_p1[base..base + 8].try_into().ok()?);
-        let g = u64::from_ne_bytes(recv_p1[base + 8..base + 16].try_into().ok()?) as usize;
-        let tag = u64::from_ne_bytes(recv_p1[base + 16..base + 24].try_into().ok()?);
+        let ok = u64::from_le_bytes(recv_p1[base..base + 8].try_into().ok()?);
+        let g = u64::from_le_bytes(recv_p1[base + 8..base + 16].try_into().ok()?) as usize;
+        let tag = u64::from_le_bytes(recv_p1[base + 16..base + 24].try_into().ok()?);
         if ok == 0 || g == 0 {
             return None;
         }
@@ -1120,9 +1312,11 @@ fn rendezvous_fabric(
     }
     let local_idx = local_ranks.iter().position(|&r| r == rank_usize)?;
     let local_count = local_ranks.len();
-    let api = api?;
     let driver = driver_res?;
-    let arena_bytes = ARENA_BYTES.checked_next_multiple_of(global_gran)?;
+    if !driver.supports_multicast() {
+        return None;
+    }
+    let arena_bytes = requested_arena_bytes.checked_next_multiple_of(global_gran)?;
     let num_granules = arena_bytes / global_gran;
 
     // Phase 2a-b: Rank 0 creates the fabric multicast object and broadcasts its 64-byte handle.
@@ -1143,7 +1337,7 @@ fn rendezvous_fabric(
                 let _gate = crate::driver_gate::enter_driver_op("cuMulticastCreate");
                 driver.check(
                     // SAFETY: `prop` is valid for CUDA 13 `cuMulticastCreate`.
-                    unsafe { api.create(&mut raw, &prop) },
+                    unsafe { driver.multicast_create(&mut raw, &prop) },
                     "cuMulticastCreate",
                 )?;
             }
@@ -1154,7 +1348,7 @@ fn rendezvous_fabric(
         })();
         match created {
             Ok((owned, fabric)) => {
-                mc_bcast[0..8].copy_from_slice(&1_u64.to_ne_bytes());
+                mc_bcast[0..8].copy_from_slice(&1_u64.to_le_bytes());
                 mc_bcast[8..].copy_from_slice(&fabric);
                 Some(owned)
             }
@@ -1165,7 +1359,7 @@ fn rendezvous_fabric(
     };
 
     transport.broadcast(&mut mc_bcast, 0).ok()?;
-    let mc_ok = u64::from_ne_bytes(mc_bcast[0..8].try_into().ok()?);
+    let mc_ok = u64::from_le_bytes(mc_bcast[0..8].try_into().ok()?);
     if mc_ok == 0 {
         return None;
     }
@@ -1174,11 +1368,12 @@ fn rendezvous_fabric(
     // Phase 2c: Within each process, import `mc_handle` once (or take rank 0's) and add every
     // local device (`cuMulticastAddDevice`).
     let dev_handle = device.handle().ok()?;
-    let shared_mc = local_gather(
-        (id.0, 1),
+    let shared_mc = PHASE2C_GATHER.gather(
+        id.0,
         local_count,
         local_idx,
         (device, dev_handle, rank0_mc),
+        timeout,
         |entries| {
             // Reject duplicate physical devices within one process.
             for (i, (dev, _, _)) in entries.iter().enumerate() {
@@ -1207,14 +1402,12 @@ fn rendezvous_fabric(
                 driver
                     .check(
                         // SAFETY: `mc_handle` is live and `dh` is a distinct local device.
-                        unsafe { api.add_device(mc_handle.raw(), dh) },
+                        unsafe { driver.multicast_add_device(mc_handle.raw(), dh) },
                         "cuMulticastAddDevice",
                     )
                     .ok()?;
             }
-            Some(Arc::new(SharedMcHandle {
-                handle: Arc::new(mc_handle),
-            }))
+            Some(Arc::new(mc_handle))
         },
     );
 
@@ -1228,9 +1421,10 @@ fn rendezvous_fabric(
     }
     let shared_mc = shared_mc?;
 
-    // Phase 3a: Each rank allocates `num_granules` fabric-exportable granules, binds each granule
-    // at `g * global_gran` onto `mc_handle`, maps its full multicast view, zeroes all granules,
-    // and exports their 64-byte fabric handles.
+    // Phase 3a: Each rank allocates `num_granules` fabric-exportable granules, exports their
+    // 64-byte fabric handles BEFORE binding onto `mc_handle` (so an export failure never releases
+    // a still-bound granule), binds each granule at `g * global_gran`, maps its multicast view,
+    // and zeroes all granules.
     let local_bound: Option<(BoundLocal, Vec<[u8; FABRIC_HANDLE_BYTES]>)> = (|| -> Result<_> {
         let reservation = private::reserve(device, arena_bytes as u64, NvmlPresence::Counted)?;
         let context = PrimaryContext::retain(device)?;
@@ -1238,8 +1432,7 @@ fn rendezvous_fabric(
         let alloc_prop =
             sys::CUmemAllocationProp::device(dev_handle, sys::CU_MEM_HANDLE_TYPE_FABRIC);
         let mut bound = BoundLocal {
-            api,
-            mc_handle: Arc::clone(&shared_mc.handle),
+            mc_handle: Arc::clone(&shared_mc),
             rank: rank_usize,
             device,
             context,
@@ -1259,50 +1452,47 @@ fn rendezvous_fabric(
         // interleave without stalls.
         for chunk_start in (0..num_granules).step_by(FABRIC_SETUP_CHUNK) {
             let chunk_end = (chunk_start + FABRIC_SETUP_CHUNK).min(num_granules);
-            {
-                let _background = crate::driver_gate::enter_background("fabric_vmm_setup");
-                let _window = private::lock_device_window(device);
-                for g in chunk_start..chunk_end {
-                    let (phys, fab) = {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
-                        let mut raw_phys = 0_u64;
-                        driver.check(
-                            // SAFETY: driver allocates one `global_gran`-sized fabric physical
-                            // granule.
-                            unsafe {
-                                driver.mem_create(&mut raw_phys, global_gran, &alloc_prop, 0)
-                            },
-                            "cuMemCreate",
-                        )?;
-                        // SAFETY: fresh physical allocation owned here.
-                        let phys = unsafe { OwnedAllocationHandle::from_raw(raw_phys) };
-                        if let Some(ref res) = bound.reservation {
-                            res.add_nvml_live(global_gran as u64);
-                        }
-                        driver.check(
-                            // SAFETY: all devices joined `mc_handle` before Phase 2d barrier.
-                            unsafe {
-                                api.bind_mem(
-                                    shared_mc.handle.raw(),
-                                    g * global_gran,
-                                    phys.raw(),
-                                    0,
-                                    global_gran,
-                                    0,
-                                )
-                            },
-                            "cuMulticastBindMem",
-                        )?;
-                        let fab = export_fabric(driver, phys.raw())?;
-                        (phys, fab)
-                    };
-                    bound.phys.push(phys);
-                    bound.bound_granules = g + 1;
-                    my_fabrics.push(fab);
+            let _background = crate::driver_gate::enter_background("fabric_vmm_setup");
+            let _window = private::lock_device_window(device);
+            for g in chunk_start..chunk_end {
+                let phys = {
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
+                    let mut raw_phys = 0_u64;
+                    driver.check(
+                        // SAFETY: driver allocates one `global_gran`-sized fabric physical granule.
+                        unsafe { driver.mem_create(&mut raw_phys, global_gran, &alloc_prop, 0) },
+                        "cuMemCreate",
+                    )?;
+                    // SAFETY: fresh physical allocation owned here.
+                    unsafe { OwnedAllocationHandle::from_raw(raw_phys) }
+                };
+                if let Some(ref res) = bound.reservation {
+                    res.add_nvml_live(global_gran as u64);
                 }
-            }
-            if chunk_end < num_granules {
-                std::thread::yield_now();
+                // Export BEFORE binding so an export failure drops an unbound `phys` cleanly.
+                let fab = export_fabric(driver, phys.raw())?;
+                {
+                    let _gate = crate::driver_gate::enter_driver_op("cuMulticastBindMem");
+                    driver.check(
+                        // SAFETY: all devices joined `mc_handle` before Phase 2d barrier.
+                        unsafe {
+                            driver.multicast_bind_mem(
+                                shared_mc.raw(),
+                                g * global_gran,
+                                phys.raw(),
+                                0,
+                                global_gran,
+                                0,
+                            )
+                        },
+                        "cuMulticastBindMem",
+                    )?;
+                }
+                // Record ownership and bound count immediately after `cuMulticastBindMem` so
+                // `BoundLocal::drop` strictly unbinds every bound granule before `cuMemRelease`.
+                bound.phys.push(phys);
+                bound.bound_granules = g + 1;
+                my_fabrics.push(fab);
             }
         }
 
@@ -1316,7 +1506,7 @@ fn rendezvous_fabric(
                 mc_res.address(),
                 arena_bytes,
                 0,
-                shared_mc.handle.raw(),
+                shared_mc.raw(),
                 std::slice::from_ref(&self_access),
             )?;
         }
@@ -1329,29 +1519,24 @@ fn rendezvous_fabric(
         let map_init_res = (|| -> Result<()> {
             for chunk_start in (0..num_granules).step_by(FABRIC_SETUP_CHUNK) {
                 let chunk_end = (chunk_start + FABRIC_SETUP_CHUNK).min(num_granules);
+                let _background = crate::driver_gate::enter_background("nccl_fabric_bg");
+                for (g, phys) in bound
+                    .phys
+                    .iter()
+                    .enumerate()
+                    .take(chunk_end)
+                    .skip(chunk_start)
                 {
-                    let _background = crate::driver_gate::enter_background("nccl_fabric_bg");
-                    for (g, phys) in bound
-                        .phys
-                        .iter()
-                        .enumerate()
-                        .take(chunk_end)
-                        .skip(chunk_start)
-                    {
-                        let addr = init_uc.address() + (g * global_gran) as u64;
-                        map_and_grant_at(
-                            driver,
-                            addr,
-                            global_gran,
-                            0,
-                            phys.raw(),
-                            std::slice::from_ref(&self_access),
-                        )?;
-                        mapped_init = g + 1;
-                    }
-                }
-                if chunk_end < num_granules {
-                    std::thread::yield_now();
+                    let addr = init_uc.address() + (g * global_gran) as u64;
+                    map_and_grant_at(
+                        driver,
+                        addr,
+                        global_gran,
+                        0,
+                        phys.raw(),
+                        std::slice::from_ref(&self_access),
+                    )?;
+                    mapped_init = g + 1;
                 }
             }
             let zero_stream = Stream::with_least_priority(device)?;
@@ -1362,23 +1547,16 @@ fn rendezvous_fabric(
         // Coalesce `cuMemUnmap` into bounded chunks through the serving-priority background lane
         // and `driver_gate`, releasing both between chunks so live collective graph launches on
         // co-resident slots interleave without driver-lock deadlocks or multi-hundred-ms stalls.
-        let unmap_runs = unmap_chunk_runs(
+        for (addr, bytes) in unmap_chunk_runs(
             init_uc.address(),
             mapped_init,
             global_gran,
             UNMAP_CHUNK_GRANULES,
-        );
-        let unmap_count = unmap_runs.len();
-        for (idx, (addr, bytes)) in unmap_runs.into_iter().enumerate() {
-            {
-                let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
-                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                // SAFETY: `[addr, addr + bytes)` is a contiguous prefix mapped immediately above.
-                let _ = unsafe { driver.mem_unmap(addr, bytes) };
-            }
-            if idx + 1 < unmap_count {
-                std::thread::yield_now();
-            }
+        ) {
+            let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
+            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+            // SAFETY: `[addr, addr + bytes)` is a contiguous prefix mapped immediately above.
+            let _ = unsafe { driver.mem_unmap(addr, bytes) };
         }
         drop(init_uc);
         map_init_res?;
@@ -1387,11 +1565,12 @@ fn rendezvous_fabric(
     })()
     .ok();
 
-    // Phase 3b: Exchange every rank's `(ok, [fabric; num_granules])`.
+    // Phase 3b: Exchange every rank's `(ok, [fabric; num_granules])` in explicit little-endian
+    // wire order.
     let per_rank_bytes = 8 + num_granules * FABRIC_HANDLE_BYTES;
     let mut send_p3 = vec![0_u8; per_rank_bytes];
     if let Some((_, ref fabs)) = local_bound {
-        send_p3[0..8].copy_from_slice(&1_u64.to_ne_bytes());
+        send_p3[0..8].copy_from_slice(&1_u64.to_le_bytes());
         for (g, fab) in fabs.iter().enumerate() {
             let dst = 8 + g * FABRIC_HANDLE_BYTES;
             send_p3[dst..dst + FABRIC_HANDLE_BYTES].copy_from_slice(fab);
@@ -1403,7 +1582,7 @@ fn rendezvous_fabric(
     let mut all_phys_fabrics = Vec::with_capacity(size_usize);
     for r in 0..size_usize {
         let base = r * per_rank_bytes;
-        let ok = u64::from_ne_bytes(recv_p3[base..base + 8].try_into().ok()?);
+        let ok = u64::from_le_bytes(recv_p3[base..base + 8].try_into().ok()?);
         if ok == 0 {
             return None;
         }
@@ -1420,11 +1599,12 @@ fn rendezvous_fabric(
 
     // Phase 4a: Assemble process-shared `Arc<FabricTeam>` holding local ranks' physical handles
     // directly and remote ranks' fabric descriptors for lazy per-carve import.
-    let team = local_gather(
-        (id.0, 2),
+    let team = PHASE4A_GATHER.gather(
+        id.0,
         local_count,
         local_idx,
         bound_local,
+        timeout,
         |mut locals| {
             locals.sort_by_key(|b| b.rank);
             let mut local_slices = Vec::with_capacity(locals.len());
@@ -1444,17 +1624,19 @@ fn rendezvous_fabric(
             }
 
             Some(Arc::new(FabricTeam {
-                api,
                 ranks: size_usize,
                 granularity: global_gran,
                 num_granules,
                 arena_bytes,
-                mc_handle: Some(Arc::clone(&shared_mc.handle)),
+                mc_handle: Some(Arc::clone(&shared_mc)),
                 remote_fabrics: all_phys_fabrics,
                 local_slices,
                 local_access,
+                carve_lock: Mutex::new(()),
                 state: Mutex::new(FabricState {
                     next_granule: 0,
+                    free_ranges: Vec::new(),
+                    clock: 0,
                     phys_handles,
                     map: BTreeMap::new(),
                 }),
@@ -1526,7 +1708,8 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
 
     use super::{
-        FabricTransport, Fill, HostExchange, Reservation, carved_layout_digest, unmap_chunk_runs,
+        FabricTransport, Fill, HostExchange, Reservation, alloc_granule_range,
+        carved_layout_digest, free_granule_range, unmap_chunk_runs,
     };
     use crate::Result;
 
@@ -1735,5 +1918,22 @@ mod tests {
             simulate_carve(&sorted_a, gran),
             simulate_carve(&sorted_b, gran)
         );
+    }
+
+    #[test]
+    fn granule_free_list_coalesces_adjacent_retired_spans_and_allocates_lowest_fit() {
+        let mut free = Vec::new();
+        free_granule_range(&mut free, 10, 4);
+        free_granule_range(&mut free, 2, 3);
+        free_granule_range(&mut free, 5, 5);
+        // [2, 5) + [5, 10) + [10, 14) must coalesce into one contiguous [2, 14) span.
+        assert_eq!(free, vec![(2, 12)]);
+
+        // Lowest-offset first-fit splits from the front.
+        assert_eq!(alloc_granule_range(&mut free, 4), Some(2));
+        assert_eq!(free, vec![(6, 8)]);
+        assert_eq!(alloc_granule_range(&mut free, 9), None);
+        assert_eq!(alloc_granule_range(&mut free, 8), Some(6));
+        assert!(free.is_empty());
     }
 }

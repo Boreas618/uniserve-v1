@@ -2004,60 +2004,6 @@ fn instantiation_and_update_costs_by_node_count() {
 }
 
 #[test]
-#[ignore = "requires a CUDA device and NCCL"]
-fn a_communicator_splits_into_a_subgroup_and_a_rank_left_out_gets_none() {
-    let _driver = exclusive_driver();
-    let id = UniqueId::new().unwrap();
-    let world = Communicator::init(DEVICE, 1, 0, &id).unwrap();
-    let tp = world
-        .split(&[0], 0)
-        .unwrap()
-        .expect("the only rank is in the subgroup");
-    assert_eq!((tp.rank(), tp.size()), (0, 1));
-
-    let stream = Stream::with_least_priority(DEVICE).unwrap();
-    let data = DeviceAllocation::linear(DEVICE, 16).unwrap();
-    let host = PinnedBuffer::new(DEVICE, 16).unwrap();
-    // SAFETY: the buffers outlive the synchronization below.
-    unsafe {
-        platform::fill_u32(&at(&data, 0, 16), 41, &stream)
-            .map(drop)
-            .unwrap()
-    };
-    // SAFETY: `data` outlives the synchronization below, which the collective precedes.
-    let words = unsafe { at(&data, 0, 16) };
-    tp.all_reduce(
-        &stream,
-        &words,
-        &words,
-        4,
-        platform::DataType::Int32,
-        ReduceOp::Min,
-    )
-    .unwrap();
-    // SAFETY: the buffer outlives the synchronization below.
-    unsafe {
-        platform::copy(&locked(&host, 0, 16), &at(&data, 0, 16), &stream)
-            .map(drop)
-            .unwrap()
-    };
-    stream.synchronize().unwrap();
-    let reduced: Vec<u32> = read(&host)
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| u32::from_ne_bytes(*word))
-        .collect();
-    assert_eq!(reduced, [41; 4]);
-
-    tp.destroy().unwrap();
-    // A rank outside the subgroup still takes part in the split, and NCCL
-    // hands it no communicator.
-    assert!(world.split(&[], 0).unwrap().is_none());
-    world.destroy().unwrap();
-}
-
-#[test]
 #[ignore = "requires a CUDA device"]
 fn the_sticky_error_probe_returns_from_another_thread() {
     let _driver = exclusive_driver();
@@ -2085,11 +2031,7 @@ fn the_sticky_error_probe_returns_from_another_thread() {
 /// back after the exchange.
 fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
     let device = DeviceId(rank);
-    let world = Communicator::init(device, 2, rank, &id).map_err(|error| error.to_string())?;
-    let group = world
-        .split(&[0, 1], rank)
-        .map_err(|error| error.to_string())?
-        .ok_or("both ranks are in the group")?;
+    let group = Communicator::init(device, 2, rank, &id).map_err(|error| error.to_string())?;
     assert_eq!((group.rank(), group.size()), (rank, 2));
 
     let stream = Stream::with_least_priority(device).map_err(|error| error.to_string())?;
@@ -2151,8 +2093,7 @@ fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
         .collect();
     assert_eq!(words, [100, 102, 120, 122], "rank {rank}");
 
-    group.destroy().map_err(|error| error.to_string())?;
-    world.destroy().map_err(|error| error.to_string())
+    group.destroy().map_err(|error| error.to_string())
 }
 
 /// Two ranks in one process, one thread per device: the shape the

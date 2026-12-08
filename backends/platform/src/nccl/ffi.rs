@@ -77,9 +77,6 @@ pub(super) struct Api {
         i32,
         *mut sys::ncclConfig_t,
     ) -> NcclResult,
-    /// `ncclCommSplit(comm, color, key, newcomm, config)`; a NULL config takes the defaults.
-    pub(super) comm_split:
-        unsafe extern "C" fn(Handle, i32, i32, *mut Handle, *mut sys::ncclConfig_t) -> NcclResult,
     pub(super) comm_destroy: unsafe extern "C" fn(Handle) -> NcclResult,
     pub(super) comm_abort: unsafe extern "C" fn(Handle) -> NcclResult,
     pub(super) all_reduce: Reduction,
@@ -125,7 +122,6 @@ pub(super) fn api() -> Result<&'static Api> {
                 get_version: symbol(&library, "ncclGetVersion")?,
                 get_unique_id: symbol(&library, "ncclGetUniqueId")?,
                 comm_init_rank_config: symbol(&library, "ncclCommInitRankConfig")?,
-                comm_split: symbol(&library, "ncclCommSplit")?,
                 comm_destroy: symbol(&library, "ncclCommDestroy")?,
                 comm_abort: symbol(&library, "ncclCommAbort")?,
                 all_reduce: symbol(&library, "ncclAllReduce")?,
