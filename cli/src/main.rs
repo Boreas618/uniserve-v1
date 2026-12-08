@@ -18,6 +18,7 @@
 //! command that starts threads takes them from here.
 
 mod cli;
+mod rpc;
 mod serve;
 mod stats;
 
@@ -49,18 +50,13 @@ use tikv_jemalloc_sys as _;
 pub(crate) fn shutdown_signal() -> CancellationToken {
     let token = CancellationToken::new();
     let shutdown = token.clone();
-    #[expect(
-        deprecated,
-        reason = "`AsyncFd::new` is deprecated for descriptors it does not own; `wake` is an \
-                  `OwnedFd` the `AsyncFd` owns until it drops it, and its replacement \
-                  `AsyncFd::register` is unsafe, which this crate forbids"
-    )]
-    let stopped = service::stop_signals().and_then(|(wake, _)| tokio::io::unix::AsyncFd::new(wake));
+    let stopped = service::stop_signals()
+        .and_then(|(wake, _)| tokio::net::unix::pipe::Receiver::from_owned_fd(wake));
     match stopped {
         Ok(wake) => {
             tokio::spawn(async move {
                 match wake.readable().await {
-                    Ok(_) => {
+                    Ok(()) => {
                         info!("received a shutdown signal (SIGINT or SIGTERM), shutting down...")
                     }
                     Err(error) => {
