@@ -46,7 +46,7 @@ pub const VARIABLE: &str = "HLSE_SYSROOT";
 /// The sysroot of an installation, relative to its prefix: the prefix's data directory of
 /// HLSE, as the GNU coding standards' `$(datadir)/<package>` places a program's
 /// architecture-independent data.
-pub const DATADIR: &str = "share/hlse";
+const DATADIR: &str = "share/hlse";
 
 /// The built-in packages' root package, relative to the sysroot.
 pub const BUILTINS: &str = "packages/builtins";

@@ -46,6 +46,7 @@
 #include <exception>
 
 #include "all_reduce_argmax.h"
+#include "hlse_device.h"
 #include "hlse_plan.h"
 #include "lamport.cuh"
 
@@ -970,21 +971,8 @@ int refuse(hlse_all_reduce_argmax_call* call, const char* message) {
 // which the launch refuses: the grid is sized to keep every CTA co-resident, which only the
 // device's own count guarantees. The plan entry fills it before any capture of a launch.
 int cached_sm_count() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
-    return 0;
-  }
-  int count = counts[device].load(std::memory_order_relaxed);
-  if (count > 0) {
-    return count;
-  }
-  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-      count <= 0) {
-    return 0;
-  }
-  counts[device].store(count, std::memory_order_relaxed);
-  return count;
+  static hlse::SmCountCache cache;
+  return cache.current();
 }
 
 template <typename T>

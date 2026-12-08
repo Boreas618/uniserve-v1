@@ -28,6 +28,7 @@
 // A group is one NVLink domain: every rank's window is peer-mapped, so DeepEP's
 // direct kernels run and its RDMA contexts are never requested.
 
+#include <hlse_device.h>
 #include <hlse_expert_exchange.h>
 #include <hlse_plan.h>
 
@@ -305,9 +306,6 @@ cudaError_t launch(Kernel kernel, int blocks, int threads, int shared, int clust
   return cudaLaunchKernelExC(&config, reinterpret_cast<const void*>(kernel), parameters);
 }
 
-/// The devices whose raised limits `raise_shared` records.
-constexpr int kMaxDevices = 64;
-
 /// Raises the dynamic shared-memory limit of the two DeepEP kernels a step in `mode` launches
 /// (the dispatch and its copy epilogue, or the combine and its reduce epilogue) to the
 /// `kSharedBytes` they take, once per device and mode. The limit is an attribute of the function
@@ -316,17 +314,14 @@ constexpr int kMaxDevices = 64;
 /// a launch on a device whose limits are raised changes nothing. Per-device records are atomic,
 /// as plan entries for different devices run on different threads at once.
 cudaError_t raise_shared(int64_t mode) {
-  static std::atomic<bool> raised[2][kMaxDevices]{};
+  static hlse::OncePerDevice raised[2];
   const int which = mode == HLSE_EXCHANGE_DISPATCH ? 0 : 1;
   int device = 0;
   cudaError_t status = cudaGetDevice(&device);
   if (status != cudaSuccess) {
     return status;
   }
-  if (device < 0 || device >= kMaxDevices) {
-    return cudaErrorInvalidDevice;
-  }
-  if (kSharedBytes <= 0 || raised[which][device].load(std::memory_order_acquire)) {
+  if (kSharedBytes <= 0 || raised[which].is_set(device)) {
     return cudaSuccess;
   }
   const void* kernels[2] = {
@@ -341,7 +336,7 @@ cudaError_t raise_shared(int64_t mode) {
       return status;
     }
   }
-  raised[which][device].store(true, std::memory_order_release);
+  raised[which].mark_set(device);
   return cudaSuccess;
 }
 
@@ -383,7 +378,8 @@ __global__ void received_kernel(int32_t* ids, const topk_idx_t* routes, const in
   }
 }
 
-int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message& error) {
+int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, cudaStream_t stream,
+             Message& error) {
   const HlseGroup* group = call->group;
   transport.rank = static_cast<int32_t>(call->rank);
   transport.device = call->device;
@@ -402,7 +398,7 @@ int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message&
     *allocation.where = base + cursor;
     cursor += (allocation.bytes + kPrivateAlign - 1) / kPrivateAlign * kPrivateAlign;
   }
-  cudaError_t cuda = cudaMemset(call->private_storage, 0, private_needed);
+  cudaError_t cuda = cudaMemsetAsync(call->private_storage, 0, private_needed, stream);
   if (cuda != cudaSuccess) {
     return cuda_refusal(error, "clearing the transport's private storage", cuda);
   }
@@ -450,7 +446,7 @@ int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message&
   }
   transport.buffer = static_cast<char*>(transport.workspace) + workspace_bytes;
 
-  cuda = cudaMemset(transport.workspace, 0, workspace_bytes);
+  cuda = cudaMemsetAsync(transport.workspace, 0, workspace_bytes, stream);
   if (cuda == cudaSuccess) {
     cuda = cudaHostAlloc(&transport.host_workspace, workspace_bytes, cudaHostAllocMapped);
   }
@@ -462,7 +458,7 @@ int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message&
   }
   std::memset(transport.host_workspace, 0, workspace_bytes);
 
-  cuda = cudaDeviceSynchronize();
+  cuda = cudaStreamSynchronize(stream);
   if (cuda != cudaSuccess) {
     return cuda_refusal(error, "the transport's setup", cuda);
   }
@@ -470,10 +466,10 @@ int32_t open(Transport& transport, const hlse_exchange_lifecycle* call, Message&
   if (group->barrier(group->handle) != 0) {
     return refuse(error, "expert_exchange's ranks did not meet after clearing their storage");
   }
-  cuda = launch(HLSE_BARRIER, 1, kBarrierThreads, 0, 1, true, false, cudaStream_t{nullptr},
+  cuda = launch(HLSE_BARRIER, 1, kBarrierThreads, 0, 1, true, false, stream,
                 transport.dev_comm, transport.window, transport.workspace, 0, transport.rank);
   if (cuda == cudaSuccess) {
-    cuda = cudaDeviceSynchronize();
+    cuda = cudaStreamSynchronize(stream);
   }
   if (cuda != cudaSuccess) {
     return cuda_refusal(error, "the first barrier", cuda);
@@ -497,7 +493,6 @@ int32_t check_shape(hlse_exchange_lifecycle* call) {
 
 extern "C" int32_t hlse_expert_exchange_create(hlse_exchange_lifecycle* call,
                                                    void* stream) {
-  (void)stream;
   if (call == nullptr) {
     return 1;
   }
@@ -512,7 +507,7 @@ extern "C" int32_t hlse_expert_exchange_create(hlse_exchange_lifecycle* call,
   if (transport == nullptr) {
     return refuse(call->error, "expert_exchange could not allocate its transport record");
   }
-  const int32_t opened = open(*transport, call, call->error);
+  const int32_t opened = open(*transport, call, reinterpret_cast<cudaStream_t>(stream), call->error);
   if (opened != 0) {
     cleanup_transport(*transport);
     std::free(transport);
@@ -558,14 +553,13 @@ extern "C" int32_t hlse_expert_exchange_restore(hlse_exchange_lifecycle* call,
 
 extern "C" int32_t hlse_expert_exchange_release(hlse_exchange_lifecycle* call,
                                                     void* stream) {
-  (void)stream;
   if (call == nullptr || call->transport == nullptr) {
     return 1;
   }
   auto* transport = static_cast<Transport*>(call->transport);
-  // A local drain does not retire a peer's remote reads, so every rank reaches this
-  // point before any rank's window goes.
-  cudaDeviceSynchronize();
+  // Drain only the transport's own stream so concurrent serving streams are never stalled,
+  // then meet peers on the host barrier before freeing any rank's symmetric window.
+  cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream));
   if (call->group != nullptr) {
     call->group->barrier(call->group->handle);
   }

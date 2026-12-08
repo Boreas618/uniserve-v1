@@ -61,6 +61,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "hlse_device.h"
 #include "hlse_planning.h"
 #include "hlse_selections.h"
 #include "mxfp8_gemm.h"
@@ -668,6 +669,20 @@ std::unique_ptr<Plan> build_plan(
 /// as does every other device's plan of it.
 class DeviceState {
  public:
+  ~DeviceState() { clear(); }
+
+  void clear() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    plans_.clear();
+    if (handle_ != nullptr) {
+      int device = 0;
+      if (cudaGetDevice(&device) == cudaSuccess) {
+        cublasLtDestroy(handle_);
+      }
+      handle_ = nullptr;
+    }
+  }
+
   /// The device's handle, created by its first use, outside a capture: creating it is host
   /// work a capture cannot record (the plan entry makes the first use).
   cublasLtHandle_t handle(bool capturing, std::string* error) {
@@ -726,25 +741,16 @@ class DeviceState {
   std::unordered_map<PlanKey, std::unique_ptr<Plan>, PlanKeyHash> plans_;
 };
 
+hlse::PerDevice<DeviceState>& device_states() {
+  static hlse::PerDevice<DeviceState> states;
+  return states;
+}
+
 /// The state of CUDA device `device` of this process; null for an index outside the devices the
 /// process sees. The table is made once, on first use, with one entry per device, and never
 /// changes after, so finding a device's entry takes no lock.
 DeviceState* device_state(int device) {
-  static std::vector<std::unique_ptr<DeviceState>> states = [] {
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess) {
-      count = 0;
-    }
-    std::vector<std::unique_ptr<DeviceState>> made;
-    for (int index = 0; index < count; ++index) {
-      made.push_back(std::make_unique<DeviceState>());
-    }
-    return made;
-  }();
-  if (device < 0 || static_cast<size_t>(device) >= states.size()) {
-    return nullptr;
-  }
-  return states[device].get();
+  return device_states().of(device);
 }
 
 /// A cuBLASLt algorithm as a planning record's key: its serialized description, which names the
@@ -1128,4 +1134,14 @@ extern "C" int32_t hlse_plan(HlseMxfp8GemmCall* call, struct hlse_plan* plan, vo
   plan->runs += 1;
   loaded().insert(device, algorithm);
   return 0;
+}
+
+extern "C" void hlse_unload() {
+  auto& states = device_states();
+  for (size_t device = 0; device < states.count(); ++device) {
+    if (DeviceState* state = states.of(static_cast<int>(device))) {
+      state->clear();
+    }
+  }
+  selection_table.store(nullptr, std::memory_order_release);
 }

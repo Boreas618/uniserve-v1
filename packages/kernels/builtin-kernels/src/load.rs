@@ -19,7 +19,7 @@ use hlse::{Error, Result, register};
 ///   ask for.
 ///
 /// A tensor stored in the requested type is checked against the model's declared shard shape.
-pub(crate) struct SafetensorsLoad;
+struct SafetensorsLoad;
 
 impl Kernel<Load> for SafetensorsLoad {
     fn launch(&self, a: LoadArgs<'_>) -> Result<()> {

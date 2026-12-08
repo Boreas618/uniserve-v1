@@ -8,6 +8,7 @@
 #include <cstddef>
 #include "tc.cuh"
 #include "weights.cuh"
+#include <hlse_device_ops.cuh>
 #include "hlse_pdl.h"
 
 namespace gdn {
@@ -119,11 +120,18 @@ __device__ __forceinline__ void tmem_alloc_keep(uint32_t* dst_smem, uint32_t nco
 // `Sync::mine`: a counter the stage's CTAs add one to once each is done (`stage_done`), which a later stage polls
 // after its own wait when it must also see a stage other than its predecessor complete (`ArP::exp_done`).
 struct Sync { uint32_t* mine; };
-__device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+__device__ __forceinline__ void pdl_launch() {
+  asm volatile("" ::: "memory");
+  hlse::pdl_trigger();
+  asm volatile("" ::: "memory");
+}
 template <bool Dependent = true>
 __device__ __forceinline__ void pdl_wait() {
   if (threadIdx.x < 32) {
-    if constexpr (Dependent) asm volatile("griddepcontrol.wait;" ::: "memory");
+    if constexpr (Dependent) {
+      asm volatile("" ::: "memory");
+      hlse::pdl_wait();
+    }
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   __syncthreads();
@@ -155,14 +163,14 @@ __device__ __forceinline__ float bf2f(uint16_t b) { return __uint_as_float((uint
                               F_[4] = bf_lo((V_).z); F_[5] = bf_hi((V_).z); F_[6] = bf_lo((V_).w); F_[7] = bf_hi((V_).w); } while (0)
 #define PACK8(F_) make_uint4(pack_bf2(F_[0], F_[1]), pack_bf2(F_[2], F_[3]), pack_bf2(F_[4], F_[5]), pack_bf2(F_[6], F_[7]))
 
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) { return hlse::sigmoid_f32(x); }
 // sigmoid(x) = 0.5 tanh(x / 2) + 0.5 with one approximate-tanh operation (relative error about 2^-11): for values
 // that are rounded to bf16 right after
 __device__ __forceinline__ float sigmoid_fast(float x) {
   float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
   return fmaf(0.5f, t, 0.5f);
 }
-__device__ __forceinline__ float siluf_(float x) { return x * sigmoidf_(x); }
+__device__ __forceinline__ float siluf_(float x) { return hlse::silu_f32(x); }
 
 __device__ __forceinline__ void fence_proxy_async_smem() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
 __device__ __forceinline__ float rcp_approx(float x) { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }

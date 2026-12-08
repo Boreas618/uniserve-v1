@@ -13,8 +13,8 @@ use layers::ops::{
 };
 
 use crate::triton::{
-    F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, abi_dtype_name, dtype_of,
-    extent, native_dtype_code, ptr, ptr_unaligned, row_stride,
+    F32_ARG, F32_PTR, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG,
+    abi_dtype_name, dtype_of, extent, native_dtype_code, ptr, ptr_unaligned, row_stride,
 };
 
 const DENSE_ATTENTION_F32_SOURCE: Source = Source::Cuda {
@@ -350,18 +350,16 @@ impl Kernel<VsaPrepareTiles> for BuiltinVsaPrepareTiles {
         let pooled = Tensor::temporary(&[3, tiles, heads, width], DType::F32);
         if num_rows > 0 && tiles > 0 && heads > 0 {
             let dtype = a.query.dtype();
-            let norm = a.query_gain.handle() != 0;
+            let norm = a.query_gain.is_bound();
             let q_strides = a.query.strides();
             let k_strides = a.key.strides();
             let v_strides = a.value.strides();
-            let pair = |s: &[usize]| Value::List(vec![s[0] as i64, s[1] as i64]);
-            let row_only = |s: &[usize]| Value::List(vec![s[0] as i64, 0]);
             let factor_stride = if norm { row_stride(a.cos) } else { 0 };
             let mut pq = pooled.narrow(0, 0, 1)?;
             let mut pk = pooled.narrow(0, 1, 1)?;
             let mut pv = pooled.narrow(0, 2, 1)?;
 
-            let constants: [Constant; 26] = [
+            let constants: [Constant; 27] = [
                 ("query", ptr(dtype)),
                 ("key", ptr(dtype)),
                 ("value", ptr(dtype)),
@@ -373,16 +371,17 @@ impl Kernel<VsaPrepareTiles> for BuiltinVsaPrepareTiles {
                 ("pooled_query", F32_PTR),
                 ("pooled_key", F32_PTR),
                 ("pooled_value", F32_PTR),
-                ("QUERY_STRIDES", pair(&q_strides)),
-                ("KEY_STRIDES", pair(&k_strides)),
-                ("VALUE_STRIDES", pair(&v_strides)),
-                ("QUERY_ROWS", row_only(&q_strides)),
-                ("KEY_ROWS", row_only(&k_strides)),
-                ("FACTOR_STRIDE", Value::from(factor_stride)),
+                ("q_row_stride", I64_ARG),
+                ("q_head_stride", I64_ARG),
+                ("k_row_stride", I64_ARG),
+                ("k_head_stride", I64_ARG),
+                ("v_row_stride", I64_ARG),
+                ("v_head_stride", I64_ARG),
+                ("factor_stride", I64_ARG),
+                ("eps", F32_ARG),
                 ("HEADS", Value::from(heads)),
                 ("DIM", Value::from(width)),
                 ("ROTATED", Value::from(a.rotated)),
-                ("EPS", Value::from(a.eps)),
                 ("TILE", Value::from(a.tile_rows)),
                 ("BLOCK", Value::from(VSA_BLOCK_ROWS)),
                 ("NORM", Value::Bool(norm)),
@@ -409,6 +408,14 @@ impl Kernel<VsaPrepareTiles> for BuiltinVsaPrepareTiles {
                     Arg::Write(&mut pq),
                     Arg::Write(&mut pk),
                     Arg::Write(&mut pv),
+                    Arg::from(q_strides[0]),
+                    Arg::from(q_strides[1]),
+                    Arg::from(k_strides[0]),
+                    Arg::from(k_strides[1]),
+                    Arg::from(v_strides[0]),
+                    Arg::from(v_strides[1]),
+                    Arg::from(factor_stride),
+                    Arg::from(a.eps),
                 ],
             )?;
         }
@@ -488,8 +495,8 @@ impl Kernel<VsaSelectTiles> for BuiltinVsaSelectTiles {
                 ("tile_segments", I32_PTR_UNALIGNED),
                 ("variable_block_sizes", I32_PTR_UNALIGNED),
                 ("segment_keep", I32_PTR_UNALIGNED),
-                ("indices", I32_PTR_UNALIGNED),
-                ("counts", I32_PTR_UNALIGNED),
+                ("indices", ptr_unaligned(DType::U32)),
+                ("counts", ptr_unaligned(DType::U32)),
                 ("query_tiles", I32_ARG),
                 ("tiles", I32_ARG),
                 ("query_offset", I32_ARG),
@@ -751,9 +758,9 @@ impl Kernel<VsaComposeGatedRows> for BuiltinVsaComposeGatedRows {
             let gate_s = a.gate.strides();
             let comp_s = a.compressed.strides();
             let slots: Vec<i64> = (0..a.members as i64).collect();
-            let aligned_i64 = Value::Type {
+            let extent_i64 = |v: usize| Value::Type {
                 name: "i64",
-                aligned: true,
+                aligned: v.is_multiple_of(16),
             };
             let constants: [Constant; 20] = [
                 ("output", ptr(dtype)),
@@ -766,9 +773,9 @@ impl Kernel<VsaComposeGatedRows> for BuiltinVsaComposeGatedRows {
                 ("gate_stride_head", extent(gate_s[1])),
                 ("compressed_stride_head", extent(comp_s[0])),
                 ("compressed_stride_tile", extent(comp_s[1])),
-                ("owner_rows", aligned_i64.clone()),
-                ("start", aligned_i64.clone()),
-                ("count", aligned_i64),
+                ("owner_rows", extent_i64(owner_rows)),
+                ("start", extent_i64(a.first)),
+                ("count", extent_i64(a.count)),
                 ("heads", Value::from(heads)),
                 ("tile_rows", Value::from(a.tile_rows)),
                 ("width", Value::from(width)),

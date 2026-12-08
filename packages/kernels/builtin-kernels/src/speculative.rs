@@ -23,6 +23,7 @@ use layers::ops::{
 };
 
 use crate::core::{Buffer, multicast_capable};
+use crate::triton::{I64_ARG as INTEGER, ptr_unaligned as pointer};
 
 /// The drafter's block (`speculative/dspark.py`).
 const DRAFT_BLOCK: Source = Source::Triton {
@@ -92,7 +93,7 @@ const MARKOV_CHAIN: Source = Source::Cuda {
 /// `[parity 2][depth 8][row 64][rank 8]` (`64 KiB`), and rank-local per-depth sequence counters,
 /// CTA arrival counters, and combine maxima (`4608 B`).
 const MARKOV_CHAIN_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/markov_chain_v2",
+    name: "builtin-kernels/markov_chain",
     bytes: 2 * 8 * 64 * 8 * 8,
     local_bytes: 256 + 8 * 64 * 8 + 256,
 };
@@ -135,27 +136,6 @@ const SAMPLE_BLOCK: usize = 2048;
 
 /// A `markov_correct` program's tile: rows, vocabulary columns, and the rank's chunk.
 const CORRECT_TILE: (usize, usize, usize) = (16, 128, 64);
-
-/// Triton's pointer type of `dtype` elements.
-fn pointer(dtype: DType) -> Value {
-    let name = match dtype {
-        DType::Bf16 => "*bf16",
-        DType::F32 => "*fp32",
-        DType::I32 => "*i32",
-        DType::I64 => "*i64",
-        _ => "*u32",
-    };
-    Value::Type {
-        name,
-        aligned: false,
-    }
-}
-
-/// The launch type of a 64-bit integer argument.
-const INTEGER: Value = Value::Type {
-    name: "i64",
-    aligned: false,
-};
 
 /// Refuses `tensor`, the operand `name` of `operator`, unless it holds `dtype` elements and is
 /// unit-strided along its last axis with rows of `row_stride` elements where it has rows.

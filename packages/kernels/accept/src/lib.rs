@@ -16,16 +16,16 @@ use hlse::{Error, Result, register};
 
 /// The kernel's source descriptor: the Triton function `accept` of the module `accept`, the
 /// package's kernel source `accept.py`.
-pub const SOURCE: Source = Source::Triton {
+const SOURCE: Source = Source::Triton {
     files: &[hlse::kernel_file!("accept.py", "accept.py")],
     module: "accept",
     kernel: "accept",
 };
 
 /// Speculative verification acceptance, one Triton program per request.
-pub struct TritonAccept;
+struct TritonAccept;
 
-/// Registers [`TritonAccept`] as the kernel for [`Accept`].
+/// Registers the Triton speculative-acceptance kernel for [`Accept`].
 pub fn register() {
     register::kernel::<Accept>("", TritonAccept);
 }
@@ -49,6 +49,9 @@ const I64_ARG: Value = Value::Type {
     name: "i64",
     aligned: false,
 };
+
+/// The row tile a program traverses a request's tokens and trailing padding in.
+const BLOCK: usize = 32;
 
 /// The vocabulary tile a distribution rule's program traverses a row in.
 const TILE: usize = 1024;
@@ -152,10 +155,7 @@ impl Kernel<Accept> for TritonAccept {
             return Ok(());
         }
 
-        let per_row = (tokens / rows).max(rates_len + 1);
-        let block = per_row.next_power_of_two().max(2);
-
-        let constants: [Constant; 22] = [
+        let constants: [Constant; 20] = [
             ("chosen_ptr", U32),
             ("ids_ptr", U32),
             ("parents_ptr", I32),
@@ -170,11 +170,9 @@ impl Kernel<Accept> for TritonAccept {
             ("rows", I64_ARG),
             ("tokens", I64_ARG),
             ("vocabulary", I64_ARG),
-            ("target_stride", I64_ARG),
-            ("draft_stride", I64_ARG),
             ("RULE", Value::from(rule.code())),
             ("RATES_LEN", Value::from(rates_len)),
-            ("BLOCK", Value::from(block)),
+            ("BLOCK", Value::from(BLOCK)),
             ("TILE", Value::from(TILE)),
             (
                 "HAS_DRAFT",
@@ -213,8 +211,6 @@ impl Kernel<Accept> for TritonAccept {
                 Arg::from(rows),
                 Arg::from(tokens),
                 Arg::from(vocabulary),
-                Arg::from(vocabulary),
-                Arg::from(vocabulary),
             ],
         )
     }
@@ -251,6 +247,7 @@ fn distribution(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
     use hlse::abi::{self, Argument};
     use hlse::base::test_objects::{self, Dispatcher};
@@ -260,10 +257,24 @@ mod tests {
 
     use super::*;
 
+    type RecordedLaunches = Arc<Mutex<Vec<([u64; 3], Vec<Argument>)>>>;
+
     struct MockCompute {
         next_handle: u32,
         shapes: BTreeMap<u32, (Vec<u64>, DType)>,
-        launches: Vec<([u64; 3], Vec<Argument>)>,
+        launches: RecordedLaunches,
+    }
+
+    impl MockCompute {
+        fn new() -> (Self, RecordedLaunches) {
+            let launches = Arc::new(Mutex::new(Vec::new()));
+            let dispatcher = Self {
+                next_handle: 1,
+                shapes: BTreeMap::new(),
+                launches: Arc::clone(&launches),
+            };
+            (dispatcher, launches)
+        }
     }
 
     impl Dispatcher for MockCompute {
@@ -298,7 +309,10 @@ mod tests {
                 "Module" => match <dyn Module as Interface>::METHODS.get(idx).copied() {
                     Some("launch") => {
                         let (grid, args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
-                        self.launches.push((grid, args));
+                        self.launches
+                            .lock()
+                            .map_err(|_| Error::new("mock launch log poisoned"))?
+                            .push((grid, args));
                         output(&())
                     }
                     other => Err(Error::new(format!("unexpected Module method {other:?}"))),
@@ -317,13 +331,9 @@ mod tests {
     }
 
     #[test]
-    fn launch_refuses_mismatched_operands_and_launches_matching_ones() {
-        let dispatcher = MockCompute {
-            next_handle: 1,
-            shapes: BTreeMap::new(),
-            launches: Vec::new(),
-        };
-        let (_, result) = test_objects::scope(Box::new(dispatcher), || {
+    fn launch_refuses_mismatched_operands_and_launches_matching_ones() -> Result<()> {
+        let (dispatcher, launches) = MockCompute::new();
+        let (_, handles) = test_objects::scope(Box::new(dispatcher), || -> Result<_> {
             let chosen = Tensor::new(&[8], DType::U32);
             let ids = Tensor::new(&[8], DType::U32);
             let parents = Tensor::new(&[8], DType::I32);
@@ -446,8 +456,193 @@ mod tests {
                 draft_rows: &unbound,
                 commit: &mut commit,
                 committed: &mut committed,
-            })
+            })?;
+
+            Ok((
+                chosen.handle(),
+                ids.handle(),
+                parents.handle(),
+                offsets.handle(),
+                rates.handle(),
+                draws.handle(),
+                drafted.handle(),
+                target.handle(),
+                table.handle(),
+                draft_rows.handle(),
+                commit.handle(),
+                committed.handle(),
+            ))
         });
-        result.unwrap();
+
+        let (
+            chosen,
+            ids,
+            parents,
+            offsets,
+            rates,
+            draws,
+            drafted,
+            target,
+            table,
+            draft_rows,
+            commit,
+            committed,
+        ) = handles?;
+        let recorded = launches
+            .lock()
+            .map_err(|_| Error::new("mock launch log poisoned"))?;
+        assert_eq!(recorded.len(), 3);
+
+        // Launch 0: Block rule with target distribution and no draft table.
+        assert_eq!(recorded[0].0, [2, 1, 1]);
+        assert_eq!(
+            recorded[0].1,
+            vec![
+                Argument::Read(ids),
+                Argument::Read(ids),
+                Argument::Read(parents),
+                Argument::Read(offsets),
+                Argument::Read(rates),
+                Argument::Read(draws),
+                Argument::Read(target),
+                Argument::Read(target),
+                Argument::Read(parents),
+                Argument::Write(commit),
+                Argument::Write(committed),
+                Argument::Integer(2),
+                Argument::Integer(8),
+                Argument::Integer(32),
+            ]
+        );
+
+        // Launch 1: Standard rule with target + draft distributions and draft_rows.
+        assert_eq!(recorded[1].0, [2, 1, 1]);
+        assert_eq!(
+            recorded[1].1,
+            vec![
+                Argument::Read(ids),
+                Argument::Read(ids),
+                Argument::Read(parents),
+                Argument::Read(offsets),
+                Argument::Read(rates),
+                Argument::Read(drafted),
+                Argument::Read(target),
+                Argument::Read(table),
+                Argument::Read(draft_rows),
+                Argument::Write(commit),
+                Argument::Write(committed),
+                Argument::Integer(2),
+                Argument::Integer(8),
+                Argument::Integer(32),
+            ]
+        );
+
+        // Launch 2: Standard equality rule without distributions.
+        assert_eq!(recorded[2].0, [2, 1, 1]);
+        assert_eq!(
+            recorded[2].1,
+            vec![
+                Argument::Read(chosen),
+                Argument::Read(ids),
+                Argument::Read(parents),
+                Argument::Read(offsets),
+                Argument::Read(rates),
+                Argument::Read(draws),
+                Argument::Read(rates),
+                Argument::Read(rates),
+                Argument::Read(parents),
+                Argument::Write(commit),
+                Argument::Write(committed),
+                Argument::Integer(2),
+                Argument::Integer(8),
+                Argument::Integer(0),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn launch_handles_heterogeneous_batches_and_empty_inputs() -> Result<()> {
+        let (dispatcher, launches) = MockCompute::new();
+        let (_, result) = test_objects::scope(Box::new(dispatcher), || -> Result<()> {
+            let unbound = Tensor::unbound();
+            let rates = Tensor::new(&[3], DType::F32);
+
+            // Empty batch (rows == 0) returns cleanly without launching.
+            let empty_u32 = Tensor::new(&[0], DType::U32);
+            let empty_i32 = Tensor::new(&[0], DType::I32);
+            let empty_offsets = Tensor::new(&[1], DType::U32);
+            let empty_draws = Tensor::new(&[2, 0], DType::F32);
+            let mut empty_commit = Tensor::new(&[0], DType::U32);
+            let mut empty_committed = Tensor::new(&[0], DType::U32);
+            TritonAccept.launch(AcceptArgs {
+                chosen: &empty_u32,
+                ids: &empty_u32,
+                parents: &empty_i32,
+                offsets: &empty_offsets,
+                rule: Rule::Standard,
+                rates: &rates,
+                draws: &empty_draws,
+                target: &unbound,
+                draft: &unbound,
+                draft_rows: &unbound,
+                commit: &mut empty_commit,
+                committed: &mut empty_committed,
+            })?;
+
+            // Heterogeneous batch where one row can exceed both the mean `tokens / rows` (e.g.
+            // rows = [1, 1, 1, 9] -> mean 3) and the tile width `BLOCK` (e.g. rows = [1, 79]).
+            for (rows, tokens) in [(4_usize, 12_usize), (2_usize, 80_usize)] {
+                let chosen = Tensor::new(&[tokens], DType::U32);
+                let ids = Tensor::new(&[tokens], DType::U32);
+                let parents = Tensor::new(&[tokens], DType::I32);
+                let offsets = Tensor::new(&[rows + 1], DType::U32);
+                let draws = Tensor::new(&[2, tokens], DType::F32);
+                let mut commit = Tensor::new(&[tokens], DType::U32);
+                let mut committed = Tensor::new(&[tokens], DType::U32);
+                TritonAccept.launch(AcceptArgs {
+                    chosen: &chosen,
+                    ids: &ids,
+                    parents: &parents,
+                    offsets: &offsets,
+                    rule: Rule::Synthetic,
+                    rates: &rates,
+                    draws: &draws,
+                    target: &unbound,
+                    draft: &unbound,
+                    draft_rows: &unbound,
+                    commit: &mut commit,
+                    committed: &mut committed,
+                })?;
+            }
+            Ok(())
+        });
+        result?;
+
+        let recorded = launches
+            .lock()
+            .map_err(|_| Error::new("mock launch log poisoned"))?;
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, [4, 1, 1]);
+        assert_eq!(recorded[0].1.len(), 14);
+        assert_eq!(
+            &recorded[0].1[11..],
+            &[
+                Argument::Integer(4),
+                Argument::Integer(12),
+                Argument::Integer(0),
+            ]
+        );
+        assert_eq!(recorded[1].0, [2, 1, 1]);
+        assert_eq!(recorded[1].1.len(), 14);
+        assert_eq!(
+            &recorded[1].1[11..],
+            &[
+                Argument::Integer(2),
+                Argument::Integer(80),
+                Argument::Integer(0),
+            ]
+        );
+        Ok(())
     }
 }

@@ -94,7 +94,14 @@ impl Target {
     /// [`Error::Target`] when no target of the description is the specific one of that
     /// capability: nothing compiles for such a device.
     pub fn arch((major, minor): (i32, i32)) -> Result<Self> {
-        let capability = u32::try_from(major * 10 + minor).ok();
+        let capability = (major >= 0 && (0..10).contains(&minor))
+            .then(|| {
+                major
+                    .checked_mul(10)
+                    .and_then(|base| base.checked_add(minor))
+            })
+            .flatten()
+            .and_then(|value| u32::try_from(value).ok());
         described()
             .iter()
             .find(|(_, facts)| facts.specific && Some(facts.capability) == capability)
@@ -163,6 +170,7 @@ mod tests {
         }
         assert_eq!(Target::arch((10, 0)).unwrap().as_str(), "sm_100a");
         assert_eq!(Target::arch((9, 0)).unwrap().as_str(), "sm_90a");
+        assert!(Target::arch((9, 10)).is_err());
         assert!(Target::arch((7, 5)).is_err());
         assert!(Target::named("sm_7").is_err());
     }

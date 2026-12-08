@@ -46,13 +46,21 @@ struct HlseGemmCall {
   int64_t out_row_stride;
   /// The bytes of `workspace`: the most the algorithm cuBLASLt chooses may use.
   int64_t workspace_bytes;
+  /// Number of products in a strided batch (1 for a single 2-D matrix product).
+  int64_t batch_count;
+  /// Elements between consecutive input matrices when `batch_count > 1` (0 for broadcast).
+  int64_t input_batch_stride;
+  /// Elements between consecutive weight matrices when `batch_count > 1` (0 for broadcast).
+  int64_t weight_batch_stride;
+  /// Elements between consecutive output matrices when `batch_count > 1`.
+  int64_t out_batch_stride;
   /// A scalar applied to the product before the epilogue; 1.0 for a plain product.
   float alpha;
   /// The entry's message on a nonzero return.
   char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(HlseGemmCall) == 632, "the package\'s packing of HlseGemmCall");
+static_assert(sizeof(HlseGemmCall) == 664, "the package\'s packing of HlseGemmCall");
 static_assert(offsetof(HlseGemmCall, out) == 0, "the package\'s packing of HlseGemmCall");
 static_assert(offsetof(HlseGemmCall, input) == 8, "the package\'s packing of HlseGemmCall");
 static_assert(offsetof(HlseGemmCall, weight) == 16, "the package\'s packing of HlseGemmCall");
@@ -67,5 +75,9 @@ static_assert(offsetof(HlseGemmCall, input_row_stride) == 80, "the package\'s pa
 static_assert(offsetof(HlseGemmCall, weight_row_stride) == 88, "the package\'s packing of HlseGemmCall");
 static_assert(offsetof(HlseGemmCall, out_row_stride) == 96, "the package\'s packing of HlseGemmCall");
 static_assert(offsetof(HlseGemmCall, workspace_bytes) == 104, "the package\'s packing of HlseGemmCall");
-static_assert(offsetof(HlseGemmCall, alpha) == 112, "the package\'s packing of HlseGemmCall");
-static_assert(offsetof(HlseGemmCall, error) == 116, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, batch_count) == 112, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, input_batch_stride) == 120, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, weight_batch_stride) == 128, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, out_batch_stride) == 136, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, alpha) == 144, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, error) == 148, "the package\'s packing of HlseGemmCall");

@@ -687,10 +687,20 @@ def filtered_header(original: str, kernels: Sequence[Kernel]) -> str:
     # The library states its own count just before the table; the filtered
     # table states its own, so the preamble ends where the library's count
     # begins.
-    preamble = original[
-        : original.find("static constexpr size_t tllmGenBatchedGemmListLen")
-    ]
-    preamble = preamble[: preamble.rfind("\n", 0, len(preamble)) + 1]
+    len_marker = "static constexpr size_t tllmGenBatchedGemmListLen"
+    len_pos = original.find(len_marker)
+    if len_pos < 0:
+        raise ValueError(
+            f"batched GEMM header is missing expected marker {len_marker!r}"
+        )
+    table_end = original.rfind("};")
+    if table_end < len_pos:
+        raise ValueError(
+            "batched GEMM header is missing closing '};' after table"
+        )
+    preamble = original[:len_pos]
+    newline = preamble.rfind("\n")
+    preamble = preamble[: newline + 1] if newline >= 0 else ""
     collection = (
         "static const batchedGemm::BatchedGemmConfig "
         "tllmGenBatchedGemmList[] = {\n"
@@ -700,7 +710,7 @@ def filtered_header(original: str, kernels: Sequence[Kernel]) -> str:
     # The library closes the namespaces it opened after the table; dropping
     # the tail would leave every later include inside them, and the
     # interface's own types would then be unqualified.
-    suffix = original[original.rfind("};") + 2 :]
+    suffix = original[table_end + 2 :]
     return (
         preamble
         + "static constexpr size_t tllmGenBatchedGemmListLen = "

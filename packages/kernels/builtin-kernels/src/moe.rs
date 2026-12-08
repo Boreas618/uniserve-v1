@@ -29,9 +29,8 @@ use layers::ops::{
     TopkSoftmax, TopkSoftmaxArgs, WeightOrder, activation,
 };
 
-use crate::triton::{
-    I64_ARG, bound, launch_act_linear_relu2, native_dtype_code, numel, ptr, ptr_name, row_stride,
-};
+use crate::gemm::launch_act_linear_relu2;
+use crate::triton::{I64_ARG, bound, native_dtype_code, numel, ptr, ptr_name, row_stride};
 
 /// The routed products' MMA tile in weight rows: every module of the library's routed GEMMs,
 /// BF16 and NVFP4, is compiled for it (`mEpilogueTileM`).
@@ -242,7 +241,7 @@ const ROUTES: Source = Source::Cuda {
     module: "build",
 };
 
-pub(crate) const SHARED_EXPERT: Source = Source::Cuda {
+const SHARED_EXPERT: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "moe/shared_expert_build.py"),
         hlse::kernel_file!("shared_expert.cu", "moe/shared_expert.cu"),
@@ -291,9 +290,13 @@ impl Kernel<TopkSoftmax> for Router {
         if tokens == 0 || experts == 0 {
             return Ok(());
         }
-        // Spread small/medium decode and verify batches across up to 128 SMs (1 warp/CTA) instead
+        // Spread small/medium decode and verify batches across available SMs (1 warp/CTA) instead
         // of packing tokens onto a fraction of the GPU.
-        let warps: usize = if tokens <= 128 { 1 } else { 4 };
+        let warps: usize = if tokens <= crate::triton::multiprocessors()? {
+            1
+        } else {
+            4
+        };
         let live = compute::live_rows()?;
         let mut load = compute::expert_load(a.block)?;
 
@@ -304,9 +307,10 @@ impl Kernel<TopkSoftmax> for Router {
             ("scores", Value::Text(ptr_name(a.scores.dtype()))),
         ];
         let program = compute::module(TOPK_SOFTMAX, &constants)?;
-        let load = match load.handle() {
-            0 => Arg::from(0),
-            _ => Arg::Write(&mut load),
+        let load = if load.is_bound() {
+            Arg::Write(&mut load)
+        } else {
+            Arg::from(0)
         };
         compute::launch(
             &program,
@@ -355,7 +359,11 @@ impl Kernel<TopkSigmoid> for SigmoidRouter {
         if tokens == 0 || experts == 0 {
             return Ok(());
         }
-        let warps: usize = if tokens <= 128 { 1 } else { 4 };
+        let warps: usize = if tokens <= crate::triton::multiprocessors()? {
+            1
+        } else {
+            4
+        };
         let live = compute::live_rows()?;
         let mut load = compute::expert_load(a.block)?;
 
@@ -366,9 +374,10 @@ impl Kernel<TopkSigmoid> for SigmoidRouter {
             ("scores", Value::Text(ptr_name(a.scores.dtype()))),
         ];
         let program = compute::module(TOPK_SIGMOID, &constants)?;
-        let load = match load.handle() {
-            0 => Arg::from(0),
-            _ => Arg::Write(&mut load),
+        let load = if load.is_bound() {
+            Arg::Write(&mut load)
+        } else {
+            Arg::from(0)
         };
         compute::launch(
             &program,
@@ -540,83 +549,57 @@ fn tiles(
         working,
     } = sort(a.ids, a.weights, a.live, (a.experts, a.first, held), tile)?;
 
-    // One module of each product for the block's extents and the step's tactic.
-    let constants = |rows_of: usize| -> [Constant; 6] {
-        [
-            ("hidden", Value::from(hidden)),
-            ("intermediate", Value::from(rows_of)),
-            ("experts", Value::from(held)),
-            ("top", Value::from(top)),
-            ("tile", Value::from(vec![tile as i64, TILE_COLUMNS as i64])),
-            (
-                "cluster",
-                Value::from(vec![cluster_rows as i64, cluster_columns as i64]),
-            ),
-        ]
+    let constants = routed_gemm_constants(
+        (hidden, width, held, top),
+        (tile, (cluster_rows, cluster_columns)),
+        None,
+    );
+    let tactic = || {
+        routed_gemm_tactic(
+            (tokens, rows),
+            (hidden, width, held, top),
+            (tile, (cluster_rows, cluster_columns)),
+        )
     };
     let dtype = native_dtype_code(DType::Bf16);
 
     let mut gated = Tensor::temporary(&[rows, width], DType::Bf16);
     let mut workspace = Tensor::temporary(&[GEMM_WORKSPACE], DType::U8);
-    let gate_up = compute::module(GATE_UP, &constants(width))?;
-    compute::launch(
-        &gate_up,
-        Grid::linear(1),
-        &mut [
-            Arg::Read(a.hidden),
-            Arg::Read(a.up_gate),
-            Arg::Read(&tile_to_expert),
-            Arg::Read(&tile_to_limit),
-            Arg::Read(&permuted_to_token),
-            Arg::Read(&working),
-            Arg::Read(&padded),
-            Arg::Write(&mut gated),
-            Arg::Write(&mut workspace),
-            Arg::from(GEMM_WORKSPACE),
-            Arg::from(tokens),
-            Arg::from(rows),
-            Arg::from(hidden),
-            Arg::from(width),
-            Arg::from(held),
-            Arg::from(top),
-            Arg::from(tile),
-            Arg::from(TILE_COLUMNS),
-            Arg::from(cluster_rows),
-            Arg::from(cluster_columns),
-            Arg::from(dtype),
-        ],
-    )?;
+    let gate_up = compute::module(GATE_UP, &constants)?;
+    let mut arguments = vec![
+        Arg::Read(a.hidden),
+        Arg::Read(a.up_gate),
+        Arg::Read(&tile_to_expert),
+        Arg::Read(&tile_to_limit),
+        Arg::Read(&permuted_to_token),
+        Arg::Read(&working),
+        Arg::Read(&padded),
+        Arg::Write(&mut gated),
+        Arg::Write(&mut workspace),
+        Arg::from(GEMM_WORKSPACE),
+    ];
+    arguments.extend(tactic());
+    arguments.push(Arg::from(dtype));
+    compute::launch(&gate_up, Grid::linear(1), &mut arguments)?;
     drop(permuted_to_token);
 
     let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
-    let down = compute::module(DOWN, &constants(width))?;
-    compute::launch(
-        &down,
-        Grid::linear(1),
-        &mut [
-            Arg::Read(&gated),
-            Arg::Read(a.down),
-            Arg::Read(&tile_to_expert),
-            Arg::Read(&tile_to_limit),
-            Arg::Read(&permuted_to_expanded),
-            Arg::Read(&working),
-            Arg::Read(&padded),
-            Arg::Write(&mut products),
-            Arg::Write(&mut workspace),
-            Arg::from(GEMM_WORKSPACE),
-            Arg::from(tokens),
-            Arg::from(rows),
-            Arg::from(hidden),
-            Arg::from(width),
-            Arg::from(held),
-            Arg::from(top),
-            Arg::from(tile),
-            Arg::from(TILE_COLUMNS),
-            Arg::from(cluster_rows),
-            Arg::from(cluster_columns),
-            Arg::from(dtype),
-        ],
-    )?;
+    let down = compute::module(DOWN, &constants)?;
+    let mut arguments = vec![
+        Arg::Read(&gated),
+        Arg::Read(a.down),
+        Arg::Read(&tile_to_expert),
+        Arg::Read(&tile_to_limit),
+        Arg::Read(&permuted_to_expanded),
+        Arg::Read(&working),
+        Arg::Read(&padded),
+        Arg::Write(&mut products),
+        Arg::Write(&mut workspace),
+        Arg::from(GEMM_WORKSPACE),
+    ];
+    arguments.extend(tactic());
+    arguments.push(Arg::from(dtype));
+    compute::launch(&down, Grid::linear(1), &mut arguments)?;
     drop((gated, workspace, tile_to_expert, tile_to_limit));
     drop((permuted_to_expanded, padded, working));
 
@@ -646,6 +629,67 @@ pub(crate) struct Sorted {
     pub(crate) working: Tensor,
 }
 
+impl Sorted {
+    /// Allocates the seven routing maps sized for the worst-case tile count of `(tokens, top, held, tile)`.
+    pub(crate) fn allocate(tokens: usize, top: usize, held: usize, tile: usize) -> Self {
+        let tiles = max_tiles(tokens * top, held, tile);
+        let rows = tiles * tile;
+        Self {
+            rows,
+            tile_to_expert: Tensor::temporary(&[tiles], DType::U32),
+            tile_to_limit: Tensor::temporary(&[tiles], DType::U32),
+            expanded_to_permuted: Tensor::temporary(&[tokens, top], DType::U32),
+            permuted_to_expanded: Tensor::temporary(&[rows], DType::U32),
+            permuted_to_token: Tensor::temporary(&[rows], DType::U32),
+            padded: Tensor::temporary(&[1], DType::U32),
+            working: Tensor::temporary(&[1], DType::U32),
+        }
+    }
+}
+
+/// Shared compile constants for TensorRT-LLM routed GEMM modules (`moe.rs` and `quantized_moe.rs`).
+pub(crate) fn routed_gemm_constants(
+    (hidden, intermediate, held, top): (usize, usize, usize, usize),
+    (tile, (cluster_rows, cluster_columns)): (usize, (usize, usize)),
+    activation: Option<&'static str>,
+) -> Vec<Constant> {
+    let mut constants: Vec<Constant> = vec![
+        ("hidden", Value::from(hidden)),
+        ("intermediate", Value::from(intermediate)),
+        ("experts", Value::from(held)),
+        ("top", Value::from(top)),
+        ("tile", Value::from(vec![tile as i64, TILE_COLUMNS as i64])),
+        (
+            "cluster",
+            Value::from(vec![cluster_rows as i64, cluster_columns as i64]),
+        ),
+    ];
+    if let Some(activation) = activation {
+        constants.push(("activation", Value::Text(activation)));
+    }
+    constants
+}
+
+/// Shared trailing extent and tactic launch arguments for TensorRT-LLM routed GEMM launches.
+pub(crate) fn routed_gemm_tactic(
+    (tokens, rows): (usize, usize),
+    (hidden, intermediate, held, top): (usize, usize, usize, usize),
+    (tile, (cluster_rows, cluster_columns)): (usize, (usize, usize)),
+) -> [Arg<'static>; 10] {
+    [
+        Arg::from(tokens),
+        Arg::from(rows),
+        Arg::from(hidden),
+        Arg::from(intermediate),
+        Arg::from(held),
+        Arg::from(top),
+        Arg::from(tile),
+        Arg::from(TILE_COLUMNS),
+        Arg::from(cluster_rows),
+        Arg::from(cluster_columns),
+    ]
+}
+
 /// Sorts the routes `ids` (`[tokens, top]` U32 slots, with their `weights`) of the leading
 /// `live` rows (every row when unbound) into tiles of `tile` rows, over the `held` experts of
 /// slots `first .. first + held` of a block of `experts` slots.
@@ -657,19 +701,7 @@ pub(crate) fn sort(
     tile: usize,
 ) -> Result<Sorted> {
     let (tokens, top) = (ids.len(), ids.width());
-    let tiles = max_tiles(tokens * top, held, tile);
-    let rows = tiles * tile;
-
-    let mut sorted = Sorted {
-        rows,
-        tile_to_expert: Tensor::temporary(&[tiles], DType::U32),
-        tile_to_limit: Tensor::temporary(&[tiles], DType::U32),
-        expanded_to_permuted: Tensor::temporary(&[tokens, top], DType::U32),
-        permuted_to_expanded: Tensor::temporary(&[rows], DType::U32),
-        permuted_to_token: Tensor::temporary(&[rows], DType::U32),
-        padded: Tensor::temporary(&[1], DType::U32),
-        working: Tensor::temporary(&[1], DType::U32),
-    };
+    let mut sorted = Sorted::allocate(tokens, top, held, tile);
     let program = compute::module(SORT, &[])?;
     compute::launch(
         &program,
@@ -1202,23 +1234,13 @@ fn topk_sort_bf16(
     (tokens, top, held): (usize, usize, usize),
     tile: usize,
 ) -> Result<(Tensor, Sorted)> {
-    let tiles = max_tiles(tokens * top, held, tile);
-    let rows = tiles * tile;
     let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
-    let mut sorted = Sorted {
-        rows,
-        tile_to_expert: Tensor::temporary(&[tiles], DType::U32),
-        tile_to_limit: Tensor::temporary(&[tiles], DType::U32),
-        expanded_to_permuted: Tensor::temporary(&[tokens, top], DType::U32),
-        permuted_to_expanded: Tensor::temporary(&[rows], DType::U32),
-        permuted_to_token: Tensor::temporary(&[rows], DType::U32),
-        padded: Tensor::temporary(&[1], DType::U32),
-        working: Tensor::temporary(&[1], DType::U32),
-    };
+    let mut sorted = Sorted::allocate(tokens, top, held, tile);
     let mut load = compute::expert_load(a.block)?;
-    let load_arg = match load.handle() {
-        0 => Arg::from(0),
-        _ => Arg::Write(&mut load),
+    let load_arg = if load.is_bound() {
+        Arg::Write(&mut load)
+    } else {
+        Arg::from(0)
     };
     let kernel = match tokens {
         0..=32 => "hlse_topk_sort_32_bf16",
@@ -1315,51 +1337,38 @@ fn tiles_combine_shared<W: Borrow<Tensor>>(
         padded,
         working,
     } = sorted;
-    let constants = |rows_of: usize| -> [Constant; 6] {
-        [
-            ("hidden", Value::from(hidden)),
-            ("intermediate", Value::from(rows_of)),
-            ("experts", Value::from(held)),
-            ("top", Value::from(top)),
-            ("tile", Value::from(vec![tile as i64, TILE_COLUMNS as i64])),
-            (
-                "cluster",
-                Value::from(vec![cluster_rows as i64, cluster_columns as i64]),
-            ),
-        ]
+    let constants = routed_gemm_constants(
+        (hidden, width, held, top),
+        (tile, (cluster_rows, cluster_columns)),
+        None,
+    );
+    let tactic = || {
+        routed_gemm_tactic(
+            (tokens, rows),
+            (hidden, width, held, top),
+            (tile, (cluster_rows, cluster_columns)),
+        )
     };
     let dtype = native_dtype_code(DType::Bf16);
 
     let mut gated = Tensor::temporary(&[rows, width], DType::Bf16);
     let mut workspace = Tensor::temporary(&[GEMM_WORKSPACE], DType::U8);
-    let gate_up = compute::module(GATE_UP, &constants(width))?;
-    compute::launch(
-        &gate_up,
-        Grid::linear(1),
-        &mut [
-            Arg::Read(b.hidden),
-            Arg::Read(b.up_gate),
-            Arg::Read(&tile_to_expert),
-            Arg::Read(&tile_to_limit),
-            Arg::Read(&permuted_to_token),
-            Arg::Read(&working),
-            Arg::Read(&padded),
-            Arg::Write(&mut gated),
-            Arg::Write(&mut workspace),
-            Arg::from(GEMM_WORKSPACE),
-            Arg::from(tokens),
-            Arg::from(rows),
-            Arg::from(hidden),
-            Arg::from(width),
-            Arg::from(held),
-            Arg::from(top),
-            Arg::from(tile),
-            Arg::from(TILE_COLUMNS),
-            Arg::from(cluster_rows),
-            Arg::from(cluster_columns),
-            Arg::from(dtype),
-        ],
-    )?;
+    let gate_up = compute::module(GATE_UP, &constants)?;
+    let mut arguments = vec![
+        Arg::Read(b.hidden),
+        Arg::Read(b.up_gate),
+        Arg::Read(&tile_to_expert),
+        Arg::Read(&tile_to_limit),
+        Arg::Read(&permuted_to_token),
+        Arg::Read(&working),
+        Arg::Read(&padded),
+        Arg::Write(&mut gated),
+        Arg::Write(&mut workspace),
+        Arg::from(GEMM_WORKSPACE),
+    ];
+    arguments.extend(tactic());
+    arguments.push(Arg::from(dtype));
+    compute::launch(&gate_up, Grid::linear(1), &mut arguments)?;
     drop(permuted_to_token);
 
     // For under-saturated batches (`tokens <= 128`), the shared expert finishes during `topk_sort`
@@ -1374,34 +1383,22 @@ fn tiles_combine_shared<W: Borrow<Tensor>>(
     };
 
     let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
-    let down = compute::module(DOWN, &constants(width))?;
-    compute::launch(
-        &down,
-        Grid::linear(1),
-        &mut [
-            Arg::Read(&gated),
-            Arg::Read(b.down),
-            Arg::Read(&tile_to_expert),
-            Arg::Read(&tile_to_limit),
-            Arg::Read(&permuted_to_expanded),
-            Arg::Read(&working),
-            Arg::Read(&padded),
-            Arg::Write(&mut products),
-            Arg::Write(&mut workspace),
-            Arg::from(GEMM_WORKSPACE),
-            Arg::from(tokens),
-            Arg::from(rows),
-            Arg::from(hidden),
-            Arg::from(width),
-            Arg::from(held),
-            Arg::from(top),
-            Arg::from(tile),
-            Arg::from(TILE_COLUMNS),
-            Arg::from(cluster_rows),
-            Arg::from(cluster_columns),
-            Arg::from(dtype),
-        ],
-    )?;
+    let down = compute::module(DOWN, &constants)?;
+    let mut arguments = vec![
+        Arg::Read(&gated),
+        Arg::Read(b.down),
+        Arg::Read(&tile_to_expert),
+        Arg::Read(&tile_to_limit),
+        Arg::Read(&permuted_to_expanded),
+        Arg::Read(&working),
+        Arg::Read(&padded),
+        Arg::Write(&mut products),
+        Arg::Write(&mut workspace),
+        Arg::from(GEMM_WORKSPACE),
+    ];
+    arguments.extend(tactic());
+    arguments.push(Arg::from(dtype));
+    compute::launch(&down, Grid::linear(1), &mut arguments)?;
     drop((gated, workspace, tile_to_expert, tile_to_limit));
     drop((permuted_to_expanded, padded, working));
 

@@ -45,8 +45,8 @@ A toolchain the host lacks is `{"missing": "<reason>"}` instead of `{"available"
 | distribution | version | used by |
 |---|---|---|
 | `triton` | 3.7.1 | the Triton driver: `triton.compile` writes the cubin and its metadata |
-| `nvidia-cutlass-dsl[cu13]` | 4.6.2 | the CuTe DSL driver: `cute.compile` and `export_to_c` write the host launcher that is linked into a native module |
-| `flashinfer-python` | 0.6.18 | the trtllm-gen launch code (`paged_attention`'s trtllm-gen kernel, the routed NVFP4 products), the `moe_sort` and `moe_unpermute` sources, the MegaMoE kernel (the `megamoe` pin), and the CUTLASS headers `sparse_attention`'s SM90a module compiles against |
+| `nvidia-cutlass-dsl[cu13]` | 4.8.0 | the CuTe DSL driver: `cute.compile` and `export_to_c` write the host launcher that is linked into a native module |
+| `flashinfer-python` | 0.7.3 | the trtllm-gen launch code (`paged_attention`'s trtllm-gen kernel, the routed NVFP4 products), the `moe_sort` and `moe_unpermute` sources, the MegaMoE kernel (the `megamoe` pin), and the CUTLASS headers `sparse_attention`'s SM90a module compiles against |
 | `flash-attn-4[cu13]` | 4.0.0b30 | FlashAttention-4's forward pass, `dense_attention`'s kernel at `bf16` and `f16` |
 | `urllib3`, `patch-ng` | 2.8.0, 1.19.1 | the pinned sources' fetcher and its patch of a staged copy |
 | `torch` | 2.13.0 | required by FlashInfer and FlashAttention-4, and the ATen headers `frame_moments` compiles against; never imported by the compile drivers themselves |

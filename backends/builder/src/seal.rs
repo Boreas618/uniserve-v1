@@ -181,13 +181,17 @@ impl SealKey {
     /// The key of the file `seal` in `directory`, made there when there is none.
     fn read(directory: &Path) -> Result<Self, Refused> {
         let path = directory.join(KEY);
-        let mut read = KEYS_READ
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(key) = read.get_or_insert_with(HashMap::new).get(&path) {
-            return Ok(Self(*key));
+        {
+            let read = KEYS_READ
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(key) = read.as_ref().and_then(|map| map.get(&path)) {
+                return Ok(Self(*key));
+            }
         }
 
+        // Perform all disk I/O, randomness generation, and fsync outside `KEYS_READ` so
+        // concurrent seal lookups/verifications never serialize on I/O.
         let key = match std::fs::read(&path) {
             Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
                 .map_err(|_| Refused::altered(&path, "the sealing key is not 32 bytes"))?,
@@ -195,10 +199,10 @@ impl SealKey {
                 let mut fresh = [0_u8; 32];
                 getrandom::fill(&mut fresh)
                     .map_err(|error| Refused::io(&path, io::Error::other(error.to_string())))?;
-                // Written whole and synced under a name of this process's own, then linked to
-                // the key's name in one step: a link fails on a name that exists, so exactly one
-                // key is ever made, and a reader of another host finds it whole.
-                let staged = directory.join(format!(".{KEY}.{}.{}", std::process::id(), unique()));
+                // Written whole and synced under a globally unique staged name, then hard-linked
+                // into place: a link fails on a name that exists, so exactly one key is ever made,
+                // and a reader on another host finds it whole.
+                let staged = directory.join(format!(".{KEY}.{}", unique_tag()));
                 let written = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -208,7 +212,10 @@ impl SealKey {
                 let linked = written.and_then(|()| std::fs::hard_link(&staged, &path));
                 let _ = std::fs::remove_file(&staged);
                 match linked {
-                    Ok(()) => fresh,
+                    Ok(()) => {
+                        let _ = sync_dir(directory);
+                        fresh
+                    }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                         let bytes =
                             std::fs::read(&path).map_err(|error| Refused::io(&path, error))?;
@@ -221,8 +228,15 @@ impl SealKey {
             }
             Err(error) => return Err(Refused::io(&path, error)),
         };
-        read.get_or_insert_with(HashMap::new).insert(path, key);
-        Ok(Self(key))
+
+        let mut read = KEYS_READ
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let winner = *read
+            .get_or_insert_with(HashMap::new)
+            .entry(path)
+            .or_insert(key);
+        Ok(Self(winner))
     }
 
     /// The tag of a record's `body` under this key.
@@ -231,16 +245,39 @@ impl SealKey {
     }
 }
 
-/// A number no other call of this process returns: a part of each staged file's name.
-fn unique() -> u64 {
+/// A per-process random nonce mixed with PID and an atomic counter so staged file and directory
+/// names never collide across containers or hosts that share a PID namespace over NFS.
+pub(crate) fn unique_tag() -> String {
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    let nonce = *NONCE.get_or_init(|| {
+        let mut bytes = [0_u8; 8];
+        if getrandom::fill(&mut bytes).is_ok() {
+            u64::from_le_bytes(bytes)
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos() as u64)
+        }
+    });
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nonce:016x}-{seq}", std::process::id())
 }
 
-/// HMAC-SHA256 of `message` under `key` (RFC 2104; `key` at most one block).
+/// Fsyncs `directory` so renames and links created in it are durable across crashes.
+pub(crate) fn sync_dir(directory: &Path) -> io::Result<()> {
+    File::open(directory).and_then(|dir| dir.sync_all())
+}
+
+/// HMAC-SHA256 of `message` under `key` (RFC 2104, supporting keys of any length).
 fn hmac(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut block = [0_u8; 64];
-    block[..key.len().min(64)].copy_from_slice(&key[..key.len().min(64)]);
+    if key.len() > block.len() {
+        let hashed = Sha256::digest(key);
+        block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
     let inner_pad = block.map(|byte| byte ^ 0x36);
     let outer_pad = block.map(|byte| byte ^ 0x5c);
     let inner = Sha256::new()
@@ -299,18 +336,22 @@ pub fn write_file(path: &Path, bytes: &[u8], context: &str) -> Result<(), Refuse
     write_whole(&record_path(path), record.as_bytes())
 }
 
-/// Writes `bytes` to `path` whole, read-only, renamed into place over what was there.
+/// Writes `bytes` to `path` whole, read-only, fsynced, and renamed into place over what was there.
 fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Refused> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.{}.part", std::process::id(), unique()));
+    name.push(format!(".{}.part", unique_tag()));
     let staged = path.with_file_name(name);
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o444)
         .open(&staged)
-        .and_then(|mut file| file.write_all(bytes))
-        .and_then(|()| std::fs::rename(&staged, path));
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&staged, path))
+        .and_then(|()| match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
+            _ => Ok(()),
+        });
     if let Err(error) = written {
         let _ = std::fs::remove_file(&staged);
         return Err(Refused::io(path, error));
@@ -435,7 +476,7 @@ pub fn seal_tree(directory: &Path, context: &str, key: &SealKey) -> Result<(), R
         .create_new(true)
         .mode(0o444)
         .open(&path)
-        .and_then(|mut file| file.write_all(&text))
+        .and_then(|mut file| file.write_all(&text).and_then(|()| file.sync_all()))
         .map_err(|error| Refused::io(&path, error))?;
     read_only(directory)
 }
@@ -681,13 +722,22 @@ fn read_only(directory: &Path) -> Result<(), Refused> {
 mod tests {
     use super::*;
 
-    /// RFC 4231, test case 2: a short key and a short message.
+    /// RFC 4231, test case 2 (short key) and test case 6 (131-byte key > 64-byte block size).
     #[test]
     fn hmac_sha256_computes_the_rfc_4231_tag() {
         let tag = hmac(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(
             hex(&tag),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        let long_key = [0xaa_u8; 131];
+        let long_tag = hmac(
+            &long_key,
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            hex(&long_tag),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 
