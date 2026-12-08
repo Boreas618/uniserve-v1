@@ -1,29 +1,21 @@
 //! Concrete CUDA implementation of [`DeviceRuntime`] (`CudaRuntime`).
 //!
 //! Holds the process's resident CUDA primary contexts, peer-to-peer access configuration,
-//! physical VMM [`ManagedSlabPool`], process-wide [`Library`] module cache, reusable
-//! [`Communicator`] topology pool, and persistent low-priority / critical-priority copy streams
+//! physical VMM [`ManagedSlabPool`], and persistent low-priority / critical-priority copy streams
 //! for intra-process weight derivation, precopy, and switchover.
 
-use std::any::Any;
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::slab::{ManagedSlabPool, PhysicalSlab, SlabAllocator, SlabId, SlabPool};
 use super::{
-    CommCache, CommLease, CommTopology, CopyEngine, CopyOp, CopyPriority, CopyStats, CopyTicket,
-    CopyWaiter, DeviceHealth, DeviceKind, DeviceRuntime, LoadedModule, ModuleCache, ModuleKey,
-    PooledCommCache, RuntimeConfig,
+    CopyEngine, CopyOp, CopyPriority, CopyStats, CopyTicket, CopyWaiter, DeviceHealth, DeviceKind,
+    DeviceRuntime, RuntimeConfig,
 };
 use crate::driver::{CuResult, Handle, driver};
-use crate::memory::lease::{Event, Pending};
 use crate::sys::cuda as sys;
-use crate::{
-    Communicator, CopyBatch, Device, DeviceId, Error, Library, PhysicalAllocation, PitchedBatch,
-    Point, PrimaryContext, Result, Stream, lock, reclaim,
-};
+use crate::{DeviceId, PhysicalAllocation, Point, PrimaryContext, Result, Stream, lock, reclaim};
 
 /// `CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED` (`cuda.h`): returned when two contexts already have
 /// peer access enabled; treated as success during idempotent runtime startup.
@@ -58,12 +50,10 @@ impl PeerCopyApi {
     }
 }
 
-/// One CUDA VMM physical slab backed by a resident [`PhysicalAllocation`] and its cold-start
-/// exported POSIX descriptor.
+/// One CUDA VMM physical slab backed by a resident [`PhysicalAllocation`].
 struct CudaPhysicalSlab {
     id: SlabId,
     allocation: Arc<PhysicalAllocation>,
-    descriptor: OwnedFd,
 }
 
 impl PhysicalSlab for CudaPhysicalSlab {
@@ -79,23 +69,8 @@ impl PhysicalSlab for CudaPhysicalSlab {
         self.allocation.len()
     }
 
-    fn raw_handle(&self) -> Option<u64> {
-        self.allocation.raw_handle()
-    }
-
     fn physical_allocation(&self) -> Option<Arc<PhysicalAllocation>> {
         Some(Arc::clone(&self.allocation))
-    }
-
-    fn export_descriptor(&self) -> Result<Option<OwnedFd>> {
-        self.descriptor
-            .try_clone()
-            .map(Some)
-            .map_err(|error| Error::invalid(format!("duplicating slab descriptor failed: {error}")))
-    }
-
-    fn fabric_handle(&self) -> Option<[u8; 64]> {
-        self.allocation.fabric_handle()
     }
 }
 
@@ -112,11 +87,10 @@ impl SlabAllocator for CudaSlabAllocator {
         device: DeviceId,
         bytes: usize,
     ) -> Result<Arc<dyn PhysicalSlab>> {
-        let (allocation, descriptor) = PhysicalAllocation::create(device, bytes)?;
+        let (allocation, _descriptor) = PhysicalAllocation::create(device, bytes)?;
         Ok(Arc::new(CudaPhysicalSlab {
             id,
             allocation: Arc::new(allocation),
-            descriptor,
         }))
     }
 
@@ -129,239 +103,10 @@ impl SlabAllocator for CudaSlabAllocator {
     }
 }
 
-/// Single-flight module slot deduplicating concurrent `cuLibraryLoadData` calls per key.
-type ModuleSlot = Arc<OnceLock<Arc<LoadedModule>>>;
-
-/// Process-wide CUDA module cache deduplicating `cuLibraryLoadData` by `(DeviceId, ModuleKey)`.
-struct CudaModuleCache {
-    /// Per-`(device, key)` single-flight slot so concurrent misses on the same module never run
-    /// duplicate `cuLibraryLoadData` calls or hold the map lock across driver calls.
-    entries: Mutex<BTreeMap<(DeviceId, ModuleKey), ModuleSlot>>,
-    hits: AtomicU64,
-    misses: AtomicU64,
-}
-
-impl CudaModuleCache {
-    fn new() -> Self {
-        Self {
-            entries: Mutex::new(BTreeMap::new()),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        }
-    }
-}
-
-impl ModuleCache for CudaModuleCache {
-    fn get(&self, device: DeviceId, key: &ModuleKey) -> Option<Arc<LoadedModule>> {
-        let slot = lock(&self.entries).get(&(device, key.clone())).cloned()?;
-        let loaded = slot.get().cloned()?;
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(loaded)
-    }
-
-    fn get_or_load(
-        &self,
-        device: DeviceId,
-        key: &ModuleKey,
-        image: &[u8],
-    ) -> Result<Arc<LoadedModule>> {
-        let map_key = (device, key.clone());
-        let slot = {
-            let mut entries = lock(&self.entries);
-            if let Some(existing) = entries.get(&map_key)
-                && let Some(loaded) = existing.get()
-            {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::clone(loaded));
-            }
-            Arc::clone(
-                entries
-                    .entry(map_key.clone())
-                    .or_insert_with(|| Arc::new(OnceLock::new())),
-            )
-        };
-
-        if let Some(loaded) = slot.get() {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(loaded));
-        }
-
-        let dev = Device::new(device)?;
-        let library = match Library::load(&dev, image) {
-            Ok(library) => library,
-            Err(error) => {
-                // Remove uninitialized slot on load failure so a future attempt can retry.
-                let mut entries = lock(&self.entries);
-                if let Some(cur) = entries.get(&map_key)
-                    && Arc::ptr_eq(cur, &slot)
-                    && cur.get().is_none()
-                {
-                    entries.remove(&map_key);
-                }
-                return Err(error);
-            }
-        };
-        let loaded = Arc::new(LoadedModule::new(key.clone(), device, Arc::new(library)));
-        match slot.set(Arc::clone(&loaded)) {
-            Ok(()) => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                Ok(loaded)
-            }
-            Err(_) => {
-                // Another thread completed loading the exact same `(device, key)` first; share its
-                // canonical loaded instance and drop the duplicate outside the map lock.
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                Ok(slot.get().cloned().unwrap_or(loaded))
-            }
-        }
-    }
-
-    fn len(&self) -> usize {
-        lock(&self.entries)
-            .values()
-            .filter(|slot| slot.get().is_some())
-            .count()
-    }
-
-    fn hits(&self) -> u64 {
-        self.hits.load(Ordering::Relaxed)
-    }
-
-    fn misses(&self) -> u64 {
-        self.misses.load(Ordering::Relaxed)
-    }
-
-    fn prune_unused(&self) -> usize {
-        let evicted: Vec<ModuleSlot> = {
-            let mut entries = lock(&self.entries);
-            let removable: Vec<(DeviceId, ModuleKey)> = entries
-                .iter()
-                .filter_map(|(k, slot)| {
-                    let loaded = slot.get()?;
-                    (Arc::strong_count(loaded) == 1).then(|| k.clone())
-                })
-                .collect();
-            removable
-                .into_iter()
-                .filter_map(|k| entries.remove(&k))
-                .collect()
-        };
-        let count = evicted.len();
-        drop(evicted);
-        count
-    }
-
-    fn clear(&self) {
-        let evicted: Vec<ModuleSlot> = std::mem::take(&mut *lock(&self.entries))
-            .into_values()
-            .collect();
-        drop(evicted);
-    }
-}
-
-/// CUDA communicator cache pooling healthy [`Communicator`] instances by `(CommTopology, rank)`
-/// and supporting `ncclCommSplit` from pooled or active parent communicators.
-struct CudaCommCache {
-    pool: PooledCommCache,
-}
-
-impl CudaCommCache {
-    fn new() -> Self {
-        Self {
-            pool: PooledCommCache::new(
-                Arc::new(|boxed| {
-                    if let Ok(comm) = boxed.downcast::<Communicator>() {
-                        let _ = comm.abort();
-                    }
-                }),
-                Arc::new(|boxed| {
-                    if let Ok(comm) = boxed.downcast::<Communicator>() {
-                        comm.abort()?;
-                    }
-                    Ok(())
-                }),
-            ),
-        }
-    }
-}
-
-impl CommCache for CudaCommCache {
-    fn checkout(&self, topology: &CommTopology, rank: usize) -> Option<CommLease> {
-        self.pool.checkout(topology, rank)
-    }
-
-    fn wrap(&self, topology: CommTopology, rank: usize, comm: Box<dyn Any + Send>) -> CommLease {
-        self.pool.wrap(topology, rank, comm)
-    }
-
-    fn split_from(
-        &self,
-        parent: &CommLease,
-        sub_ranks: &[i32],
-        new_topology: CommTopology,
-    ) -> Result<Option<CommLease>> {
-        let parent_comm = parent
-            .backend_ref::<Communicator>()
-            .ok_or_else(|| Error::invalid("parent CommLease does not hold a CUDA Communicator"))?;
-        let parent_rank = i32::try_from(parent.rank())
-            .map_err(|_| Error::invalid("parent communicator rank exceeds i32"))?;
-        let Some(child) = parent_comm.split(sub_ranks, parent_rank)? else {
-            return Ok(None);
-        };
-        let child_rank = usize::try_from(child.rank())
-            .map_err(|_| Error::invalid("split child rank is negative"))?;
-        Ok(Some(self.pool.wrap(
-            new_topology,
-            child_rank,
-            Box::new(child),
-        )))
-    }
-
-    fn pooled_count(&self, topology: &CommTopology) -> usize {
-        self.pool.pooled_count(topology)
-    }
-
-    fn total_pooled(&self) -> usize {
-        self.pool.total_pooled()
-    }
-
-    fn hits(&self) -> u64 {
-        self.pool.hits()
-    }
-
-    fn clear(&self) -> Result<()> {
-        self.pool.clear()
-    }
-}
-
 /// Persistent per-device copy stream pair owned by [`CudaCopyEngine`].
 struct DeviceCopyStreams {
     background: Stream,
     critical: Stream,
-}
-
-struct CudaEventWaiter {
-    event: Option<Event<Pending>>,
-}
-
-impl CopyWaiter for CudaEventWaiter {
-    fn wait(&mut self) -> Result<()> {
-        let Some(event) = self.event.take() else {
-            return Ok(());
-        };
-        event.wait().map(drop)
-    }
-
-    fn is_complete(&mut self) -> Result<bool> {
-        let Some(event) = self.event.as_mut() else {
-            return Ok(true);
-        };
-        let complete = event.is_complete()?;
-        if complete {
-            self.event = None;
-        }
-        Ok(complete)
-    }
 }
 
 struct CudaMultiPointWaiter {
@@ -403,7 +148,6 @@ struct CudaCopyEngine {
     contexts: Arc<BTreeMap<DeviceId, PrimaryContext>>,
     streams: Mutex<BTreeMap<DeviceId, DeviceCopyStreams>>,
     batches_submitted: AtomicU64,
-    pitched_submitted: AtomicU64,
     ops_submitted: AtomicU64,
     bytes_submitted: AtomicU64,
 }
@@ -414,7 +158,6 @@ impl CudaCopyEngine {
             contexts,
             streams: Mutex::new(BTreeMap::new()),
             batches_submitted: AtomicU64::new(0),
-            pitched_submitted: AtomicU64::new(0),
             ops_submitted: AtomicU64::new(0),
             bytes_submitted: AtomicU64::new(0),
         }
@@ -456,44 +199,6 @@ impl CudaCopyEngine {
 }
 
 impl CopyEngine for CudaCopyEngine {
-    fn submit_batch(
-        &self,
-        device: DeviceId,
-        batch: &CopyBatch,
-        priority: CopyPriority,
-    ) -> Result<CopyTicket> {
-        if batch.is_empty() {
-            return Ok(CopyTicket::completed());
-        }
-        let stream = self.stream_for(device, priority)?;
-        let pending = batch.submit(&stream)?.record()?;
-        self.batches_submitted.fetch_add(1, Ordering::Relaxed);
-        self.ops_submitted
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
-        Ok(CopyTicket::from_waiter(Box::new(CudaEventWaiter {
-            event: Some(pending),
-        })))
-    }
-
-    fn submit_pitched(
-        &self,
-        device: DeviceId,
-        batch: &PitchedBatch,
-        priority: CopyPriority,
-    ) -> Result<CopyTicket> {
-        if batch.is_empty() {
-            return Ok(CopyTicket::completed());
-        }
-        let stream = self.stream_for(device, priority)?;
-        let pending = batch.submit(&stream)?.record()?;
-        self.pitched_submitted.fetch_add(1, Ordering::Relaxed);
-        self.ops_submitted
-            .fetch_add(batch.len() as u64, Ordering::Relaxed);
-        Ok(CopyTicket::from_waiter(Box::new(CudaEventWaiter {
-            event: Some(pending),
-        })))
-    }
-
     unsafe fn submit_ops(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<CopyTicket> {
         // Group non-empty ops by destination device so cross-GPU copies fan out concurrently across
         // each destination device's persistent copy stream.
@@ -608,7 +313,6 @@ impl CopyEngine for CudaCopyEngine {
     fn stats(&self) -> CopyStats {
         CopyStats {
             batches_submitted: self.batches_submitted.load(Ordering::Relaxed),
-            pitched_submitted: self.pitched_submitted.load(Ordering::Relaxed),
             ops_submitted: self.ops_submitted.load(Ordering::Relaxed),
             bytes_submitted: self.bytes_submitted.load(Ordering::Relaxed),
         }
@@ -648,8 +352,6 @@ pub struct CudaRuntime {
     devices: Vec<DeviceId>,
     contexts: Arc<BTreeMap<DeviceId, PrimaryContext>>,
     slabs: ManagedSlabPool,
-    modules: CudaModuleCache,
-    comms: CudaCommCache,
     copies: CudaCopyEngine,
     latched_fault: Mutex<Option<(DeviceId, String)>>,
     shut_down: AtomicBool,
@@ -684,8 +386,6 @@ impl CudaRuntime {
             devices,
             contexts,
             slabs,
-            modules: CudaModuleCache::new(),
-            comms: CudaCommCache::new(),
             copies,
             latched_fault: Mutex::new(None),
             shut_down: AtomicBool::new(false),
@@ -743,14 +443,6 @@ impl DeviceRuntime for CudaRuntime {
         &self.slabs
     }
 
-    fn module_cache(&self) -> &dyn ModuleCache {
-        &self.modules
-    }
-
-    fn comm_cache(&self) -> &dyn CommCache {
-        &self.comms
-    }
-
     fn copy_engine(&self) -> &dyn CopyEngine {
         &self.copies
     }
@@ -759,12 +451,9 @@ impl DeviceRuntime for CudaRuntime {
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let comm_res = self.comms.clear();
-        self.modules.clear();
         self.copies.clear();
         self.slabs.clear();
-        let flush_res = reclaim::flush();
-        comm_res.and(flush_res)
+        reclaim::flush()
     }
 
     unsafe fn reset_devices_on_exit(&self) -> Result<Vec<DeviceId>> {

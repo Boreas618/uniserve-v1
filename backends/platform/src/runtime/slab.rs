@@ -1,21 +1,16 @@
-//! Resident coarse-grained physical slab pool, per-epoch byte accounting, and same-layout shared
-//! arena registry.
+//! Resident coarse-grained physical slab pool and per-epoch byte accounting.
 //!
-//! A resident `hlse engine` process pre-allocates physical VMM slabs once at cold start
-//! (`clamp(total_hbm / 512, 32 MiB, 256 MiB)` aligned to the device's VMM allocation granularity,
+//! A resident `hlse engine` process allocates physical VMM slabs once
+//! (`clamp(total_hbm / 1536, 16 MiB, 128 MiB)` aligned to the device's VMM allocation granularity,
 //! plus optional granularity-aligned segment size buckets) and recycles them across logical epoch
 //! slots via [`SlabPool`]:
 //!
-//! - Same-layout coexisting epochs share immutable arenas (`(ro_va, rw_va)`) directly by `Arc`
-//!   through [`SharedArenaView`], issuing zero VMM operations.
 //! - Cross-layout epochs acquire physical slabs from the free list and remap them into their own
 //!   virtual ranges at `offset = 0` without calling `cuMemCreate` or `cuMemRelease`.
 //! - When an epoch slot retires, dropping its [`SlabLease`] returns every slab to the free list in
 //!   `O(k)` memory operations (`< 1 ms`) and deducts the exact byte count from the epoch's ledger.
 
-use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::OwnedFd;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -81,27 +76,9 @@ pub trait PhysicalSlab: Send + Sync {
     /// Exact byte capacity of this physical slab.
     fn bytes(&self) -> usize;
 
-    /// Raw driver allocation handle when the backend supports VMM remapping
-    /// (`CUmemGenericAllocationHandle` on CUDA).
-    fn raw_handle(&self) -> Option<u64> {
-        None
-    }
-
     /// Shared handle to the underlying CUDA [`PhysicalAllocation`] when backed by CUDA VMM,
     /// allowing zero-allocation mapping via [`crate::DualMapping::map_allocation_segment`].
     fn physical_allocation(&self) -> Option<Arc<PhysicalAllocation>> {
-        None
-    }
-
-    /// Exports a POSIX file descriptor for cross-process sharing (Storage Server retention or
-    /// cross-binary fallback), if supported by the backend.
-    fn export_descriptor(&self) -> Result<Option<OwnedFd>> {
-        Ok(None)
-    }
-
-    /// 64-byte MNNVL fabric handle exported at slab creation, when the device supports fabric
-    /// sharing.
-    fn fabric_handle(&self) -> Option<[u8; 64]> {
         None
     }
 }
@@ -122,95 +99,6 @@ pub trait SlabAllocator: Send + Sync {
 
     /// Total physical memory capacity of `device`, in bytes.
     fn total_memory(&self, device: DeviceId) -> Result<u64>;
-}
-
-/// Logical key identifying a layout-compatible arena (such as same-layout `kv_ro`) that
-/// coexisting epochs in one resident engine share by `Arc` without VMM remapping.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SharedArenaKey {
-    pub device: DeviceId,
-    pub region_name: String,
-    pub layout_fingerprint: u64,
-}
-
-impl SharedArenaKey {
-    pub fn new(device: DeviceId, region_name: impl Into<String>, layout_fingerprint: u64) -> Self {
-        Self {
-            device,
-            region_name: region_name.into(),
-            layout_fingerprint,
-        }
-    }
-}
-
-/// Shared virtual address view of an arena held by `Arc` across same-layout epochs in one
-/// resident engine process.
-pub struct SharedArenaView {
-    key: SharedArenaKey,
-    ro_va: u64,
-    rw_va: Option<u64>,
-    bytes: usize,
-    owner: Arc<dyn Any + Send + Sync>,
-}
-
-impl SharedArenaView {
-    /// Creates a shared arena view keeping `owner` alive while any participating epoch holds it.
-    pub fn new<T: Any + Send + Sync>(
-        key: SharedArenaKey,
-        ro_va: u64,
-        rw_va: Option<u64>,
-        bytes: usize,
-        owner: Arc<T>,
-    ) -> Self {
-        Self {
-            key,
-            ro_va,
-            rw_va,
-            bytes,
-            owner,
-        }
-    }
-
-    pub fn key(&self) -> &SharedArenaKey {
-        &self.key
-    }
-
-    /// Kernel-facing read-only virtual base address.
-    pub const fn ro_va(&self) -> u64 {
-        self.ro_va
-    }
-
-    /// Base-private writable alias base address, when backed by a dual mapping.
-    pub const fn rw_va(&self) -> Option<u64> {
-        self.rw_va
-    }
-
-    /// Reserved byte length covered by this arena view.
-    pub const fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    /// Shared type-erased owner reference (`Arc<dyn Any + Send + Sync>`).
-    pub fn owner(&self) -> &Arc<dyn Any + Send + Sync> {
-        &self.owner
-    }
-
-    /// Downcasts the backing owner kept alive by this view.
-    pub fn owner_as<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.owner.downcast_ref::<T>()
-    }
-}
-
-impl std::fmt::Debug for SharedArenaView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SharedArenaView")
-            .field("key", &self.key)
-            .field("ro_va", &format_args!("{:#x}", self.ro_va))
-            .field("rw_va", &self.rw_va.map(|va| format!("{va:#x}")))
-            .field("bytes", &self.bytes)
-            .finish_non_exhaustive()
-    }
 }
 
 /// Per-device occupancy and reuse counters reported by [`SlabPool::stats`].
@@ -238,7 +126,7 @@ pub struct SlabDeviceStats {
     pub reuse_hits: u64,
 }
 
-/// Resident physical slab pool and shared same-layout arena registry.
+/// Resident physical slab pool recycling VMM slabs across logical epoch slots.
 pub trait SlabPool: Send + Sync {
     /// Default adaptive coarse slab size in bytes configured for `device`.
     fn slab_bytes(&self, device: DeviceId) -> Result<usize>;
@@ -246,19 +134,6 @@ pub trait SlabPool: Send + Sync {
     /// Pre-allocates enough default-sized coarse slabs on `device` to cover at least
     /// `target_bytes`, returning how many new slabs were created.
     fn preallocate(&self, device: DeviceId, target_bytes: usize) -> Result<usize>;
-
-    /// Pre-allocates enough slabs of exact granularity-aligned size `slab_bytes` on `device` so
-    /// the bucket holds at least `target_slabs` slabs, returning how many new slabs were created.
-    fn preallocate_sized(
-        &self,
-        device: DeviceId,
-        slab_bytes: usize,
-        target_slabs: usize,
-    ) -> Result<usize>;
-
-    /// Acquires enough default-sized coarse slabs on `device` for `epoch` to cover at least
-    /// `min_bytes`.
-    fn acquire(&self, epoch: EpochId, device: DeviceId, min_bytes: usize) -> Result<SlabLease>;
 
     /// Acquires exactly `count` default-sized coarse slabs on `device` for `epoch`.
     fn acquire_slabs(&self, epoch: EpochId, device: DeviceId, count: usize) -> Result<SlabLease>;
@@ -280,52 +155,11 @@ pub trait SlabPool: Send + Sync {
     /// Exact physical slab bytes currently leased to `epoch` across all devices.
     fn epoch_total_bytes(&self, epoch: EpochId) -> u64;
 
-    /// Looks up a shared same-layout arena by `key` and attaches `epoch` to it if present.
-    fn get_shared_arena(
-        &self,
-        epoch: EpochId,
-        key: &SharedArenaKey,
-    ) -> Option<Arc<SharedArenaView>>;
-
-    /// Registers `view` under its key and attaches `epoch`, returning the canonical shared view
-    /// (deduplicating if another epoch registered the same key concurrently).
-    fn insert_shared_arena(&self, epoch: EpochId, view: SharedArenaView) -> Arc<SharedArenaView>;
-
-    /// Detaches `epoch` from `key`, evicting the registry entry when no epoch remains attached.
-    /// Returns the number of epochs still attached after this call.
-    fn detach_shared_arena(&self, epoch: EpochId, key: &SharedArenaKey) -> usize;
-
-    /// Detaches `epoch` from every shared arena it participates in (called during slot teardown).
-    fn detach_epoch(&self, epoch: EpochId);
-
-    /// Number of active epochs currently attached to `key`.
-    fn shared_arena_epochs(&self, key: &SharedArenaKey) -> usize;
-
     /// Snapshot of occupancy and allocation/reuse counters for `device`.
     fn stats(&self, device: DeviceId) -> SlabDeviceStats;
 
-    /// Releases all free slabs and shared-arena entries on final runtime shutdown.
+    /// Releases all free slabs on final runtime shutdown.
     fn clear(&self);
-}
-
-impl dyn SlabPool + '_ {
-    /// Looks up `key` for `epoch`, creating and registering the shared arena view via `make`
-    /// outside the pool lock on a miss.
-    pub fn attach_shared_arena<F>(
-        &self,
-        epoch: EpochId,
-        key: SharedArenaKey,
-        make: F,
-    ) -> Result<Arc<SharedArenaView>>
-    where
-        F: FnOnce() -> Result<SharedArenaView>,
-    {
-        if let Some(existing) = self.get_shared_arena(epoch, &key) {
-            return Ok(existing);
-        }
-        let created = make()?;
-        Ok(self.insert_shared_arena(epoch, created))
-    }
 }
 
 /// One exact-size recycling bucket on a single device.
@@ -396,15 +230,9 @@ impl DevicePoolState {
     }
 }
 
-struct SharedArenaEntry {
-    view: Arc<SharedArenaView>,
-    epochs: BTreeSet<EpochId>,
-}
-
 struct SlabPoolState {
     devices: BTreeMap<DeviceId, DevicePoolState>,
     epoch_bytes: BTreeMap<(EpochId, DeviceId), u64>,
-    shared_arenas: BTreeMap<SharedArenaKey, SharedArenaEntry>,
 }
 
 /// Shared state held by [`ManagedSlabPool`] and weakly referenced by [`SlabLease`] so dropping a
@@ -578,7 +406,6 @@ impl ManagedSlabPool {
                 state: Mutex::new(SlabPoolState {
                     devices: BTreeMap::new(),
                     epoch_bytes: BTreeMap::new(),
-                    shared_arenas: BTreeMap::new(),
                 }),
             }),
         }
@@ -599,22 +426,6 @@ impl ManagedSlabPool {
         }
         Ok((granularity, default_slab_bytes))
     }
-}
-
-impl SlabPool for ManagedSlabPool {
-    fn slab_bytes(&self, device: DeviceId) -> Result<usize> {
-        Ok(self.inner.resolve_device_params(device)?.1)
-    }
-
-    fn preallocate(&self, device: DeviceId, target_bytes: usize) -> Result<usize> {
-        if target_bytes == 0 {
-            return Ok(0);
-        }
-        let slab_bytes = self.slab_bytes(device)?;
-        let target_slabs = target_bytes.div_ceil(slab_bytes);
-        self.preallocate_sized(device, slab_bytes, target_slabs)
-    }
-
     fn preallocate_sized(
         &self,
         device: DeviceId,
@@ -660,19 +471,20 @@ impl SlabPool for ManagedSlabPool {
         bucket.free.extend(created);
         Ok(count)
     }
+}
 
-    fn acquire(&self, epoch: EpochId, device: DeviceId, min_bytes: usize) -> Result<SlabLease> {
-        if min_bytes == 0 {
-            return Ok(SlabLease {
-                epoch,
-                device,
-                slabs: Vec::new(),
-                pool: Arc::downgrade(&self.inner),
-            });
+impl SlabPool for ManagedSlabPool {
+    fn slab_bytes(&self, device: DeviceId) -> Result<usize> {
+        Ok(self.inner.resolve_device_params(device)?.1)
+    }
+
+    fn preallocate(&self, device: DeviceId, target_bytes: usize) -> Result<usize> {
+        if target_bytes == 0 {
+            return Ok(0);
         }
         let slab_bytes = self.slab_bytes(device)?;
-        let count = min_bytes.div_ceil(slab_bytes);
-        self.acquire_sized(epoch, device, slab_bytes, count)
+        let target_slabs = target_bytes.div_ceil(slab_bytes);
+        self.preallocate_sized(device, slab_bytes, target_slabs)
     }
 
     fn acquire_slabs(&self, epoch: EpochId, device: DeviceId, count: usize) -> Result<SlabLease> {
@@ -786,77 +598,6 @@ impl SlabPool for ManagedSlabPool {
             .sum()
     }
 
-    fn get_shared_arena(
-        &self,
-        epoch: EpochId,
-        key: &SharedArenaKey,
-    ) -> Option<Arc<SharedArenaView>> {
-        let mut state = lock(&self.inner.state);
-        let entry = state.shared_arenas.get_mut(key)?;
-        entry.epochs.insert(epoch);
-        Some(Arc::clone(&entry.view))
-    }
-
-    fn insert_shared_arena(&self, epoch: EpochId, view: SharedArenaView) -> Arc<SharedArenaView> {
-        let key = view.key().clone();
-        let mut state = lock(&self.inner.state);
-        let entry = state
-            .shared_arenas
-            .entry(key)
-            .or_insert_with(|| SharedArenaEntry {
-                view: Arc::new(view),
-                epochs: BTreeSet::new(),
-            });
-        entry.epochs.insert(epoch);
-        Arc::clone(&entry.view)
-    }
-
-    fn detach_shared_arena(&self, epoch: EpochId, key: &SharedArenaKey) -> usize {
-        let dropped_view = {
-            let mut state = lock(&self.inner.state);
-            let Some(entry) = state.shared_arenas.get_mut(key) else {
-                return 0;
-            };
-            entry.epochs.remove(&epoch);
-            let remaining = entry.epochs.len();
-            if remaining == 0 {
-                state.shared_arenas.remove(key).map(|removed| removed.view)
-            } else {
-                return remaining;
-            }
-        };
-        // Drop any evicted arena view strictly outside the pool lock.
-        drop(dropped_view);
-        0
-    }
-
-    fn detach_epoch(&self, epoch: EpochId) {
-        let mut evicted = Vec::new();
-        {
-            let mut state = lock(&self.inner.state);
-            let mut empty_keys = Vec::new();
-            for (key, entry) in &mut state.shared_arenas {
-                entry.epochs.remove(&epoch);
-                if entry.epochs.is_empty() {
-                    empty_keys.push(key.clone());
-                }
-            }
-            for key in empty_keys {
-                if let Some(removed) = state.shared_arenas.remove(&key) {
-                    evicted.push(removed.view);
-                }
-            }
-        }
-        drop(evicted);
-    }
-
-    fn shared_arena_epochs(&self, key: &SharedArenaKey) -> usize {
-        lock(&self.inner.state)
-            .shared_arenas
-            .get(key)
-            .map_or(0, |entry| entry.epochs.len())
-    }
-
     fn stats(&self, device: DeviceId) -> SlabDeviceStats {
         lock(&self.inner.state)
             .devices
@@ -865,7 +606,7 @@ impl SlabPool for ManagedSlabPool {
     }
 
     fn clear(&self) {
-        let (dropped_slabs, dropped_arenas) = {
+        let dropped_slabs = {
             let mut state = lock(&self.inner.state);
             let mut slabs = Vec::new();
             for pool in state.devices.values_mut() {
@@ -876,13 +617,8 @@ impl SlabPool for ManagedSlabPool {
                     slabs.append(&mut bucket.free);
                 }
             }
-            let arenas: Vec<Arc<SharedArenaView>> = std::mem::take(&mut state.shared_arenas)
-                .into_values()
-                .map(|entry| entry.view)
-                .collect();
-            (slabs, arenas)
+            slabs
         };
-        drop(dropped_arenas);
         drop(dropped_slabs);
     }
 }

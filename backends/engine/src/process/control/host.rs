@@ -1,41 +1,42 @@
 //! Resident multi-epoch `EngineHost` supervisor and per-slot execution context.
 //!
 //! A single `hlse engine` OS process owns one pluggable hardware [`DeviceRuntime`] (resident
-//! primary contexts, coarse physical [`platform::runtime::SlabPool`], module/communicator caches,
-//! and intra-process [`platform::runtime::CopyEngine`]) and hosts one or more concurrent logical
-//! `EpochSlot`s multiplexed over the daemon's `--host-control` Unix socketpair
-//! (`proto::process::ToHost` / `proto::process::FromHost`).
+//! primary contexts, coarse physical [`platform::runtime::SlabPool`], and intra-process
+//! [`platform::runtime::CopyEngine`]) and hosts one or more concurrent logical `EpochSlot`s
+//! multiplexed over the daemon's `--host-control` Unix socketpair (`proto::process::ToHost` /
+//! `proto::process::FromHost`).
 //!
 //! Invariants enforced here:
 //! - Every slot runs in an isolated [`SlotContext`] binding its own [`ops::SourceScope`],
 //!   [`egress::Relay`], and [`DeviceRuntime`] reference across its control thread, job pools, rank
 //!   startup threads, and schedulers.
-//! - Non-last slot exit drops only that slot's state, detaches its `EpochId` from `SlabPool`, and
-//!   never shuts down or resets the shared [`DeviceRuntime`].
+//! - Non-last slot exit drops only that slot's state (returning its `SlabLease`s to `SlabPool`),
+//!   and never shuts down or resets the shared [`DeviceRuntime`].
 //! - Last active slot exit sets `exiting = true`, refuses any racing `SpawnEpoch` with a non-empty
-//!   error so the daemon falls back to spawning a fresh host, shuts down pooled caches, and calls
-//!   `DeviceRuntime::reset_devices_on_exit` cleanly.
+//!   error so the daemon falls back to spawning a fresh host, shuts down pooled resources, and
+//!   calls `DeviceRuntime::reset_devices_on_exit` cleanly.
 //! - Any sticky device fault (`Input::Faulted`, `FaultKind::Device`, unhealthy `DeviceRuntime`, or
 //!   a failed slot that already owned a started `Engine`) immediately sends `EpochExited {
 //!   sticky_fault: true }`, states shared memory for `/dev/shm/nccl-*` cleanup, and terminates the
 //!   host immediately without waiting on potentially wedged device threads.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{IntoRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::{Receiver, Sender};
 use platform::DeviceId;
-use platform::runtime::{DeviceKind, DeviceRuntime, EpochId, RuntimeConfig};
-use proto::config::EngineArgs;
+use platform::runtime::{DeviceKind, DeviceRuntime, RuntimeConfig};
+use proto::config::{ContextKind, EngineArgs, EngineConfig};
 use proto::process::{
     EpochExited, EpochSpawned, FromHost, HostHello, SpawnEpoch, ToHost, from_host, to_host,
 };
+use proto::request::{ModelDtype, PrefixCacheDtype};
 use service::{Connection, lock};
 
 use super::super::ingress::egress;
@@ -43,6 +44,89 @@ use super::{Input, state_shared_memory};
 
 /// Process-wide hardware runtime owned by the active `EngineHost` in this OS process.
 static HOST_RUNTIME: Mutex<Option<Arc<dyn DeviceRuntime>>> = Mutex::new(None);
+
+/// Weights and KV-encoding identity of one active epoch slot hosted in this `EngineHost`.
+///
+/// Cross-layout shared-prefix seeding (`scheduler::prefix_seed`) requires two coexisting epochs to
+/// match identically on weights (`model`, `base`, `lora_path`, `locks`, `dtype`) and KV storage
+/// element types (`kv_dtype`, `kv_dtypes`) with `prefix_caching == true` before promoting
+/// resharded prefix blocks into the target's prefix cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SlotModelSignature {
+    model: String,
+    base: Option<String>,
+    lora_path: Option<String>,
+    locks_model: Option<String>,
+    locks_adapter: Option<String>,
+    locks_base: Option<String>,
+    locks_drafter: Option<String>,
+    dtype: ModelDtype,
+    kv_dtype: Option<PrefixCacheDtype>,
+    kv_dtypes: BTreeMap<ContextKind, PrefixCacheDtype>,
+    prefix_caching: bool,
+}
+
+impl SlotModelSignature {
+    pub(crate) fn of(config: &EngineConfig) -> Self {
+        Self {
+            model: config.model.model.clone(),
+            base: config.model.base.clone(),
+            lora_path: config.model.lora_path.clone(),
+            locks_model: config.model.locks.model.clone(),
+            locks_adapter: config.model.locks.adapter.clone(),
+            locks_base: config.model.locks.base.clone(),
+            locks_drafter: config.model.locks.drafter.clone(),
+            dtype: config.model.dtype,
+            kv_dtype: config.kv_cache.dtype,
+            kv_dtypes: config.kv_cache.dtypes.clone(),
+            prefix_caching: config.kv_cache.prefix_caching,
+        }
+    }
+
+    fn same_weights_and_kv_encoding(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.base == other.base
+            && self.lora_path == other.lora_path
+            && self.locks_model == other.locks_model
+            && self.locks_adapter == other.locks_adapter
+            && self.locks_base == other.locks_base
+            && self.locks_drafter == other.locks_drafter
+            && self.dtype == other.dtype
+            && self.kv_dtype == other.kv_dtype
+            && self.kv_dtypes == other.kv_dtypes
+    }
+}
+
+fn slot_models() -> &'static Mutex<HashMap<(String, u64), SlotModelSignature>> {
+    static MODELS: OnceLock<Mutex<HashMap<(String, u64), SlotModelSignature>>> = OnceLock::new();
+    MODELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_slot_model(deployment: &str, epoch: u64, signature: SlotModelSignature) {
+    lock(slot_models()).insert((deployment.to_owned(), epoch), signature);
+}
+
+pub(crate) fn unregister_slot_model(deployment: &str, epoch: u64) {
+    lock(slot_models()).remove(&(deployment.to_owned(), epoch));
+}
+
+/// Returns `true` iff both `pred_epoch` and `target_epoch` of `deployment` are registered in this
+/// host with identical model weights and KV-cache element encodings and `target_epoch` has prefix
+/// caching enabled.
+pub(crate) fn slots_prefix_compatible(
+    deployment: &str,
+    pred_epoch: u64,
+    target_epoch: u64,
+) -> bool {
+    let models = lock(slot_models());
+    let Some(pred) = models.get(&(deployment.to_owned(), pred_epoch)) else {
+        return false;
+    };
+    let Some(target) = models.get(&(deployment.to_owned(), target_epoch)) else {
+        return false;
+    };
+    target.prefix_caching && pred.same_weights_and_kv_encoding(target)
+}
 
 thread_local! {
     /// Per-thread logical slot context inherited explicitly across every thread spawned for an
@@ -422,7 +506,15 @@ where
         })?;
 
     let mut slots: HashMap<u64, SlotHandle> = HashMap::new();
+    let mut slot_deployments: HashMap<u64, String> = HashMap::new();
     let initial_engine = initial_launch.engine;
+    let initial_deployment = initial_launch.deployment.clone();
+    let initial_epoch = initial_launch.epoch;
+    register_slot_model(
+        &initial_deployment,
+        initial_epoch,
+        SlotModelSignature::of(&initial_launch.engine_config),
+    );
     let initial_scope = ops::SourceScope::new();
     let initial_handle = spawn_slot(
         SpawnPayload::initial(initial_launch),
@@ -430,12 +522,16 @@ where
         initial_scope,
         slot_done_tx.clone(),
     )
-    .map_err(|error| HostFault {
-        reason: format!("spawning initial epoch slot {initial_engine}: {error:#}"),
-        sticky_fault: false,
-        _wedged_engine: None,
+    .map_err(|error| {
+        unregister_slot_model(&initial_deployment, initial_epoch);
+        HostFault {
+            reason: format!("spawning initial epoch slot {initial_engine}: {error:#}"),
+            sticky_fault: false,
+            _wedged_engine: None,
+        }
     })?;
     slots.insert(initial_engine, initial_handle);
+    slot_deployments.insert(initial_engine, initial_deployment);
 
     let mut control_writer: Option<Connection> = None;
     let mut control_reader: Option<JoinHandle<()>> = None;
@@ -569,10 +665,15 @@ where
                         continue;
                     }
 
+                    let target_deployment = payload.launch.deployment.clone();
+                    let target_epoch = payload.launch.epoch;
+                    let target_sig = SlotModelSignature::of(&payload.launch.engine_config);
+                    register_slot_model(&target_deployment, target_epoch, target_sig);
                     let scope = ops::SourceScope::new();
                     match spawn_slot(payload, Arc::clone(&runtime), scope, slot_done_tx.clone()) {
                         Ok(handle) => {
                             slots.insert(target_engine, handle);
+                            slot_deployments.insert(target_engine, target_deployment);
                             send_from_host(
                                 &mut control_writer,
                                 from_host::Kind::EpochSpawned(EpochSpawned {
@@ -583,6 +684,7 @@ where
                             );
                         }
                         Err(error) => {
+                            unregister_slot_model(&target_deployment, target_epoch);
                             send_from_host(
                                 &mut control_writer,
                                 from_host::Kind::EpochSpawned(EpochSpawned {
@@ -613,7 +715,10 @@ where
             },
             HostEvent::SlotDone(done) => {
                 let removed = slots.remove(&done.engine);
-                runtime.slab_pool().detach_epoch(EpochId(done.epoch));
+                if let Some(deployment) = slot_deployments.remove(&done.engine) {
+                    unregister_slot_model(&deployment, done.epoch);
+                    crate::scheduler::prefix_seed::unregister_epoch(&deployment, done.epoch);
+                }
 
                 let health = runtime.health();
                 let is_sticky = done.sticky_fault || !health.is_healthy();
@@ -808,7 +913,7 @@ mod tests {
 
     use std::num::NonZeroUsize;
 
-    use platform::runtime::{MockRuntime, SharedArenaKey, SharedArenaView};
+    use platform::runtime::{EpochId, MockRuntime};
     use proto::config::{EngineConfig, ModelConfig, Package, ParallelConfig, World};
 
     use super::*;
@@ -906,21 +1011,27 @@ mod tests {
     }
 
     #[test]
-    fn multi_slot_coexistence_refcounts_runtime_reset_and_detaches_shared_arenas() {
+    fn multi_slot_coexistence_refcounts_runtime_reset_and_recycles_slabs() {
         let rt = mock_runtime();
         let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
         let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
         let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
         let host_conn = Connection::new(host_sock).expect("host Connection");
 
-        let shared_key = SharedArenaKey::new(DeviceId(0), "kv_ro", 0xCAFE);
-        let shared_key_slot = shared_key.clone();
+        let slab_bytes = rt
+            .slab_pool()
+            .slab_bytes(DeviceId(0))
+            .expect("default slab size") as u64;
+
+        let mut launch1 = test_launch(1, 10);
+        launch1.deployment = "test-deployment-coexist".to_owned();
+        launch1.engine_config.kv_cache.prefix_caching = true;
 
         let rt_host = Arc::clone(&rt_dyn);
         let host_thread = std::thread::spawn(move || {
             run_with_runtime(
                 rt_host,
-                test_launch(1, 10),
+                launch1,
                 Some(host_conn),
                 false,
                 move |payload, runtime, scope, done_tx| {
@@ -928,7 +1039,6 @@ mod tests {
                     let engine = launch.engine;
                     let epoch = launch.epoch;
                     let (tx, rx) = crossbeam_channel::unbounded();
-                    let arena_key = shared_key_slot.clone();
                     let thread = std::thread::spawn(move || {
                         let _ctx = SlotContext {
                             source_scope: Some(scope),
@@ -938,17 +1048,12 @@ mod tests {
                         .enter();
                         assert!(has_runtime());
                         assert!(ops::current_scope().is_some());
-                        // Attach this epoch to the shared arena in `SlabPool`.
-                        let _ = runtime.slab_pool().insert_shared_arena(
-                            EpochId(epoch),
-                            SharedArenaView::new(
-                                arena_key,
-                                0x1000_0000,
-                                Some(0x2000_0000),
-                                128 << 20,
-                                Arc::new(()),
-                            ),
-                        );
+                        // Lease one physical slab for this epoch slot; dropping the lease on slot
+                        // exit returns it to `SlabPool` with zero driver deallocations.
+                        let _lease = runtime
+                            .slab_pool()
+                            .acquire_slabs(EpochId(epoch), DeviceId(0), 1)
+                            .expect("acquire slab for epoch slot");
                         // Wait until StopEpoch sends Input::Terminate.
                         while let Ok(input) = rx.recv() {
                             if matches!(input, Input::Terminate) {
@@ -983,7 +1088,9 @@ mod tests {
         }
 
         // 2. Spawn EpochSlot 2 via sealed memfd over SCM_RIGHTS.
-        let launch2 = test_launch(2, 20);
+        let mut launch2 = test_launch(2, 20);
+        launch2.deployment = "test-deployment-coexist".to_owned();
+        launch2.engine_config.kv_cache.prefix_caching = true;
         let memfd = sealed_launch_memfd(&launch2);
         let spawn_msg = ToHost {
             kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
@@ -1017,17 +1124,26 @@ mod tests {
             other => panic!("expected EpochSpawned, got {other:?}"),
         }
 
-        // Wait briefly for both slots to register on the shared arena.
+        // Wait briefly for both slots to hold their leased slabs.
         for _ in 0..100 {
-            if rt.slab_pool().shared_arena_epochs(&shared_key) == 2 {
+            if rt.slab_pool().stats(DeviceId(0)).leased_slabs == 2 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(rt.slab_pool().shared_arena_epochs(&shared_key), 2);
+        assert_eq!(rt.slab_pool().stats(DeviceId(0)).leased_slabs, 2);
+        assert_eq!(
+            rt.slab_pool().epoch_bytes(EpochId(10), DeviceId(0)),
+            slab_bytes
+        );
+        assert_eq!(
+            rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
+            slab_bytes
+        );
+        assert!(slots_prefix_compatible("test-deployment-coexist", 10, 20));
         assert!(!rt.was_reset());
 
-        // 3. Stop Slot 1 (non-last): runtime MUST NOT reset; shared arena drops from 2 -> 1.
+        // 3. Stop Slot 1 (non-last): runtime MUST NOT reset; Slot 1's slab returns to free list.
         daemon
             .deliver(&ToHost {
                 kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
@@ -1053,7 +1169,13 @@ mod tests {
             !rt.was_reset(),
             "non-last slot exit must NEVER reset DeviceRuntime"
         );
-        assert_eq!(rt.slab_pool().shared_arena_epochs(&shared_key), 1);
+        assert_eq!(rt.slab_pool().epoch_bytes(EpochId(10), DeviceId(0)), 0);
+        assert_eq!(
+            rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
+            slab_bytes
+        );
+        assert_eq!(rt.slab_pool().stats(DeviceId(0)).free_slabs, 1);
+        assert!(!slots_prefix_compatible("test-deployment-coexist", 10, 20));
 
         // 4. Stop Slot 2 (last): runtime MUST reset cleanly and host thread exits Ok(()).
         daemon
@@ -1083,7 +1205,7 @@ mod tests {
             .expect("join host thread")
             .expect("host exited cleanly");
         assert!(rt.was_reset(), "last slot exit MUST reset DeviceRuntime");
-        assert_eq!(rt.slab_pool().shared_arena_epochs(&shared_key), 0);
+        assert_eq!(rt.slab_pool().stats(DeviceId(0)).total_slabs, 0);
     }
 
     #[test]

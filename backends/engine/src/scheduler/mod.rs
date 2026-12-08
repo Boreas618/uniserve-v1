@@ -32,6 +32,7 @@ mod group;
 mod images;
 mod media;
 mod package;
+pub(crate) mod prefix_seed;
 mod probes;
 mod queue;
 mod rows;
@@ -230,6 +231,19 @@ pub enum Message {
     /// replying `Bounded::Ended` immediately so an active reclaim wait unblocks on
     /// `Event::LiftReclaim`.
     LiftBound(Option<u8>),
+    /// Extracts deduplicated hot shared prefixes from active running requests on this predecessor
+    /// scheduler, pins or host-loads their blocks onto temporary helper owners, and replies once
+    /// every block is held ready for cross-layout `Request::Import` seeding (`prefix_seed`).
+    PinSharedPrefixes(Sender<Vec<prefix_seed::PinnedSharedPrefix>>),
+    /// Detaches temporary helper owners previously pinned by `Message::PinSharedPrefixes`.
+    UnpinSharedPrefixes(Vec<OwnerId>),
+    /// Imports pinned predecessor shared prefixes into this cross-layout target, promotes them
+    /// into the target's prefix cache via `Request::Commit { after: [] }`, and refreshes the
+    /// target's catalogue before replying (`prefix_seed`).
+    SeedSharedPrefixes(
+        Vec<prefix_seed::PinnedSharedPrefix>,
+        Sender<prefix_seed::SeedSummary>,
+    ),
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
 }
@@ -456,6 +470,11 @@ pub struct Scheduler {
     in_place: HashMap<OwnerId, std::collections::BTreeSet<(u8, u32)>>,
     /// The pre-copy running on this scheduler's loop (`Message::Precopy`), if any.
     precopy: Option<serving::Precopy>,
+    /// Active predecessor-side shared-prefix pin operation (`Message::PinSharedPrefixes`), if any.
+    prefix_pin: Option<prefix_seed::PrefixPin>,
+    /// Active target-side cross-layout shared-prefix seeding operation
+    /// (`Message::SeedSharedPrefixes`), if any.
+    prefix_seed: Option<prefix_seed::PrefixSeed>,
     /// The transports the session's Storage Server crosses hosts by in a handoff, the first
     /// preferred, as it stated them when the session opened (`storage_config.handoff_transports`):
     /// an import reads the lent pages over the first.
@@ -1099,6 +1118,8 @@ impl Scheduler {
             adoptions_done: HashSet::new(),
             in_place: HashMap::new(),
             precopy: None,
+            prefix_pin: None,
+            prefix_seed: None,
             transports: opened.transports.clone(),
             session: opened.session,
             moving: HashMap::new(),
@@ -1488,6 +1509,11 @@ impl Scheduler {
             Message::Demote(_, _, reply) => self.demote(reply),
             Message::PrecopyDemand(reply) => self.start_precopy_demand(reply),
             Message::Precopy(reply) => self.start_precopy(reply),
+            Message::PinSharedPrefixes(reply) => self.start_pin_shared_prefixes(reply),
+            Message::UnpinSharedPrefixes(owners) => self.unpin_shared_prefixes(owners),
+            Message::SeedSharedPrefixes(prefixes, reply) => {
+                self.start_seed_shared_prefixes(prefixes, reply);
+            }
             Message::InspectTail(region, units, unheld_keys, reply) => {
                 self.inspect_tail(region, units, &unheld_keys, reply);
             }
@@ -1639,6 +1665,7 @@ impl Scheduler {
         self.seen = self.pair.signals();
         self.expire_bounds();
         self.expire_precopy();
+        self.expire_prefix_seed();
 
         // The bounds of the copies under way are read on the scheduler's clock.
         self.pair.set_bounds(
@@ -1658,8 +1685,14 @@ impl Scheduler {
             };
             let (number, request, completion) = response;
             let applied = service::span::now();
-            self.copied(number, request.as_ref(), &completion);
-            self.responded(request, completion);
+            if !self.prefix_seed_complete(number, request.as_ref(), &completion) {
+                let is_list = matches!(request, Some(runtime::Request::List));
+                self.copied(number, request.as_ref(), &completion);
+                self.responded(request, completion);
+                if is_list {
+                    self.on_prefix_seed_listed();
+                }
+            }
             spans::completion(number.0, read, applied);
             if self.stopped {
                 return false;
@@ -1819,6 +1852,10 @@ impl Scheduler {
         }
         // A pre-copy round still owed ends at its wait limit.
         if let Some(due) = self.precopy_due() {
+            deadline = deadline.min(due);
+        }
+        // A cross-layout prefix pin/seed still owed ends at its wait limit.
+        if let Some(due) = self.prefix_seed_due() {
             deadline = deadline.min(due);
         }
         // A row the pool withholds is set aside once the open answer waited a step for it.
@@ -2931,6 +2968,7 @@ impl Scheduler {
     /// `Shutdown`: every request ends, aborted, and the scheduler stops.
     fn shutdown(&mut self) {
         self.precopy = None;
+        self.abort_prefix_seeding();
         self.abort_all();
         self.stopped = true;
     }
@@ -2938,6 +2976,7 @@ impl Scheduler {
     /// No sender of the inbox is left: the engine has gone. Every request ends, aborted.
     fn abandon(&mut self) {
         self.precopy = None;
+        self.abort_prefix_seeding();
         self.abort_all();
         self.stopped = true;
     }
