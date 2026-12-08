@@ -114,26 +114,6 @@ pub(super) proof fn lemma_fault_links(faulting: Serving, mid: Contexts, post: Se
     };
 }
 
-/// Whether `slots` holds `slot`.
-pub(super) fn holds(slots: &Vec<usize>, slot: usize) -> (res: bool)
-    ensures
-        res == exists|j: int| 0 <= j < slots@.len() && slots@[j] == slot,
-{
-    let mut j: usize = 0;
-    while j < slots.len()
-        invariant
-            j <= slots@.len(),
-            forall|k: int| 0 <= k < j ==> slots@[k] != slot,
-        decreases slots@.len() - j,
-    {
-        if slots[j] == slot {
-            return true;
-        }
-        j += 1;
-    }
-    false
-}
-
 impl Serving {
     // -----------------------------------------------------------------------
     // A lost batch
@@ -231,10 +211,12 @@ impl Serving {
         (slots, ran)
     }
 
-    /// Whether every request the scheduler runs on `group` holds a slot of `slots`.
+    /// Whether every request the scheduler runs on `group` holds a slot of `slots` (strictly
+    /// ascending, as [`Self::faulted_slots`] builds it), checked in one linear merge (`O(E + S)`).
     pub(super) fn scheduled_within(&self, group: GroupId, slots: &Vec<usize>) -> (res: bool)
         requires
             self.spec_inv(),
+            forall|i: int, j: int| 0 <= i < j < slots@.len() ==> slots@[i] < slots@[j],
         ensures
             res ==> forall|x: RequestId| #[trigger] self.scheduler.spec_requests_map().dom().contains(x)
                 && self.scheduler.spec_requests_map()[x].1 == Some(group)
@@ -242,25 +224,42 @@ impl Serving {
     {
         let n = self.entries.len();
         let mut slot: usize = 0;
+        let mut cursor: usize = 0;
         while slot < n
             invariant
                 self.spec_inv(),
                 n == self.entries@.len(),
                 slot <= n,
+                cursor <= slots@.len(),
+                forall|i: int, j: int| 0 <= i < j < slots@.len() ==> slots@[i] < slots@[j],
+                forall|j: int| 0 <= j < cursor ==> slots@[j] < slot,
                 forall|s: int| 0 <= s < slot && (#[trigger] self.entries@[s]) is Some
                     && self.scheduler.spec_requests_map().dom().contains(self.entries@[s].unwrap().id)
                     && self.scheduler.spec_requests_map()[self.entries@[s].unwrap().id].1 == Some(group)
                     ==> exists|j: int| 0 <= j < slots@.len() && slots@[j] as int == s,
             decreases n - slot,
         {
+            while cursor < slots.len() && slots[cursor] < slot
+                invariant
+                    cursor <= slots@.len(),
+                    forall|j: int| 0 <= j < cursor ==> slots@[j] < slot,
+                decreases slots@.len() - cursor,
+            {
+                cursor += 1;
+            }
             match &self.entries[slot] {
                 Some(e) => {
                     let on = match self.scheduler.scheduled_group(e.id) {
                         Some(Some(g)) => g == group,
                         _ => false,
                     };
-                    if on && !holds(slots, slot) {
-                        return false;
+                    if on {
+                        if cursor >= slots.len() || slots[cursor] != slot {
+                            return false;
+                        }
+                        proof {
+                            assert(slots@[cursor as int] as int == slot as int);
+                        }
                     }
                 },
                 None => {},

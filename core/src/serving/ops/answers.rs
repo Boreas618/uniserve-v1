@@ -83,7 +83,7 @@ impl Serving {
             Some(record) => record.generated.len(),
             None => 0,
         };
-        let inputs = copy_inputs(&self.contexts.reqs[slot].inputs);
+        let inputs = copy_vec(&self.contexts.reqs[slot].inputs);
         let asked = self.question();
         self.emit(Output::Next(Next {
             asked,

@@ -680,6 +680,16 @@ impl Serving {
             final(self).spec_inv(),
             Serving::spec_composed(*old(self), *final(self)),
     {
+        let check_launch = matches!(
+            input,
+            Input::Grown(_)
+                | Input::Defer { .. }
+                | Input::Cancelled { .. }
+                | Input::Finished(_)
+                | Input::Lost(_)
+                | Input::Drain { .. }
+                | Input::Tick { .. }
+        );
         match input {
             Input::Arrived(arrival) => self.arrive(arrival),
             Input::Listed(listed) => self.listed_budgeted(listed, budget),
@@ -722,7 +732,9 @@ impl Serving {
         // input made it so: the pool's placement of its last one, or the end of a request whose
         // reservation the answer then forgets (a cancellation, an eviction, a request that met
         // its stop while a later step of it was reserved), which leaves the rest placed.
-        self.try_launch();
+        if check_launch {
+            self.try_launch();
+        }
         // Past a lending drain's deadline, a request lends with the input that made it idle.
         self.lend_due();
     }
@@ -886,9 +898,9 @@ impl Serving {
             .collect()
     }
 
-    /// Whether the scheduler drains ([`Input::Drain`]) and holds no request any more.
+    /// Whether the scheduler drains ([`Input::Drain`]) and holds no request any more (`O(1)`).
     pub fn drained(&self) -> bool {
-        self.cordoned && self.entries.iter().all(Option::is_none)
+        self.cordoned && self.ids.is_empty()
     }
 
     /// Whether arena expansion (`Output::ExpandArena`) is permitted: strictly forbidden while a

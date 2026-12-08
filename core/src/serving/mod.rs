@@ -159,7 +159,7 @@ use std::collections::BTreeMap;
 
 use vstd::prelude::*;
 
-use crate::collections::{DenseMap, FifoQueue};
+use crate::collections::{DenseMap, FifoQueue, copy_vec, vec_replace};
 use crate::contexts::{
     BlockKey, ContextDecl, Contexts, Input as CtxInput, KeyForm, Output as CtxOutput, RequestState,
 };
@@ -1496,6 +1496,14 @@ pub struct Serving {
     pub(crate) active_work: Option<PendingWork>,
     /// FIFO queue of pending bounded-step bulk catalogue/tier items.
     pub(crate) pending_work: FifoQueue<PendingWork>,
+    /// Number of entries currently shortage-parked (`e.shortage_wait`), for O(1) fast paths.
+    pub(crate) shortage_waiting: usize,
+    /// Number of live entries with a pending handoff import (`Handoff::Import`), for O(1) checks.
+    pub(crate) pending_imports: usize,
+    /// Number of live entries with no handoff and `!e.lend_due`, for O(1) wave-drain skip.
+    pub(crate) unheld_live: usize,
+    /// Number of live entries with no handoff, for O(1) lending-drain skip.
+    pub(crate) unlent_live: usize,
 }
 
 /// Whether every request id in `s` appears at most once (`LendAtMostOnce` wave selection).
@@ -1534,6 +1542,97 @@ pub(crate) open spec fn spec_wave_state_inv(
     }
 }
 
+/// Weight 1 iff `e` is a shortage-parked entry.
+pub(crate) open spec fn spec_is_shortage(e: Option<Entry>) -> nat {
+    if e is Some && e.unwrap().shortage_wait { 1 } else { 0 }
+}
+
+/// Named weight function for `shortage_waiting` so Verus sees one syntactic `spec_fn`.
+pub(crate) open spec fn spec_shortage_fn() -> spec_fn(Option<Entry>) -> nat {
+    |e: Option<Entry>| spec_is_shortage(e)
+}
+
+/// Weight 1 iff `e` is a live entry with a pending handoff import.
+pub(crate) open spec fn spec_is_pending_import(e: Option<Entry>) -> nat {
+    if e is Some && e.unwrap().ended is None && e.unwrap().handoff == Some(Handoff::Import) { 1 } else { 0 }
+}
+
+/// Named weight function for `pending_imports`.
+pub(crate) open spec fn spec_pending_import_fn() -> spec_fn(Option<Entry>) -> nat {
+    |e: Option<Entry>| spec_is_pending_import(e)
+}
+
+/// Weight 1 iff `e` is a live entry with no handoff and `!e.lend_due`.
+pub(crate) open spec fn spec_is_unheld_live(e: Option<Entry>) -> nat {
+    if e is Some && e.unwrap().ended is None && e.unwrap().handoff is None && !e.unwrap().lend_due { 1 } else { 0 }
+}
+
+/// Named weight function for `unheld_live`.
+pub(crate) open spec fn spec_unheld_live_fn() -> spec_fn(Option<Entry>) -> nat {
+    |e: Option<Entry>| spec_is_unheld_live(e)
+}
+
+/// Weight 1 iff `e` is a live entry with no handoff.
+pub(crate) open spec fn spec_is_unlent_live(e: Option<Entry>) -> nat {
+    if e is Some && e.unwrap().ended is None && e.unwrap().handoff is None { 1 } else { 0 }
+}
+
+/// Named weight function for `unlent_live`.
+pub(crate) open spec fn spec_unlent_live_fn() -> spec_fn(Option<Entry>) -> nat {
+    |e: Option<Entry>| spec_is_unlent_live(e)
+}
+
+/// Opaque entry-count invariant: the four cached `usize` counters match `seq_sum` over `entries`,
+/// parameterized only by those five values so transitions not touching `entries` preserve it by
+/// congruence without unfolding into Z3.
+#[verifier::opaque]
+pub(crate) open spec fn spec_counts_inv(
+    entries: Seq<Option<Entry>>,
+    shortage_waiting: usize,
+    pending_imports: usize,
+    unheld_live: usize,
+    unlent_live: usize,
+) -> bool {
+    &&& shortage_waiting as nat == crate::collections::seq_sum(entries, spec_shortage_fn())
+    &&& pending_imports as nat == crate::collections::seq_sum(entries, spec_pending_import_fn())
+    &&& unheld_live as nat == crate::collections::seq_sum(entries, spec_unheld_live_fn())
+    &&& unlent_live as nat == crate::collections::seq_sum(entries, spec_unlent_live_fn())
+}
+
+/// A sequence of `{0, 1}` weights sums to at most its length.
+proof fn lemma_seq_sum_le_len<V>(s: Seq<V>, f: spec_fn(V) -> nat)
+    requires
+        forall|x: V| #[trigger] f(x) <= 1,
+    ensures
+        crate::collections::seq_sum(s, f) <= s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_seq_sum_le_len(s.drop_last(), f);
+    }
+}
+
+/// The four `{0, 1}` entry flags tracked in [`spec_counts_inv`].
+fn entry_flags(entry: &Option<Entry>) -> (res: (usize, usize, usize, usize))
+    ensures
+        res.0 as nat == spec_is_shortage(*entry),
+        res.1 as nat == spec_is_pending_import(*entry),
+        res.2 as nat == spec_is_unheld_live(*entry),
+        res.3 as nat == spec_is_unlent_live(*entry),
+{
+    match entry {
+        Some(e) => {
+            let live = e.ended.is_none();
+            let shortage: usize = if e.shortage_wait { 1 } else { 0 };
+            let import: usize = if live && matches!(e.handoff, Some(Handoff::Import)) { 1 } else { 0 };
+            let unlent: usize = if live && e.handoff.is_none() { 1 } else { 0 };
+            let unheld: usize = if unlent == 1 && !e.lend_due { 1 } else { 0 };
+            (shortage, import, unheld, unlent)
+        },
+        None => (0, 0, 0, 0),
+    }
+}
+
 impl Serving {
     /// Maximum concurrent rolling-wave lends permitted before the hard fallback deadline.
     pub(crate) open spec fn spec_wave_limit(&self) -> usize {
@@ -1556,6 +1655,13 @@ impl Serving {
         &&& self.outputs.wf()
         &&& self.pending_work.wf()
         &&& self.spec_wave_inv()
+        &&& spec_counts_inv(
+            self.entries@,
+            self.shortage_waiting,
+            self.pending_imports,
+            self.unheld_live,
+            self.unlent_live,
+        )
     }
 
     /// What every input of `Serving` keeps: each machine stepped only through its own
@@ -1653,7 +1759,54 @@ impl Serving {
         }
     }
 
-    /// Takes the entry of `slot` out, leaving `None`.
+    /// Grows `self.entries` with `None` slots until `slot < self.entries.len()`.
+    pub(crate) fn extend_entries(&mut self, slot: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            final(self).entries@.len() >= old(self).entries@.len(),
+            slot < final(self).entries@.len(),
+            final(self).entries@.len() <= if (slot as int) < old(self).entries@.len() {
+                old(self).entries@.len() as int
+            } else {
+                slot as int + 1
+            },
+            forall|s: int| 0 <= s < old(self).entries@.len()
+                ==> #[trigger] final(self).entries@[s] == old(self).entries@[s],
+            forall|s: int| old(self).entries@.len() <= s < final(self).entries@.len()
+                ==> (#[trigger] final(self).entries@[s]) is None,
+    {
+        while self.entries.len() <= slot
+            invariant
+                self.wf(),
+                Self::spec_same_machines(*old(self), *self),
+                self.entries@.len() >= old(self).entries@.len(),
+                self.entries@.len() <= if (slot as int) < old(self).entries@.len() {
+                    old(self).entries@.len() as int
+                } else {
+                    slot as int + 1
+                },
+                forall|s: int| 0 <= s < old(self).entries@.len()
+                    ==> #[trigger] self.entries@[s] == old(self).entries@[s],
+                forall|s: int| old(self).entries@.len() <= s < self.entries@.len()
+                    ==> (#[trigger] self.entries@[s]) is None,
+            decreases (slot as int) + 1 - self.entries@.len(),
+        {
+            let ghost before = self.entries@;
+            self.entries.push(None);
+            proof {
+                reveal(spec_counts_inv);
+                crate::collections::lemma_seq_sum_push(before, None, spec_shortage_fn());
+                crate::collections::lemma_seq_sum_push(before, None, spec_pending_import_fn());
+                crate::collections::lemma_seq_sum_push(before, None, spec_unheld_live_fn());
+                crate::collections::lemma_seq_sum_push(before, None, spec_unlent_live_fn());
+            }
+        }
+    }
+
+    /// Takes the entry of `slot` out, leaving `None`, and updates the cached entry counters.
     fn take_entry(&mut self, slot: usize) -> (res: Option<Entry>)
         requires
             old(self).wf(),
@@ -1666,12 +1819,29 @@ impl Serving {
             final(self).entries@ == old(self).entries@.update(slot as int, None),
             Self::spec_same_machines(*old(self), *final(self)),
     {
+        let ghost before = self.entries@;
         let mut entry: Option<Entry> = None;
         self.entries.set_and_swap(slot, &mut entry);
+        let (ds, di, dh, dl) = entry_flags(&entry);
+        proof {
+            reveal(spec_counts_inv);
+            crate::collections::lemma_seq_sum_at(before, slot as int, spec_shortage_fn());
+            crate::collections::lemma_seq_sum_at(before, slot as int, spec_pending_import_fn());
+            crate::collections::lemma_seq_sum_at(before, slot as int, spec_unheld_live_fn());
+            crate::collections::lemma_seq_sum_at(before, slot as int, spec_unlent_live_fn());
+            crate::collections::lemma_seq_sum_update(before, slot as int, None, spec_shortage_fn());
+            crate::collections::lemma_seq_sum_update(before, slot as int, None, spec_pending_import_fn());
+            crate::collections::lemma_seq_sum_update(before, slot as int, None, spec_unheld_live_fn());
+            crate::collections::lemma_seq_sum_update(before, slot as int, None, spec_unlent_live_fn());
+        }
+        self.shortage_waiting -= ds;
+        self.pending_imports -= di;
+        self.unheld_live -= dh;
+        self.unlent_live -= dl;
         entry
     }
 
-    /// Puts `entry` back into `slot`.
+    /// Puts `entry` back into `slot` and updates the cached entry counters.
     fn put_entry(&mut self, slot: usize, entry: Option<Entry>)
         requires
             old(self).wf(),
@@ -1683,8 +1853,31 @@ impl Serving {
             final(self).entries@ == old(self).entries@.update(slot as int, entry),
             Self::spec_same_machines(*old(self), *final(self)),
     {
+        let (ns, ni, nh, nl) = entry_flags(&entry);
+        let ghost before = self.entries@;
+        let ghost added = entry;
         let mut entry = entry;
         self.entries.set_and_swap(slot, &mut entry);
+        let (os, oi, oh, ol) = entry_flags(&entry);
+        proof {
+            reveal(spec_counts_inv);
+            crate::collections::lemma_seq_sum_at(before, slot as int, spec_shortage_fn());
+            crate::collections::lemma_seq_sum_at(before, slot as int, spec_pending_import_fn());
+            crate::collections::lemma_seq_sum_at(before, slot as int, spec_unheld_live_fn());
+            crate::collections::lemma_seq_sum_at(before, slot as int, spec_unlent_live_fn());
+            crate::collections::lemma_seq_sum_update(before, slot as int, added, spec_shortage_fn());
+            crate::collections::lemma_seq_sum_update(before, slot as int, added, spec_pending_import_fn());
+            crate::collections::lemma_seq_sum_update(before, slot as int, added, spec_unheld_live_fn());
+            crate::collections::lemma_seq_sum_update(before, slot as int, added, spec_unlent_live_fn());
+            lemma_seq_sum_le_len(self.entries@, spec_shortage_fn());
+            lemma_seq_sum_le_len(self.entries@, spec_pending_import_fn());
+            lemma_seq_sum_le_len(self.entries@, spec_unheld_live_fn());
+            lemma_seq_sum_le_len(self.entries@, spec_unlent_live_fn());
+        }
+        self.shortage_waiting = (self.shortage_waiting - os) + ns;
+        self.pending_imports = (self.pending_imports - oi) + ni;
+        self.unheld_live = (self.unheld_live - oh) + nh;
+        self.unlent_live = (self.unlent_live - ol) + nl;
     }
 }
 
@@ -1705,56 +1898,6 @@ pub(crate) fn reversed<T>(items: Vec<T>) -> (res: Vec<T>)
             Some(item) => out.push(item),
             None => {},
         }
-    }
-    out
-}
-
-/// A copy of `indices`.
-fn copy_indices(indices: &Vec<usize>) -> (res: Vec<usize>)
-    ensures
-        res@ == indices@,
-{
-    let mut out: Vec<usize> = Vec::with_capacity(indices.len());
-    let mut i: usize = 0;
-    while i < indices.len()
-        invariant
-            i <= indices@.len(),
-            out@ == indices@.subrange(0, i as int),
-        decreases indices@.len() - i,
-    {
-        out.push(indices[i]);
-        i += 1;
-        proof {
-            assert(out@ =~= indices@.subrange(0, i as int));
-        }
-    }
-    proof {
-        assert(out@ =~= indices@);
-    }
-    out
-}
-
-/// A copy of `inputs`.
-fn copy_inputs(inputs: &Vec<Placeholder>) -> (res: Vec<Placeholder>)
-    ensures
-        res@ == inputs@,
-{
-    let mut out: Vec<Placeholder> = Vec::with_capacity(inputs.len());
-    let mut i: usize = 0;
-    while i < inputs.len()
-        invariant
-            i <= inputs@.len(),
-            out@ == inputs@.subrange(0, i as int),
-        decreases inputs@.len() - i,
-    {
-        out.push(inputs[i]);
-        i += 1;
-        proof {
-            assert(out@ =~= inputs@.subrange(0, i as int));
-        }
-    }
-    proof {
-        assert(out@ =~= inputs@);
     }
     out
 }
@@ -1799,31 +1942,6 @@ fn encodes_of(inputs: &Vec<Placeholder>, base: usize, top: usize) -> Vec<Placeho
     out
 }
 
-/// A copy of `tokens`.
-fn copy_tokens(tokens: &Vec<Token>) -> (res: Vec<Token>)
-    ensures
-        res@ == tokens@,
-{
-    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
-    let mut i: usize = 0;
-    while i < tokens.len()
-        invariant
-            i <= tokens@.len(),
-            out@ == tokens@.subrange(0, i as int),
-        decreases tokens@.len() - i,
-    {
-        out.push(tokens[i]);
-        i += 1;
-        proof {
-            assert(out@ =~= tokens@.subrange(0, i as int));
-        }
-    }
-    proof {
-        assert(out@ =~= tokens@);
-    }
-    out
-}
-
 impl Serving {
     /// A serving machine over `groups` groups within `budget`, holding contexts of `decls` in
     /// blocks of `block_size` positions for requests of at most `max_len` positions, `stall` the
@@ -1861,6 +1979,7 @@ impl Serving {
         let scheduler = Scheduler::new(groups, budget, stall);
         proof {
             reveal(spec_wave_state_inv);
+            reveal(spec_counts_inv);
         }
         Some(Serving {
             requests,
@@ -1886,6 +2005,10 @@ impl Serving {
             outputs: FifoQueue::new(),
             active_work: None,
             pending_work: FifoQueue::new(),
+            shortage_waiting: 0,
+            pending_imports: 0,
+            unheld_live: 0,
+            unlent_live: 0,
         })
     }
 }
