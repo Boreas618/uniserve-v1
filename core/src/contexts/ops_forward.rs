@@ -911,6 +911,119 @@ proof fn lemma_forward_stutter(pre: Contexts, mid: Contexts, post: Contexts, r: 
 // The operation
 // ---------------------------------------------------------------------------
 
+/// After `forward` updates request `request`'s step and ghost contents in place, `spec_forward`
+/// and every invariant of `Contexts::wf` hold of `post`.
+proof fn lemma_forward_wf(pre: Contexts, post: Contexts, request: usize, delta: Seq<Token>)
+    requires
+        pre.wf(),
+        (request as int) < pre.reqs@.len(),
+        pre.reqs@[request as int].state == RequestState::Running,
+        post.shared@ == pre.shared@,
+        post.by_id == pre.by_id,
+        post.held@ == pre.held@,
+        post.holders@ == pre.holders@,
+        post.unheld_named@ == pre.unheld_named@,
+        post.tail_count@ == pre.tail_count@,
+        post.free_hint == pre.free_hint,
+        post.decls@ == pre.decls@,
+        post.block_size == pre.block_size,
+        post.max_len == pre.max_len,
+        post.max_bound == pre.max_bound,
+        post.max_in_flight == pre.max_in_flight,
+        post.max_ahead == pre.max_ahead,
+        post.num_indices == pre.num_indices,
+        post.ver == pre.ver,
+        post.ever@ == pre.ever@,
+        post.pubs@ == pre.pubs@,
+        post.tier == pre.tier,
+        post.outputs == pre.outputs,
+        post.reqs@.len() == pre.reqs@.len(),
+        forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != request as int ==>
+            (#[trigger] post.reqs@[rr]) == pre.reqs@[rr],
+        post.reqs@[request as int].state == pre.reqs@[request as int].state,
+        post.reqs@[request as int].group == pre.reqs@[request as int].group,
+        post.reqs@[request as int].tab@ == pre.reqs@[request as int].tab@,
+        post.reqs@[request as int].snap_slot@ == pre.reqs@[request as int].snap_slot@,
+        post.reqs@[request as int].digests == pre.reqs@[request as int].digests,
+        post.reqs@[request as int].salt@ == pre.reqs@[request as int].salt@,
+        post.reqs@[request as int].rec@ == pre.reqs@[request as int].rec@,
+        post.reqs@[request as int].inputs@ == pre.reqs@[request as int].inputs@,
+        spec_forward(pre, post, request, delta),
+    ensures
+        post.wf(),
+{
+    lemma_forward_preserves(pre, post, request, delta);
+    lemma_id_index_frame(pre, post);
+    assert forall|rr: int, c: int, k: int|
+        0 <= rr < post.reqs@.len()
+        && post.reqs@[rr].state == RequestState::Running
+        && 0 <= c < post.decls@.len()
+        && 0 <= k < post.num_indices as int implies
+        match #[trigger] post.reqs@[rr].tab@[c]@[k] {
+            Cell::Shared(d) => pre.cell_holds_shared(post.reqs@[rr].group as int, d, rr, c, k),
+            _ => true,
+        }
+    by {
+        if rr != request as int {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        } else {
+            assert(post.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
+        }
+    };
+    assert forall|g: int, d: crate::key::Key, rr: int, c: int, k: int|
+        #[trigger] pre.cell_holds_shared(g, d, rr, c, k) implies post.cell_holds_shared(g, d, rr, c, k)
+    by {
+        if rr != request as int {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        } else {
+            assert(post.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
+        }
+    };
+    lemma_held_inv_frame(pre, post);
+    assert forall|rr: int|
+        0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).state == RequestState::Running
+    implies {
+        &&& rr < pre.reqs@.len()
+        &&& pre.reqs@[rr].state == RequestState::Running
+        &&& post.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@
+        &&& forall|c: int, k: int|
+            0 <= c < post.decls@.len()
+            && post.decls@[c].kind == Kind::Overwrite
+            && 0 <= k < post.num_indices as int
+            ==> (#[trigger] post.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k]
+    } by {
+        if rr != request as int {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        } else {
+            assert(post.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
+            assert(post.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@);
+        }
+    };
+    lemma_snap_slot_frame(pre, post);
+    assert forall|rr: int| 0 <= rr < post.reqs@.len() && (#[trigger] post.reqs@[rr]).digests.is_some() implies {
+        &&& rr < pre.reqs@.len()
+        &&& post.reqs@[rr].digests == pre.reqs@[rr].digests
+        &&& post.reqs@[rr].state == pre.reqs@[rr].state
+        &&& post.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+        &&& post.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+        &&& post.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+    } by {
+        if rr != request as int {
+            assert(post.reqs@[rr] == pre.reqs@[rr]);
+        }
+    };
+    lemma_digests_frame(pre, post);
+    lemma_tail_count_same_shared(pre, post);
+    assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+        post.reqs@[i].state != RequestState::Free
+    by {
+        if i != request as int {
+            assert(post.reqs@[i] == pre.reqs@[i]);
+        }
+    };
+    lemma_free_hint_frame(pre, post);
+}
+
 impl Contexts {
     /// `Input::Forward`: the device ran `request`'s oldest step that had not run, from the
     /// device's progress (`spec_dev_n`, `spec_dev_rec`) through the step's bound, and reports
@@ -1037,76 +1150,7 @@ impl Contexts {
                     #[trigger] spec_group_same(pre, *self, g)
                 by {};
             };
-            lemma_forward_preserves(pre, *self, request, delta);
-            lemma_id_index_frame(pre, *self);
-            assert forall|rr: int, c: int, k: int|
-                0 <= rr < self.reqs@.len()
-                && self.reqs@[rr].state == RequestState::Running
-                && 0 <= c < self.decls@.len()
-                && 0 <= k < self.num_indices as int implies
-                match #[trigger] self.reqs@[rr].tab@[c]@[k] {
-                    Cell::Shared(d) => pre.cell_holds_shared(self.reqs@[rr].group as int, d, rr, c, k),
-                    _ => true,
-                }
-            by {
-                if rr != request as int {
-                    assert(self.reqs@[rr] == pre.reqs@[rr]);
-                } else {
-                    assert(self.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
-                }
-            };
-            assert forall|g: int, d: crate::key::Key, rr: int, c: int, k: int|
-                #[trigger] pre.cell_holds_shared(g, d, rr, c, k) implies self.cell_holds_shared(g, d, rr, c, k)
-            by {
-                if rr != request as int {
-                    assert(self.reqs@[rr] == pre.reqs@[rr]);
-                } else {
-                    assert(self.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
-                }
-            };
-            lemma_held_inv_frame(pre, *self);
-            assert forall|rr: int|
-                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
-            implies {
-                &&& rr < pre.reqs@.len()
-                &&& pre.reqs@[rr].state == RequestState::Running
-                &&& self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@
-                &&& forall|c: int, k: int|
-                    0 <= c < self.decls@.len()
-                    && self.decls@[c].kind == Kind::Overwrite
-                    && 0 <= k < self.num_indices as int
-                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k]
-            } by {
-                if rr != request as int {
-                    assert(self.reqs@[rr] == pre.reqs@[rr]);
-                } else {
-                    assert(self.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
-                    assert(self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@);
-                }
-            };
-            lemma_snap_slot_frame(pre, *self);
-            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
-                &&& rr < pre.reqs@.len()
-                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
-                &&& self.reqs@[rr].state == pre.reqs@[rr].state
-                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
-                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
-                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
-            } by {
-                if rr != request as int {
-                    assert(self.reqs@[rr] == pre.reqs@[rr]);
-                }
-            };
-            lemma_digests_frame(pre, *self);
-            lemma_tail_count_same_shared(pre, *self);
-            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
-                self.reqs@[i].state != RequestState::Free
-            by {
-                if i != request as int {
-                    assert(self.reqs@[i] == pre.reqs@[i]);
-                }
-            };
-            lemma_free_hint_frame(pre, *self);
+            lemma_forward_wf(pre, *self, request, delta);
         }
         let ghost mid = *self;
         self.emit(Output::Forwarded { request });

@@ -2197,7 +2197,7 @@ impl Contexts {
             reveal(Contexts::held_inv);
             assert(pre.held_inv());
         }
-        let mut held_map: DenseMap<Key, usize> = DenseMap::new();
+        let mut held_map: DenseMap<Key, u128> = DenseMap::new();
         self.held.set_and_swap(g, &mut held_map);
         let mut unheld_map: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g, &mut unheld_map);
@@ -2407,7 +2407,7 @@ impl Contexts {
         e: usize,
         g: usize,
         memos: &Vec<Vec<Key>>,
-        held_map: &mut DenseMap<Key, usize>,
+        held_map: &mut DenseMap<Key, u128>,
         unheld_map: &mut DenseMap<(usize, usize), usize>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
         Ghost(r): Ghost<int>,
@@ -2734,7 +2734,7 @@ impl Contexts {
         top: usize,
         row: &mut Vec<Cell>,
         mapped: &mut Vec<(usize, usize, Key)>,
-        held_map: &mut DenseMap<Key, usize>,
+        held_map: &mut DenseMap<Key, u128>,
         unheld_map: &mut DenseMap<(usize, usize), usize>,
         shared_g: &DenseMap<Key, Shared>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
@@ -2864,7 +2864,7 @@ impl Contexts {
         top: usize,
         row: &mut Vec<Cell>,
         mapped: &mut Vec<(usize, usize, Key)>,
-        held_map: &mut DenseMap<Key, usize>,
+        held_map: &mut DenseMap<Key, u128>,
         unheld_map: &mut DenseMap<(usize, usize), usize>,
         shared_g: &DenseMap<Key, Shared>,
         g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,

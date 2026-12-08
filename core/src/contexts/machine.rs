@@ -267,6 +267,7 @@ impl Contexts {
         self.held
             .get(group)
             .and_then(|map| map.get(digest).copied())
+            .map(|cnt| usize::try_from(cnt).unwrap_or(usize::MAX))
             .unwrap_or(0)
     }
 
@@ -537,7 +538,7 @@ impl Contexts {
                 }
             }
         }
-        let mut expected_held: Vec<std::collections::HashMap<crate::key::Key, usize>> =
+        let mut expected_held: Vec<std::collections::HashMap<crate::key::Key, u128>> =
             vec![std::collections::HashMap::new(); self.shared.len()];
         for req in &self.reqs {
             if req.state != RequestState::Running {

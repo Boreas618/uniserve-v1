@@ -519,7 +519,7 @@ pub struct Contexts {
     /// Per group, exact reference count of running-request table cells holding each shared digest
     /// (O(1) `Reclaim`/`Demote` holder checks and scheduler queries; never saturates under
     /// `cells_fit`).
-    pub(crate) held: Vec<DenseMap<Key, usize>>,
+    pub(crate) held: Vec<DenseMap<Key, u128>>,
     /// Per group, exact count of named (`id.is_some()`) shared blocks with zero holders, keyed by
     /// `(Shared::ver, Shared::ctx)` (O(1) version-isolated unheld-block accounting).
     pub(crate) unheld_named: Vec<DenseMap<(usize, usize), usize>>,
