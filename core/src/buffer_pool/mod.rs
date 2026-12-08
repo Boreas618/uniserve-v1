@@ -77,8 +77,8 @@ use region::{Region, Run};
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
 use util::{
-    Queue, bytes32_eq, clone_stamps, clone_vec_usize, sat_add_u32, sat_add_u64,
-    sat_sub_u32, take_quota_from_high,
+    Queue, bytes32_eq, clone_stamps, clone_vec_usize, sat_add_u32, sat_add_u64, sat_sub_u32,
+    take_quota_from_high,
 };
 
 verus! {

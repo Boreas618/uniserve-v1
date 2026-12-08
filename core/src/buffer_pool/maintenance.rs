@@ -12,9 +12,9 @@
 
 use vstd::prelude::*;
 
+use crate::collections::FifoQueue;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{lemma_seq_sum_at, seq_sum};
-use crate::collections::FifoQueue;
 use crate::key::Key;
 use crate::storage::{Completion, GroupId, Groups, OwnerId, Request, RequestId};
 
