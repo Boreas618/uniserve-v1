@@ -3,7 +3,7 @@
 //!
 //! A loaded weight is a [`Tensor`]: over retained storage on the device a model serves from, over
 //! host memory when a model is loaded on the CPU device, and a meta tensor when it is loaded for
-//! a profile run. Modules reach the loader through a [`VarBuilder`], which
+//! a profile run. Modules reach the loader through a [`crate::VarBuilder`], which
 //! names their tensors by their path in the model.
 //!
 //! ## The layout
@@ -413,7 +413,7 @@ fn row_major_boxes(extents: &[u64], first: u64, last: u64) -> Vec<(Vec<u64>, Vec
 ///
 /// Its text ([`fmt::Display`]) is the name the store keeps the bytes by, so a field's spelling
 /// there is fixed for as long as stored weights are to be found again.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub struct WeightKey {
     /// The identity of every checkpoint file the weight was read from, one per tensor of
     /// [`Self::tensors`] that a file holds, in their order.
@@ -423,8 +423,8 @@ pub struct WeightKey {
     /// The element type the checkpoint stores the weight's tensors in, which the load converts
     /// to [`Self::dtype`]; the key's own element type for a weight no checkpoint tensor gives as
     /// stored (one computed from several tensors or by a module). The files and tensors determine
-    /// it, so it is no part of the key's identity: its text ([`fmt::Display`]) and hash leave it
-    /// out.
+    /// it, so it is no part of the key's identity: equality, hashing, and [`fmt::Display`] all
+    /// leave it out.
     pub stored: DType,
     /// The layout of the retained bytes.
     pub layout: Layout,
@@ -439,11 +439,27 @@ pub struct WeightKey {
     ///
     /// `None` for a weight read from a checkpoint, whose files and region are its provenance,
     /// and for a table of zeros the model writes after the load, which no store retains under
-    /// its key ([`WeightLoader::writable_zeros`]); a computed weight states the class that
+    /// its key ([`crate::WeightLoader::writable_zeros`]); a computed weight states the class that
     /// computed it and a digest of the numbers it produced, so two producers that compute
     /// different tables under one name cannot share retained bytes.
     pub provenance: Option<Provenance>,
 }
+
+impl PartialEq for WeightKey {
+    /// Compares every identity field hashed by [`std::hash::Hash`] and formatted by
+    /// [`fmt::Display`], deliberately excluding [`Self::stored`].
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files
+            && self.dtype == other.dtype
+            && self.layout == other.layout
+            && self.tensors == other.tensors
+            && self.shape == other.shape
+            && self.regions == other.regions
+            && self.provenance == other.provenance
+    }
+}
+
+impl Eq for WeightKey {}
 
 impl std::hash::Hash for WeightKey {
     /// Hashes every field equality compares; the tensor library's `Shape` is hashed by its
@@ -585,8 +601,8 @@ impl fmt::Display for WeightKey {
 /// Execution implements this over the Storage Server and its read-only device mappings, giving
 /// each weight as a tensor over retained storage on the device it serves from
 /// (`ops::retained`): a weight already retained under the key is returned without reading
-/// the checkpoint again, and a converted weight is published once. [`CpuWeights`] is the store of
-/// a model loaded on the CPU device.
+/// the checkpoint again, and a converted weight is published once. Host-only or profile loads
+/// supply their own implementations (such as [`MetaWeights`]).
 ///
 /// A loader and the builders made from it share one store, so the methods take `&self`; a store
 /// that changes state keeps it behind its own lock or cell.
