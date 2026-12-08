@@ -523,6 +523,9 @@ pub struct Contexts {
     /// Per group, exact count of named (`id.is_some()`) shared blocks with zero holders, keyed by
     /// `(Shared::ver, Shared::ctx)` (O(1) version-isolated unheld-block accounting).
     pub(crate) unheld_named: Vec<DenseMap<(usize, usize), usize>>,
+    /// Per group, exact count of `KeyForm::Tail` shared blocks (O(1) zero-tail fast path in
+    /// `tail_end`).
+    pub(crate) tail_count: Vec<usize>,
     /// Ghost witness of the exact set of `(request, ctx, block_index)` cells holding each shared
     /// digest in each group, tying `held` to `reqs[*].tab`.
     pub(crate) holders: Ghost<Seq<Map<Key, Set<(int, int, int)>>>>,
@@ -532,6 +535,8 @@ pub struct Contexts {
     /// (`Input::Load`); the entries name no pool identity (`id` is `None`).
     pub(crate) tier: DenseMap<Key, Shared>,
     pub(crate) reqs: Vec<Request>,
+    /// Lower bound on the lowest `RequestState::Free` slot in `reqs` (O(1) amortized `first_free`).
+    pub(crate) free_hint: usize,
     pub(crate) ver: usize,
     /// Ghost history of every token prefix some request committed (`Contexts.tla` `ever`).
     pub(crate) ever: Ghost<Set<Seq<Token>>>,
@@ -944,9 +949,11 @@ impl Clone for Contexts {
             by_id: self.by_id.clone(),
             held: self.held.clone(),
             unheld_named: self.unheld_named.clone(),
+            tail_count: self.tail_count.clone(),
             holders: self.holders,
             tier: self.tier.clone(),
             reqs: self.reqs.clone(),
+            free_hint: self.free_hint,
             ver: self.ver,
             ever: self.ever,
             pubs: self.pubs,

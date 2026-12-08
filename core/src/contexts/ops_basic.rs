@@ -47,6 +47,170 @@ pub open(crate) spec fn spec_replaced(p: Request, q: Request, nc: int, ni: int, 
     &&& spec_cells_released(q, b)
 }
 
+/// `Learned` updates `by_id` to map `block -> (group, digest)` (removing any replaced
+/// identity `old_id`) and preserves `id_index_inv`.
+proof fn lemma_learned_by_id(
+    pre: Contexts,
+    post: Contexts,
+    group: usize,
+    block: usize,
+    digest: Key,
+    old_id: Option<usize>,
+    entry: Shared,
+)
+    requires
+        pre.config_wf(),
+        pre.shared_inv(),
+        pre.id_index_inv(),
+        (group as int) < pre.shared@.len(),
+        post.shared@.len() == pre.shared@.len(),
+        forall|gg: int| 0 <= gg < pre.shared@.len() && gg != group as int ==>
+            post.shared@[gg] == pre.shared@[gg],
+        post.shared@[group as int].wf(),
+        post.shared@[group as int].map_view() == pre.shared@[group as int].map_view().insert(digest, entry),
+        entry.id == Some(block),
+        match old_id {
+            Some(pid) => pre.has(group as int, digest) && pre.entry(group as int, digest).id == Some(pid),
+            None => !pre.has(group as int, digest) || pre.entry(group as int, digest).id.is_none(),
+        },
+        forall|gg: int, x: Key| #[trigger] pre.has(gg, x) && pre.entry(gg, x).id == Some(block) ==>
+            gg == group as int && x == digest,
+        post.by_id.wf(),
+        post.by_id.map_view() == match old_id {
+            Some(pid) => if pid != block {
+                pre.by_id.map_view().remove(pid).insert(block, (group, digest))
+            } else {
+                pre.by_id.map_view().insert(block, (group, digest))
+            },
+            None => pre.by_id.map_view().insert(block, (group, digest)),
+        },
+    ensures
+        post.id_index_inv(),
+{
+    reveal(Contexts::id_index_inv);
+    let g = group as int;
+    assert forall|id: usize| #[trigger] post.by_id.map_view().contains_key(id) implies {
+        let pair = post.by_id.map_view()[id];
+        let gg = pair.0 as int;
+        let d = pair.1;
+        &&& 0 <= gg < post.shared@.len()
+        &&& post.has(gg, d)
+        &&& post.entry(gg, d).id == Some(id)
+    } by {
+        if id == block {
+            assert(post.by_id.map_view()[id] == (group, digest));
+            assert(post.has(g, digest) && post.entry(g, digest).id == Some(block));
+        } else {
+            assert(old_id != Some(id));
+            assert(pre.by_id.map_view().contains_key(id));
+            let pair = pre.by_id.map_view()[id];
+            let gg = pair.0 as int;
+            let d = pair.1;
+            assert(pre.has(gg, d) && pre.entry(gg, d).id == Some(id));
+            assert(!(gg == g && d == digest)) by {
+                if gg == g && d == digest {
+                    assert(old_id == Some(id));
+                }
+            };
+            assert(post.has(gg, d) && post.entry(gg, d).id == Some(id));
+        }
+    };
+    assert forall|gg: int, d: Key| #[trigger] post.has(gg, d) && post.entry(gg, d).id.is_some() implies {
+        let id = post.entry(gg, d).id.unwrap();
+        &&& post.by_id.map_view().contains_key(id)
+        &&& post.by_id.map_view()[id] == (gg as usize, d)
+    } by {
+        if gg == g && d == digest {
+            assert(post.entry(gg, d).id == Some(block));
+            assert(post.by_id.map_view()[block] == (group, digest));
+        } else {
+            assert(pre.has(gg, d) && pre.entry(gg, d) == post.entry(gg, d));
+            let id = pre.entry(gg, d).id.unwrap();
+            assert(pre.by_id.map_view().contains_key(id));
+            assert(pre.by_id.map_view()[id] == (gg as usize, d));
+            assert(id != block) by {
+                if id == block {
+                    assert(pre.entry(gg, d).id == Some(block));
+                }
+            };
+            assert(old_id != Some(id)) by {
+                if old_id == Some(id) {
+                    assert(pre.has(g, digest) && pre.entry(g, digest).id == Some(id));
+                }
+            };
+        }
+    };
+}
+
+/// `Learned` updates `tail_count[group]` iff a fresh `KeyForm::Tail` entry was inserted.
+proof fn lemma_learned_tail_count(
+    pre: Contexts,
+    post: Contexts,
+    group: int,
+    digest: Key,
+    entry: Shared,
+    existed: bool,
+)
+    requires
+        pre.tail_count_inv(),
+        0 <= group < pre.shared@.len(),
+        post.shared@.len() == pre.shared@.len(),
+        post.tail_count@.len() == pre.shared@.len(),
+        forall|gg: int| 0 <= gg < pre.shared@.len() && gg != group ==>
+            #[trigger] post.shared@[gg] == pre.shared@[gg] && post.tail_count@[gg] == pre.tail_count@[gg],
+        existed ==> {
+            &&& pre.shared@[group].map_view().contains_key(digest)
+            &&& pre.shared@[group].map_view()[digest].form == entry.form
+            &&& post.shared@[group].map_view() == pre.shared@[group].map_view().insert(digest, entry)
+            &&& post.tail_count@[group] == pre.tail_count@[group]
+        },
+        !existed ==> {
+            &&& !pre.shared@[group].map_view().contains_key(digest)
+            &&& post.shared@[group].map_view() == pre.shared@[group].map_view().insert(digest, entry)
+            &&& post.tail_count@[group] as int
+                == pre.tail_count@[group] as int + if entry.form == KeyForm::Tail { 1int } else { 0int }
+        },
+    ensures
+        post.tail_count_inv(),
+{
+    reveal(Contexts::tail_count_inv);
+    assert forall|gg: int| 0 <= gg < post.shared@.len() implies
+        #[trigger] post.tail_count@[gg] as nat == Contexts::group_tails_of(post.shared@[gg].map_view()).len()
+    by {
+        if gg != group {
+            assert(post.shared@[gg] == pre.shared@[gg]);
+            assert(post.tail_count@[gg] == pre.tail_count@[gg]);
+        } else if existed {
+            assert forall|d: Key|
+                (#[trigger] pre.shared@[group].map_view().contains_key(d) && pre.shared@[group].map_view()[d].form == KeyForm::Tail)
+                    <==> (post.shared@[group].map_view().contains_key(d) && post.shared@[group].map_view()[d].form == KeyForm::Tail)
+            by {};
+            lemma_group_tails_same(pre.shared@[group].map_view(), post.shared@[group].map_view());
+        } else {
+            lemma_group_tails_insert(
+                pre.shared@[group].map_view(),
+                post.shared@[group].map_view(),
+                digest,
+                entry,
+            );
+        }
+    };
+}
+
+/// Skipping a prefix of non-`Free` slots does not change `spec_first_free`.
+proof fn lemma_first_free_skip(reqs: Seq<Request>, i: int, start: int)
+    requires
+        0 <= i <= start <= reqs.len(),
+        forall|j: int| i <= j < start ==> (#[trigger] reqs[j]).state != RequestState::Free,
+    ensures
+        spec_first_free(reqs, i) == spec_first_free(reqs, start),
+    decreases start - i,
+{
+    if i < start {
+        lemma_first_free_skip(reqs, i + 1, start);
+    }
+}
+
 /// A slot holder with nothing in it, swapped into `reqs` while a request is changed in place.
 /// Every vector is empty, so it allocates nothing.
 pub(super) fn vacant_request() -> (res: Request) {
@@ -513,6 +677,7 @@ proof fn lemma_first_free(reqs: Seq<Request>, i: int)
     ensures
         i <= spec_first_free(reqs, i) <= reqs.len(),
         spec_first_free(reqs, i) < reqs.len() ==> reqs[spec_first_free(reqs, i)].state == RequestState::Free,
+        forall|j: int| i <= j < spec_first_free(reqs, i) ==> (#[trigger] reqs[j]).state != RequestState::Free,
     decreases reqs.len() - i,
 {
     if i < reqs.len() && reqs[i].state != RequestState::Free {
@@ -861,6 +1026,7 @@ impl Contexts {
         let mut shared: Vec<DenseMap<Key, Shared>> = Vec::new();
         let mut held: Vec<DenseMap<Key, usize>> = Vec::new();
         let mut unheld_named: Vec<DenseMap<(usize, usize), usize>> = Vec::new();
+        let mut tail_count: Vec<usize> = Vec::with_capacity(groups);
         let mut g: usize = 0;
         while g < groups
             invariant
@@ -868,17 +1034,20 @@ impl Contexts {
                 shared@.len() == g,
                 held@.len() == g,
                 unheld_named@.len() == g,
+                tail_count@.len() == g,
                 forall|gg: int| 0 <= gg < g ==> (#[trigger] shared@[gg]).wf()
                     && shared@[gg].map_view() == Map::<Key, Shared>::empty(),
                 forall|gg: int| 0 <= gg < g ==> (#[trigger] held@[gg]).wf()
                     && held@[gg].map_view() == Map::<Key, usize>::empty(),
                 forall|gg: int| 0 <= gg < g ==> (#[trigger] unheld_named@[gg]).wf()
                     && unheld_named@[gg].map_view() == Map::<(usize, usize), usize>::empty(),
+                forall|gg: int| 0 <= gg < g ==> (#[trigger] tail_count@[gg]) == 0,
             decreases groups - g,
         {
             shared.push(DenseMap::new());
             held.push(DenseMap::new());
             unheld_named.push(DenseMap::new());
+            tail_count.push(0);
             g = g + 1;
         }
 
@@ -894,9 +1063,11 @@ impl Contexts {
             by_id: DenseMap::new(),
             held,
             unheld_named,
+            tail_count,
             holders: Ghost(Seq::new(groups as nat, |_gg: int| Map::<Key, Set<(int, int, int)>>::empty())),
             tier: DenseMap::new(),
             reqs: Vec::new(),
+            free_hint: 0,
             ver: 1,
             ever: Ghost(Set::empty()),
             pubs: Ghost(Set::empty()),
@@ -911,8 +1082,15 @@ impl Contexts {
             reveal(Contexts::held_inv);
             reveal(Contexts::snap_slot_inv);
             reveal(Contexts::digests_inv);
+            reveal(Contexts::tail_count_inv);
+            reveal(Contexts::free_hint_inv);
             reveal(tier_inv);
             reveal(tier_wf);
+            assert forall|gg: int| 0 <= gg < res.shared@.len() implies
+                #[trigger] res.tail_count@[gg] as nat == Contexts::group_tails_of(res.shared@[gg].map_view()).len()
+            by {
+                assert(Contexts::group_tails_of(res.shared@[gg].map_view()) =~= Set::<Key>::empty());
+            };
             assert forall|c: int| 0 <= c < res.decls@.len() implies res.decl_ok(#[trigger] res.decls@[c]) by {
                 assert(res.decls@[c] == decls@[c]);
             };
@@ -990,6 +1168,8 @@ impl Contexts {
             final(self).decls@ == old(self).decls@,
             final(self).shared@ == old(self).shared@,
             final(self).by_id == old(self).by_id,
+            final(self).tail_count@ == old(self).tail_count@,
+            final(self).free_hint == old(self).free_hint,
             final(self).ver == old(self).ver,
             final(self).ever@ == old(self).ever@,
             final(self).pubs@ == old(self).pubs@,
@@ -1185,18 +1365,23 @@ impl Contexts {
         released
     }
 
-    /// The lowest `Free` slot, or `reqs.len()` when none is free (`spec_first_free`).
+    /// The lowest `Free` slot, or `reqs.len()` when none is free (`spec_first_free`), starting
+    /// from `self.free_hint` (O(1) amortized under `free_hint_inv`).
     pub(crate) fn first_free(&self) -> (r: usize)
+        requires
+            self.free_hint_inv(),
         ensures
             r as int == spec_first_free(self.reqs@, 0),
             r <= self.reqs@.len(),
             r < self.reqs@.len() ==> self.reqs@[r as int].state == RequestState::Free,
     {
         proof {
+            reveal(Contexts::free_hint_inv);
             lemma_first_free(self.reqs@, 0);
+            lemma_first_free_skip(self.reqs@, 0, self.free_hint as int);
         }
         let len = self.reqs.len();
-        let mut i: usize = 0;
+        let mut i: usize = self.free_hint;
         while i < len
             invariant
                 i <= len,
@@ -1315,6 +1500,7 @@ impl Contexts {
             };
             self.reqs.push(req);
         }
+        self.free_hint = r + 1;
 
         proof {
             reveal(spec_add_request);
@@ -1380,6 +1566,18 @@ impl Contexts {
                     }
                 };
             };
+            lemma_tail_count_same_shared(*old(self), *self);
+            assert(self.free_hint_inv()) by {
+                reveal(Contexts::free_hint_inv);
+                assert forall|i: int| 0 <= i < self.free_hint as int implies
+                    (#[trigger] self.reqs@[i]).state != RequestState::Free
+                by {
+                    if i < r as int {
+                        assert(old(self).reqs@[i].state != RequestState::Free);
+                        assert(self.reqs@[i] == old(self).reqs@[i]);
+                    }
+                };
+            };
         }
         let ghost mid = *self;
         self.emit(Output::Added { request: r });
@@ -1415,6 +1613,9 @@ impl Contexts {
         req.chain = Vec::new();
         req.digests = None;
         self.reqs.set_and_swap(request, &mut req);
+        if request < self.free_hint {
+            self.free_hint = request;
+        }
 
         proof {
             reveal(spec_forget);
@@ -1470,6 +1671,17 @@ impl Contexts {
                 assert(self.reqs@[rr] == old(self).reqs@[rr]);
             };
             lemma_digests_frame(*old(self), *self);
+            lemma_tail_count_same_shared(*old(self), *self);
+            assert(self.free_hint_inv()) by {
+                reveal(Contexts::free_hint_inv);
+                assert forall|i: int| 0 <= i < self.free_hint as int implies
+                    (#[trigger] self.reqs@[i]).state != RequestState::Free
+                by {
+                    assert(i < old(self).free_hint as int);
+                    assert(i != request as int);
+                    assert(self.reqs@[i] == old(self).reqs@[i]);
+                };
+            };
         }
         let ghost mid = *self;
         self.emit(Output::Forgotten { request });
@@ -1532,6 +1744,7 @@ impl Contexts {
         }
 
         let mut old_id: Option<usize> = None;
+        let mut existed = false;
         let entry = match self.shared[group].get(&digest) {
             Some(e) => {
                 // A block the group knows by the digest takes the pool's identity, whether or
@@ -1540,6 +1753,7 @@ impl Contexts {
                     self.emit(Output::Rejected { reason: "learned: digest names another block" });
                     return;
                 }
+                existed = true;
                 old_id = e.id;
                 Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
             },
@@ -1560,11 +1774,28 @@ impl Contexts {
             },
         };
         let entry_at = (entry.ver, entry.ctx);
+        let entry_is_tail = matches!(entry.form, KeyForm::Tail);
 
         let mut map = DenseMap::new();
         self.shared.set_and_swap(group, &mut map);
         let _ = map.insert(digest, entry);
         self.shared.set_and_swap(group, &mut map);
+
+        if !existed && entry_is_tail {
+            let _shared_len = self.shared[group].len();
+            proof {
+                reveal(Contexts::tail_count_inv);
+                lemma_tail_count_can_inc(
+                    old(self).shared@[group as int].map_view(),
+                    self.shared@[group as int],
+                    digest,
+                    entry,
+                    self.tail_count@[group as int],
+                );
+            }
+            let cur = self.tail_count[group];
+            self.tail_count.set(group, cur + 1);
+        }
 
         // Keep reverse block-id index consistent (a re-learned block replacing an older identity
         // removes the previous identity before inserting the new one).
@@ -1686,7 +1917,6 @@ impl Contexts {
 
         proof {
             reveal(spec_learned);
-            reveal(Contexts::id_index_inv);
             let g = group as int;
             assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.shared@[gg]).wf() by {
                 if gg != g {
@@ -1700,60 +1930,12 @@ impl Contexts {
             };
             assert(spec_learned(*old(self), *self, group, block, key.spec_view(), key.spec_digest()));
             lemma_learned_preserves(*old(self), *self, group, block, key.spec_view(), key.spec_digest());
-
-            assert forall|id: usize| #[trigger] self.by_id.map_view().contains_key(id) implies {
-                let pair = self.by_id.map_view()[id];
-                let gg = pair.0 as int;
-                let d = pair.1;
-                &&& 0 <= gg < self.shared@.len()
-                &&& self.has(gg, d)
-                &&& self.entry(gg, d).id == Some(id)
-            } by {
-                if id == block {
-                    assert(self.by_id.map_view()[id] == (group, digest));
-                    assert(self.has(g, digest) && self.entry(g, digest).id == Some(block));
-                } else {
-                    assert(old_id != Some(id));
-                    assert(old(self).by_id.map_view().contains_key(id));
-                    let pair = old(self).by_id.map_view()[id];
-                    let gg = pair.0 as int;
-                    let d = pair.1;
-                    assert(old(self).has(gg, d) && old(self).entry(gg, d).id == Some(id));
-                    assert(!(gg == g && d == digest)) by {
-                        if gg == g && d == digest {
-                            assert(old_id == Some(id));
-                        }
-                    };
-                    assert(self.has(gg, d) && self.entry(gg, d).id == Some(id));
-                }
+            assert forall|gg: int, x: Key| #[trigger] old(self).has(gg, x) && old(self).entry(gg, x).id == Some(block) implies
+                gg == g && x == digest
+            by {
+                reveal(Contexts::id_index_inv);
             };
-            assert forall|gg: int, d: Key| #[trigger] self.has(gg, d) && self.entry(gg, d).id.is_some() implies {
-                let id = self.entry(gg, d).id.unwrap();
-                &&& self.by_id.map_view().contains_key(id)
-                &&& self.by_id.map_view()[id] == (gg as usize, d)
-            } by {
-                if gg == g && d == digest {
-                    assert(self.entry(gg, d).id == Some(block));
-                    assert(self.by_id.map_view()[block] == (group, digest));
-                } else {
-                    assert(old(self).has(gg, d) && old(self).entry(gg, d) == self.entry(gg, d));
-                    let id = old(self).entry(gg, d).id.unwrap();
-                    assert(old(self).by_id.map_view().contains_key(id));
-                    assert(old(self).by_id.map_view()[id] == (gg as usize, d));
-                    assert(id != block) by {
-                        if id == block {
-                            assert(old(self).entry(gg, d).id == Some(block));
-                        }
-                    };
-                    assert(old_id != Some(id)) by {
-                        if old_id == Some(id) {
-                            assert(old(self).has(g, digest) && old(self).entry(g, digest).id == Some(id));
-                            assert(old(self).shared_inv());
-                        }
-                    };
-                }
-            };
-            assert(self.id_index_inv());
+            lemma_learned_by_id(*old(self), *self, group, block, digest, old_id, entry);
             assert forall|gg: int| 0 <= gg < self.shared@.len() implies Contexts::group_unheld_ok(
                 #[trigger] self.unheld_named@[gg],
                 self.shared@[gg].map_view(),
@@ -1774,6 +1956,11 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            assert(self.tail_count@.len() == old(self).shared@.len()) by {
+                reveal(Contexts::tail_count_inv);
+            };
+            lemma_learned_tail_count(*old(self), *self, g, digest, entry, existed);
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Learned { group, block, digest });
@@ -1953,6 +2140,8 @@ impl Contexts {
                 self.decls@ == pre.decls@,
                 self.shared@ == pre.shared@,
                 self.by_id == pre.by_id,
+                self.tail_count@ == pre.tail_count@,
+                self.free_hint == pre.free_hint,
                 self.tier == pre.tier,
                 self.ver == pre.ver,
                 self.ever@ == pre.ever@,
@@ -2189,6 +2378,13 @@ impl Contexts {
             assert(self.digests_inv()) by {
                 reveal(Contexts::digests_inv);
             };
+            lemma_tail_count_same_shared(*old(self), *self);
+            assert forall|i: int| 0 <= i < old(self).reqs@.len() && (#[trigger] old(self).reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                assert(spec_replaced(pre.reqs@[i], self.reqs@[i], contexts as int, ni as int, b));
+            };
+            lemma_free_hint_frame(*old(self), *self);
         }
         let ghost mid = *self;
         let ver = self.ver;
@@ -2316,6 +2512,17 @@ impl Contexts {
                 assert(after_release.reqs@[rr] == old(self).reqs@[rr]);
             };
             lemma_digests_frame(*old(self), *self);
+            lemma_tail_count_same_shared(*old(self), *self);
+            assert(after_release.free_hint == old(self).free_hint);
+            assert forall|i: int| 0 <= i < old(self).reqs@.len() && (#[trigger] old(self).reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != request as int {
+                    assert(self.reqs@[i] == after_release.reqs@[i]);
+                    assert(after_release.reqs@[i] == old(self).reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(*old(self), *self);
         }
         let ghost all = emptied@;
         let b = self.block_size;
@@ -2432,6 +2639,17 @@ impl Contexts {
                 }
             };
             lemma_digests_frame(*old(self), *self);
+            lemma_tail_count_same_shared(*old(self), *self);
+            assert(after_release.free_hint == old(self).free_hint);
+            assert forall|i: int| 0 <= i < old(self).reqs@.len() && (#[trigger] old(self).reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != request as int {
+                    assert(self.reqs@[i] == after_release.reqs@[i]);
+                    assert(after_release.reqs@[i] == old(self).reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Preempted { request, released });

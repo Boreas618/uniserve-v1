@@ -45,6 +45,8 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            lemma_tail_count_same_shared(*old(self), *self);
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
     }
 }
@@ -80,6 +82,8 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            lemma_tail_count_same_shared(*old(self), *self);
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
         out
     }
@@ -590,6 +594,31 @@ impl Contexts {
                         self.unheld_named_count(g, ctx)
                     ));
                 }
+            }
+            let expected_tails = self.shared[g]
+                .iter()
+                .filter(|(_, e)| e.form == KeyForm::Tail)
+                .count();
+            if self.tail_count.get(g).copied() != Some(expected_tails) {
+                return Err(format!(
+                    "group {g} tail_count {:?} != expected {expected_tails}",
+                    self.tail_count.get(g)
+                ));
+            }
+        }
+        if self.free_hint > self.reqs.len() {
+            return Err(format!(
+                "free_hint {} > reqs len {}",
+                self.free_hint,
+                self.reqs.len()
+            ));
+        }
+        for (i, req) in self.reqs.iter().take(self.free_hint).enumerate() {
+            if req.state == RequestState::Free {
+                return Err(format!(
+                    "free_hint {} skipped free slot {i}",
+                    self.free_hint
+                ));
             }
         }
         Ok(())
