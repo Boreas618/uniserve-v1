@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{IntoRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -271,6 +272,10 @@ impl SpawnPayload {
 /// Running handle for one active `EpochSlot` tracked by `EngineHost`.
 pub(crate) struct SlotHandle {
     pub(crate) inbox: Sender<Input>,
+    /// Flipped synchronously by `EngineHost` before queuing [`Input::Terminate`] so the slot's
+    /// [`crate::executor::peers::Liveness`] suppresses spurious peer-loss errors during the
+    /// microsecond wakeup window between `StopEpoch` delivery and `Control` polling its inbox.
+    pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) thread: JoinHandle<()>,
 }
 
@@ -602,6 +607,7 @@ where
                 );
                 exiting = true;
                 for slot in slots.values() {
+                    slot.shutting_down.store(true, Ordering::Release);
                     let _ = slot.inbox.send(Input::Terminate);
                 }
             }
@@ -703,6 +709,7 @@ where
                             reason = %stop.reason,
                             "stopping epoch slot inside EngineHost"
                         );
+                        slot.shutting_down.store(true, Ordering::Release);
                         let _ = slot.inbox.send(Input::Terminate);
                     } else {
                         tracing::debug!(
@@ -856,6 +863,8 @@ pub fn run_host(initial_launch: EngineArgs, host_control: Option<Connection>) ->
             let engine = launch.engine;
             let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
             let slot_inbox = inbox_tx.clone();
+            let shutting_down = Arc::new(AtomicBool::new(false));
+            let slot_shutting_down = Arc::clone(&shutting_down);
             let thread = std::thread::Builder::new()
                 .name(format!("epoch-slot-{engine}"))
                 .spawn(move || {
@@ -865,12 +874,14 @@ pub fn run_host(initial_launch: EngineArgs, host_control: Option<Connection>) ->
                         runtime,
                         source_scope,
                         (inbox_tx, inbox_rx),
+                        slot_shutting_down,
                     );
                     let _ = done_tx.send(done);
                 })
                 .with_context(|| format!("spawning epoch slot {engine} thread"))?;
             Ok(SlotHandle {
                 inbox: slot_inbox,
+                shutting_down,
                 thread,
             })
         },
@@ -1039,6 +1050,8 @@ mod tests {
                     let engine = launch.engine;
                     let epoch = launch.epoch;
                     let (tx, rx) = crossbeam_channel::unbounded();
+                    let shutting_down = Arc::new(AtomicBool::new(false));
+                    let slot_shutting_down = Arc::clone(&shutting_down);
                     let thread = std::thread::spawn(move || {
                         let _ctx = SlotContext {
                             source_scope: Some(scope),
@@ -1054,9 +1067,15 @@ mod tests {
                             .slab_pool()
                             .acquire_slabs(EpochId(epoch), DeviceId(0), 1)
                             .expect("acquire slab for epoch slot");
-                        // Wait until StopEpoch sends Input::Terminate.
+                        // Wait until StopEpoch sends Input::Terminate; `shutting_down` must
+                        // already be set synchronously by `EngineHost` before the wakeup arrives.
                         while let Ok(input) = rx.recv() {
                             if matches!(input, Input::Terminate) {
+                                assert!(
+                                    slot_shutting_down.load(Ordering::Acquire),
+                                    "EngineHost must flip shutting_down synchronously before \
+                                     queuing Input::Terminate"
+                                );
                                 break;
                             }
                         }
@@ -1069,7 +1088,11 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle { inbox: tx, thread })
+                    Ok(SlotHandle {
+                        inbox: tx,
+                        shutting_down,
+                        thread,
+                    })
                 },
             )
         });
@@ -1242,7 +1265,11 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle { inbox: tx, thread })
+                    Ok(SlotHandle {
+                        inbox: tx,
+                        shutting_down: Arc::new(AtomicBool::new(false)),
+                        thread,
+                    })
                 },
             )
         });
@@ -1336,7 +1363,11 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle { inbox: tx, thread })
+                    Ok(SlotHandle {
+                        inbox: tx,
+                        shutting_down: Arc::new(AtomicBool::new(false)),
+                        thread,
+                    })
                 },
             )
         });
@@ -1490,7 +1521,11 @@ mod tests {
                             wedged_engine: None,
                         });
                     });
-                    Ok(SlotHandle { inbox: tx, thread })
+                    Ok(SlotHandle {
+                        inbox: tx,
+                        shutting_down: Arc::new(AtomicBool::new(false)),
+                        thread,
+                    })
                 },
             )
         });

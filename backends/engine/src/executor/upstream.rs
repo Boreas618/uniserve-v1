@@ -386,6 +386,10 @@ fn upstream_link(
 ) -> Option<Connection> {
     let failure = loop {
         if closing.load(Ordering::Acquire) {
+            let _ = channel.send(&FromPeer {
+                id: 0,
+                response: MainProcessResponse::Closing,
+            });
             let _ = channel.flush();
             channel.shutdown();
             return None;
@@ -1319,5 +1323,40 @@ mod tests {
 
         remote.close();
         upstream.close();
+    }
+
+    #[test]
+    fn upstream_orderly_close_notifies_remote_before_socket_shutdown() {
+        let (listener, address) = listener();
+        let (peer_liveness, _) = self::liveness();
+        let (head_liveness, head_woke) = self::liveness();
+
+        let peer = std::thread::spawn(move || {
+            let channel = register(&address, 4, 8, LONG).expect("the peer registers");
+            let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
+            let operate: Operate = Box::new(|_| Ok(Vec::new()));
+            Upstream::serve(channel, Arc::new(route), peer_liveness, operate)
+                .expect("the peer serves")
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 8, LONG)
+            .expect("the peer registers")
+            .pop()
+            .expect("one peer");
+        let remote = Remote::spawn(accepted, channel, Arc::clone(&head_liveness)).expect("remote");
+        let upstream = peer.join().expect("the peer");
+
+        // Peer closes in order BEFORE scheduler node calls `Remote::close()` (cross-host
+        // `StopEpoch` skew): `Upstream::close()` sends `MainProcessResponse::Closing` first, so
+        // the scheduler node classifies the disconnect as orderly peer close rather than a crash.
+        upstream.close();
+
+        head_woke
+            .recv_timeout(LONG)
+            .expect("remote wakes on peer Closing");
+        assert!(head_liveness.lost().is_some());
+        assert!(head_liveness.peer_closed_in_order());
+
+        remote.close();
     }
 }

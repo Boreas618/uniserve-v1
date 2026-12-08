@@ -536,6 +536,8 @@ pub(crate) enum ResponseKind {
     Reclaim,
     /// Unsolicited Storage Server `Event::LiftReclaim` relayed from a peer host.
     LiftReclaim,
+    /// Unsolicited orderly-close notification sent by a peer before dropping its link.
+    Closing,
     /// Structured worker failure.
     Error,
 }
@@ -607,6 +609,11 @@ pub(crate) enum MainProcessResponse {
     /// Unsolicited Storage Server `Event::LiftReclaim { gpu }` relayed from a peer host's local
     /// head connection (`FromPeer::id == 0`).
     LiftReclaim { gpu: [u8; 16] },
+    /// Unsolicited orderly-close notification sent by [`crate::executor::upstream::Upstream::close`]
+    /// immediately before closing its peer socket during orderly retirement (`StopEpoch` /
+    /// `SIGTERM`), distinguishing planned peer teardown from an abrupt `SIGKILL` crash
+    /// (`FromPeer::id == 0`).
+    Closing,
     /// Returns a structured worker failure.
     Error {
         /// Structured failure details.
@@ -630,6 +637,7 @@ impl MainProcessResponse {
             Self::Operated { .. } => ResponseKind::Operated,
             Self::Reclaim { .. } => ResponseKind::Reclaim,
             Self::LiftReclaim { .. } => ResponseKind::LiftReclaim,
+            Self::Closing => ResponseKind::Closing,
             Self::Error { .. } => ResponseKind::Error,
         }
     }
@@ -1171,6 +1179,7 @@ mod link_tests {
                 bytes: 1 << 30,
             },
             MainProcessResponse::LiftReclaim { gpu: [7; 16] },
+            MainProcessResponse::Closing,
             MainProcessResponse::Error {
                 error: MainProcessResponseError {
                     message: "device fault on decode".into(),
