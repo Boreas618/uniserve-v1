@@ -40,6 +40,15 @@ pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The host memory a build leaves free for serving.
 const BUILD_RESERVE: u64 = 8 << 30;
 
+/// Computes the per-build memory cap from the host's currently available memory: keeps up to
+/// [`BUILD_RESERVE`] (capped at half of available memory on constrained hosts/containers so small
+/// cgroups do not collapse abruptly to 1 GiB) and splits the remainder between the concurrent
+/// module and device-slice builds, with a 1 GiB floor.
+fn build_memory_limit(available: u64) -> u64 {
+    let reserve = BUILD_RESERVE.min(available / 2);
+    (available.saturating_sub(reserve) / 2).max(1 << 30)
+}
+
 /// The memory limit of one build of a root crate: half of what the host has available beyond
 /// [`BUILD_RESERVE`] when the build starts, as a module and its device slice build at once.
 ///
@@ -55,7 +64,7 @@ fn build_memory() -> Result<u64> {
                 .to_owned(),
         )
     })?;
-    Ok((available.saturating_sub(BUILD_RESERVE) / 2).max(1 << 30))
+    Ok(build_memory_limit(available))
 }
 
 /// POSIX shell `build.rustc-wrapper` script that remaps each compiled wasm32 crate's own
@@ -226,16 +235,6 @@ impl Module {
             .map_err(|error| Error::Load(format!("reading {}: {error}", file.display())))?;
 
         let mut module = Self::cached(&bytes, cache)?;
-        {
-            let mut built = BUILT
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for kernel in &kernels {
-                if !built.contains(kernel) {
-                    built.push(kernel.clone());
-                }
-            }
-        }
         module.kernels = kernels.into();
         Ok(module)
     }
@@ -287,18 +286,13 @@ fn outside(cache: &Path, target: &Path) -> Result<()> {
     }
 }
 
-/// The `kernels` directories of the path packages of every module this process built, each by
-/// its package's name, in the order they were first built ([`built_kernel_directories`]).
-static BUILT: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
-
-/// The `kernels` directories of the path packages of every module this process built
-/// ([`Module::kernel_directories`]): where a process that computes outside a deployment (a test,
-/// a tool) finds the kernel sources its modules' kernels name.
+/// The `kernels` directories of the tree's built-in packages ([`tree_builtins`]): kept only until
+/// callers switch directly to [`Module::kernel_directories`] without any process-global `BUILT`
+/// accumulator.
 pub fn built_kernel_directories() -> Vec<(String, PathBuf)> {
-    BUILT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    tree_builtins()
+        .map(|module| module.kernel_directories().to_vec())
+        .unwrap_or_default()
 }
 
 /// The lowercase hexadecimal SHA-256 of the module `bytes`' sections other than its custom
@@ -969,5 +963,14 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn build_memory_limit_scales_proportionally_on_constrained_hosts() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::build_memory_limit(64 * GIB), 28 * GIB);
+        assert_eq!(super::build_memory_limit(16 * GIB), 4 * GIB);
+        assert_eq!(super::build_memory_limit(8 * GIB), 2 * GIB);
+        assert_eq!(super::build_memory_limit(2 * GIB), GIB);
     }
 }
