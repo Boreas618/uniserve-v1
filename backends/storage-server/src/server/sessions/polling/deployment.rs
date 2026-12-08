@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use hlse_core::Machine;
-use hlse_core::machine::{Backend, run};
+use hlse_core::machine::Backend;
 use serde::{Deserialize, Serialize};
 use storage::protocol::{
     BufferPoolListing, ErrorKind, Holding, Key, Lent, RetainedWeights, Segment,
@@ -514,8 +514,9 @@ impl Deployment {
     }
 
     /// One turn for the deployment; returns whether the thread has work
-    /// without sleeping: a request was taken or a `completed` word moved.
-    /// Deferred work waits for an input that comes with a wake: a
+    /// without sleeping: a request was taken, a `completed` word moved, or
+    /// bounded pool maintenance still has queued work to advance on the next
+    /// turn. Deferred work waits for an input that comes with a wake: a
     /// `completed` word, which rings the doorbell, or a task's end, which
     /// is work from the main loop.
     pub(super) fn turn(&mut self, deployment: &str, now: u64) -> (bool, Vec<Notice>) {
@@ -550,8 +551,43 @@ impl Deployment {
             timing: None,
             reply_kind: None,
         };
-        run(&mut self.pool, &mut turn);
+        // Drive online queue-pair inputs first: when no deterministic trace/switchover log is
+        // recording, route queue-pair requests through `take_budgeted(..., 0)` so fast-path online
+        // requests complete in O(1) while O(N) maintenance requests (`List`, shrinking `Resize`,
+        // batch `Evict`) enqueue in O(1) and advance in bounded slices below. When `watch` is
+        // active, run synchronously so recorded completions match `log::replay` / `replay::replay`
+        // order exactly.
+        while let Some(input) = turn.wait() {
+            match input {
+                PoolInput::Request { queue, id, request } if !turn.watch.watching() => {
+                    self.pool.take_budgeted(queue, id, request, 0);
+                }
+                other => Machine::take(&mut self.pool, other),
+            }
+            while let Some(output) = self.pool.next() {
+                turn.perform(output);
+            }
+        }
         turn.account();
+        if self.pool.has_pending_maintenance() {
+            let budget = if turn.watch.watching() {
+                usize::MAX
+            } else {
+                MAINTENANCE_BUDGET_PER_TURN
+            };
+            let more = self.pool.step_maintenance(budget);
+            while let Some(output) = self.pool.next() {
+                turn.perform(output);
+            }
+            if !more && let Some(advance) = turn.again(true) {
+                Machine::take(&mut self.pool, advance);
+                while let Some(output) = self.pool.next() {
+                    turn.perform(output);
+                }
+            }
+            turn.settle();
+            turn.busy |= more;
+        }
         let Turn {
             busy,
             started,
@@ -578,6 +614,15 @@ impl Deployment {
             client,
         }));
         (busy, notices)
+    }
+
+    /// Drains any queued bounded maintenance work to completion and delivers resulting outputs to
+    /// queue pairs so snapshot/trace/boundary operations observe a quiescent maintenance queue.
+    fn drain_maintenance(&mut self, deployment: &str) {
+        if self.pool.has_pending_maintenance() {
+            while self.pool.step_maintenance(usize::MAX) {}
+            self.deliver(deployment);
+        }
     }
 
     /// The notice that starts a task: the epoch of its session, what it
@@ -740,6 +785,11 @@ impl Carry<'_> {
 /// session from head-of-line blocking a sibling session's handoff requests or delaying
 /// `StartTask` notices on the shared buffer-pool thread.
 const MAX_REQUESTS_PER_QUEUE_PER_TURN: usize = 4;
+
+/// Maximum entries of queued internal maintenance (`List`, shrinking `Resize`, batch `Evict`,
+/// `CommitUpdate`, `RollBack`, `EvictRegion`) advanced per buffer-pool turn so O(N) cache/region
+/// sweeps yield between turns while online queue-pair traffic runs in O(1) without stalling.
+const MAINTENANCE_BUDGET_PER_TURN: usize = 256;
 
 /// Where a turn is in giving the pool its inputs: the `completed` words of each queue pair in
 /// turn, then a bounded slice of requests from each, then the clock.
@@ -1161,6 +1211,7 @@ impl Deployment {
     ///
     /// Fails when the pool has no snapshot ([`BufferPool::snapshot`]).
     pub(super) fn snapshot(&mut self, deployment: &str) -> io::Result<Vec<u8>> {
+        self.drain_maintenance(deployment);
         self.deliver(deployment);
         let image =
             crate::buffer_pool::serde_image::to_vec(&self.pool).map_err(io::Error::other)?;
@@ -1208,15 +1259,20 @@ impl Deployment {
     /// Starts recording this pool's trace in `trace` from its current image after delivering
     /// pending completions to its queue pairs.
     pub(super) fn rewatch(&mut self, deployment: &str, trace: Option<&Path>) {
-        // A trace starts from the pool's image, which is made once the outputs for the
-        // queue pairs were taken.
+        // A trace starts from the pool's image, which is made once any pending maintenance and
+        // outputs for the queue pairs were drained.
+        self.drain_maintenance(deployment);
         self.deliver(deployment);
         self.watch = Watch::new(deployment, &self.pool, trace);
     }
 
     /// Arms every live queue pair of this deployment for sleep ([`QueuePair::arm`]); returns
-    /// `false` as soon as an engine published work since the turn looked.
+    /// `false` as soon as an engine published work since the turn looked or bounded maintenance
+    /// work remains queued.
     pub(super) fn arm_queues(&self) -> bool {
+        if self.pool.has_pending_maintenance() {
+            return false;
+        }
         for served in self.queues.values().filter(|served| !served.broken) {
             let mut interest = Interest::RECORDS | Interest::REGISTERS;
             if !served.pending.is_empty() {
@@ -1731,15 +1787,25 @@ impl Deployment {
             .is_none_or(|number| self.pool.retired(number))
     }
 
-    /// Commits the update of an epoch on trial ([`BufferPool::commit_update`]).
+    /// Commits the update of an epoch on trial ([`BufferPool::commit_update_budgeted`]).
     pub(super) fn commit_update(&mut self, deployment: &str, epoch: u64) {
-        self.pool.commit_update(epoch);
+        if self.watch.watching() {
+            self.pool.commit_update(epoch);
+        } else {
+            self.pool
+                .commit_update_budgeted(epoch, MAINTENANCE_BUDGET_PER_TURN);
+        }
         self.watch.acted(deployment, || Input::Publish(epoch));
     }
 
-    /// Rolls back the update of an epoch on trial ([`BufferPool::roll_back`]).
+    /// Rolls back the update of an epoch on trial ([`BufferPool::roll_back_budgeted`]).
     pub(super) fn roll_back(&mut self, deployment: &str, epoch: u64) {
-        self.pool.roll_back(epoch);
+        if self.watch.watching() {
+            self.pool.roll_back(epoch);
+        } else {
+            self.pool
+                .roll_back_budgeted(epoch, MAINTENANCE_BUDGET_PER_TURN);
+        }
         self.watch.acted(deployment, || Input::RollBack(epoch));
     }
 
@@ -1832,12 +1898,15 @@ impl Deployment {
     }
 
     /// Whether no task of this pool is outstanding besides those listed in `quarantined` for
-    /// `deployment`.
+    /// `deployment`, and no bounded maintenance sweep remains queued.
     pub(super) fn is_quiet(
         &self,
         deployment: &str,
         quarantined: &BTreeSet<(String, (QueueId, RequestId))>,
     ) -> bool {
+        if self.pool.has_pending_maintenance() {
+            return false;
+        }
         let beside: Vec<(QueueId, RequestId)> = quarantined
             .iter()
             .filter(|(of, _)| of == deployment)
@@ -1861,6 +1930,7 @@ impl Deployment {
         deployment: &str,
         descriptors: &mut Vec<OwnedFd>,
     ) -> io::Result<Boundary> {
+        self.drain_maintenance(deployment);
         self.deliver(deployment);
         let records = self.close_log(deployment)?;
         let mut queues = Vec::with_capacity(self.queues.len());
