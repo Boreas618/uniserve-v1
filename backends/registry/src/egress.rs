@@ -205,8 +205,7 @@ impl HostObject for IoBackend {
         method: u32,
         input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
-        // connect(&mut self, address: &str) -> Result<u32>, on the service's handle.
-        if method == 0 {
+        if method == <dyn Io>::CONNECT {
             let is_service = matches!(
                 handles.check(handle, self.interface(), Access::Write),
                 Ok(ObjectEntry::Service(_))
@@ -223,10 +222,9 @@ impl HostObject for IoBackend {
                 egress: Arc::clone(&self.0),
                 open: true,
             };
-            return lend(handles, ObjectEntry::Payload(Box::new(dialed)));
+            return lend(handles, ObjectEntry::payload(dialed));
         }
-        // listen(&mut self, address: &str) -> Result<u32>, on the service's handle.
-        if method == 4 {
+        if method == <dyn Io>::LISTEN {
             let is_service = matches!(
                 handles.check(handle, self.interface(), Access::Write),
                 Ok(ObjectEntry::Service(_))
@@ -243,7 +241,7 @@ impl HostObject for IoBackend {
                 egress: Arc::clone(&self.0),
                 open: true,
             };
-            return lend(handles, ObjectEntry::Payload(Box::new(listening)));
+            return lend(handles, ObjectEntry::payload(listening));
         }
 
         // A listener's handle: `accept` lends each connection it takes as a dialed one, and
@@ -255,8 +253,7 @@ impl HostObject for IoBackend {
         {
             let listener = listening.listener;
             return match method {
-                // accept(&mut self) -> Result<Option<u32>>
-                5 => {
+                <dyn Io>::ACCEPT => {
                     let Some(connection) = self.0.accept(listener, remaining()).map_err(refused)?
                     else {
                         return ok_reply(&None::<u32>);
@@ -269,7 +266,7 @@ impl HostObject for IoBackend {
                     let lent = handles
                         .lend(
                             self.interface(),
-                            ObjectEntry::Payload(Box::new(accepted)),
+                            ObjectEntry::payload(accepted),
                             Extent::whole(),
                             Access::Write,
                             Term::Mount,
@@ -277,8 +274,7 @@ impl HostObject for IoBackend {
                         .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                     ok_reply(&Some(lent))
                 }
-                // close(&mut self) -> Result<()>
-                3 => {
+                <dyn Io>::CLOSE => {
                     let result = self.0.unlisten(listener, remaining());
                     if result.is_ok() {
                         listening.open = false;
@@ -300,18 +296,15 @@ impl HostObject for IoBackend {
         let connection = dialed.connection;
         // A refusal is the package's error, as the method's `Result` states it.
         match method {
-            // write(&mut self, bytes: &[u8]) -> Result<()>
-            1 => {
+            <dyn Io>::WRITE => {
                 let (bytes,): (&[u8],) = decode_borrowed(input)?;
                 reply(self.0.send(connection, bytes, remaining()))
             }
-            // read(&mut self, max_bytes: u32) -> Result<Vec<u8>>
-            2 => {
+            <dyn Io>::READ => {
                 let (max_bytes,): (u32,) = decode_borrowed(input)?;
                 reply(self.0.receive(connection, max_bytes, remaining()))
             }
-            // close(&mut self) -> Result<()>
-            3 => {
+            <dyn Io>::CLOSE => {
                 let result = self.0.hangup(connection, remaining());
                 if result.is_ok() {
                     dialed.open = false;

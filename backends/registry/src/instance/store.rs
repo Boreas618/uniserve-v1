@@ -141,10 +141,10 @@ impl ModuleExports {
             .typed(&*store)
             .map_err(typed)?;
         let invoke_fast = instance
-            .get_func(&mut *store, "hlse_invoke_fast")
+            .get_func(&mut *store, abi::INVOKE_FAST)
             .and_then(|func| func.typed(&*store).ok());
         let launch = instance
-            .get_func(&mut *store, "hlse_launch")
+            .get_func(&mut *store, abi::LAUNCH)
             .and_then(|func| func.typed(&*store).ok());
         let main: TypedFunc<(i32, i32), i32> = export(&mut *store, abi::MAIN)?
             .typed(&*store)

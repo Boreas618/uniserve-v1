@@ -244,7 +244,7 @@ fn lend_meta_tensor(
     handles
         .lend(
             Objects::TENSOR_INTERFACE,
-            ObjectEntry::Payload(Box::new(tensor)),
+            ObjectEntry::payload(tensor),
             extent,
             access,
             term,
@@ -273,12 +273,7 @@ fn derive_meta(
         .access;
     let extent = meta_extent(&tensor);
     handles
-        .derive(
-            source,
-            ObjectEntry::Payload(Box::new(tensor)),
-            extent,
-            access,
-        )
+        .derive(source, ObjectEntry::payload(tensor), extent, access)
         .map_err(|fault| fault.to_string())
 }
 
@@ -300,7 +295,7 @@ fn reshape_meta(
     handles
         .lend(
             info.interface,
-            ObjectEntry::Payload(Box::new(tensor)),
+            ObjectEntry::payload(tensor),
             extent,
             info.access,
             info.term,
@@ -801,11 +796,7 @@ impl ShapeHost {
         if src.host_bytes.is_some() && dst.dtype == src.dtype {
             dst.host_bytes = src.host_bytes;
             handles
-                .rebind(
-                    to,
-                    Objects::TENSOR_INTERFACE,
-                    ObjectEntry::Payload(Box::new(dst)),
-                )
+                .rebind(to, Objects::TENSOR_INTERFACE, ObjectEntry::payload(dst))
                 .map_err(|fault| fault.to_string())?;
         }
         Ok(())
@@ -973,88 +964,88 @@ impl HostObject for ShapeTensorBackend {
     ) -> hlse::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
-            0 => reply(meta_ref(handles, handle).map(|m| {
+            <dyn Tensor>::SHAPE => reply(meta_ref(handles, handle).map(|m| {
                 m.shape
                     .iter()
                     .map(|&extent| extent as u64)
                     .collect::<Vec<_>>()
             })),
-            1 => reply(meta_ref(handles, handle).and_then(|m| code(m.dtype))),
-            2 => {
+            <dyn Tensor>::DTYPE => reply(meta_ref(handles, handle).and_then(|m| code(m.dtype))),
+            <dyn Tensor>::RESHAPE => {
                 let (shape,): (Vec<u64>,) = hlse::abi::decode(input)?;
                 reply(host.tensor_reshape(handles, handle, &shape))
             }
-            3 => {
+            <dyn Tensor>::NARROW => {
                 let (axis, start, len): (u32, u64, u64) = hlse::abi::decode(input)?;
                 reply(host.tensor_narrow(handles, handle, axis, start, len))
             }
-            4 => {
+            <dyn Tensor>::RELEASE => {
                 handles.release(handle);
                 ok_reply(&())
             }
-            5 => {
+            <dyn Tensor>::COPY_FROM => {
                 let (from,): (u32,) = hlse::abi::decode(input)?;
                 reply(host.copy(handles, handle, from))
             }
-            6 => reply(meta_ref(handles, handle).map(drop)),
-            7 | 8 => {
+            <dyn Tensor>::ALL_REDUCE => reply(meta_ref(handles, handle).map(drop)),
+            <dyn Tensor>::ALL_GATHER_INTO | <dyn Tensor>::ALL_TO_ALL_INTO => {
                 let (_axis, send): (u32, u32) = hlse::abi::decode(input)?;
                 reply(meta_ref(handles, send).and_then(|_| meta_ref(handles, handle).map(drop)))
             }
-            9 => {
+            <dyn Tensor>::START_ALL_TO_ALL_INTO => {
                 let (_axis, send): (u32, u32) = hlse::abi::decode(input)?;
                 reply(meta_ref(handles, send).and_then(|_| meta_ref(handles, handle).map(|_| 0u32)))
             }
-            10 => reply(meta_ref(handles, handle).map(|_| 0u32)),
-            11 => reply(
+            <dyn Tensor>::START_GATHER_ROWS => reply(meta_ref(handles, handle).map(|_| 0u32)),
+            <dyn Tensor>::BROADCAST => reply(
                 meta_ref(handles, handle)
                     .cloned()
                     .map(|meta| adopt_meta(handles, meta, Access::Write)),
             ),
-            12 => {
+            <dyn Tensor>::CONTEXT_FIELD => {
                 let (_layer, name): (u64, &str) = decode_borrowed(input)?;
                 reply(host.context_field(handles, handle, name))
             }
-            13 => reply(
+            <dyn Tensor>::STRIDES => reply(
                 meta_ref(handles, handle)
                     .map(|m| m.strides.iter().map(|&s| s as u64).collect::<Vec<_>>()),
             ),
-            14 => reply(meta_ref(handles, handle).map(|m| m.offset as u64)),
-            15 => {
+            <dyn Tensor>::OFFSET => reply(meta_ref(handles, handle).map(|m| m.offset as u64)),
+            <dyn Tensor>::TRANSPOSE => {
                 let (first, second): (u32, u32) = hlse::abi::decode(input)?;
                 reply(host.tensor_transpose(handles, handle, first, second))
             }
-            16 => {
+            <dyn Tensor>::PERMUTE => {
                 let (dims,): (Vec<u32>,) = hlse::abi::decode(input)?;
                 reply(host.tensor_permute(handles, handle, &dims))
             }
-            17 => {
+            <dyn Tensor>::BROADCAST_AS => {
                 let (shape,): (Vec<u64>,) = hlse::abi::decode(input)?;
                 reply(host.tensor_broadcast_as(handles, handle, &shape))
             }
-            18 => {
+            <dyn Tensor>::VIEW_AS => {
                 let (element,): (u32,) = hlse::abi::decode(input)?;
                 reply(host.tensor_view_as(handles, handle, element))
             }
-            19 => reply(meta_ref(handles, handle).map(|m| {
+            <dyn Tensor>::READ_BYTES => reply(meta_ref(handles, handle).map(|m| {
                 m.host_bytes.clone().unwrap_or_else(|| {
                     let count: usize = m.shape.iter().product();
                     vec![0u8; count * m.dtype.size_in_bytes().unwrap_or(1)]
                 })
             })),
-            20 => {
+            <dyn Tensor>::CONTEXT_PAGES => {
                 let (_layer, name): (u64, &str) = decode_borrowed(input)?;
                 reply(host.context_pages(handles, handle, name))
             }
-            21 => {
+            <dyn Tensor>::DISPATCH => {
                 let (_axis, ids, _weights): (u32, u32, u32) = hlse::abi::decode(input)?;
                 reply(dispatched(handles, handle, ids))
             }
-            22 => {
+            <dyn Tensor>::COMBINE_INTO => {
                 let (_axis, sums): (u32, u32) = hlse::abi::decode(input)?;
                 reply(meta_ref(handles, sums).and_then(|_| meta_ref(handles, handle).map(drop)))
             }
-            23 => ok_reply(&Vec::<(String, u32)>::new()),
+            <dyn Tensor>::CONTEXT_CONTENT => ok_reply(&Vec::<(String, u32)>::new()),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
@@ -1109,25 +1100,25 @@ impl HostObject for ShapeDeviceBackend {
     ) -> hlse::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
-            0 | 1 => {
+            <dyn Device>::TENSOR_TEMPORARY | <dyn Device>::TENSOR_NEW => {
                 let (shape, element): (Vec<u64>, u32) = hlse::abi::decode(input)?;
                 let shape = shape.iter().map(|&extent| extent as usize).collect();
                 reply(dtype(element).map(|dt| {
                     adopt_meta(handles, MetaTensor::contiguous(shape, dt), Access::Write)
                 }))
             }
-            2 => {
+            <dyn Device>::TENSOR_HOST => {
                 let (shape, element, bytes): (Vec<u64>, u32, Vec<u8>) = hlse::abi::decode(input)?;
                 let shape = shape.iter().map(|&extent| extent as usize).collect();
                 reply(dtype(element).map(|dt| {
                     adopt_meta(handles, MetaTensor::host(shape, dt, bytes), Access::Write)
                 }))
             }
-            3 => {
+            <dyn Device>::COMPILE_MODULE => {
                 let handle = handles
                     .lend(
                         Objects::MODULE_INTERFACE,
-                        ObjectEntry::Payload(Box::new(())),
+                        ObjectEntry::payload(()),
                         Extent::whole(),
                         Access::Read,
                         Term::Mount,
@@ -1135,7 +1126,7 @@ impl HostObject for ShapeDeviceBackend {
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
-            4 => {
+            <dyn Device>::ROUTED => {
                 let (block, experts, top, intermediate, hidden): (&str, u32, u32, u32, u32) =
                     decode_borrowed(input)?;
                 let shape = ExpertShape {
@@ -1146,22 +1137,21 @@ impl HostObject for ShapeDeviceBackend {
                 };
                 ok_reply(&host.routed(block, shape))
             }
-            5 => ok_reply(&()),
-            6 => reply(crate::modules::kernels::properties()),
+            <dyn Device>::WAIT => ok_reply(&()),
+            <dyn Device>::PROPERTIES => reply(crate::modules::kernels::properties()),
             // A meta forward lends no step: every row holds a token, nothing counts load, and
             // it meets no other rank.
-            7 => ok_reply(&0u32),
-            8 => ok_reply(&0u32),
-            9 => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
+            <dyn Device>::LIVE_ROWS | <dyn Device>::EXPERT_LOAD => ok_reply(&0u32),
+            <dyn Device>::SYMMETRIC => ok_reply(&Option::<(Vec<u32>, u64, u64)>::None),
             // A forward over extents alone is lent no sampling record.
-            10 => ok_reply(&Option::<Vec<u32>>::None),
-            11 => {
+            <dyn Device>::SAMPLING => ok_reply(&Option::<Vec<u32>>::None),
+            <dyn Device>::TOKEN_HISTORY => {
                 let (width, fill): (u32, u32) = hlse::abi::decode(input)?;
                 ok_reply(&host.token_history(handles, width, fill))
             }
-            // Device::normal: return meta F32 tensors matching each requested shape (ABI parity
-            // with `DeviceBackend` method 12).
-            12 => {
+            // Return meta F32 tensors matching each requested shape (ABI parity with
+            // `DeviceBackend::call`).
+            <dyn Device>::TENSOR_NORMAL => {
                 let (shapes, _seed): (Vec<Vec<u64>>, u64) = hlse::abi::decode(input)?;
                 let drawn: Vec<u32> = shapes
                     .iter()
@@ -1177,11 +1167,11 @@ impl HostObject for ShapeDeviceBackend {
                 ok_reply(&drawn)
             }
             // A meta forward starts nothing, so it finishes nothing.
-            13 => ok_reply(&()),
+            <dyn Device>::FINISH => ok_reply(&()),
             // It meets no other rank, so no axis has symmetric buffers.
-            14 => ok_reply(&Option::<u64>::None),
+            <dyn Device>::SYMMETRIC_RANKS => ok_reply(&Option::<u64>::None),
             // A forward over extents alone loads no module.
-            15 => ok_reply(&false),
+            <dyn Device>::LOADS_MODULES => ok_reply(&false),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
@@ -1214,15 +1204,15 @@ impl HostObject for ShapeModuleBackend {
         method: u32,
         _input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
-        // A meta forward launches nothing, a collective launch (1) or a started one (2, 3) as
-        // little as another; a started launch is named to its finish as none.
+        // A meta forward launches nothing, a collective launch or a started one as little as
+        // another; a started launch is named to its finish as none.
         match method {
-            0 | 1 => ok_reply(&()),
-            2 | 3 => ok_reply(&0u32),
+            <dyn Module>::LAUNCH | <dyn Module>::LAUNCH_ALONG => ok_reply(&()),
+            <dyn Module>::START | <dyn Module>::START_ALONG => ok_reply(&0u32),
             // A plan's workspace is sized by the module's plan entry on a device, and a meta
             // model loads no module: it has no answer to give, and a guessed one would size the
             // model's memory wrong.
-            4 => reply::<u64>(Err(
+            <dyn Module>::PLAN => reply::<u64>(Err(
                 "a meta model loads no module, so no plan entry sizes a call's workspace"
                     .to_owned(),
             )),

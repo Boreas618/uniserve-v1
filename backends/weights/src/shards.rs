@@ -3,7 +3,7 @@
 //! The loader never converts a checkpoint's weights in place and never holds a whole shard in host
 //! memory: each shard is opened for the life of the [`Checkpoint`], which is the model's life, the
 //! `safetensors` crate parses its header through `read_metadata` over a read-only mapping of the
-//! file made for the parse alone ([`Mapping`]), and a weight's bytes are read when it is
+//! file made for the parse alone (`service::ReadFile::map`), and a weight's bytes are read when it is
 //! converted, by positioned reads of the byte ranges it is gathered from ([`crate::reads`]).
 //!
 //! **The format is read by the format's own crate, and the element type is ours.** `safetensors`
@@ -29,7 +29,6 @@
 //!   granularity, so a load after the rewrite is keyed apart from the bytes retained before it.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -38,7 +37,7 @@ use indexmap::IndexMap;
 use safetensors::Dtype as FormatDtype;
 use safetensors::SafeTensors;
 use safetensors::tensor::Metadata;
-use service::Mapping;
+use service::ReadFile;
 use tensor::nditer::MAX_DIMS;
 use tensor::{DType, Shape};
 
@@ -151,7 +150,7 @@ impl Source {
         if !path.is_file() {
             return Ok(None);
         }
-        let text = std::fs::read_to_string(&path).map_err(|source| Error::Io {
+        let text = service::read_to_string(&path).map_err(|source| Error::Io {
             path: path.clone(),
             source,
         })?;
@@ -211,32 +210,36 @@ pub struct Sources {
 pub struct FileIdentity(String);
 
 impl FileIdentity {
-    /// The identity of the local file `path`: its device, inode, modification and status-change
-    /// times, a link followed.
-    ///
-    /// # Errors
-    ///
-    /// When the file's status cannot be read.
-    pub fn of(path: &Path) -> Result<Self> {
-        let resolved = std::fs::canonicalize(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let status = std::fs::metadata(&resolved).map_err(|source| Error::Io {
-            path: resolved.clone(),
-            source,
-        })?;
-
+    /// Builds a [`FileIdentity`] from open-file metadata.
+    fn from_metadata(status: &std::fs::Metadata) -> Self {
         // Each time in nanoseconds since the epoch: its seconds and its nanosecond remainder.
         let mtime = status.mtime() as i128 * 1_000_000_000 + i128::from(status.mtime_nsec());
         let ctime = status.ctime() as i128 * 1_000_000_000 + i128::from(status.ctime_nsec());
-        Ok(Self(format!(
+        Self(format!(
             "{}:{}:{}:{}",
             status.dev(),
             status.ino(),
             mtime,
             ctime
-        )))
+        ))
+    }
+
+    /// The identity of the local file `path`: its device, inode, modification and status-change
+    /// times, a link followed.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be opened or its status cannot be read.
+    pub fn of(path: &Path) -> Result<Self> {
+        let file = ReadFile::open(path).map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let status = file.metadata().map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(Self::from_metadata(&status))
     }
 
     /// The identity of a value produced from the files `base` and `adapter` names together: an
@@ -269,7 +272,7 @@ pub struct CheckpointFile {
     /// The header's `__metadata__` block: the exporter's free-form statements about the file.
     metadata: BTreeMap<String, String>,
     /// The file, open for reading; a checkpoint is not rewritten while a model serves from it.
-    file: File,
+    file: ReadFile,
 }
 
 impl CheckpointFile {
@@ -458,19 +461,23 @@ impl Shards {
         let indexed: Vec<(usize, PathBuf)> = paths.into_iter().enumerate().collect();
         let opened: Vec<Result<(CheckpointFile, Vec<TensorLocation>)>> =
             service::fork_join(&indexed, |(file_index, path)| {
-                let file = File::open(path).map_err(|source| Error::Io {
+                let file = ReadFile::open(path).map_err(|source| Error::Io {
                     path: path.clone(),
                     source,
                 })?;
                 // The format's crate checks the header against the whole file's length, so it
                 // parses a mapping of the file; the parse touches the header's pages alone, and
                 // the mapping ends with it. A checkpoint is not rewritten while it is open
-                // (`Mapping::file`).
-                let map = Mapping::file(&file).map_err(|source| Error::Io {
+                // (`ReadFile::map`).
+                let map = file.map().map_err(|source| Error::Io {
                     path: path.clone(),
                     source,
                 })?;
-                let opened_stat = FileIdentity::of(path)?;
+                let opened_stat =
+                    FileIdentity::from_metadata(&file.metadata().map_err(|source| Error::Io {
+                        path: path.clone(),
+                        source,
+                    })?);
                 let identity = match source {
                     Source::Local(_) => opened_stat.clone(),
                     Source::Snapshot(_) => source.identity(path)?,
@@ -670,7 +677,7 @@ impl Shards {
 
 /// The shard paths an index file names, in order of first mention.
 fn shards_from_index(index: &Path) -> Result<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(index).map_err(|source| Error::Io {
+    let text = service::read_to_string(index).map_err(|source| Error::Io {
         path: index.to_path_buf(),
         source,
     })?;

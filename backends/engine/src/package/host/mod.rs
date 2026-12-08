@@ -106,7 +106,7 @@ fn lend_tensor(
     handles
         .lend(
             Objects::TENSOR_INTERFACE,
-            ObjectEntry::Payload(Box::new(slot)),
+            ObjectEntry::payload(slot),
             extent,
             access,
             term,
@@ -144,7 +144,7 @@ pub(super) fn derive_slot(
         _ => false,
     };
     let extent = slot_extent(&slot);
-    let payload = ObjectEntry::Payload(Box::new(slot));
+    let payload = ObjectEntry::payload(slot);
     let named = if shared {
         handles.derive(source, payload, extent, info.access)
     } else {
@@ -163,7 +163,7 @@ pub(super) fn rebind_slot(
         .rebind(
             handle,
             Objects::TENSOR_INTERFACE,
-            ObjectEntry::Payload(Box::new(slot)),
+            ObjectEntry::payload(slot),
         )
         .map(drop)
         .map_err(|fault| fault.to_string())
@@ -502,19 +502,14 @@ pub(super) struct Record {
     pub(crate) in_flight: u64,
 }
 
-const GENERATED: u32 = 3;
-const PENDING: u32 = 4;
-const PROMPT: u32 = 5;
-const COMPUTED: u32 = 7;
-const IN_FLIGHT: u32 = 8;
-
 pub(super) fn record_field(record: Option<&Record>, field: u32) -> u64 {
-    match field {
-        GENERATED => record.map_or(0, |record| record.generated),
-        PENDING => record.map_or(0, |record| record.pending),
-        PROMPT => record.map_or(0, |record| record.prompt),
-        COMPUTED => record.map_or(0, |record| record.computed),
-        IN_FLIGHT => record.map_or(0, |record| record.in_flight),
+    use hlse::base::RequestField;
+    match RequestField::from_wire(field) {
+        Some(RequestField::Generated) => record.map_or(0, |record| record.generated),
+        Some(RequestField::Pending) => record.map_or(0, |record| record.pending),
+        Some(RequestField::Prompt) => record.map_or(0, |record| record.prompt),
+        Some(RequestField::Computed) => record.map_or(0, |record| record.computed),
+        Some(RequestField::InFlight) => record.map_or(0, |record| record.in_flight),
         _ => 0,
     }
 }
