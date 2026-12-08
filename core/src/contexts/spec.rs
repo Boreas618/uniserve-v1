@@ -1,5 +1,5 @@
 //! Specification of the context layer: contents and keys, steps in flight, the inductive
-//! invariant, the safety properties C1–C12, and one `spec fn` per `Contexts.tla` action.
+//! invariant, the safety properties C1–C16, and one `spec fn` per `Contexts.tla` action.
 //!
 //! The layer speaks positions only. A request's cell of a block is `Empty`, `Own` (positions
 //! private to the request, whose pages the buffer pool places) or `Shared(digest)` (the shared
@@ -647,7 +647,7 @@ pub(crate) proof fn lemma_block_slot_roundtrip(k: int, j: int, b: int)
 }
 
 // ---------------------------------------------------------------------------
-// The state's invariant and the safety properties C1–C12
+// The state's invariant and the safety properties C1–C16
 // ---------------------------------------------------------------------------
 
 /// Every private position, value and shared reference of `req` is gone (`Empty`, `NoLive`).

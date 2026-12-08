@@ -2128,7 +2128,7 @@ fn sliding_window_commit_two_interval_walk_tracks_window_edges_across_steps() {
 }
 
 #[test]
-fn tier_hits_reuses_chained_digests_truncates_unbounded_miss_and_clears_digests_on_admit_or_replace() {
+fn tier_hits_reuses_chained_digests_truncates_miss_and_clears_digests() {
     let decls = vec![kv(), recurrent()];
     let mut m = Contexts::new(2, 16, 4, 2, decls.clone(), 1);
     let prompt = vec![10, 11, 12, 13, 14];
@@ -2143,7 +2143,14 @@ fn tier_hits_reuses_chained_digests_truncates_unbounded_miss_and_clears_digests_
     let mut ids = Vec::new();
     for (i, (_, _, key)) in landed.published.into_iter().enumerate() {
         let block = 10 + i;
-        let _ = take(&mut m, Input::Learned { group: 0, block, key });
+        let _ = take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block,
+                key,
+            },
+        );
         ids.push(block);
     }
     let _ = take(&mut m, Input::Discard { request: r0 });
@@ -2168,7 +2175,14 @@ fn tier_hits_reuses_chained_digests_truncates_unbounded_miss_and_clears_digests_
 
     // Cold-miss waiting request on unbounded KV stops immediately and returns no tier hits.
     let cold_prompt = vec![99, 98, 97, 96, 95];
-    let cold_ch = Chained::new(Vec::new(), cold_prompt.clone(), Vec::new(), 2, m.ver, &decls);
+    let cold_ch = Chained::new(
+        Vec::new(),
+        cold_prompt.clone(),
+        Vec::new(),
+        2,
+        m.ver,
+        &decls,
+    );
     let r2 = add_chained(&mut m, cold_prompt, cold_ch);
     assert!(m.tier_hits(r2).is_empty());
 

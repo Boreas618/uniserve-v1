@@ -20,8 +20,8 @@ use super::safety::{dec_held_cell, inc_held_cell};
 use super::safety::{
     has_holder, lemma_digests_frame, lemma_free_hint_frame, lemma_group_tails_insert,
     lemma_group_unheld_insert_unnamed, lemma_held_inv_frame, lemma_id_index_frame,
-    lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_can_inc, lemma_tail_count_same_shared,
-    spec_snaps_kept,
+    lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_can_inc,
+    lemma_tail_count_same_shared, spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -470,25 +470,25 @@ impl Contexts {
             spec_move(*old(self), *final(self), request, group) || spec_stutter(*old(self), *final(self)),
     {
         if request >= self.reqs.len() {
-            self.emit(Output::Rejected { reason: "unknown request" });
+            self.emit(Output::Rejected { reason: "move: unknown request" });
             return;
         }
         if group >= self.shared.len() {
-            self.emit(Output::Rejected { reason: "unknown group" });
+            self.emit(Output::Rejected { reason: "move: unknown group" });
             return;
         }
         let from = self.reqs[request].group;
         if from == group {
-            self.emit(Output::Rejected { reason: "request already in group" });
+            self.emit(Output::Rejected { reason: "move: request already in group" });
             return;
         }
         if self.reqs[request].steps.len() > 0 {
-            self.emit(Output::Rejected { reason: "steps in flight" });
+            self.emit(Output::Rejected { reason: "move: steps in flight" });
             return;
         }
         let running = matches!(self.reqs[request].state, RequestState::Running);
         if !running && !matches!(self.reqs[request].state, RequestState::Waiting) {
-            self.emit(Output::Rejected { reason: "request not active" });
+            self.emit(Output::Rejected { reason: "move: request not active" });
             return;
         }
 

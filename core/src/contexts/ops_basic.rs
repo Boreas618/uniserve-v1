@@ -1,5 +1,5 @@
 //! Registration, release and the shared-block catalogue: `try_new`, `AddRequest`, `Forget`,
-//! `Learned`, `Reclaim`, `Replace`, `Discard`, `Preempt`.
+//! `Learned`, `Replace`, `Discard`, `Preempt`.
 
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::*;
