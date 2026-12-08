@@ -17,12 +17,20 @@ use super::control::MainProcess;
 use super::control::jobs::{Job, Lane, OperatedJob, QUERY_POOL_THREADS, WORK_POOL_THREADS};
 
 /// The daemon's answer to an ask a request's handler made while it handles the request.
-pub(in crate::process) enum Answer {
+pub(in crate::process) enum IngressAnswer {
     /// The rows of a cursor (`wire::Fetch`).
     Rows(wire::FetchResponse),
     /// The media a video request names by URL (`wire::FetchMedia`), which came beside the
     /// answer's frame.
     Media(wire::MediaFetched, Vec<Arc<proto::MappedMedia>>),
+}
+
+/// Explicitly tagged session payload carried opaquely by the daemon across `HandleBytes` and
+/// `FormatEvents` so video and chat sessions never rely on trial-and-error decoding.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+enum FormatSession {
+    Chat(Box<chat::ChatFormatSession>),
+    Video(Box<handlers::VideoSession>),
 }
 
 /// Pool of engine-hosted wasm protocol `HandlerHost` instances, split into:
@@ -59,25 +67,28 @@ impl HandlerPool {
         }
     }
 
-    /// Invalidates all cached handler instances after a package or generation change.
+    /// Invalidates all cached handler instances (inference, query, and admin) after a package or
+    /// generation change, reaping every replaced Wasm instance asynchronously outside pool locks
+    /// queries, and admin instances consistently.
     pub(in crate::process) fn reset(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        service::lock(&self.pool).clear();
-        service::lock(&self.queries).clear();
-        *service::lock(&self.admin) = None;
-        service::lock(&self.disabled).clear();
+        self.replace_all(Vec::new());
     }
 
     /// Serves the next calls with `hosts`, instances of a program's modules prepared beside
-    /// serving, in place of every cached instance: a host checked out before is dropped when it
-    /// returns ([`PooledHandler`]). The instances replaced are taken out under the pool's lock,
-    /// which every response takes, and dropped beside it (`crate::reaper`).
+    /// serving, in place of every cached instance across inference, `/admin/query`, and admin
+    /// slots: a host checked out before is dropped when it returns ([`PooledHandler`]).
+    /// All replaced instances are reaped asynchronously outside locks (`crate::reaper`).
     pub(in crate::process) fn install(&self, hosts: Vec<handlers::HandlerHost>) {
+        self.replace_all(hosts);
+    }
+
+    fn replace_all(&self, hosts: Vec<handlers::HandlerHost>) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        let replaced = std::mem::replace(&mut *service::lock(&self.pool), hosts);
-        let admin = service::lock(&self.admin).take();
-        crate::reaper::reap((replaced, admin));
+        let replaced_pool = std::mem::replace(&mut *service::lock(&self.pool), hosts);
+        let replaced_queries = std::mem::take(&mut *service::lock(&self.queries));
+        let replaced_admin = service::lock(&self.admin).take();
         service::lock(&self.disabled).clear();
+        crate::reaper::reap((replaced_pool, replaced_queries, replaced_admin));
     }
 
     /// Disables in `host` every deployment handler that faulted in another instance of its
@@ -529,7 +540,7 @@ impl MainProcess {
     /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
     pub(in crate::process) fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
         let handlers = Arc::clone(&self.handlers);
-        let router_slot = Arc::clone(&self.router);
+        let router_core = service::lock(&self.router).core();
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
         // The generation whose processor renders the request's prompt and parses its
         // completion to its end.
@@ -537,7 +548,7 @@ impl MainProcess {
         let chat = Arc::clone(&self.chat);
         let limits = self.engine.as_ref().map(|e| e.limits.clone());
         let fallback_max_logprobs = self.options.max_logprobs;
-        let engine_config = self.launch.engine_config.clone();
+        let engine_config = Arc::new(self.launch.engine_config.clone());
         let probes = Arc::clone(&self.next_request);
         let agreed = self.agreed;
         let arrived_at = registry::clock::now();
@@ -554,11 +565,6 @@ impl MainProcess {
         // The id the command's response names: the `HandleBytes`' own until its handler fetches,
         // then that of the `FetchResponse` that answered the handler's last fetch.
         let reply_to = Arc::new(AtomicU64::new(req.id));
-        // A request's handler reads the store's tables from the daemon a message of rows at a
-        // time, the ones its listener admits (the daemon refuses the others): each fetch reports
-        // a `Fetch` as the response to the command `reply_to` names, waits on the handler's
-        // thread for the `FetchResponse` that answers it, and makes that response the command
-        // the handler's next response answers.
         #[expect(
             clippy::type_complexity,
             reason = "the callable `HandlerContext::fetch` holds"
@@ -571,52 +577,29 @@ impl MainProcess {
             let reply_to = Arc::clone(&reply_to);
             Some(Arc::new(
                 move |table: &str, cursor: u32, names: &[String]| {
-                    let asked = reply_to.load(Ordering::Acquire);
-                    let (answer, answered) = crossbeam_channel::bounded(1);
-                    // Registered before the fetch is sent, so a response that arrives at once finds
-                    // it.
-                    service::lock(&fetches).insert(asked, (front, answer));
-                    let fetch = wire::Fetch {
+                    let report = wire::operated::Reports::Fetch(wire::Fetch {
                         cursor,
                         names: names.to_vec(),
                         table: table.to_owned(),
-                    };
-                    let sent = control.post(move |proc| {
-                        proc.operated(
-                            front,
-                            asked,
-                            Ok(Some(wire::operated::Reports::Fetch(fetch))),
-                        );
                     });
-                    if !sent {
-                        service::lock(&fetches).remove(&asked);
-                        return Err("the engine's control thread ended".to_owned());
-                    }
-                    let response = match answered.recv() {
-                        Ok(Answer::Rows(response)) => response,
-                        Ok(Answer::Media(fetched, _)) => {
+                    match ask_daemon_fetch(&fetches, &control, &reply_to, front, report) {
+                        Ok(IngressAnswer::Rows(response)) => {
+                            reply_to.store(response.id, Ordering::Release);
+                            if response.error.is_empty() {
+                                Ok(response.rows)
+                            } else {
+                                Err(response.error)
+                            }
+                        }
+                        Ok(IngressAnswer::Media(fetched, _)) => {
                             reply_to.store(fetched.id, Ordering::Release);
-                            return Err("the daemon answered a fetch with media".to_owned());
+                            Err("the daemon answered a fetch with media".to_owned())
                         }
-                        Err(_) => {
-                            return Err(
-                                "the daemon's link closed before it answered the fetch".to_owned()
-                            );
-                        }
-                    };
-                    reply_to.store(response.id, Ordering::Release);
-                    if response.error.is_empty() {
-                        Ok(response.rows)
-                    } else {
-                        Err(response.error)
+                        Err(error) => Err(error),
                     }
                 },
             ))
         };
-        // A video request's references named by URL are the leader daemon's to resolve: the
-        // handler reports a `FetchMedia` as the response to the command `reply_to` names, waits
-        // on its thread for the `MediaFetched` that answers it, with the media beside it, and
-        // makes that answer the command its next response answers.
         let resolve_media = {
             let fetches = Arc::clone(&self.fetches);
             let control = self.jobs.control();
@@ -640,37 +623,19 @@ impl MainProcess {
                         param: None,
                     }));
                 }
-                let asked = reply_to.load(Ordering::Acquire);
-                let (answer, answered) = crossbeam_channel::bounded(1);
-                // Registered before the ask is sent, so an answer that arrives at once finds it.
-                service::lock(&fetches).insert(asked, (front, answer));
-                let fetch = wire::FetchMedia {
+                let report = wire::operated::Reports::FetchMedia(wire::FetchMedia {
                     urls: remote.urls,
                     inline_bytes: remote.inline_bytes,
-                };
-                let sent = control.post(move |proc| {
-                    proc.operated(
-                        front,
-                        asked,
-                        Ok(Some(wire::operated::Reports::FetchMedia(fetch))),
-                    );
                 });
-                if !sent {
-                    service::lock(&fetches).remove(&asked);
-                    return Err(failed("the engine's control thread ended".to_owned()));
-                }
-                let (fetched, media) = match answered.recv() {
-                    Ok(Answer::Media(fetched, media)) => (fetched, media),
-                    Ok(Answer::Rows(response)) => {
-                        reply_to.store(response.id, Ordering::Release);
-                        return Err(failed("the daemon answered media with rows".to_owned()));
-                    }
-                    Err(_) => {
-                        return Err(failed(
-                            "the daemon's link closed before it resolved the media".to_owned(),
-                        ));
-                    }
-                };
+                let (fetched, media) =
+                    match ask_daemon_fetch(&fetches, &control, &reply_to, front, report) {
+                        Ok(IngressAnswer::Media(fetched, media)) => (fetched, media),
+                        Ok(IngressAnswer::Rows(response)) => {
+                            reply_to.store(response.id, Ordering::Release);
+                            return Err(failed("the daemon answered media with rows".to_owned()));
+                        }
+                        Err(error) => return Err(failed(error)),
+                    };
                 reply_to.store(fetched.id, Ordering::Release);
                 if !fetched.error.is_empty() {
                     return Err(video::Unresolved::Refused {
@@ -987,15 +952,17 @@ impl MainProcess {
                             let session = if background {
                                 service::msgpack::encode(&subscription)
                             } else {
-                                service::msgpack::encode(&handlers::VideoSession {
-                                    video: subscription,
-                                    model: record.model.clone(),
-                                    seconds: record.seconds.clone(),
-                                    num_frames: record.num_frames,
-                                    fps: record.fps,
-                                    size: record.size.clone(),
-                                    total_steps: record.total_steps,
-                                })
+                                service::msgpack::encode(&FormatSession::Video(Box::new(
+                                    handlers::VideoSession {
+                                        video: subscription,
+                                        model: record.model.clone(),
+                                        seconds: record.seconds.clone(),
+                                        num_frames: record.num_frames,
+                                        fps: record.fps,
+                                        size: record.size.clone(),
+                                        total_steps: record.total_steps,
+                                    },
+                                )))
                             }
                             .map_err(|err| anyhow::anyhow!("encoding a video session: {err}"))?;
                             let task = wire::ComputeTask {
@@ -1043,11 +1010,6 @@ impl MainProcess {
                             };
                             return Ok(Some(wire::operated::Reports::HandledBytes(handled)));
                         }
-                        // A chat request renders its messages into one choice and a
-                        // completion tokenizes its prompts into one choice per prompt and
-                        // sample; every choice lowers into a generation request of its own,
-                        // which the rest of this path routes, submits and formats alike. The
-                        // daemon's engine client names each request as it submits it.
                         // A generation renders a conversation or tokenizes a text into each
                         // prompt's tokens, and computes each prompt once per sample; every
                         // choice lowers into a generation request of its own, which the rest of
@@ -1108,7 +1070,7 @@ impl MainProcess {
                             // The route the lowering proposes is asked once: a request it leaves
                             // unrouted waits at the leader, which counts its wait under the
                             // waiter number it gives it.
-                            let route = service::lock(&router_slot).route(
+                            let route = router_core.route(
                                 &engine_config,
                                 (&builtins, package.as_ref()),
                                 &lowered.generation,
@@ -1148,8 +1110,9 @@ impl MainProcess {
                         let (first, first_task) = first;
                         let mut session = chat::ChatFormatSession::response(first, others);
                         session.request_id = request_id.clone();
-                        let encoded_session = service::msgpack::encode(&session)
-                            .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
+                        let encoded_session =
+                            service::msgpack::encode(&FormatSession::Chat(Box::new(session)))
+                                .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
                         wire::HandledBytes {
                             need_more: false,
                             need_bytes: 0,
@@ -1190,7 +1153,7 @@ impl MainProcess {
         response: wire::FetchResponse,
     ) {
         let (id, correlation_id) = (response.id, response.correlation_id);
-        self.answer(front, id, correlation_id, Answer::Rows(response));
+        self.answer(front, id, correlation_id, IngressAnswer::Rows(response));
     }
 
     /// `MediaFetched`: resumes the handler that waits for the media its request names by URL,
@@ -1202,12 +1165,17 @@ impl MainProcess {
         media: Vec<Arc<proto::MappedMedia>>,
     ) {
         let (id, correlation_id) = (fetched.id, fetched.correlation_id);
-        self.answer(front, id, correlation_id, Answer::Media(fetched, media));
+        self.answer(
+            front,
+            id,
+            correlation_id,
+            IngressAnswer::Media(fetched, media),
+        );
     }
 
     /// Hands `answer` (command `id`) to the handler that waits for the answer to the ask it
     /// reported as the response to command `correlation_id`.
-    fn answer(&mut self, front: usize, id: u64, correlation_id: u64, answer: Answer) {
+    fn answer(&mut self, front: usize, id: u64, correlation_id: u64, answer: IngressAnswer) {
         let waiting = service::lock(&self.fetches).remove(&correlation_id);
         match waiting {
             Some((_, waiter)) => {
@@ -1222,7 +1190,7 @@ impl MainProcess {
         }
     }
 
-    /// `FormatEvents`: applies timestamped scheduler events to an opaque [`chat::ChatFormatSession`],
+    /// `FormatEvents`: applies timestamped scheduler events to an opaque [`FormatSession`],
     /// runs `Handler::respond` probes synchronously, and formats outbound wire bytes through the
     /// engine-hosted wasm `HandlerHost`.
     pub(in crate::process) fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
@@ -1233,18 +1201,19 @@ impl MainProcess {
         let chat = Arc::clone(&self.chat);
 
         self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
-            // A synchronous video request's events are its job's: the handler responds to
-            // its record and its video once they ended.
-            if let Ok(video) = service::msgpack::decode::<handlers::VideoSession>(&req.session) {
-                return format_video(
-                    &handlers,
-                    (&builtins, package.as_ref()),
-                    video,
-                    req.events.clone(),
-                );
-            }
-            let mut session: chat::ChatFormatSession = service::msgpack::decode(&req.session)
-                .map_err(|err| anyhow::anyhow!("decoding chat session: {err}"))?;
+            let mut session = match service::msgpack::decode::<FormatSession>(&req.session)
+                .map_err(|err| anyhow::anyhow!("decoding format session: {err}"))?
+            {
+                FormatSession::Video(video) => {
+                    return format_video(
+                        &handlers,
+                        (&builtins, package.as_ref()),
+                        *video,
+                        req.events.clone(),
+                    );
+                }
+                FormatSession::Chat(chat_session) => *chat_session,
+            };
             session.bind_modules(&fallback_modules, incompatible_predecessor.as_ref());
             let mut decoded = Vec::with_capacity(req.events.len());
             for timed in req.events {
@@ -1284,11 +1253,11 @@ impl MainProcess {
             let formatted = chat
                 .format_events(&mut session, Some(&fallback_modules), respond_fn, decoded)
                 .map_err(|err| anyhow::anyhow!("{err}"))?;
-            let encoded_session = service::msgpack::encode(&session)
-                .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
             // A response that was not streamed writes its head now.
             let response =
                 handlers::with_request_id(formatted.response, session.request_id.as_deref());
+            let encoded_session = service::msgpack::encode(&FormatSession::Chat(Box::new(session)))
+                .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
             Ok(Some(wire::operated::Reports::FormattedEvents(
                 wire::FormattedEvents {
                     session: encoded_session,
@@ -1305,9 +1274,9 @@ impl MainProcess {
     /// scheduler, lent to the deployment's `Schedule::pick` over the slots the leader states, as
     /// `HandleBytes` lends it for a request it lowers.
     pub(in crate::process) fn route(&mut self, front: usize, req: wire::Route) {
-        let router = Arc::clone(&self.router);
+        let router_core = service::lock(&self.router).core();
         let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
-        let engine_config = self.launch.engine_config.clone();
+        let engine_config = Arc::new(self.launch.engine_config.clone());
 
         self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
             let decoded = proto::request::Request::decode_wire(&req.request)
@@ -1317,7 +1286,7 @@ impl MainProcess {
             // media request reads no cached block, so it goes to the scheduler of the
             // fewest running requests, the first of them on a tie.
             let routed = match &decoded {
-                proto::request::Request::Generation(request) => service::lock(&router).route(
+                proto::request::Request::Generation(request) => router_core.route(
                     &engine_config,
                     (&builtins, package.as_ref()),
                     request,
@@ -1429,6 +1398,37 @@ impl MainProcess {
     }
 }
 
+type PendingFetches = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<u64, (usize, crossbeam_channel::Sender<IngressAnswer>)>,
+    >,
+>;
+
+/// Performs one synchronous `Fetch` / `FetchMedia` round-trip to the daemon from a pooled
+/// handler worker thread, advancing `reply_to` correlation cleanly.
+fn ask_daemon_fetch(
+    fetches: &PendingFetches,
+    control: &super::control::jobs::ControlHandle,
+    reply_to: &AtomicU64,
+    front: usize,
+    report: wire::operated::Reports,
+) -> std::result::Result<IngressAnswer, String> {
+    let asked = reply_to.load(Ordering::Acquire);
+    let (answer, answered) = crossbeam_channel::bounded(1);
+    // Registered before the ask is sent, so an answer that arrives at once finds it.
+    service::lock(fetches).insert(asked, (front, answer));
+    let sent = control.post(move |proc| {
+        proc.operated(front, asked, Ok(Some(report)));
+    });
+    if !sent {
+        service::lock(fetches).remove(&asked);
+        return Err("the engine's control thread ended".to_owned());
+    }
+    answered
+        .recv()
+        .map_err(|_| "the daemon's link closed before it answered the fetch".to_owned())
+}
+
 /// RPC job whose final reply command id advances mid-execution as the handler performs
 /// interactive `Fetch` / `FetchMedia` round-trips.
 struct DynamicReplyJob<F> {
@@ -1456,5 +1456,53 @@ where
 
     fn finish((front, id, result): Self::Output, proc: &mut MainProcess) {
         proc.operated(front, id, result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `HandlerPool::install` must invalidate cached `/admin/query`
+    /// instances alongside inference and admin instances so hot-swapped programs never serve stale
+    /// query Wasm instances.
+    #[test]
+    fn handler_pool_install_clears_cached_query_instances() {
+        let pool = HandlerPool::new();
+        let builtins = testkit::serving::launch().engine_config.builtins;
+        let query_host = HandlerPool::build(&builtins, None, handlers::HandlerContext::default())
+            .expect("building builtins handler host");
+        service::lock(&pool.queries).push(query_host);
+        assert_eq!(service::lock(&pool.queries).len(), 1);
+
+        pool.install(Vec::new());
+        assert!(
+            service::lock(&pool.queries).is_empty(),
+            "HandlerPool::install must clear cached query handler instances"
+        );
+    }
+
+    /// `FormatSession` explicitly tags video vs chat sessions so
+    /// decoding never falls back blindly across unrelated payload types.
+    #[test]
+    fn format_session_preserves_explicit_variant_tag() {
+        let video = handlers::VideoSession {
+            video: handlers::Subscription {
+                key: "/v1/videos/sync".to_owned(),
+                request: hlse::request::Request::retrieve("vid-1"),
+                request_id: Some("req-video".to_owned()),
+            },
+            model: "vid".to_owned(),
+            seconds: "1".to_owned(),
+            num_frames: 16,
+            fps: 16,
+            size: "64x64".to_owned(),
+            total_steps: 4,
+        };
+        let encoded = service::msgpack::encode(&FormatSession::Video(Box::new(video))).unwrap();
+        match service::msgpack::decode::<FormatSession>(&encoded).unwrap() {
+            FormatSession::Video(decoded) => assert_eq!(decoded.model, "vid"),
+            FormatSession::Chat(_) => panic!("video session must not decode as chat"),
+        }
     }
 }

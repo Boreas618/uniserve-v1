@@ -107,6 +107,10 @@ impl SharedContext {
 /// [`Metrics::stats_snapshot`], beyond those a handler numbers its own cursors with.
 const METRICS_CURSOR: u32 = u32::MAX;
 
+/// Maximum number of cursor pages [`SharedContext::exported`] will concatenate for one `/metrics`
+/// request so a misbehaving cursor cannot loop indefinitely.
+const MAX_METRICS_BATCHES: usize = 4096;
+
 impl SharedContext {
     /// Every row of the series the deployment exports at `/metrics`: the rows a daemon of an
     /// interface before `proto::METRICS` handed with the request, else those of a cursor over
@@ -119,22 +123,24 @@ impl SharedContext {
 
         // Each batch is a JSON array of rows; the rows of every batch form one array.
         let mut rows = vec![b'['];
-        loop {
+        for _ in 0..MAX_METRICS_BATCHES {
             let batch = self.fetch("metrics", METRICS_CURSOR, &[])?;
             let inner = batch
                 .strip_prefix(b"[")
                 .and_then(|batch| batch.strip_suffix(b"]"))
                 .ok_or_else(|| hlse::Error::new("a batch of rows is not a JSON array"))?;
             if inner.is_empty() {
-                break;
+                rows.push(b']');
+                return Ok(rows);
             }
             if rows.len() > 1 {
                 rows.push(b',');
             }
             rows.extend_from_slice(inner);
         }
-        rows.push(b']');
-        Ok(rows)
+        Err(hlse::Error::new(
+            "metrics cursor exceeded maximum batch limit",
+        ))
     }
 }
 
@@ -466,15 +472,14 @@ impl RequestPolicy {
     /// as base64 and takes [`Self::max_video_body`]; every other route takes
     /// [`Self::max_request_body`].
     fn body_limit(&self, head: &str) -> usize {
-        let mut line = head.split("\r\n").next().unwrap_or_default().split(' ');
-        let method = line.next().unwrap_or_default();
-        let target = line.next().unwrap_or_default();
-        let path = target.split_once('?').map_or(target, |(path, _)| path);
-        if method == "POST" && matches!(path, "/v1/videos" | "/v1/videos/sync") {
-            self.max_video_body
-        } else {
-            self.max_request_body
+        let line = head.split("\r\n").next().unwrap_or_default();
+        if let Ok((method, target)) = parse_request_line(line.as_bytes()) {
+            let path = target.split_once('?').map_or(target, |(path, _)| path);
+            if method == "POST" && matches!(path, "/v1/videos" | "/v1/videos/sync") {
+                return self.max_video_body;
+            }
         }
+        self.max_request_body
     }
 }
 
@@ -733,7 +738,7 @@ pub(crate) struct VideoSession {
 /// `input`, its query left out; `None` before the request line arrived whole.
 pub(crate) fn request_target(input: &[u8]) -> Option<&str> {
     let line = &input[..input.iter().position(|&byte| byte == b'\r')?];
-    let target = std::str::from_utf8(line).ok()?.split(' ').nth(1)?;
+    let (_, target) = parse_request_line(line).ok()?;
     Some(target.split_once('?').map_or(target, |(path, _)| path))
 }
 
@@ -797,26 +802,27 @@ fn requires_api_key(path: &str) -> bool {
     path == "/v1" || path.starts_with("/v1/")
 }
 
+/// Constant-time byte-slice comparison that avoids leaking secret length via early return.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
-        diff |= lhs ^ rhs;
+    let mut diff = usize::from(a.len() != b.len());
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let lhs = a.get(i).copied().unwrap_or(0);
+        let rhs = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(lhs ^ rhs);
     }
     diff == 0
 }
 
-/// Whether the `authorization` value `value` is `Bearer <expected>`, compared in constant time.
+/// Whether the `authorization` value `value` is `Bearer <expected>` (case-insensitive auth scheme
+/// and `1*SP` separator per RFC 7235), compared in constant time.
 fn bearer_matches(value: Option<&str>, expected: &str) -> bool {
     value
-        .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
+        .and_then(|value| value.trim_ascii().split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .is_some_and(|(_, token)| {
+            constant_time_eq(token.trim_ascii().as_bytes(), expected.as_bytes())
         })
-        .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
 }
 
 fn is_http_token(byte: u8) -> bool {
@@ -840,7 +846,8 @@ fn is_http_token(byte: u8) -> bool {
         )
 }
 
-fn validate_request_line(line: &[u8]) -> Result<(), String> {
+/// Parses and validates an HTTP/1.x request line, returning `(method, target)`.
+fn parse_request_line(line: &[u8]) -> Result<(&str, &str), String> {
     let text = std::str::from_utf8(line)
         .map_err(|error| format!("HTTP request line is not UTF-8: {error}"))?;
     let mut parts = text.split(' ');
@@ -858,8 +865,7 @@ fn validate_request_line(line: &[u8]) -> Result<(), String> {
     if parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Err(format!("unsupported HTTP version {version:?}"));
     }
-    let _ = (method, target);
-    Ok(())
+    Ok((method, target))
 }
 
 /// Inspects raw HTTP headers before full body buffering to catch malformed headers, invalid
@@ -869,7 +875,7 @@ fn inspect_headers(head: &str) -> Result<(Option<usize>, bool), String> {
     let request_line = lines
         .next()
         .ok_or_else(|| "empty HTTP request line".to_owned())?;
-    validate_request_line(request_line.as_bytes())?;
+    parse_request_line(request_line.as_bytes())?;
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -906,14 +912,7 @@ fn inspect_headers(head: &str) -> Result<(Option<usize>, bool), String> {
 
 fn reason_phrase(status: u16) -> &'static str {
     match status {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
         _ => hlse::handler::http::reason_phrase(status),
     }
 }
@@ -1143,7 +1142,7 @@ impl HandlerHost {
                         ),
                     });
                 }
-                if let Err(msg) = validate_request_line(&bytes[..nl - 1]) {
+                if let Err(msg) = parse_request_line(&bytes[..nl - 1]) {
                     return Ok(AcceptedFrame::Close {
                         consumed: 0,
                         bytes: http_error_response(400, "bad_request", &msg, true),
@@ -2267,5 +2266,22 @@ mod tests {
             }
             other => panic!("expected the authenticated frame to compute, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bearer_matches_accepts_case_insensitive_scheme_and_rejects_mismatched_lengths() {
+        assert!(bearer_matches(Some("Bearer top-secret"), "top-secret"));
+        assert!(bearer_matches(Some("bearer top-secret"), "top-secret"));
+        assert!(bearer_matches(Some("BEARER   top-secret "), "top-secret"));
+        assert!(!bearer_matches(Some("Bearer top-secre"), "top-secret"));
+        assert!(!bearer_matches(
+            Some("Bearer top-secret-extra"),
+            "top-secret"
+        ));
+        assert!(!bearer_matches(Some("Basic top-secret"), "top-secret"));
+        assert!(!bearer_matches(None, "top-secret"));
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 }
