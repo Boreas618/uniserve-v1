@@ -57,7 +57,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use hlse::probe::Function;
 use ops::{Arguments, Image, LaunchGrid, Operand};
@@ -172,7 +172,6 @@ pub(crate) struct Clock {
 /// A device's marker resources: the kernels, the master word, the counter, the step cells and
 /// the double buffer, and the reader's position in it.
 struct DeviceMarkers {
-    device: DeviceId,
     kernels: Kernels,
     /// The stamp kernel's `u32` master word, on. Kept for the views over it.
     _switches: PrivateAllocation,
@@ -239,7 +238,14 @@ pub(crate) type Sink = fn(Closed);
 
 /// The range markers of this process's devices and the points each generation places.
 pub(crate) struct Markers {
-    devices: Vec<DeviceMarkers>,
+    /// Per-device marker resources, retained for the process lifetime so co-resident and
+    /// successor epoch slots reuse existing buffers without duplicating GPU allocations while
+    /// newly added devices (such as layout expansions) install incrementally.
+    devices: RwLock<BTreeMap<DeviceId, Arc<DeviceMarkers>>>,
+    /// Serializes incremental device installation so concurrent epoch slots never allocate
+    /// duplicate marker buffers for the same device while keeping `devices` readable on the hot
+    /// path during new-device initialization.
+    install_gate: Mutex<()>,
     /// The device functions each generation's graphs carry stamps for.
     points: Mutex<BTreeMap<u64, Arc<BTreeSet<String>>>>,
     instances: Mutex<Instances>,
@@ -352,32 +358,61 @@ impl ops::Profiler for Capture {
     }
 }
 
+/// Installs entries into `devices` for every `(device, input)` whose `DeviceId` is not yet
+/// present, serializing installation via `gate` while leaving `devices` readable during `build`
+/// so active workers on already-installed devices never block on new-device setup.
+fn install_missing<I, T>(
+    devices: &RwLock<BTreeMap<DeviceId, Arc<T>>>,
+    gate: &Mutex<()>,
+    inputs: Vec<(DeviceId, I)>,
+    mut build: impl FnMut(DeviceId, I) -> Result<T>,
+) -> Result<()> {
+    let _guard = lock(gate);
+    for (device, input) in inputs {
+        if devices
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&device)
+        {
+            continue;
+        }
+        let created = Arc::new(build(device, input)?);
+        devices
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(device, created);
+    }
+    Ok(())
+}
+
 impl Markers {
-    /// Installs the markers on every device of `kernels`, each with its loaded stamp and clock
-    /// modules (`sequence/range_marker` of `builtin-kernels`), as the process's markers, handing
-    /// the spans of their stamps to `sink`. A graph captured from here on carries the points its generation places
-    /// ([`profiler`]).
+    /// Installs or extends the process's markers on every device of `kernels`, each with its
+    /// loaded stamp and clock modules (`sequence/range_marker` of `builtin-kernels`), handing the
+    /// spans of their stamps to `sink`. Devices already installed in this process reuse their
+    /// existing buffers without duplicating GPU allocations, while new devices (for example when
+    /// a successor epoch slot expands to more GPUs) are installed incrementally. A graph captured
+    /// from here on carries the points its generation places ([`profiler`]).
     ///
     /// # Errors
     ///
-    /// Fails when a device cannot allocate the buffers, or the process installed markers
-    /// already.
+    /// Fails when a newly installed device cannot allocate its buffers.
     pub(crate) fn install(kernels: Vec<(DeviceId, Kernels)>, sink: Sink) -> Result<Arc<Self>> {
-        let devices = kernels
-            .into_iter()
-            .map(|(device, kernels)| DeviceMarkers::new(device, kernels))
-            .collect::<Result<Vec<_>>>()?;
-        let markers = Arc::new(Self {
-            devices,
-            points: Mutex::new(BTreeMap::new()),
-            instances: Mutex::default(),
-            recording: AtomicBool::new(false),
-            sink,
-        });
-
-        MARKERS
-            .set(Arc::clone(&markers))
-            .map_err(|_| Error::State("the process installed range markers already"))?;
+        let markers = Arc::clone(MARKERS.get_or_init(|| {
+            Arc::new(Self {
+                devices: RwLock::new(BTreeMap::new()),
+                install_gate: Mutex::new(()),
+                points: Mutex::new(BTreeMap::new()),
+                instances: Mutex::default(),
+                recording: AtomicBool::new(false),
+                sink,
+            })
+        }));
+        install_missing(
+            &markers.devices,
+            &markers.install_gate,
+            kernels,
+            DeviceMarkers::new,
+        )?;
         Ok(markers)
     }
 
@@ -432,10 +467,12 @@ impl Markers {
         Ok(number)
     }
 
-    fn device(&self, device: DeviceId) -> Result<&DeviceMarkers> {
+    fn device(&self, device: DeviceId) -> Result<Arc<DeviceMarkers>> {
         self.devices
-            .iter()
-            .find(|markers| markers.device == device)
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&device)
+            .cloned()
             .ok_or_else(|| Error::Invalid(format!("no range markers on {device}")))
     }
 
@@ -481,7 +518,7 @@ impl Markers {
         if read.is_empty() {
             return;
         }
-        for closed in self.spans(markers, &read) {
+        for closed in self.spans(&markers, &read) {
             (self.sink)(closed);
         }
     }
@@ -672,7 +709,6 @@ impl DeviceMarkers {
         };
 
         Ok(Self {
-            device,
             kernels,
             _switches: switches,
             _counters: counters,

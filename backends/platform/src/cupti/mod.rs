@@ -166,12 +166,18 @@ pub(crate) fn cupti() -> Result<&'static Cupti> {
 /// [`Error::Disabled`] and `libcupti` is never opened. Call it before anything in the process
 /// could use CUPTI.
 ///
-/// Returns whether CUPTI is now kept unloaded; `false` when an earlier use already loaded it
-/// (or failed to), which a process cannot undo.
+/// Idempotent across co-resident epoch slots: returns `true` when CUPTI is now kept unloaded
+/// (including when an earlier slot in this process already disabled it), and `false` only when an
+/// earlier use already loaded CUPTI or failed to load it, which a process cannot undo.
 pub fn disable() -> bool {
-    CUPTI
-        .set(Err(Error::Disabled { library: LIBCUPTI }))
-        .is_ok()
+    disable_in(&CUPTI)
+}
+
+fn disable_in(cell: &OnceLock<Result<Cupti>>) -> bool {
+    matches!(
+        cell.get_or_init(|| Err(Error::Disabled { library: LIBCUPTI })),
+        Err(Error::Disabled { .. })
+    )
 }
 
 /// Refuses a CUPTI whose `CUPTI_API_VERSION` lies outside the supported CUDA 13
@@ -299,5 +305,23 @@ pub(crate) mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// Repeated `disable` calls across co-resident epoch slots remain idempotent (`true`), while
+    /// a cell already populated by a non-disabled load error still reports `false`.
+    #[test]
+    fn disable_is_idempotent_across_co_resident_slots() {
+        let disabled_cell = super::OnceLock::new();
+        assert!(super::disable_in(&disabled_cell));
+        assert!(super::disable_in(&disabled_cell));
+
+        let loaded_err_cell = super::OnceLock::new();
+        let _ = loaded_err_cell.set(Err(crate::Error::Version {
+            library: super::LIBCUPTI,
+            found: "130000".into(),
+            required: "130400..=139999".into(),
+            package: super::CUPTI_PACKAGE,
+        }));
+        assert!(!super::disable_in(&loaded_err_cell));
     }
 }
