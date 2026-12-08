@@ -179,12 +179,6 @@ impl Communicator {
         }
         let began = std::time::Instant::now();
         let api = api()?;
-        let prior_process = crate::private::process_bytes(device);
-        let window = crate::private::MeasuredWindow::enter(
-            device,
-            crate::private::StorageTag::Process,
-            prior_process,
-        )?;
         let context = PrimaryContext::retain(device)?;
         let primary_ctx_ms = began.elapsed().as_millis() as u64;
         let _guard = context.enter()?;
@@ -199,7 +193,18 @@ impl Communicator {
         let nccl_init_ms = nccl_began.elapsed().as_millis() as u64;
         let pending = PendingCommunicator::new(api, raw);
         api.check_comm(status, "ncclCommInitRankConfig", pending.raw)?;
-        let _ = window.settle()?;
+        // Settle the exact post-init driver-attributed total inside a brief single-GPU window
+        // after the multi-rank NCCL collective barrier completes. Holding `MeasuredWindow`
+        // across `ncclCommInitRankConfig` can deadlock co-resident slots executing an on-demand
+        // cold-bucket graph instantiation (`MeasuredWindow`) on one rank while sibling ranks wait
+        // in an active TP collective on the same GPUs.
+        let prior_process = crate::private::process_bytes(device);
+        let window = crate::private::MeasuredWindow::enter(
+            device,
+            crate::private::StorageTag::Process,
+            prior_process,
+        )?;
+        let _ = window.settle_observed()?;
         Ok(Self {
             raw: pending.into_raw(),
             context,
@@ -637,7 +642,7 @@ impl Communicator {
         // SAFETY: `self` is consumed and never used again.
         let status = unsafe { (api.comm_abort)(self.raw) };
         let res = api.check_comm(status, "ncclCommAbort", self.raw);
-        let _ = window.settle();
+        let _ = window.settle_observed();
         res
     }
 }
