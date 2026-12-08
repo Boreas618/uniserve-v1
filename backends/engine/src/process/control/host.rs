@@ -889,7 +889,7 @@ pub fn run_host(initial_launch: EngineArgs, host_control: Option<Connection>) ->
 
     match outcome {
         Ok(()) => {
-            tracing::warn!("EngineHost ends cleanly after last epoch slot retired");
+            tracing::info!("EngineHost ends cleanly after last epoch slot retired");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             let _ = std::io::Write::flush(&mut std::io::stderr());
             // SAFETY: every slot, worker, communicator, and device context has already been

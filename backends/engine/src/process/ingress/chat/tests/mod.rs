@@ -42,7 +42,7 @@ fn modules() -> Modules {
 /// The chat engine of the checkpoint at `dir`, its requests processed by the processors the
 /// tree's built-in packages register, which read images through the engine's media backend.
 fn engine(dir: &Path, max_model_len: u32) -> ChatEngine {
-    let engine = ChatEngine::load(dir, None, false, max_model_len, &[], &Default::default());
+    let engine = ChatEngine::load(dir, None, false, max_model_len, &Default::default());
     let builtins = registry::tree_builtins().expect("the built-in packages build");
     engine
         .processors
@@ -1246,4 +1246,71 @@ fn sse(wire: &[u8]) -> Vec<String> {
         .filter_map(|line| line.strip_prefix("data: "))
         .map(str::to_owned)
         .collect()
+}
+
+#[test]
+fn streaming_session_compacts_decoded_tokens_to_bounded_context_window() {
+    use crate::process::ingress::handlers::{HandlerContext, HandlerHost};
+
+    let dir = fixture_checkpoint(false, None);
+    let engine = engine(dir.path(), 256);
+    let mut host = HandlerHost::new(
+        registry::tree_builtins().expect("the built-in packages build"),
+        None,
+        "/",
+        HandlerContext {
+            models: vec!["qwen3-test".to_owned()],
+            capabilities: b"{}".to_vec(),
+            stats_json: b"[]".to_vec(),
+            events_json: b"[]".to_vec(),
+            ..HandlerContext::default()
+        },
+    )
+    .expect("instantiate HandlerHost");
+    let body = json!({
+        "model": "qwen3-test",
+        "prompt": "hi",
+        "max_tokens": 64,
+        "temperature": 0.0,
+        "stream": true
+    })
+    .to_string();
+    let req_wire = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: local\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let crate::handlers::AcceptedFrame::Compute { key, request, .. } =
+        host.accept(req_wire.as_bytes()).unwrap()
+    else {
+        panic!("expected Compute frame");
+    };
+    let lowered = lower_completions(&engine, body.as_bytes(), RequestId(9), None, 20)
+        .unwrap()
+        .remove(0);
+    let mut session = ChatFormatSession::new(key, request, &lowered, 9, 1_000);
+    let baseline_bytes = service::msgpack::encode(&session).unwrap().len();
+
+    // Emit 500 tokens one step at a time: because streaming compacts already-decoded tokens to a
+    // fixed context window, the serialized session size stays O(1) instead of growing linearly.
+    for step in 0..500_u64 {
+        let _ = format(
+            &engine,
+            &mut host,
+            &mut session,
+            vec![(
+                0,
+                1_000 + step,
+                Event::TextToken {
+                    id: 5,
+                    logprob: None,
+                },
+            )],
+        );
+    }
+    let after_500_bytes = service::msgpack::encode(&session).unwrap().len();
+    assert!(
+        after_500_bytes < baseline_bytes + 256,
+        "streaming ChatFormatSession grew unexpectedly: baseline={baseline_bytes}, after_500={after_500_bytes}"
+    );
 }

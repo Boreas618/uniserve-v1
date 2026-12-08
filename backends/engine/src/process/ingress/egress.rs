@@ -27,10 +27,177 @@ use proto::process::{
 };
 use service::{Connection, lock};
 
-/// The write half of the process interface, shared by the control thread's reports and the
-/// packages' asks; `None` once the daemon closed the interface. One frame is written whole under
-/// the lock, so asks and reports never interleave on the socket.
-pub(crate) type ProcessLink = Arc<Mutex<Option<Connection>>>;
+/// Bounded non-blocking writer handle for the daemon process interface.
+///
+/// Control-thread reports and package outbound connection asks enqueue onto a dedicated writer
+/// thread so a slow socket write on an outbound ask never blocks `MainProcess::report` heartbeats
+/// and frames never interleave on the wire.
+#[derive(Clone)]
+pub(crate) struct ProcessLink {
+    inner: Arc<ProcessLinkInner>,
+}
+
+enum LinkOp {
+    Send {
+        frame: Box<Upstream>,
+        reply: Option<Sender<Result<(), String>>>,
+    },
+    Replace(Connection),
+    Close,
+    Shutdown,
+}
+
+struct ProcessLinkInner {
+    tx: Option<Sender<LinkOp>>,
+    connected: std::sync::atomic::AtomicBool,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for ProcessLinkInner {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(LinkOp::Shutdown);
+            drop(tx);
+        }
+        if let Some(handle) = lock(&self.thread).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl ProcessLink {
+    /// Maximum frames buffered on the process link before callers experience backpressure.
+    const QUEUE_CAPACITY: usize = 256;
+
+    /// Creates a live process link backed by a dedicated writer thread owning `connection`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the writer OS thread cannot be spawned.
+    pub(crate) fn new(connection: Connection) -> std::io::Result<Self> {
+        let (tx, rx) = crossbeam_channel::bounded::<LinkOp>(Self::QUEUE_CAPACITY);
+        let handle = std::thread::Builder::new()
+            .name("process-link-writer".to_owned())
+            .spawn(move || {
+                let mut active: Option<Connection> = Some(connection);
+                while let Ok(op) = rx.recv() {
+                    match op {
+                        LinkOp::Send { frame, reply } => {
+                            let outcome = match active.as_mut() {
+                                Some(conn) => conn
+                                    .deliver(frame.as_ref())
+                                    .map_err(|error| format!("writing process interface: {error}")),
+                                None => {
+                                    Err("the daemon closed this engine's process interface"
+                                        .to_owned())
+                                }
+                            };
+                            if let Some(reply) = reply {
+                                let _ = reply.send(outcome);
+                            } else if let Err(error) = outcome {
+                                tracing::warn!(%error, "reporting to the daemon failed");
+                            }
+                        }
+                        LinkOp::Replace(next) => {
+                            if let Some(previous) = active.replace(next) {
+                                previous.shutdown();
+                            }
+                        }
+                        LinkOp::Close => {
+                            active = None;
+                        }
+                        LinkOp::Shutdown => {
+                            break;
+                        }
+                    }
+                }
+                if let Some(conn) = active.take() {
+                    conn.shutdown();
+                }
+            })?;
+        Ok(Self {
+            inner: Arc::new(ProcessLinkInner {
+                tx: Some(tx),
+                connected: std::sync::atomic::AtomicBool::new(true),
+                thread: Mutex::new(Some(handle)),
+            }),
+        })
+    }
+
+    /// Whether the link currently holds an active daemon connection.
+    pub(crate) fn is_connected(&self) -> bool {
+        self.inner.connected.load(Ordering::Acquire)
+    }
+
+    /// Enqueues a control-plane report frame without blocking on socket I/O.
+    pub(crate) fn send_report(&self, report: Report) {
+        if !self.is_connected() {
+            tracing::debug!("the process interface closed; a report goes nowhere");
+            return;
+        }
+        let Some(tx) = self.inner.tx.as_ref() else {
+            return;
+        };
+        let frame = Box::new(Upstream {
+            kind: Some(upstream::Kind::Report(report)),
+        });
+        if let Err(error) = tx.try_send(LinkOp::Send { frame, reply: None }) {
+            tracing::warn!(%error, "dropping daemon report because the process-link queue is full or closed");
+        }
+    }
+
+    /// Sends an ask frame and waits up to `timeout` (when non-zero) for the socket write outcome.
+    fn send_ask(&self, frame: Upstream, timeout: Duration) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("the daemon closed this engine's process interface".to_owned());
+        }
+        let Some(tx) = self.inner.tx.as_ref() else {
+            return Err("the process-link writer has shut down".to_owned());
+        };
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let op = LinkOp::Send {
+            frame: Box::new(frame),
+            reply: Some(done_tx),
+        };
+        if timeout.is_zero() {
+            tx.try_send(op)
+                .map_err(|_| "the process-link writer queue is full or closed".to_owned())?;
+            return Ok(());
+        }
+        tx.send_timeout(op, timeout)
+            .map_err(|_| "timed out queuing outbound ask on the process interface".to_owned())?;
+        done_rx
+            .recv_timeout(timeout)
+            .map_err(|_| "timed out writing outbound ask on the process interface".to_owned())?
+    }
+
+    /// Replaces the underlying daemon connection on reconnect and shuts down the previous one.
+    pub(crate) fn replace(&self, next: Connection) {
+        self.inner.connected.store(true, Ordering::Release);
+        if let Some(tx) = self.inner.tx.as_ref() {
+            let _ = tx.send(LinkOp::Replace(next));
+        }
+    }
+
+    /// Marks the link closed after the daemon's read half ended.
+    pub(crate) fn close(&self) {
+        self.inner.connected.store(false, Ordering::Release);
+        if let Some(tx) = self.inner.tx.as_ref() {
+            let _ = tx.try_send(LinkOp::Close);
+        }
+    }
+
+    /// Shuts down the active connection cleanly during engine exit and joins the writer thread.
+    pub(crate) fn shutdown(&self) {
+        self.inner.connected.store(false, Ordering::Release);
+        if let Some(tx) = self.inner.tx.as_ref() {
+            let _ = tx.send(LinkOp::Shutdown);
+        }
+        if let Some(handle) = lock(&self.inner.thread).take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// Process-wide slot-aware [`registry::Egress`] multiplexer installed once into
 /// [`crate::stats::install_egress`]. Each [`EpochSlot`](crate::process::control) registers its own
@@ -64,10 +231,15 @@ impl MultiplexRelay {
         if let Some(local) = CURRENT_RELAY.with(|cell| cell.borrow().clone()) {
             return Ok(local);
         }
-        lock(&self.slots)
-            .last()
-            .map(|(_, relay)| Arc::clone(relay))
-            .ok_or_else(|| "no active engine slot registered an outbound egress relay".to_owned())
+        let slots = lock(&self.slots);
+        match slots.as_slice() {
+            [(_, relay)] => Ok(Arc::clone(relay)),
+            [] => Err("no active engine slot registered an outbound egress relay".to_owned()),
+            _ => Err(
+                "multiple engine slots are active without a bound thread-local egress scope"
+                    .to_owned(),
+            ),
+        }
     }
 }
 
@@ -226,16 +398,15 @@ impl Relay {
             id
         };
 
-        let written = match lock(&self.link).as_mut() {
-            Some(process) => process
-                .deliver(&Upstream {
-                    kind: Some(upstream::Kind::Report(Report {
-                        kind: Some(ask(id)),
-                    })),
-                })
-                .map_err(|error| format!("asking the daemon: {error}")),
-            None => Err("the daemon closed this engine's process interface".to_owned()),
+        let frame = Upstream {
+            kind: Some(upstream::Kind::Report(Report {
+                kind: Some(ask(id)),
+            })),
         };
+        let written = self
+            .link
+            .send_ask(frame, timeout)
+            .map_err(|error| format!("asking the daemon: {error}"));
         if let Err(error) = written {
             lock(&self.waiting).answers.remove(&id);
             return Err(error);
@@ -396,7 +567,7 @@ mod tests {
     fn relay(version: u32) -> (Arc<Relay>, crossbeam_channel::Receiver<Input>, Connection) {
         let (engine, daemon) = UnixStream::pair().unwrap();
         let engine = Connection::new(engine).unwrap();
-        let link: ProcessLink = Arc::new(Mutex::new(Some(engine.writer().unwrap())));
+        let link = ProcessLink::new(engine.writer().unwrap()).unwrap();
         let relay = Arc::new(Relay::new(link, proto::Version(version)));
         let (inbox, commands) = crossbeam_channel::unbounded();
         daemon::read_commands(0, engine, inbox, Arc::clone(&relay)).unwrap();
@@ -576,7 +747,23 @@ mod tests {
         );
         assert_eq!(t1.join().unwrap(), Ok(11));
 
-        // Retiring slot 1 unregisters only slot 1; unscoped fallback continues reaching slot 2.
+        // An unscoped thread while multiple slots are active must fail loudly rather than
+        // silently routing to the last registered slot.
+        let unscoped = std::thread::spawn({
+            let mux = Arc::clone(mux);
+            move || mux.dial("10.0.0.9:9999", Duration::from_secs(1))
+        })
+        .join()
+        .unwrap();
+        assert!(
+            unscoped
+                .unwrap_err()
+                .contains("multiple engine slots are active"),
+            "multi-slot unscoped dial must refuse instead of misrouting"
+        );
+
+        // Retiring slot 1 leaves slot 2 as the sole slot; unscoped resolution now unambiguously
+        // targets slot 2.
         drop(reg1);
         let t2 = std::thread::spawn(move || mux.dial("10.0.0.2:2002", Duration::from_secs(5)));
         let report::Kind::Dial(d2) = asked(&mut daemon2) else {

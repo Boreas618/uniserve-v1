@@ -1,0 +1,180 @@
+//! Multi-host peer transport and GPU routing owned by [`super::WeightBinding`].
+//!
+//! Isolates the remote links and peer-GPU routing map into a single lock domain (`peer_gpus`)
+//! separated from rank, arena, model, and quota state.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use service::lock;
+use storage::runtime::GroupId;
+
+use crate::executor::messages::{DataOperation, OperatedReply};
+use crate::executor::peers::{PendingResponse, Remote, operated};
+use crate::storage::pool::info::CacheTable;
+use crate::worker::{Error, Result};
+
+/// Multi-host peer links and GPU-to-peer routing for one [`super::WeightBinding`].
+pub(super) struct PeerMesh {
+    /// The links to the epoch's other main processes, each with the worker groups it holds ranks
+    /// of, in the order of their first ranks; empty on a peer and on a single-host epoch.
+    remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
+    /// Peer GPU UUID -> index in `remotes`, populated from relayed peer reclaim signals and
+    /// `device_rooms` replies so reclaim queries and `Request::Reclaimed` route to the GPU's
+    /// owning host Storage Server.
+    peer_gpus: Mutex<BTreeMap<[u8; 16], usize>>,
+}
+
+impl PeerMesh {
+    pub(super) fn new(remotes: Vec<(Vec<GroupId>, Arc<Remote>)>) -> Self {
+        Self {
+            remotes,
+            peer_gpus: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn has_peers(&self) -> bool {
+        !self.remotes.is_empty()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.remotes.is_empty()
+    }
+
+    /// Sends `operation` to every peer link that holds a rank of `groups`, or to every link for
+    /// `None`, before anything of this process's part is waited for, and returns where each
+    /// responds with the link's first rank, in link order.
+    pub(super) fn ask_peers(
+        &self,
+        groups: Option<&[GroupId]>,
+        operation: impl Fn() -> DataOperation,
+    ) -> Result<Vec<(u32, PendingResponse)>> {
+        self.remotes
+            .iter()
+            .filter(|(held, _)| {
+                groups.is_none_or(|groups| held.iter().any(|group| groups.contains(group)))
+            })
+            .map(|(_, remote)| Ok((remote.rank(), remote.operate(operation())?)))
+            .collect()
+    }
+
+    /// Records that `gpu` belongs to the remote peer process whose first rank is `remote_rank`.
+    pub(super) fn record_peer_gpu(&self, remote_rank: u32, gpu: [u8; 16]) {
+        if let Some(index) = self
+            .remotes
+            .iter()
+            .position(|(_, remote)| remote.rank() == remote_rank)
+        {
+            lock(&self.peer_gpus).insert(gpu, index);
+        }
+    }
+
+    /// Whether `gpu` is known to belong to a remote peer.
+    pub(super) fn knows_peer_gpu(&self, gpu: [u8; 16]) -> bool {
+        lock(&self.peer_gpus).contains_key(&gpu)
+    }
+
+    /// Resolves the remote peer owning `gpu` (assuming the caller already checked that `gpu` is
+    /// not owned locally). When `has_local_ranks` is true and there is exactly one peer, any
+    /// non-local GPU unambiguously routes to that sole peer even before `device_rooms` runs.
+    pub(super) fn remote_for_non_local_gpu(
+        &self,
+        gpu: [u8; 16],
+        has_local_ranks: bool,
+    ) -> Option<Arc<Remote>> {
+        let cached = lock(&self.peer_gpus)
+            .get(&gpu)
+            .and_then(|&index| self.remotes.get(index))
+            .map(|(_, remote)| Arc::clone(remote));
+        if cached.is_some() {
+            return cached;
+        }
+        (has_local_ranks && self.remotes.len() == 1).then(|| Arc::clone(&self.remotes[0].1))
+    }
+}
+
+/// Each peer's typed reply of an operation, in the order of `responses`, once every one responded.
+///
+/// # Errors
+///
+/// The first peer's failure, or a reply of an unexpected [`OperatedReply`] variant.
+pub(super) fn collect_replies<T>(
+    responses: Vec<(u32, PendingResponse)>,
+    extract: impl Fn(OperatedReply) -> std::result::Result<T, OperatedReply>,
+) -> Result<Vec<T>> {
+    let mut values = Vec::with_capacity(responses.len());
+    let mut failure = None;
+    for (rank, response) in responses {
+        let value = operated(rank, &response).and_then(|reply| {
+            extract(reply).map_err(|other| {
+                Error::Invalid(format!(
+                    "rank {rank}'s engine process responded to an operation with unexpected reply \
+                     kind `{}`",
+                    other.kind_name()
+                ))
+            })
+        });
+        match value {
+            Ok(value) => values.push(value),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(values),
+    }
+}
+
+/// Expects every peer in `responses` to acknowledge an operation with [`OperatedReply::Unit`].
+pub(super) fn expect_unit(responses: Vec<(u32, PendingResponse)>) -> Result<()> {
+    collect_replies(responses, |reply| match reply {
+        OperatedReply::Unit => Ok(()),
+        other => Err(other),
+    })
+    .map(drop)
+}
+
+/// `here`, this process's part of an operation, and `there`, the peers', once both ended: the
+/// first failure, or both values.
+pub(super) fn both<T, U>(here: Result<T>, there: Result<U>) -> Result<(T, U)> {
+    Ok((here?, there?))
+}
+
+/// Every rank's segment table, this process's (`here`) then each peer's (`responses`), in rank
+/// order.
+pub(super) fn joined_tables(
+    here: Result<Vec<Option<CacheTable>>>,
+    responses: Vec<(u32, PendingResponse)>,
+) -> Result<Vec<Option<CacheTable>>> {
+    let peers = collect_replies(responses, |reply| match reply {
+        OperatedReply::Tables(tables) => Ok(tables),
+        other => Err(other),
+    });
+    let (mut tables, peers) = both(here, peers)?;
+    tables.extend(peers.into_iter().flatten());
+    Ok(tables)
+}
+
+/// Checks that every host returning `Some(value)` agrees on the exact same `value`.
+pub(super) fn agree_on<T: Copy + Eq + std::fmt::Debug>(
+    what: &str,
+    here: Option<T>,
+    peers: Vec<Option<T>>,
+) -> Result<Option<T>> {
+    let mut expected = here;
+    for peer in peers {
+        match (expected, peer) {
+            (None, Some(value)) => expected = Some(value),
+            (Some(a), Some(b)) if a != b => {
+                return Err(Error::Invariant(format!(
+                    "hosts disagree on {what}: {a:?} vs {b:?}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(expected)
+}

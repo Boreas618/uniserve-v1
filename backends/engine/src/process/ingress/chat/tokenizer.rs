@@ -34,10 +34,17 @@ impl LoadedTokenizer {
         let mut inner = Tokenizer::from_file(&path)
             .map_err(|err| format!("loading {}: {err}", path.display()))?;
 
-        if let Some(text) = tokenizer_config_text
-            && let Ok(declared) = serde_json::from_str::<DeclaredTokens>(text)
-        {
-            register_declared_tokens(&mut inner, declared);
+        if let Some(text) = tokenizer_config_text {
+            match serde_json::from_str::<DeclaredTokens>(text) {
+                Ok(declared) => register_declared_tokens(&mut inner, declared),
+                Err(error) => {
+                    tracing::warn!(
+                        path = %checkpoint_dir.join("tokenizer_config.json").display(),
+                        %error,
+                        "failed to parse tokenizer_config.json; proceeding with tokenizer.json only"
+                    );
+                }
+            }
         }
 
         Ok(Self::of(inner))
@@ -124,12 +131,22 @@ impl LoadedTokenizer {
         kept: &[u32],
     ) -> Result<String, String> {
         let decoded = if skip_special_tokens && !kept.is_empty() {
-            let ids: Vec<u32> = ids
+            // Fast path: when none of the slice's tokens are filtered-out special
+            // tokens (the overwhelming streaming decode case), pass `ids` directly without
+            // heap-allocating a filtered `Vec<u32>`.
+            let drops_any = ids
                 .iter()
-                .copied()
-                .filter(|id| kept.contains(id) || !self.specials.contains(id))
-                .collect();
-            self.inner.decode(&ids, false)
+                .any(|id| !kept.contains(id) && self.specials.contains(id));
+            if drops_any {
+                let filtered: Vec<u32> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| kept.contains(id) || !self.specials.contains(id))
+                    .collect();
+                self.inner.decode(&filtered, false)
+            } else {
+                self.inner.decode(ids, false)
+            }
         } else {
             self.inner.decode(ids, skip_special_tokens)
         };

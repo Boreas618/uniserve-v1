@@ -1,5 +1,4 @@
-//! The colocated sanitizer worker process (`hlse engine --sanitizer`, converged to
-//! `--sanitizer` in Stage 2).
+//! The colocated sanitizer worker process (`hlse engine --sanitizer`).
 //!
 //! Key architectural invariants:
 //! - Independent non-MPS child process with zero-copy read-only shared `WeightStore`.
@@ -702,6 +701,10 @@ impl CublasLtWarmup {
     /// Destroys all pre-initialized cuBLASLt handles in userspace before `PrimaryContext::reset_all`,
     /// pacing consecutive devices so orderly teardown does not stack driver locks across GPUs.
     fn shutdown(mut self, poisoned: bool) {
+        self.destroy_all(poisoned);
+    }
+
+    fn destroy_all(&mut self, poisoned: bool) {
         if !poisoned && let Some(destroy) = self.destroy {
             let pace = effective_intra_step_pace(Duration::ZERO);
             let total = self.handles.len();
@@ -725,6 +728,49 @@ impl CublasLtWarmup {
             unsafe { libc::dlclose(self.lib as *mut std::ffi::c_void) };
             self.lib = 0;
         }
+    }
+}
+
+impl Drop for CublasLtWarmup {
+    fn drop(&mut self) {
+        // Ensure any handle/dlopen refcount created before an early error return is released
+        // even if `shutdown` was never called explicitly.
+        self.destroy_all(false);
+    }
+}
+
+/// RAII guard for the background cuBLASLt warmup thread so any early `Err` return in
+/// `Session::load` joins the thread and drops its [`CublasLtWarmup`] cleanly instead of
+/// leaking an orphan background thread concurrently invoking `cublasLtCreate`.
+struct CublasLtWarmupGuard(Option<std::thread::JoinHandle<Option<CublasLtWarmup>>>);
+
+impl CublasLtWarmupGuard {
+    fn spawn(devices: Vec<DeviceId>) -> Self {
+        Self(CublasLtWarmup::spawn(devices))
+    }
+
+    fn finish(mut self) -> Option<CublasLtWarmup> {
+        self.join_inner()
+    }
+
+    fn join_inner(&mut self) -> Option<CublasLtWarmup> {
+        match self.0.take() {
+            Some(handle) => handle.join().unwrap_or_else(|_| {
+                tracing::warn!(
+                    "sanitizer cuBLASLt warmup thread panicked; continuing with lazy init"
+                );
+                None
+            }),
+            None => None,
+        }
+    }
+}
+
+impl Drop for CublasLtWarmupGuard {
+    fn drop(&mut self) {
+        // Joining drops any returned `CublasLtWarmup`, which orderly destroys handles and closes
+        // `libcublasLt`.
+        let _ = self.join_inner();
     }
 }
 
@@ -1043,7 +1089,7 @@ struct Candidate {
     opens: u64,
 }
 
-struct Staged {
+struct StagedCandidate {
     generation: u64,
     candidates: Vec<Candidate>,
     outputs: Vec<Option<SuiteOutputs>>,
@@ -1145,6 +1191,7 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
     let began = Instant::now();
     let progress = Arc::new(Progress::default());
     let join = spec.launch.engine_config.worker.join_timeout;
+    let peer_lost: Arc<Mutex<Option<String>>> = Arc::default();
     let (engine, peers) = match (&spec.role, ipc) {
         (
             Role::Member {
@@ -1155,10 +1202,13 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
             },
             None,
         ) => {
+            let lost_slot = Arc::clone(&peer_lost);
             let lost: Lost = Arc::new(move |reason: String| {
                 tracing::error!(reason, "sanitizer member lost its leader link unexpectedly");
-                let _ = std::io::stderr().flush();
-                std::process::exit(1);
+                let mut slot = service::lock(&lost_slot);
+                if slot.is_none() {
+                    *slot = Some(reason);
+                }
             });
             let (member, requests) = Member::connect(
                 link,
@@ -1167,9 +1217,12 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
                 &progress,
                 &lost,
             )?;
-            let engine = Engine {
+            let engine = SanitizerIpc {
                 frames: None,
-                requests,
+                requests: RequestFeed::Member {
+                    requests,
+                    lost: Arc::clone(&peer_lost),
+                },
             };
             (engine, Peers::Member(member))
         }
@@ -1181,7 +1234,7 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
             // SAFETY: the parent engine created the socketpair exclusively for this process.
             let frames = Frames::new(unsafe { UnixStream::from_raw_fd(ipc) });
             let leader: Arc<OnceLock<Arc<Leader>>> = Arc::default();
-            let requests = listen(&frames, &progress, &leader)?;
+            let (requests, request_tx) = listen(&frames, &progress, &leader)?;
             let peers = match role {
                 Role::Leader {
                     instance,
@@ -1191,13 +1244,24 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
                 } => {
                     let lost: Lost = {
                         let frames = frames.clone();
+                        let lost_slot = Arc::clone(&peer_lost);
+                        let request_tx = request_tx.clone();
                         Arc::new(move |reason: String| {
-                            let _ = frames.send(&SanitizerFrame::Failed {
+                            tracing::error!(
                                 reason,
+                                "sanitizer leader lost a cross-host member; signalling poisoned teardown"
+                            );
+                            let _ = frames.send(&SanitizerFrame::Failed {
+                                reason: reason.clone(),
                                 poisoned: true,
                             });
-                            let _ = std::io::stderr().flush();
-                            std::process::exit(1);
+                            {
+                                let mut slot = service::lock(&lost_slot);
+                                if slot.is_none() {
+                                    *slot = Some(reason.clone());
+                                }
+                            }
+                            let _ = request_tx.send(Incoming::PeerLost(reason));
                         })
                     };
                     // SAFETY: listener fd inherited exclusively by this leader process.
@@ -1223,9 +1287,9 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
                 }
                 _ => Peers::Alone,
             };
-            let engine = Engine {
+            let engine = SanitizerIpc {
                 frames: Some(frames),
-                requests,
+                requests: RequestFeed::Leader(requests),
             };
             (engine, peers)
         }
@@ -1238,12 +1302,24 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
             return Err(error);
         }
     };
+    if let Some(reason) = service::lock(&peer_lost).take() {
+        session.teardown(true);
+        let _ = std::io::stderr().flush();
+        return Err(anyhow!(
+            "sanitizer lost a cross-host peer during startup: {reason}"
+        ));
+    }
     crate::process::state_shared_memory();
-    let ranks = peers
-        .agree(session.ranks.len(), |parts| {
-            parts.into_iter().sum::<usize>()
-        })
-        .map_err(|failure| anyhow!(failure.reason))?;
+    let ranks = match peers.agree(session.ranks.len(), |parts| {
+        parts.into_iter().sum::<usize>()
+    }) {
+        Ok(ranks) => ranks,
+        Err(failure) => {
+            session.teardown(true);
+            let _ = std::io::stderr().flush();
+            return Err(anyhow!(failure.reason));
+        }
+    };
     engine.send(&SanitizerFrame::Loaded {
         init_ms: began.elapsed().as_millis() as u64,
         ranks,
@@ -1252,22 +1328,39 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
     // `Session::load` already executed pinned Gen 0 `golden_full` with `PoisonPool` verification
     // and exact NVML enforcement; matched-sample `B/2 + B/2` self-calibration runs lazily only
     // when a candidate or cross-epoch comparison observes non-zero divergence or a layout change.
-    peers
-        .agree((), drop)
-        .map_err(|failure| anyhow!(failure.reason))?;
+    if let Err(failure) = peers.agree((), drop) {
+        session.teardown(true);
+        let _ = std::io::stderr().flush();
+        return Err(anyhow!(failure.reason));
+    }
     engine.send(&SanitizerFrame::Ready {
         suite_ms: session.golden_full_elapsed.as_millis() as u64,
     })?;
 
     loop {
-        let Ok(request) = engine.requests.recv() else {
-            // Engine closed its end cleanly: perform orderly userspace teardown before exit.
-            if let Peers::Leader(leader) = &peers {
-                let _ = leader.relay(SanitizerRequest::Shutdown);
+        let request = match engine.recv() {
+            Incoming::Request(request) => request,
+            Incoming::Closed => {
+                // Engine closed its end cleanly: perform orderly userspace teardown before exit.
+                if let Peers::Leader(leader) = &peers {
+                    let _ = leader.relay(SanitizerRequest::Shutdown);
+                }
+                session.teardown(false);
+                let _ = std::io::stderr().flush();
+                return Ok(());
             }
-            session.teardown(false);
-            let _ = std::io::stderr().flush();
-            return Ok(());
+            Incoming::PeerLost(reason) => {
+                // Peer link broke outside an agreement: run poisoned userspace teardown so
+                // outside-quota reservations and local CUDA resources are released cleanly
+                // without an abrupt `std::process::exit(1)` driver teardown stall.
+                tracing::error!(
+                    reason,
+                    "sanitizer lost a cross-host peer; running poisoned userspace teardown"
+                );
+                session.teardown(true);
+                let _ = std::io::stderr().flush();
+                return Err(anyhow!("sanitizer lost a cross-host peer: {reason}"));
+            }
         };
         // Relay every collective request (including Shutdown!) to cross-host members in order.
         if let Peers::Leader(leader) = &peers
@@ -1364,12 +1457,39 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
     }
 }
 
-struct Engine {
-    frames: Option<Frames>,
-    requests: std::sync::mpsc::Receiver<SanitizerRequest>,
+enum Incoming {
+    Request(SanitizerRequest),
+    PeerLost(String),
+    Closed,
 }
 
-impl Engine {
+enum RequestFeed {
+    Leader(std::sync::mpsc::Receiver<Incoming>),
+    Member {
+        requests: std::sync::mpsc::Receiver<SanitizerRequest>,
+        lost: Arc<Mutex<Option<String>>>,
+    },
+}
+
+struct SanitizerIpc {
+    frames: Option<Frames>,
+    requests: RequestFeed,
+}
+
+impl SanitizerIpc {
+    fn recv(&self) -> Incoming {
+        match &self.requests {
+            RequestFeed::Leader(requests) => requests.recv().unwrap_or(Incoming::Closed),
+            RequestFeed::Member { requests, lost } => match requests.recv() {
+                Ok(request) => Incoming::Request(request),
+                Err(_) => match service::lock(lost).take() {
+                    Some(reason) => Incoming::PeerLost(reason),
+                    None => Incoming::Closed,
+                },
+            },
+        }
+    }
+
     fn send(&self, frame: &SanitizerFrame) -> Result<()> {
         match &self.frames {
             Some(frames) => frames.send(frame),
@@ -1394,10 +1514,14 @@ fn listen(
     frames: &Frames,
     progress: &Arc<Progress>,
     leader: &Arc<OnceLock<Arc<Leader>>>,
-) -> Result<std::sync::mpsc::Receiver<SanitizerRequest>> {
+) -> Result<(
+    std::sync::mpsc::Receiver<Incoming>,
+    std::sync::mpsc::Sender<Incoming>,
+)> {
     let mut reader = frames.reader()?;
     let (frames, progress, leader) = (frames.clone(), Arc::clone(progress), Arc::clone(leader));
     let (sender, requests) = std::sync::mpsc::channel();
+    let reader_tx = sender.clone();
     std::thread::Builder::new()
         .name("sanitizer-requests".to_owned())
         .spawn(move || {
@@ -1420,7 +1544,7 @@ fn listen(
                     }
                     Ok(request) => {
                         let shutting_down = matches!(request, SanitizerRequest::Shutdown);
-                        if sender.send(request).is_err() || shutting_down {
+                        if reader_tx.send(Incoming::Request(request)).is_err() || shutting_down {
                             break;
                         }
                     }
@@ -1429,7 +1553,7 @@ fn listen(
             }
         })
         .context("starting the sanitizer's request reader")?;
-    Ok(requests)
+    Ok((requests, sender))
 }
 
 #[derive(Clone)]
@@ -1455,11 +1579,10 @@ fn spawn_rank<'scope, T: Send + 'scope>(
     scope: &'scope Scope<'scope, '_>,
     index: usize,
     work: impl FnOnce() -> T + Send + 'scope,
-) -> ScopedJoinHandle<'scope, T> {
+) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
     std::thread::Builder::new()
         .name(format!("sanitizer-rank-{index}"))
         .spawn_scoped(scope, work)
-        .unwrap_or_else(|error| panic!("starting sanitizer rank {index}'s thread: {error}"))
 }
 
 fn meeting(spec: &SanitizerSpec) -> Result<Meeting> {
@@ -1510,7 +1633,7 @@ pub(super) struct Session {
     page: u32,
     calibration: CalibrationBaseline,
     calibrated: bool,
-    staged: Option<Staged>,
+    staged: Option<StagedCandidate>,
     identity: Identity,
     publisher: Publisher,
     inter_step_pause: Duration,
@@ -1609,8 +1732,9 @@ impl Session {
         }
         // Pre-initialize cuBLASLt sequentially with closed-loop pacing across preloaded GPUs
         // overlapped with module pre-load and `load_ranks` so driver/cuBLASLt memory is resident
-        // and measured accurately before `PoisonPool` sizing.
-        let cublaslt_warmup = CublasLtWarmup::spawn(preloaded_devices.clone());
+        // and measured accurately before `PoisonPool` sizing. The RAII guard joins and destroys
+        // handles cleanly if any step before `finish()` returns an error.
+        let cublaslt_warmup = CublasLtWarmupGuard::spawn(preloaded_devices.clone());
         let compiler = crate::modules::kernels::start(launch, false, || match pre_resolved_env {
             Some((env, mut toolchain)) => {
                 toolchain.rebuild_identities();
@@ -1715,15 +1839,7 @@ impl Session {
             loaded
         };
 
-        let cublaslt = match cublaslt_warmup {
-            Some(handle) => handle.join().unwrap_or_else(|_| {
-                tracing::warn!(
-                    "sanitizer cuBLASLt warmup thread panicked; continuing with lazy init"
-                );
-                None
-            }),
-            None => None,
-        };
+        let cublaslt = cublaslt_warmup.finish();
         let loaded_devices: Vec<DeviceId> = loaded
             .iter()
             .filter_map(|rank| rank.model_runner.device())
@@ -1923,8 +2039,9 @@ impl Session {
                                     golden_poison: None,
                                 })
                             })
+                            .with_context(|| format!("starting sanitizer rank {index}'s thread"))
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>>>()?;
                     handles
                         .into_iter()
                         .map(|handle| {
@@ -1992,32 +2109,58 @@ impl Session {
                     // Reclaim every byte of the oversized `PoisonPool`, `StepPages`, `Slots`, and
                     // activation region while keeping CUDA context, NCCL communicators, modules, RO
                     // weights, and newly warmed cuBLASLt handles intact.
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = ranks
+                    let pending = std::sync::Mutex::new(
+                        ranks
                             .into_iter()
                             .zip(loaded.iter_mut())
                             .zip(meta_caches.iter().zip(base_model_runners.iter()))
                             .enumerate()
-                            .map(
-                                |(index, ((mut rank, loaded_rank), (meta_cache, base_mr)))| {
-                                    spawn_rank(scope, index, move || {
-                                        let _ = rank.stream.synchronize();
-                                        let member = rank.runner.leave_union();
-                                        drop(rank.runner);
-                                        drop(rank.cache);
-                                        drop(rank.region);
-                                        drop(rank.readback);
-                                        let Loaded::Text(text) = &mut loaded_rank.loaded;
-                                        text.cache = Arc::clone(meta_cache);
-                                        loaded_rank.model_runner = base_mr.clone();
-                                        if let Some(member) = member {
-                                            let _ = member.release();
-                                        }
-                                        drop(rank.stream);
-                                    })
-                                },
-                            )
-                            .collect();
+                            .collect::<std::collections::VecDeque<_>>(),
+                    );
+                    let reclaim_one = |(mut rank, loaded_rank): (GoldenRank, &mut LoadedRank),
+                                       (meta_cache, base_mr): (
+                        &Arc<Mutex<KvStorage>>,
+                        &ModelRunner,
+                    )| {
+                        let _ = rank.stream.synchronize();
+                        let member = rank.runner.leave_union();
+                        drop(rank.runner);
+                        drop(rank.cache);
+                        drop(rank.region);
+                        drop(rank.readback);
+                        let Loaded::Text(text) = &mut loaded_rank.loaded;
+                        text.cache = Arc::clone(meta_cache);
+                        loaded_rank.model_runner = base_mr.clone();
+                        if let Some(member) = member {
+                            let _ = member.release();
+                        }
+                        drop(rank.stream);
+                    };
+                    std::thread::scope(|scope| {
+                        let count = service::lock(&pending).len();
+                        let mut handles = Vec::with_capacity(count);
+                        for index in 0..count {
+                            let pending = &pending;
+                            let reclaim_one = &reclaim_one;
+                            match spawn_rank(scope, index, move || {
+                                if let Some((_, (pair, bases))) = service::lock(pending).pop_front()
+                                {
+                                    reclaim_one(pair, bases);
+                                }
+                            }) {
+                                Ok(handle) => handles.push(handle),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        rank = index,
+                                        %error,
+                                        "spawning sanitizer reclaim thread failed; reclaiming inline"
+                                    );
+                                }
+                            }
+                        }
+                        while let Some((_, (pair, bases))) = service::lock(&pending).pop_front() {
+                            reclaim_one(pair, bases);
+                        }
                         for handle in handles {
                             let _ = handle.join();
                         }
@@ -2428,7 +2571,7 @@ impl Session {
         (stated, golden): (&GraphOptions, &GraphOptions),
         tolerance: f64,
         inter_step_pause: Duration,
-        (peers, engine): (&Peers, &Engine),
+        (peers, engine): (&Peers, &SanitizerIpc),
     ) -> std::result::Result<VerifyOutcome, Failure> {
         let verify_began = Instant::now();
         let (stated, golden) = (&judged(stated), &judged(golden));
@@ -2473,7 +2616,7 @@ impl Session {
             .send(&SanitizerFrame::Executing)
             .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
         let began = Instant::now();
-        self.staged = Some(Staged {
+        self.staged = Some(StagedCandidate {
             generation,
             candidates: build.candidates,
             outputs: Vec::new(),
@@ -2573,32 +2716,34 @@ impl Session {
     }
 
     fn give_back(&self, candidates: Vec<Candidate>) -> std::result::Result<(), Failure> {
+        self.release_candidates(candidates, true, "release_candidate_activation_region")
+    }
+
+    /// Releases a batch of candidate replacements on every rank in the mandatory drop-before-forget
+    /// order: candidate `(runner, model, region)` are dropped first so every tensor lease over
+    /// ephemeral candidate weight storage is gone before `forget_weights` triggers VMM flush/free.
+    fn release_candidates(
+        &self,
+        candidates: Vec<Candidate>,
+        abandon: bool,
+        phase: &str,
+    ) -> std::result::Result<(), Failure> {
         let mut released_devices = Vec::new();
         for (rank, candidate) in self.ranks.iter().zip(candidates) {
-            let had_region = candidate
-                .replacement
-                .as_ref()
-                .is_some_and(|(_, _, region, _)| region.is_some());
-            if let Some((model, runner, region, order)) = candidate.replacement {
-                // Drop candidate runner/model/region before `forget_weights` so every tensor lease
-                // over ephemeral candidate weight storage is released before VMM flush and free.
-                drop((runner, model, region));
-                forget_weights(rank, weights_beside(&order, &rank.golden_weights))?;
-            }
+            let had_region = release_candidate_replacement(candidate.replacement, |order| {
+                forget_weights(rank, weights_beside(&order, &rank.golden_weights))
+            })?;
             if had_region {
                 released_devices.push((rank.client.as_deref(), rank.device));
             }
-            rank.store.abandon();
+            if abandon {
+                rank.store.abandon();
+            }
             rank.store.release_tables();
         }
         self.release_unused();
         for (client, device) in released_devices {
-            let _ = settle_nvml_outside(
-                client,
-                device,
-                "release_candidate_activation_region",
-                self.memory_limit,
-            );
+            let _ = settle_nvml_outside(client, device, phase, self.memory_limit);
         }
         Ok(())
     }
@@ -2767,12 +2912,15 @@ impl Session {
             handles
                 .into_iter()
                 .enumerate()
-                .map(|(index, handle)| {
-                    handle.join().unwrap_or_else(|_| {
+                .map(|(index, spawned)| match spawned {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| {
                         Err(Failure::poisoned(format!(
                             "replacing kernels on sanitizer rank {index} panicked"
                         )))
-                    })
+                    }),
+                    Err(error) => Err(Failure::poisoned(format!(
+                        "starting sanitizer rank {index}'s thread: {error}"
+                    ))),
                 })
                 .collect()
         });
@@ -2816,12 +2964,15 @@ impl Session {
             handles
                 .into_iter()
                 .enumerate()
-                .map(|(index, handle)| {
-                    handle.join().unwrap_or_else(|_| {
+                .map(|(index, spawned)| match spawned {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| {
                         Err(Failure::poisoned(format!(
                             "remodeling sanitizer rank {index} panicked"
                         )))
-                    })
+                    }),
+                    Err(error) => Err(Failure::poisoned(format!(
+                        "starting sanitizer rank {index}'s thread: {error}"
+                    ))),
                 })
                 .collect()
         });
@@ -2831,13 +2982,12 @@ impl Session {
             for (rank, outcome) in self.ranks.iter().zip(&mut outcomes) {
                 match outcome {
                     Ok(candidate) => {
-                        if let Some((model, runner, region, order)) = candidate.replacement.take() {
-                            let had_region = region.is_some();
-                            drop((runner, model, region));
-                            if had_region {
-                                released_devices.push((rank.client.as_deref(), rank.device));
-                            }
-                            forget_weights(rank, weights_beside(&order, &rank.golden_weights))?;
+                        let had_region =
+                            release_candidate_replacement(candidate.replacement.take(), |order| {
+                                forget_weights(rank, weights_beside(&order, &rank.golden_weights))
+                            })?;
+                        if had_region {
+                            released_devices.push((rank.client.as_deref(), rank.device));
                         }
                     }
                     Err(_) => {
@@ -2863,13 +3013,7 @@ impl Session {
             given_back(&self.ranks);
             return Err(failure);
         }
-        match collect_rank_results(outcomes) {
-            Ok(candidates) => Ok(candidates),
-            Err(failure) => {
-                given_back(&self.ranks);
-                Err(failure)
-            }
-        }
+        collect_rank_results(outcomes)
     }
 
     /// Post-rejection offline per-operator diagnostic: called ONLY after `evaluate_gate` returned
@@ -2877,7 +3021,7 @@ impl Session {
     /// releases it immediately after the diagnostic finishes.
     fn compare_operators_offline(
         &mut self,
-        staged: &mut Staged,
+        staged: &mut StagedCandidate,
         peers: &Peers,
     ) -> std::result::Result<Option<OperatorCheck>, Failure> {
         let Some((step, _)) = staged.worst else {
@@ -2948,12 +3092,15 @@ impl Session {
             handles
                 .into_iter()
                 .enumerate()
-                .map(|(index, handle)| {
-                    handle.join().unwrap_or_else(|_| {
+                .map(|(index, spawned)| match spawned {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| {
                         Err(Failure::poisoned(format!(
                             "loading offline diagnostic kernels on rank {index} panicked"
                         )))
-                    })
+                    }),
+                    Err(error) => Err(Failure::poisoned(format!(
+                        "starting sanitizer rank {index}'s thread: {error}"
+                    ))),
                 })
                 .collect()
         });
@@ -2984,10 +3131,12 @@ impl Session {
                 .collect();
             handles
                 .into_iter()
-                .map(|handle| {
-                    handle
+                .enumerate()
+                .map(|(index, spawned)| match spawned {
+                    Ok(handle) => handle
                         .join()
-                        .unwrap_or_else(|_| Err(anyhow!("offline operator diagnostic panicked")))
+                        .unwrap_or_else(|_| Err(anyhow!("offline operator diagnostic panicked"))),
+                    Err(error) => Err(anyhow!("starting sanitizer rank {index}'s thread: {error}")),
                 })
                 .collect()
         });
@@ -3353,29 +3502,7 @@ impl Session {
 
     fn discard_staged(&mut self) -> std::result::Result<(), Failure> {
         if let Some(staged) = self.staged.take() {
-            let mut released_devices = Vec::new();
-            for (rank, candidate) in self.ranks.iter().zip(staged.candidates) {
-                let had_region = candidate
-                    .replacement
-                    .as_ref()
-                    .is_some_and(|(_, _, region, _)| region.is_some());
-                if let Some((.., order)) = candidate.replacement {
-                    forget_weights(rank, weights_beside(&order, &rank.golden_weights))?;
-                }
-                if had_region {
-                    released_devices.push((rank.client.as_deref(), rank.device));
-                }
-                rank.store.release_tables();
-            }
-            self.release_unused();
-            for (client, device) in released_devices {
-                let _ = settle_nvml_outside(
-                    client,
-                    device,
-                    "discard_staged_activation_region",
-                    self.memory_limit,
-                );
-            }
+            self.release_candidates(staged.candidates, false, "discard_staged_activation_region")?;
         }
         Ok(())
     }
@@ -3395,8 +3522,7 @@ impl Session {
 
     /// Performs orderly userspace teardown of every rank's GPU resources so the NVIDIA driver
     /// does not perform a blocking bulk process-exit teardown of CUDA contexts, NVLS
-    /// communicators, and imported VMM mappings while live serving runs (root cause of the
-    /// `live-dev-r0` 413.6 ms `HoldSanitizer` stall).
+    /// communicators, and imported VMM mappings while live serving runs.
     ///
     /// When `poisoned` is true (a rank suffered a sticky hardware GPU fault), skips collective
     /// `ncclCommDestroy` so teardown cannot hang on a faulted context, while still releasing
@@ -3409,59 +3535,78 @@ impl Session {
 
         // Tear down all ranks in parallel because `UnionMember::release` and `ops::Group::destroy`
         // (`ncclCommDestroy`) are collective across ranks.
+        let pending =
+            std::sync::Mutex::new(ranks.into_iter().collect::<std::collections::VecDeque<_>>());
+        let tear_one = |mut rank: GoldenRank| {
+            let device = rank.device;
+            if !poisoned {
+                let _ = rank.stream.synchronize();
+            }
+            let member = rank.runner.leave_union();
+            let groups = rank.runner.groups();
+
+            // Drop runner, model, cache, and activation region before destroying
+            // communicators so every tensor/graph lease is gone first.
+            drop(rank.runner);
+            drop(rank.model);
+            drop(rank.cache);
+            drop(rank.region);
+            drop(rank.readback);
+            drop(rank.store);
+
+            if !poisoned {
+                if let Some(member) = member
+                    && let Err(error) = member.release()
+                {
+                    tracing::warn!(
+                        device = device.0,
+                        %error,
+                        "sanitizer expert transport was not released cleanly"
+                    );
+                }
+                for group in groups {
+                    if let Some(group) = Arc::into_inner(group)
+                        && let Err(error) = group.destroy()
+                    {
+                        tracing::warn!(
+                            device = device.0,
+                            %error,
+                            "sanitizer communicator destroy failed"
+                        );
+                    }
+                }
+            } else {
+                drop(member);
+                drop(groups);
+            }
+            drop(rank.stream);
+            let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
+            drop(rank.client);
+        };
         std::thread::scope(|scope| {
-            let handles: Vec<_> = ranks
-                .into_iter()
-                .enumerate()
-                .map(|(index, mut rank)| {
-                    spawn_rank(scope, index, move || {
-                        let device = rank.device;
-                        if !poisoned {
-                            let _ = rank.stream.synchronize();
-                        }
-                        let member = rank.runner.leave_union();
-                        let groups = rank.runner.groups();
-
-                        // Drop runner, model, cache, and activation region before destroying
-                        // communicators so every tensor/graph lease is gone first.
-                        drop(rank.runner);
-                        drop(rank.model);
-                        drop(rank.cache);
-                        drop(rank.region);
-                        drop(rank.readback);
-                        drop(rank.store);
-
-                        if !poisoned {
-                            if let Some(member) = member
-                                && let Err(error) = member.release()
-                            {
-                                tracing::warn!(
-                                    device = device.0,
-                                    %error,
-                                    "sanitizer expert transport was not released cleanly"
-                                );
-                            }
-                            for group in groups {
-                                if let Some(group) = Arc::into_inner(group)
-                                    && let Err(error) = group.destroy()
-                                {
-                                    tracing::warn!(
-                                        device = device.0,
-                                        %error,
-                                        "sanitizer communicator destroy failed"
-                                    );
-                                }
-                            }
-                        } else {
-                            drop(member);
-                            drop(groups);
-                        }
-                        drop(rank.stream);
-                        let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
-                        drop(rank.client);
-                    })
-                })
-                .collect();
+            let count = service::lock(&pending).len();
+            let mut handles = Vec::with_capacity(count);
+            for index in 0..count {
+                let pending = &pending;
+                let tear_one = &tear_one;
+                match spawn_rank(scope, index, move || {
+                    if let Some(rank) = service::lock(pending).pop_front() {
+                        tear_one(rank);
+                    }
+                }) {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        tracing::warn!(
+                            rank = index,
+                            %error,
+                            "spawning sanitizer teardown thread failed; tearing down inline"
+                        );
+                    }
+                }
+            }
+            while let Some(rank) = service::lock(&pending).pop_front() {
+                tear_one(rank);
+            }
             for handle in handles {
                 let _ = handle.join();
             }
@@ -3492,6 +3637,25 @@ impl Session {
             "sanitizer completed orderly userspace teardown"
         );
     }
+}
+
+type CandidateReplacement<M, R, G> = (M, R, Option<G>, Vec<(weights::WeightKey, bool)>);
+
+/// Enforces the mandatory drop-before-forget order for candidate replacements: `(runner, model,
+/// region)` are dropped completely before `forget` receives the weight list so every tensor lease
+/// over ephemeral candidate weight storage is gone before VMM flush and free. Returns whether the
+/// replacement held a dedicated activation region.
+fn release_candidate_replacement<M, R, G>(
+    replacement: Option<CandidateReplacement<M, R, G>>,
+    forget: impl FnOnce(Vec<(weights::WeightKey, bool)>) -> std::result::Result<(), Failure>,
+) -> std::result::Result<bool, Failure> {
+    let Some((model, runner, region, order)) = replacement else {
+        return Ok(false);
+    };
+    let had_region = region.is_some();
+    drop((runner, model, region));
+    forget(order)?;
+    Ok(had_region)
 }
 
 fn weights_beside(
@@ -3712,6 +3876,14 @@ fn compare_rank_offline(
     outcome
 }
 
+/// Maps a 1-based replay slot index in `plan` to its logical row in the full batch.
+fn slot_full_row(plan: &ReplayPlan, slot: i32) -> Option<usize> {
+    usize::try_from(slot)
+        .ok()?
+        .checked_sub(1)
+        .and_then(|idx| plan.slot_to_full_row.get(idx).copied())
+}
+
 /// Projects `full`'s teacher-forcing outputs onto `half_plan`'s steps so `GoldenRef`'s `B/2 + B/2`
 /// self-calibration follows the exact same token prefixes as `full`.
 pub(super) fn project_forced_for_half(
@@ -3738,9 +3910,7 @@ pub(super) fn project_forced_for_half(
                 }
             }
             for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
-                if let Some(&full_row) = full_plan
-                    .slot_to_full_row
-                    .get((slot as usize).saturating_sub(1))
+                if let Some(full_row) = slot_full_row(full_plan, slot)
                     && let Some(fut) = out.futures.get(slot_pos)
                 {
                     per_row.entry(full_row).or_default().1 = fut.clone();
@@ -3754,9 +3924,7 @@ pub(super) fn project_forced_for_half(
                 }
             }
             for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
-                if let Some(&full_row) = full_plan
-                    .slot_to_full_row
-                    .get((slot as usize).saturating_sub(1))
+                if let Some(full_row) = slot_full_row(full_plan, slot)
                     && let Some(fut) = out.futures.get(slot_pos)
                 {
                     prefill_futures.insert(full_row, fut.clone());
@@ -3788,11 +3956,7 @@ pub(super) fn project_forced_for_half(
                     chosen.push(tok);
                 }
                 for &slot in &step.columns.slots {
-                    let full_row = half_plan
-                        .slot_to_full_row
-                        .get((slot as usize).saturating_sub(1))
-                        .copied()
-                        .unwrap_or(0);
+                    let full_row = slot_full_row(half_plan, slot).unwrap_or(0);
                     let fut = map
                         .get(&full_row)
                         .map(|(_, f)| f.clone())
@@ -3820,11 +3984,7 @@ pub(super) fn project_forced_for_half(
                 .slots
                 .iter()
                 .map(|&slot| {
-                    let full_row = half_plan
-                        .slot_to_full_row
-                        .get((slot as usize).saturating_sub(1))
-                        .copied()
-                        .unwrap_or(0);
+                    let full_row = slot_full_row(half_plan, slot).unwrap_or(0);
                     prefill_futures.get(&full_row).cloned().unwrap_or_default()
                 })
                 .collect();
@@ -3901,9 +4061,7 @@ pub(super) fn project_published_row_prefix(
             per_row.entry(full_row).or_default().0.push((tok, slice));
         }
         for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
-            let full_row = *pred_plan
-                .slot_to_full_row
-                .get((slot as usize).checked_sub(1)?)?;
+            let full_row = slot_full_row(&pred_plan, slot)?;
             let entry = per_row.entry(full_row).or_default();
             if let Some(fut) = out.futures.get(slot_pos) {
                 entry.1 = fut.clone();
@@ -3959,9 +4117,7 @@ pub(super) fn project_published_row_prefix(
         let mut any_futures = false;
         let mut any_lengths = false;
         for &slot in &step.columns.slots {
-            let full_row = *target_plan
-                .slot_to_full_row
-                .get((slot as usize).checked_sub(1)?)?;
+            let full_row = slot_full_row(target_plan, slot)?;
             let (_, fut, len) = source.get(&full_row)?;
             if !fut.is_empty() {
                 any_futures = true;
@@ -4153,7 +4309,10 @@ fn run_replay_suites_with_forced(
         };
         handles
             .into_iter()
-            .map(|handle| {
+            .enumerate()
+            .map(|(index, spawned)| {
+                let handle = spawned
+                    .with_context(|| format!("starting sanitizer rank {index}'s replay thread"))?;
                 handle
                     .join()
                     .map_err(|_| anyhow!("a sanitizer rank's replay panicked"))?
@@ -4776,13 +4935,8 @@ fn decode_probe_readback(
                 DType::F32 => {
                     let count = logits_bytes.len() / 4;
                     let mut out = vec![0.0_f32; count];
-                    #[cfg(target_endian = "little")]
                     bytemuck::cast_slice_mut::<f32, u8>(&mut out)
                         .copy_from_slice(&logits_bytes[..count * 4]);
-                    #[cfg(not(target_endian = "little"))]
-                    for (dst, word) in out.iter_mut().zip(logits_bytes.as_chunks::<4>().0) {
-                        *dst = f32::from_ne_bytes(*word);
-                    }
                     out
                 }
                 DType::BF16 => {
@@ -4856,14 +5010,34 @@ fn decode_half_logits(bytes: &[u8], convert: impl Fn(u16) -> f32 + Sync) -> Vec<
         .map_or(1, std::num::NonZeroUsize::get)
         .clamp(1, 8);
     let chunk = count.div_ceil(threads);
+    let work = std::sync::Mutex::new(out.chunks_mut(chunk).zip(pairs.chunks(chunk)));
     std::thread::scope(|scope| {
-        for (dst_chunk, src_chunk) in out.chunks_mut(chunk).zip(pairs.chunks(chunk)) {
+        let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+        for _ in 1..threads {
+            let work = &work;
             let convert = &convert;
-            scope.spawn(move || {
-                for (dst, half) in dst_chunk.iter_mut().zip(src_chunk) {
-                    *dst = convert(u16::from_ne_bytes(*half));
-                }
-            });
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("sanitizer-logits".to_owned())
+                .spawn_scoped(scope, move || {
+                    while let Some((dst_chunk, src_chunk)) = service::lock(work).next() {
+                        for (dst, half) in dst_chunk.iter_mut().zip(src_chunk) {
+                            *dst = convert(u16::from_ne_bytes(*half));
+                        }
+                    }
+                })
+            {
+                handles.push(handle);
+            }
+        }
+        // The calling thread also participates so even if all helper spawns fail under tight OS
+        // thread limits every chunk still decodes cleanly without panicking.
+        while let Some((dst_chunk, src_chunk)) = service::lock(&work).next() {
+            for (dst, half) in dst_chunk.iter_mut().zip(src_chunk) {
+                *dst = convert(u16::from_ne_bytes(*half));
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
         }
     });
     out
@@ -4927,7 +5101,7 @@ fn target(model_runner: &ModelRunner, options: &GraphOptions) -> Target {
 
 #[cfg(test)]
 mod staggered_load_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -5060,6 +5234,75 @@ mod staggered_load_tests {
         assert_eq!(
             escalated.yield_for(Duration::from_millis(180)),
             Duration::from_millis(16)
+        );
+    }
+
+    /// Candidate `(runner, model, region)` must be dropped
+    /// strictly before `forget` executes so tensor leases are gone before VMM flush/free.
+    #[test]
+    fn release_candidate_replacement_drops_before_forget() {
+        use std::sync::Mutex as StdMutex;
+
+        struct DropTag {
+            name: &'static str,
+            events: Arc<StdMutex<Vec<&'static str>>>,
+        }
+        impl Drop for DropTag {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push(self.name);
+            }
+        }
+
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let model = DropTag {
+            name: "model",
+            events: Arc::clone(&events),
+        };
+        let runner = DropTag {
+            name: "runner",
+            events: Arc::clone(&events),
+        };
+        let region = DropTag {
+            name: "region",
+            events: Arc::clone(&events),
+        };
+        let had_region =
+            release_candidate_replacement(Some((model, runner, Some(region), Vec::new())), |_| {
+                events.lock().unwrap().push("forget");
+                Ok(())
+            })
+            .unwrap();
+        assert!(had_region);
+        let log = events.lock().unwrap().clone();
+        assert_eq!(log, vec!["runner", "model", "region", "forget"]);
+    }
+
+    /// Dropping `CublasLtWarmupGuard` on an early error return
+    /// joins its background thread instead of detaching an orphan warmup thread.
+    #[test]
+    fn cublaslt_warmup_guard_joins_background_thread_on_early_drop() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let handle = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+            flag.store(true, Ordering::SeqCst);
+            None
+        });
+        let releaser = std::thread::spawn(move || {
+            // Yield briefly so the main thread enters `CublasLtWarmupGuard::drop` -> `join()`.
+            for _ in 0..32 {
+                std::thread::yield_now();
+            }
+            let _ = release_tx.send(());
+        });
+        {
+            let _guard = CublasLtWarmupGuard(Some(handle));
+        }
+        releaser.join().unwrap();
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "CublasLtWarmupGuard::drop must join its background thread before returning"
         );
     }
 }

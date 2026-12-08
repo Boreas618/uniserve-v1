@@ -83,33 +83,37 @@
 //! replacement; its commit acts on every rank.
 
 mod experts;
+mod ledger;
+mod mesh;
 mod models;
 mod segments;
 
 pub(crate) use self::experts::WeightsUpdated;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
+use self::ledger::QuotaLedger;
+#[cfg(test)]
+use self::ledger::ledger_unaccounted_step;
+use self::mesh::{PeerMesh, both, collect_replies, expect_unit, joined_tables};
 use crate::executor::messages::{
     AdapterReport, DataOperation, ExpertAllocation, OperatedReply, RankOperation, RankReports,
 };
 use crate::executor::peers::{PendingResponse, Remote, operated};
-use crate::storage::capacity::CapacityPlanner;
 use crate::storage::client::{ReclaimGpuInfo, StorageClient, quota_limit};
-use crate::storage::graph_pool::{GraphPool, Usage};
+use crate::storage::graph_pool::GraphPool;
 use crate::storage::pool::KvStorage;
-use crate::storage::pool::host_pages::HostParts;
+use crate::storage::pool::host_pages::{HostPart, HostParts};
 use crate::storage::pool::info::CacheTable;
 use crate::storage::reload::{MetaWeights, Reload, paired};
 use crate::storage::weights::WeightStore;
 use crate::worker::completion::Status;
-use platform::{DeviceId, Nvml, Stream};
-use proto::request::wire::{DeviceMemory, PoolMemory, WeightLoad};
+use platform::{DeviceId, Stream};
+use proto::request::wire::{DeviceMemory, WeightLoad};
 use service::lock;
-use storage::StorageTag;
 use storage::runtime::GroupId;
 use weights::WeightKey;
 
@@ -249,8 +253,6 @@ pub(crate) struct Rank {
     /// A stream of the device that only the weight binding's control operations issue on: the
     /// resets of the units of segments created again.
     pub stream: Stream,
-    /// RAII guard keeping this device's private VMM budget callback and exclusive measurement
-    /// window hook registered for the life of the rank.
     /// Keeps this rank's private VMM and measurement-window accounting hook registered until the
     /// rank closes (multiplexed across co-resident `EpochSlot`s on the same GPU).
     pub _private: Option<Arc<crate::storage::client::SlotAccountingGuard>>,
@@ -311,18 +313,102 @@ pub(crate) struct Replacement {
 
 pub(crate) use crate::storage::capacity::Room;
 
-/// What one rank's process holds in its GPU's quota beside its pools, private allocations, and the
-/// Storage Server's storages, as `Item::Process`. The process's first rank on a device holds the
-/// device's figures and its other ranks there none, since NVML states the process whole.
-#[derive(Clone, Copy)]
-struct Reservation {
-    /// The process as measured when the rank started to serve: the budget within which the
-    /// process keeps unreferenced module images for a re-attach
-    /// ([`WeightBinding::exceeding_reservation`]).
-    warm: u64,
-    /// What `Item::Process` reserves for the process now: exact measured bytes with no standing
-    /// reserve.
-    process: u64,
+/// Process-shared temporary switch-time host mappings owned by [`WeightBinding`].
+struct ArenaState {
+    /// Active temporary switch-time host parts attached during reclaim.
+    host_parts: Arc<HostParts>,
+    /// Temporary host parts whose worker-side `detach_host_regions` failed or cancelled: kept
+    /// registered until `WeightBinding` drops after all workers exit so `cuMemHostUnregister`
+    /// never races with in-flight GPU DMA.
+    retained_host_parts: Mutex<Vec<Arc<HostPart>>>,
+}
+
+impl ArenaState {
+    fn new() -> Self {
+        Self {
+            host_parts: Arc::new(HostParts::default()),
+            retained_host_parts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn retain_on_failed_detach(&self, parts: Vec<Arc<HostPart>>) {
+        if !parts.is_empty() {
+            lock(&self.retained_host_parts).extend(parts);
+        }
+    }
+}
+
+/// Model target, candidate draft loads, expert redistribution, LoRA adapters, and poisoning
+/// state owned by [`WeightBinding`].
+struct ModelStore {
+    /// What the ranks serve now.
+    target: Mutex<Target>,
+    /// The models a kernel generation of other drafts loaded on the ranks, until its commit or
+    /// its release ([`models`]).
+    drafting: Mutex<Option<models::Drafting>>,
+    experts: Mutex<Option<Experts>>,
+    /// Signalled when copies that ran leave [`Experts::Copying`], which an abort waits on: the
+    /// copies own their storage until they end.
+    experts_copied: Condvar,
+    /// Each rank's adapters, by the slot the daemon assigned.
+    adapters: Mutex<BTreeMap<u32, Vec<Adapter>>>,
+    /// A mapping change failed part of the way: the rank's weights are no one checkpoint's, and
+    /// the epoch ends rather than computing with them.
+    poisoned: Mutex<Option<String>>,
+    /// How many times a rank's model was opened for a kernel generation, over meta weights
+    /// ([`WeightBinding::meta_models`]) or on the device ([`WeightBinding::load_models`]).
+    opens: AtomicU64,
+}
+
+impl ModelStore {
+    fn new(target: Target) -> Self {
+        Self {
+            target: Mutex::new(target),
+            drafting: Mutex::new(None),
+            experts: Mutex::new(None),
+            experts_copied: Condvar::new(),
+            adapters: Mutex::new(BTreeMap::new()),
+            poisoned: Mutex::new(None),
+            opens: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Graph pool suspend/restore and deferred cold warm-up lifecycle state owned by [`WeightBinding`].
+struct GraphLifecycle {
+    /// Whether the graph pools are suspended, which only a restore reverses.
+    suspended: AtomicBool,
+    /// The weights changed while the graph pools were suspended: what the runners derive from
+    /// them is computed in the pools, so the restore recomputes it.
+    derived_stale: AtomicBool,
+    /// Whether this epoch launched beside a live predecessor: defers background cold bucket
+    /// captures out of `reserve_serving()` until the predecessor's device storage retires.
+    defer_cold: bool,
+    /// Ensures deferred background cold capture is queued at most once per engine lifetime.
+    cold_started: AtomicBool,
+}
+
+impl GraphLifecycle {
+    fn new() -> Self {
+        Self {
+            suspended: AtomicBool::new(false),
+            derived_stale: AtomicBool::new(false),
+            defer_cold: false,
+            cold_started: AtomicBool::new(false),
+        }
+    }
+}
+
+/// The weight binding of one process: composes per-rank state with orthogonal sub-domains
+/// (`PeerMesh`, `ArenaState`, `ModelStore`, `GraphLifecycle`, `QuotaLedger`) so each lock domain
+/// stays isolated.
+pub(crate) struct WeightBinding {
+    ranks: Vec<Mutex<Rank>>,
+    mesh: PeerMesh,
+    arenas: ArenaState,
+    models: ModelStore,
+    graphs: GraphLifecycle,
+    ledger: QuotaLedger,
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -350,72 +436,6 @@ struct Adapter {
     /// Each tensor by its name in the adapter's file. Nothing reads them until a kernel package
     /// of the epoch does; a slot's tensors are what such a package is passed.
     tensors: BTreeMap<String, weights::Tensor>,
-}
-
-/// The weight binding of one process: every rank it holds.
-pub(crate) struct WeightBinding {
-    ranks: Vec<Mutex<Rank>>,
-    /// The links to the epoch's other main processes, each with the worker groups it holds ranks
-    /// of, in the order of their first ranks; none on a peer and on an epoch of one process.
-    remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
-    /// Peer GPU UUID -> index in `remotes`, populated from relayed peer reclaim signals and
-    /// `device_rooms` replies so reclaim queries and `Request::Reclaimed` route to the GPU's
-    /// owning host Storage Server.
-    peer_gpus: Mutex<BTreeMap<[u8; 16], usize>>,
-    /// What the ranks serve now.
-    target: Mutex<Target>,
-    /// The models a kernel generation of other drafts loaded on the ranks, until its commit or
-    /// its release ([`models`]).
-    models: Mutex<Option<models::Drafting>>,
-    experts: Mutex<Option<Experts>>,
-    /// Signalled when copies that ran leave [`Experts::Copying`], which an abort waits on: the
-    /// copies own their storage until they end.
-    experts_copied: Condvar,
-    /// Each rank's adapters, by the slot the daemon assigned.
-    adapters: Mutex<BTreeMap<u32, Vec<Adapter>>>,
-    /// Whether the graph pools are suspended, which only a restore reverses.
-    suspended: AtomicBool,
-    /// The weights changed while the graph pools were suspended: what the runners derive from
-    /// them is computed in the pools, so the restore recomputes it.
-    derived_stale: AtomicBool,
-    /// A mapping change failed part of the way: the rank's weights are no one checkpoint's, and
-    /// the epoch ends rather than computing with them.
-    poisoned: Mutex<Option<String>>,
-    /// What each rank's process reserves, in rank order, once the ranks serve.
-    reserved: Mutex<Vec<Reservation>>,
-    /// What each rank's device maps, in rank order, as its owners publish it.
-    gauges: Vec<Gauge>,
-    /// How many times a rank's model was opened for a kernel generation, over meta weights
-    /// ([`Self::meta_models`]) or on the device ([`Self::load_models`]), since the binding was
-    /// made: a generation update reports the opens it took as this count's growth across it.
-    opens: AtomicU64,
-    /// The bytes the driver stated in use on each device beyond what the GPU's ledger counted,
-    /// at the end of the last update ([`Self::state_ledger`]).
-    unaccounted: Mutex<BTreeMap<DeviceId, i64>>,
-    /// Process-shared mappings of temporary switch-time host parts attached during reclaim.
-    host_parts: Arc<HostParts>,
-    /// Whether this epoch launched beside a live predecessor: defers background cold bucket
-    /// captures out of `reserve_serving()` until the predecessor's device storage retires so cold
-    /// capture never contends with co-resident serving, promotion, or drain.
-    defer_cold: bool,
-    /// Ensures deferred background cold capture is queued at most once per engine lifetime.
-    cold_started: AtomicBool,
-}
-
-/// What one rank's device maps, published by the owners of that memory at each change, so the
-/// process's metrics read it without taking the rank ([`WeightBinding::memory`]).
-struct Gauge {
-    /// The device's pools, which their reservation publishes at every reservation.
-    pools: Arc<Usage>,
-    /// The bytes the rank's KV cache maps on the device, on a rank that keeps one: published by
-    /// the binding when it opens over the cache and after every change of the cache's segments,
-    /// which only the binding makes ([`WeightBinding::release_segments`],
-    /// [`WeightBinding::create_segments`] and a sleep).
-    kv: Option<Arc<AtomicU64>>,
-    /// The rank's number and device, and the weights it serves from, whose counters state where
-    /// its loads took their weights from ([`WeightBinding::weights`]).
-    rank: (u32, DeviceId),
-    weights: Arc<WeightStore>,
 }
 
 fn rejected(what: &str, error: impl std::fmt::Display) -> Error {
@@ -486,72 +506,6 @@ fn agreed(tables: &[Option<CacheTable>]) -> Result<()> {
     }
 }
 
-/// Each peer's typed reply of an operation, in the order of `responses`, once every one responded.
-///
-/// # Errors
-///
-/// The first peer's failure, or a reply of an unexpected [`OperatedReply`] variant.
-fn collect_replies<T>(
-    responses: Vec<(u32, PendingResponse)>,
-    extract: impl Fn(OperatedReply) -> std::result::Result<T, OperatedReply>,
-) -> Result<Vec<T>> {
-    let mut values = Vec::with_capacity(responses.len());
-    let mut failure = None;
-    for (rank, response) in responses {
-        let value = operated(rank, &response).and_then(|reply| {
-            extract(reply).map_err(|other| {
-                Error::Invalid(format!(
-                    "rank {rank}'s engine process responded to an operation with unexpected reply \
-                     kind `{}`",
-                    other.kind_name()
-                ))
-            })
-        });
-        match value {
-            Ok(value) => values.push(value),
-            Err(error) => {
-                failure.get_or_insert(error);
-            }
-        }
-    }
-
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(values),
-    }
-}
-
-/// Expects every peer in `responses` to acknowledge an operation with [`OperatedReply::Unit`].
-fn expect_unit(responses: Vec<(u32, PendingResponse)>) -> Result<()> {
-    collect_replies(responses, |reply| match reply {
-        OperatedReply::Unit => Ok(()),
-        other => Err(other),
-    })
-    .map(drop)
-}
-
-/// `here`, this process's part of an operation, and `there`, the peers', once both ended: the
-/// first failure, or both values.
-fn both<T, U>(here: Result<T>, there: Result<U>) -> Result<(T, U)> {
-    Ok((here?, there?))
-}
-
-/// Every rank's segment table, this process's (`here`) then each peer's (`responses`), in rank
-/// order.
-fn joined_tables(
-    here: Result<Vec<Option<CacheTable>>>,
-    responses: Vec<(u32, PendingResponse)>,
-) -> Result<Vec<Option<CacheTable>>> {
-    let peers = collect_replies(responses, |reply| match reply {
-        OperatedReply::Tables(tables) => Ok(tables),
-        other => Err(other),
-    });
-    let (mut tables, peers) = both(here, peers)?;
-    tables.extend(peers.into_iter().flatten());
-    Ok(tables)
-}
-
-/// The room `rank`'s device has ([`Room::of`]).
 /// The share `fractions` states for rank `rank`.
 fn share(fractions: &BTreeMap<u32, f64>, rank: u32) -> Result<f64> {
     fractions
@@ -560,6 +514,7 @@ fn share(fractions: &BTreeMap<u32, f64>, rank: u32) -> Result<f64> {
         .ok_or_else(|| Error::Invalid(format!("the shares of the GPUs name no rank {rank}")))
 }
 
+/// The room `rank`'s device has ([`Room::of`]).
 fn room_of(rank: &Rank) -> Result<Room> {
     let (quota, _) = rank.client.usage(rank.device)?;
     let slab_free = crate::process::control::host::current_runtime().map_or(0, |runtime| {
@@ -573,21 +528,6 @@ fn room_of(rank: &Rank) -> Result<Room> {
 /// The room `rank`'s KV cache may take on its device ([`room_of`]).
 fn cache_room(rank: &Rank) -> Result<Room> {
     room_of(rank)
-}
-
-/// The graph pools of a process's ranks on one device.
-type DevicePools = Vec<Arc<Mutex<GraphPool>>>;
-
-/// The bytes this process holds on `device` beside `pools`, its private VMM allocations, and the
-/// Storage Server's storages ([`process_bytes`]). Each pool is locked only while its mapped bytes
-/// are read.
-pub(crate) fn measure(
-    nvml: &Nvml,
-    device: DeviceId,
-    pools: &[Arc<Mutex<GraphPool>>],
-) -> Result<u64> {
-    let mapped = pools.iter().map(|pool| lock(pool).mapped()).sum();
-    CapacityPlanner::process_bytes(nvml, device, mapped)
 }
 
 /// What `cache`'s memory of the device region `region` is made of and how many of its segments
@@ -654,62 +594,38 @@ impl WeightBinding {
         target: Target,
         remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
     ) -> Self {
-        let gauges = ranks
-            .iter()
-            .map(|rank| Gauge {
-                pools: lock(&rank.graphs).gauge(),
-                kv: rank
-                    .cache
-                    .as_ref()
-                    .map(|cache| Arc::new(AtomicU64::new(lock(cache).mapped_bytes()))),
-                rank: (rank.rank, rank.device),
-                weights: Arc::clone(&rank.weights),
-            })
-            .collect();
-
+        let ledger = QuotaLedger::new(&ranks);
         Self {
-            gauges,
             ranks: ranks.into_iter().map(Mutex::new).collect(),
-            remotes,
-            peer_gpus: Mutex::new(BTreeMap::new()),
-            target: Mutex::new(target),
-            models: Mutex::new(None),
-            experts: Mutex::new(None),
-            experts_copied: Condvar::new(),
-            adapters: Mutex::new(BTreeMap::new()),
-            suspended: AtomicBool::new(false),
-            derived_stale: AtomicBool::new(false),
-            poisoned: Mutex::new(None),
-            reserved: Mutex::new(Vec::new()),
-            opens: AtomicU64::new(0),
-            unaccounted: Mutex::new(BTreeMap::new()),
-            host_parts: Arc::new(HostParts::default()),
-            defer_cold: false,
-            cold_started: AtomicBool::new(false),
+            mesh: PeerMesh::new(remotes),
+            arenas: ArenaState::new(),
+            models: ModelStore::new(target),
+            graphs: GraphLifecycle::new(),
+            ledger,
         }
     }
 
     /// Defers background cold bucket capture out of [`Self::reserve_serving`] until
     /// [`Self::warm_up_cold`] is triggered after the predecessor's device storage retires.
     pub(crate) fn defer_cold_warmup(mut self, defer: bool) -> Self {
-        self.defer_cold = defer;
+        self.graphs.defer_cold = defer;
         self
     }
 
     /// How many times a rank's model was opened for a kernel generation since the binding was
     /// made: what a generation update counts its opens by.
     pub(crate) fn opens(&self) -> u64 {
-        self.opens.load(Ordering::Relaxed)
+        self.models.opens.load(Ordering::Relaxed)
     }
 
     /// Counts one open of a rank's model for a kernel generation ([`Self::opens`]).
     fn count_open(&self) {
-        self.opens.fetch_add(1, Ordering::Relaxed);
+        self.models.opens.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The KV gauge of rank `index`, on a rank that keeps a cache ([`Gauge::kv`]).
+    /// The KV gauge of rank `index`, on a rank that keeps a cache.
     fn kv_gauge(&self, index: usize) -> Option<Arc<AtomicU64>> {
-        self.gauges.get(index).and_then(|gauge| gauge.kv.clone())
+        self.ledger.kv_gauge(index)
     }
 
     /// Runs the operation `work` makes for each rank, given its index, as a control operation
@@ -806,13 +722,7 @@ impl WeightBinding {
         groups: Option<&[GroupId]>,
         operation: impl Fn() -> DataOperation,
     ) -> Result<Vec<(u32, PendingResponse)>> {
-        self.remotes
-            .iter()
-            .filter(|(held, _)| {
-                groups.is_none_or(|groups| held.iter().any(|group| groups.contains(group)))
-            })
-            .map(|(_, remote)| Ok((remote.rank(), remote.operate(operation())?)))
-            .collect()
+        self.mesh.ask_peers(groups, operation)
     }
 
     /// The bytes each GPU's quota limit falls by when every rank's share of its GPU becomes
@@ -934,97 +844,23 @@ impl WeightBinding {
         both(here, expect_unit(responses)).map(drop)
     }
 
-    /// The graph pools of this process's ranks on each of their devices: what every measurement of
-    /// the process on the device subtracts alongside `created_bytes` and `private::nvml_counted_bytes`
-    /// ([`measure`]).
-    fn device_pools(&self) -> BTreeMap<DeviceId, DevicePools> {
-        let mut devices: BTreeMap<DeviceId, DevicePools> = BTreeMap::new();
-        for rank in &self.ranks {
-            let rank = lock(rank);
-            devices
-                .entry(rank.device)
-                .or_default()
-                .push(Arc::clone(&rank.graphs));
-        }
-        devices
-    }
-
     /// Reserves what the process holds on each of its ranks' devices beside their pools, private
     /// allocations, and the Storage Server's storages in the device's quota, as the ranks start
-    /// to serve: its CUDA context, loaded modules, instantiated graphs, and communicators,
-    /// measured once the worker has passed every job before it. The process's first rank on a
-    /// device settles the exact measured figure via its exclusive measurement window and its other
-    /// ranks there none, since NVML states the process whole.
+    /// to serve.
     fn reserve_here(&self) -> Result<()> {
-        let mut reserved = lock(&self.reserved);
-        // A weight binding of no rank has no process storage to measure.
-        if !reserved.is_empty() || self.ranks.is_empty() {
-            return Ok(());
-        }
-
-        let nvml = Arc::new(Nvml::init()?);
-        let devices = self.device_pools();
-        let measured = self.each("measuring the process's device storage", |_, rank| {
-            let nvml = Arc::clone(&nvml);
-            let device = rank.device;
-            let pools = devices.get(&device).cloned().unwrap_or_default();
-
-            Box::new(move |_: &mut [Box<dyn Runner>]| {
-                let _ = platform::reclaim::flush();
-                measure(&nvml, device, &pools)
-            })
-        })?;
-
-        // The figure is the process's whole on the device: the first of its ranks there reserves
-        // it, and the others none.
-        let mut counted = BTreeSet::new();
-        let reservations: Vec<Reservation> = self
-            .ranks
-            .iter()
-            .zip(measured)
-            .map(|(rank, process)| {
-                let device = lock(rank).device;
-                if !counted.insert(device) {
-                    return Reservation {
-                        warm: 0,
-                        process: 0,
-                    };
-                }
-                Reservation {
-                    warm: process,
-                    process,
-                }
-            })
-            .collect();
-        for (rank, reservation) in self.ranks.iter().zip(&reservations) {
-            let rank = lock(rank);
-            tracing::info!(
-                device = rank.device.0,
-                process = reservation.process,
-                private = platform::private::reserved_bytes(rank.device),
-                "the serving rank settles its process's exact device storage"
-            );
-            if reservation.process > 0 || !platform::private::has_accounting(rank.device) {
-                self.reserve(&rank, reservation.process)?;
-            }
-        }
-
-        *reserved = reservations;
-        drop(reserved);
-
-        // Cold starts with exclusive GPU ownership queue remaining cold startup buckets now that
-        // hot graphs are instantiated and warm storage is settled. Co-resident replacements defer
-        // cold capture until the predecessor's device storage retires (`Self::warm_up_cold`).
-        if !self.defer_cold {
+        let newly_reserved = self
+            .ledger
+            .reserve_here(&self.ranks, |label, work| self.each(label, work))?;
+        if newly_reserved && !self.graphs.defer_cold {
             self.start_local_warm_up_cold();
         }
         Ok(())
     }
 
     /// Queues background cold bucket captures on this process's local workers at most once.
-    fn start_local_warm_up_cold(&self) {
-        if self.cold_started.swap(true, Ordering::AcqRel) {
-            return;
+    fn start_local_warm_up_cold(&self) -> bool {
+        if self.graphs.cold_started.swap(true, Ordering::AcqRel) {
+            return false;
         }
         let workers: Vec<Arc<Worker>> = self
             .ranks
@@ -1036,25 +872,16 @@ impl WeightBinding {
                 tracing::warn!(%error, "could not queue background cold warm-up captures");
             }
         }
+        true
     }
 
     /// Queues deferred background cold bucket captures across this process and every peer once the
     /// predecessor's device storage has retired. Idempotent across repeated calls.
     pub(crate) fn warm_up_cold(&self) {
-        if self.cold_started.swap(true, Ordering::AcqRel) {
+        if !self.start_local_warm_up_cold() {
             return;
         }
-        let workers: Vec<Arc<Worker>> = self
-            .ranks
-            .iter()
-            .filter_map(|rank| lock(rank).worker.upgrade())
-            .collect();
-        for worker in workers {
-            if let Err(error) = worker.warm_up_cold() {
-                tracing::warn!(%error, "could not queue background cold warm-up captures");
-            }
-        }
-        if !self.remotes.is_empty()
+        if self.mesh.has_peers()
             && let Err(error) = self
                 .ask_peers(None, || DataOperation::WarmUpCold)
                 .and_then(expect_unit)
@@ -1074,7 +901,7 @@ impl WeightBinding {
 
     /// Relays the head's serving-idle transition to every peer's workers.
     pub(crate) fn set_serving_idle_peers(&self, idle: bool) {
-        if self.remotes.is_empty() {
+        if self.mesh.is_empty() {
             return;
         }
         if let Err(error) = self
@@ -1092,129 +919,27 @@ impl WeightBinding {
     /// What each of this process's ranks reserved as its warm process in its GPU's quota
     /// ([`Self::reserve_serving`]), with the rank's device; none before the ranks reserved.
     pub(crate) fn warm_processes(&self) -> Vec<(DeviceId, u64)> {
-        let reserved = lock(&self.reserved);
-        self.ranks
-            .iter()
-            .zip(reserved.iter())
-            .map(|(rank, reservation)| (lock(rank).device, reservation.warm))
-            .collect()
-    }
-
-    /// The index of the first of this process's ranks on each of their devices: the rank whose
-    /// reservation holds the process's figures there ([`Reservation`]).
-    fn first_ranks(&self) -> BTreeMap<DeviceId, usize> {
-        let mut first = BTreeMap::new();
-        for (index, rank) in self.ranks.iter().enumerate() {
-            first.entry(lock(rank).device).or_insert(index);
-        }
-        first
-    }
-
-    /// The process measured on each device of its ranks ([`measure`]), with the device's
-    /// reservation; none before the ranks reserved. Measured on the calling thread, so the
-    /// caller measures once the storages it accounts for are allocated or released.
-    ///
-    /// # Errors
-    ///
-    /// When NVML cannot state the process's storage on a device.
-    fn measure_reserved(&self) -> Result<Vec<(DeviceId, Reservation, u64)>> {
-        let reserved: Vec<(DeviceId, Reservation)> = {
-            let reservations = lock(&self.reserved);
-            self.first_ranks()
-                .into_iter()
-                .filter_map(|(device, index)| Some((device, *reservations.get(index)?)))
-                .collect()
-        };
-        if reserved.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let nvml = Nvml::init()?;
-        let devices = self.device_pools();
-        reserved
-            .into_iter()
-            .map(|(device, reservation)| {
-                let pools = devices.get(&device).cloned().unwrap_or_default();
-                let process = measure(&nvml, device, &pools)?;
-                Ok((device, reservation, process))
-            })
-            .collect()
+        self.ledger.warm_processes(&self.ranks)
     }
 
     /// Each device on which this process now holds more beside its pools and the Storage
     /// Server's storages than its ranks reserved there as their warm process
-    /// ([`Self::reserve_serving`]), with the bytes it holds and the warm figure. The warm figure
-    /// is the budget for unreferenced module images a generation left: the process keeps them
-    /// for a re-attach only within it, and their bytes are charged in the GPU's quota with the
-    /// rest of the process ([`Self::settle_process`]). Measured as the reservation was
-    /// ([`measure`]), so the caller measures at a quiescent batch boundary once deferred releases
-    /// are flushed. None before the ranks reserved, when no reservation states a budget.
-    ///
-    /// # Errors
-    ///
-    /// When NVML cannot state the process's storage on a device.
+    /// ([`Self::reserve_serving`]), with the bytes it holds and the warm figure.
     pub(crate) fn exceeding_reservation(&self) -> Result<Vec<(DeviceId, u64, u64)>> {
-        Ok(self
-            .measure_reserved()?
-            .into_iter()
-            .filter(|(_, reservation, process)| *process > reservation.warm)
-            .map(|(device, reservation, process)| (device, process, reservation.warm))
-            .collect())
+        self.ledger.exceeding_reservation(&self.ranks)
     }
 
     /// Settles this process's `Item::Process` on each device of its ranks to its exact measured
-    /// NVML usage (entering each device's exclusive measurement window, flushing deferred
-    /// releases, and settling via `WindowEnd`) after a generation boundary released superseded
-    /// graphs and trimmed CUDA graph memory or after a co-resident same-PID predecessor retired.
+    /// NVML usage.
     pub(crate) fn settle_process(&self) -> Result<()> {
-        let mut reserved = lock(&self.reserved);
-        if reserved.is_empty() {
-            return Ok(());
-        }
-        let _ = platform::reclaim::flush();
-        let nvml = Nvml::init()?;
-        let devices = self.device_pools();
-        for (device, index) in self.first_ranks() {
-            let Some(reservation) = reserved.get_mut(index) else {
-                continue;
-            };
-            let pools = devices.get(&device).cloned().unwrap_or_default();
-            if platform::private::has_accounting(device) {
-                let prior = platform::private::process_bytes(device);
-                let window = platform::private::MeasuredWindow::enter(
-                    device,
-                    platform::private::StorageTag::Process,
-                    prior,
-                )?;
-                let measured = measure(&nvml, device, &pools)?;
-                window.settle_total(measured)?;
-                if measured != reservation.process {
-                    tracing::info!(
-                        device = device.0,
-                        before = reservation.process,
-                        after = measured,
-                        "settled exact process device storage"
-                    );
-                }
-                reservation.process = measured;
-                reservation.warm = reservation.warm.min(measured);
-            } else {
-                let measured = measure(&nvml, device, &pools)?;
-                if measured < reservation.process {
-                    self.reserve(&lock(&self.ranks[index]), measured)?;
-                    reservation.process = measured;
-                    reservation.warm = reservation.warm.min(measured);
-                }
-            }
-        }
-        Ok(())
+        self.ledger.settle_process(&self.ranks)
     }
 
     /// Re-settles exact `Item::Process` bytes on both local ranks and any remote peers after a
     /// co-resident predecessor epoch retires.
     pub(crate) fn settle_process_all(&self) -> Result<()> {
         self.settle_process()?;
-        if !self.remotes.is_empty() {
+        if self.mesh.has_peers() {
             let responses = self.ask_peers(None, || DataOperation::SettleProcess)?;
             expect_unit(responses)?;
         }
@@ -1222,119 +947,25 @@ impl WeightBinding {
     }
 
     /// States, at the end of an update (`ended`, which names it), the GPU's ledger beside the
-    /// driver on each device of the ranks: the bytes every quota of the GPU counts
-    /// ([`StorageClient::gpu_ledger`]), the bytes the driver states in use (`cuMemGetInfo`), and
-    /// the bytes in use the ledger does not count. Every device allocation of every process on
-    /// the GPU is to be charged to its ledger, so the difference is a fixed cost of the device
-    /// (the driver's own), and an update after which unaccounted memory (`max(0, used - ledger)`)
-    /// grew left device memory no one accounts for: that update is named with a warning.
-    ///
-    /// Negative differences (`ledger > used`, for example while two same-PID epochs briefly
-    /// overlap) mean zero unaccounted device memory; shrinking a negative over-count toward zero
-    /// is never reported as unaccounted growth.
-    ///
-    /// The two figures are read one after the other while the device serves, so an allocation
-    /// charged between them shows as a passing difference that the next update's line
-    /// corrects; a leak stays.
+    /// driver on each device of the ranks.
     pub(crate) fn state_ledger(&self, ended: &str) {
-        self.record_ledger(ended, true);
+        self.ledger.record_ledger(&self.ranks, ended, true);
     }
 
     /// Refreshes the per-device unaccounted-memory baseline after post-retirement process
     /// settlement (`ended`) without warning on the co-resident to solo baseline transition.
     pub(crate) fn refresh_ledger_baseline(&self, ended: &str) {
-        self.record_ledger(ended, false);
-    }
-
-    fn record_ledger(&self, ended: &str, warn_on_growth: bool) {
-        let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
-        for rank in &self.ranks {
-            let rank = lock(rank);
-            devices
-                .entry(rank.device)
-                .or_insert_with(|| Arc::clone(&rank.client));
-        }
-
-        let mut unaccounted = lock(&self.unaccounted);
-        for (device, client) in devices {
-            let measured = client.gpu_ledger(device).and_then(|ledger| {
-                let info = device.memory_info()?;
-                Ok((ledger, info.total.saturating_sub(info.free)))
-            });
-            let (ledger, used) = match measured {
-                Ok(measured) => measured,
-                Err(error) => {
-                    tracing::warn!(
-                        device = device.0,
-                        ended,
-                        %error,
-                        "the GPU's ledger and the driver's use were not read at an update's end"
-                    );
-                    continue;
-                }
-            };
-            let previous = unaccounted.get(&device).copied();
-            let (difference, unaccounted_now, grown) =
-                ledger_unaccounted_step(used, ledger, previous);
-            unaccounted.insert(device, unaccounted_now);
-            tracing::info!(
-                device = device.0,
-                ended,
-                ledger,
-                used,
-                difference,
-                unaccounted = unaccounted_now,
-                grown,
-                "the GPU's ledger beside the driver's use at an update's end"
-            );
-            if warn_on_growth && let Some(grown) = grown.filter(|grown| *grown > 0) {
-                tracing::warn!(
-                    device = device.0,
-                    ended,
-                    grown,
-                    difference,
-                    unaccounted = unaccounted_now,
-                    "the device memory the GPU's ledger does not count grew over this update"
-                );
-            }
-        }
-    }
-
-    /// States `process` bytes as `rank`'s process (`Item::Process`) in its GPU's quota.
-    ///
-    /// Routes through `device`'s registered exclusive measurement window (`WindowEnd`) whenever
-    /// available so `Item::Process` is owned solely by the dedicated window connection and never
-    /// leaves a stale peak on the main rank connection.
-    fn reserve(&self, rank: &Rank, process: u64) -> Result<()> {
-        if platform::private::has_accounting(rank.device) {
-            let prior = platform::private::process_bytes(rank.device);
-            let window = platform::private::MeasuredWindow::enter(
-                rank.device,
-                platform::private::StorageTag::Process,
-                prior,
-            )?;
-            window.settle_total(process)?;
-            return Ok(());
-        }
-
-        let total = rank.device.memory_info()?.total;
-        rank.client.reserve(
-            rank.device,
-            total,
-            quota_limit(total, rank.fraction),
-            vec![(StorageTag::Process, process)],
-        )?;
-        Ok(())
+        self.ledger.record_ledger(&self.ranks, ended, false);
     }
 
     /// Why this epoch must end, once a change of its mappings failed part of the way.
     pub(crate) fn poisoned(&self) -> Option<String> {
-        lock(&self.poisoned).clone()
+        lock(&self.models.poisoned).clone()
     }
 
     /// The target the ranks serve now.
     pub(super) fn target(&self) -> Target {
-        lock(&self.target).clone()
+        lock(&self.models.target).clone()
     }
 
     /// What every peer's rank serves, in rank order; none on an epoch of one process.
@@ -1356,14 +987,14 @@ impl WeightBinding {
 
     /// Whether this epoch spans peer processes on other hosts.
     pub(crate) fn has_peers(&self) -> bool {
-        !self.remotes.is_empty()
+        self.mesh.has_peers()
     }
 
     /// Waits for every peer to finish compiling and reading generation `generation`'s modules from
     /// disk off-boundary, returning whether any peer needs a CUDA driver load inside the scheduler
     /// node's batch boundary.
     pub(crate) fn await_peer_modules(&self, generation: u64) -> Result<bool> {
-        if self.remotes.is_empty() {
+        if self.mesh.is_empty() {
             return Ok(false);
         }
         let responses = self.ask_peers(None, || DataOperation::AwaitModules { generation })?;
@@ -1378,7 +1009,7 @@ impl WeightBinding {
     /// Loads previously staged modules for generation `generation` on every peer while the
     /// scheduler node holds a batch boundary.
     pub(crate) fn load_peer_modules(&self, generation: u64) -> Result<()> {
-        if self.remotes.is_empty() {
+        if self.mesh.is_empty() {
             return Ok(());
         }
         let responses = self.ask_peers(None, || DataOperation::LoadModules { generation })?;
@@ -1388,7 +1019,7 @@ impl WeightBinding {
     /// Reclaims evicted GPU module images and retired page-locked buffers on every peer while the
     /// scheduler node holds a quiescent batch boundary.
     pub(crate) fn reclaim_peers(&self) -> Result<()> {
-        if self.remotes.is_empty() {
+        if self.mesh.is_empty() {
             return Ok(());
         }
         let responses = self.ask_peers(None, || DataOperation::Reclaim)?;
@@ -1407,72 +1038,19 @@ impl WeightBinding {
             .collect()
     }
 
-    /// What the ranks' devices map now, one entry per device in the order of its first rank, as
-    /// the process's metrics report it: the limit of the GPU's quota the mappings are reserved
-    /// against, the bytes each pool of the device's allocators maps (`GraphPool::usage`), and
-    /// the bytes the planes of the ranks' KV regions map, as the pool [`KV_POOL`]. The ranks of
-    /// one device add up.
-    ///
-    /// Every figure is a gauge its owner published at its last change ([`Gauge`]), so the
-    /// control thread that takes the sample once a second takes no rank, pool or cache, which
-    /// their owners hold across long work, and states every rank.
     /// Where each rank's loads took its weights from since the rank started, as the process's
-    /// metrics report it: the bytes read from the checkpoint, the bytes the Storage Server
-    /// derived on the rank's GPU from the host's retained copies, and the weights published from
-    /// reads. Each store's counters take its lock only for the read.
+    /// metrics report it.
     pub(crate) fn weights(&self) -> Vec<WeightLoad> {
-        self.gauges
-            .iter()
-            .map(|gauge| {
-                let (rank, device) = gauge.rank;
-                WeightLoad {
-                    rank,
-                    device: u32::try_from(device.0).unwrap_or(u32::MAX),
-                    checkpoint_bytes: gauge.weights.checkpoint_bytes(),
-                    derived_bytes: gauge.weights.derived_bytes(),
-                    published: gauge.weights.published() as u64,
-                }
-            })
-            .collect()
+        self.ledger.weights()
     }
 
+    /// What the ranks' devices map now, one entry per device in the order of its first rank,
+    /// read from published gauges without locking any rank, pool, or cache.
     pub(crate) fn memory(&self) -> Vec<DeviceMemory> {
-        let mut devices: Vec<DeviceMemory> = Vec::new();
-        for gauge in &self.gauges {
-            let mut stated = gauge.pools.report();
-            if let Some(kv) = &gauge.kv {
-                stated.pools.push(PoolMemory {
-                    pool: KV_POOL.to_owned(),
-                    mapped: kv.load(Ordering::Relaxed),
-                });
-            }
-
-            match devices
-                .iter_mut()
-                .find(|device| device.device == stated.device)
-            {
-                Some(device) => {
-                    for pool in stated.pools {
-                        match device.pools.iter_mut().find(|held| held.pool == pool.pool) {
-                            Some(held) => held.mapped += pool.mapped,
-                            None => device.pools.push(pool),
-                        }
-                    }
-                }
-                None => devices.push(stated),
-            }
-        }
-        devices
+        self.ledger.memory()
     }
 
-    /// Suspends the graph pools of every rank between two of its worker's jobs: what a sleep
-    /// gives back beside the cache, and what a load the free storage does not hold takes. The
-    /// pools' reservation in the quota drops with them. The caller has paused the schedulers,
-    /// since nothing may replay a graph until the restore.
-    ///
-    /// # Errors
-    ///
-    /// When a device refuses; the pools suspended before stay so, and a restore brings them back.
+    /// Suspends the graph pools of every rank between two of its worker's jobs.
     pub(crate) fn suspend_graphs(&self) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::SuspendGraphs)?;
         let here = self.suspend_here();
@@ -1481,7 +1059,7 @@ impl WeightBinding {
 
     /// [`Self::suspend_graphs`] on this process's ranks.
     fn suspend_here(&self) -> Result<()> {
-        if self.suspended.swap(true, Ordering::AcqRel) {
+        if self.graphs.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
 
@@ -1489,9 +1067,6 @@ impl WeightBinding {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |_: &mut [Box<dyn Runner>]| {
                 let mut graphs = lock(&graphs);
-                // The worker runs this between two jobs; the observation states that the device
-                // ran every use the rank gave it, which the region permission map asks of each
-                // block it suspends.
                 let quiet = platform::quiesce(graphs.device())?;
                 graphs.suspend(&quiet)?;
                 crate::profiling::storage_remapped();
@@ -1504,13 +1079,7 @@ impl WeightBinding {
     }
 
     /// Restores what [`Self::suspend_graphs`] gave back, at the addresses the graphs hold, and
-    /// has the runners recompute what they derive from weights that changed meanwhile. Each
-    /// graph's executable is instantiated again before its next replay.
-    ///
-    /// # Errors
-    ///
-    /// When a device or the quota refuses, naming the pool; the restore may be tried again, and
-    /// the schedulers stay paused until it succeeded.
+    /// has the runners recompute what they derive from weights that changed meanwhile.
     pub(crate) fn restore_graphs(&self) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::RestoreGraphs)?;
         let here = self.restore_here();
@@ -1519,18 +1088,16 @@ impl WeightBinding {
 
     /// [`Self::restore_graphs`] on this process's ranks.
     fn restore_here(&self) -> Result<()> {
-        if !self.suspended.load(Ordering::Acquire) {
+        if !self.graphs.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
 
-        let stale = self.derived_stale.load(Ordering::Acquire);
+        let stale = self.graphs.derived_stale.load(Ordering::Acquire);
         self.each("restoring the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
                 {
                     let mut graphs = lock(&graphs);
-                    // Nothing replayed since the suspension; a refused restore suspends the pools
-                    // restored before it again under this observation.
                     let quiet = platform::quiesce(graphs.device())?;
                     graphs.restore(&quiet)?;
                 }
@@ -1545,8 +1112,8 @@ impl WeightBinding {
             })
         })?;
 
-        self.derived_stale.store(false, Ordering::Release);
-        self.suspended.store(false, Ordering::Release);
+        self.graphs.derived_stale.store(false, Ordering::Release);
+        self.graphs.suspended.store(false, Ordering::Release);
         tracing::info!("the graph pools took their storage back at the addresses the graphs hold");
         Ok(())
     }
@@ -1828,22 +1395,6 @@ impl crate::process::sanitizer::MemberHosts for WeightBinding {
             tracing::warn!(instance, %error, "a peer did not end its sanitizer member");
         }
     }
-}
-
-/// Computes the signed `used - ledger` difference, true unaccounted device memory
-/// (`max(0, used - ledger)`), and growth in unaccounted memory since `previous_unaccounted`.
-///
-/// Negative differences (`ledger > used`) mean zero unaccounted device memory, so narrowing a
-/// transient over-count toward zero is never reported as unaccounted growth.
-fn ledger_unaccounted_step(
-    used: u64,
-    ledger: u64,
-    previous_unaccounted: Option<i64>,
-) -> (i64, i64, Option<i64>) {
-    let difference = used as i64 - ledger as i64;
-    let unaccounted = difference.max(0);
-    let grown = previous_unaccounted.map(|before| unaccounted - before);
-    (difference, unaccounted, grown)
 }
 
 #[cfg(test)]
