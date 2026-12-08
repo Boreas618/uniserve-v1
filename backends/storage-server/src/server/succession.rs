@@ -905,6 +905,8 @@ impl Server {
             && self.moves.is_empty()
             && self.derives.is_empty()
             && self.peer_weights == 0
+            && self.local_copies.is_empty()
+            && self.fallback_local_copies.is_empty()
             && self.kv_storage.is_quiescent()
             && self.transfers.quiescent()
             && self.events.is_empty()
@@ -1398,6 +1400,8 @@ impl Server {
             peer_weights: 0,
             events: Vec::new(),
             switching: None,
+            local_copies: BTreeMap::new(),
+            fallback_local_copies: Vec::new(),
             trace: Trace::default(),
             sessions,
             readiness: None,

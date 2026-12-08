@@ -979,7 +979,8 @@ impl TransferServer {
             | Event::Download { .. }
             | Event::PagesMoved { .. }
             | Event::Reclaim { .. }
-            | Event::LiftReclaim { .. } => {}
+            | Event::LiftReclaim { .. }
+            | Event::LocalCopy { .. } => {}
         }
     }
 

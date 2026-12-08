@@ -282,7 +282,12 @@ impl Sessions {
             (&source, &pages),
             (None, calibration),
         )?;
-        Ok(self.prepare_transfer(session, number, tasks))
+        let dst_head = self
+            .running
+            .get(&number)
+            .and_then(|running| self.session_head_client(&session.0, running.task.0.0));
+        let lender_head = self.session_head_client(&session.0, work.lender.session);
+        Ok(self.prepare_transfer_with_heads(session, number, tasks, dst_head.zip(lender_head)))
     }
 
     /// The import from a lender of another host: a helper borrows the lend there

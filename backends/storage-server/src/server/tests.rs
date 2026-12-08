@@ -178,3 +178,88 @@ pub(in crate::server) fn allocate_on(transfer: &mut Client) -> ([u8; 16], u64) {
     assert!(matches!(noted, ::storage::protocol::Response::Noted));
     (gpu, bytes)
 }
+
+#[test]
+fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
+    use ::storage::protocol::{LOCAL_COPY_VERSION, Region, Span};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage.sock"));
+    let mut server = server_on(listener);
+
+    let (s1, _c1) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (s2, _c2) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut head1 = server.admit(s1).unwrap();
+    let mut head2 = server.admit(s2).unwrap();
+    head1.version = LOCAL_COPY_VERSION;
+    head2.version = LOCAL_COPY_VERSION;
+    head1.pid = 4242;
+    head2.pid = 4242;
+    server.clients.insert(1, head1);
+    server.clients.insert(2, head2);
+
+    let gpu_a = Location::Device { gpu: [1u8; 16] };
+    let gpu_b = Location::Device { gpu: [2u8; 16] };
+    let dev_span = Span {
+        source: Region::Tensor {
+            key: Key([0x11; 32]),
+            at: Some(gpu_a),
+        },
+        source_offset: 0,
+        destination: Region::Tensor {
+            key: Key([0x22; 32]),
+            at: Some(gpu_b),
+        },
+        destination_offset: 0,
+        bytes: 4096,
+        rows: 0,
+        source_pitch: 0,
+        destination_pitch: 0,
+    };
+    let host_span = Span {
+        source: Region::Tensor {
+            key: Key([0x11; 32]),
+            at: Some(Location::Host { numa_node: None }),
+        },
+        source_offset: 0,
+        destination: Region::Tensor {
+            key: Key([0x22; 32]),
+            at: Some(gpu_b),
+        },
+        destination_offset: 0,
+        bytes: 4096,
+        rows: 0,
+        source_pitch: 0,
+        destination_pitch: 0,
+    };
+
+    // Same PID + version 57 + device-to-device spans => eligible for in-process delegation.
+    assert!(server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
+    assert!(!server.can_delegate_local_copy(2, 1, &[]));
+    assert!(!server.can_delegate_local_copy(2, 1, &[dev_span.clone(), host_span]));
+
+    // Cross-binary / separate process PID => stays on Transfer Server.
+    server.clients.get_mut(&1).unwrap().pid = 9999;
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
+    server.clients.get_mut(&1).unwrap().pid = 4242;
+
+    // Older protocol client => stays on Transfer Server.
+    server.clients.get_mut(&2).unwrap().version = LOCAL_COPY_VERSION - 1;
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
+    server.clients.get_mut(&2).unwrap().version = LOCAL_COPY_VERSION;
+
+    // Pending local copy completion enforces owning head identity and clears quiescence.
+    server.local_copies.insert(
+        77,
+        super::PendingLocalCopy {
+            head: 2,
+            session: ("model".to_owned(), 2),
+            spans: vec![dev_span],
+        },
+    );
+    assert!(server.local_copy_done(1, 77, true, false).is_err());
+    assert!(server.local_copies.contains_key(&77));
+    assert!(server.local_copy_done(2, 77, true, false).is_ok());
+    assert!(server.local_copies.is_empty());
+    assert!(server.local_copy_done(2, 77, true, false).is_err());
+}

@@ -260,8 +260,16 @@ use crate::runtime::{Open, Opened};
 /// pinned running reach, and unheld cached keys strictly past `bound_bytes` from the buffer pool.
 /// In version 56 a worker may release retention of specific keys directly without resending every
 /// still-retained key over the wire ([`Request::Unretain`]).
+/// In version 57 the server may delegate same-PID device-to-device buffer-pool import spans
+/// directly to the importing engine head ([`Event::LocalCopy`], [`Request::LocalCopyDone`]) so
+/// co-resident epochs inside one `hlse engine` host copy KV blocks in-process via `CopyEngine`
+/// without Transfer Server IPC round-trips.
 /// Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 56);
+pub const VERSIONS: service::Versions = service::Versions::new(39, 57);
+
+/// First storage protocol version supporting same-PID in-engine local copy delegation
+/// ([`Event::LocalCopy`] / [`Request::LocalCopyDone`]).
+pub const LOCAL_COPY_VERSION: u32 = 57;
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -917,6 +925,15 @@ pub enum Request {
     /// authoritative reach, running reach, and unheld cached keys strictly past `bound_bytes` for
     /// device region `region`. Responded with [`Response::Tail`].
     Tail { region: String, bound_bytes: u64 },
+    /// From an engine head (version 57): report completion of a delegated [`Event::LocalCopy`]
+    /// task `number`. When `fallback` is true, the engine host could not resolve all spans in
+    /// process and the server dispatches the same spans through the Transfer Server instead.
+    /// Responded with [`Response::LocalCopyNoted`].
+    LocalCopyDone {
+        number: u64,
+        ok: bool,
+        fallback: bool,
+    },
 }
 
 /// The pages one tier of a node holds, as a node reports them to the cluster directory
@@ -1186,6 +1203,8 @@ pub enum Response {
         running_reach_bytes: u64,
         unheld_keys: Vec<Key>,
     },
+    /// A [`Request::LocalCopyDone`] completion report was recorded (version 57).
+    LocalCopyNoted,
     Error {
         kind: ErrorKind,
         message: String,
@@ -1351,6 +1370,10 @@ pub enum Event {
     /// To an engine head (version 51): no pending demand remains on `gpu`; lift any temporary
     /// allocator bound and detach any temporary switch host region.
     LiftReclaim { gpu: [u8; 16] },
+    /// To an engine head (version 57): execute same-PID device-to-device copy `spans` for
+    /// buffer-pool import task `number` directly through the host's in-process `CopyEngine`
+    /// without Transfer Server IPC round-trips, and reply with [`Request::LocalCopyDone`].
+    LocalCopy { number: u64, spans: Vec<Span> },
 }
 
 /// A message from a client.
