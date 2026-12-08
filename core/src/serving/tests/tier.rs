@@ -239,3 +239,88 @@ fn serving_listed_budgeted_resumes_only_at_completion_and_handles_cancel() {
     let _ = settled(&mut s);
     assert_eq!(s.view(2), None);
 }
+
+#[test]
+fn serving_loaded_budgeted_admits_only_at_completion() {
+    let mut s = serving(2);
+    // Publish two blocks on group 0, store and demote both to the host tier.
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let out = arrive(&mut s, 1, &prompt, 4);
+    let _ = answer_next(&mut s, out, 9);
+    let out = decide(&mut s, &[(1, 9)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("prompt launches");
+    for output in finish(&mut s, launch, &[&[10]]) {
+        if let Output::Publish(publish) = output {
+            assert_eq!(publish.blocks().len(), 2);
+            s.take(publish.learned(vec![201, 202]));
+            let _ = settled(&mut s);
+        }
+    }
+    s.take(Input::Cancelled { request: 1 });
+    let _ = settled(&mut s);
+
+    for b in [201, 202] {
+        s.take(Input::Demote { block: b });
+        for o in settled(&mut s) {
+            if let Output::Store(st) = o {
+                s.take(st.stored());
+                let _ = settled(&mut s);
+            }
+        }
+    }
+    assert_eq!(s.contexts().shared_blocks(0).len(), 0);
+    assert_eq!(s.contexts().tier_blocks().len(), 2);
+
+    // Arrival hits both tier blocks and waits for Load.
+    let out = arrive(&mut s, 2, &prompt, 4);
+    let load = out
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Load(l) => Some(l),
+            _ => None,
+        })
+        .expect("expected Load for two tier blocks");
+    assert_eq!(load.digests().len(), 2);
+    assert_eq!(s.view(2), None);
+
+    // Step Input::Loaded with budget=1: first slice loads one block without admitting request 2.
+    s.take_budgeted(load.loaded(vec![301, 302]), 1);
+    assert!(s.has_pending());
+    assert_eq!(s.contexts().shared_blocks(0).len(), 1);
+    assert_eq!(s.view(2), None);
+    let _ = settled(&mut s);
+
+    // Final slice loads the second block and admits request 2 with prefix 8.
+    assert!(!s.step_pending(1));
+    let out = settled(&mut s);
+    assert_eq!(s.contexts().shared_blocks(0).len(), 2);
+    assert!(contains(&out, |o| matches!(o, Output::Next(_))));
+    assert_eq!(s.view(2).map(|v| v.computed), Some(8));
+}
+
+#[test]
+fn serving_run_or_enqueue_preserves_fifo_when_budget_positive() {
+    let mut s = serving(2);
+    let key = Key([42; 32]);
+    // Queue a Catalogue adding `key` to the host tier with budget=0.
+    s.take_budgeted(
+        Catalogue::learned(0, Vec::new(), vec![(key, 0, KeyForm::Prefix)]),
+        0,
+    );
+    assert!(s.has_pending());
+    assert_eq!(s.contexts().tier_blocks().len(), 0);
+    let _ = settled(&mut s);
+
+    // Enqueue ForgetTier for the same `key` with budget=1: FIFO requires Catalogue to run first
+    // (consuming budget=1), leaving ForgetTier queued behind it rather than overtaking it.
+    s.take_budgeted(Input::ForgetTier { digests: vec![key] }, 1);
+    assert!(s.has_pending());
+    assert_eq!(s.contexts().tier_blocks().len(), 1);
+    let _ = settled(&mut s);
+
+    // Next step runs ForgetTier and removes `key`, proving Catalogue ran before ForgetTier.
+    assert!(!s.step_pending(1));
+    assert_eq!(s.contexts().tier_blocks().len(), 0);
+    let _ = settled(&mut s);
+}

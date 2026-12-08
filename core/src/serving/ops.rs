@@ -11,9 +11,6 @@
 //! request, P/D disaggregation, preemption, the declaration, drain, migration, the step's
 //! decision, the end of a batch, a lost batch and arrival.
 
-// `verus!` expands a destructuring `let` into explicit field patterns.
-#![allow(non_shorthand_field_patterns)]
-
 use core::num::NonZeroU32;
 
 use vstd::prelude::*;
@@ -492,11 +489,7 @@ impl Serving {
             None => {},
         }
     }
-}
 
-
-
-impl Serving {
     /// Sets the copy between hosts the request in `slot` takes part in.
     fn set_handoff(&mut self, slot: usize, handoff: Option<Handoff>)
         requires
@@ -668,7 +661,7 @@ impl Serving {
 
 impl Serving {
     /// Takes `input` with bounded work `budget` for bulk catalogue/tier inputs (`Learned`,
-    /// `Listed`, `Catalogued`, `ForgetTier`).
+    /// `Listed`, `Catalogued`, `ForgetTier`, `Migrated`, `Loaded`).
     ///
     /// At most `budget` context-layer updates run inline (`0` = enqueue without executing); any
     /// remainder is queued internally and advanced via [`Self::step_pending`]. All other inputs
@@ -723,7 +716,7 @@ impl Serving {
             Input::Demote { block } => self.store(block, true),
             Input::Stored(stored) => self.stored(stored),
             Input::Prefetch { group, digests } => self.prefetch(group, digests),
-            Input::Loaded(loaded) => self.loaded(loaded),
+            Input::Loaded(loaded) => self.loaded_budgeted(loaded, budget),
             Input::DeferShortage { request } => self.defer_shortage(request),
             Input::WakeShortage { group } => self.wake_shortage(group),
             Input::ImportSubmitted { request } => self.import_submitted(request),
@@ -752,7 +745,7 @@ impl Machine for Serving {
     /// Every input steps each machine only through its own transitions, so each machine's
     /// invariant holds after it; the agreements hold after it too (`inv`).
     open spec fn spec_step(pre: Self, post: Self, input: Input) -> bool {
-        Serving::spec_composed(pre, post)
+        post.spec_inv() && Serving::spec_composed(pre, post)
     }
 
     fn take(&mut self, input: Input) {
@@ -875,6 +868,9 @@ impl Serving {
 
     /// The requests `Serving` holds, ended or not, with their slots.
     pub fn held(&self) -> Vec<(RequestId, usize)> {
+        if self.ids.is_empty() {
+            return Vec::new();
+        }
         self.entries
             .iter()
             .enumerate()
@@ -885,6 +881,9 @@ impl Serving {
     /// The requests that can be preempted ([`Input::Preempt`]): running, with no step in flight,
     /// no reservation of the pending answer and no row on the device.
     pub fn preemptible(&self) -> Vec<RequestId> {
+        if self.ids.is_empty() {
+            return Vec::new();
+        }
         self.entries
             .iter()
             .enumerate()
@@ -942,6 +941,9 @@ impl Serving {
 
     /// The preempted requests, waiting to be resumed ([`Input::Resume`]).
     pub fn preempted(&self) -> Vec<RequestId> {
+        if self.ids.is_empty() {
+            return Vec::new();
+        }
         self.entries
             .iter()
             .enumerate()
@@ -1054,9 +1056,11 @@ impl Serving {
                         e.id
                     ));
                 }
-                let mut expected = record.prompt.clone();
-                expected.extend_from_slice(&record.generated);
-                if context.rec != expected {
+                let p = record.prompt.len();
+                let matches_rec = context.rec.len() == p + record.generated.len()
+                    && context.rec[..p] == record.prompt[..]
+                    && context.rec[p..] == record.generated[..];
+                if !matches_rec {
                     return Err(format!(
                         "L3: preempted request {}'s context record is not its prompt and generated tokens",
                         e.id
@@ -1113,9 +1117,11 @@ impl Serving {
                     context.n
                 ));
             }
-            let mut expected = record.prompt.clone();
-            expected.extend_from_slice(&record.generated);
-            if context.rec != expected {
+            let p = record.prompt.len();
+            let matches_rec = context.rec.len() == p + record.generated.len()
+                && context.rec[..p] == record.prompt[..]
+                && context.rec[p..] == record.generated[..];
+            if !matches_rec {
                 return Err(format!(
                     "L3: request {}'s context record is not its prompt and generated tokens",
                     e.id
@@ -1140,13 +1146,12 @@ impl Serving {
         let rows = planned
             .iter()
             .chain(self.aside.iter().map(|(_, row, _)| row));
-        let mut seen: Vec<RequestId> = Vec::new();
+        let mut seen: std::collections::HashSet<RequestId> = std::collections::HashSet::new();
         for row in rows {
             let request = row.row.request;
-            if seen.contains(&request) {
+            if !seen.insert(request) {
                 return Err(format!("request {request} has two rows waiting to launch"));
             }
-            seen.push(request);
             let reserved = self
                 .ids
                 .get(&request)

@@ -185,7 +185,9 @@ impl Serving {
             Some(e) => e,
             None => return,
         };
-        let Entry { id, group, deferred, .. } = e;
+        let id = e.id;
+        let group = e.group;
+        let deferred = e.deferred;
         if deferred.len() > 0 {
             self.emit(Output::Release(Release { request: id, slot, group, cells: deferred }));
         }

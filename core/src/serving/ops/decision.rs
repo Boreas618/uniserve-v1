@@ -698,7 +698,10 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Grown { request, slot, through, placed } = grown;
+        let request = grown.request;
+        let slot = grown.slot;
+        let through = grown.through;
+        let placed = grown.placed;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             self.refuse();
             proof {

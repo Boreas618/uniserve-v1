@@ -282,7 +282,6 @@ impl Serving {
                     }
                 };
             }
-            let ghost before = *self;
             self.put_entry(slot, Some(e));
             self.refuse();
             proof {

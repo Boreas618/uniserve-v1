@@ -35,8 +35,10 @@ impl Serving {
                     };
                     let ghost before = *self;
                     self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
-                    let mut none: Vec<(usize, usize)> = Vec::new();
-                    let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    if self.contexts.outputs.len() > 0 {
+                        let mut none: Vec<(usize, usize)> = Vec::new();
+                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    }
                     proof {
                         reveal(spec_learned);
                         lemma_same_links(before, *self, Set::empty());
@@ -69,8 +71,10 @@ impl Serving {
                     let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
                     let ghost before = *self;
                     self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
-                    let mut none: Vec<(usize, usize)> = Vec::new();
-                    let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    if self.contexts.outputs.len() > 0 {
+                        let mut none: Vec<(usize, usize)> = Vec::new();
+                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    }
                     proof {
                         reveal(spec_learned);
                         lemma_same_links(before, *self, Set::empty());
@@ -90,8 +94,10 @@ impl Serving {
                     let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
                     let ghost before = *self;
                     self.contexts.take(CtxInput::TierLearned { key });
-                    let mut none: Vec<(usize, usize)> = Vec::new();
-                    let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    if self.contexts.outputs.len() > 0 {
+                        let mut none: Vec<(usize, usize)> = Vec::new();
+                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    }
                     proof {
                         reveal(spec_tier_learned);
                         lemma_same_links(before, *self, Set::empty());
@@ -129,8 +135,10 @@ impl Serving {
                     };
                     let ghost before = *self;
                     self.contexts.take(CtxInput::TierEvict { digest });
-                    let mut none: Vec<(usize, usize)> = Vec::new();
-                    let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
+                    if self.contexts.outputs.len() > 0 {
+                        let mut none: Vec<(usize, usize)> = Vec::new();
+                        let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
+                    }
                     proof {
                         reveal(spec_tier_evict);
                         lemma_same_links(before, *self, Set::empty());
@@ -178,8 +186,10 @@ impl Serving {
                     if let Some(key) = key_opt {
                         let ghost before = *self;
                         self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
-                        let mut none: Vec<(usize, usize)> = Vec::new();
-                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                        if self.contexts.outputs.len() > 0 {
+                            let mut none: Vec<(usize, usize)> = Vec::new();
+                            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                        }
                         proof {
                             reveal(spec_learned);
                             lemma_same_links(before, *self, Set::empty());
@@ -193,49 +203,47 @@ impl Serving {
                     (Some(PendingWork::MigrateBlocks { group, blocks, next }), consumed)
                 }
             },
+            PendingWork::LoadBlocks { group, request, mut blocks } => {
+                let mut consumed: usize = 0;
+                while blocks.len() > 0 && consumed < budget
+                    invariant
+                        self.spec_inv(),
+                        consumed <= budget,
+                    decreases budget - consumed,
+                {
+                    let (block, digest) = match blocks.pop() {
+                        Some(b) => b,
+                        None => break,
+                    };
+                    let ghost before = *self;
+                    self.contexts.take(CtxInput::Load { group: group as usize, block, digest });
+                    if self.contexts.outputs.len() > 0 {
+                        let mut none: Vec<(usize, usize)> = Vec::new();
+                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    }
+                    proof {
+                        reveal(spec_load);
+                        lemma_same_links(before, *self, Set::empty());
+                    }
+                    consumed = consumed + 1;
+                }
+                if blocks.len() == 0 {
+                    if let Some(req) = request {
+                        self.admit_waiting(req);
+                    }
+                    (None, consumed)
+                } else {
+                    (Some(PendingWork::LoadBlocks { group, request, blocks }), consumed)
+                }
+            },
         }
     }
 
-    /// Runs `item` inline up to `budget` items (`0` = enqueue only) and queues any remainder in
-    /// `self.pending_work`.
-    pub(super) fn run_or_enqueue_work(&mut self, item: PendingWork, budget: usize)
+    /// Advances queued internal bulk work in strict FIFO order by up to `budget` items (`budget > 0`).
+    fn step_pending_work(&mut self, budget: usize)
         requires
             old(self).spec_inv(),
-        ensures
-            final(self).spec_inv(),
-    {
-        if budget == 0 {
-            let ghost pre = *self;
-            self.pending_work.push_back(item);
-            proof {
-                lemma_same_links(pre, *self, Set::empty());
-            }
-            return;
-        }
-        let (rem, _consumed) = self.step_one_work(item, budget);
-        if let Some(pending) = rem {
-            let ghost pre = *self;
-            self.pending_work.push_back(pending);
-            proof {
-                lemma_same_links(pre, *self, Set::empty());
-            }
-        }
-    }
-
-    /// Whether any bounded-step catalogue/tier work is currently active or queued.
-    pub fn has_pending(&self) -> (res: bool)
-        requires
-            self.spec_inv(),
-    {
-        self.active_work.is_some() || !self.pending_work.is_empty()
-    }
-
-    /// Advances queued internal catalogue/tier work (`Learned`, `Listed`, `Catalogued`,
-    /// `ForgetTier`) by at most `budget.max(1)` items, preserving `self.spec_inv()` across every
-    /// call. Returns `true` iff more work remains queued.
-    pub fn step_pending(&mut self, budget: usize) -> (more: bool)
-        requires
-            old(self).spec_inv(),
+            budget > 0,
         ensures
             final(self).spec_inv(),
     {
@@ -247,7 +255,7 @@ impl Serving {
             lemma_same_links(pre_swap, *self, Set::empty());
         }
 
-        let mut remaining: usize = if budget == 0 { 1 } else { budget };
+        let mut remaining: usize = budget;
         while remaining > 0
             invariant
                 self.spec_inv(),
@@ -304,6 +312,64 @@ impl Serving {
         proof {
             lemma_same_links(pre_restore, *self, Set::empty());
         }
+    }
+
+    /// Runs `item` inline up to `budget` items when no earlier bulk work is queued (`0` = enqueue
+    /// only), or appends `item` to `self.pending_work` and advances from the FIFO head so newly
+    /// arrived work never overtakes already-queued work.
+    pub(super) fn run_or_enqueue_work(&mut self, item: PendingWork, budget: usize)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if self.has_pending() {
+            let ghost pre = *self;
+            self.pending_work.push_back(item);
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            if budget > 0 {
+                self.step_pending_work(budget);
+            }
+            return;
+        }
+        if budget == 0 {
+            let ghost pre = *self;
+            self.pending_work.push_back(item);
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let (rem, _consumed) = self.step_one_work(item, budget);
+        if let Some(pending) = rem {
+            let ghost pre = *self;
+            self.active_work = Some(pending);
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+        }
+    }
+
+    /// Whether any bounded-step catalogue/tier work is currently active or queued.
+    pub fn has_pending(&self) -> (res: bool)
+        requires
+            self.spec_inv(),
+    {
+        self.active_work.is_some() || !self.pending_work.is_empty()
+    }
+
+    /// Advances queued internal catalogue/tier work (`Learned`, `Listed`, `Catalogued`,
+    /// `ForgetTier`, `Migrated`, `Loaded`) by at most `budget.max(1)` items in FIFO order,
+    /// preserving `self.spec_inv()` across every call. Returns `true` iff more work remains queued.
+    pub fn step_pending(&mut self, budget: usize) -> (more: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        self.step_pending_work(if budget == 0 { 1 } else { budget });
         self.try_launch();
         self.lend_due();
         self.has_pending()
@@ -315,7 +381,8 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
-        let Learned { group, blocks } = learned;
+        let group = learned.group;
+        let blocks = learned.blocks;
         if blocks.len() == 0 {
             return;
         }
@@ -374,7 +441,8 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Stored { block, demote } = stored;
+        let block = stored.block;
+        let demote = stored.demote;
         let mut none: Vec<(usize, usize)> = Vec::new();
         if demote {
             self.contexts.take(CtxInput::Demote { block });
@@ -445,38 +513,26 @@ impl Serving {
         }
     }
 
-    /// The pool loaded tier blocks into a group: `Contexts` takes each (`Load`), which the group
-    /// knows from now on; a request waiting for them is admitted then.
-    pub(super) fn loaded(&mut self, loaded: Loaded)
+    /// The pool loaded tier blocks into a group: `Contexts` takes each (`Load`), bounded by
+    /// `budget` per step via `PendingWork::LoadBlocks`; a request waiting for them is admitted
+    /// once all blocks are loaded.
+    pub(super) fn loaded_budgeted(&mut self, loaded: Loaded, budget: usize)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
-        let Loaded { request, group, blocks } = loaded;
-        let mut blocks = blocks;
-        while blocks.len() > 0
-            invariant
-                self.spec_inv(),
-            decreases blocks@.len(),
-        {
-            let (block, digest) = match blocks.pop() {
-                Some(b) => b,
-                None => break,
-            };
-            let ghost before = *self;
-            self.contexts.take(CtxInput::Load { group: group as usize, block, digest });
-            let mut none: Vec<(usize, usize)> = Vec::new();
-            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
-            proof {
-                reveal(spec_load);
-                lemma_same_links(before, *self, Set::empty());
+        let request = loaded.request;
+        let group = loaded.group;
+        let blocks = loaded.blocks;
+        if blocks.len() == 0 {
+            match request {
+                Some(request) => self.admit_waiting(request),
+                None => {},
             }
+            return;
         }
-        match request {
-            Some(request) => self.admit_waiting(request),
-            None => {},
-        }
+        self.run_or_enqueue_work(PendingWork::LoadBlocks { group, request, blocks }, budget);
     }
 
     /// The pool listed the shared blocks it holds in a group for a continuation waiting for
@@ -489,7 +545,10 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
-        let Listed { request, group, blocks, tiered } = listed;
+        let request = listed.request;
+        let group = listed.group;
+        let blocks = listed.blocks;
+        let tiered = listed.tiered;
         if blocks.len() == 0 && tiered.len() == 0 {
             self.resume(request);
             return;
@@ -511,7 +570,9 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
-        let Catalogue { group, blocks, tiered } = catalogue;
+        let group = catalogue.group;
+        let blocks = catalogue.blocks;
+        let tiered = catalogue.tiered;
         if blocks.len() == 0 && tiered.len() == 0 {
             return;
         }
@@ -694,6 +755,9 @@ impl Serving {
         ensures
             forall|i: int, j: int| 0 <= i < j < order@.len() ==> order@[i].2 >= order@[j].2,
     {
+        if self.pending_imports == 0 {
+            return Vec::new();
+        }
         let mut order: Vec<(RequestId, GroupId, usize)> = Vec::new();
         let mut s: usize = 0;
         while s < self.entries.len()
@@ -785,6 +849,9 @@ impl Serving {
             forall|k: int| 0 <= k < res.0@.len() ==>
                 self.spec_is_non_continuation_holder(group, #[trigger] res.0@[k]),
     {
+        if self.ids.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
         let mut holders: Vec<RequestId> = Vec::new();
         let mut zero_page: Vec<RequestId> = Vec::new();
         let mut s: usize = 0;

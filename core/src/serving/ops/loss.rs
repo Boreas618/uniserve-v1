@@ -365,14 +365,9 @@ impl Serving {
         }
     }
 
-    /// Aligns `Requests`, the scheduler and what `Serving` keeps of the request in `slot`, which
-    /// a fault of its group hit, with `Contexts`: `Requests` drops its steps and mounts its record
-    /// again at the positions it committed (and, when `Contexts` left it waiting, preempts it),
-    /// the scheduler drops it, the pending answer forgets its reservation, and none of its rows
-    /// is on the device. The model is asked again once it runs.
     /// Drops a faulted slot's in-flight steps in `Requests`, mounts its record again at the
     /// committed positions, and preempts it when `Contexts` left it waiting.
-    fn recover_slot_requests(&mut self, slot: usize, request: RequestId, waits: bool)
+    fn recover_slot_requests(&mut self, Ghost(slot): Ghost<usize>, request: RequestId, waits: bool)
         requires
             old(self).wf(),
             slot < old(self).entries@.len(),
@@ -400,7 +395,6 @@ impl Serving {
             final(self).requests.records_spec()[request].generated@
                 == old(self).requests.records_spec()[request].generated@,
     {
-        let _ = slot;
         let ghost planned = *self;
         self.requests.take(ReqInput::Lose { request });
         self.drain_requests(End::Failed);
@@ -424,6 +418,11 @@ impl Serving {
         }
     }
 
+    /// Aligns `Requests`, the scheduler and what `Serving` keeps of the request in `slot`, which
+    /// a fault of its group hit, with `Contexts`: `Requests` drops its steps and mounts its record
+    /// again at the positions it committed (and, when `Contexts` left it waiting, preempts it),
+    /// the scheduler drops it, the pending answer forgets its reservation, and none of its rows
+    /// is on the device. The model is asked again once it runs.
     #[verifier::spinoff_prover]
     pub(super) fn recover_slot(&mut self, slot: usize, Ghost(faulted): Ghost<ISet<int>>)
         requires
@@ -471,7 +470,7 @@ impl Serving {
             RequestState::Waiting => true,
             _ => false,
         };
-        self.recover_slot_requests(slot, request, waits);
+        self.recover_slot_requests(Ghost(slot), request, waits);
         let ghost recorded = *self;
 
         // The scheduler: the request leaves it, and every batch in flight.
@@ -596,7 +595,7 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Lost { launch } = lost;
+        let launch = lost.launch;
         let group = launch.group();
         let step = launch.step();
         if !self.scheduler.finishes_oldest(step, group) {
