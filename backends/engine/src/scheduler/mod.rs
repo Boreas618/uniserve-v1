@@ -125,10 +125,6 @@ pub enum Message {
     /// ([`Scheduler::list_catalogue`]). The catalogue learned at the start lacks the blocks the
     /// predecessor committed after it, and may name blocks the predecessor's evictions took.
     Relist,
-    /// Configures the lending concurrency bound for the next `Drain` (`Some(4)` for a
-    /// same-layout successor whose private `kv_rw` suffix blocks transfer during drain;
-    /// `Some(usize::MAX)` / `None` for single-wave full-concurrency handoff after precopy).
-    LendConcurrency(Option<usize>),
     /// Admit nothing new; running requests end or migrate for the cause by the deadline, and with
     /// no deadline every request held runs to its end, the queued ones admitted in their turn;
     /// with `true`, give device memory back by `Resize`. With the second `true`, a request still
@@ -447,7 +443,13 @@ pub struct Scheduler {
     /// until the import is answered: those of a pre-copy holder it took and those its in-place
     /// adoption took. The import names none of them, and a failed import releases them before
     /// the request computes its prompt.
+    /// Positions already held by a continuation's owner (union of any pre-copy holder blocks
+    /// taken at arrival and in-place `Request::Take` blocks adopted at import).
     adopted: HashMap<OwnerId, std::collections::BTreeMap<u8, std::collections::BTreeSet<u32>>>,
+    /// Continuation owners whose in-place `Request::Take` adoption pass has already completed,
+    /// allowing same-layout continuations that took a `kv_rw` pre-copy holder to still run
+    /// `Request::Take` for shared `kv_ro` blocks and union both sets before submitting `Import`.
+    adoptions_done: HashSet<OwnerId>,
     /// The blocks a continuation's owner took in place from its lent owner, `(class, position)`,
     /// by owner, until the request publishes them or the owner leaves: committed on the
     /// predecessor already, they publish without a `Commit` ([`Scheduler::publish`]).
@@ -727,8 +729,6 @@ pub struct Scheduler {
     boundary: Vec<Sender<()>>,
     /// The drain under way, from its `Drain` to its reply.
     draining: Option<Drain>,
-    /// Optional lending concurrency bound staged for the next `Message::Drain`.
-    lend_concurrency: Option<usize>,
     next_batch: u64,
     step: u64,
     /// The scheduler's data-parallel rank, its index in the session.
@@ -1096,6 +1096,7 @@ impl Scheduler {
             holders_until: None,
             adoptions: HashMap::new(),
             adopted: HashMap::new(),
+            adoptions_done: HashSet::new(),
             in_place: HashMap::new(),
             precopy: None,
             transports: opened.transports.clone(),
@@ -1136,7 +1137,6 @@ impl Scheduler {
             stopped: false,
             boundary: Vec::new(),
             draining: None,
-            lend_concurrency: None,
             next_batch: rank << 40,
             step: 0,
             index,
@@ -1336,9 +1336,6 @@ impl Scheduler {
             }
             Message::Resume => self.resume(),
             Message::Relist => self.list_catalogue(true),
-            Message::LendConcurrency(limit) => {
-                self.lend_concurrency = limit;
-            }
             Message::Drain(cause, deadline, shrink, lend, reply) => {
                 self.relist = true;
                 self.draining = Some(Drain {
@@ -1376,11 +1373,11 @@ impl Scheduler {
                 } else {
                     None
                 };
-                // Hand off all running requests in one full-concurrency wave when cross-layout
-                // precopy has already moved KV (`usize::MAX`), or in bounded concurrent waves
-                // (`LendConcurrency(Some(4))`) when a same-layout successor shares `kv_ro` and
-                // must copy un-precopied `kv_rw` suffix blocks while peer requests keep decoding.
-                let wave_limit = lend.then(|| self.lend_concurrency.take().unwrap_or(usize::MAX));
+                // Hand off all running requests in one atomic full-concurrency wave: both
+                // cross-layout and same-layout dual-arena updates pre-copy all non-in-place KV
+                // (`kv_rw` suffix blocks on same-layout, all KV on cross-layout) ahead of drain
+                // (`Minimal-Copy Dual-Arena Partition`), leaving only dirty tail blocks at switch.
+                let wave_limit = lend.then_some(usize::MAX);
                 self.take(Input::Drain {
                     deadline,
                     lend,
@@ -1890,7 +1887,6 @@ impl Scheduler {
         }
         self.paused = false;
         self.draining = None;
-        self.lend_concurrency = None;
         self.expand_take(ExpandInput::SetDraining { draining: false });
         self.take(Input::Uncordon);
         for grow in std::mem::take(&mut self.deferred_places) {
@@ -4334,5 +4330,165 @@ mod drain_tests {
         assert!(sched.bounds.is_empty());
         assert!(!sched.class_exceeds_mapped(0));
         assert!(sched.mapped_shrink_retry_at.is_none());
+    }
+
+    /// Behavioral test for the Minimal-Copy Dual-Arena Partition (`#897` Pillar 4A): when a
+    /// same-layout continuation's pre-copy holder already populated private `kv_rw` suffix block
+    /// `{2}`, admission still runs `Request::Take` for the missing shared `kv_ro` prefix `{0..2}`
+    /// (and dirty tail `{3}`), unions both sets, and submits `Request::Import` ONLY for `{3}`.
+    #[test]
+    fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_import() {
+        let (mut sched, mut pool, outputs) = make_dual_scheduler(8, 8);
+        sched.transports.push(storage::runtime::TransportCode(1));
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+        let _ = drain_requests(&mut pool);
+
+        // 1. Run pre-copy: the pool lists ONLY the private `kv_rw` suffix block `{2}` of
+        //    predecessor owner `(session=2, owner=99)` (skipping shared `kv_ro` blocks `{0..2}`).
+        let (precopy_tx, precopy_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Precopy(precopy_tx));
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        let owners_id = reqs
+            .iter()
+            .find_map(|(id, r)| matches!(r, Request::Owners).then_some(*id))
+            .expect("Precopy submits Request::Owners");
+        let suffix_runs = vec![(2u32, OwnerId(99), 0u8, 2u32, 1u32)];
+        push_completion(
+            &mut pool,
+            owners_id,
+            Completion::Owners {
+                runs: suffix_runs.clone(),
+            },
+        );
+        sched.step();
+
+        // Answer holder `Attach` and pre-copy `Import` for block `{2}`.
+        let reqs = drain_requests(&mut pool);
+        let mut holder_owner = None;
+        for (id, req) in reqs {
+            match req {
+                Request::Attach { owner, .. } => {
+                    holder_owner = Some(owner);
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                Request::Import { owner, tables, .. } => {
+                    assert_eq!(tables, vec![(0, 2, 1)]);
+                    holder_owner = Some(owner);
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Imported {
+                            pages: vec![Page {
+                                arena: 0,
+                                offset: 0,
+                                bytes: PAGE,
+                            }],
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        let holder_owner = holder_owner.expect("precopy attached holder owner");
+        sched.step();
+
+        // Round 1 lists the same runs (converged, 0 missing) -> pre-copy completes.
+        let reqs = drain_requests(&mut pool);
+        let owners2 = reqs
+            .iter()
+            .find_map(|(id, r)| matches!(r, Request::Owners).then_some(*id))
+            .expect("Precopy submits Round 1 Request::Owners");
+        push_completion(&mut pool, owners2, Completion::Owners { runs: suffix_runs });
+        sched.step();
+        assert_eq!(precopy_rx.try_recv(), Ok(()));
+
+        // 2. Admit the lent continuation covering 4 blocks (`64` prompt tokens, `56` lent tokens):
+        //    whole blocks `{0..2}` live in shared `kv_ro`, whole block `{2}` is already in
+        //    `holder_owner` from precopy, and partial block `{3}` (`56 % 16 = 8`) is the dirty tail.
+        let lent = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(7),
+            trace: 0,
+            prompt_token_ids: vec![1; 4 * 16],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: 99,
+                tokens: 56,
+                stored: 0,
+                root: None,
+            }),
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(lent)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.step();
+
+        // Expect `Request::Take` ONLY for the missing whole-block run `(0, 0, 2)` (NOT `{2}`).
+        let reqs = drain_requests(&mut pool);
+        let takes: Vec<(RequestId, OwnerId, u8, u32, u32)> = reqs
+            .iter()
+            .filter_map(|(id, r)| match *r {
+                Request::Take {
+                    owner,
+                    class,
+                    at,
+                    count,
+                    ..
+                } => Some((*id, owner, class, at, count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            takes
+                .iter()
+                .map(|&(_, o, c, a, n)| (o, c, a, n))
+                .collect::<Vec<_>>(),
+            vec![(holder_owner, 0, 0, 2)],
+            "Take must query only non-precopied whole blocks on the adopted holder owner; reqs={reqs:?} outputs={:?}",
+            outputs.try_iter().collect::<Vec<_>>()
+        );
+
+        // Pool grants the 2 shared `kv_ro` blocks `{0..2}` in place.
+        for (id, _, _, _, _) in takes {
+            let blocks = (0..2)
+                .map(|idx| {
+                    vec![Page {
+                        arena: 1,
+                        offset: idx * PAGE,
+                        bytes: PAGE,
+                    }]
+                })
+                .collect();
+            push_completion(&mut pool, id, Completion::Taken { blocks });
+        }
+        sched.step();
+
+        // Final `Request::Import` must request ONLY the single dirty tail block `(0, 3, 1)`!
+        let reqs = drain_requests(&mut pool);
+        let imports: Vec<_> = reqs
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                Request::Import { owner, tables, .. } => Some((owner, tables)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            vec![(holder_owner, vec![(0, 3, 1)])],
+            "Import must copy only the dirty tail after unioning precopy holder and in-place Take"
+        );
     }
 }
