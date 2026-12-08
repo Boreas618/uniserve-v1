@@ -45,6 +45,12 @@ fn the_word_rises_to_the_smallest_reported_number_and_never_falls() {
 }
 
 #[test]
+#[should_panic(expected = "at least one reporter")]
+fn a_word_rejects_zero_reporters() {
+    let _ = Word::new(0);
+}
+
+#[test]
 fn numbers_rise_in_the_order_handed_and_follow_another_process() {
     let mut sequencer = Sequencer::new();
     assert_eq!(sequencer.hand(), Some(1));

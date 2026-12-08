@@ -45,6 +45,45 @@ pub proof fn lemma_min_below(s: Seq<BatchSeq>)
     }
 }
 
+/// Every entry equal to `v` gives `spec_min(s) == v`.
+proof fn lemma_min_const(s: Seq<BatchSeq>, v: BatchSeq)
+    requires
+        s.len() >= 1,
+        forall|i: int| 0 <= i < s.len() ==> #[trigger] s[i] == v,
+    ensures
+        spec_min(s) == v,
+    decreases s.len(),
+{
+    if s.len() > 1 {
+        let pre = s.drop_last();
+        assert forall|i: int| 0 <= i < pre.len() implies #[trigger] pre[i] == v by {
+            assert(pre[i] == s[i]);
+        };
+        lemma_min_const(pre, v);
+    }
+}
+
+/// Raising a single entry cannot lower `spec_min`.
+proof fn lemma_min_mono_update(s: Seq<BatchSeq>, idx: int, v: BatchSeq)
+    requires
+        0 <= idx < s.len(),
+        v >= s[idx],
+    ensures
+        spec_min(s.update(idx, v)) >= spec_min(s),
+    decreases s.len(),
+{
+    let u = s.update(idx, v);
+    if s.len() > 1 {
+        if idx == s.len() - 1 {
+            assert(u.drop_last() =~= s.drop_last());
+        } else {
+            assert(u.drop_last() =~= s.drop_last().update(idx, v));
+            assert(u.last() == s.last());
+            lemma_min_mono_update(s.drop_last(), idx, v);
+        }
+    }
+}
+
 /// The smallest number of non-empty `ended` ([`spec_min`]).
 fn smallest(ended: &Vec<BatchSeq>) -> (res: BatchSeq)
     requires
@@ -99,9 +138,11 @@ impl Word {
         self.word
     }
 
-    /// The word's invariant: at least one reporter, and the word at or below each one's number.
+    /// The word's invariant: at least one reporter, and the word equals the smallest reported
+    /// number (hence lies at or below each reporter's number).
     pub open spec fn wf(&self) -> bool {
         &&& self.ended_view().len() >= 1
+        &&& self.word_view() == spec_min(self.ended_view())
         &&& forall|r: int| 0 <= r < self.ended_view().len() ==>
             self.word_view() <= #[trigger] self.ended_view()[r]
     }
@@ -134,6 +175,10 @@ impl Word {
     }
 
     /// The word of `reporters` reporters (at least one), none of which ended anything.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reporters == 0`.
     pub fn new(reporters: usize) -> (res: Self)
         requires
             reporters >= 1,
@@ -143,6 +188,9 @@ impl Word {
             res.ended_view().len() == reporters,
             forall|r: int| 0 <= r < reporters ==> #[trigger] res.ended_view()[r] == 0,
     {
+        #[cfg(not(verus_keep_ghost))]
+        assert!(reporters >= 1, "Word requires at least one reporter");
+
         let mut ended: Vec<BatchSeq> = Vec::with_capacity(reporters);
         while ended.len() < reporters
             invariant
@@ -151,6 +199,9 @@ impl Word {
             decreases reporters - ended@.len(),
         {
             ended.push(0);
+        }
+        proof {
+            lemma_min_const(ended@, 0);
         }
         Self { ended, word: 0 }
     }
@@ -185,22 +236,25 @@ impl Word {
         }
 
         let before = self.ended[reporter];
-        let rose = seq > before;
-        if rose {
-            self.ended.set(reporter, seq);
+        if seq <= before {
+            // Unchanged reporter cannot raise the group minimum; return in O(1).
+            proof {
+                assert(self.ended@ =~= old(self).ended@.update(reporter as int, before));
+            }
+            return (false, None);
         }
+        self.ended.set(reporter, seq);
         proof {
-            let after = if seq > before { seq } else { before };
-            assert(self.ended@ =~= old(self).ended@.update(reporter as int, after));
             lemma_min_below(self.ended@);
+            lemma_min_mono_update(old(self).ended@, reporter as int, seq);
         }
 
         let level = smallest(&self.ended);
         if level > self.word {
             self.word = level;
-            return (rose, Some(level));
+            return (true, Some(level));
         }
-        (rose, None)
+        (true, None)
     }
 }
 
