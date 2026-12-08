@@ -7,7 +7,7 @@ verus! {
 /// Amortized O(1) FIFO queue backed by `Vec<Option<T>>` with a moving `head` index.
 ///
 /// Compacts automatically when empty or when `head >= 64 && head >= remaining`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct FifoQueue<T> {
     slots: Vec<Option<T>>,
     head: usize,
@@ -218,10 +218,22 @@ impl<T> FifoQueue<T> {
 } // verus!
 
 impl<T> FifoQueue<T> {
+    /// Active raw slice of queued slots (`&slots[head..]`), where every entry is `Some(v)`.
+    pub(crate) fn active_slice(&self) -> &[Option<T>] {
+        &self.slots[self.head.min(self.slots.len())..]
+    }
+
     /// Iterates over the queued values from the front.
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.slots[self.head.min(self.slots.len())..]
-            .iter()
-            .flatten()
+        self.active_slice().iter().flatten()
     }
 }
+
+impl<T: PartialEq> PartialEq for FifoQueue<T> {
+    /// Logical FIFO equality independent of internal `head` offset or compaction state.
+    fn eq(&self, other: &Self) -> bool {
+        self.active_slice().len() == other.active_slice().len() && self.iter().eq(other.iter())
+    }
+}
+
+impl<T: Eq> Eq for FifoQueue<T> {}
