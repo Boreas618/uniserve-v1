@@ -10,8 +10,8 @@ alignment, the values' view starting at the keys' part of a page, and each
 layer through its own table (``hlse::context::Pages``). These checks place
 every layer's pages at scattered indices of one arena and hold
 
-- ``kv_write`` and ``kv_write_scaled`` to writing each token's row into its
-  layer's page and no byte outside the rows they name;
+- ``kv_write`` and ``kv_write_scaled_cuda.cu`` to writing each token's row into
+  its layer's page and no byte outside the rows they name;
 - the paged attention programs, decode and prefill, to the attention of each
   query over its layer's keys and values read through the layer's table;
 - ``_own_slots_kernel``, the base's check of slots a caller states itself, to
@@ -21,8 +21,11 @@ every layer's pages at scattered indices of one arena and hold
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import math
+import os
+import subprocess
 from pathlib import Path
 from types import ModuleType
 
@@ -77,8 +80,34 @@ def write() -> ModuleType:
 
 
 @pytest.fixture(scope="module")
-def write_scaled() -> ModuleType:
-    return _load("kv_write_scaled")
+def write_scaled(tmp_path_factory):
+    """The quantizing CUDA write compiled for the device and loaded."""
+    driver = pytest.importorskip("cuda.bindings.driver")
+    torch.zeros(1, device="cuda")
+    major, minor = torch.cuda.get_device_capability()
+    cubin = tmp_path_factory.mktemp("kv_pages") / "kv_write_scaled.cubin"
+    nvcc = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda")) / "bin" / "nvcc"
+    arch = f"sm_{major}{minor}" + ("a" if major >= 9 else "")
+    subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            f"-arch={arch}",
+            "-cubin",
+            "-o",
+            cubin,
+            SOURCES / "kv_write_scaled_cuda.cu",
+        ],
+        check=True,
+    )
+    err, module = driver.cuModuleLoad(str(cubin).encode())
+    assert err == driver.CUresult.CUDA_SUCCESS, err
+    err, func = driver.cuModuleGetFunction(module, b"hlse_kv_write_scaled_f32")
+    assert err == driver.CUresult.CUDA_SUCCESS, err
+    try:
+        yield driver, func
+    finally:
+        driver.cuModuleUnload(module)
 
 
 def align_of(size: int) -> int:
@@ -345,8 +374,9 @@ def test_a_stated_slot_is_kept_only_where_its_rows_table_gives_it(
 
 
 def test_a_quantized_write_scales_each_page_and_touches_no_other_byte(
-    write_scaled: ModuleType,
+    write_scaled,
 ) -> None:
+    driver, func = write_scaled
     arena = Arena(count=12, dtype=torch.float8_e4m3fn)
     rows, max_pages = 2, 3
     tables = layer_tables(arena, rows, max_pages, seed=5)
@@ -359,26 +389,52 @@ def test_a_quantized_write_scales_each_page_and_touches_no_other_byte(
     untouched = arena.bytes.clone()
 
     slots = slots_of(tables[0], lengths, counts)
+    slots_t = as_i64(slots)
     source = torch.randn(
         tokens, KV_HEADS * HEAD_DIM, device="cuda", generator=generator
     )
-    write_scaled._kv_write_scaled_kernel[(tokens, 1, 1)](
-        source,
-        as_i64(slots),
-        scales,
-        arena.keys,
-        flags,
-        tokens,
-        source.stride(0),
-        PAGE,
-        indices,
-        arena.keys.stride(0),
-        KV_HEADS,
-        HEAD_DIM,
-        BLOCK=64,
-        PDL=False,
-        SCAN=1024,
+    params = (
+        (source.data_ptr(), ctypes.c_void_p),
+        (0, ctypes.c_void_p),
+        (0, ctypes.c_void_p),
+        (0, ctypes.c_void_p),
+        (slots_t.data_ptr(), ctypes.c_void_p),
+        (scales.data_ptr(), ctypes.c_void_p),
+        (0, ctypes.c_void_p),
+        (arena.keys.data_ptr(), ctypes.c_void_p),
+        (0, ctypes.c_void_p),
+        (flags.data_ptr(), ctypes.c_void_p),
+        (0, ctypes.c_void_p),
+        (tokens, ctypes.c_int64),
+        (source.stride(0), ctypes.c_int64),
+        (0, ctypes.c_int64),
+        (PAGE, ctypes.c_int32),
+        (indices, ctypes.c_int64),
+        (0, ctypes.c_int64),
+        (arena.keys.stride(0), ctypes.c_int64),
+        (0, ctypes.c_int64),
+        (KV_HEADS * HEAD_DIM, ctypes.c_int32),
+        (1, ctypes.c_int32),
+        (0, ctypes.c_int32),
     )
+    stream = torch.cuda.current_stream().cuda_stream
+    (err,) = driver.cuLaunchKernel(
+        func,
+        tokens,
+        1,
+        1,
+        256,
+        1,
+        1,
+        0,
+        stream,
+        (
+            tuple(value for value, _ in params),
+            tuple(kind for _, kind in params),
+        ),
+        0,
+    )
+    assert err == driver.CUresult.CUDA_SUCCESS, err
     torch.cuda.synchronize()
 
     row = KV_HEADS * HEAD_DIM
