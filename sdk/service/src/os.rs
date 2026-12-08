@@ -6,15 +6,17 @@
 //! leak-free error paths, and race-free signal delivery.
 
 use std::ffi::CStr;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Seek as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
-use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+use rustix::fs::{FlockOperation, MemfdFlags, SealFlags, fcntl_add_seals, flock, memfd_create};
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{Pid, PidfdFlags};
 
@@ -111,6 +113,169 @@ pub fn pidfd_exited(pidfd: BorrowedFd<'_>) -> bool {
         poll(&mut fds, Some(&zero)),
         Ok(ready) if ready > 0 && fds[0].revents().contains(PollFlags::IN)
     )
+}
+
+/// Duplicates an open file descriptor into a new close-on-exec descriptor numbered at least `3`
+/// (`fcntl(F_DUPFD_CLOEXEC, 3)`), sharing the same open file description (and any `flock` lock it
+/// holds).
+///
+/// # Errors
+///
+/// Returns `InvalidInput` when `fd` is negative, or the OS error from `fcntl(2)` (for example
+/// `EBADF` when `fd` is not open).
+pub fn dup_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+    if fd < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("descriptor {fd} is negative"),
+        ));
+    }
+    // SAFETY: `F_DUPFD_CLOEXEC` inspects the kernel's integer fd table without dereferencing any
+    // process memory, returning `EBADF` if `fd` is closed and a fresh owned descriptor `>= 3` on
+    // success.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `copy` was just freshly allocated by `F_DUPFD_CLOEXEC` and has no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+/// Attempts to acquire a non-blocking exclusive advisory lock (`flock(LOCK_EX | LOCK_NB)`) on
+/// `fd`.
+///
+/// Returns `Ok(true)` if the lock was acquired (or already held by the same open file
+/// description), `Ok(false)` if another open file description currently holds a conflicting lock,
+/// and `Err` on any other OS failure.
+///
+/// # Errors
+///
+/// Fails with the OS error from `flock(2)` other than `EWOULDBLOCK` / `EAGAIN`.
+pub fn try_lock_exclusive(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    match flock(fd, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+        Err(error) => Err(io::Error::from(error)),
+    }
+}
+
+/// Sends POSIX signal `signal` to process `pid` (`kill(2)`).
+///
+/// # Errors
+///
+/// Returns `InvalidInput` when `pid` is zero or exceeds `pid_t`, or the OS error from `kill(2)`.
+pub fn signal_process(pid: u32, signal: i32) -> io::Result<()> {
+    let raw = libc::pid_t::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("process id {pid} exceeds pid_t"),
+        )
+    })?;
+    if raw <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("process id {pid} is not a positive pid"),
+        ));
+    }
+    // SAFETY: `kill(2)` takes a validated positive `pid_t` and signal number and touches no
+    // memory of this process.
+    let status = unsafe { libc::kill(raw, signal) };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Returns this process's peak resident set size (`ru_maxrss`) in bytes via `getrusage(2)`.
+pub fn peak_rss_bytes() -> u64 {
+    // SAFETY: `libc::rusage` is a plain C struct for which all-zero bytes are valid.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid aligned `libc::rusage` writable by `getrusage(RUSAGE_SELF)`.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) } != 0 {
+        return 0;
+    }
+    // Linux reports `ru_maxrss` in kibibytes.
+    u64::try_from(usage.ru_maxrss)
+        .unwrap_or(0)
+        .saturating_mul(1024)
+}
+
+/// Thin read-only file descriptor wrapper exposing positioned reads (`pread(2)`) and read-only
+/// memory mappings without exposing general `std::fs::File` write capabilities to higher-layer
+/// crates (such as `weights`).
+#[derive(Debug)]
+pub struct ReadFile(File);
+
+impl ReadFile {
+    /// Opens an existing file at `path` for read-only access.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the OS error from `open(2)`.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        File::open(path).map(Self)
+    }
+
+    /// Duplicates the underlying read-only file handle.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the OS error from descriptor duplication.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
+    /// Reads exactly `buf.len()` bytes starting at byte offset `offset` via `pread(2)` without
+    /// mutating the file cursor.
+    ///
+    /// # Errors
+    ///
+    /// Fails on short read (`UnexpectedEof`) or any OS read error.
+    pub fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+
+    /// Maps the whole file read-only via [`crate::Mapping::file`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the kernel refuses the read-only mapping.
+    pub fn map(&self) -> io::Result<crate::Mapping> {
+        crate::Mapping::file(&self.0)
+    }
+
+    /// Queries filesystem metadata for the opened descriptor (`fstat(2)`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the OS error from `fstat(2)`.
+    pub fn metadata(&self) -> io::Result<Metadata> {
+        self.0.metadata()
+    }
+}
+
+impl AsFd for ReadFile {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// Reads the entire UTF-8 text of an existing file at `path`.
+///
+/// # Errors
+///
+/// Fails on I/O or invalid UTF-8.
+pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
+    std::fs::read_to_string(path)
+}
+
+/// Reads the entire byte contents of an existing file at `path`.
+///
+/// # Errors
+///
+/// Fails on I/O error.
+pub fn read_bytes(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    std::fs::read(path)
 }
 
 /// Creates a close-on-exec anonymous memory file (`memfd_create(MFD_CLOEXEC)`).
@@ -445,5 +610,70 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2))
             .expect("watcher observed SIGUSR1");
         drop(watch);
+    }
+
+    #[test]
+    fn dup_fd_cloexec_and_try_lock_exclusive_enforce_lock_and_cloexec() {
+        let err = dup_fd_cloexec(-1).expect_err("negative fd rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lock");
+        let first = File::create(&path).expect("create lock file");
+        let second = File::open(&path).expect("open second description");
+
+        assert!(try_lock_exclusive(first.as_fd()).expect("acquire lock"));
+        // A second independent open file description sees contention.
+        assert!(!try_lock_exclusive(second.as_fd()).expect("contended lock"));
+
+        // Duplicating the locked fd shares the open file description and sets CLOEXEC.
+        let dup = dup_fd_cloexec(first.as_raw_fd()).expect("dup locked fd");
+        assert!(dup.as_raw_fd() >= 3);
+        let flags = rustix::io::fcntl_getfd(&dup).expect("read dup fd flags");
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+        assert!(try_lock_exclusive(dup.as_fd()).expect("same description re-locks"));
+
+        drop(first);
+        // Lock stays held through `dup` until `dup` drops.
+        assert!(!try_lock_exclusive(second.as_fd()).expect("still locked via dup"));
+        drop(dup);
+        assert!(try_lock_exclusive(second.as_fd()).expect("lock released after dup drops"));
+    }
+
+    #[test]
+    fn signal_process_validates_pid_and_probes_self() {
+        let err = signal_process(0, 0).expect_err("pid 0 rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        signal_process(std::process::id(), 0).expect("signal 0 probes current process");
+    }
+
+    #[test]
+    fn peak_rss_bytes_reports_nonzero_for_running_process() {
+        assert!(peak_rss_bytes() > 0);
+    }
+
+    #[test]
+    fn read_file_supports_pread_mapping_and_clone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shard.bin");
+        std::fs::write(&path, b"0123456789abcdef").expect("write fixture");
+
+        assert_eq!(
+            read_to_string(&path).expect("read_to_string"),
+            "0123456789abcdef"
+        );
+        assert_eq!(read_bytes(&path).expect("read_bytes"), b"0123456789abcdef");
+
+        let opened = ReadFile::open(&path).expect("open ReadFile");
+        let cloned = opened.try_clone().expect("clone ReadFile");
+        assert_eq!(opened.metadata().expect("metadata").len(), 16);
+
+        let mut slice = [0_u8; 4];
+        cloned.read_exact_at(&mut slice, 6).expect("read_exact_at");
+        assert_eq!(&slice, b"6789");
+
+        let mapped = opened.map().expect("map ReadFile");
+        assert_eq!(&*mapped, b"0123456789abcdef");
     }
 }
