@@ -27,13 +27,13 @@
 //! of the same shards defeat the read-ahead's detection of a stream, so a load through a mapping
 //! read DeepSeek-V4.1 at a twentieth of what the storage delivers.
 
-use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use service::ReadFile;
 
 use crate::error::{Error, Result};
 
@@ -50,7 +50,7 @@ const READERS: usize = 8;
 
 /// A shard a gather reads: the open file, and its path for the errors that name it.
 pub(crate) struct Shard<'f> {
-    pub(crate) file: &'f File,
+    pub(crate) file: &'f ReadFile,
     pub(crate) path: &'f Path,
 }
 
@@ -349,7 +349,7 @@ mod tests {
     /// Reads `ranges` of a shard of `bytes` bytes and compares them with the shard's bytes.
     fn reads_as_the_file_holds(bytes: usize, ranges: &[Range<usize>]) {
         let (file, content) = shard(bytes);
-        let opened = File::open(file.path()).unwrap();
+        let opened = ReadFile::open(file.path()).unwrap();
         let shards = [Shard {
             file: &opened,
             path: file.path(),
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn a_shard_shorter_than_its_pieces_is_refused_by_name() {
         let (file, _) = shard(1000);
-        let opened = File::open(file.path()).unwrap();
+        let opened = ReadFile::open(file.path()).unwrap();
         let shards = [Shard {
             file: &opened,
             path: file.path(),
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn out_of_order_or_overlapping_pieces_return_error_instead_of_panicking() {
         let (file, _) = shard(64);
-        let opened = File::open(file.path()).unwrap();
+        let opened = ReadFile::open(file.path()).unwrap();
         let shards = [Shard {
             file: &opened,
             path: file.path(),
