@@ -229,7 +229,7 @@ impl Scheduler {
     /// it too), and the step that commits a request's first token in any of its lives counts its
     /// prompt. A warm-up request is the engine's own and counts nothing.
     pub(super) fn count_committed(&mut self, id: RequestId, tokens: usize) {
-        let Some(entry) = self.cache.get(&id) else {
+        let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
         if entry.warm_up {
@@ -238,8 +238,7 @@ impl Scheduler {
 
         // A continuation (a resumed or handed-off request) carries what its earlier lives
         // generated, and the life that committed the first of them counted the prompt.
-        let first = entry.generated.is_empty() && entry.input.generated_token_ids.is_empty();
-        if first {
+        if !std::mem::replace(&mut entry.prompt_counted, true) {
             add(&mut self.committed.prompt, entry.prompt.len() as u64);
         }
         add(&mut self.committed.generation, tokens as u64);
@@ -301,10 +300,10 @@ impl Scheduler {
                     continue;
                 }
                 let arena = self.arena(region);
-                let Some(shape) = self.layout_classes.get(usize::from(class)) else {
+                let bytes = self.class_block_bytes(class);
+                if bytes == 0 {
                     continue;
-                };
-                let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
+                }
                 let sum = unheld_bytes.entry(arena).or_insert(0);
                 *sum = sum.saturating_add(unheld.saturating_mul(bytes));
             }
@@ -514,14 +513,15 @@ fn usage(pages: Pages) -> f64 {
 }
 
 /// The index in [`DOMAINS`], and in a report's `domain_stats`, of the domain a batch's calls
-/// are counted in, derived purely from its step mode flags.
+/// are counted in, derived from its step mode flags: `decode` (1) for token progress, `flow` (2)
+/// for host/media work and expert-join auxiliary steps, and `prefill` (0) for context ingestion.
 fn domain_of(shape: &crate::batch::Shape) -> usize {
     if shape.mode.progress {
         1
-    } else if !shape.mode.join {
-        0
-    } else {
+    } else if shape.mode.host || shape.mode.join {
         2
+    } else {
+        0
     }
 }
 
@@ -545,4 +545,53 @@ fn recorded_position(entry: &super::entry::Entry) -> u32 {
         .resume
         .as_ref()
         .map_or(0, |resume| resume.num_computed_tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use crate::batch::{BatchExtent, Shape, StepMode};
+
+    use super::{DOMAINS, domain_of};
+
+    fn shape(mode: StepMode) -> Shape {
+        Shape {
+            function: Cow::Borrowed("test"),
+            mode,
+            rows: 1,
+            tokens: 1,
+            extent: BatchExtent::None,
+        }
+    }
+
+    #[test]
+    fn domain_of_classifies_prefill_decode_host_media_and_expert_join() {
+        assert_eq!(
+            DOMAINS[domain_of(&shape(StepMode::PREFILL_WRITE))],
+            "prefill"
+        );
+        assert_eq!(
+            DOMAINS[domain_of(&shape(StepMode::PREFILL_OUTPUT))],
+            "prefill"
+        );
+        assert_eq!(
+            DOMAINS[domain_of(&shape(StepMode::PREFILL_GREEDY))],
+            "prefill"
+        );
+        assert_eq!(
+            DOMAINS[domain_of(&shape(StepMode::PREFILL_SCORED))],
+            "prefill"
+        );
+        assert_eq!(
+            DOMAINS[domain_of(&shape(StepMode::DECODE_GREEDY))],
+            "decode"
+        );
+        assert_eq!(
+            DOMAINS[domain_of(&shape(StepMode::DECODE_SAMPLED))],
+            "decode"
+        );
+        assert_eq!(DOMAINS[domain_of(&shape(StepMode::HOST))], "flow");
+        assert_eq!(DOMAINS[domain_of(&shape(StepMode::EXPERT_JOIN))], "flow");
+    }
 }

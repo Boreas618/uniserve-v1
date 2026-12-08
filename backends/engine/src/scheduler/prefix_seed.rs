@@ -146,21 +146,6 @@ pub struct SeedSummary {
     pub elapsed_ms: u64,
 }
 
-/// Builds the isolation salt matching [`super::serving::admit`]'s `salt()` byte-for-byte.
-fn isolation_salt(root: &[u8; 32], isolation_key: Option<u64>, adapter: u32) -> Vec<u8> {
-    let mut salt = Vec::with_capacity(root.len() + 18);
-    salt.extend_from_slice(root);
-    if let Some(key) = isolation_key {
-        salt.push(1);
-        salt.extend_from_slice(&key.to_le_bytes());
-    }
-    if adapter != 0 {
-        salt.push(2);
-        salt.extend_from_slice(&adapter.to_le_bytes());
-    }
-    salt
-}
-
 /// Returns `true` iff two context declaration lists agree on logical keying and retention
 /// semantics across layouts. Per-rank physical byte sizes (`bytes_per_position`) and display names
 /// (`name`) scale with tensor-parallel degree (e.g. `TP4 <-> TP2` doubles per-rank KV and GDN
@@ -288,33 +273,6 @@ pub(super) struct PrefixSeed {
 }
 
 impl Scheduler {
-    /// Block-key root for `index`, matching `serving::admit::Scheduler::key_root` byte-for-byte.
-    fn prefix_key_root(&self, index: usize) -> [u8; 32] {
-        let mut root = storage::key::Digest::new(b"hlse-block-root");
-        let seeds = &self.groups[index].capacity.seeds;
-        root.number(seeds.len() as u64);
-        for seed in seeds {
-            root.bytes(&self.numerics.key(seed).0);
-        }
-        root.bytes(&self.numerics.0.0);
-        root.finish()
-    }
-
-    /// Representation & numerics root for `index`, matching `serving::admit::Scheduler::lend_root`
-    /// byte-for-byte.
-    fn prefix_lend_root(&self, index: usize) -> [u8; 32] {
-        let mut root = storage::key::Digest::new(b"hlse-lend-root");
-        root.bytes(&self.prefix_key_root(index));
-        root.number(self.contexts.len() as u64);
-        for &class in &self.contexts {
-            if let Some(shape) = self.layout_classes.get(usize::from(class)) {
-                root.bytes(&shape.tensors);
-                root.bytes(&shape.encoding);
-            }
-        }
-        root.finish()
-    }
-
     /// Extracts deduplicated shared prefixes from active running requests on this predecessor
     /// scheduler, pins/loads their blocks onto temporary helper owners, and replies once ready.
     pub(super) fn start_pin_shared_prefixes(&mut self, reply: Sender<Vec<PinnedSharedPrefix>>) {
@@ -341,6 +299,17 @@ impl Scheduler {
 
         let ver = self.serving.contexts().version();
         let decls = self.serving.contexts().decls().to_vec();
+        let tier_set: HashSet<hlse_core::key::Key> =
+            if self.serving.contexts().tier_blocks().len() == 0 {
+                HashSet::new()
+            } else {
+                self.serving
+                    .contexts()
+                    .tier_blocks()
+                    .map(|(k, _)| k)
+                    .collect()
+            };
+        let mut shared_sets: HashMap<usize, HashSet<hlse_core::key::Key>> = HashMap::new();
         let mut owners: HashMap<OwnerId, PinningOwner> = HashMap::new();
 
         for candidate in candidates {
@@ -358,8 +327,9 @@ impl Scheduler {
                 );
                 continue;
             }
-            let root = self.prefix_key_root(home);
-            let salt = isolation_salt(&root, candidate.isolation_key, candidate.adapter);
+            let root = self.key_root(home);
+            let salt =
+                super::serving::isolation_salt(&root, candidate.isolation_key, candidate.adapter);
             let Some(chained) = Chained::new(
                 salt,
                 candidate.prompt_prefix.clone(),
@@ -371,18 +341,13 @@ impl Scheduler {
                 continue;
             };
 
-            let shared_set: HashSet<hlse_core::key::Key> = self
-                .serving
-                .contexts()
-                .shared_blocks(home)
-                .map(|(k, _)| k)
-                .collect();
-            let tier_set: HashSet<hlse_core::key::Key> = self
-                .serving
-                .contexts()
-                .tier_blocks()
-                .map(|(k, _)| k)
-                .collect();
+            let shared_set = shared_sets.entry(home).or_insert_with(|| {
+                self.serving
+                    .contexts()
+                    .shared_blocks(home)
+                    .map(|(k, _)| k)
+                    .collect()
+            });
 
             // Select the deepest block depth `k <= candidate.blocks` where EVERY required block
             // (appended ranges + overwritten boundary snapshot) exists in either device or host
@@ -392,7 +357,7 @@ impl Scheduler {
                 &decls,
                 ver,
                 candidate.blocks,
-                &shared_set,
+                shared_set,
                 &tier_set,
             ) else {
                 tracing::info!(
@@ -415,8 +380,7 @@ impl Scheduler {
                 .min(candidate.prompt_prefix.len());
             let prompt_prefix = candidate.prompt_prefix[..trimmed_len].to_vec();
 
-            let owner = OwnerId(self.next_owner);
-            self.next_owner += 1;
+            let owner = self.alloc_owner();
             let group = self.groups[home].id();
             self.groups[home].held += 1;
             self.pair.submit(runtime::Request::Attach { owner, group });
@@ -444,7 +408,7 @@ impl Scheduler {
                 pending_ops += 1;
             }
 
-            let pred_lend_root = self.prefix_lend_root(home);
+            let pred_lend_root = self.lend_root(home);
             owners.insert(
                 owner,
                 PinningOwner {
@@ -469,7 +433,7 @@ impl Scheduler {
 
         let pin = PrefixPin {
             reply,
-            deadline: Instant::now() + SEED_TIMEOUT,
+            deadline: self.clock.now() + SEED_TIMEOUT,
             owners,
             load_copies: HashMap::new(),
         };
@@ -510,7 +474,7 @@ impl Scheduler {
             self.abort_prefix_seed(earlier);
         }
 
-        let began = Instant::now();
+        let began = self.clock.now();
         if !self.budget.prefix_caching || prefixes.is_empty() || self.block_size == 0 {
             tracing::info!(
                 scheduler = self.index,
@@ -528,7 +492,7 @@ impl Scheduler {
             return;
         };
 
-        let target_decls = self.serving.contexts().decls();
+        let target_decls = self.serving.contexts().decls().to_vec();
         let mut owners: HashMap<OwnerId, SeedingOwner> = HashMap::new();
 
         for prefix in prefixes {
@@ -536,7 +500,7 @@ impl Scheduler {
             let block_size_ok = prefix.block_size == self.block_size;
             let contexts_ok = prefix.contexts == self.contexts;
             let overwritten_ok = prefix.overwritten == self.overwritten;
-            let decls_ok = decls_keying_compatible(&prefix.decls, target_decls);
+            let decls_ok = decls_keying_compatible(&prefix.decls, &target_decls);
             if prefix.blocks == 0
                 || prefix.tables.is_empty()
                 || !numerics_ok
@@ -562,7 +526,7 @@ impl Scheduler {
             for home in 0..self.groups.len() {
                 // Class B2-A applies strictly to cross-layout transitions (`lend_root` differs);
                 // same-layout epochs share `kv_ro` directly (Class B1).
-                if self.prefix_lend_root(home) == prefix.pred_lend_root {
+                if self.lend_root(home) == prefix.pred_lend_root {
                     tracing::info!(
                         scheduler = self.index,
                         home,
@@ -581,8 +545,7 @@ impl Scheduler {
                     continue;
                 }
 
-                let owner = OwnerId(self.next_owner);
-                self.next_owner += 1;
+                let owner = self.alloc_owner();
                 let group = self.groups[home].id();
                 self.groups[home].held += 1;
                 self.pair.submit(runtime::Request::Attach { owner, group });
@@ -614,7 +577,11 @@ impl Scheduler {
         }
 
         if owners.is_empty() {
-            let elapsed_ms = began.elapsed().as_millis() as u64;
+            let elapsed_ms = self
+                .clock
+                .now()
+                .saturating_duration_since(began)
+                .as_millis() as u64;
             tracing::info!(
                 scheduler = self.index,
                 elapsed_ms,
@@ -652,7 +619,7 @@ impl Scheduler {
 
     /// Aborts any active prefix pin or prefix seed whose timeout expired.
     pub(super) fn expire_prefix_seed(&mut self) {
-        let now = Instant::now();
+        let now = self.clock.now();
         if self.prefix_pin.as_ref().is_some_and(|p| now >= p.deadline)
             && let Some(pin) = self.prefix_pin.take()
         {
@@ -711,7 +678,11 @@ impl Scheduler {
                 prefixes: seed.seeded_prefixes,
                 imported_blocks: seed.imported_blocks,
                 committed_blocks: seed.committed_blocks,
-                elapsed_ms: seed.began.elapsed().as_millis() as u64,
+                elapsed_ms: self
+                    .clock
+                    .now()
+                    .saturating_duration_since(seed.began)
+                    .as_millis() as u64,
             };
             tracing::info!(
                 scheduler = self.index,
@@ -878,6 +849,7 @@ impl Scheduler {
     fn finish_prefix_pin(&mut self, pin: PrefixPin) {
         let decls = self.serving.contexts().decls().to_vec();
         let mut ready = Vec::new();
+        let mut ready_owners = Vec::new();
         for (_, state) in pin.owners {
             if state.failed {
                 self.detaching.insert(state.owner, state.home);
@@ -887,6 +859,7 @@ impl Scheduler {
                 });
                 continue;
             }
+            ready_owners.push((state.owner, state.home));
             ready.push(PinnedSharedPrefix {
                 pred_session: self.session,
                 pred_owner: state.owner,
@@ -903,7 +876,17 @@ impl Scheduler {
                 tables: state.tables,
             });
         }
-        let _ = pin.reply.send(ready);
+        // If the orchestrator already timed out and dropped `reply`, detach every pinned helper
+        // owner immediately so no predecessor `groups[home].held` slot or buffer-pool pin leaks.
+        if pin.reply.send(ready).is_err() {
+            for (owner, home) in ready_owners {
+                self.detaching.insert(owner, home);
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+            }
+        }
     }
 
     fn abort_prefix_pin(&mut self, pin: PrefixPin) {
@@ -1106,17 +1089,21 @@ impl Scheduler {
             if committed_blocks > 0 {
                 // Ask the buffer pool for its updated catalogue so every target group learns the
                 // newly committed appended blocks and `KeyForm::Snapshot` checkpoints BEFORE
-                // `ready_promotion` returns and promotion opens.
-                self.list_catalogue(false);
-                let queued = self.listing.len();
+                // `ready_promotion` returns and promotion opens. Track only this seed's own
+                // `List` completion so unrelated in-flight `List` replies cannot complete early.
+                self.list_catalogue_for_seed();
                 if let Some(seed) = self.prefix_seed.as_mut() {
                     seed.seeded_prefixes = seeded_prefixes;
                     seed.imported_blocks = imported_blocks;
                     seed.committed_blocks = committed_blocks;
-                    seed.awaiting_lists = Some(queued);
+                    seed.awaiting_lists = Some(1);
                 }
             } else if let Some(seed) = self.prefix_seed.take() {
-                let elapsed_ms = seed.began.elapsed().as_millis() as u64;
+                let elapsed_ms = self
+                    .clock
+                    .now()
+                    .saturating_duration_since(seed.began)
+                    .as_millis() as u64;
                 tracing::info!(
                     scheduler = self.index,
                     imported_blocks,
@@ -1149,7 +1136,11 @@ impl Scheduler {
             prefixes: seed.seeded_prefixes,
             imported_blocks: seed.imported_blocks,
             committed_blocks: seed.committed_blocks,
-            elapsed_ms: seed.began.elapsed().as_millis() as u64,
+            elapsed_ms: self
+                .clock
+                .now()
+                .saturating_duration_since(seed.began)
+                .as_millis() as u64,
         });
     }
 
@@ -1165,8 +1156,8 @@ impl Scheduler {
     fn build_target_commits(&self, home: usize, prefix: &PinnedSharedPrefix) -> TargetCommits {
         let ver = self.serving.contexts().version();
         let decls = self.serving.contexts().decls();
-        let root = self.prefix_key_root(home);
-        let salt = isolation_salt(&root, prefix.isolation_key, prefix.adapter);
+        let root = self.key_root(home);
+        let salt = super::serving::isolation_salt(&root, prefix.isolation_key, prefix.adapter);
         let Some(chained) = Chained::new(
             salt,
             prefix.prompt_prefix.clone(),
@@ -1565,11 +1556,13 @@ pub(crate) fn seed_from_predecessors(
             );
             continue;
         }
+        let mut reachable = false;
         for pred_inbox in pred_schedulers {
             let (tx, rx) = crossbeam_channel::bounded(1);
             if pred_inbox.send(Message::PinSharedPrefixes(tx)).is_err() {
                 continue;
             }
+            reachable = true;
             match rx.recv_timeout(SEED_TIMEOUT) {
                 Ok(pinned) if !pinned.is_empty() => {
                     let owners: Vec<OwnerId> = pinned.iter().map(|p| p.pred_owner).collect();
@@ -1585,8 +1578,19 @@ pub(crate) fn seed_from_predecessors(
                         ?error,
                         "cross-layout prefix seed timed out or lost predecessor pin reply"
                     );
+                    // Close the race where the predecessor sent right after `recv_timeout` woke:
+                    // drop `rx` only after checking once, and unpin any late owners immediately.
+                    if let Ok(late) = rx.try_recv()
+                        && !late.is_empty()
+                    {
+                        let owners: Vec<OwnerId> = late.iter().map(|p| p.pred_owner).collect();
+                        let _ = pred_inbox.send(Message::UnpinSharedPrefixes(owners));
+                    }
                 }
             }
+        }
+        if !reachable {
+            unregister_epoch(deployment, pred_epoch);
         }
         // Only seed from the newest compatible active predecessor epoch.
         if !pinned_all.is_empty() {
@@ -1677,6 +1681,7 @@ mod tests {
     use crate::batch::cache::ContextPolicy;
     use crate::batch::capacity::CapturedShapes;
     use crate::batch::{Generations, Numerics, ScheduleOutput, Shape, StepMode};
+    use crate::scheduler::serving::isolation_salt;
     use crate::scheduler::tests::{built_in, capacity, tuned};
     use crate::scheduler::{Executor, Message, Scheduler};
 
@@ -1985,7 +1990,7 @@ mod tests {
 
         // Pre-populate predecessor's catalogue: appended classes 0 & 2 on device (held=1, host=0),
         // overwritten class 1 boundary snapshot at k=3 in host tier (held=0, host=1).
-        let pred_root = pred.prefix_key_root(0);
+        let pred_root = pred.key_root(0);
         let pred_salt = isolation_salt(&pred_root, Some(42), 0);
         let pred_ver = pred.serving.contexts().version();
         let pred_decls = pred.serving.contexts().decls().to_vec();
@@ -2172,7 +2177,7 @@ mod tests {
 
         // Target must now submit 7 `Request::Commit { after: [] }` under target's OWN `key_root`
         // (3 class-0 + 1 class-1 snapshot + 3 class-2 MTP).
-        let target_root = target.prefix_key_root(0);
+        let target_root = target.key_root(0);
         assert_ne!(target_root, pred_root);
         let target_salt = isolation_salt(&target_root, Some(42), 0);
         let target_ver = target.serving.contexts().version();
@@ -2468,7 +2473,7 @@ mod tests {
         let pinned = PinnedSharedPrefix {
             pred_session: 10,
             pred_owner: OwnerId(99),
-            pred_lend_root: same_target.prefix_lend_root(0),
+            pred_lend_root: same_target.lend_root(0),
             pred_numerics: Numerics(Key([0xAA; 32])),
             block_size: 4,
             contexts: vec![0, 1, 2],
@@ -2577,7 +2582,7 @@ mod tests {
         let mut lane2 = shared.clone();
         lane2.extend(3000..3008);
 
-        let pred_root = pred.prefix_key_root(0);
+        let pred_root = pred.key_root(0);
         let pred_salt = isolation_salt(&pred_root, None, 0);
         let pred_ver = pred.serving.contexts().version();
         let pred_decls = pred.serving.contexts().decls().to_vec();
@@ -2737,7 +2742,7 @@ mod tests {
 
         // Verify target's serving contexts learned the target-rooted shared snapshot at k=2.
         let target_chain = Chained::new(
-            isolation_salt(&target.prefix_key_root(0), None, 0),
+            isolation_salt(&target.key_root(0), None, 0),
             shared[..9].to_vec(),
             Vec::new(),
             4,
@@ -2786,7 +2791,7 @@ mod tests {
         let mut req_b2 = doc_b.clone();
         req_b2.extend([2011, 2012, 2013, 2014]);
 
-        let pred_root = pred.prefix_key_root(0);
+        let pred_root = pred.key_root(0);
         let pred_salt = isolation_salt(&pred_root, None, 0);
         let pred_ver = pred.serving.contexts().version();
         let pred_decls = pred.serving.contexts().decls().to_vec();
@@ -2971,5 +2976,255 @@ mod tests {
         assert_eq!(summary.imported_blocks, 14);
         assert_eq!(summary.committed_blocks, 13);
         assert_eq!(target.serving.contexts().shared_blocks(0).len(), 13);
+    }
+
+    /// Dropping the `PinSharedPrefixes` receiver (for example after an orchestrator timeout) must
+    /// immediately detach every pinned helper owner on the predecessor so no `groups[home].held`
+    /// slot or buffer-pool pin leaks (`S2-SCH-004`).
+    #[test]
+    fn pin_shared_prefixes_detaches_owners_when_reply_dropped() {
+        let (mut pred, mut pred_pool, pred_stamped) =
+            hybrid_scheduler(1, 10, 0x11, 0xAA, 1, true, true);
+        let shared: Vec<u32> = (100..113).collect();
+        let mut prompt1 = shared.clone();
+        prompt1.extend([201, 202, 203, 204]);
+        let mut prompt2 = shared.clone();
+        prompt2.extend([301, 302, 303, 304]);
+
+        let pred_root = pred.key_root(0);
+        let pred_salt = isolation_salt(&pred_root, None, 0);
+        let pred_ver = pred.serving.contexts().version();
+        let pred_decls = pred.serving.contexts().decls().to_vec();
+        let pred_chain = Chained::new(pred_salt, shared, Vec::new(), 4, pred_ver, &pred_decls)
+            .expect("pred Chained");
+
+        let mut pred_catalogue = Vec::new();
+        for &d in &pred_chain.block_digests()[0] {
+            pred_catalogue.push((Key(d.0), 0u8, 4u16, 0u8, 1u64, 0u64));
+        }
+        for &d in &pred_chain.block_digests()[2] {
+            pred_catalogue.push((Key(d.0), 2u8, 4u16, 0u8, 1u64, 0u64));
+        }
+        let pred_snap = pred_chain
+            .snapshot_digest(pred_ver, 1, 3)
+            .expect("pred snapshot k=3");
+        pred_catalogue.push((Key(pred_snap.0), 1u8, 4u16, 0u8, 1u64, 0u64));
+        finish_initial_list(&mut pred, &mut pred_pool, pred_catalogue);
+        let snap_id = pred.blocks.identity(Key(pred_snap.0), 1);
+        pred.take(hlse_core::serving::Catalogue::learned(
+            0,
+            vec![(snap_id, pred_snap, 1, KeyForm::Snapshot)],
+            Vec::new(),
+        ));
+        pred.perform();
+
+        for (req_id, prompt) in [(1u64, prompt1), (2u64, prompt2)] {
+            let gen_req = GenerationRequest {
+                request_id: RequestId(req_id),
+                trace: 0,
+                prompt_token_ids: prompt,
+                multimodal_inputs: Default::default(),
+                sampling: Default::default(),
+                max_und_tokens: 16,
+                priority: 0,
+                cache: Default::default(),
+                generated_token_ids: Vec::new(),
+                adapter: 0,
+                transfer: false,
+                lend: None,
+            };
+            pred.apply(Message::AddRequest(
+                Request::Generation(Box::new(gen_req)),
+                NonZeroU32::new(8).expect("non-zero"),
+                Vec::new(),
+            ));
+            pred.homes.insert(RequestId(req_id), 0);
+        }
+        pred.waiting.clear();
+        let _ = drain_requests(&mut pred_pool);
+
+        let (pin_tx, pin_rx) = crossbeam_channel::bounded(1);
+        pred.apply(Message::PinSharedPrefixes(pin_tx));
+        pred.step();
+        assert_eq!(pred.groups[0].held, 1, "helper owner occupies one slot");
+
+        // Orchestrator times out and drops `pin_rx` before the pins complete.
+        drop(pin_rx);
+
+        let mut helper_owner = None;
+        for (id, req) in drain_requests(&mut pred_pool) {
+            match req {
+                PoolRequest::Attach { owner, .. } => {
+                    helper_owner = Some(owner);
+                    push_completion(&mut pred_pool, id, Completion::Attached { slot: 3 });
+                }
+                PoolRequest::Pin { keys, .. } => {
+                    push_completion(
+                        &mut pred_pool,
+                        id,
+                        Completion::Pinned {
+                            blocks: vec![Vec::new(); keys.len()],
+                            host: 0,
+                        },
+                    );
+                }
+                other => panic!("unexpected pin request: {other:?}"),
+            }
+        }
+        pred.step();
+        assert!(pred.prefix_pin.is_none());
+
+        // `finish_prefix_pin` must immediately queue `Detach` via stamp -> `Submit`.
+        let stamped = take_stamped(&pred_stamped);
+        assert_eq!(stamped.len(), 1);
+        assert!(matches!(
+            stamped[0],
+            PoolRequest::Detach { owner, .. } if Some(owner) == helper_owner
+        ));
+        pred.apply(Message::Submit(stamped));
+        pred.step();
+        for (id, req) in drain_requests(&mut pred_pool) {
+            assert!(matches!(req, PoolRequest::Detach { .. }));
+            push_completion(&mut pred_pool, id, Completion::Done);
+        }
+        pred.step();
+        assert_eq!(
+            pred.groups[0].held, 0,
+            "dropped reply receiver must detach helper owner and release its group slot"
+        );
+    }
+
+    /// An unrelated in-flight `Listing::Catalogue { seed: false }` must NOT prematurely complete
+    /// `PrefixSeed` while its post-commit `seed: true` catalogue refresh is still pending
+    /// (`S2-SCH-004`).
+    #[test]
+    fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
+        let (mut target, mut target_pool, target_stamped) =
+            hybrid_scheduler(2, 20, 0x22, 0xAA, 2, false, true);
+        finish_initial_list(&mut target, &mut target_pool, Vec::new());
+
+        let shared: Vec<u32> = (100..113).collect();
+        let target_root = target.key_root(0);
+        let target_salt = isolation_salt(&target_root, None, 0);
+        let ver = target.serving.contexts().version();
+        let decls = target.serving.contexts().decls().to_vec();
+        let target_chain = Chained::new(target_salt, shared.clone(), Vec::new(), 4, ver, &decls)
+            .expect("target Chained");
+        let kv_key = Key(target_chain.block_digests()[0][0].0);
+
+        let prefix = PinnedSharedPrefix {
+            pred_session: 10,
+            pred_owner: OwnerId(99),
+            pred_lend_root: [0x11; 32],
+            pred_numerics: target.numerics,
+            block_size: 4,
+            contexts: target.contexts.clone(),
+            overwritten: target.overwritten.clone(),
+            decls,
+            prompt_prefix: shared,
+            isolation_key: None,
+            adapter: 0,
+            blocks: 1,
+            tables: vec![(0, 0, 1)],
+        };
+
+        let (seed_tx, seed_rx) = crossbeam_channel::bounded(1);
+        target.apply(Message::SeedSharedPrefixes(vec![prefix], seed_tx));
+        target.step();
+
+        let mut import_seen = false;
+        for (id, req) in drain_requests(&mut target_pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut target_pool, id, Completion::Attached { slot: 1 });
+                }
+                PoolRequest::Import { .. } => {
+                    import_seen = true;
+                    push_completion(
+                        &mut target_pool,
+                        id,
+                        Completion::Imported { pages: Vec::new() },
+                    );
+                }
+                other => panic!("unexpected import-phase req: {other:?}"),
+            }
+        }
+        assert!(import_seen, "seed Import must be posted");
+        target.step();
+
+        let commit_id = drain_requests(&mut target_pool)
+            .into_iter()
+            .find_map(|(id, req)| matches!(req, PoolRequest::Commit { .. }).then_some(id))
+            .expect("seed Commit posted");
+
+        // Queue an unrelated non-seed `list_catalogue(false)` BEFORE the commit finishes so
+        // `target.listing` holds `[Catalogue { seed: false }, Catalogue { seed: true }]` once
+        // the commit triggers `list_catalogue_for_seed()`. Because `List` needs the whole ring
+        // free, the unrelated `List` posts once `commit_id` completes below.
+        target.list_catalogue(false);
+        push_completion(&mut target_pool, commit_id, Completion::Committed);
+        target.step();
+        let stamped = take_stamped(&target_stamped);
+        assert_eq!(stamped.len(), 1);
+        target.apply(Message::Submit(stamped));
+        target.step();
+
+        let unrelated_list_id = drain_requests(&mut target_pool)
+            .into_iter()
+            .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(id))
+            .expect("unrelated list posted once Commit freed the ring");
+
+        // Completing the earlier unrelated empty `List` must NOT complete `PrefixSeed`, and must
+        // release ring room so `Detach` and the seed's own post-commit `List` post to the pool.
+        push_completion(
+            &mut target_pool,
+            unrelated_list_id,
+            Completion::Listing { keys: Vec::new() },
+        );
+        target.step();
+        assert!(
+            seed_rx.try_recv().is_err(),
+            "unrelated pre-commit catalogue list must not prematurely resolve PrefixSeed"
+        );
+        assert!(target.prefix_seed.is_some());
+
+        let mut seed_list_id = None;
+        for _ in 0..4 {
+            let reqs = drain_requests(&mut target_pool);
+            if reqs.is_empty() {
+                break;
+            }
+            for (id, req) in reqs {
+                match req {
+                    PoolRequest::Detach { .. } => {
+                        push_completion(&mut target_pool, id, Completion::Done);
+                    }
+                    PoolRequest::List => {
+                        seed_list_id = Some(id);
+                    }
+                    other => panic!("unexpected post-commit req: {other:?}"),
+                }
+            }
+            if seed_list_id.is_some() {
+                break;
+            }
+            target.step();
+        }
+        let seed_list_id = seed_list_id.expect("seed list posted after unrelated list completed");
+
+        // Completing the seed's own `List` learns the seeded key and resolves `PrefixSeed`.
+        push_completion(
+            &mut target_pool,
+            seed_list_id,
+            Completion::Listing {
+                keys: vec![(kv_key, 0u8, 4u16, 0u8, 1u64, 0u64)],
+            },
+        );
+        target.step();
+        let summary = seed_rx
+            .try_recv()
+            .expect("seed resolves once its own post-commit List completes");
+        assert_eq!(summary.committed_blocks, 1);
+        assert_eq!(target.serving.contexts().shared_blocks(0).len(), 1);
     }
 }

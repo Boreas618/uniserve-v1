@@ -179,7 +179,7 @@ impl Scheduler {
     ) -> Option<(u32, u64, u64, u64)> {
         let shape = self.layout_classes.get(usize::from(class))?;
         let &region = group.regions(class).first()?;
-        let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
+        let bytes = self.class_block_bytes(class);
         let block = self.block_size.max(1);
         let (fixed, most) = match shape.context {
             Some(runtime::Context::Appended { .. }) => {
@@ -414,9 +414,8 @@ impl Scheduler {
             .enumerate()
             .filter_map(|(ctx, &class)| {
                 let count = self.effective_unheld_named_count(index, ctx) as u64;
-                let shape = self.layout_classes.get(usize::from(class))?;
-                let bytes: u64 = shape.pages.iter().map(|(b, _)| *b).sum();
-                Some(count.saturating_mul(bytes))
+                let bytes = self.class_block_bytes(class);
+                (bytes > 0).then_some(count.saturating_mul(bytes))
             })
             .fold(0, u64::saturating_add);
         for (arena, bytes) in target.bytes() {
@@ -606,7 +605,6 @@ impl Scheduler {
         // size and at least [`RELIEF_WINDOW`], so the schedule's order chooses among more than it
         // takes while its work stays independent of the published blocks' count. Each block's
         // time is when it was released.
-        self.blocks.seed();
         let mut classes: Vec<u8> = self.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
@@ -1084,7 +1082,6 @@ impl Scheduler {
     /// request's blocks give way too, so that its resumption finds the room the shortage took
     /// rather than its own blocks.
     fn reclaim_unheld(&mut self, index: usize) {
-        self.blocks.seed();
         let mut classes: Vec<u8> = self.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
@@ -1302,7 +1299,7 @@ impl Scheduler {
         (step, wanted): (&Places, &Places),
         (room, after_moves, vacancy): (&Places, &Places, Option<&[Vacancy]>),
     ) {
-        let now = std::time::Instant::now();
+        let now = self.clock.now();
         let should_warn = match self.shortage_warned.get(&id) {
             Some(&(at, _)) => {
                 now.saturating_duration_since(at) >= std::time::Duration::from_secs(1)
@@ -1350,7 +1347,7 @@ impl Scheduler {
                 // Per page size ([`ShortSize`]).
                 ?pages,
                 // The page sizes the allocator's last answer placed nowhere: the class that lacked.
-                unplaced = ?self.allocator.unplaced(),
+                unplaced = ?self.allocator.unplaced_all(),
                 published = self.blocks.len(),
                 published_held = held_blocks,
                 published_unheld = self.blocks.len() - held_blocks,
@@ -1364,7 +1361,7 @@ impl Scheduler {
                 top,
                 answer,
                 ?pages,
-                unplaced = ?self.allocator.unplaced(),
+                unplaced = ?self.allocator.unplaced_all(),
                 published = self.blocks.len(),
                 published_held = held_blocks,
                 published_unheld = self.blocks.len() - held_blocks,
@@ -1591,6 +1588,9 @@ impl Scheduler {
     /// there, the first request named resumes whenever its record alone fits, so the rule
     /// trades no livelock for starvation.
     pub(in crate::scheduler) fn readmit(&mut self, named: Vec<RequestId>) {
+        // Track blocked groups so a stalled/full group preserves per-group FIFO ordering without
+        // head-of-line blocking preempted requests belonging to other groups with spare room.
+        let mut blocked_groups = std::collections::HashSet::new();
         for id in named {
             if !self.preempted.contains(&id) || !self.serving.preempted().contains(&id.0) {
                 continue;
@@ -1598,20 +1598,26 @@ impl Scheduler {
             let Some(&home) = self.homes.get(&id) else {
                 continue;
             };
+            if blocked_groups.contains(&home) {
+                continue;
+            }
             // A reservation of it withdrawn before the pool answered its `Grow` waits for that
             // answer, which may still change what the pool holds at its positions.
             if self.serving.unanswered(id.0) {
-                return;
+                blocked_groups.insert(home);
+                continue;
             }
             // No resumption on a group short since the last decision (vLLM admits no waiting
             // request in a step that preempted): the published blocks no request holds give way
             // to the short request's pages first (a short `Grow` reclaims them,
             // [`Scheduler::relieve`]).
             if self.shortages.contains(&home) {
-                return;
+                blocked_groups.insert(home);
+                continue;
             }
             if self.spare_positions(home) < self.waiting_record(id) {
-                return;
+                blocked_groups.insert(home);
+                continue;
             }
             self.preempted.remove(&id);
             self.take(Input::Resume { request: id.0 });

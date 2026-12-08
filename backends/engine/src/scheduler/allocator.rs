@@ -251,8 +251,6 @@ struct LedgerAllocator {
     /// The context of each context class, by class number: a demand names its context by class
     /// and the allocator reads it by its index in the model's declaration.
     contexts: Vec<Option<usize>>,
-    /// The tiers the deployment registered, by their number on the wire.
-    tiers: Vec<String>,
     /// Whether the serving instance was called since it was made: it may have learned the pages
     /// of the arenas it named, which a later statement of the pool's may change.
     called: bool,
@@ -288,7 +286,6 @@ struct LedgerAllocator {
 pub(super) struct Allocator {
     instances: Vec<LedgerAllocator>,
     arena_to_instance: BTreeMap<u32, usize>,
-    last_unplaced: usize,
 }
 
 impl Allocator {
@@ -343,7 +340,6 @@ impl Allocator {
         Ok(Self {
             instances,
             arena_to_instance,
-            last_unplaced: 0,
         })
     }
 
@@ -356,18 +352,23 @@ impl Allocator {
         arena: Option<u32>,
         demands: &[runtime::Demand],
         held: &Option<Vec<runtime::Page>>,
-    ) -> usize {
+    ) -> Result<usize, Fault> {
         if self.instances.len() == 1 {
-            return 0;
+            return Ok(0);
         }
-        arena
+        let target_arena = arena
             .or_else(|| demands.first().map(|d| d.arena))
             .or_else(|| {
                 held.as_ref()
                     .and_then(|pages| pages.first().map(|p| p.arena))
-            })
-            .and_then(|a| self.arena_to_instance.get(&a).copied())
-            .unwrap_or(0)
+            });
+        match target_arena.and_then(|a| self.arena_to_instance.get(&a).copied()) {
+            Some(idx) => Ok(idx),
+            None => Err(Fault::Illegal(format!(
+                "allocator upcall named unknown arena {target_arena:?} across {} ledgers",
+                self.instances.len()
+            ))),
+        }
     }
 
     pub(super) fn resized(&mut self, arena: u32, bytes: u64) {
@@ -439,20 +440,24 @@ impl Allocator {
         held: Option<Vec<runtime::Page>>,
         requests: impl Fn(OwnerId) -> Option<RequestId>,
     ) -> Result<Vec<runtime::Request>, Fault> {
-        let idx = self.target_for_upcall(arena, demands, &held);
-        let answers = self.instances[idx].answer((question, migrate), demands, held, requests)?;
-        if !migrate {
-            self.last_unplaced = idx;
-        }
-        Ok(answers)
+        let idx = self.target_for_upcall(arena, demands, &held)?;
+        self.instances[idx].answer((question, migrate), demands, held, requests)
     }
 
-    pub(super) fn unplaced(&self) -> &[u64] {
-        self.instances[self.last_unplaced].unplaced()
+    pub(super) fn unplaced_all(&self) -> Vec<u64> {
+        self.instances
+            .iter()
+            .flat_map(|instance| instance.unplaced().iter().copied())
+            .collect()
     }
 
-    pub(super) fn unplaced_places(&self) -> &BTreeMap<(u32, u64, u64), u64> {
-        self.instances[self.last_unplaced].unplaced_places()
+    pub(super) fn unplaced_places_for_upcall(
+        &self,
+        arena: Option<u32>,
+        demands: &[runtime::Demand],
+    ) -> Option<&BTreeMap<(u32, u64, u64), u64>> {
+        let idx = self.target_for_upcall(arena, demands, &None).ok()?;
+        Some(self.instances[idx].unplaced_places())
     }
 
     pub(super) fn freed(
@@ -636,7 +641,6 @@ impl LedgerAllocator {
             records,
             fuel,
             contexts,
-            tiers: Vec::new(),
             called: false,
             indexed: BTreeMap::new(),
             unstarted: BTreeMap::new(),
@@ -1253,12 +1257,7 @@ impl LedgerAllocator {
             optional: demand.optional,
             copy_of: demand.copy_of.map(|location| match location {
                 runtime::Location::Page(page) => Location::Page(page_of(&page)),
-                runtime::Location::Tier(tier) => Location::Tier(
-                    self.tiers
-                        .get(tier as usize)
-                        .cloned()
-                        .unwrap_or_else(|| tier.to_string()),
-                ),
+                runtime::Location::Tier(tier) => Location::Tier(tier.to_string()),
             }),
         }
     }
@@ -1300,19 +1299,14 @@ impl LedgerAllocator {
         Ok(Asked::Offsets(offsets))
     }
 
-    /// A move as the pool takes it: its destination a place or a registered tier by number.
+    /// A move as the pool takes it: its destination a place in an arena.
     fn move_of(&self, moved: Move) -> Result<(runtime::Page, runtime::Location), Fault> {
         let to = match moved.to {
             Location::Page(page) => runtime::Location::Page(wire_page(&page)),
             Location::Tier(name) => {
-                let number = self
-                    .tiers
-                    .iter()
-                    .position(|tier| *tier == name)
-                    .ok_or_else(|| {
-                        Fault::Illegal(format!("the allocator moves a page to tier `{name}`, which the deployment does not register"))
-                    })?;
-                runtime::Location::Tier(u32::try_from(number).unwrap_or(u32::MAX))
+                return Err(Fault::Illegal(format!(
+                    "the allocator moves a page to tier `{name}`, which the deployment does not register"
+                )));
             }
         };
         Ok((wire_page(&moved.page), to))

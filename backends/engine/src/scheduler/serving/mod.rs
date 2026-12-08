@@ -37,10 +37,10 @@
 //!
 //! The driver gives the machine `MoveGroup` for a request the schedule's answer places on another
 //! group than its own (that work is formed in no step: the request moves first), `Lend` for a
-//! request submitted to transfer once its first token is committed, and an arrival's `import` for
-//! one submitted with a lend. It gives none of the host tier's inputs (`Store`, `Demote`,
-//! `Prefetch`). A request's input images are inputs of its arrival, whose blocks each step that
-//! reaches them encodes before its forward ([`super::images`]).
+//! request submitted to transfer once its first token is committed, `Store` / `Demote` for
+//! host-tier offloading and eviction, and an arrival's `import` for one submitted with a lend.
+//! It does not issue `Prefetch`. A request's input images are inputs of its arrival, whose blocks
+//! each step that reaches them encodes before its forward ([`super::images`]).
 
 mod admit;
 mod adoption;
@@ -66,6 +66,7 @@ use storage::runtime::{self, Completion, GroupId, OwnerId};
 use crate::batch::{BatchId, ScheduleOutput};
 use crate::package::Waiting;
 
+pub(super) use admit::isolation_salt;
 pub(super) use adoption::Adoptions;
 pub(super) use blocks::{Moving, Pinning, Publishing};
 pub(super) use bounds::Bound;
@@ -133,9 +134,21 @@ pub(super) struct Loading {
 impl Scheduler {
     /// Performs every output the machine queued, feeding back what answers at once (the model's
     /// `next`); the step's `Grow`s leave together, stamped per group; the tokens committed are
-    /// sent at the end.
-    pub(super) fn perform(&mut self) {
+    /// sent at the end. Returns `(granted_reclaims, schedule_faulted)`.
+    pub(super) fn perform(&mut self) -> (u64, bool) {
+        self.perform_into(None)
+    }
+
+    /// Performs every output the machine queued, optionally recording every `Output::Store` key
+    /// queued into `issued_stores`, and returns `(granted_reclaims, schedule_faulted)`.
+    pub(super) fn perform_into(
+        &mut self,
+        mut issued_stores: Option<&mut HashSet<storage::Key>>,
+    ) -> (u64, bool) {
         let mut grows = Vec::new();
+        let mut emitted = Vec::new();
+        let mut granted_reclaims: u64 = 0;
+        let mut faulted = false;
         while let Some(output) = self.serving.next() {
             match output {
                 Output::Admit(admit) => {
@@ -148,14 +161,20 @@ impl Scheduler {
                 Output::Publish(publish) => self.publish(publish),
                 Output::Map(map) => self.map(&map),
                 Output::Release(release) => self.release(&release),
-                Output::Reclaim(reclaim) => self.reclaimed(&reclaim),
+                Output::Reclaim(reclaim) => {
+                    if self.reclaimed(&reclaim) {
+                        granted_reclaims += 1;
+                    }
+                }
                 Output::Emit(emit) => {
                     let id = RequestId(emit.request());
                     match emit.into_event() {
                         Emitted::Tokens(tokens) => {
                             self.count_committed(id, tokens.len());
                             if let Some(entry) = self.cache.get_mut(&id) {
-                                entry.generated.extend_from_slice(&tokens);
+                                if entry.unsent.is_empty() && !tokens.is_empty() {
+                                    emitted.push(id);
+                                }
                                 entry.unsent.extend(tokens);
                             }
                         }
@@ -171,9 +190,18 @@ impl Scheduler {
                 }
                 Output::Lend(lend) => self.lend(lend),
                 Output::Import(import) => self.import(import),
-                Output::Store(store) => self.store(store),
+                Output::Store(store) => {
+                    if let Some(key) = self.store(store)
+                        && let Some(issued) = issued_stores.as_deref_mut()
+                    {
+                        issued.insert(key);
+                    }
+                }
                 Output::Prefetch(_) => self.unasked("prefetch host-tier blocks", 0),
-                Output::Fault(fault) => self.schedule_failed(illegal(&fault)),
+                Output::Fault(fault) => {
+                    faulted = true;
+                    self.schedule_failed(illegal(&fault));
+                }
             }
         }
         self.grow(grows);
@@ -182,16 +210,17 @@ impl Scheduler {
         if std::mem::take(&mut self.block_events) {
             self.close_block_event(&BlockEvent::Flush);
         }
-        let unsent: Vec<RequestId> = self
-            .cache
-            .iter()
-            .filter(|(_, entry)| !entry.unsent.is_empty())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in unsent {
-            self.send_tokens(id);
+        for id in emitted {
+            if self
+                .cache
+                .get(&id)
+                .is_some_and(|entry| !entry.unsent.is_empty())
+            {
+                self.send_tokens(id);
+            }
         }
         self.respond_to_drain();
+        (granted_reclaims, faulted)
     }
 
     /// `Admit`: the request's admission is recorded; its owner was attached as it arrived
@@ -670,7 +699,7 @@ impl Scheduler {
             }
         }
 
-        let key = launch.step() << 16 | (index as u64 & 0xffff);
+        let key = (launch.step(), index);
         let mut submitted = 0;
         let now = Instant::now();
         for (function, mut positions) in parts {
@@ -704,7 +733,7 @@ impl Scheduler {
             };
             super::spans::placed(batch.id.0, self.answer_asked_ns, forming);
             super::spans::formed(&batch, forming, &self.cache);
-            self.next_batch += 1;
+            let _ = self.alloc_batch();
             self.batches.insert(batch.id, (key, positions));
             // The batch takes the group's next sequence now, whether it is submitted at once or
             // waits for a place in the group's queue: the batches reach the executor in this
@@ -743,8 +772,9 @@ impl Scheduler {
             return;
         };
         let function: std::borrow::Cow<'static, str> = function.into();
+        let id = self.alloc_batch();
         let batch = ScheduleOutput {
-            id: BatchId(self.next_batch),
+            id,
             group,
             function: function.clone(),
             // Stamped as every batch is (`Scheduler::seal`): the worker runs it under the
@@ -765,7 +795,6 @@ impl Scheduler {
             media: Vec::new(),
             new_slots: Vec::new(),
         };
-        self.next_batch += 1;
         self.groups[index].submitted += 1;
         self.queued_at.insert(batch.id.0, service::span::now());
         // If the front queued batch is waiting on a pin or clone copy, place the empty carrier
@@ -1022,7 +1051,12 @@ impl Scheduler {
             loaded_bytes = loaded_bytes.saturating_add(self.class_block_bytes(class));
         }
         if !filled.is_empty() {
-            let load_ms = loading.started.elapsed().as_secs_f64() * 1e3;
+            let load_ms = self
+                .clock
+                .now()
+                .saturating_duration_since(loading.started)
+                .as_secs_f64()
+                * 1e3;
             let lower_bound_ms = self
                 .host_link_bytes_per_second
                 .filter(|&bps| bps > 0)
@@ -1091,7 +1125,7 @@ impl Scheduler {
         let id = RequestId(forget.request());
         self.shortage_warned.remove(&id);
         let home = self.homes.remove(&id);
-        let Some(entry) = self.cache.remove(&id) else {
+        let Some(entry) = self.remove_entry(id) else {
             self.unhold(home);
             return;
         };
@@ -1100,8 +1134,8 @@ impl Scheduler {
         // count, then release in descending `(context, index)` order so leaf/tail blocks enter the
         // oldest end of each class's LRU queue ahead of earlier prefix blocks (protecting block 0
         // of a prefix hash chain).
-        for ((ctx, _), (group, key)) in entry.adopted_shared {
-            self.adopted_holders.decrement(group, ctx, key);
+        for (_, (group, key)) in entry.adopted_shared {
+            self.adopted_holders.decrement(group, key);
         }
         let mut unheld_shared = false;
         {
@@ -1126,20 +1160,7 @@ impl Scheduler {
             }
         }
         if unheld_shared && let Some(home) = home {
-            let mut ro_arenas = Vec::new();
-            if let Some(group) = self.groups.get(home) {
-                for &class in &self.contexts {
-                    if let Some(&reg) = group.regions(class).first()
-                        && let Some((_, ro)) = self.dual_pair(self.arena(reg))
-                        && !ro_arenas.contains(&ro)
-                    {
-                        ro_arenas.push(ro);
-                    }
-                }
-            }
-            for ro in ro_arenas {
-                self.expand_donor_freed(ro);
-            }
+            self.notify_group_ro_donor_freed(home);
         }
         // A load under way into the owner, or waiting to start, ends with it: the machine
         // forgot the request.
@@ -1590,56 +1611,12 @@ impl Scheduler {
             }
             (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
                 if let Some(pending) = self.importing.remove(owner) {
-                    let import = pending.token;
-                    let id = RequestId(import.request());
-                    let (_, top) = import.positions();
-                    let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
-                    let blocks = tables.iter().map(|(_, _, count)| u64::from(*count)).sum();
-                    let input = if top < record {
-                        // The wait for room, from the import's beginning to its submission, and
-                        // the copy, from the submission to the pool's answer, whose stages the
-                        // Storage Server's logs of the import break down.
-                        let submitted = pending.submitted_at.unwrap_or(pending.began);
-                        let waited_ms = submitted
-                            .saturating_duration_since(pending.began)
-                            .as_millis() as u64;
-                        let elapsed_ms = submitted.elapsed().as_millis() as u64;
-                        tracing::info!(
-                            request = id.0,
-                            blocks,
-                            waited_ms,
-                            elapsed_ms,
-                            realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
-                            "a handoff's import landed"
-                        );
-                        self.count_import(Some(blocks));
-                        // The import wrote the state after the lent positions into each
-                        // overwritten context's live page (and, when they cross a block's end,
-                        // brought the checkpoint its step's commit holds in place of the one the
-                        // admission mapped): the request continues from its live page and
-                        // restores no checkpoint. A failed import keeps the restore, since the
-                        // request then computes the positions from the mapped prefix's
-                        // checkpoint.
-                        if let Some(entry) = self.cache.get_mut(&id) {
-                            entry.restore = None;
-                            entry.strays.extend(
-                                tables
-                                    .iter()
-                                    .filter(|(class, at, _)| {
-                                        *at == 0 && self.overwritten.contains(class)
-                                    })
-                                    .map(|(class, at, _)| (*class, *at)),
-                            );
-                        }
-                        self.adopted.remove(owner);
-                        self.adoptions_done.remove(owner);
-                        import.imported(Vec::new())
-                    } else {
-                        self.count_import(None);
-                        self.release_adopted(*owner);
-                        import.failed()
-                    };
-                    self.take(input);
+                    self.complete_import(
+                        *owner,
+                        pending.token,
+                        tables,
+                        Some((pending.began, pending.submitted_at)),
+                    );
                     self.perform();
                     self.wake_short_imports();
                     if !self.serving.has_pending_imports() {
@@ -1712,7 +1689,7 @@ impl Scheduler {
                             .into_iter()
                             .partition(|key| !self.asked_idle.contains(key));
                         if !waiting.is_empty() {
-                            let now = Instant::now();
+                            let now = self.clock.now();
                             let count = waiting.len();
                             let should_warn = match self.aside_warned {
                                 Some((at, _, _)) => {
@@ -1814,7 +1791,7 @@ impl Scheduler {
                         self.allocator
                             .answer((question, migrate), arena, &demands, held, |_| None)
                     } else {
-                        let owners = &self.owners_index();
+                        let owners = &self.owner_to_request;
                         self.allocator
                             .answer((question, migrate), arena, &demands, held, |owner| {
                                 owners.get(&owner).copied()
@@ -1825,9 +1802,13 @@ impl Scheduler {
                 // When an `allocate` answer leaves demands unplaced in either half of a dual-arena
                 // pair (`[rw, ro]`), trigger free-pool expansion, same-side LRU eviction in `ro`,
                 // or cross-frontier migration immediately.
-                if !migrate && answers.is_ok() {
+                if !migrate
+                    && answers.is_ok()
+                    && let Some(unplaced_map) =
+                        self.allocator.unplaced_places_for_upcall(arena, &demands)
+                {
                     let mut unplaced_by_arena: BTreeMap<u32, Places> = BTreeMap::new();
-                    for (&(arena, bytes, align), &count) in self.allocator.unplaced_places() {
+                    for (&(arena, bytes, align), &count) in unplaced_map {
                         if count > 0 {
                             unplaced_by_arena
                                 .entry(arena)
@@ -1941,20 +1922,36 @@ impl Scheduler {
         }
     }
 
-    /// Every owner's request.
-    fn owners_index(&self) -> HashMap<OwnerId, RequestId> {
-        self.cache
-            .iter()
-            .filter_map(|(id, entry)| entry.owner.map(|(owner, _)| (owner, *id)))
-            .collect()
+    /// Updates request `id`'s buffer-pool owner, keeping the O(1) `owner_to_request` index synced.
+    pub(in crate::scheduler) fn set_entry_owner(
+        &mut self,
+        id: RequestId,
+        owner: OwnerId,
+        group: GroupId,
+    ) {
+        if let Some(entry) = self.cache.get_mut(&id) {
+            if let Some((previous, _)) = entry.owner.replace((owner, group)) {
+                self.owner_to_request.remove(&previous);
+            }
+            self.owner_to_request.insert(owner, id);
+        }
     }
 
-    /// The request `owner` acts for.
+    /// Removes request `id` from `self.cache`, keeping `owner_to_request` in sync.
+    pub(in crate::scheduler) fn remove_entry(
+        &mut self,
+        id: RequestId,
+    ) -> Option<super::entry::Entry> {
+        let entry = self.cache.remove(&id)?;
+        if let Some((owner, _)) = entry.owner {
+            self.owner_to_request.remove(&owner);
+        }
+        Some(entry)
+    }
+
+    /// The request `owner` acts for, in O(1).
     pub(in crate::scheduler::serving) fn request_of(&self, owner: OwnerId) -> Option<RequestId> {
-        self.cache
-            .iter()
-            .find(|(_, entry)| entry.owner.is_some_and(|(known, _)| known == owner))
-            .map(|(id, _)| *id)
+        self.owner_to_request.get(&owner).copied()
     }
 
     /// Ends request `id`, a prerequisite of whose step the pool refused, with an error: the
