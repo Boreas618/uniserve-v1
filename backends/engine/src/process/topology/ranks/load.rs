@@ -2032,6 +2032,7 @@ fn plan_load(
         Stream::new(device)
     }
     .with_context(|| format!("creating device {}'s stream", device.0))?;
+    let growing_region = region.is_none();
     let graphs = Graphs::load_planning(stream, Arc::clone(kernels), inputs, profiles, region)?;
 
     let member = match union {
@@ -2141,6 +2142,17 @@ fn plan_load(
     let region = graphs
         .planning_held()
         .context("the load planning graphs hold their planning region")?;
+    // Ensure a growing `PlanningRegion` reaches at least the pure-CPU profiled peak across all
+    // buckets (including wide `64×8192` prefill tiers skipped during co-resident replacement) so
+    // skipping heavy co-resident GPU planning kernels never shrinks the standing workspace ceiling.
+    if growing_region {
+        let full_peak = graphs.planning_peak(&all_buckets);
+        if full_peak > region.bytes() {
+            region
+                .grow_to(full_peak)
+                .context("sizing the planning region to the full profiled peak")?;
+        }
+    }
     // Drop the temporary load-planning runner and flush deferred CUDA releases so any
     // pre-growth planning allocations replaced during the walks are freed before the division
     // measures this process's device memory.
