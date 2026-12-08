@@ -1,4 +1,4 @@
-//! The copies of a handoff's arena pages between replicas of any two layouts, through a copy
+//! The copies of a migration's arena pages between replicas of any two layouts, through a copy
 //! manifest.
 //!
 //! A page of a device arena lies inside a rank's units, at any offset its allocator chose, and
@@ -92,8 +92,8 @@ struct ClassTemplate {
     transfer_secs_per_block: f64,
 }
 
-/// Bounded in-memory cache of verified 1-block [`ClassTemplate`]s reused across concurrent handoff
-/// imports sharing the same layout, GPU topology, and link calibration.
+/// Bounded in-memory cache of verified 1-block [`ClassTemplate`]s reused across concurrent
+/// migration imports sharing the same layout, GPU topology, and link calibration.
 #[derive(Default)]
 pub(super) struct TemplateCache {
     entries: HashMap<[u8; 32], ClassTemplate>,
@@ -149,7 +149,7 @@ struct RankView<'a> {
     endpoint: Option<&'a str>,
 }
 
-/// Builds the full link bandwidth table for a handoff manifest, adding calibrated remote-source
+/// Builds the full link bandwidth table for a migration manifest, adding calibrated remote-source
 /// and remote-target links beyond local `calibration.links`.
 fn build_links(
     source: &BTreeMap<u32, Rank>,

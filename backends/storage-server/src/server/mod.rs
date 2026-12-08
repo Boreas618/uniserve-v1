@@ -128,7 +128,7 @@ impl Client {
 fn is_high_priority(request: &Request) -> bool {
     match request {
         // Serving hot path, delegated copy/transfer/connector completions, reclaim progress,
-        // resource releases, measurement windows, and live KV session/handoff operations.
+        // resource releases, measurement windows, and live KV session/migration operations.
         Request::LocalCopyDone { .. }
         | Request::Reclaimed { .. }
         | Request::WindowBegin { .. }
@@ -269,7 +269,7 @@ pub struct Server {
     /// weight moves and session authority ([`ledger`]).
     ledger: DeviceStorage,
     /// Monotonic counter incremented on every ledger, storage-table, or GPU-total mutation so a
-    /// handover's pre-copied ledger snapshot stays valid across the boundary without re-encoding.
+    /// switchover's pre-copied ledger snapshot stays valid across the boundary without re-encoding.
     ledger_version: u64,
     /// What the ledger's numbers of deployments, scopes, locations and claimants stand for.
     names: Names,
@@ -1265,85 +1265,104 @@ impl Server {
             .role
             .clone()
             .ok_or_else(|| invalid("a request precedes the client's hello"))?;
-        match (request, role) {
-            (Request::List, _) => Ok(Handling::ok(Response::Listing(Box::new(self.listing())))),
-            (Request::Weights { deployment }, role @ Role::Peer { .. }) => {
-                Self::peer_of(&role, deployment)?;
-                self.retained_weights(deployment)
+
+        // Multi-role / cross-role requests handled uniformly across caller roles.
+        match request {
+            Request::List => {
+                return Ok(Handling::ok(Response::Listing(Box::new(self.listing()))));
             }
-            // A process of this host that places an epoch's ranks on its GPUs before any of them
-            // starts (`engine --describe`) reads what the host retains as an operator: it holds
-            // no claim, and the read retains nothing.
-            (Request::Weights { deployment }, Role::Operator) if local => {
-                self.retained_weights(deployment)
+            Request::Status => {
+                return match &self.readiness {
+                    Some(readiness) => {
+                        Ok(Handling::ok(Response::Status(Box::new(readiness.clone()))))
+                    }
+                    None => Err(resource(io::Error::other("the server does not serve yet"))),
+                };
             }
-            (Request::Status, _) => match &self.readiness {
-                Some(readiness) => Ok(Handling::ok(Response::Status(Box::new(readiness.clone())))),
-                None => Err(resource(io::Error::other("the server does not serve yet"))),
+            Request::Usage { gpus } => {
+                let deployment = match &role {
+                    Role::Head { deployment, .. } => Some(deployment.as_str()),
+                    Role::Worker { scope, .. } => Some(scope.deployment.as_str()),
+                    Role::Transfer | Role::Peer { .. } | Role::Operator | Role::Connector => None,
+                };
+                let quotas = self.quotas_for(Some(id), gpus, deployment);
+                let tasks = deployment
+                    .map(|deployment| self.transfers.totals(deployment))
+                    .unwrap_or_default();
+                return Ok(Handling::ok(Response::Usage(Usage {
+                    quotas,
+                    host: self.host_storage().map_err(resource)?,
+                    tasks,
+                })));
+            }
+            Request::Peers { secret } => return self.admit_peers(id, &role, *secret),
+            Request::Submit { .. }
+            | Request::OpenSession { .. }
+            | Request::CloseSession { .. }
+            | Request::Cancel { .. }
+            | Request::Throttle { .. } => return self.transfer_request(id, request, &role),
+            _ => {}
+        }
+
+        match role {
+            Role::Head {
+                deployment,
+                epoch,
+                generation,
+                claim,
+            } => self.handle_head_request(
+                (id, request_id),
+                local,
+                (&deployment, epoch, generation, claim),
+                request,
+            ),
+            Role::Worker { scope, epoch, .. } => {
+                self.handle_worker_request((id, request_id), local, pid, scope, epoch, request)
+            }
+            Role::Transfer => self.handle_transfer_role((id, request_id), request, descriptors),
+            role @ Role::Peer { .. } => self.handle_peer_request(id, &role, request),
+            Role::Connector => match request {
+                Request::Finished { task, results } => {
+                    self.finished(*task, results);
+                    Ok(Handling::Response(Response::Finished, Vec::new()))
+                }
+                _ => Err(invalid(&format!(
+                    "{} is not a request of {role:?}",
+                    <&str>::from(request)
+                ))),
             },
-            (Request::Claim { .. }, Role::Head { .. }) if !local => Err(invalid(
-                "a deployment is claimed at its host's server, not from another host",
-            )),
-            (
-                Request::Submit { .. }
-                | Request::OpenSession { .. }
-                | Request::CloseSession { .. }
-                | Request::Cancel { .. }
-                | Request::Throttle { .. },
-                role,
-            ) => self.transfer_request(id, request, &role),
-            (
-                Request::Measured { .. }
-                | Request::Copied { .. }
-                | Request::Registered { .. }
-                | Request::Deregistered { .. },
-                Role::Transfer,
-            ) => self.transfer_report(request),
-            (
-                Request::Expose {
-                    deployment,
-                    ranges,
-                    transport,
-                    write,
-                },
-                role @ Role::Peer { .. },
-            ) => {
-                Self::peer_of(&role, deployment)?;
-                self.expose(id, deployment, ranges, *transport, *write)
-            }
-            (Request::Unexpose { exposure, land }, Role::Peer { .. }) => {
-                Ok(self.unexpose(id, *exposure, *land))
-            }
-            (Request::Peers { secret }, role) => self.admit_peers(id, &role, *secret),
-            (Request::Finished { task, results }, Role::Connector) => {
-                self.finished(*task, results);
-                Ok(Handling::Response(Response::Finished, Vec::new()))
-            }
-            (
-                Request::Open(open),
-                Role::Head {
-                    deployment,
-                    epoch,
-                    generation,
-                    claim,
-                },
-            ) => {
+            Role::Operator => match request {
+                // A process of this host that places an epoch's ranks on its GPUs before any of
+                // them starts (`engine --describe`) reads what the host retains as an operator: it
+                // holds no claim, and the read retains nothing.
+                Request::Weights { deployment } if local => self.retained_weights(deployment),
+                Request::Configure { settings } => self.configure(settings),
+                _ => Err(invalid(&format!(
+                    "{} is not a request of {role:?}",
+                    <&str>::from(request)
+                ))),
+            },
+        }
+    }
+
+    /// Dispatches a [`Role::Head`] request for `(deployment, epoch, generation, claim)`.
+    fn handle_head_request(
+        &mut self,
+        (id, request_id): (ClientId, u64),
+        local: bool,
+        (deployment, epoch, generation, claim): (&str, u64, u64, Option<Claim>),
+        request: &Request,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        match request {
+            Request::Open(open) => {
                 if !local {
                     return Err(invalid(
                         "a session is opened on the host: its queue pairs travel as descriptors",
                     ));
                 }
-                self.open_session(id, (&deployment, epoch, generation), claim, open)
+                self.open_session(id, (deployment, epoch, generation), claim, open)
             }
-            (
-                Request::Close,
-                Role::Head {
-                    deployment,
-                    epoch,
-                    generation,
-                    ..
-                },
-            ) => {
+            Request::Close => {
                 if !local {
                     return Err(invalid("a session is closed on the host that opened it"));
                 }
@@ -1359,67 +1378,45 @@ impl Server {
                     _ => Ok(Handling::Response(Response::Closed, Vec::new())),
                 }
             }
-            (
-                Request::PlaceRemote {
-                    region,
-                    memory,
-                    part,
-                    endpoint,
-                    runs,
-                    layout,
-                },
-                Role::Head {
-                    deployment,
-                    epoch,
-                    claim,
-                    ..
-                },
-            ) => {
+            Request::PlaceRemote {
+                region,
+                memory,
+                part,
+                endpoint,
+                runs,
+                layout,
+            } => {
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
-                self.session_claim(&deployment, epoch, claim)?;
+                self.session_claim(deployment, epoch, claim)?;
                 self.sessions.place_remote(
                     id,
-                    (&deployment, epoch),
+                    (deployment, epoch),
                     (region, memory, *part),
                     (endpoint, layout.clone()),
                     runs,
                 )
             }
-            (
-                Request::Grant {
-                    region,
-                    segment,
-                    first,
-                    units,
-                    following,
-                },
-                Role::Head {
-                    deployment,
-                    epoch,
-                    claim,
-                    ..
-                },
-            ) => {
+            Request::Grant {
+                region,
+                segment,
+                first,
+                units,
+                following,
+            } => {
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
-                self.session_claim(&deployment, epoch, claim)?;
-                let holders = self.segment_holders(&deployment);
-                // The run: the request's first segment, then each that follows it.
+                self.session_claim(deployment, epoch, claim)?;
+                let holders = self.segment_holders(deployment);
                 let run = std::iter::once((*segment, *units))
                     .chain(following.iter().copied())
                     .collect();
                 self.sessions
-                    .grant(id, (&deployment, epoch), region, (*first, run), holders)
+                    .grant(id, (deployment, epoch), region, (*first, run), holders)
             }
-            (
-                Request::Withdraw { region, segment },
-                Role::Head {
-                    deployment, epoch, ..
-                },
-            ) => {
+            Request::Withdraw { region, segment } => {
                 // A withdrawal only takes memory out of the session, so its opener makes one
                 // under any claim: an engine whose epoch was retired withdraws its segments
                 // before its ranks release them.
@@ -1427,65 +1424,41 @@ impl Server {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
                 self.sessions
-                    .withdraw(id, (&deployment, epoch), region, *segment)
+                    .withdraw(id, (deployment, epoch), region, *segment)
             }
-            (
-                Request::Segments { region },
-                Role::Head {
-                    deployment, epoch, ..
-                },
-            ) => {
+            Request::Segments { region } => {
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
-                self.sessions.segments(id, (&deployment, epoch), region)
+                self.sessions.segments(id, (deployment, epoch), region)
             }
-            (
-                Request::Tail {
-                    region,
-                    bound_bytes,
-                },
-                Role::Head {
-                    deployment, epoch, ..
-                },
-            ) => {
+            Request::Tail {
+                region,
+                bound_bytes,
+            } => {
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
                 self.sessions
-                    .tail(id, (&deployment, epoch), region, *bound_bytes)
+                    .tail(id, (deployment, epoch), region, *bound_bytes)
             }
-            (
-                Request::AttachHost(attach),
-                Role::Head {
-                    deployment,
-                    epoch,
-                    claim,
-                    ..
-                },
-            ) => {
+            Request::AttachHost(attach) => {
                 if !local {
                     return Err(invalid("a session's host region is attached on its host"));
                 }
-                self.session_claim(&deployment, epoch, claim)?;
-                self.sessions.attach_host(id, (&deployment, epoch), attach)
+                self.session_claim(deployment, epoch, claim)?;
+                self.sessions.attach_host(id, (deployment, epoch), attach)
             }
-            (
-                Request::DetachHost { region },
-                Role::Head {
-                    deployment, epoch, ..
-                },
-            ) => {
+            Request::DetachHost { region } => {
                 if !local {
                     return Err(invalid("a session's host region is detached on its host"));
                 }
                 let (retired, released) =
-                    self.sessions
-                        .detach_host(id, (&deployment, epoch), region)?;
+                    self.sessions.detach_host(id, (deployment, epoch), region)?;
                 self.release_host_parts(released);
                 Ok(Handling::ok(Response::HostDetached { retired }))
             }
-            (Request::Reclaimed { gpu, exhausted }, Role::Head { epoch, .. }) => {
+            Request::Reclaimed { gpu, exhausted } => {
                 if !local || epoch == 0 {
                     return Err(invalid(
                         "reclaimed must be reported by a local engine head (epoch > 0)",
@@ -1493,14 +1466,11 @@ impl Server {
                 }
                 self.reclaimed(id, *gpu, *exhausted)
             }
-            (
-                Request::LocalCopyDone {
-                    number,
-                    ok,
-                    fallback,
-                },
-                Role::Head { epoch, .. },
-            ) => {
+            Request::LocalCopyDone {
+                number,
+                ok,
+                fallback,
+            } => {
                 if !local || epoch == 0 {
                     return Err(invalid(
                         "local_copy_done must be reported by a local engine head (epoch > 0)",
@@ -1508,156 +1478,128 @@ impl Server {
                 }
                 self.local_copy_done(id, *number, *ok, *fallback)
             }
-            (
-                Request::ExpirePending { deployment, epoch },
-                Role::Head {
-                    deployment: caller_deployment,
-                    ..
-                },
-            ) => {
-                if !local || deployment != &caller_deployment {
+            Request::ExpirePending {
+                deployment: target_deployment,
+                epoch: target_epoch,
+            } => {
+                if !local || target_deployment != deployment {
                     return Err(invalid(
                         "expire_pending must name the caller's own deployment on this host",
                     ));
                 }
-                self.expire_pending_for(deployment, *epoch)
+                self.expire_pending_for(target_deployment, *target_epoch)
             }
-            (
-                Request::Borrow {
-                    deployment,
-                    session,
-                    owner,
-                },
-                role @ Role::Peer { .. },
-            ) => {
-                Self::peer_of(&role, deployment)?;
-                self.sessions
-                    .borrow_lend(id, deployment, (*session, *owner))
-            }
-            (
-                Request::Return {
-                    deployment,
-                    session,
-                    owner,
-                },
-                role @ Role::Peer { .. },
-            ) => {
-                Self::peer_of(&role, deployment)?;
-                self.sessions
-                    .return_lend(id, deployment, (*session, *owner))
-            }
-            (
-                Request::Pages {
-                    region,
-                    part,
-                    pages,
-                    upload,
-                },
-                Role::Head { deployment, .. },
-            ) => self.pages_for(id, &deployment, (region, *part), pages, *upload),
-            (Request::Configure { settings }, Role::Operator) => self.configure(settings),
-            (
-                Request::Claim {
-                    claimant,
-                    scopes,
-                    epoch,
-                    retire,
-                },
-                Role::Head { deployment, .. },
-            ) => {
+            Request::Pages {
+                region,
+                part,
+                pages,
+                upload,
+            } => self.pages_for(id, deployment, (region, *part), pages, *upload),
+            Request::Claim {
+                claimant,
+                scopes,
+                epoch: claim_epoch,
+                retire,
+            } => {
+                if !local {
+                    return Err(invalid(
+                        "a deployment is claimed at its host's server, not from another host",
+                    ));
+                }
                 let (handling, rolled_back) =
-                    self.claim(id, &deployment, (*claimant, scopes), *epoch, retire)?;
+                    self.claim(id, deployment, (*claimant, scopes), *claim_epoch, retire)?;
                 // A claim that waits for fences has retired nothing yet: it is taken again. One
                 // that was taken may have retired epochs or rolled trials back, ending their
                 // storage: what they left in the pool's tables leaves with it.
                 if !matches!(handling, Handling::Wait) {
-                    self.reclaim_segments(&deployment);
-                    let dep_id = self.names.deployment_id(&deployment);
+                    self.reclaim_segments(deployment);
+                    let dep_id = self.names.deployment_id(deployment);
                     for &old in retire {
                         self.reclaim_epoch_retired(dep_id, old);
                     }
                     self.on_any_gpu_space_freed();
                 }
                 for old in rolled_back {
-                    self.sessions.roll_back(&deployment, old);
+                    self.sessions.roll_back(deployment, old);
                 }
                 Ok(handling)
             }
-            (Request::Publish { epochs }, Role::Head { deployment, .. }) => {
-                let (handling, newly) = self.publish_epochs(id, &deployment, epochs)?;
-                for epoch in newly {
-                    self.sessions.commit_update(&deployment, epoch);
+            Request::Publish { epochs } => {
+                let (handling, newly) = self.publish_epochs(id, deployment, epochs)?;
+                for published in newly {
+                    self.sessions.commit_update(deployment, published);
                 }
                 Ok(handling)
             }
-            (Request::Unclaim { epoch, scopes }, Role::Head { deployment, .. }) => {
-                self.unclaim(id, &deployment, *epoch, scopes)
+            Request::Unclaim {
+                epoch: unclaim_epoch,
+                scopes,
+            } => self.unclaim(id, deployment, *unclaim_epoch, scopes),
+            Request::KeepWeights { epochs, cache_keys } => {
+                self.keep_weights(id, deployment, epochs, cache_keys)
             }
-            (Request::KeepWeights { epochs, cache_keys }, Role::Head { deployment, .. }) => {
-                self.keep_weights(id, &deployment, epochs, cache_keys)
+            Request::Offload { epoch: move_epoch } => {
+                self.begin_move((id, request_id), deployment, *move_epoch, true)
             }
-            (Request::Offload { epoch }, Role::Head { deployment, .. }) => {
-                self.begin_move((id, request_id), &deployment, *epoch, true)
+            Request::Restore { epoch: move_epoch } => {
+                self.begin_move((id, request_id), deployment, *move_epoch, false)
             }
-            (Request::Restore { epoch }, Role::Head { deployment, .. }) => {
-                self.begin_move((id, request_id), &deployment, *epoch, false)
+            Request::Program { program } => match program {
+                None => Ok(Handling::ok(Response::Programmed { start: None })),
+                Some(_) => Err(invalid("Storage Server executes no KV program packages")),
+            },
+            Request::ProgramRecords => Ok(Handling::ok(Response::ProgramRecords {
+                records: Vec::new(),
+            })),
+            Request::Spans { since } => {
+                let spans = service::span::spans_in(&service::span::records(), *since, None);
+                Ok(Handling::ok(Response::Spans { spans }))
             }
-            (
-                Request::Allocated {
-                    request,
-                    bytes,
-                    fabric,
-                    failure,
-                },
-                Role::Transfer,
-            ) => {
-                let descriptor = descriptors.into_iter().next();
-                self.allocated(*request, (*bytes, *fabric), failure.as_deref(), descriptor);
-                Ok(Handling::Response(Response::Noted, Vec::new()))
+            Request::Hits { chains } => {
+                if !self.directory.has_leader() && self.directory.needs_local_refresh() {
+                    match self.sessions.holdings() {
+                        Ok(holdings) => self.directory.record_local(holdings),
+                        Err(error) => {
+                            tracing::warn!(%error, "the buffer pools' holdings are not read");
+                        }
+                    }
+                }
+                let shapes = self.sessions.deployment_shapes(deployment);
+                let hits = self.directory.hits(deployment, chains, &shapes);
+                Ok(Handling::ok(Response::Hits { hits }))
             }
-            (
-                Request::AllocatedBatch {
-                    request,
-                    storages,
-                    failure,
-                },
-                Role::Transfer,
-            ) => {
-                self.worker_allocated_batch(*request, storages, failure.as_deref(), descriptors);
-                Ok(Handling::Response(Response::Noted, Vec::new()))
-            }
-            (Request::Released { storages }, Role::Transfer) => {
-                self.released(storages);
-                self.on_any_gpu_space_freed();
-                Ok(Handling::Response(Response::Noted, Vec::new()))
-            }
-            (Request::Usage { gpus }, role) => {
-                let deployment = match &role {
-                    Role::Head { deployment, .. } => Some(deployment.clone()),
-                    Role::Worker { scope, .. } => Some(scope.deployment.clone()),
-                    Role::Transfer | Role::Peer { .. } | Role::Operator | Role::Connector => None,
-                };
-                let quotas = self.quotas_for(Some(id), gpus, deployment.as_deref());
-                let tasks = deployment
-                    .as_deref()
-                    .map(|deployment| self.transfers.totals(deployment))
-                    .unwrap_or_default();
-                Ok(Handling::ok(Response::Usage(Usage {
-                    quotas,
-                    host: self.host_storage().map_err(resource)?,
-                    tasks,
-                })))
-            }
-            (
-                Request::Quota {
-                    gpu,
-                    total,
-                    limit,
-                    outside_limit,
-                    reservations,
-                },
-                Role::Worker { scope, .. },
-            ) => self.reserve(
+            _ => Err(invalid(&format!(
+                "{} is not a request of {:?}",
+                <&str>::from(request),
+                Role::Head {
+                    deployment: deployment.to_owned(),
+                    epoch,
+                    generation,
+                    claim,
+                }
+            ))),
+        }
+    }
+
+    /// Dispatches a [`Role::Worker`] request for `(scope, epoch)`.
+    fn handle_worker_request(
+        &mut self,
+        (id, request_id): (ClientId, u64),
+        local: bool,
+        pid: i32,
+        scope: ::storage::protocol::Scope,
+        epoch: u64,
+        request: &Request,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        if let Request::Quota {
+            gpu,
+            total,
+            limit,
+            outside_limit,
+            reservations,
+        } = request
+        {
+            return self.reserve(
                 (id, request_id),
                 tensors::Reserver::Worker {
                     deployment: scope.deployment,
@@ -1665,41 +1607,23 @@ impl Server {
                 *gpu,
                 (*total, *limit, *outside_limit),
                 reservations,
-            ),
-            (
-                Request::Quota {
-                    gpu,
-                    total,
-                    reservations,
-                    ..
-                },
-                Role::Transfer,
-            ) => self.reserve(
-                (id, request_id),
-                tensors::Reserver::Transfer,
-                *gpu,
-                (*total, None, None),
-                reservations,
-            ),
-            (Request::WindowBegin { gpu }, Role::Worker { .. }) if local => self.window_begin(
+            );
+        }
+        if !local {
+            return Err(invalid("a worker connects on its host"));
+        }
+        match request {
+            Request::WindowBegin { gpu } => self.window_begin(
                 (id, request_id),
                 hlse_core::device_storage::WindowOwner::Proc(id),
                 *gpu,
             ),
-            (Request::WindowBegin { gpu }, Role::Transfer) => self.window_begin(
-                (id, request_id),
-                hlse_core::device_storage::WindowOwner::TransferServer,
-                *gpu,
-            ),
-            (
-                Request::WindowEnd {
-                    gpu,
-                    total,
-                    tag,
-                    bytes,
-                },
-                Role::Worker { .. },
-            ) if local => self.window_end(
+            Request::WindowEnd {
+                gpu,
+                total,
+                tag,
+                bytes,
+            } => self.window_end(
                 id,
                 hlse_core::device_storage::WindowOwner::Proc(id),
                 *gpu,
@@ -1707,23 +1631,7 @@ impl Server {
                 *tag,
                 *bytes,
             ),
-            (
-                Request::WindowEnd {
-                    gpu,
-                    total,
-                    tag,
-                    bytes,
-                },
-                Role::Transfer,
-            ) => self.window_end(
-                id,
-                hlse_core::device_storage::WindowOwner::TransferServer,
-                *gpu,
-                *total,
-                *tag,
-                *bytes,
-            ),
-            (Request::RequestReclaim { gpu, bytes }, Role::Worker { .. }) if local => {
+            Request::RequestReclaim { gpu, bytes } => {
                 let caller = self.proc_dep_epoch(id);
                 self.request_reclaim(
                     (id, request_id),
@@ -1733,119 +1641,199 @@ impl Server {
                     *bytes,
                 )
             }
-            (Request::RequestReclaim { gpu, bytes }, Role::Transfer) => self.request_reclaim(
+            Request::Retain { keys, at } => self.retain(id, keys, at),
+            Request::Unretain { keys, at } => self.unretain(id, keys, at),
+            Request::Get { keys, mode, at } => self.get(id, keys, *mode, at),
+            Request::Allocate {
+                location,
+                bytes,
+                segment,
+            } => self.allocate((id, request_id), *location, *bytes, *segment),
+            Request::AllocateBatch { location, sizes } => {
+                self.allocate_batch((id, request_id), *location, sizes)
+            }
+            Request::Put { storages, tensors } => self.put(id, storages, tensors),
+            Request::Derive {
+                tensors,
+                spans,
+                rounds,
+            } => self.begin_derive(
+                (id, request_id),
+                &scope.deployment,
+                tensors,
+                (spans, rounds),
+            ),
+            Request::PeerWeights { endpoint } => {
+                self.peer_weights((id, request_id), &scope.deployment, endpoint)
+            }
+            Request::Promote { keys } => self.promote(id, keys),
+            Request::Release { keys } => self.release(id, keys),
+            Request::Place {
+                region,
+                memory,
+                part,
+                runs,
+                layout,
+            } => {
+                if !self.current(id) {
+                    return Err(tensors::stale(pid, &scope, epoch));
+                }
+                self.sessions.place(
+                    (&scope.deployment, epoch),
+                    (region, memory, *part),
+                    runs,
+                    layout.clone(),
+                )
+            }
+            Request::HostPart {
+                region,
+                part,
+                bytes,
+                numa_node,
+            } => {
+                if !self.current(id) {
+                    return Err(tensors::stale(pid, &scope, epoch));
+                }
+                self.host_part(&scope.deployment, (region, *part), *bytes, *numa_node)
+            }
+            _ => Err(invalid(&format!(
+                "{} is not a worker request",
+                <&str>::from(request)
+            ))),
+        }
+    }
+
+    /// Dispatches a [`Role::Transfer`] report, storage lifecycle callback, or device window RPC.
+    fn handle_transfer_role(
+        &mut self,
+        (id, request_id): (ClientId, u64),
+        request: &Request,
+        descriptors: Vec<OwnedFd>,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        match request {
+            Request::Measured { .. }
+            | Request::Copied { .. }
+            | Request::Registered { .. }
+            | Request::Deregistered { .. } => self.transfer_report(request),
+            Request::Allocated {
+                request,
+                bytes,
+                fabric,
+                failure,
+            } => {
+                let descriptor = descriptors.into_iter().next();
+                self.allocated(*request, (*bytes, *fabric), failure.as_deref(), descriptor);
+                Ok(Handling::Response(Response::Noted, Vec::new()))
+            }
+            Request::AllocatedBatch {
+                request,
+                storages,
+                failure,
+            } => {
+                self.worker_allocated_batch(*request, storages, failure.as_deref(), descriptors);
+                Ok(Handling::Response(Response::Noted, Vec::new()))
+            }
+            Request::Released { storages } => {
+                self.released(storages);
+                self.on_any_gpu_space_freed();
+                Ok(Handling::Response(Response::Noted, Vec::new()))
+            }
+            Request::Quota {
+                gpu,
+                total,
+                reservations,
+                ..
+            } => self.reserve(
+                (id, request_id),
+                tensors::Reserver::Transfer,
+                *gpu,
+                (*total, None, None),
+                reservations,
+            ),
+            Request::WindowBegin { gpu } => self.window_begin(
+                (id, request_id),
+                hlse_core::device_storage::WindowOwner::TransferServer,
+                *gpu,
+            ),
+            Request::WindowEnd {
+                gpu,
+                total,
+                tag,
+                bytes,
+            } => self.window_end(
+                id,
+                hlse_core::device_storage::WindowOwner::TransferServer,
+                *gpu,
+                *total,
+                *tag,
+                *bytes,
+            ),
+            Request::RequestReclaim { gpu, bytes } => self.request_reclaim(
                 (id, request_id),
                 hlse_core::device_storage::WindowOwner::TransferServer,
                 None,
                 *gpu,
                 *bytes,
             ),
-            (Request::Program { program }, Role::Head { .. }) => match program {
-                None => Ok(Handling::ok(Response::Programmed { start: None })),
-                Some(_) => Err(invalid("Storage Server executes no KV program packages")),
-            },
-            (Request::ProgramRecords, Role::Head { .. }) => {
-                Ok(Handling::ok(Response::ProgramRecords {
-                    records: Vec::new(),
-                }))
+            _ => Err(invalid(&format!(
+                "{} is not a request of {:?}",
+                <&str>::from(request),
+                Role::Transfer
+            ))),
+        }
+    }
+
+    /// Dispatches a cross-host [`Role::Peer`] request after verifying deployment authorization.
+    fn handle_peer_request(
+        &mut self,
+        id: ClientId,
+        role: &Role,
+        request: &Request,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        match request {
+            Request::Weights { deployment } => {
+                Self::peer_of(role, deployment)?;
+                self.retained_weights(deployment)
             }
-            (Request::Spans { since }, Role::Head { .. }) => {
-                let spans = service::span::spans_in(&service::span::records(), *since, None);
-                Ok(Handling::ok(Response::Spans { spans }))
+            Request::Expose {
+                deployment,
+                ranges,
+                transport,
+                write,
+            } => {
+                Self::peer_of(role, deployment)?;
+                self.expose(id, deployment, ranges, *transport, *write)
             }
-            (
-                Request::Holdings {
-                    deployment,
-                    node,
-                    tiers,
-                },
-                role @ Role::Peer { .. },
-            ) => {
-                Self::peer_of(&role, deployment)?;
+            Request::Unexpose { exposure, land } => Ok(self.unexpose(id, *exposure, *land)),
+            Request::Borrow {
+                deployment,
+                session,
+                owner,
+            } => {
+                Self::peer_of(role, deployment)?;
+                self.sessions
+                    .borrow_lend(id, deployment, (*session, *owner))
+            }
+            Request::Return {
+                deployment,
+                session,
+                owner,
+            } => {
+                Self::peer_of(role, deployment)?;
+                self.sessions
+                    .return_lend(id, deployment, (*session, *owner))
+            }
+            Request::Holdings {
+                deployment,
+                node,
+                tiers,
+            } => {
+                Self::peer_of(role, deployment)?;
                 self.directory
                     .record(deployment, node.clone(), Some(id), tiers.clone());
                 Ok(Handling::ok(Response::Recorded))
             }
-            (Request::Hits { chains }, Role::Head { deployment, .. }) => {
-                if !self.directory.has_leader() && self.directory.needs_local_refresh() {
-                    match self.sessions.holdings() {
-                        Ok(holdings) => self.directory.record_local(holdings),
-                        Err(error) => {
-                            tracing::warn!(%error, "the buffer pools' holdings are not read");
-                        }
-                    }
-                }
-                let shapes = self.sessions.deployment_shapes(&deployment);
-                let hits = self.directory.hits(&deployment, chains, &shapes);
-                Ok(Handling::ok(Response::Hits { hits }))
-            }
-            (request, Role::Worker { scope, epoch, .. }) => {
-                if !local {
-                    return Err(invalid("a worker connects on its host"));
-                }
-                match request {
-                    Request::Retain { keys, at } => self.retain(id, keys, at),
-                    Request::Unretain { keys, at } => self.unretain(id, keys, at),
-                    Request::Get { keys, mode, at } => self.get(id, keys, *mode, at),
-                    Request::Allocate {
-                        location,
-                        bytes,
-                        segment,
-                    } => self.allocate((id, request_id), *location, *bytes, *segment),
-                    Request::AllocateBatch { location, sizes } => {
-                        self.allocate_batch((id, request_id), *location, sizes)
-                    }
-                    Request::Put { storages, tensors } => self.put(id, storages, tensors),
-                    Request::Derive {
-                        tensors,
-                        spans,
-                        rounds,
-                    } => self.begin_derive(
-                        (id, request_id),
-                        &scope.deployment,
-                        tensors,
-                        (spans, rounds),
-                    ),
-                    Request::PeerWeights { endpoint } => {
-                        self.peer_weights((id, request_id), &scope.deployment, endpoint)
-                    }
-                    Request::Promote { keys } => self.promote(id, keys),
-                    Request::Release { keys } => self.release(id, keys),
-                    Request::Place {
-                        region,
-                        memory,
-                        part,
-                        runs,
-                        layout,
-                    } => {
-                        if !self.current(id) {
-                            return Err(tensors::stale(pid, &scope, epoch));
-                        }
-                        self.sessions.place(
-                            (&scope.deployment, epoch),
-                            (region, memory, *part),
-                            runs,
-                            layout.clone(),
-                        )
-                    }
-                    Request::HostPart {
-                        region,
-                        part,
-                        bytes,
-                        numa_node,
-                    } => {
-                        if !self.current(id) {
-                            return Err(tensors::stale(pid, &scope, epoch));
-                        }
-                        self.host_part(&scope.deployment, (region, *part), *bytes, *numa_node)
-                    }
-                    _ => Err(invalid(&format!(
-                        "{} is not a worker request",
-                        <&str>::from(request)
-                    ))),
-                }
-            }
-            (request, role) => Err(invalid(&format!(
+            _ => Err(invalid(&format!(
                 "{} is not a request of {role:?}",
                 <&str>::from(request)
             ))),
@@ -2166,7 +2154,7 @@ impl Server {
         }
     }
 
-    /// Marks the ledger, storage table, or GPU totals changed since the last handover snapshot.
+    /// Marks the ledger, storage table, or GPU totals changed since the last switchover snapshot.
     pub(super) fn note_ledger_change(&mut self) {
         self.ledger_version = self.ledger_version.wrapping_add(1);
     }

@@ -191,6 +191,183 @@ pub(super) struct TransfersSnapshot {
     totals: Vec<(String, Vec<TaskTotal>)>,
 }
 
+/// Read-mostly host hardware calibration reported by the Transfer Server (`Request::Measured`),
+/// timed task overhead, and persistent CUDA context / VMM granularity tables.
+#[derive(Default)]
+struct HostCalibration {
+    /// Measured bandwidth of every host-local link and timed links from other hosts.
+    links: Vec<LinkBandwidth>,
+    /// Aggregate bandwidth each host end sustains over all of its links at once.
+    ends: Vec<EndBandwidth>,
+    /// Timed remote READ rates into each end of this host.
+    reads: Vec<::storage::protocol::ReadBandwidth>,
+    /// Host hardware plugin platform description, shared-rate link pools, and pitched-copy row
+    /// rates (`storage::hardware`).
+    platform: Option<::storage::protocol::Platform>,
+    pools: Vec<::storage::protocol::PoolBandwidth>,
+    rows: Vec<::storage::protocol::RowBandwidth>,
+    /// Fixed per-task overhead in nanoseconds timed once host links arrive ([`Server::time_task`]).
+    task_ns: Option<u64>,
+    /// Whether the connected Transfer Server's task cost was timed, or is being timed.
+    timed: bool,
+    /// Transfer Server CUDA context bytes per GPU: a host-level figure kept across restarts and
+    /// switchovers so quotas reserve room while the next Transfer Server starts.
+    contexts: Vec<ContextBytes>,
+    /// Exact CUDA VMM allocation granularity (`cuMemGetAllocationGranularity`) per GPU.
+    granularities: BTreeMap<[u8; 16], u64>,
+    /// Whether the connected Transfer Server has reported its initial [`Request::Measured`].
+    measured: bool,
+}
+
+impl HostCalibration {
+    fn with_contexts(contexts: Vec<ContextBytes>) -> Self {
+        Self {
+            contexts,
+            ..Self::default()
+        }
+    }
+
+    fn as_session_calibration(&self) -> super::sessions::Calibration<'_> {
+        super::sessions::Calibration {
+            links: &self.links,
+            ends: &self.ends,
+            reads: &self.reads,
+            pools: &self.pools,
+            rows: &self.rows,
+            task_ns: self.task_ns.unwrap_or(0),
+        }
+    }
+
+    fn gpu_granularity(&self, gpu: [u8; 16]) -> u64 {
+        self.granularities.get(&gpu).copied().unwrap_or(1).max(1)
+    }
+
+    fn has_context_gpu(&self, gpu: [u8; 16]) -> bool {
+        self.contexts.iter().any(|context| context.gpu == gpu)
+    }
+
+    fn host_link(&self, gpu: [u8; 16]) -> Option<u64> {
+        let link = Link {
+            source: LinkEnd::Host,
+            destination: LinkEnd::Device { gpu },
+        };
+        self.links
+            .iter()
+            .find(|measured| measured.link == link)
+            .map(|measured| measured.bytes_per_second)
+    }
+
+    /// Merges a Transfer Server `Request::Measured` report; returns `true` if the host-to-host
+    /// link arrived for the first time and the server should time fixed task overhead now.
+    #[allow(clippy::too_many_arguments)]
+    fn record_measured(
+        &mut self,
+        links: &[LinkBandwidth],
+        ends: &[EndBandwidth],
+        reads: &[::storage::protocol::ReadBandwidth],
+        contexts: &[ContextBytes],
+        platform: &Option<::storage::protocol::Platform>,
+        pools: &[::storage::protocol::PoolBandwidth],
+        rows: &[::storage::protocol::RowBandwidth],
+        granularities: &[([u8; 16], u64)],
+    ) -> bool {
+        self.measured = true;
+        for measured in links {
+            match self
+                .links
+                .iter_mut()
+                .find(|entry| entry.link == measured.link)
+            {
+                Some(entry) => entry.clone_from(measured),
+                None => self.links.push(measured.clone()),
+            }
+        }
+        for measured in ends {
+            match self.ends.iter_mut().find(|entry| entry.end == measured.end) {
+                Some(entry) => entry.clone_from(measured),
+                None => self.ends.push(measured.clone()),
+            }
+        }
+        for measured in reads {
+            match self
+                .reads
+                .iter_mut()
+                .find(|entry| entry.destination == measured.destination)
+            {
+                Some(entry) => entry.clone_from(measured),
+                None => self.reads.push(measured.clone()),
+            }
+        }
+        if platform.is_some() {
+            self.platform.clone_from(platform);
+        }
+        for measured in pools {
+            match self
+                .pools
+                .iter_mut()
+                .find(|entry| entry.pool.kind == measured.pool.kind)
+            {
+                Some(entry) => entry.clone_from(measured),
+                None => self.pools.push(measured.clone()),
+            }
+        }
+        for measured in rows {
+            match self
+                .rows
+                .iter_mut()
+                .find(|entry| entry.class == measured.class)
+            {
+                Some(entry) => entry.clone_from(measured),
+                None => self.rows.push(measured.clone()),
+            }
+        }
+        for context in contexts {
+            tracing::info!(
+                gpu = %platform::DeviceUuid(context.gpu),
+                bytes = context.bytes,
+                "the Transfer Server's CUDA context"
+            );
+            match self
+                .contexts
+                .iter_mut()
+                .find(|entry| entry.gpu == context.gpu)
+            {
+                Some(entry) => *entry = *context,
+                None => self.contexts.push(*context),
+            }
+        }
+        for &(gpu, granularity) in granularities {
+            if granularity > 0 {
+                self.granularities.insert(gpu, granularity);
+            }
+        }
+        let host = Link {
+            source: LinkEnd::Host,
+            destination: LinkEnd::Host,
+        };
+        if !self.timed && links.iter().any(|measured| measured.link == host) {
+            self.timed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears per-process link/pool measurements on disconnect while preserving host-level CUDA
+    /// context sizes and VMM granularities across Transfer Server restarts.
+    fn clear_on_disconnect(&mut self) {
+        self.links.clear();
+        self.ends.clear();
+        self.reads.clear();
+        self.platform = None;
+        self.pools.clear();
+        self.rows.clear();
+        self.task_ns = None;
+        self.timed = false;
+        self.measured = false;
+    }
+}
+
 /// The Transfer Server process, its connection and its tasks.
 pub(super) struct Transfers {
     pub(super) process: Process,
@@ -202,45 +379,15 @@ pub(super) struct Transfers {
     next_session: u64,
     /// The allocations the connected Transfer Server was given.
     given: BTreeSet<Allocation>,
-    /// Incremented whenever `given` changes, so a handover's ledger pre-copy detects stale
+    /// Incremented whenever `given` changes, so a switchover's ledger pre-copy detects stale
     /// snapshots before placing the boundary.
     given_version: u64,
     /// The storages the connected Transfer Server was given an allocation of, until the server
     /// frees them: after the server took the allocation back, the Transfer Server may still
     /// hold it for a task or its mappings for the reclaimer ([`Server::mapped_freed`]).
     mapped: BTreeSet<StorageId>,
-    /// What it measured: every link of this host when it started, and the
-    /// links from other hosts it timed since.
-    links: Vec<LinkBandwidth>,
-    /// What each end of this host sustains over all of its links at once.
-    ends: Vec<EndBandwidth>,
-    /// The rate of READs from another host into each end of this host its calibration timed.
-    reads: Vec<::storage::protocol::ReadBandwidth>,
-    /// The platform the host's hardware plugin describes, the rate of each pool of links that
-    /// share one rate across ends, and the rates of pitched copies by row width, as the
-    /// calibration measured them (`storage::hardware`); none on a host no plugin describes.
-    platform: Option<::storage::protocol::Platform>,
-    pools: Vec<::storage::protocol::PoolBandwidth>,
-    rows: Vec<::storage::protocol::RowBandwidth>,
-    /// The fixed cost of one task, in nanoseconds, as the server timed it once the connected
-    /// Transfer Server reported its links ([`Server::time_task`]).
-    task_ns: Option<u64>,
-    /// Whether the connected Transfer Server's task cost was timed, or is being timed.
-    timed: bool,
-    /// The device storage the Transfer Server's CUDA context takes on each GPU of the host, as
-    /// the host's calibration states it: what every quota of a GPU keeps room for while no
-    /// Transfer Server holds the context there (`Quota::transfer_context`). A figure of the
-    /// host, not of one Transfer Server process: it is known from the calibration the
-    /// supervisor launches each Transfer Server with, before the first connects, and stays
-    /// through a Transfer Server's end and restart and through the server's exec, so no
-    /// storage takes the context's room while the next Transfer Server starts. A Transfer
-    /// Server's report ([`Request::Measured`]) restates it.
-    contexts: Vec<ContextBytes>,
-    /// Exact CUDA VMM hardware allocation granularity (`cuMemGetAllocationGranularity`) per GPU,
-    /// reported by the Transfer Server at startup without creating a CUDA context.
-    granularities: BTreeMap<[u8; 16], u64>,
-    /// Whether the connected Transfer Server has reported its initial [`Request::Measured`].
-    measured: bool,
+    /// Measured host link/end/pool/row calibration, CUDA context sizes, and VMM granularities.
+    calibration: HostCalibration,
     /// Buffer pool transfers that arrived while the Transfer Server was still starting up after
     /// server launch or exec, dispatched once it connects or fails to start.
     pub(super) pending_pool_transfers: Vec<PendingPoolTransfer>,
@@ -306,14 +453,7 @@ impl Transfers {
     /// What the connected Transfer Server measured and the task cost the server timed, which an
     /// import's copy manifest plans by; a task of no timed cost counts nothing.
     pub(super) fn calibration(&self) -> super::sessions::Calibration<'_> {
-        super::sessions::Calibration {
-            links: &self.links,
-            ends: &self.ends,
-            reads: &self.reads,
-            pools: &self.pools,
-            rows: &self.rows,
-            task_ns: self.task_ns.unwrap_or(0),
-        }
+        self.calibration.as_session_calibration()
     }
 
     pub(super) fn new(process: Process) -> Self {
@@ -333,17 +473,7 @@ impl Transfers {
             given: BTreeSet::new(),
             given_version: 0,
             mapped: BTreeSet::new(),
-            links: Vec::new(),
-            ends: Vec::new(),
-            reads: Vec::new(),
-            platform: None,
-            pools: Vec::new(),
-            rows: Vec::new(),
-            task_ns: None,
-            timed: false,
-            contexts,
-            granularities: BTreeMap::new(),
-            measured: false,
+            calibration: HostCalibration::with_contexts(contexts),
             pending_pool_transfers: Vec::new(),
             exposures: Exposures::new(),
             lingering: BTreeMap::new(),
@@ -365,7 +495,9 @@ impl Transfers {
     /// measured contexts (which `OpenSession` validates GPUs against).
     pub(super) fn awaiting_measurement(&self) -> bool {
         self.starting()
-            || (self.client.is_some() && !self.measured && self.process.child().is_some())
+            || (self.client.is_some()
+                && !self.calibration.measured
+                && self.process.child().is_some())
     }
 
     /// What `deployment`'s tasks copied, by priority, highest first; the
@@ -429,22 +561,23 @@ impl Transfers {
                 .map(|(number, client)| (*number, *client))
                 .collect(),
             next_session: self.next_session,
-            links: self.links.clone(),
-            ends: self.ends.clone(),
-            reads: self.reads.clone(),
+            links: self.calibration.links.clone(),
+            ends: self.calibration.ends.clone(),
+            reads: self.calibration.reads.clone(),
             mapped: self.mapped.iter().copied().collect(),
-            platform: self.platform.clone(),
-            pools: self.pools.clone(),
-            rows: self.rows.clone(),
-            task_ns: self.task_ns,
-            timed: self.timed,
-            contexts: self.contexts.clone(),
+            platform: self.calibration.platform.clone(),
+            pools: self.calibration.pools.clone(),
+            rows: self.calibration.rows.clone(),
+            task_ns: self.calibration.task_ns,
+            timed: self.calibration.timed,
+            contexts: self.calibration.contexts.clone(),
             granularities: self
+                .calibration
                 .granularities
                 .iter()
                 .map(|(&gpu, &gran)| (gpu, gran))
                 .collect(),
-            measured: self.measured,
+            measured: self.calibration.measured,
             exposures: self.exposures.checkpoint_ref(),
             totals: self
                 .totals
@@ -479,17 +612,19 @@ impl Transfers {
                 transfers.mapped.insert(*storage);
             }
         }
-        transfers.links = snap.links;
-        transfers.ends = snap.ends;
-        transfers.reads = snap.reads;
-        transfers.platform = snap.platform;
-        transfers.pools = snap.pools;
-        transfers.rows = snap.rows;
-        transfers.task_ns = snap.task_ns;
-        transfers.timed = snap.timed;
-        transfers.contexts = snap.contexts;
-        transfers.granularities = snap.granularities.into_iter().collect();
-        transfers.measured = snap.measured;
+        transfers.calibration = HostCalibration {
+            links: snap.links,
+            ends: snap.ends,
+            reads: snap.reads,
+            platform: snap.platform,
+            pools: snap.pools,
+            rows: snap.rows,
+            task_ns: snap.task_ns,
+            timed: snap.timed,
+            contexts: snap.contexts,
+            granularities: snap.granularities.into_iter().collect(),
+            measured: snap.measured,
+        };
         let mut empty_fds = service::FdTable::new();
         transfers.exposures =
             <Exposures as service::Checkpointable>::restore(snap.exposures, &mut empty_fds, &())
@@ -532,12 +667,7 @@ impl Server {
     /// Exact CUDA VMM allocation granularity (`cuMemGetAllocationGranularity`) reported by the
     /// Transfer Server for `gpu`, or `1` before the Transfer Server has reported granularities.
     pub(super) fn gpu_granularity(&self, gpu: [u8; 16]) -> u64 {
-        self.transfers
-            .granularities
-            .get(&gpu)
-            .copied()
-            .unwrap_or(1)
-            .max(1)
+        self.transfers.calibration.gpu_granularity(gpu)
     }
 
     /// The deployment of a head's or a worker's role.
@@ -594,13 +724,10 @@ impl Server {
                     return Ok(Handling::Wait);
                 }
                 let transfer = self.transfers.client.ok_or_else(unavailable)?;
-                if gpus.iter().any(|gpu| {
-                    !self
-                        .transfers
-                        .contexts
-                        .iter()
-                        .any(|context| context.gpu == *gpu)
-                }) {
+                if gpus
+                    .iter()
+                    .any(|&gpu| !self.transfers.calibration.has_context_gpu(gpu))
+                {
                     return Err(invalid("a transfer session requires local GPUs"));
                 }
                 let session = self.transfers.next_session;
@@ -670,79 +797,17 @@ impl Server {
                 rows,
                 granularities,
             } => {
-                self.transfers.measured = true;
-                // A later report adds links from other hosts as copies
-                // timed them; the latest measurement of a link stands.
-                let known = &mut self.transfers.links;
-                for measured in links {
-                    match known.iter_mut().find(|entry| entry.link == measured.link) {
-                        Some(entry) => entry.clone_from(measured),
-                        None => known.push(measured.clone()),
-                    }
-                }
-                let known = &mut self.transfers.ends;
-                for measured in ends {
-                    match known.iter_mut().find(|entry| entry.end == measured.end) {
-                        Some(entry) => entry.clone_from(measured),
-                        None => known.push(measured.clone()),
-                    }
-                }
-                let known = &mut self.transfers.reads;
-                for measured in reads {
-                    match known
-                        .iter_mut()
-                        .find(|entry| entry.destination == measured.destination)
-                    {
-                        Some(entry) => entry.clone_from(measured),
-                        None => known.push(measured.clone()),
-                    }
-                }
-                if platform.is_some() {
-                    self.transfers.platform.clone_from(platform);
-                }
-                let known = &mut self.transfers.pools;
-                for measured in pools {
-                    match known
-                        .iter_mut()
-                        .find(|entry| entry.pool.kind == measured.pool.kind)
-                    {
-                        Some(entry) => entry.clone_from(measured),
-                        None => known.push(measured.clone()),
-                    }
-                }
-                let known = &mut self.transfers.rows;
-                for measured in rows {
-                    match known.iter_mut().find(|entry| entry.class == measured.class) {
-                        Some(entry) => entry.clone_from(measured),
-                        None => known.push(measured.clone()),
-                    }
-                }
-                // The links within the host arrive once a Transfer Server connected: time one
-                // task through it, over host storage, which every calibration states.
-                let host = Link {
-                    source: LinkEnd::Host,
-                    destination: LinkEnd::Host,
-                };
-                if !self.transfers.timed && links.iter().any(|measured| measured.link == host) {
-                    self.transfers.timed = true;
+                if self.transfers.calibration.record_measured(
+                    links,
+                    ends,
+                    reads,
+                    contexts,
+                    platform,
+                    pools,
+                    rows,
+                    granularities,
+                ) {
                     self.time_task();
-                }
-                let known = &mut self.transfers.contexts;
-                for context in contexts {
-                    tracing::info!(
-                        gpu = %platform::DeviceUuid(context.gpu),
-                        bytes = context.bytes,
-                        "the Transfer Server's CUDA context"
-                    );
-                    match known.iter_mut().find(|entry| entry.gpu == context.gpu) {
-                        Some(entry) => *entry = *context,
-                        None => known.push(*context),
-                    }
-                }
-                for &(gpu, granularity) in granularities {
-                    if granularity > 0 {
-                        self.transfers.granularities.insert(gpu, granularity);
-                    }
                 }
                 Ok(Handling::Response(Response::Noted, Vec::new()))
             }
@@ -1513,7 +1578,7 @@ impl Server {
                 microseconds = cost / 1000,
                 "timed a transfer task's fixed cost"
             );
-            self.transfers.task_ns = Some(cost);
+            self.transfers.calibration.task_ns = Some(cost);
         } else {
             tracing::warn!(?status, "the task timing a task's cost did not complete");
         }
@@ -1534,7 +1599,7 @@ impl Server {
         round_demands: &BTreeMap<u32, BTreeMap<Link, u64>>,
         task_links: &BTreeSet<Link>,
     ) -> Vec<LinkShare> {
-        if round_demands.is_empty() || self.transfers.links.is_empty() {
+        if round_demands.is_empty() || self.transfers.calibration.links.is_empty() {
             return Vec::new();
         }
         let concurrent_links: Vec<Link> = self
@@ -1570,9 +1635,9 @@ impl Server {
             }
             for share in ::storage::manifest::budget::allocate(
                 &list,
-                &self.transfers.links,
-                &self.transfers.ends,
-                &self.transfers.pools,
+                &self.transfers.calibration.links,
+                &self.transfers.calibration.ends,
+                &self.transfers.calibration.pools,
             ) {
                 if share.share_ppm < LinkShare::FULL && task_links.contains(&share.link) {
                     shares
@@ -1914,17 +1979,7 @@ impl Server {
         // process, which the held responses wait for ([`Self::settle_lost_tasks`]).
         self.transfers.unsent.clear();
         self.transfers.releasing.clear();
-        self.transfers.links.clear();
-        self.transfers.ends.clear();
-        self.transfers.reads.clear();
-        self.transfers.platform = None;
-        self.transfers.pools.clear();
-        self.transfers.rows.clear();
-        self.transfers.task_ns = None;
-        self.transfers.timed = false;
-        // The context figures stay: they are the host's, and its next Transfer Server takes
-        // the same context on each GPU, whose room the quotas keep meanwhile.
-        self.transfers.measured = false;
+        self.transfers.calibration.clear_on_disconnect();
         self.transfers.sessions.clear();
         // The process may still copy until it has exited: it is ended, and its tasks end
         // once it has, so no submitter reads a destination or reuses a source a copy of
@@ -1944,7 +1999,6 @@ impl Server {
     /// client, or the server's own buffer pool task or weight move), its priority as the model
     /// orders them (a larger one first), whether it is cancelled, and whether its Transfer
     /// Server lost its connection.
-    #[cfg(feature = "verification")]
     pub(super) fn trace_tasks(&self) -> serde_json::Value {
         let tasks: BTreeMap<String, serde_json::Value> = self
             .transfers
@@ -2059,22 +2113,9 @@ impl Server {
     ///
     /// [`Request::Released`]: ::storage::protocol::Request::Released The storages freed until the server next sends its events
     /// go in one event ([`Self::send_releases`]): a sleeping engine frees tens of thousands at
-    /// once, and an event of each took the Transfer Server seconds to take. A Transfer Server of
-    /// a version before 43 is sent an event of each, reports nothing, and nothing waits for it.
+    /// once, and an event of each took the Transfer Server seconds to take.
     pub(super) fn storage_released(&mut self, storage: u64) {
-        let Some(transfer_server) = self.transfers.client else {
-            return;
-        };
-        let reports = self
-            .clients
-            .get(&transfer_server)
-            .is_some_and(|client| client.version >= 43);
-        if !reports {
-            self.events.push((
-                transfer_server,
-                Event::StorageReleased { storage },
-                Vec::new(),
-            ));
+        if self.transfers.client.is_none() {
             return;
         }
 
@@ -2180,30 +2221,23 @@ impl Server {
     /// The bandwidth of copies from host storage to `gpu` the connected
     /// Transfer Server measured, in bytes per second.
     pub(super) fn host_link(&self, gpu: [u8; 16]) -> Option<u64> {
-        let link = Link {
-            source: LinkEnd::Host,
-            destination: LinkEnd::Device { gpu },
-        };
-        self.transfers
-            .links
-            .iter()
-            .find(|measured| measured.link == link)
-            .map(|measured| measured.bytes_per_second)
+        self.transfers.calibration.host_link(gpu)
     }
 
     /// The Transfer Server in a listing, while it is connected.
     pub(super) fn listed_transfer(&self) -> Option<TransferListing> {
         let client = self.clients.get(&self.transfers.client?)?;
+        let cal = &self.transfers.calibration;
         Some(TransferListing {
             pid: client.pid,
-            links: self.transfers.links.clone(),
-            ends: self.transfers.ends.clone(),
-            task_ns: self.transfers.task_ns,
-            reads: self.transfers.reads.clone(),
-            platform: self.transfers.platform.clone(),
-            pools: self.transfers.pools.clone(),
-            rows: self.transfers.rows.clone(),
-            contexts: self.transfers.contexts.clone(),
+            links: cal.links.clone(),
+            ends: cal.ends.clone(),
+            task_ns: cal.task_ns,
+            reads: cal.reads.clone(),
+            platform: cal.platform.clone(),
+            pools: cal.pools.clone(),
+            rows: cal.rows.clone(),
+            contexts: cal.contexts.clone(),
             tasks: self
                 .transfers
                 .tasks

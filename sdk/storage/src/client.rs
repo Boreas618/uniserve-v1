@@ -540,16 +540,10 @@ impl Client {
         }
     }
 
-    /// See [`Request::Unretain`] (version 56): end the caller's scope+epoch retention of `keys`,
-    /// keeping every other retained key at `at` (every location when empty). Returns how many
-    /// tensors were released.
+    /// See [`Request::Unretain`]: end the caller's scope+epoch retention of `keys`, keeping every
+    /// other retained key at `at` (every location when empty). Returns how many tensors were
+    /// released.
     pub fn unretain(&mut self, keys: Vec<Key>, at: Vec<Location>) -> Result<u64> {
-        if self.version < 56 {
-            return Err(Error::Protocol(format!(
-                "unretain requires protocol version 56 (agreed version {})",
-                self.version
-            )));
-        }
         match self.request(&Request::Unretain { keys, at }, &[])?.0 {
             Response::Retained { released } => Ok(released),
             other => Err(unexpected("unretain", &other)),
@@ -600,8 +594,8 @@ impl Client {
         }
     }
 
-    /// See [`Request::AllocateBatch`] (version 53): create a batch of storages at `location`
-    /// atomically in one round-trip, admitted together against quota and GPU room.
+    /// See [`Request::AllocateBatch`]: create a batch of storages at `location` atomically in one
+    /// round-trip, admitted together against quota and GPU room.
     pub fn allocate_batch(
         &mut self,
         location: Location,
@@ -609,12 +603,6 @@ impl Client {
     ) -> Result<Vec<(u64, StorageRecord, OwnedFd)>> {
         if sizes.is_empty() {
             return Ok(Vec::new());
-        }
-        if self.version < 53 {
-            return Err(Error::Protocol(format!(
-                "allocate_batch requires protocol version 53 (agreed version {})",
-                self.version
-            )));
         }
         let expected = sizes.len();
         let request = Request::AllocateBatch { location, sizes };
@@ -866,13 +854,6 @@ impl Client {
     /// See [`Request::PeerWeights`]: read the shared tensors and weights manifests the peer
     /// Storage Server at `endpoint` retains for this worker's deployment.
     pub fn peer_weights(&mut self, endpoint: String) -> Result<RetainedWeights> {
-        if self.version < 45 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve peer weights \
-                 (45 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::PeerWeights { endpoint }, &[])?.0 {
             Response::Weights(weights) => Ok(weights),
             other => Err(unexpected("peer_weights", &other)),
@@ -883,13 +864,6 @@ impl Client {
     /// [`Role::Operator`] one, read the shared tensors and weights manifests the server retains
     /// for `deployment`.
     pub fn weights(&mut self, deployment: String) -> Result<RetainedWeights> {
-        if self.version < 45 {
-            return Err(Error::Protocol(format!(
-                "the peer server speaks protocol version {}, which does not serve retained \
-                 weights (45 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::Weights { deployment }, &[])?.0 {
             Response::Weights(weights) => Ok(weights),
             other => Err(unexpected("weights", &other)),
@@ -953,7 +927,6 @@ impl Client {
         runs: Vec<UnitRun>,
         layout: Option<UnitLayout>,
     ) -> Result<()> {
-        let layout = self.agreed_layout(layout);
         let request = Request::Place {
             region,
             memory,
@@ -965,14 +938,6 @@ impl Client {
             Response::Placed => Ok(()),
             other => Err(unexpected("place", &other)),
         }
-    }
-
-    /// `layout` as the connection's agreed version states it: the description of an arena's
-    /// blocks in the copy manifest's vocabulary ([`UnitLayout::paged`]) only from version 49,
-    /// which states it; a server of an earlier version is told no layout, so its handoffs copy a
-    /// block only between replicas of one layout.
-    fn agreed_layout(&self, layout: Option<UnitLayout>) -> Option<UnitLayout> {
-        layout.filter(|_| self.version >= 49)
     }
 
     /// See [`Request::PlaceRemote`]: where part `part` of the units of the
@@ -987,7 +952,6 @@ impl Client {
         runs: Vec<UnitRun>,
         layout: Option<UnitLayout>,
     ) -> Result<()> {
-        let layout = self.agreed_layout(layout);
         let request = Request::PlaceRemote {
             region,
             memory,
@@ -1004,38 +968,17 @@ impl Client {
 
     /// See [`Request::Grant`]: the ranks created `run`, consecutive segments
     /// of the device region `region` each with its units, the first from
-    /// unit `first`. A server of a version before 49 is sent one request a
-    /// segment, which grants the run's segments up to the first it refuses.
+    /// unit `first`.
     pub fn grant(&mut self, region: String, first: u32, run: &[(Segment, u32)]) -> Result<()> {
         let Some((&(segment, units), following)) = run.split_first() else {
             return Ok(());
         };
-        if self.version < 49 {
-            let mut from = first;
-            for &(segment, units) in run {
-                self.grant_one(region.clone(), from, (segment, units), Vec::new())?;
-                from = from.saturating_add(units);
-            }
-            return Ok(());
-        }
-        self.grant_one(region, first, (segment, units), following.to_vec())
-    }
-
-    /// One [`Request::Grant`] of the run that starts with `segment` at `first` and goes on with
-    /// `following`.
-    fn grant_one(
-        &mut self,
-        region: String,
-        first: u32,
-        (segment, units): (Segment, u32),
-        following: Vec<(Segment, u32)>,
-    ) -> Result<()> {
         let request = Request::Grant {
             region,
             segment,
             first,
             units,
-            following,
+            following: following.to_vec(),
         };
         match self.request(&request, &[])?.0 {
             Response::Granted => Ok(()),
@@ -1064,12 +1007,6 @@ impl Client {
         &mut self,
         region: String,
     ) -> Result<(crate::runtime::Segments, Option<u32>, Option<u32>)> {
-        if self.version < 54 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve segments (54 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::Segments { region }, &[])?.0 {
             Response::Segments {
                 segments,
@@ -1083,12 +1020,6 @@ impl Client {
     /// See [`Request::Tail`]: reads the authoritative reach, running reach, and unheld cached keys
     /// strictly past `bound_bytes` for device region `region` from the buffer pool.
     pub fn tail(&mut self, region: String, bound_bytes: u64) -> Result<(u64, u64, Vec<Key>)> {
-        if self.version < 55 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve tail state (55 required)",
-                self.version
-            )));
-        }
         match self
             .request(
                 &Request::Tail {
@@ -1242,12 +1173,6 @@ impl Client {
 
     /// See [`Request::AttachHost`]: attach a temporary switch host region to the open session.
     pub fn attach_host(&mut self, attach: crate::runtime::HostAttachment) -> Result<(u8, u32)> {
-        if self.version < 51 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve attach_host (51 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::AttachHost(attach), &[])?.0 {
             Response::HostAttached { region, units } => Ok((region, units)),
             other => Err(unexpected("attach_host", &other)),
@@ -1256,12 +1181,6 @@ impl Client {
 
     /// See [`Request::DetachHost`]: detach host region `region` from the open session.
     pub fn detach_host(&mut self, region: String) -> Result<bool> {
-        if self.version < 51 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve detach_host (51 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::DetachHost { region }, &[])?.0 {
             Response::HostDetached { retired } => Ok(retired),
             other => Err(unexpected("detach_host", &other)),
@@ -1270,12 +1189,6 @@ impl Client {
 
     /// See [`Request::WindowBegin`]: enter the exclusive per-GPU device measurement window.
     pub fn window_begin(&mut self, gpu: [u8; 16]) -> Result<()> {
-        if self.version < 51 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve window_begin (51 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::WindowBegin { gpu }, &[])?.0 {
             Response::WindowEntered => Ok(()),
             other => Err(unexpected("window_begin", &other)),
@@ -1291,12 +1204,6 @@ impl Client {
         tag: StorageTag,
         bytes: u64,
     ) -> Result<Usage> {
-        if self.version < 51 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve window_end (51 required)",
-                self.version
-            )));
-        }
         match self
             .request(
                 &Request::WindowEnd {
@@ -1316,12 +1223,6 @@ impl Client {
 
     /// See [`Request::Reclaimed`]: report reclaim progress or exhaustion on `gpu`.
     pub fn reclaimed(&mut self, gpu: [u8; 16], exhausted: bool) -> Result<()> {
-        if self.version < 51 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve reclaimed (51 required)",
-                self.version
-            )));
-        }
         match self.request(&Request::Reclaimed { gpu, exhausted }, &[])?.0 {
             Response::ReclaimNoted => Ok(()),
             other => Err(unexpected("reclaimed", &other)),
@@ -1357,12 +1258,6 @@ impl Client {
     /// See [`Request::RequestReclaim`]: request reclaiming at least `bytes` on `gpu` after a
     /// driver OOM.
     pub fn request_reclaim(&mut self, gpu: [u8; 16], bytes: u64) -> Result<u64> {
-        if self.version < 51 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve request_reclaim (51 required)",
-                self.version
-            )));
-        }
         match self
             .request(&Request::RequestReclaim { gpu, bytes }, &[])?
             .0
@@ -1374,12 +1269,6 @@ impl Client {
 
     /// See [`Request::ExpirePending`]: expire all pending queued requests of `(deployment, epoch)`.
     pub fn expire_pending(&mut self, deployment: String, epoch: u64) -> Result<u64> {
-        if self.version < 51 {
-            return Err(Error::Protocol(format!(
-                "the server speaks protocol version {}, which does not serve expire_pending (51 required)",
-                self.version
-            )));
-        }
         match self
             .request(&Request::ExpirePending { deployment, epoch }, &[])?
             .0
