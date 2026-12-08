@@ -269,13 +269,13 @@ impl Reserve {
 }
 
 /// One context class's demand and pages on a group.
-struct ClassRoom {
-    class: u8,
+pub(super) struct ClassRoom {
+    pub(super) class: u8,
     /// The pages of one block of the class, per page size.
-    places: Places,
+    pub(super) places: Places,
     /// The low watermark: the blocks the steps placed before the refill's evictions return may
     /// place ([`Scheduler::steps_blocks`] of the refill's horizon).
-    demand: u64,
+    pub(super) demand: u64,
 }
 
 /// Outcome of offering an unheld cached block for eviction.
@@ -742,7 +742,7 @@ impl Scheduler {
 
     /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`) for
     /// one step of incoming commits.
-    fn immutable_class_rooms(&self, index: usize) -> Vec<ClassRoom> {
+    pub(super) fn immutable_class_rooms(&self, index: usize) -> Vec<ClassRoom> {
         let Some(group) = self.groups.get(index) else {
             return Vec::new();
         };
@@ -949,7 +949,7 @@ impl Scheduler {
     /// `wanted` ([`choose`]). When a block's class has an active host tier (`hosted ∪
     /// switch_hosted`), non-superseded full blocks demote to host via `Input::Demote` instead of
     /// being destroyed via `Input::Reclaim`.
-    fn evict_in(
+    pub(super) fn evict_in(
         &mut self,
         index: usize,
         wanted: &Places,
@@ -966,6 +966,12 @@ impl Scheduler {
             return u64::from(!in_flight_demoting.is_empty());
         }
 
+        if classes
+            .iter()
+            .any(|class| self.overwritten.contains(&class.class))
+        {
+            self.ensure_shared_prefix_snapshots_anchored();
+        }
         let single_group = self.groups.len() <= 1;
         let contexts = self.serving.contexts();
         let adopted_holders = &self.adopted_holders;

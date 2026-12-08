@@ -29,8 +29,10 @@ pub(in crate::scheduler) struct SwitchHostDetach {
     /// `(group_index, temporary_owner)` attached to receive `Request::Load` copies (`None` once
     /// detached).
     owner: Option<(usize, OwnerId)>,
-    /// Remaining host-only `(class, key)` blocks to reload onto GPU (overwritten snapshots first).
-    queue: VecDeque<(u8, Key)>,
+    /// Remaining host-only `(class, key, priority_shared)` blocks to reload onto GPU
+    /// (anchored shared-prefix overwritten snapshots first, then ordinary overwritten snapshots,
+    /// then appended blocks).
+    queue: VecDeque<(u8, Key, bool)>,
     /// Classes whose reload stopped early because the device arena filled or returned `Shortage`.
     stopped_classes: HashSet<u8>,
     /// Active wave's in-flight `Request::Load` positions: `(class, at) -> (key, settled)` where
@@ -134,6 +136,9 @@ impl Scheduler {
             self.take(Catalogue::learned(group, blocks, tiered));
         }
         self.perform();
+        if learned > 0 && !self.overwritten.is_empty() && !self.cache.is_empty() {
+            self.shared_snapshot_anchors_dirty = true;
+        }
         tracing::info!(
             scheduler = self.index,
             listed = keys.len(),
@@ -1113,6 +1118,7 @@ impl Scheduler {
             return;
         };
 
+        self.ensure_shared_prefix_snapshots_anchored();
         let queue = self.host_only_blocks_for_detach(home, &detaching);
         if queue.is_empty() {
             self.finalize_detach_host(&classes, reply);
@@ -1165,9 +1171,13 @@ impl Scheduler {
     }
 
     /// Collects host-tier blocks of `detaching` classes that are not currently resident on GPU in
-    /// `home`, ordered with overwritten `KeyForm::Snapshot` checkpoints first so hybrid models
-    /// restore their recurrent checkpoints before appended KV blocks.
-    fn host_only_blocks_for_detach(&self, home: usize, detaching: &[u8]) -> VecDeque<(u8, Key)> {
+    /// `home`, ordered with anchored shared-prefix overwritten snapshots first (`holders(anchor)
+    /// >= 2`), then ordinary overwritten `KeyForm::Snapshot` checkpoints, then appended KV blocks.
+    fn host_only_blocks_for_detach(
+        &self,
+        home: usize,
+        detaching: &[u8],
+    ) -> VecDeque<(u8, Key, bool)> {
         let contexts = self.serving.contexts();
         let resident: HashSet<hlse_core::key::Key> = contexts
             .shared_blocks(home)
@@ -1175,6 +1185,7 @@ impl Scheduler {
             .filter_map(|(digest, shared)| shared.id.map(|_| digest))
             .collect();
         let mut seen = HashSet::new();
+        let mut shared_snapshots = Vec::new();
         let mut snapshots = Vec::new();
         let mut prefixes = Vec::new();
         for (digest, shared) in contexts.tier_blocks() {
@@ -1192,20 +1203,58 @@ impl Scheduler {
                 continue;
             }
             if self.overwritten.contains(&class) {
-                snapshots.push((class, key));
+                let is_shared = self.blocks.is_anchored_shared_key(&key, |anchor| {
+                    self.adopted_holders
+                        .effective_holder_count(contexts, home, anchor)
+                });
+                if is_shared {
+                    shared_snapshots.push((class, key, true));
+                } else {
+                    snapshots.push((class, key, false));
+                }
             } else {
-                prefixes.push((class, key));
+                prefixes.push((class, key, false));
             }
         }
-        let mut queue = VecDeque::with_capacity(snapshots.len() + prefixes.len());
+        let mut queue =
+            VecDeque::with_capacity(shared_snapshots.len() + snapshots.len() + prefixes.len());
+        queue.extend(shared_snapshots);
         queue.extend(snapshots);
         queue.extend(prefixes);
         queue
     }
 
+    /// Bytes of free immutable-arena (`ro`) headroom reserved for active live-decode publishing on
+    /// group `home` so best-effort pre-detach host reloads never fill `ro` into steady-state
+    /// eviction thrashing. Returns `0` when no serving requests are active on `home`.
+    fn switch_host_detach_ro_reserve(&self, home: usize, rw_arena: u32, ro_arena: u32) -> u64 {
+        let has_active_requests = self
+            .homes
+            .iter()
+            .any(|(req, &group)| group == home && self.serving.view(req.0).is_some());
+        if !has_active_requests {
+            return 0;
+        }
+        let step_reserve: u64 = self
+            .immutable_class_rooms(home)
+            .into_iter()
+            .map(|class| {
+                class
+                    .places
+                    .bytes()
+                    .get(&ro_arena)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_mul(class.demand)
+            })
+            .fold(0u64, u64::saturating_add);
+        step_reserve.max(self.dual_low_watermark_bytes(rw_arena))
+    }
+
     /// Drives the next Host->Device reload wave for an active [`SwitchHostDetach`], bounded by
-    /// exact free device allocator bytes and `copy_budget`, or finishes reload and submits
-    /// `Detach` + `List` once all eligible blocks have been processed.
+    /// exact free device allocator bytes (reserving active publish headroom in `ro` for ordinary
+    /// cold blocks) and `copy_budget`, or finishes reload and submits `Detach` + `List` once all
+    /// eligible blocks have been processed.
     pub(super) fn advance_switch_host_detach(&mut self) {
         let (home, owner) = match self.detaching_host.as_ref() {
             Some(detach)
@@ -1237,22 +1286,25 @@ impl Scheduler {
             self.groups[home].in_flight > 0 || self.pending_carriers.contains_key(&group_id);
 
         loop {
-            let next_class = {
+            let next = {
                 let Some(detach) = self.detaching_host.as_mut() else {
                     return;
                 };
-                while let Some(&(class, _)) = detach.queue.front() {
-                    if detach.stopped_classes.contains(&class) {
+                while let Some(&(class, _, priority_shared)) = detach.queue.front() {
+                    if !priority_shared && detach.stopped_classes.contains(&class) {
                         detach.queue.pop_front();
                         detach.stopped_short += 1;
                     } else {
                         break;
                     }
                 }
-                detach.queue.front().map(|&(class, _)| class)
+                detach
+                    .queue
+                    .front()
+                    .map(|&(class, _, priority_shared)| (class, priority_shared))
             };
 
-            let Some(class) = next_class else {
+            let Some((class, priority_shared)) = next else {
                 self.finish_switch_host_detach_loads();
                 return;
             };
@@ -1262,6 +1314,16 @@ impl Scheduler {
             let Some(&rw_region) = regions.first() else {
                 if let Some(detach) = self.detaching_host.as_mut() {
                     detach.stopped_classes.insert(class);
+                    if priority_shared {
+                        while detach
+                            .queue
+                            .front()
+                            .is_some_and(|&(c, _, p)| c == class && p)
+                        {
+                            detach.queue.pop_front();
+                            detach.stopped_short += 1;
+                        }
+                    }
                 }
                 continue;
             };
@@ -1269,17 +1331,36 @@ impl Scheduler {
             let ro_arena = regions.get(1).map(|&region| self.arena(region));
 
             // In dual-arena mode, reloaded blocks publish into `ro` (`publish_block_if_dual`);
-            // bound total reload strictly by exact free `ro` bytes so we never evict GPU cache.
+            // bound ordinary cold reloads by exact free `ro` bytes above active decode publish
+            // reserve so reloading stale host blocks never triggers self-inflicted GPU eviction
+            // thrashing, while anchored shared-prefix snapshots still reload whenever `ro` can
+            // hold them.
             let by_ro = if let Some(ro) = ro_arena {
                 let (held, capacity) = self.allocator.usage(ro);
                 let free = capacity.saturating_sub(held);
-                if free < block_bytes {
+                let reserve = if priority_shared {
+                    0
+                } else {
+                    self.switch_host_detach_ro_reserve(home, rw_arena, ro)
+                };
+                let avail = free.saturating_sub(reserve);
+                if avail < block_bytes {
                     if let Some(detach) = self.detaching_host.as_mut() {
                         detach.stopped_classes.insert(class);
+                        if priority_shared {
+                            while detach
+                                .queue
+                                .front()
+                                .is_some_and(|&(c, _, p)| c == class && p)
+                            {
+                                detach.queue.pop_front();
+                                detach.stopped_short += 1;
+                            }
+                        }
                     }
                     continue;
                 }
-                usize::try_from(free / block_bytes).unwrap_or(usize::MAX)
+                usize::try_from(avail / block_bytes).unwrap_or(usize::MAX)
             } else {
                 usize::MAX
             };
@@ -1295,6 +1376,16 @@ impl Scheduler {
                 }
                 if let Some(detach) = self.detaching_host.as_mut() {
                     detach.stopped_classes.insert(class);
+                    if priority_shared {
+                        while detach
+                            .queue
+                            .front()
+                            .is_some_and(|&(c, _, p)| c == class && p)
+                        {
+                            detach.queue.pop_front();
+                            detach.stopped_short += 1;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1315,9 +1406,9 @@ impl Scheduler {
                     && detach
                         .queue
                         .front()
-                        .is_some_and(|&(queued_class, _)| queued_class == class)
+                        .is_some_and(|&(c, _, p)| c == class && p == priority_shared)
                 {
-                    if let Some((_, key)) = detach.queue.pop_front() {
+                    if let Some((_, key, _)) = detach.queue.pop_front() {
                         wave.push(key);
                     }
                 }
@@ -2651,5 +2742,929 @@ mod tests {
         );
         assert_eq!(batches[0].shape.rows, 0);
         assert!(!sched.pending_carriers.contains_key(&GroupId(0)));
+    }
+
+    /// Slab-granularity (`2 MiB`) page size for dual-arena tests so the built-in `slab` allocator
+    /// models exact whole-slab room on `kv-rw` and `kv-ro`.
+    const DUAL_SEG: u64 = 2 << 20;
+
+    /// Dual-arena hybrid scheduler where both class 0 (`Appended`) and class 1 (`Overwritten`)
+    /// share dual arenas `[kv-rw (0), kv-ro (1)]` of `rw_units` / `ro_units` 2 MiB slabs each,
+    /// with `host_tier = false`.
+    fn make_dual_hybrid_scheduler(rw_units: u32, ro_units: u32) -> TestHarness {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+
+        let group_id = GroupId(0);
+        let limit = rw_units.saturating_add(ro_units).max(16);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: DUAL_SEG,
+                    part_bytes: DUAL_SEG,
+                    reserved: 0,
+                    units: rw_units,
+                    limit,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: DUAL_SEG,
+                    part_bytes: DUAL_SEG,
+                    reserved: 0,
+                    units: ro_units,
+                    limit,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(DUAL_SEG, 64)],
+                },
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [1; 32],
+                    encoding: [1; 32],
+                    context: Some(Context::Overwritten),
+                    pages: vec![(DUAL_SEG, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0, 1], vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, rw_units), (1, ro_units), (2, 4)],
+            segments: vec![
+                Segments::default(),
+                Segments::default(),
+                Segments::default(),
+            ],
+            limits: vec![limit, limit, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+
+        let mut cap = capacity();
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![
+            (ContextPolicy::append(), 16),
+            (ContextPolicy::overwrite(), 16),
+        ];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+            Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+            Shape::decode(16, true),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            2,
+            BTreeMap::new(),
+        )
+        .remove(0);
+
+        let executor = TestExecutor::default();
+        let submitted = Arc::clone(&executor.submitted);
+        let stamped = Arc::clone(&executor.stamped);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(executor),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("dual hybrid scheduler builds on CPU");
+        (sched, pool, submitted, stamped)
+    }
+
+    fn chain_for_prompt(sched: &Scheduler, prompt: &[u32]) -> hlse_core::contexts::Chained {
+        let contexts = sched.serving.contexts();
+        hlse_core::contexts::Chained::new(
+            sched.key_root(0).to_vec(),
+            prompt.to_vec(),
+            Vec::new(),
+            sched.block_size,
+            contexts.version(),
+            contexts.decls(),
+        )
+        .expect("chained digests for hybrid prompt")
+    }
+
+    /// Registers an active in-place adopted continuation holding `shared_blocks` in context 0 so
+    /// tests can exercise post-import eviction and detach paths before any new arrival arrives.
+    fn register_adopted_continuation(
+        sched: &mut Scheduler,
+        id: u64,
+        prompt: Vec<u32>,
+        shared_blocks: &[Key],
+    ) {
+        let req_id = ProtoRequestId(id);
+        let Request::Generation(req) = gen_request(id, prompt) else {
+            unreachable!();
+        };
+        let mut entry = crate::scheduler::entry::Entry::new(*req, 1, Instant::now(), 16, false);
+        entry.ended = false;
+        for (idx, &key) in shared_blocks.iter().enumerate() {
+            entry.shared.insert((0, idx), key);
+        }
+        sched.cache.insert(req_id, entry);
+        sched.homes.insert(req_id, 0);
+        for (idx, &key) in shared_blocks.iter().enumerate() {
+            sched.track_adopted_holder(req_id, 0, 0, idx, key);
+        }
+    }
+
+    /// A resident overwritten snapshot shallower than the exact shared-prefix branch boundary
+    /// (e.g. `k = 2` inside a 4-block shared prefix) must be anchored on both lazy post-import
+    /// eviction (`AdoptedHolders`, before any new arrival) and host-tier arrival anchoring, so
+    /// LRU eviction recycles ordinary cold snapshots first and subsequent arrivals still hit the
+    /// shared prefix instead of dropping to `0`.
+    #[test]
+    fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() {
+        use super::super::reserve::{ClassRoom, Places};
+
+        let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let shared_prefix: Vec<u32> = (100..164).collect();
+        let mut prompt_a = shared_prefix.clone();
+        prompt_a.extend(1000..1024);
+        let mut prompt_b = shared_prefix.clone();
+        prompt_b.extend(2000..2024);
+        let mut prompt_c = shared_prefix.clone();
+        prompt_c.extend(3000..3024);
+        let cold_1: Vec<u32> = (5000..5024).collect();
+        let cold_2: Vec<u32> = (6000..6024).collect();
+
+        let chain_a = chain_for_prompt(&sched, &prompt_a);
+        let chain_c = chain_for_prompt(&sched, &prompt_c);
+        let chain_cold_1 = chain_for_prompt(&sched, &cold_1);
+        let chain_cold_2 = chain_for_prompt(&sched, &cold_2);
+        let ver = sched.serving.contexts().version();
+
+        let app_shared: Vec<Key> = chain_a.block_digests()[0][..4]
+            .iter()
+            .map(|d| Key(d.0))
+            .collect();
+        // Only the shallower snapshot `k = 2` (32 tokens) is resident; exact branch `k = 4` (64
+        // tokens) and `k = 3` (48 tokens) do not exist.
+        let snap_shared_k2 = Key(chain_a
+            .snapshot_digest(ver, 1, 2)
+            .expect("k = 2 shared snapshot digest")
+            .0);
+        let snap_cold_1 = Key(chain_cold_1
+            .snapshot_digest(ver, 1, 1)
+            .expect("cold_1 snapshot digest")
+            .0);
+        let snap_cold_2 = Key(chain_cold_2
+            .snapshot_digest(ver, 1, 1)
+            .expect("cold_2 snapshot digest")
+            .0);
+
+        // Catalogue `snap_shared_k2` FIRST (oldest in `Blocks::unheld[class=1]`), ahead of cold
+        // snapshots, reproducing `BufferPool::list`'s `DenseMap` slot-0 warmup ordering.
+        let mut listed = vec![(snap_shared_k2, 1, 16, 0, 1, 0)];
+        for &app_key in &app_shared {
+            listed.push((app_key, 0, 16, 0, 1, 0));
+        }
+        listed.push((snap_cold_1, 1, 16, 0, 1, 0));
+        listed.push((snap_cold_2, 1, 16, 0, 1, 0));
+        sched.apply(Message::Relist);
+        finish_listing(&mut sched, &mut pool, listed);
+
+        // (1) Post-import `AdoptedHolders` window BEFORE any brand-new arrival arrives: two
+        //     continuations share `app_shared[0..4]`. Evicting 2 overwritten blocks must lazily
+        //     anchor `snap_shared_k2` to `app_shared[1]` and recycle `snap_cold_1` + `snap_cold_2`
+        //     while preserving `snap_shared_k2`.
+        register_adopted_continuation(&mut sched, 10, prompt_a.clone(), &app_shared);
+        register_adopted_continuation(&mut sched, 11, prompt_b.clone(), &app_shared);
+        assert!(sched.shared_snapshot_anchors_dirty);
+
+        let mut class1_page = Places::default();
+        class1_page.add((1, PAGE, 64), 1);
+        let wanted = class1_page.times(2);
+        let rooms = vec![ClassRoom {
+            class: 1,
+            places: class1_page,
+            demand: 2,
+        }];
+        let evicted = sched.evict_in(0, &wanted, &rooms, 0);
+        assert_eq!(evicted, 2);
+        sched.flush_evicts();
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        let mut evicted_keys: Vec<Key> = Vec::new();
+        for (id, req) in reqs {
+            if let PoolRequest::Evict { keys } = req {
+                evicted_keys.extend(keys.iter().copied());
+                push_completion(&mut pool, id, Completion::Evicted { keys });
+            }
+        }
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert!(
+            evicted_keys.contains(&snap_cold_1) && evicted_keys.contains(&snap_cold_2),
+            "eviction must recycle ordinary cold snapshots first: {evicted_keys:?}"
+        );
+        assert!(
+            !evicted_keys.contains(&snap_shared_k2),
+            "eviction must preserve non-boundary shared snapshot k = 2: {evicted_keys:?}"
+        );
+        assert!(sched.blocks.id_of(&snap_shared_k2).is_some());
+        assert!(sched.blocks.id_of(&snap_cold_1).is_none());
+        assert!(sched.blocks.id_of(&snap_cold_2).is_none());
+
+        // (2) Observable hit check: a brand-new arrival sharing `shared_prefix` matches and loads
+        //     the surviving `snap_shared_k2` and `app_shared[0..2]` (32 tokens hit instead of 0).
+        sched.apply(Message::AddRequest(
+            gen_request(12, prompt_c.clone()),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        let mut pinned: Vec<(u8, Key)> = Vec::new();
+        for _ in 0..8 {
+            sched.step();
+            let batch = drain_requests(&mut pool);
+            let mut progressed = false;
+            for (id, req) in batch {
+                match req {
+                    PoolRequest::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                        progressed = true;
+                    }
+                    PoolRequest::Pin { class, keys, .. } => {
+                        let count = keys.len();
+                        for key in keys {
+                            pinned.push((class, key));
+                        }
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Pinned {
+                                blocks: vec![Vec::new(); count],
+                                host: 0,
+                            },
+                        );
+                        progressed = true;
+                    }
+                    PoolRequest::Load { class, keys, .. } => {
+                        for key in keys {
+                            pinned.push((class, key));
+                        }
+                        push_completion(&mut pool, id, Completion::Loaded);
+                        progressed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        assert!(
+            pinned.contains(&(1, snap_shared_k2)),
+            "new arrival must hit preserved non-boundary shared snapshot k = 2: {pinned:?}"
+        );
+        assert!(
+            pinned.contains(&(0, app_shared[0])) && pinned.contains(&(0, app_shared[1])),
+            "new arrival must hit shared appended prefix blocks 0..2: {pinned:?}"
+        );
+
+        // (3) Host-tier non-boundary snapshot anchoring: when `snap_shared_k2` resides ONLY on the
+        //     host tier (`held = 0, hosts = 1`), `anchor_shared_prefix_snapshots` still discovers
+        //     and anchors it to `app_shared[1]`.
+        let (mut sched_host, mut pool_host, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched_host, &mut pool_host, Vec::new());
+        let (htx, hrx) = crossbeam_channel::bounded(1);
+        sched_host.apply(Message::AttachHost(vec![0, 1], None, htx));
+        sched_host.step();
+        assert_eq!(hrx.try_recv(), Ok(()));
+
+        let mut host_listed = vec![(snap_shared_k2, 1, 16, 0, 0, 1)];
+        for &app_key in &app_shared {
+            host_listed.push((app_key, 0, 16, 0, 1, 0));
+        }
+        sched_host.apply(Message::Relist);
+        finish_listing(&mut sched_host, &mut pool_host, host_listed);
+        register_adopted_continuation(&mut sched_host, 20, prompt_a, &app_shared);
+        register_adopted_continuation(&mut sched_host, 21, prompt_b, &app_shared);
+        sched_host.anchor_shared_prefix_snapshots(0, &chain_c);
+        assert!(
+            sched_host
+                .blocks
+                .is_anchored_shared_key(&snap_shared_k2, |anchor| {
+                    sched_host.adopted_holders.effective_holder_count(
+                        sched_host.serving.contexts(),
+                        0,
+                        anchor,
+                    )
+                }),
+            "host-tier non-boundary shared snapshot k = 2 must be anchored to shared prefix"
+        );
+    }
+
+    /// During `Message::DetachHost` on a dual-arena hybrid scheduler with active serving requests,
+    /// anchored shared-prefix overwritten snapshots must reload strictly FIRST (even when listed
+    /// after ordinary cold snapshots), and ordinary cold host blocks must stop without breaching
+    /// active `ro` publish reserve or evicting live GPU cache. When the group is idle, ordinary
+    /// cold host blocks may still use the full free `ro` room (`reserve == 0`).
+    #[test]
+    fn detach_host_prioritizes_anchored_shared_snapshot_and_preserves_active_ro_reserve() {
+        let (mut sched, mut pool, _, stamped) = make_dual_hybrid_scheduler(32, 32);
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+        sched.step();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        // Admit one active running request on group 0 and satisfy its `Attach` + `Grow` so it is
+        // actively running (`in_flight == 1`, `serving.view(1).is_some()`) with zero pending pool
+        // requests blocking `QueuePair`.
+        let active_req = GenerationRequest {
+            request_id: ProtoRequestId(1),
+            trace: 0,
+            prompt_token_ids: vec![7; 24],
+            multimodal_inputs: MultimodalInputs::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: CachePolicy {
+                read: false,
+                write: false,
+                ..CachePolicy::default()
+            },
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        };
+        sched.apply(Message::AddRequest(
+            Request::Generation(Box::new(active_req)),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        for _ in 0..4 {
+            sched.step();
+            let batch = drain_requests(&mut pool);
+            let mut progressed = false;
+            for (id, req) in batch {
+                match req {
+                    PoolRequest::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                        progressed = true;
+                    }
+                    PoolRequest::Grow { items, .. } => {
+                        for (owner, reaches) in items {
+                            let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                            let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                                .iter()
+                                .flat_map(|&(class, through)| {
+                                    (0..through).map(move |at| {
+                                        (
+                                            class,
+                                            at,
+                                            vec![Page {
+                                                arena: 0,
+                                                offset: u64::from(at) * DUAL_SEG,
+                                                bytes: DUAL_SEG,
+                                            }],
+                                        )
+                                    })
+                                })
+                                .collect();
+                            push_completion(
+                                &mut pool,
+                                id,
+                                Completion::Place {
+                                    owner,
+                                    through,
+                                    blocks,
+                                },
+                            );
+                        }
+                        progressed = true;
+                    }
+                    PoolRequest::Instance | PoolRequest::Lease { .. } => {
+                        push_completion(&mut pool, id, Completion::Done);
+                        progressed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        assert!(sched.serving.view(1).is_some());
+        assert!(
+            !sched.pair.owes(),
+            "setup must settle all pool requests before DetachHost"
+        );
+
+        let shared_prefix: Vec<u32> = (100..164).collect();
+        let mut prompt_a = shared_prefix.clone();
+        prompt_a.extend(1000..1024);
+        let mut prompt_b = shared_prefix.clone();
+        prompt_b.extend(2000..2024);
+        let chain_a = chain_for_prompt(&sched, &prompt_a);
+        let ver = sched.serving.contexts().version();
+        let app_shared: Vec<Key> = chain_a.block_digests()[0][..4]
+            .iter()
+            .map(|d| Key(d.0))
+            .collect();
+        let snap_shared = Key(chain_a
+            .snapshot_digest(ver, 1, 2)
+            .expect("shared k = 2 snapshot digest")
+            .0);
+        let snap_cold = Key([0xC1; 32]);
+        let prefix_cold = Key([0xC2; 32]);
+
+        // List ordinary `snap_cold` and `prefix_cold` BEFORE `snap_shared` on the host tier,
+        // and adopt two active continuations holding `app_shared[0..4]` before tightening `kv_ro`.
+        let mut listed = vec![
+            (snap_cold, 1, 16, 0, 0, 1),
+            (prefix_cold, 0, 16, 0, 0, 1),
+            (snap_shared, 1, 16, 0, 0, 1),
+        ];
+        for &app_key in &app_shared {
+            listed.push((app_key, 0, 16, 0, 1, 0));
+        }
+        sched.apply(Message::Relist);
+        finish_listing(&mut sched, &mut pool, listed);
+        register_adopted_continuation(&mut sched, 10, prompt_a, &app_shared);
+        register_adopted_continuation(&mut sched, 11, prompt_b, &app_shared);
+
+        let ro_reserve = sched.switch_host_detach_ro_reserve(0, 0, 1);
+        let (_, ro_cap) = sched.allocator.usage(1);
+        assert!(
+            ro_reserve >= 2 * DUAL_SEG && ro_cap >= ro_reserve + 2 * DUAL_SEG,
+            "expected positive active ro_reserve={ro_reserve} inside ro_cap={ro_cap}"
+        );
+
+        // Leave exactly `ro_reserve + DUAL_SEG` free in `kv_ro` (arena 1): enough for 1 priority
+        // shared snapshot to reload, after which `ro_free == ro_reserve` must stop ordinary cold
+        // host blocks from breaching active publish reserve.
+        let initial_held_pages = ((ro_cap - ro_reserve - DUAL_SEG) / DUAL_SEG) as usize;
+        let held_pages: Vec<Page> = (0..initial_held_pages)
+            .map(|i| Page {
+                arena: 1,
+                offset: (i as u64) * DUAL_SEG,
+                bytes: DUAL_SEG,
+            })
+            .collect();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(held_pages.clone()),
+            },
+        );
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            if matches!(req, PoolRequest::Instance | PoolRequest::Lease { .. }) {
+                push_completion(&mut pool, id, Completion::Done);
+            }
+        }
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        assert_eq!(
+            sched.allocator.usage(1),
+            ((initial_held_pages as u64) * DUAL_SEG, ro_cap)
+        );
+        assert!(
+            !sched.pair.owes(),
+            "pool queue must have zero outstanding requests before DetachHost"
+        );
+
+        // Start `DetachHost`: Wave 1 must lazily anchor `snap_shared` and reload ONLY
+        // `snap_shared` FIRST, ahead of `snap_cold` and `prefix_cold`.
+        let (detach_tx, detach_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DetachHost(vec![0, 1], detach_tx));
+        sched.step();
+
+        let mut wave1 = drain_requests(&mut pool);
+        let temp_owner = wave1
+            .iter()
+            .find_map(|(id, req)| match *req {
+                PoolRequest::Attach { owner, .. } => {
+                    push_completion(&mut pool, *id, Completion::Attached { slot: 1 });
+                    Some(owner)
+                }
+                _ => None,
+            })
+            .expect("DetachHost attaches temporary reload owner");
+        sched.step();
+        wave1.extend(drain_requests(&mut pool));
+        let loads: Vec<(PoolRequestId, u8, u32, Vec<Key>)> = wave1
+            .iter()
+            .filter_map(|(id, req)| match req {
+                PoolRequest::Load {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                } if *owner == temp_owner => Some((*id, *class, *at, keys.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            loads.len(),
+            1,
+            "Wave 1 must load only the homogeneous priority-shared snapshot batch: {loads:?}"
+        );
+        assert_eq!(loads[0].1, 1);
+        assert_eq!(loads[0].3, vec![snap_shared]);
+        let snap_load_id = loads[0].0;
+
+        // Complete Wave 1 load and record its published page in `kv_ro` (`ro_free == ro_reserve`).
+        push_completion(
+            &mut pool,
+            snap_load_id,
+            Completion::Copy {
+                group: GroupId(0),
+                keys: vec![snap_shared],
+                from: Vec::new(),
+                to: Vec::new(),
+                encodings: None,
+                parts: Vec::new(),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        let mut held_after_wave1 = held_pages;
+        held_after_wave1.push(Page {
+            arena: 1,
+            offset: (initial_held_pages as u64) * DUAL_SEG,
+            bytes: DUAL_SEG,
+        });
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 2,
+                migrate: false,
+                arena: Some(1),
+                demands: Vec::new(),
+                held: Some(held_after_wave1),
+            },
+        );
+        sched.apply(Message::Submit(vec![PoolRequest::Finish {
+            copy: snap_load_id,
+            ok: true,
+            after: Vec::new(),
+        }]));
+        sched.step();
+        let mut finish_id = None;
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Finish { .. } => finish_id = Some(id),
+                PoolRequest::Instance | PoolRequest::Lease { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                _ => {}
+            }
+        }
+        let finish_id = finish_id.expect("Finish submitted for shared snapshot load");
+        push_completion(&mut pool, finish_id, Completion::Loaded);
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+
+        let rel_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(
+                    req,
+                    PoolRequest::Release { owner, class: 1, at: 1, count: 1, .. }
+                        if owner == temp_owner
+                )
+                .then_some(id)
+            })
+            .expect("Wave 1 releases reloaded shared snapshot position");
+        push_completion(&mut pool, rel_id, Completion::Done);
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+
+        // Now `ro_free == ro_reserve`: ordinary cold blocks (`snap_cold`, `prefix_cold`) must NOT
+        // load and ZERO GPU evictions may be emitted; scheduler moves straight to `List` + `Detach`.
+        let post_wave1 = drain_requests(&mut pool);
+        assert!(
+            !post_wave1
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Load { .. })),
+            "ordinary cold host blocks must not breach active ro_reserve: {post_wave1:?}"
+        );
+        assert!(
+            !post_wave1
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Evict { .. })),
+            "pre-detach reload must never evict GPU cache: {post_wave1:?}"
+        );
+        let list_id = post_wave1
+            .iter()
+            .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(*id))
+            .expect("DetachHost proceeds to catalogue List once reserve stops cold blocks");
+        push_completion(
+            &mut pool,
+            list_id,
+            Completion::Listing {
+                keys: vec![
+                    (snap_shared, 1, 16, 0, 1, 1),
+                    (snap_cold, 1, 16, 0, 0, 1),
+                    (prefix_cold, 0, 16, 0, 0, 1),
+                ],
+            },
+        );
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        let after_list = drain_requests(&mut pool);
+        let detach_id = post_wave1
+            .iter()
+            .chain(after_list.iter())
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::Detach { owner, .. } if *owner == temp_owner)
+                    .then_some(*id)
+            })
+            .expect("DetachHost detaches temporary owner");
+        push_completion(&mut pool, detach_id, Completion::Done);
+        sched.step();
+        assert_eq!(detach_rx.try_recv(), Ok(()));
+
+        // Idle check: with no active serving requests on group 0, `ro` publish reserve is `0` so
+        // ordinary cold host blocks can reload down to the last free `ro` page.
+        let (mut idle_sched, mut idle_pool, _, _) = make_dual_hybrid_scheduler(8, 12);
+        finish_listing(&mut idle_sched, &mut idle_pool, Vec::new());
+        assert_eq!(idle_sched.switch_host_detach_ro_reserve(0, 0, 1), 0);
+    }
+
+    /// `Message::InspectTail` must exclude superseded decode checkpoints and sub-block tails from
+    /// `tail_by_class` (so switch reclaim does not size/attach host RAM for them), and
+    /// `Message::DemoteUnheld` must directly reclaim superseded/tail blocks via `Request::Evict`
+    /// even when no host tier is attached while offloading only live full blocks via
+    /// `Request::Store`.
+    #[test]
+    fn demote_unheld_and_inspect_tail_filter_superseded_and_tail_blocks() {
+        // (a) With temporary switch host attached: only live full block counts in `tail_by_class`
+        //     and copies to host; superseded checkpoint and sub-block tail evict directly.
+        let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+        sched.step();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        let snap_live = Key([0x51; 32]);
+        let snap_superseded = Key([0x52; 32]);
+        let kv_tail = Key([0x53; 32]);
+
+        sched.apply(Message::Relist);
+        finish_listing(
+            &mut sched,
+            &mut pool,
+            vec![
+                (snap_live, 1, 16, 0, 1, 0),
+                (snap_superseded, 1, 16, 0, 1, 0),
+                // `tokens = 8 < block_size (16)` marks `kv_tail` as a sub-block tail.
+                (kv_tail, 0, 8, 0, 1, 0),
+            ],
+        );
+        let id_superseded = sched
+            .blocks
+            .id_of(&snap_superseded)
+            .expect("snap_superseded tracked");
+        let id_tail = sched.blocks.id_of(&kv_tail).expect("kv_tail tracked");
+        sched.blocks.supersede(id_superseded);
+        assert!(sched.blocks.is_superseded(id_superseded));
+        assert!(sched.blocks.is_tail(id_tail));
+
+        let (inspect_tx, inspect_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::InspectTail(
+            0,
+            0,
+            vec![snap_live, snap_superseded, kv_tail],
+            inspect_tx,
+        ));
+        sched.step();
+        let tail_state = inspect_rx
+            .try_recv()
+            .expect("InspectTail replies immediately");
+        assert_eq!(
+            tail_state.tail_by_class.get(1).copied(),
+            Some(1),
+            "only live full snapshot should count in tail_by_class[1]: {:?}",
+            tail_state.tail_by_class
+        );
+        assert_eq!(
+            tail_state.tail_by_class.first().copied(),
+            Some(0),
+            "sub-block tail must be excluded from tail_by_class[0]: {:?}",
+            tail_state.tail_by_class
+        );
+
+        let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DemoteUnheld(
+            0,
+            vec![snap_live, snap_superseded, kv_tail],
+            demote_tx,
+        ));
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        let mut stored_keys = Vec::new();
+        let mut evicted_keys = Vec::new();
+        let mut store_id = None;
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Store {
+                    keys,
+                    tier: Medium::Host,
+                    ..
+                } => {
+                    stored_keys.extend(keys);
+                    store_id = Some(id);
+                }
+                PoolRequest::Evict { keys } => {
+                    evicted_keys.extend(keys);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            stored_keys,
+            vec![snap_live],
+            "DemoteUnheld must offload only live full blocks to host tier"
+        );
+        assert!(
+            evicted_keys.contains(&snap_superseded) && evicted_keys.contains(&kv_tail),
+            "DemoteUnheld must immediately Evict superseded and tail blocks: {evicted_keys:?}"
+        );
+        assert!(
+            !evicted_keys.contains(&snap_live),
+            "live full block must not evict before host Store completes"
+        );
+
+        push_completion(
+            &mut pool,
+            store_id.expect("Store submitted for snap_live"),
+            Completion::Stored {
+                keys: vec![snap_live],
+            },
+        );
+        sched.step();
+        let demoted = demote_rx
+            .try_recv()
+            .expect("DemoteUnheld replies once live host store finishes");
+        assert_eq!(demoted.blocks, 1);
+        assert_eq!(demoted.bytes, PAGE);
+        assert!(
+            sched
+                .serving
+                .contexts()
+                .tier_blocks()
+                .iter()
+                .any(|(digest, _)| digest.0 == snap_live.0),
+            "live snapshot must reside on host tier after DemoteUnheld"
+        );
+        assert!(
+            !sched
+                .serving
+                .contexts()
+                .tier_blocks()
+                .iter()
+                .any(|(digest, _)| digest.0 == snap_superseded.0 || digest.0 == kv_tail.0),
+            "superseded checkpoint and sub-block tail must never enter host tier"
+        );
+
+        // (b) Without any attached host tier (`hosted` and `switch_hosted` empty): `DemoteUnheld`
+        //     still directly reclaims superseded/tail blocks via `Request::Evict` and leaves live
+        //     full blocks untouched, replying with `blocks == 0`.
+        let (mut sched_nohost, mut pool_nohost, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched_nohost, &mut pool_nohost, Vec::new());
+
+        let snap_live_2 = Key([0x61; 32]);
+        let snap_superseded_2 = Key([0x62; 32]);
+        sched_nohost.apply(Message::Relist);
+        finish_listing(
+            &mut sched_nohost,
+            &mut pool_nohost,
+            vec![
+                (snap_live_2, 1, 16, 0, 1, 0),
+                (snap_superseded_2, 1, 16, 0, 1, 0),
+            ],
+        );
+        let id_sup_2 = sched_nohost
+            .blocks
+            .id_of(&snap_superseded_2)
+            .expect("snap_superseded_2 tracked");
+        sched_nohost.blocks.supersede(id_sup_2);
+
+        let (demote_tx2, demote_rx2) = crossbeam_channel::bounded(1);
+        sched_nohost.apply(Message::DemoteUnheld(
+            0,
+            vec![snap_live_2, snap_superseded_2],
+            demote_tx2,
+        ));
+        sched_nohost.step();
+        let nohost_reqs = drain_requests(&mut pool_nohost);
+        assert!(
+            !nohost_reqs
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Store { .. })),
+            "unhosted scheduler must never emit Request::Store: {nohost_reqs:?}"
+        );
+        let nohost_evicts: Vec<Key> = nohost_reqs
+            .into_iter()
+            .filter_map(|(_, req)| match req {
+                PoolRequest::Evict { keys } => Some(keys),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(
+            nohost_evicts,
+            vec![snap_superseded_2],
+            "unhosted DemoteUnheld must reclaim superseded block directly and keep live block"
+        );
+        let demoted2 = demote_rx2
+            .try_recv()
+            .expect("unhosted DemoteUnheld replies immediately");
+        assert_eq!(demoted2.blocks, 0);
+        assert_eq!(demoted2.bytes, 0);
+        assert!(sched_nohost.blocks.id_of(&snap_live_2).is_some());
+        assert!(sched_nohost.blocks.id_of(&snap_superseded_2).is_none());
     }
 }

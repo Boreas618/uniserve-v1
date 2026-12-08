@@ -53,6 +53,8 @@ pub(super) struct Blocks {
     /// token boundary so eviction order can protect shared-prefix branch checkpoints while
     /// multiple running requests hold that prefix (`holder_count >= 2`).
     snapshot_anchors: HashMap<Key, Key>,
+    /// Count of currently published blocks per context class for O(1) residency checks.
+    class_counts: HashMap<u8, usize>,
     /// Whether the blocks published before the index kept order have entered it.
     seeded: bool,
 }
@@ -68,10 +70,16 @@ impl Blocks {
         self.next += 1;
         self.ids.insert(key, id);
         self.keys.insert(id, (key, class, Instant::now()));
+        *self.class_counts.entry(class).or_default() += 1;
         // A block enters the eviction order at its publication, which may come after the request
         // that computed it left.
         self.release(id);
         id
+    }
+
+    /// Number of currently published device blocks belonging to context class `class`.
+    pub(super) fn class_count(&self, class: u8) -> usize {
+        self.class_counts.get(&class).copied().unwrap_or(0)
     }
 
     /// The identity of a published block by its key, if currently tracked.
@@ -109,7 +117,13 @@ impl Blocks {
 
     /// Forgets the block `id`, returning its key.
     pub(super) fn forget(&mut self, id: usize) -> Option<Key> {
-        let (key, ..) = self.keys.remove(&id)?;
+        let (key, class, _) = self.keys.remove(&id)?;
+        if let Some(count) = self.class_counts.get_mut(&class) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.class_counts.remove(&class);
+            }
+        }
         self.ids.remove(&key);
         self.released.remove(&id);
         self.superseded.remove(&id);
@@ -135,6 +149,19 @@ impl Blocks {
         self.snapshot_anchors.insert(snapshot, appended);
     }
 
+    /// Whether `key` is anchored to an appended prefix block currently shared by at least two
+    /// running requests (`holders(anchor) >= 2`), regardless of whether `key` is currently
+    /// resident on device or only in the host tier.
+    pub(super) fn is_anchored_shared_key(
+        &self,
+        key: &Key,
+        holders: impl Fn(&Key) -> usize,
+    ) -> bool {
+        self.snapshot_anchors
+            .get(key)
+            .is_some_and(|anchor| holders(anchor) >= 2)
+    }
+
     /// Whether block `id` is a non-superseded overwritten snapshot whose anchored appended prefix
     /// block is actively shared by at least two running requests (`holders(anchor) >= 2`).
     pub(super) fn is_shared_prefix_snapshot(
@@ -147,8 +174,7 @@ impl Blocks {
         }
         self.keys
             .get(&id)
-            .and_then(|(key, ..)| self.snapshot_anchors.get(key))
-            .is_some_and(|anchor| holders(anchor) >= 2)
+            .is_some_and(|(key, ..)| self.is_anchored_shared_key(key, holders))
     }
 
     /// Bounds `snapshot_anchors` by dropping entries neither currently resident on device nor kept

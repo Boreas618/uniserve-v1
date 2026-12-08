@@ -625,6 +625,11 @@ pub struct Scheduler {
     /// the request forms no step, and the miss is settled once it can be
     /// ([`Scheduler::settle_deferred_misses`]).
     deferred_misses: HashSet<OwnerId>,
+    /// Whether active shared-prefix overwritten snapshot anchors may be missing (for example,
+    /// right after same-layout in-place continuation imports, a catalogue refresh with running
+    /// requests, or a fast arrival whose background chain hash was not yet ready) and must be
+    /// synchronized before evicting any overwritten class or sorting pre-detach host reloads.
+    shared_snapshot_anchors_dirty: bool,
     /// Whether the catalogue asked at the scheduler's construction was answered: no request is
     /// admitted before ([`Scheduler::new`]).
     catalogue_known: bool,
@@ -1107,6 +1112,7 @@ impl Scheduler {
             unpinned: HashMap::new(),
             vanished: HashSet::new(),
             deferred_misses: HashSet::new(),
+            shared_snapshot_anchors_dirty: false,
             catalogue_known: false,
             loads_waiting: VecDeque::new(),
             loading: Vec::new(),
@@ -2364,6 +2370,9 @@ impl Scheduler {
             self.adopted_holders.decrement(old_group, context, old_key);
         }
         self.adopted_holders.increment(group, context, key);
+        if !self.overwritten.is_empty() && self.first_appended() == Some(context) {
+            self.shared_snapshot_anchors_dirty = true;
+        }
     }
 
     /// Releases all in-place adopted holder counts owned by request `id` (for example after a
@@ -2574,17 +2583,17 @@ impl Scheduler {
         self.reply_to_demote();
     }
 
-    /// `DemoteUnheld`: offloads to the host tier and immediately demotes from device only the
-    /// **unheld** published blocks (`holder_count == 0`) of classes in `hosted ∪ switch_hosted`
-    /// named by `BufferPool::tail_unheld_blocks`, replying with [`DemotedUnheld`] once all issued
-    /// host stores finish (with already-stored blocks evicted immediately via `Input::Demote`).
+    /// `DemoteUnheld`: reclaims superseded decode checkpoints and sub-block tails in `unheld_keys`
+    /// directly via `Input::Reclaim`, and offloads remaining **unheld** published full blocks
+    /// (`holder_count == 0`) of classes in `hosted ∪ switch_hosted` to the host tier via
+    /// `Input::Demote`, replying with [`DemotedUnheld`] once all issued host stores finish.
     fn demote_unheld(
         &mut self,
         _region: u8,
         unheld_keys: &[storage::Key],
         reply: Sender<DemotedUnheld>,
     ) {
-        if self.hosted.is_empty() && self.switch_hosted.is_empty() {
+        if unheld_keys.is_empty() {
             let _ = reply.send(DemotedUnheld::default());
             return;
         }
@@ -2606,14 +2615,16 @@ impl Scheduler {
         self.reply_to_demote();
     }
 
-    /// Offloads to the host tier and evicts from device (`Input::Demote`) only the unheld
-    /// (`holder_count == 0`) published blocks in `unheld_keys` of classes with an active
-    /// steady-state or switch-temporary host tier. Blocks not yet in the host tier copy to host
-    /// first and evict atomically upon `StoreEnd::Held`; blocks already in the host tier evict
-    /// from device immediately so they do not linger in a pinned reclaim tail.
+    /// Reclaims superseded decode checkpoints and sub-block tails in `unheld_keys` directly via
+    /// `Input::Reclaim` (matching [`Scheduler::can_demote_on_evict`]) and offloads remaining
+    /// unheld (`holder_count == 0`) published full blocks of classes with an active steady-state
+    /// or switch-temporary host tier via `Input::Demote`. Blocks not yet in the host tier copy to
+    /// host first and evict atomically upon `StoreEnd::Held`; blocks already in the host tier
+    /// evict from device immediately so they do not linger in a pinned reclaim tail.
     fn demote_unheld_blocks(&mut self, unheld_keys: &[storage::Key]) -> HashSet<storage::Key> {
         let unheld_set: HashSet<storage::Key> = unheld_keys.iter().copied().collect();
         let mut to_demote = Vec::new();
+        let mut to_reclaim = Vec::new();
         let mut in_flight = HashSet::new();
         let mut seen = HashSet::new();
         let contexts = self.serving.contexts();
@@ -2625,23 +2636,31 @@ impl Scheduler {
                 let Some(&class) = self.contexts.get(shared.ctx) else {
                     continue;
                 };
+                let key = storage::Key(digest.0);
+                if !unheld_set.contains(&key)
+                    || self.effective_holder_count(group, &key) != 0
+                    || !seen.insert(key)
+                {
+                    continue;
+                }
+                if self.blocks.is_superseded(block) || self.blocks.is_tail(block) {
+                    to_reclaim.push(block);
+                    continue;
+                }
                 if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
                     continue;
                 }
-                let key = storage::Key(digest.0);
-                if unheld_set.contains(&key)
-                    && self.effective_holder_count(group, &key) == 0
-                    && seen.insert(key)
-                {
-                    if self.storing.contains_key(&key) {
-                        in_flight.insert(key);
-                    } else {
-                        to_demote.push((block, key));
-                    }
+                if self.storing.contains_key(&key) {
+                    in_flight.insert(key);
+                } else {
+                    to_demote.push((block, key));
                 }
             }
         }
         self.issuing = Some(HashSet::new());
+        for block in to_reclaim {
+            self.take(Input::Reclaim { block });
+        }
         for (block, key) in to_demote {
             self.offered.insert(key);
             self.take(Input::Demote { block });
