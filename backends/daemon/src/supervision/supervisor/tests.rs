@@ -100,7 +100,10 @@ fn supervise(
     };
     let child = Child::spawn(shell(), image(program).as_fd(), command, records).unwrap();
     let pid = child.id();
-    supervisor.children.insert(
+    let host_id = supervisor.next_host;
+    supervisor.next_host += 1;
+    let mut slots = HashMap::new();
+    slots.insert(
         Key {
             owner: Owner::Head,
             asker: Asker::Connection(connection),
@@ -108,7 +111,22 @@ fn supervise(
             rank: 0,
             generation,
         },
-        child,
+        HostedSlot {
+            gpus: BTreeSet::new(),
+        },
+    );
+    supervisor.hosts.insert(
+        host_id,
+        HostProcess {
+            id: host_id,
+            build: String::new(),
+            child,
+            channel: None,
+            phase: HostPhase::Standalone,
+            slots,
+            ending_slots: Vec::new(),
+            spawning_slots: HashMap::new(),
+        },
     );
     pid
 }
@@ -207,13 +225,13 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
             &storage_claim(epoch, &[0], &[]),
         );
         supervise(&mut supervisor, "/bin/sleep", &["60"], 7, epoch);
-        let key = supervisor
-            .children
-            .keys()
-            .find(|key| key.generation == epoch)
-            .cloned()
-            .unwrap();
-        supervisor.children.get_mut(&key).unwrap().gpus = BTreeSet::from([gpu]);
+        for host in supervisor.hosts.values_mut() {
+            for (key, slot) in &mut host.slots {
+                if key.generation == epoch {
+                    slot.gpus = BTreeSet::from([gpu]);
+                }
+            }
+        }
     }
 
     // Epoch 1 is retired while its process runs: its GPU stays the deployment's until the
@@ -558,9 +576,10 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     supervisor.image = current_bin.clone();
 
     // 1. Old-epoch launch runs the previous image with the previous sysroot.
-    supervisor
-        .spawn(Owner::Head, Asker::Updater, &build_spawn(10, old_build))
-        .expect("old-build launch should spawn from retained previous image");
+    assert!(matches!(
+        supervisor.spawn_or_defer(Owner::Head, Asker::Updater, 10, &build_spawn(10, old_build)),
+        Ok(SpawnOutcome::Spawned(_))
+    ));
     assert_eq!(
         exits_within(&mut supervisor, Duration::from_secs(30)).len(),
         1
@@ -575,13 +594,15 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     );
 
     // 2. Current-build launch runs the new daemon image.
-    supervisor
-        .spawn(
+    assert!(matches!(
+        supervisor.spawn_or_defer(
             Owner::Head,
             Asker::Updater,
+            11,
             &build_spawn(11, &current_build),
-        )
-        .expect("current-build launch should spawn from this daemon's image");
+        ),
+        Ok(SpawnOutcome::Spawned(_))
+    ));
     assert_eq!(
         exits_within(&mut supervisor, Duration::from_secs(30)).len(),
         1
@@ -594,14 +615,19 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
 
     // 3. Unknown build is refused rather than executing either image.
     let refused = supervisor
-        .spawn(Owner::Head, Asker::Updater, &build_spawn(12, unknown_build))
+        .spawn_or_defer(
+            Owner::Head,
+            Asker::Updater,
+            12,
+            &build_spawn(12, unknown_build),
+        )
         .expect_err("unknown build must be refused");
     assert!(refused.contains(unknown_build), "{refused}");
 
     // 4. Once commit clears the previous image, old-build launches are refused too.
     supervisor.clear_previous();
     let after_clear = supervisor
-        .spawn(Owner::Head, Asker::Updater, &build_spawn(13, old_build))
+        .spawn_or_defer(Owner::Head, Asker::Updater, 13, &build_spawn(13, old_build))
         .expect_err("old build must be refused once previous image is cleared");
     assert!(after_clear.contains(old_build), "{after_clear}");
 
@@ -613,9 +639,10 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
         image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
         sysroot: Some(builder::sysroot::Named::Unset),
     });
-    supervisor
-        .spawn(Owner::Head, Asker::Updater, &build_spawn(14, old_build))
-        .expect("untagged previous image should still serve non-current launch");
+    assert!(matches!(
+        supervisor.spawn_or_defer(Owner::Head, Asker::Updater, 14, &build_spawn(14, old_build)),
+        Ok(SpawnOutcome::Spawned(_))
+    ));
     assert_eq!(
         exits_within(&mut supervisor, Duration::from_secs(30)).len(),
         1
@@ -624,4 +651,307 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
         std::fs::read_to_string(&previous_marker).unwrap(),
         "old:<unset>"
     );
+}
+
+/// Inserts a live `/bin/sleep 60` process as a resident host with an attached in-process
+/// `--host-control` `UnixStream` peer end so unit tests can drive `FromHost`/`ToHost` frames
+/// deterministically without timing dependence.
+fn supervise_resident_host(
+    supervisor: &mut Supervisor,
+    phase: HostPhase,
+    generation: u64,
+    gpus: BTreeSet<u32>,
+) -> (u32, ::service::Connection) {
+    let mut command = Command::new("/bin/sleep");
+    command.args(["60"]).session();
+    let shared = ::service::shm::create().unwrap();
+    ::service::shm::inherit(&mut command, &shared);
+    let records = Records {
+        reason: Some(::service::exit_reason::create().unwrap()),
+        shared: Some(shared),
+    };
+    let child = Child::spawn(shell(), image("/bin/sleep").as_fd(), command, records).unwrap();
+    let pid = child.id();
+    let (daemon_end, host_end) = UnixStream::pair().unwrap();
+    let daemon_conn = ::service::Connection::new(daemon_end).unwrap();
+    let host_conn = ::service::Connection::new(host_end).unwrap();
+    let host_id = supervisor.next_host;
+    supervisor.next_host += 1;
+    let mut slots = HashMap::new();
+    slots.insert(
+        Key {
+            owner: Owner::Head,
+            asker: Asker::Updater,
+            group: "engine".to_owned(),
+            rank: 0,
+            generation,
+        },
+        HostedSlot { gpus },
+    );
+    supervisor.hosts.insert(
+        host_id,
+        HostProcess {
+            id: host_id,
+            build: supervisor.build.clone(),
+            child,
+            channel: Some(daemon_conn),
+            phase,
+            slots,
+            ending_slots: Vec::new(),
+            spawning_slots: HashMap::new(),
+        },
+    );
+    (pid, host_conn)
+}
+
+/// Checkpointing and restoring a `Supervisor` with a `HostPhase::Ready` resident host preserves
+/// its `--host-control` channel in `FdTable`, reports every hosted slot's PID in the snapshot, and
+/// continues multiplexing subsequent same-build spawns into the adopted OS process after restore.
+#[test]
+fn resident_host_checkpoint_and_restore_preserves_channel_and_continues_multiplexing() {
+    use std::io::Read as _;
+
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (pid, mut host_peer) =
+        supervise_resident_host(&mut supervisor, HostPhase::Ready, 1, BTreeSet::new());
+    assert!(supervisor.can_checkpoint());
+
+    let mut fds = ::service::FdTable::new();
+    let snap = ::service::Checkpointable::checkpoint(supervisor, &mut fds).unwrap();
+    assert_eq!(snap.pid("engine", 0, 1), Some(pid));
+
+    let mut restored =
+        <Supervisor as ::service::Checkpointable>::restore(snap, &mut fds, &"n0".to_owned())
+            .unwrap();
+    assert_eq!(restored.pid_of("engine", 0, 1), Some(pid));
+
+    // A same-build spawn after restore multiplexes onto the adopted resident host over the
+    // preserved `--host-control` socketpair.
+    let outcome = restored
+        .spawn_or_defer(Owner::Head, Asker::Updater, 42, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(outcome, SpawnOutcome::Pending);
+    assert!(
+        !restored.can_checkpoint(),
+        "checkpointing must wait while SpawnEpoch is in flight"
+    );
+
+    let (frame, mut received_fds) = host_peer.recv_next_with::<ToHost>().unwrap();
+    let Some(to_host::Kind::SpawnEpoch(req)) = frame.kind else {
+        panic!("expected SpawnEpoch over restored --host-control channel, got {frame:?}");
+    };
+    assert_eq!(req.engine, 2);
+    assert_eq!(received_fds.len(), 1);
+    let mut json = String::new();
+    std::fs::File::from(received_fds.remove(0))
+        .read_to_string(&mut json)
+        .unwrap();
+    let decoded: proto::config::EngineArgs = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.engine, 2);
+
+    host_peer
+        .deliver(&FromHost {
+            kind: Some(from_host::Kind::EpochSpawned(process::EpochSpawned {
+                request_id: req.request_id,
+                engine: 2,
+                error: String::new(),
+            })),
+        })
+        .unwrap();
+
+    assert!(restored.exits().is_empty());
+    let replies = restored.spawned();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, Asker::Updater);
+    assert_eq!(replies[0].1.id, 42);
+    assert_eq!(
+        replies[0].1.kind,
+        Some(reply::Kind::Spawned(Spawned { pid }))
+    );
+    assert_eq!(restored.pid_of("engine", 0, 2), Some(pid));
+    assert!(restored.can_checkpoint());
+}
+
+/// Stopping a queued `DeferredSpawn` while a newly started same-build host is still in
+/// `HostPhase::Starting` cancels it immediately with an error reply and prevents it from ever
+/// dispatching `SpawnEpoch` once `HostHello` arrives.
+#[test]
+fn stopping_a_deferred_spawn_cancels_it_without_starting_a_process() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (_pid, mut host_peer) = supervise_resident_host(
+        &mut supervisor,
+        HostPhase::Starting {
+            started_at: Instant::now(),
+        },
+        1,
+        BTreeSet::new(),
+    );
+
+    let outcome = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 77, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(outcome, SpawnOutcome::Pending);
+    assert!(!supervisor.can_checkpoint());
+
+    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 78);
+    let replies = supervisor.spawned();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1.id, 77);
+    assert!(
+        replies[0].1.error.contains("cancelled by stop"),
+        "{:?}",
+        replies[0].1
+    );
+    let stopped = supervisor.stopped();
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].1.id, 78);
+
+    // HostHello now arrives: no SpawnEpoch may be dispatched for the cancelled slot 2.
+    host_peer
+        .deliver(&FromHost {
+            kind: Some(from_host::Kind::Hello(process::HostHello {
+                oldest: proto::ENGINE_INTERFACE.oldest(),
+                newest: proto::ENGINE_INTERFACE.newest(),
+                build,
+                initial_engine: 1,
+            })),
+        })
+        .unwrap();
+    assert!(supervisor.exits().is_empty());
+    assert!(host_peer.try_recv::<ToHost>().unwrap().is_none());
+    assert!(supervisor.can_checkpoint());
+}
+
+/// While a current-build `HostPhase::Ready` resident host is running, a launch naming the
+/// retained previous build must still execute the previous image as a separate standalone OS
+/// process and never multiplex into the current-build resident host.
+#[test]
+fn cross_build_launch_runs_standalone_while_same_build_resident_host_is_ready() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let previous_marker = dir.path().join("previous.out");
+    let previous_bin = dir.path().join("hlse-old");
+    marker_script(&previous_bin, "old", &previous_marker);
+
+    let mut supervisor = supervisor(dir.path());
+    let old_build = "2.0.0+oldbuild00000000";
+    supervisor.previous = Some(PreviousImage {
+        build: Some(old_build.to_owned()),
+        image: OwnedFd::from(image(previous_bin.to_str().unwrap())),
+        sysroot: Some(builder::sysroot::Named::Path(PathBuf::from(
+            "/srv/old-sysroot",
+        ))),
+    });
+    let (resident_pid, mut host_peer) =
+        supervise_resident_host(&mut supervisor, HostPhase::Ready, 1, BTreeSet::new());
+
+    let outcome = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 91, &build_spawn(2, old_build))
+        .unwrap();
+    let SpawnOutcome::Spawned(old_pid) = outcome else {
+        panic!("expected cross-build launch to spawn standalone immediately, got {outcome:?}");
+    };
+    assert_ne!(old_pid, resident_pid);
+    assert!(
+        host_peer.try_recv::<ToHost>().unwrap().is_none(),
+        "cross-build launch must not send SpawnEpoch to the current-build resident host"
+    );
+
+    let exits = exits_within(&mut supervisor, Duration::from_secs(30));
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0].1.generation, 2);
+    assert_eq!(
+        std::fs::read_to_string(&previous_marker).unwrap(),
+        "old:/srv/old-sysroot"
+    );
+}
+
+/// When a shared resident host hosting multiple GPU slots reports `EpochExited { sticky_fault:
+/// true }` and exits, `Supervisor` fans out `Exit` reports for every hosted slot carrying the
+/// sticky fault reason and releases every GPU held by that dead host only once the OS process is
+/// reaped.
+#[test]
+fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let mut other =
+        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "other").unwrap();
+    supervisor.gpus.claim(&[0, 1]).unwrap();
+
+    let (pid, mut host_peer) =
+        supervise_resident_host(&mut supervisor, HostPhase::Ready, 1, BTreeSet::from([0]));
+    // Attach a second active slot (generation 2, GPU 1) inside the same resident host.
+    let host_id = *supervisor.hosts.keys().next().unwrap();
+    supervisor.hosts.get_mut(&host_id).unwrap().slots.insert(
+        Key {
+            owner: Owner::Head,
+            asker: Asker::Connection(9),
+            group: "replica-b".to_owned(),
+            rank: 0,
+            generation: 2,
+        },
+        HostedSlot {
+            gpus: BTreeSet::from([1]),
+        },
+    );
+    assert!(matches!(
+        other.claim(&[0]),
+        Err(crate::supervision::gpus::Refusal::Held(_))
+    ));
+    assert!(matches!(
+        other.claim(&[1]),
+        Err(crate::supervision::gpus::Refusal::Held(_))
+    ));
+
+    // Slot 1 reports a sticky CUDA fault; GPUs stay held until the OS process actually dies.
+    host_peer
+        .deliver(&FromHost {
+            kind: Some(from_host::Kind::EpochExited(process::EpochExited {
+                engine: 1,
+                code: 1,
+                reason: "CUDA_ERROR_ILLEGAL_ADDRESS on device 0".to_owned(),
+                sticky_fault: true,
+            })),
+        })
+        .unwrap();
+    assert!(
+        supervisor.exits().is_empty(),
+        "exits must not settle before the sticky-faulted OS host process exits and releases GPUs"
+    );
+    assert!(matches!(
+        other.claim(&[0]),
+        Err(crate::supervision::gpus::Refusal::Held(_))
+    ));
+
+    // The host aborts immediately as `EngineHost` does after sending `sticky_fault: true`.
+    // SAFETY: terminates the `/bin/sleep` child this test started.
+    unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while collected.len() < 2 && Instant::now() < deadline {
+        collected.extend(exits_within(&mut supervisor, Duration::from_secs(5)));
+    }
+    assert_eq!(collected.len(), 2, "{collected:?}");
+    let mut gens: Vec<u64> = collected.iter().map(|(_, exit)| exit.generation).collect();
+    gens.sort_unstable();
+    assert_eq!(gens, vec![1, 2]);
+    for (_, exit) in &collected {
+        assert!(
+            crate::leader::wal::is_hard_gpu_fault(&exit.reason),
+            "every slot on the sticky-faulted host must surface the hard GPU fault reason: {exit:?}"
+        );
+    }
+
+    // Both GPUs are now free for a fresh deployment or relaunch.
+    other.claim(&[0, 1]).unwrap();
+    assert!(supervisor.gpus.held().is_empty());
+    assert!(reaped(pid));
 }

@@ -705,6 +705,8 @@ pub fn is_hard_gpu_fault(reason: &str) -> bool {
         || lower.contains("context is destroyed")
         || lower.contains("device-side assert")
         || lower.contains("misaligned address")
+        || lower.contains("sticky gpu fault")
+        || lower.contains("sticky cuda fault")
 }
 
 /// Routes a migrated request's continuation to the next serving replica target.

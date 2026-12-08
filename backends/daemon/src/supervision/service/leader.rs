@@ -173,6 +173,13 @@ impl LeaderService {
         for (asker, reply) in self.local.supervisor.stopped() {
             self.stopped_here(asker, reply);
         }
+        // Deferred or multiplexed local spawns that settled via `--host-control`.
+        for (asker, reply) in self.local.supervisor.spawned() {
+            if let Some((spawn, epoch)) = self.spawning.remove(&(asker, reply.id)) {
+                self.started(&spawn, epoch, &reply);
+            }
+            self.deliver(asker, reply);
+        }
         // The descriptions that ended on this node.
         for (asker, reply) in self.local.described() {
             self.deliver(asker, reply);
@@ -647,7 +654,7 @@ impl LeaderService {
                 .iter()
                 .flat_map(|member| member.connection.poll_fds()),
         );
-        descriptors.extend(self.local.descriptors().map(::service::readable_fd));
+        descriptors.extend(self.local.poll_fds());
         let held = self
             .held
             .iter()

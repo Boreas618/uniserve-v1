@@ -27,6 +27,17 @@ pub(crate) mod model {
     pub(crate) const FOLLOWS_LIFELINE: &str = "follows-lifeline";
     /// Serves one peer on the store socket its launch's world states it inherited.
     pub(crate) const SERVES_STORE: &str = "serves-store";
+    /// Resident `EngineHost` stand-in speaking `--host-control` (`FromHost`/`ToHost`).
+    pub(crate) const HOST: &str = "host";
+    /// Resident `EngineHost` stand-in that also serves a peer on its inherited store socket
+    /// (received via `SCM_RIGHTS` for multiplexed slots).
+    pub(crate) const HOST_SERVES_STORE: &str = "host-serves-store";
+    /// Resident `EngineHost` stand-in that refuses the next `SpawnEpoch` with `"host is exiting"`
+    /// and exits 0, exercising the last-slot exit race fallback.
+    pub(crate) const HOST_EXITING_RACE: &str = "host-exiting-race";
+    /// Resident `EngineHost` stand-in slot that immediately emits `EpochExited { sticky_fault:
+    /// true }` and exits 1 to exercise shared-host crash fan-out and relaunch.
+    pub(crate) const HOST_STICKY_FAULT: &str = "host-sticky-fault";
 }
 
 /// The deployment the cases' daemons serve.

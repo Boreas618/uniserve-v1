@@ -100,14 +100,7 @@ impl ServiceSnapshot {
     /// adopts.
     pub(crate) fn pid(&self, group: &str, rank: u32, generation: u64) -> Option<u32> {
         let (Self::Leader { local, .. } | Self::Member { local, .. }) = self;
-        local
-            .processes
-            .processes
-            .iter()
-            .find(|process| {
-                process.group == group && process.rank == rank && process.generation == generation
-            })
-            .map(|process| process.pid)
+        local.processes.pid(group, rank, generation)
     }
 }
 
@@ -159,9 +152,11 @@ impl LeaderService {
     /// Whether every connection of the service can checkpoint now: none has frames left to write
     /// or descriptors left to take.
     pub(super) fn can_checkpoint(&self) -> bool {
-        self.peers
-            .values()
-            .all(|peer| peer.connection.can_checkpoint())
+        self.local.supervisor.can_checkpoint()
+            && self
+                .peers
+                .values()
+                .all(|peer| peer.connection.can_checkpoint())
             && self
                 .members
                 .iter()
