@@ -142,7 +142,11 @@ mod tests {
         shared::<Lease<ReadOnly>>();
         shared::<Lease<ReadWrite>>();
         shared::<Nvml>();
+        shared::<runtime::PhysicalSlab>();
+        shared::<runtime::SlabPool>();
         shared::<runtime::SlabLease>();
+        shared::<runtime::CopyEngine>();
+        shared::<runtime::CudaRuntime>();
         shared::<runtime::MockRuntime>();
         movable::<nccl::Communicator>();
         movable::<runtime::CopyTicket>();

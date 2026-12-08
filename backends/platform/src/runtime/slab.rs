@@ -11,7 +11,6 @@
 //!   `O(k)` memory operations (`< 1 ms`) and deducts the exact byte count from the epoch's ledger.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::memory::vmm::PhysicalAllocation;
@@ -29,10 +28,6 @@ pub const SLAB_HBM_DIVISOR: u64 = 1536;
 /// Unique identifier of one logical epoch slot hosted inside a resident engine process.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EpochId(pub u64);
-
-/// Unique identifier of one resident physical slab owned by a [`SlabPool`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SlabId(pub u64);
 
 /// Computes the adaptive coarse physical slab size for a device with `total_hbm_bytes` and VMM
 /// allocation granularity `granularity`:
@@ -66,39 +61,83 @@ pub fn adaptive_slab_bytes(total_hbm_bytes: u64, granularity: usize) -> Result<u
 
 /// One physical memory slab owned by the resident runtime and recycled across epochs without
 /// recreating or releasing physical allocations on hot updates.
-pub trait PhysicalSlab: Send + Sync {
-    /// Pool-unique slab identifier.
-    fn id(&self) -> SlabId;
+pub struct PhysicalSlab {
+    device: DeviceId,
+    bytes: usize,
+    allocation: Option<Arc<PhysicalAllocation>>,
+}
+
+impl PhysicalSlab {
+    fn cuda(allocation: PhysicalAllocation) -> Self {
+        Self {
+            device: allocation.device(),
+            bytes: allocation.len(),
+            allocation: Some(Arc::new(allocation)),
+        }
+    }
+
+    const fn simulated(device: DeviceId, bytes: usize) -> Self {
+        Self {
+            device,
+            bytes,
+            allocation: None,
+        }
+    }
 
     /// Device on which this slab's physical pages reside.
-    fn device(&self) -> DeviceId;
+    pub const fn device(&self) -> DeviceId {
+        self.device
+    }
 
     /// Exact byte capacity of this physical slab.
-    fn bytes(&self) -> usize;
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
 
     /// Shared handle to the underlying CUDA [`PhysicalAllocation`] when backed by CUDA VMM,
     /// allowing zero-allocation mapping via [`crate::DualMapping::map_allocation_segments`].
-    fn physical_allocation(&self) -> Option<Arc<PhysicalAllocation>> {
-        None
+    pub fn physical_allocation(&self) -> Option<Arc<PhysicalAllocation>> {
+        self.allocation.as_ref().map(Arc::clone)
     }
 }
 
-/// Backend physical-slab creator invoked by [`ManagedSlabPool`] only on cold-start preallocation
-/// or when the free list cannot satisfy a demand.
-pub trait SlabAllocator: Send + Sync {
-    /// Allocates one new physical slab of `bytes` on `device`.
-    fn allocate_slab(
-        &self,
-        id: SlabId,
-        device: DeviceId,
-        bytes: usize,
-    ) -> Result<Arc<dyn PhysicalSlab>>;
+/// Physical-slab backend invoked by [`SlabPool`] only on cold-start preallocation or when a size
+/// bucket's free list cannot satisfy a demand.
+enum SlabBackend {
+    /// CUDA VMM backend using [`PhysicalAllocation::create_private`] (`CU_MEM_HANDLE_TYPE_NONE`)
+    /// so every resident slab is accounted in [`crate::created_bytes`] with zero wasted export
+    /// descriptors.
+    Cuda,
+    /// Pure-CPU in-memory backend backing `DeviceKind::Cpu`, `DeviceKind::Meta`, and unit tests.
+    Simulated {
+        total_memory: u64,
+        granularity: usize,
+    },
+}
 
-    /// Minimum VMM allocation granularity on `device`, in bytes.
-    fn granularity(&self, device: DeviceId) -> Result<usize>;
+impl SlabBackend {
+    fn allocate_slab(&self, device: DeviceId, bytes: usize) -> Result<PhysicalSlab> {
+        match self {
+            Self::Cuda => Ok(PhysicalSlab::cuda(PhysicalAllocation::create_private(
+                device, bytes,
+            )?)),
+            Self::Simulated { .. } => Ok(PhysicalSlab::simulated(device, bytes)),
+        }
+    }
 
-    /// Total physical memory capacity of `device`, in bytes.
-    fn total_memory(&self, device: DeviceId) -> Result<u64>;
+    fn granularity(&self, device: DeviceId) -> Result<usize> {
+        match self {
+            Self::Cuda => PhysicalAllocation::granularity(device),
+            Self::Simulated { granularity, .. } => Ok(*granularity),
+        }
+    }
+
+    fn total_memory(&self, device: DeviceId) -> Result<u64> {
+        match self {
+            Self::Cuda => device.total_memory(),
+            Self::Simulated { total_memory, .. } => Ok(*total_memory),
+        }
+    }
 }
 
 /// Per-device occupancy and reuse counters reported by [`SlabPool::stats`].
@@ -126,49 +165,13 @@ pub struct SlabDeviceStats {
     pub reuse_hits: u64,
 }
 
-/// Resident physical slab pool recycling VMM slabs across logical epoch slots.
-pub trait SlabPool: Send + Sync {
-    /// Default adaptive coarse slab size in bytes configured for `device`.
-    fn slab_bytes(&self, device: DeviceId) -> Result<usize>;
-
-    /// Pre-allocates enough default-sized coarse slabs on `device` to cover at least
-    /// `target_bytes`, returning how many new slabs were created.
-    fn preallocate(&self, device: DeviceId, target_bytes: usize) -> Result<usize>;
-
-    /// Acquires exactly `count` default-sized coarse slabs on `device` for `epoch`.
-    fn acquire_slabs(&self, epoch: EpochId, device: DeviceId, count: usize) -> Result<SlabLease>;
-
-    /// Acquires exactly `count` slabs of exact granularity-aligned size `slab_bytes` on `device`
-    /// for `epoch` (satisfying CUDA `cuMemMap`'s `offset == 0` whole-handle contract for any
-    /// segment size such as 2/4/8/16/32/256 MiB with zero `cuMemCreate`/`cuMemRelease` on reuse).
-    fn acquire_sized(
-        &self,
-        epoch: EpochId,
-        device: DeviceId,
-        slab_bytes: usize,
-        count: usize,
-    ) -> Result<SlabLease>;
-
-    /// Exact physical slab bytes currently leased to `epoch` on `device`.
-    fn epoch_bytes(&self, epoch: EpochId, device: DeviceId) -> u64;
-
-    /// Exact physical slab bytes currently leased to `epoch` across all devices.
-    fn epoch_total_bytes(&self, epoch: EpochId) -> u64;
-
-    /// Snapshot of occupancy and allocation/reuse counters for `device`.
-    fn stats(&self, device: DeviceId) -> SlabDeviceStats;
-
-    /// Releases all free slabs on final runtime shutdown.
-    fn clear(&self);
-}
-
 /// One exact-size recycling bucket on a single device.
 struct SizeBucket {
     total_slabs: usize,
     /// Slabs currently being allocated outside the pool lock by an in-flight `preallocate_sized`,
     /// counted against `target_slabs` so concurrent preallocations never double-allocate.
     pending_prealloc: usize,
-    free: Vec<Arc<dyn PhysicalSlab>>,
+    free: Vec<PhysicalSlab>,
 }
 
 impl SizeBucket {
@@ -181,7 +184,7 @@ impl SizeBucket {
     }
 }
 
-/// Internal per-device pool state protected by [`ManagedSlabPoolInner::state`].
+/// Internal per-device pool state protected by [`SlabPoolInner::state`].
 struct DevicePoolState {
     granularity: usize,
     default_slab_bytes: usize,
@@ -235,23 +238,22 @@ impl DevicePoolState {
 }
 
 struct SlabPoolState {
-    /// Incremented on every [`ManagedSlabPool::clear`] so leases minted before `clear` release
+    /// Incremented on every [`SlabPool::clear`] so leases minted before `clear` release
     /// their slabs directly on drop rather than repopulating the cleared free list.
     generation: u64,
     devices: BTreeMap<DeviceId, DevicePoolState>,
     epoch_bytes: BTreeMap<(EpochId, DeviceId), u64>,
 }
 
-/// Shared state held by [`ManagedSlabPool`] and weakly referenced by [`SlabLease`] so dropping a
+/// Shared state held by [`SlabPool`] and weakly referenced by [`SlabLease`] so dropping a
 /// lease returns its slabs to their size buckets without calling the backend driver.
-struct ManagedSlabPoolInner {
-    allocator: Arc<dyn SlabAllocator>,
+struct SlabPoolInner {
+    backend: SlabBackend,
     slab_bytes_override: Option<usize>,
-    next_slab_id: AtomicU64,
     state: Mutex<SlabPoolState>,
 }
 
-impl ManagedSlabPoolInner {
+impl SlabPoolInner {
     fn resolve_device_params(&self, device: DeviceId) -> Result<(usize, usize)> {
         {
             let state = lock(&self.state);
@@ -259,7 +261,7 @@ impl ManagedSlabPoolInner {
                 return Ok((pool.granularity, pool.default_slab_bytes));
             }
         }
-        let granularity = self.allocator.granularity(device)?;
+        let granularity = self.backend.granularity(device)?;
         if granularity == 0 {
             return Err(Error::invalid(format!(
                 "{device} reported zero VMM granularity"
@@ -276,7 +278,7 @@ impl ManagedSlabPoolInner {
                 override_bytes
             }
             None => {
-                let total = self.allocator.total_memory(device)?;
+                let total = self.backend.total_memory(device)?;
                 adaptive_slab_bytes(total, granularity)?
             }
         };
@@ -293,7 +295,7 @@ impl ManagedSlabPoolInner {
         epoch: EpochId,
         device: DeviceId,
         generation: u64,
-        slabs: Vec<Arc<dyn PhysicalSlab>>,
+        slabs: Vec<PhysicalSlab>,
     ) {
         if slabs.is_empty() {
             return;
@@ -350,8 +352,8 @@ pub struct SlabLease {
     epoch: EpochId,
     device: DeviceId,
     generation: u64,
-    slabs: Vec<Arc<dyn PhysicalSlab>>,
-    pool: Weak<ManagedSlabPoolInner>,
+    slabs: Vec<PhysicalSlab>,
+    pool: Weak<SlabPoolInner>,
 }
 
 impl SlabLease {
@@ -363,7 +365,7 @@ impl SlabLease {
         self.device
     }
 
-    pub fn slabs(&self) -> &[Arc<dyn PhysicalSlab>] {
+    pub fn slabs(&self) -> &[PhysicalSlab] {
         &self.slabs
     }
 
@@ -409,20 +411,39 @@ impl std::fmt::Debug for SlabLease {
     }
 }
 
-/// Concrete [`SlabPool`] managing resident physical slabs over any [`SlabAllocator`].
-pub struct ManagedSlabPool {
-    inner: Arc<ManagedSlabPoolInner>,
+/// Resident physical slab pool recycling VMM slabs across logical epoch slots.
+pub struct SlabPool {
+    inner: Arc<SlabPoolInner>,
 }
 
-impl ManagedSlabPool {
-    /// Creates an empty slab pool backed by `allocator`, optionally overriding the default
-    /// adaptive slab size with `slab_bytes_override`.
-    pub fn new(allocator: Arc<dyn SlabAllocator>, slab_bytes_override: Option<usize>) -> Self {
+impl SlabPool {
+    /// Creates an empty CUDA VMM slab pool, optionally overriding the default adaptive slab size
+    /// with `slab_bytes_override`.
+    pub(crate) fn cuda(slab_bytes_override: Option<usize>) -> Self {
+        Self::new(SlabBackend::Cuda, slab_bytes_override)
+    }
+
+    /// Creates an empty simulated CPU slab pool with fixed `total_memory` and `granularity`,
+    /// optionally overriding the default adaptive slab size with `slab_bytes_override`.
+    pub(crate) fn simulated(
+        total_memory: u64,
+        granularity: usize,
+        slab_bytes_override: Option<usize>,
+    ) -> Self {
+        Self::new(
+            SlabBackend::Simulated {
+                total_memory,
+                granularity,
+            },
+            slab_bytes_override,
+        )
+    }
+
+    fn new(backend: SlabBackend, slab_bytes_override: Option<usize>) -> Self {
         Self {
-            inner: Arc::new(ManagedSlabPoolInner {
-                allocator,
+            inner: Arc::new(SlabPoolInner {
+                backend,
                 slab_bytes_override,
-                next_slab_id: AtomicU64::new(1),
                 state: Mutex::new(SlabPoolState {
                     generation: 0,
                     devices: BTreeMap::new(),
@@ -432,9 +453,8 @@ impl ManagedSlabPool {
         }
     }
 
-    fn allocate_fresh(&self, device: DeviceId, slab_bytes: usize) -> Result<Arc<dyn PhysicalSlab>> {
-        let id = SlabId(self.inner.next_slab_id.fetch_add(1, Ordering::Relaxed));
-        self.inner.allocator.allocate_slab(id, device, slab_bytes)
+    fn allocate_fresh(&self, device: DeviceId, slab_bytes: usize) -> Result<PhysicalSlab> {
+        self.inner.backend.allocate_slab(device, slab_bytes)
     }
 
     fn validate_bucket_size(&self, device: DeviceId, slab_bytes: usize) -> Result<(usize, usize)> {
@@ -447,6 +467,7 @@ impl ManagedSlabPool {
         }
         Ok((granularity, default_slab_bytes))
     }
+
     fn preallocate_sized(
         &self,
         device: DeviceId,
@@ -482,7 +503,7 @@ impl ManagedSlabPool {
 
         // Ensures `pending_prealloc` is released on allocation error or panic.
         struct PendingReservation<'a> {
-            inner: &'a ManagedSlabPoolInner,
+            inner: &'a SlabPoolInner,
             device: DeviceId,
             slab_bytes: usize,
             reserved: usize,
@@ -545,14 +566,15 @@ impl ManagedSlabPool {
         drop(stale_to_drop);
         Ok(installed)
     }
-}
 
-impl SlabPool for ManagedSlabPool {
-    fn slab_bytes(&self, device: DeviceId) -> Result<usize> {
+    /// Default adaptive coarse slab size in bytes configured for `device`.
+    pub fn slab_bytes(&self, device: DeviceId) -> Result<usize> {
         Ok(self.inner.resolve_device_params(device)?.1)
     }
 
-    fn preallocate(&self, device: DeviceId, target_bytes: usize) -> Result<usize> {
+    /// Pre-allocates enough default-sized coarse slabs on `device` to cover at least
+    /// `target_bytes`, returning how many new slabs were created.
+    pub fn preallocate(&self, device: DeviceId, target_bytes: usize) -> Result<usize> {
         if target_bytes == 0 {
             return Ok(0);
         }
@@ -561,7 +583,13 @@ impl SlabPool for ManagedSlabPool {
         self.preallocate_sized(device, slab_bytes, target_slabs)
     }
 
-    fn acquire_slabs(&self, epoch: EpochId, device: DeviceId, count: usize) -> Result<SlabLease> {
+    /// Acquires exactly `count` default-sized coarse slabs on `device` for `epoch`.
+    pub fn acquire_slabs(
+        &self,
+        epoch: EpochId,
+        device: DeviceId,
+        count: usize,
+    ) -> Result<SlabLease> {
         if count == 0 {
             let generation = lock(&self.inner.state).generation;
             return Ok(SlabLease {
@@ -576,7 +604,10 @@ impl SlabPool for ManagedSlabPool {
         self.acquire_sized(epoch, device, slab_bytes, count)
     }
 
-    fn acquire_sized(
+    /// Acquires exactly `count` slabs of exact granularity-aligned size `slab_bytes` on `device`
+    /// for `epoch` (satisfying CUDA `cuMemMap`'s `offset == 0` whole-handle contract for any
+    /// segment size such as 2/4/8/16/32/256 MiB with zero `cuMemCreate`/`cuMemRelease` on reuse).
+    pub fn acquire_sized(
         &self,
         epoch: EpochId,
         device: DeviceId,
@@ -662,7 +693,8 @@ impl SlabPool for ManagedSlabPool {
         })
     }
 
-    fn epoch_bytes(&self, epoch: EpochId, device: DeviceId) -> u64 {
+    /// Exact physical slab bytes currently leased to `epoch` on `device`.
+    pub fn epoch_bytes(&self, epoch: EpochId, device: DeviceId) -> u64 {
         lock(&self.inner.state)
             .epoch_bytes
             .get(&(epoch, device))
@@ -670,7 +702,8 @@ impl SlabPool for ManagedSlabPool {
             .unwrap_or(0)
     }
 
-    fn epoch_total_bytes(&self, epoch: EpochId) -> u64 {
+    /// Exact physical slab bytes currently leased to `epoch` across all devices.
+    pub fn epoch_total_bytes(&self, epoch: EpochId) -> u64 {
         lock(&self.inner.state)
             .epoch_bytes
             .iter()
@@ -679,14 +712,16 @@ impl SlabPool for ManagedSlabPool {
             .sum()
     }
 
-    fn stats(&self, device: DeviceId) -> SlabDeviceStats {
+    /// Snapshot of occupancy and allocation/reuse counters for `device`.
+    pub fn stats(&self, device: DeviceId) -> SlabDeviceStats {
         lock(&self.inner.state)
             .devices
             .get(&device)
             .map_or_else(SlabDeviceStats::default, DevicePoolState::snapshot)
     }
 
-    fn clear(&self) {
+    /// Releases all free slabs on final runtime shutdown.
+    pub fn clear(&self) {
         let dropped_slabs = {
             let mut state = lock(&self.inner.state);
             state.generation = state.generation.wrapping_add(1);

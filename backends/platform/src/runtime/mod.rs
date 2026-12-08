@@ -14,6 +14,7 @@
 mod cuda;
 mod slab;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,11 +22,11 @@ use std::sync::{Arc, Mutex};
 
 pub use cuda::CudaRuntime;
 pub use slab::{
-    EpochId, MAX_SLAB_BYTES, MIN_SLAB_BYTES, ManagedSlabPool, PhysicalSlab, SLAB_HBM_DIVISOR,
-    SlabAllocator, SlabDeviceStats, SlabId, SlabLease, SlabPool, adaptive_slab_bytes,
+    EpochId, MAX_SLAB_BYTES, MIN_SLAB_BYTES, PhysicalSlab, SLAB_HBM_DIVISOR, SlabDeviceStats,
+    SlabLease, SlabPool, adaptive_slab_bytes,
 };
 
-use crate::{DeviceId, Error, Result, lock};
+use crate::{DeviceId, Error, Point, PrimaryContext, Result, lock};
 
 /// Hardware execution backend family selected by [`open_runtime`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -391,47 +392,61 @@ pub struct CopyStats {
     pub bytes_submitted: u64,
 }
 
-/// Backend completion waiter wrapped inside [`CopyTicket`].
-pub(crate) trait CopyWaiter: Send {
-    fn wait(&mut self) -> Result<()>;
-    fn is_complete(&mut self) -> Result<bool>;
-}
-
-/// Vendor-neutral asynchronous completion handle returned by [`CopyEngine`].
+/// Asynchronous completion handle returned by [`CopyEngine`].
 pub struct CopyTicket {
-    waiter: Option<Box<dyn CopyWaiter>>,
+    points: Vec<Point>,
 }
 
 impl CopyTicket {
     /// An already-completed ticket (used for empty batches and synchronous CPU/mock engines).
     #[must_use]
     pub fn completed() -> Self {
-        Self { waiter: None }
+        Self { points: Vec::new() }
     }
 
-    pub(crate) fn from_waiter(waiter: Box<dyn CopyWaiter>) -> Self {
-        Self {
-            waiter: Some(waiter),
-        }
+    pub(crate) fn from_points(points: Vec<Point>) -> Self {
+        Self { points }
     }
 
     /// Blocks until every copy associated with this ticket has completed on its device stream(s).
+    ///
+    /// Drains all remaining stream points even if an earlier point returns an error so callers do
+    /// not tear down buffers still referenced by peer streams.
     pub fn wait(mut self) -> Result<()> {
-        if let Some(mut waiter) = self.waiter.take() {
-            waiter.wait()?;
+        let mut first_err = None;
+        for point in std::mem::take(&mut self.points) {
+            if let Err(err) = point.wait()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Non-blocking completion check; returns `Ok(true)` once every copy has finished.
     pub fn is_complete(&mut self) -> Result<bool> {
-        let Some(waiter) = self.waiter.as_mut() else {
+        if self.points.is_empty() {
             return Ok(true);
-        };
-        let done = waiter.is_complete()?;
-        if done {
-            self.waiter = None;
         }
+        let mut unpassed = Vec::new();
+        let mut iter = std::mem::take(&mut self.points).into_iter();
+        while let Some(point) = iter.next() {
+            match point.poll() {
+                Ok(Ok(_observed)) => {}
+                Ok(Err(pending)) => unpassed.push(pending),
+                Err(err) => {
+                    unpassed.extend(iter);
+                    self.points = unpassed;
+                    return Err(err);
+                }
+            }
+        }
+        let done = unpassed.is_empty();
+        self.points = unpassed;
         Ok(done)
     }
 }
@@ -440,14 +455,56 @@ impl fmt::Debug for CopyTicket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CopyTicket")
-            .field("pending", &self.waiter.is_some())
+            .field("pending", &!self.points.is_empty())
             .finish()
     }
 }
 
+enum CopyBackend {
+    Cuda(cuda::CudaCopyBackend),
+    Simulated {
+        /// Only enabled for direct unit-test `MockRuntime::open` instances; disabled for
+        /// production `open_runtime(Cpu | Meta)` so submitted copy descriptors never leak
+        /// unboundedly.
+        record_ops: bool,
+        recorded_ops: Mutex<Vec<(CopyPriority, CopyOp)>>,
+    },
+}
+
 /// Intra-process same-context device copy engine supporting same-GPU batched and cross-GPU P2P
 /// copy lists.
-pub trait CopyEngine: Send + Sync {
+pub struct CopyEngine {
+    backend: CopyBackend,
+    batches_submitted: AtomicU64,
+    ops_submitted: AtomicU64,
+    strided_ops_submitted: AtomicU64,
+    background_chunks: AtomicU64,
+    bytes_submitted: AtomicU64,
+}
+
+impl CopyEngine {
+    pub(crate) fn cuda(contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>) -> Self {
+        Self::new(CopyBackend::Cuda(cuda::CudaCopyBackend::new(contexts)))
+    }
+
+    pub(crate) fn simulated(record_ops: bool) -> Self {
+        Self::new(CopyBackend::Simulated {
+            record_ops,
+            recorded_ops: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn new(backend: CopyBackend) -> Self {
+        Self {
+            backend,
+            batches_submitted: AtomicU64::new(0),
+            ops_submitted: AtomicU64::new(0),
+            strided_ops_submitted: AtomicU64::new(0),
+            background_chunks: AtomicU64::new(0),
+            bytes_submitted: AtomicU64::new(0),
+        }
+    }
+
     /// Submits raw same-device and cross-device P2P [`CopyOp`]s concurrently across each
     /// destination device's persistent `priority` copy stream, returning one [`CopyTicket`] that
     /// completes once every destination stream finishes.
@@ -457,10 +514,94 @@ pub trait CopyEngine: Send + Sync {
     /// Every `[op.src_ptr, op.src_ptr + op.bytes)` on `op.src_device` and
     /// `[op.dst_ptr, op.dst_ptr + op.bytes)` on `op.dst_device` must remain validly mapped and
     /// free of conflicting concurrent writes until the returned [`CopyTicket`] completes.
-    unsafe fn submit_ops(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<CopyTicket>;
+    pub unsafe fn submit_ops(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<CopyTicket> {
+        let coalesced = coalesce_copy_ops(ops)?;
+        if coalesced.is_empty() {
+            return Ok(CopyTicket::completed());
+        }
+        let chunks = match priority {
+            CopyPriority::Background => chunk_background_ops(
+                coalesced,
+                MAX_BACKGROUND_CHUNK_OPS,
+                MAX_BACKGROUND_CHUNK_BYTES,
+            ),
+            CopyPriority::Critical => vec![coalesced],
+        };
+        let chunk_count = chunks.len() as u64;
+        let mut total_ops = 0u64;
+        let mut total_strided = 0u64;
+        let mut total_bytes = 0u64;
+        for chunk in &chunks {
+            for op in chunk {
+                total_ops += 1;
+                if !op.is_linear() {
+                    total_strided += 1;
+                }
+                total_bytes = total_bytes.saturating_add(op.total_bytes() as u64);
+            }
+        }
+
+        let ticket = match &self.backend {
+            CopyBackend::Cuda(cuda) => {
+                // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
+                unsafe { cuda.submit_chunks(&chunks, priority)? }
+            }
+            CopyBackend::Simulated {
+                record_ops,
+                recorded_ops,
+            } => {
+                for chunk in chunks {
+                    let _bg = (priority == CopyPriority::Background)
+                        .then(|| crate::driver_gate::enter_background("runtime_bg_copy"));
+                    if *record_ops {
+                        let mut log = lock(recorded_ops);
+                        for op in chunk {
+                            log.push((priority, op));
+                        }
+                    }
+                }
+                CopyTicket::completed()
+            }
+        };
+
+        if total_ops > 0 {
+            self.batches_submitted.fetch_add(1, Ordering::Relaxed);
+            self.ops_submitted.fetch_add(total_ops, Ordering::Relaxed);
+            self.strided_ops_submitted
+                .fetch_add(total_strided, Ordering::Relaxed);
+            if priority == CopyPriority::Background {
+                self.background_chunks
+                    .fetch_add(chunk_count, Ordering::Relaxed);
+            }
+            self.bytes_submitted
+                .fetch_add(total_bytes, Ordering::Relaxed);
+        }
+        Ok(ticket)
+    }
 
     /// Cumulative copy submission counters.
-    fn stats(&self) -> CopyStats;
+    pub fn stats(&self) -> CopyStats {
+        CopyStats {
+            batches_submitted: self.batches_submitted.load(Ordering::Relaxed),
+            ops_submitted: self.ops_submitted.load(Ordering::Relaxed),
+            strided_ops_submitted: self.strided_ops_submitted.load(Ordering::Relaxed),
+            background_chunks: self.background_chunks.load(Ordering::Relaxed),
+            bytes_submitted: self.bytes_submitted.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let CopyBackend::Cuda(cuda) = &self.backend {
+            cuda.clear();
+        }
+    }
+
+    fn recorded_ops(&self) -> Vec<(CopyPriority, CopyOp)> {
+        match &self.backend {
+            CopyBackend::Cuda(_) => Vec::new(),
+            CopyBackend::Simulated { recorded_ops, .. } => lock(recorded_ops).clone(),
+        }
+    }
 }
 
 /// Configuration passed to [`open_runtime`] / [`CudaRuntime::open`].
@@ -492,10 +633,10 @@ pub trait DeviceRuntime: Send + Sync {
     fn granularity(&self, device: DeviceId) -> Result<usize>;
 
     /// Resident physical slab pool recycling VMM slabs across epoch slots.
-    fn slab_pool(&self) -> &dyn SlabPool;
+    fn slab_pool(&self) -> &SlabPool;
 
     /// Intra-process same-context copy engine (same-GPU batched and cross-GPU P2P).
-    fn copy_engine(&self) -> &dyn CopyEngine;
+    fn copy_engine(&self) -> &CopyEngine;
 
     /// Releases pooled resources (copy streams, free slabs) when the last epoch slot retires.
     /// Non-last slots must never call this; they only drop their leases.
@@ -531,138 +672,6 @@ const MOCK_DEFAULT_TOTAL_MEMORY: u64 = 192u64 << 30;
 /// Default simulated VMM granularity for [`MockRuntime`] (2 MiB).
 const MOCK_DEFAULT_GRANULARITY: usize = 2 << 20;
 
-struct MockPhysicalSlab {
-    id: SlabId,
-    device: DeviceId,
-    bytes: usize,
-}
-
-impl PhysicalSlab for MockPhysicalSlab {
-    fn id(&self) -> SlabId {
-        self.id
-    }
-
-    fn device(&self) -> DeviceId {
-        self.device
-    }
-
-    fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-struct MockSlabAllocator {
-    total_memory: u64,
-    granularity: usize,
-}
-
-impl SlabAllocator for MockSlabAllocator {
-    fn allocate_slab(
-        &self,
-        id: SlabId,
-        device: DeviceId,
-        bytes: usize,
-    ) -> Result<Arc<dyn PhysicalSlab>> {
-        Ok(Arc::new(MockPhysicalSlab { id, device, bytes }))
-    }
-
-    fn granularity(&self, _device: DeviceId) -> Result<usize> {
-        Ok(self.granularity)
-    }
-
-    fn total_memory(&self, _device: DeviceId) -> Result<u64> {
-        Ok(self.total_memory)
-    }
-}
-
-struct MockCopyEngine {
-    batches_submitted: AtomicU64,
-    ops_submitted: AtomicU64,
-    strided_ops_submitted: AtomicU64,
-    background_chunks: AtomicU64,
-    bytes_submitted: AtomicU64,
-    /// Only enabled for direct unit-test `MockRuntime::open` instances; disabled for production
-    /// `open_runtime(Cpu | Meta)` so submitted copy descriptors never leak unboundedly.
-    record_ops: bool,
-    recorded_ops: Mutex<Vec<(CopyPriority, CopyOp)>>,
-}
-
-impl MockCopyEngine {
-    fn new(record_ops: bool) -> Self {
-        Self {
-            batches_submitted: AtomicU64::new(0),
-            ops_submitted: AtomicU64::new(0),
-            strided_ops_submitted: AtomicU64::new(0),
-            background_chunks: AtomicU64::new(0),
-            bytes_submitted: AtomicU64::new(0),
-            record_ops,
-            recorded_ops: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn recorded_ops(&self) -> Vec<(CopyPriority, CopyOp)> {
-        lock(&self.recorded_ops).clone()
-    }
-}
-
-impl CopyEngine for MockCopyEngine {
-    unsafe fn submit_ops(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<CopyTicket> {
-        let coalesced = coalesce_copy_ops(ops)?;
-        if coalesced.is_empty() {
-            return Ok(CopyTicket::completed());
-        }
-        let chunks = match priority {
-            CopyPriority::Background => chunk_background_ops(
-                coalesced,
-                MAX_BACKGROUND_CHUNK_OPS,
-                MAX_BACKGROUND_CHUNK_BYTES,
-            ),
-            CopyPriority::Critical => vec![coalesced],
-        };
-        let mut count = 0u64;
-        let mut strided = 0u64;
-        let mut bytes = 0u64;
-        let chunk_count = chunks.len() as u64;
-        for chunk in chunks {
-            let _bg = (priority == CopyPriority::Background)
-                .then(|| crate::driver_gate::enter_background("runtime_bg_copy"));
-            let mut log = self.record_ops.then(|| lock(&self.recorded_ops));
-            for op in chunk {
-                if let Some(log) = log.as_deref_mut() {
-                    log.push((priority, op));
-                }
-                count += 1;
-                if !op.is_linear() {
-                    strided += 1;
-                }
-                bytes = bytes.saturating_add(op.total_bytes() as u64);
-            }
-        }
-        if count > 0 {
-            self.batches_submitted.fetch_add(1, Ordering::Relaxed);
-            self.ops_submitted.fetch_add(count, Ordering::Relaxed);
-            self.strided_ops_submitted
-                .fetch_add(strided, Ordering::Relaxed);
-            if priority == CopyPriority::Background {
-                self.background_chunks
-                    .fetch_add(chunk_count, Ordering::Relaxed);
-            }
-            self.bytes_submitted.fetch_add(bytes, Ordering::Relaxed);
-        }
-        Ok(CopyTicket::completed())
-    }
-
-    fn stats(&self) -> CopyStats {
-        CopyStats {
-            batches_submitted: self.batches_submitted.load(Ordering::Relaxed),
-            ops_submitted: self.ops_submitted.load(Ordering::Relaxed),
-            strided_ops_submitted: self.strided_ops_submitted.load(Ordering::Relaxed),
-            background_chunks: self.background_chunks.load(Ordering::Relaxed),
-            bytes_submitted: self.bytes_submitted.load(Ordering::Relaxed),
-        }
-    }
-}
-
 /// Pure-CPU [`DeviceRuntime`] backing `DeviceKind::Cpu`, `DeviceKind::Meta`, and deterministic
 /// sticky-fault unit tests.
 pub struct MockRuntime {
@@ -670,8 +679,8 @@ pub struct MockRuntime {
     devices: Vec<DeviceId>,
     total_memory: u64,
     granularity: usize,
-    slabs: ManagedSlabPool,
-    copies: MockCopyEngine,
+    slabs: SlabPool,
+    copies: CopyEngine,
     fault: Mutex<Option<(DeviceId, String)>>,
     reset_called: AtomicBool,
 }
@@ -692,11 +701,7 @@ impl MockRuntime {
     fn open_inner(kind: DeviceKind, config: &RuntimeConfig, record_ops: bool) -> Result<Self> {
         let total_memory = MOCK_DEFAULT_TOTAL_MEMORY;
         let granularity = MOCK_DEFAULT_GRANULARITY;
-        let allocator = Arc::new(MockSlabAllocator {
-            total_memory,
-            granularity,
-        });
-        let slabs = ManagedSlabPool::new(allocator, config.slab_bytes);
+        let slabs = SlabPool::simulated(total_memory, granularity, config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
             slabs.preallocate(device, target_bytes)?;
         }
@@ -706,7 +711,7 @@ impl MockRuntime {
             total_memory,
             granularity,
             slabs,
-            copies: MockCopyEngine::new(record_ops),
+            copies: CopyEngine::simulated(record_ops),
             fault: Mutex::new(None),
             reset_called: AtomicBool::new(false),
         })
@@ -753,11 +758,11 @@ impl DeviceRuntime for MockRuntime {
         Ok(self.granularity)
     }
 
-    fn slab_pool(&self) -> &dyn SlabPool {
+    fn slab_pool(&self) -> &SlabPool {
         &self.slabs
     }
 
-    fn copy_engine(&self) -> &dyn CopyEngine {
+    fn copy_engine(&self) -> &CopyEngine {
         &self.copies
     }
 

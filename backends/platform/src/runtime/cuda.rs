@@ -1,18 +1,17 @@
 //! Concrete CUDA implementation of [`DeviceRuntime`] (`CudaRuntime`).
 //!
 //! Holds the process's resident CUDA primary contexts, peer-to-peer access configuration,
-//! physical VMM [`ManagedSlabPool`], and persistent low-priority / critical-priority copy streams
+//! physical VMM [`SlabPool`], and persistent low-priority / critical-priority copy streams
 //! for intra-process weight derivation, precopy, and switchover.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::slab::{ManagedSlabPool, PhysicalSlab, SlabAllocator, SlabId, SlabPool};
+use super::slab::SlabPool;
 use super::{
-    CopyEngine, CopyOp, CopyPriority, CopyStats, CopyTicket, CopyWaiter, DeviceHealth, DeviceKind,
-    DeviceRuntime, MAX_BACKGROUND_CHUNK_BYTES, MAX_BACKGROUND_CHUNK_OPS, RuntimeConfig,
-    chunk_background_ops, coalesce_copy_ops,
+    CopyEngine, CopyOp, CopyPriority, CopyTicket, DeviceHealth, DeviceKind, DeviceRuntime,
+    RuntimeConfig,
 };
 use crate::driver::driver;
 use crate::sys::cuda as sys;
@@ -23,96 +22,14 @@ use crate::{DeviceId, PhysicalAllocation, Point, PrimaryContext, Result, Stream,
 /// decode compute.
 const CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE: u32 = 1;
 
-/// One CUDA VMM physical slab backed by a resident [`PhysicalAllocation`].
-struct CudaPhysicalSlab {
-    id: SlabId,
-    allocation: Arc<PhysicalAllocation>,
-}
-
-impl PhysicalSlab for CudaPhysicalSlab {
-    fn id(&self) -> SlabId {
-        self.id
-    }
-
-    fn device(&self) -> DeviceId {
-        self.allocation.device()
-    }
-
-    fn bytes(&self) -> usize {
-        self.allocation.len()
-    }
-
-    fn physical_allocation(&self) -> Option<Arc<PhysicalAllocation>> {
-        Some(Arc::clone(&self.allocation))
-    }
-}
-
-/// CUDA VMM allocator invoked by [`ManagedSlabPool`] on cold start or pool expansion.
-///
-/// Uses [`PhysicalAllocation::create_private`] (`CU_MEM_HANDLE_TYPE_NONE`) so every resident slab
-/// is accounted in [`crate::created_bytes`] with zero wasted POSIX/Fabric descriptor exports.
-struct CudaSlabAllocator;
-
-impl SlabAllocator for CudaSlabAllocator {
-    fn allocate_slab(
-        &self,
-        id: SlabId,
-        device: DeviceId,
-        bytes: usize,
-    ) -> Result<Arc<dyn PhysicalSlab>> {
-        let allocation = PhysicalAllocation::create_private(device, bytes)?;
-        Ok(Arc::new(CudaPhysicalSlab {
-            id,
-            allocation: Arc::new(allocation),
-        }))
-    }
-
-    fn granularity(&self, device: DeviceId) -> Result<usize> {
-        PhysicalAllocation::granularity(device)
-    }
-
-    fn total_memory(&self, device: DeviceId) -> Result<u64> {
-        device.total_memory()
-    }
-}
-
-/// Persistent per-device copy stream pair owned by [`CudaCopyEngine`].
+/// Persistent per-device copy stream pair owned by [`CudaCopyBackend`].
 struct DeviceCopyStreams {
     background: Stream,
     critical: Stream,
 }
 
-struct CudaMultiPointWaiter {
-    points: Vec<Point>,
-}
-
-impl CopyWaiter for CudaMultiPointWaiter {
-    fn wait(&mut self) -> Result<()> {
-        for point in std::mem::take(&mut self.points) {
-            point.wait()?;
-        }
-        Ok(())
-    }
-
-    fn is_complete(&mut self) -> Result<bool> {
-        if self.points.is_empty() {
-            return Ok(true);
-        }
-        let mut unpassed = Vec::new();
-        for point in std::mem::take(&mut self.points) {
-            match point.poll()? {
-                Ok(_observed) => {}
-                Err(pending) => unpassed.push(pending),
-            }
-        }
-        let done = unpassed.is_empty();
-        self.points = unpassed;
-        Ok(done)
-    }
-}
-
 /// Maximum entries passed to a single `cuMemcpyBatchAsync_v2` / `cuMemcpy3DBatchAsync_v2` call
-/// inside [`CudaCopyEngine`].
+/// inside [`CudaCopyBackend`].
 const MAX_RAW_BATCH_OPS: usize = 256;
 
 /// Builds a device-pointer operand for `cuMemcpy3DBatchAsync_v2` (depth = 1, 2D strided copy).
@@ -137,7 +54,7 @@ fn ptr_3d_operand(
 }
 
 /// RAII guard that synchronizes every CUDA stream that already received asynchronous DMA in the
-/// current [`CudaCopyEngine::submit_ops`] call if a later device or chunk fails before a
+/// current [`CudaCopyBackend::submit_chunks`] call if a later device or chunk fails before a
 /// [`CopyTicket`] can be returned. Prevents GPU use-after-free when the caller tears down source
 /// or destination buffers on error.
 struct DrainOnError {
@@ -177,30 +94,20 @@ impl Drop for DrainOnError {
     }
 }
 
-/// Intra-process same-context CUDA copy engine reusing one least-priority background stream and
+/// Intra-process same-context CUDA copy backend reusing one least-priority background stream and
 /// one normal-priority critical copy stream per device, supporting native 1D & 2D strided
 /// same-device batched copies (`cuMemcpyBatchAsync_v2` / `cuMemcpy3DBatchAsync_v2`) and
 /// cross-device P2P copies (`cuMemcpyPeerAsync` / `cuMemcpy3DPeerAsync`).
-struct CudaCopyEngine {
+pub(super) struct CudaCopyBackend {
     contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>,
     streams: Mutex<BTreeMap<DeviceId, DeviceCopyStreams>>,
-    batches_submitted: AtomicU64,
-    ops_submitted: AtomicU64,
-    strided_ops_submitted: AtomicU64,
-    background_chunks: AtomicU64,
-    bytes_submitted: AtomicU64,
 }
 
-impl CudaCopyEngine {
-    fn new(contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>) -> Self {
+impl CudaCopyBackend {
+    pub(super) fn new(contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>) -> Self {
         Self {
             contexts,
             streams: Mutex::new(BTreeMap::new()),
-            batches_submitted: AtomicU64::new(0),
-            ops_submitted: AtomicU64::new(0),
-            strided_ops_submitted: AtomicU64::new(0),
-            background_chunks: AtomicU64::new(0),
-            bytes_submitted: AtomicU64::new(0),
         }
     }
 
@@ -239,7 +146,7 @@ impl CudaCopyEngine {
         Ok(ctx)
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         lock(&self.streams).clear();
     }
 
@@ -437,53 +344,36 @@ impl CudaCopyEngine {
 
         Ok(points)
     }
-}
 
-impl CopyEngine for CudaCopyEngine {
-    unsafe fn submit_ops(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<CopyTicket> {
-        let coalesced = coalesce_copy_ops(ops)?;
-        if coalesced.is_empty() {
+    /// Submits already-coalesced, bounded `chunks` to CUDA copy streams, waiting intermediate
+    /// background chunks after releasing [`crate::driver_gate::enter_background`] and returning a
+    /// [`CopyTicket`] covering the final chunk's destination streams.
+    ///
+    /// # Safety
+    ///
+    /// Same device-address lifetime and non-overlap requirements as [`CopyEngine::submit_ops`].
+    pub(super) unsafe fn submit_chunks(
+        &self,
+        chunks: &[Vec<CopyOp>],
+        priority: CopyPriority,
+    ) -> Result<CopyTicket> {
+        let Some(last_idx) = chunks.len().checked_sub(1) else {
             return Ok(CopyTicket::completed());
-        }
-
-        let chunks = match priority {
-            CopyPriority::Background => chunk_background_ops(
-                coalesced,
-                MAX_BACKGROUND_CHUNK_OPS,
-                MAX_BACKGROUND_CHUNK_BYTES,
-            ),
-            CopyPriority::Critical => vec![coalesced],
         };
-        let chunk_count = chunks.len() as u64;
-        let last_idx = chunks.len() - 1;
-
-        let mut total_ops = 0u64;
-        let mut total_strided = 0u64;
-        let mut total_bytes = 0u64;
         let mut final_points = Vec::new();
         // Declared outside any `driver_gate::enter_background` guard so an error drops the
         // background gate first and then synchronizes every stream that received asynchronous DMA.
         let mut drain = DrainOnError::new();
 
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let chunk_ops = chunk.len() as u64;
-            let chunk_strided = chunk.iter().filter(|op| !op.is_linear()).count() as u64;
-            let chunk_bytes = chunk
-                .iter()
-                .fold(0u64, |acc, op| acc.saturating_add(op.total_bytes() as u64));
-
+        for (idx, chunk) in chunks.iter().enumerate() {
             // Gate background driver submissions behind `driver_gate::enter_background` so live
             // serving collective launches retain strict priority. Drop the guard BEFORE blocking
             // on intermediate chunk completion to preserve the lock-ordering invariant.
             let bg_guard = (priority == CopyPriority::Background)
                 .then(|| crate::driver_gate::enter_background("cuda_bg_copy"));
             // SAFETY: forwarded from `CopyEngine::submit_ops` caller contract.
-            let points = unsafe { self.submit_chunk(&chunk, priority, &mut drain) }?;
+            let points = unsafe { self.submit_chunk(chunk, priority, &mut drain) }?;
             drop(bg_guard);
-
-            total_ops += chunk_ops;
-            total_strided += chunk_strided;
-            total_bytes = total_bytes.saturating_add(chunk_bytes);
 
             if idx < last_idx {
                 let mut wait_err = None;
@@ -503,35 +393,7 @@ impl CopyEngine for CudaCopyEngine {
         }
 
         drain.disarm();
-
-        self.batches_submitted.fetch_add(1, Ordering::Relaxed);
-        self.ops_submitted.fetch_add(total_ops, Ordering::Relaxed);
-        self.strided_ops_submitted
-            .fetch_add(total_strided, Ordering::Relaxed);
-        if priority == CopyPriority::Background {
-            self.background_chunks
-                .fetch_add(chunk_count, Ordering::Relaxed);
-        }
-        self.bytes_submitted
-            .fetch_add(total_bytes, Ordering::Relaxed);
-
-        if final_points.is_empty() {
-            Ok(CopyTicket::completed())
-        } else {
-            Ok(CopyTicket::from_waiter(Box::new(CudaMultiPointWaiter {
-                points: final_points,
-            })))
-        }
-    }
-
-    fn stats(&self) -> CopyStats {
-        CopyStats {
-            batches_submitted: self.batches_submitted.load(Ordering::Relaxed),
-            ops_submitted: self.ops_submitted.load(Ordering::Relaxed),
-            strided_ops_submitted: self.strided_ops_submitted.load(Ordering::Relaxed),
-            background_chunks: self.background_chunks.load(Ordering::Relaxed),
-            bytes_submitted: self.bytes_submitted.load(Ordering::Relaxed),
-        }
+        Ok(CopyTicket::from_points(final_points))
     }
 }
 
@@ -564,8 +426,8 @@ fn enable_local_peer_access(contexts: &BTreeMap<DeviceId, PrimaryContext>) -> Re
 pub struct CudaRuntime {
     devices: Vec<DeviceId>,
     contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>,
-    slabs: ManagedSlabPool,
-    copies: CudaCopyEngine,
+    slabs: SlabPool,
+    copies: CopyEngine,
     latched_fault: Mutex<Option<(DeviceId, String)>>,
     shut_down: AtomicBool,
 }
@@ -588,12 +450,12 @@ impl CudaRuntime {
         enable_local_peer_access(&contexts)?;
         let contexts = Arc::new(Mutex::new(contexts));
 
-        let slabs = ManagedSlabPool::new(Arc::new(CudaSlabAllocator), config.slab_bytes);
+        let slabs = SlabPool::cuda(config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
             slabs.preallocate(device, target_bytes)?;
         }
 
-        let copies = CudaCopyEngine::new(Arc::clone(&contexts));
+        let copies = CopyEngine::cuda(Arc::clone(&contexts));
 
         Ok(Self {
             devices,
@@ -653,11 +515,11 @@ impl DeviceRuntime for CudaRuntime {
         PhysicalAllocation::granularity(device)
     }
 
-    fn slab_pool(&self) -> &dyn SlabPool {
+    fn slab_pool(&self) -> &SlabPool {
         &self.slabs
     }
 
-    fn copy_engine(&self) -> &dyn CopyEngine {
+    fn copy_engine(&self) -> &CopyEngine {
         &self.copies
     }
 
