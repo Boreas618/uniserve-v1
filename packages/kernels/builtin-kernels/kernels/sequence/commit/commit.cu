@@ -50,34 +50,37 @@ __device__ __forceinline__ void propose_row(
     int64_t slot,
     int64_t vocabulary,
     int32_t width,
-    int32_t proposes,
+    int32_t proposal_cols,
     int32_t lane) {
   const int32_t cols = width - 1;
   if (cols <= 0) {
     return;
   }
   const int64_t dst_base = slot * width + 1;
-  if (!proposes) {
+  if (proposal_cols <= 0) {
     for (int32_t j = lane; j < cols; j += 32) {
       future[dst_base + j] = kNone;
       future_parents[dst_base + j] = -1;
     }
     return;
   }
+  const int32_t active_cols = (proposal_cols < cols) ? proposal_cols : cols;
 
-  // Install proposed tokens up to the first token at or past `vocabulary`.
-  const int64_t src_base = row * cols;
+  // Install up to `active_cols` proposed tokens up to the first token at or past `vocabulary`,
+  // clearing any trailing `active_cols..cols` slot columns to `kNone`/`-1`.
+  const int64_t src_base = row * static_cast<int64_t>(proposal_cols);
   bool cut = false;
   for (int32_t begin = 0; begin < cols; begin += 32) {
     const int32_t j = begin + lane;
-    const bool held = j < cols;
-    const uint32_t offered = held ? proposal[src_base + j] : kNone;
-    const int32_t parent = held ? proposal_parents[src_base + j] : -1;
-    const bool past = held && (static_cast<int64_t>(offered) >= vocabulary);
+    const bool in_dst = j < cols;
+    const bool in_src = j < active_cols;
+    const uint32_t offered = in_src ? proposal[src_base + j] : kNone;
+    const int32_t parent = in_src ? proposal_parents[src_base + j] : -1;
+    const bool past = in_src && (static_cast<int64_t>(offered) >= vocabulary);
     const uint32_t bad_mask = __ballot_sync(0xffffffffu, past);
     const int32_t first_bad = bad_mask ? (__ffs(bad_mask) - 1) : 32;
-    const bool keep = held && !cut && (lane < first_bad);
-    if (held) {
+    const bool keep = in_src && !cut && (lane < first_bad);
+    if (in_dst) {
       future[dst_base + j] = keep ? offered : kNone;
       future_parents[dst_base + j] = keep ? (parent + 1) : -1;
     }
@@ -141,7 +144,7 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
     int64_t vocabulary,
     int32_t width,
     int32_t stands_all,
-    int32_t proposes,
+    int32_t proposal_cols,
     int32_t history_len,
     int32_t ring) {
   const int64_t row = static_cast<int64_t>(blockIdx.x);
@@ -210,7 +213,7 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
         }
         propose_row(
             proposal, proposal_parents, future, future_parents, row, slot, vocabulary, width,
-            proposes, lane);
+            proposal_cols, lane);
       }
     }
   } else {
@@ -285,7 +288,7 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
       }
       propose_row(
           proposal, proposal_parents, future, future_parents, row, slot, vocabulary, width,
-          proposes, lane);
+          proposal_cols, lane);
 
       if (history_len > 0) {
         shift_history_left(history + slot * history_len, history_len, total, lane);
@@ -336,6 +339,7 @@ extern "C" __global__ void __launch_bounds__(kDistThreads, 4) hlse_commit_distri
     int64_t slots,
     int64_t vocabulary,
     int64_t width,
+    int64_t proposal_cols,
     int64_t block_elems) {
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   const int64_t column = static_cast<int64_t>(blockIdx.y);
@@ -356,10 +360,11 @@ extern "C" __global__ void __launch_bounds__(kDistThreads, 4) hlse_commit_distri
   const uint32_t logits_rows = sampled[row * kSampled + 1];
   const uint32_t stated = committed[row];
 
+  const int64_t dst_cols = width - 1;
   // `hlse_commit` installs a proposal for a row on a request slot that commits (no row error):
   // a row on the device, or a staged row that samples.
   const bool installs =
-      (slot < slots) && (stated != kNone) &&
+      (slot < slots) && (stated != kNone) && (column < proposal_cols) && (column < dst_cols) &&
       ((start == kNone) || ((logits_rows > 0u) && (count > 0u)));
 
   if (installs) {
@@ -367,9 +372,9 @@ extern "C" __global__ void __launch_bounds__(kDistThreads, 4) hlse_commit_distri
     const int64_t rem = vocabulary - base;
     const int64_t limit = (rem < block_elems) ? rem : block_elems;
     if (limit > 0) {
-      const int64_t cols = width - 1;
-      const float* src = proposal_distributions + (row * cols + column) * vocabulary + base;
-      float* dst = distributions + (slot * cols + column) * vocabulary + base;
+      const float* src =
+          proposal_distributions + (row * proposal_cols + column) * vocabulary + base;
+      float* dst = distributions + (slot * dst_cols + column) * vocabulary + base;
       const uintptr_t align_mask =
           reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst);
       if (((align_mask & 15u) == 0u) && ((limit & 3) == 0)) {

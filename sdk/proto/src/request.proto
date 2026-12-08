@@ -1560,6 +1560,10 @@ message GenerationRequest {
   // engine imports it into the request's pages, and computes what the
   // import does not bring.
   Lend lend = 20;
+  // Opaque handler-defined string metadata propagated end-to-end (router,
+  // schedule, allocator, model) and preserved across migrations and handoffs.
+  // Bounded to at most 32 entries and 4096 total bytes across keys and values.
+  map<string, string> extras = 21;
 }
 
 // A media generation request: the record its model's processor lowered from a video request

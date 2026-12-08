@@ -7,6 +7,7 @@
 //! enumeration value this build does not know is refused rather than
 //! misread.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hlse::request::{AudioDecode, Capacity, Condition, Decode, Media, Role, Span, Vision};
@@ -16,7 +17,7 @@ use super::{
     ArtifactEvent, ArtifactMedia, CachePolicy, CacheResume, Event, FinishReason,
     GenerationFeatures, GenerationLimits, GenerationRequest, ImageEncoder, ImageEncoderInput,
     ImageInput, Lend, MediaKind, MediaRequest, MigrationCause, MultimodalInputs, PositionLogprobs,
-    RejectionKind, Request, RequestId, SamplingParams, StopReason, TokenLogprob,
+    RejectionKind, Request, RequestId, SamplingParams, StopReason, TokenLogprob, validate_extras,
 };
 
 /// A message that states no valid value.
@@ -383,6 +384,11 @@ impl From<&GenerationRequest> for wire::GenerationRequest {
             adapter: request.adapter,
             transfer: request.transfer,
             lend: request.lend.as_ref().map(Into::into),
+            extras: request
+                .extras
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         }
     }
 }
@@ -394,6 +400,8 @@ impl TryFrom<wire::GenerationRequest> for GenerationRequest {
     /// [`wire::Request`] states.
     fn try_from(request: wire::GenerationRequest) -> Result<Self, WireError> {
         let cache = present(request.cache, "cache policy")?;
+        let extras: BTreeMap<String, String> = request.extras.into_iter().collect();
+        validate_extras(&extras).map_err(|error| WireError::new(error.to_string()))?;
         Ok(Self {
             request_id: RequestId::default(),
             trace: 0,
@@ -413,6 +421,7 @@ impl TryFrom<wire::GenerationRequest> for GenerationRequest {
             adapter: request.adapter,
             transfer: request.transfer,
             lend: request.lend.map(Into::into),
+            extras,
         })
     }
 }

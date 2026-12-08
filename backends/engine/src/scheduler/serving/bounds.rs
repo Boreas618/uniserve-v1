@@ -673,7 +673,7 @@ impl Scheduler {
     /// and the reply counts the units its pages reach and the running requests that hold pages
     /// past the bound.
     pub(in crate::scheduler) fn expire_bounds(&mut self) {
-        let now = Instant::now();
+        let now = self.clock.now();
         let expired = |bound: &Bound| bound.deadline.is_some_and(|deadline| deadline <= now);
         if !self.bounds.iter().any(expired) {
             return;
@@ -1039,6 +1039,7 @@ mod tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         }))
     }
 

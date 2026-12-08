@@ -968,14 +968,44 @@ impl Scheduler {
     /// round's `Grow`s are posted, and counts their places free until then. So that `Grow`'s
     /// pages (its checkpoint, and its live page on a first step) count here beside the next
     /// steps', against the room the allocator counts now.
+    /// Per-request decode/verify step width bound for `request` once past its prompt: prefers the
+    /// request's actual stated or latest in-flight step width (clamped to `1..=max_width`),
+    /// falling back to the deployment ceiling `max_width = 1 + self.config.draft_tokens` while
+    /// the request is still prefilling or has no active width.
+    fn request_decode_width(
+        &self,
+        request: RequestId,
+        view: &hlse_core::serving::RequestView,
+    ) -> usize {
+        let max_width = 1 + self.config.draft_tokens;
+        if view.computed.saturating_add(view.in_flight) < view.prompt {
+            return max_width;
+        }
+        if let Some(stated) = self.serving.stated(request.0).filter(|&p| p > 0) {
+            return (stated as usize).min(max_width);
+        }
+        if let Some((_, bound)) = self
+            .launched
+            .values()
+            .filter_map(|launched| {
+                let bound = launched.pending_bound(request.0, None);
+                (bound > 0).then_some((launched.step(), bound))
+            })
+            .max_by_key(|&(step, _)| step)
+        {
+            return bound.min(max_width);
+        }
+        max_width
+    }
+
     fn steps_checkpoints(&self, index: usize, steps: usize) -> usize {
         let block = self.block_size.max(1);
         let chunk = usize::try_from(self.budget.chunk).unwrap_or(usize::MAX);
-        let width = 1 + self.config.draft_tokens;
+        let max_width = 1 + self.config.draft_tokens;
         let prefill = chunk.saturating_mul(steps);
-        let decode = width.saturating_mul(steps);
-        // The pages a request from `computed` of `prompt` positions places.
-        let pages = |prompt: usize, computed: usize, starts: bool| {
+        // The pages a request from `computed` of `prompt` positions places at step width `width`.
+        let pages = |prompt: usize, computed: usize, width: usize, starts: bool| {
+            let decode = width.saturating_mul(steps);
             let through = prompt
                 .saturating_sub(computed)
                 .min(prefill)
@@ -995,6 +1025,7 @@ impl Scheduler {
                 // places its live page with its first step's `Grow`.
                 let starts = entry.is_some_and(|entry| !entry.seen);
                 let reserved = view.computed + view.in_flight;
+                let width = self.request_decode_width(*request, &view);
 
                 // The `Grow` of its formed step the pool has not answered, if any: its pages,
                 // live page included, and none counted again for the next steps.
@@ -1005,21 +1036,21 @@ impl Scheduler {
                 Some(match unanswered {
                     Some(grow) => (
                         overwritten_pages(grow.positions(), block, 1, starts),
-                        pages(view.prompt, reserved, false),
+                        pages(view.prompt, reserved, width, false),
                     ),
-                    None => ((0, 0), pages(view.prompt, reserved, starts)),
+                    None => ((0, 0), pages(view.prompt, reserved, width, starts)),
                 })
             });
         let waiting = self
             .waiting
             .iter()
             .filter_map(|request| self.cache.get(request))
-            .map(|entry| ((0, 0), pages(entry.prompt.len(), 0, true)));
+            .map(|entry| ((0, 0), pages(entry.prompt.len(), 0, max_width, true)));
         let resuming = self
             .preempted
             .iter()
             .filter_map(|request| self.serving.view(request.0))
-            .map(|view| ((0, 0), pages(view.prompt, 0, true)));
+            .map(|view| ((0, 0), pages(view.prompt, 0, max_width, true)));
 
         let calls = self.budget.calls.saturating_mul(steps);
         overwritten_demand(running.chain(waiting).chain(resuming), calls)
@@ -1029,18 +1060,18 @@ impl Scheduler {
     ///
     /// Each request that may join them (one the group runs, one waiting for a slot, one
     /// preempted and waiting to resume) computes at most what is left of its prompt (a resumed
-    /// request's whole record), a chunk (`Budget::chunk`) per step, and a decode's token and
-    /// drafts per step. Every step computes at most the step's tokens (`Budget::tokens`) of at
-    /// most its calls (`Budget::calls`). A waiting request may start on any group, so each group
-    /// counts it.
+    /// request's whole record), a chunk (`Budget::chunk`) per step, and a decode's positions per
+    /// step (using each running request's actual step width up to `1 + draft_tokens`). Every step
+    /// computes at most the step's tokens (`Budget::tokens`) of at most its calls
+    /// (`Budget::calls`). A waiting request may start on any group, so each group counts it.
     fn steps_bounds(&self, index: usize, steps: usize) -> (usize, usize) {
         let chunk = usize::try_from(self.budget.chunk).unwrap_or(usize::MAX);
-        let width = 1 + self.config.draft_tokens;
+        let max_width = 1 + self.config.draft_tokens;
         let prefill = chunk.saturating_mul(steps);
-        let decode = width.saturating_mul(steps);
         // The positions a request computes over the steps: what is left of its prompt, at most
         // the chunks of the steps, and a decode's positions in every step.
-        let positions = |prompt: usize, computed: usize| {
+        let positions = |prompt: usize, computed: usize, width: usize| {
+            let decode = width.saturating_mul(steps);
             prompt
                 .saturating_sub(computed)
                 .min(prefill)
@@ -1051,18 +1082,21 @@ impl Scheduler {
             .homes
             .iter()
             .filter(|&(_, &home)| home == index)
-            .filter_map(|(request, _)| self.serving.view(request.0))
-            .map(|view| positions(view.prompt, view.computed));
+            .filter_map(|(request, _)| {
+                let view = self.serving.view(request.0)?;
+                let width = self.request_decode_width(*request, &view);
+                Some(positions(view.prompt, view.computed, width))
+            });
         let waiting = self
             .waiting
             .iter()
             .filter_map(|request| self.cache.get(request))
-            .map(|entry| positions(entry.prompt.len(), 0));
+            .map(|entry| positions(entry.prompt.len(), 0, max_width));
         let resuming = self
             .preempted
             .iter()
             .filter_map(|request| self.serving.view(request.0))
-            .map(|view| positions(view.prompt, 0));
+            .map(|view| positions(view.prompt, 0, max_width));
 
         let (tokens, requests) = running
             .chain(waiting)

@@ -35,9 +35,8 @@ use serde_json::{Map, Value, json};
 use crate::error::{failure, refusal};
 use crate::generate;
 use crate::response::{
-    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, build_generate_request,
-    json_response, now_nanos, parse_post_json, resolve_response_id, sse_failure, sse_json,
-    stated_response_id, stop_reason,
+    CompletionUsage, DONE, UNLIKELY_LOGPROB, accept_http_bytes, json_response, now_nanos,
+    parse_post_json, resolve_response_id, sse_failure, sse_json, stated_response_id, stop_reason,
 };
 use crate::stop::{
     self, GenerationFields, StopCriteria, merge_generation_defaults, state_completion_max_tokens,
@@ -45,9 +44,6 @@ use crate::stop::{
 
 /// The text completion endpoint.
 pub struct Completions;
-
-/// The extra field of a request that holds its [`Fields`].
-const FIELDS: &str = "openai.completion";
 
 /// The `object` of a completion's document and of each of its chunks.
 const OBJECT: &str = "text_completion";
@@ -143,7 +139,6 @@ impl Fields {
 }
 
 impl GenerationFields for Fields {
-    const EXTRA: &'static str = FIELDS;
     const PRESERVE_CHOICE: bool = true;
 
     fn stream(&self) -> bool {
@@ -272,7 +267,7 @@ impl Completions {
         let fields = Fields::of(&body, id, now_ns, stream, stop);
 
         let generate = generate::completion(&body).map_err(|refused| failure(&refused))?;
-        build_generate_request(generate, FIELDS, &fields, incremental)
+        stop::accept_generate(generate, &fields, incremental)
     }
 }
 

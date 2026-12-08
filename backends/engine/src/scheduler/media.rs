@@ -34,7 +34,6 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Instant;
 
 use hlse::request::Media;
 use proto::request::{
@@ -71,6 +70,7 @@ fn generation_view(request: &MediaRequest, calls: &[u32]) -> GenerationRequest {
         adapter: 0,
         transfer: false,
         lend: None,
+        extras: Default::default(),
     }
 }
 
@@ -129,7 +129,7 @@ impl Scheduler {
         let mut entry = Entry::new(
             generation_view(&request, &calls),
             self.epoch,
-            Instant::now(),
+            self.clock.now(),
             window.get(),
             warm_up,
         );
@@ -159,7 +159,7 @@ impl Scheduler {
                 uncomputed: 1,
                 media: Some(Arc::clone(&record)),
             };
-            match self.schedule.next(waiting) {
+            match self.schedule.next(waiting, &Default::default()) {
                 Some(Ok(Some(forward))) => calls.push(forward.function().to_owned()),
                 Some(Ok(None)) => break,
                 Some(Err(fault)) => return Err(format!("the model plans no call: {fault:?}")),
@@ -216,7 +216,7 @@ impl Scheduler {
         view: RequestView,
     ) -> Option<Option<(u32, u32)>> {
         let waiting = self.cache.get(&id)?.media.as_ref()?.waiting(view);
-        let forward = match self.schedule.next(waiting) {
+        let forward = match self.schedule.next(waiting, &Default::default()) {
             Some(Ok(Some(forward))) => forward,
             Some(Ok(None)) | None => return Some(None),
             Some(Err(fault)) => {

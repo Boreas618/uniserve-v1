@@ -94,16 +94,25 @@ pub fn reply_only(request: &Request) -> hlse::handler::Response {
     immediate_reply(request).unwrap_or_else(|| hlse::handler::Response::finished(Vec::new()))
 }
 
-/// Wraps `generate` with its serialized response `fields`, marking the request streamed whenever
+/// Wraps `generate` with its initial protocol `state`, marking the request streamed whenever
 /// `incremental` delivery (client SSE or protocol-side stop filtering) is required.
+///
+/// Storing OpenAI response formatting fields inside [`Request::state`] rather than
+/// [`Request::with_extra`] keeps request extras empty for caller- or plugin-defined metadata.
 pub(crate) fn build_generate_request<T: Serialize>(
     generate: Generate,
-    extra: &str,
-    fields: &T,
+    state: &T,
     incremental: bool,
 ) -> Result<Request, http::Response> {
-    let request =
-        Request::generate(generate).with_extra(extra, stored(fields).map_err(|r| failure(&r))?);
+    let encoded = hlse::abi::encode(state).map_err(|error| {
+        failure(&refusal(
+            500,
+            "server_error",
+            format!("encoding the response's protocol state: {error}"),
+        ))
+    })?;
+    let mut request = Request::generate(generate);
+    request.keep(encoded);
     Ok(if incremental {
         request.streamed()
     } else {
@@ -218,10 +227,12 @@ pub(crate) fn wire(
     response: &http::Response,
 ) -> hlse::handler::Response {
     if !request.is_streamed() {
-        return hlse::handler::Response::finished(response.to_http1_bytes());
+        return hlse::handler::Response::finished(response.to_http1_bytes())
+            .keeping(request.state().to_vec());
     }
     if outputs.is_empty() {
-        return hlse::handler::Response::more(response.to_http1_stream_head());
+        return hlse::handler::Response::more(response.to_http1_stream_head())
+            .keeping(request.state().to_vec());
     }
     let mut bytes = http::encode_chunk(response.bytes());
     let finished = outputs
@@ -229,9 +240,9 @@ pub(crate) fn wire(
         .any(|output| matches!(output, Output::Done(_) | Output::Failed(_)));
     if finished {
         bytes.extend_from_slice(http::FINAL_CHUNK);
-        return hlse::handler::Response::finished(bytes);
+        return hlse::handler::Response::finished(bytes).keeping(request.state().to_vec());
     }
-    hlse::handler::Response::more(bytes)
+    hlse::handler::Response::more(bytes).keeping(request.state().to_vec())
 }
 
 /// The response that fails its request with `failed` and ends it: for a stream whose head went
@@ -248,57 +259,20 @@ pub(crate) fn failed(failed: &Failure, sse: bool) -> hlse::handler::Response {
     hlse::handler::Response::finished(bytes)
 }
 
-/// The response fields of type `T` that `accept` stored with `request` as its extra field
-/// `name`.
+/// Decodes the required protocol state of type `T` carried in [`Request::state`].
 ///
 /// # Errors
 ///
-/// A request that stores none, or fields that do not decode as `T` (a request another handler,
-/// or another build of this one, accepted): a server error, rather than a response formatted
-/// from defaults that the client did not ask for.
-pub(crate) fn accepted<T: DeserializeOwned>(request: &Request, name: &str) -> Result<T, Failure> {
-    let stored = request.extra(name).ok_or_else(|| {
-        refusal(
-            500,
-            "server_error",
-            format!("the request stores no response fields `{name}`"),
-        )
-    })?;
-    serde_json::from_str(&stored).map_err(|error| {
-        refusal(
-            500,
-            "server_error",
-            format!("the request's response fields `{name}` do not decode: {error}"),
-        )
-    })
-}
-
-/// `fields` encoded as the extra field a request stores for [`accepted`].
-///
-/// # Errors
-///
-/// Fields that do not encode: a server error.
-pub(crate) fn stored<T: Serialize>(fields: &T) -> Result<String, Failure> {
-    serde_json::to_string(fields).map_err(|error| {
-        refusal(
-            500,
-            "server_error",
-            format!("the response fields do not encode: {error}"),
-        )
-    })
-}
-
-/// The protocol state of type `T` that `request`'s last response kept ([`Request::state`]), or
-/// `T::default()` before its first response.
-///
-/// # Errors
-///
-/// State that does not decode as `T` (state another handler, or another build of this one, kept
-/// before it took the request over) is a server error: the response fails rather than continue
-/// from a state it cannot read.
-pub(crate) fn kept<T: DeserializeOwned + Default>(request: &Request) -> Result<T, Failure> {
+/// A request carrying empty or undecodable protocol state (for example a request accepted by
+/// another handler or incompatible build) fails with an HTTP 500 `server_error` rather than
+/// falling back to defaults the client did not ask for.
+pub(crate) fn state_of<T: DeserializeOwned>(request: &Request) -> Result<T, Failure> {
     if request.state().is_empty() {
-        return Ok(T::default());
+        return Err(refusal(
+            500,
+            "server_error",
+            "the request stores no response protocol state".to_owned(),
+        ));
     }
     hlse::abi::decode(request.state()).map_err(|error| {
         refusal(

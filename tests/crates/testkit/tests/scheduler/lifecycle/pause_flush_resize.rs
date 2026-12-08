@@ -630,11 +630,8 @@ fn a_bound_evicts_the_cached_blocks_past_it_and_keeps_those_within_it() {
         .map(|(id, _)| id)
         .expect("a prompt placed wholly past the first four");
 
-    let replied = bound(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound(&mut harness, units, deadline);
     harness.run_until(50, |_| !replied.is_empty());
     match replied.try_recv().unwrap() {
         Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
@@ -670,11 +667,8 @@ fn a_bound_waits_for_the_running_request_past_it_and_places_within_it() {
     let units = last_unit(&placed(&mut harness, 0));
 
     let skip = harness.responses().len();
-    let replied = bound(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound(&mut harness, units, deadline);
     harness.run(5);
     assert!(
         replied.is_empty(),
@@ -717,7 +711,8 @@ fn a_bound_past_its_deadline_states_what_holds_the_units_past_it() {
     )
     .unwrap();
 
-    let replied = bound(&mut harness, units, Instant::now());
+    let deadline = harness.now();
+    let replied = bound(&mut harness, units, deadline);
     harness.run_until(5, |_| !replied.is_empty());
     match replied.try_recv().unwrap() {
         Bounded::Held {
@@ -746,12 +741,8 @@ fn a_yielding_bound_has_the_request_past_it_give_way_and_resume_from_the_host_ti
     let skip = harness.responses().len();
     let taken = harness.taken().len();
 
-    let replied = bound_yielding(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-        true,
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound_yielding(&mut harness, units, deadline, true);
     harness.run_until(50, |_| !replied.is_empty());
     match replied.try_recv().unwrap() {
         Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
@@ -784,12 +775,8 @@ fn a_yielding_bound_has_the_request_past_it_give_way_and_resume_from_the_host_ti
 fn a_yielding_bound_without_a_host_tier_keeps_its_requests_and_is_unkept() {
     let (mut harness, running, units) = running_past(Deployment::tokens());
 
-    let replied = bound_yielding(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-        true,
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound_yielding(&mut harness, units, deadline, true);
     harness.run_until(5, |_| !replied.is_empty());
     assert_eq!(replied.try_recv(), Ok(Bounded::Unkept { requests: 1 }));
 
@@ -805,15 +792,12 @@ fn a_drain_responds_to_the_bounds_it_ends() {
     let running = harness.submit(token(1, 40, 60));
     harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
     let units = last_unit(&placed(&mut harness, 0));
-    let replied = bound(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound(&mut harness, units, deadline);
     harness.run(3);
     assert!(replied.is_empty());
 
-    let _drained = harness.drain(Instant::now() + Duration::from_secs(600));
+    let _drained = harness.drain(harness.now() + Duration::from_secs(600));
     assert_eq!(replied.try_recv(), Ok(Bounded::Ended(256)));
 }
 
@@ -832,11 +816,8 @@ fn a_request_past_a_bound_evicts_only_the_cached_blocks_it_grows_into() {
     harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
     let units = last_unit(&placed(&mut harness, 0));
 
-    let replied = bound(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound(&mut harness, units, deadline);
     harness.settle(400);
     assert!(harness.finished_with(running, FinishReason::MaxTokens));
     assert_eq!(harness.tokens(running).len(), 40);
@@ -886,11 +867,8 @@ fn a_bound_past_a_prefix_every_arrival_shares_is_reached_while_they_keep_arrivin
         sharers.push(harness.submit(sharing(id, 100, 64, 16)));
         harness.run(2);
     }
-    let replied = bound(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound(&mut harness, units, deadline);
 
     // Requests sharing the prompt keep arriving, each before the one before it ended.
     for id in 104..=140 {
@@ -949,11 +927,8 @@ fn a_bound_compacts_movable_tail_pages_and_shared_prefix_below_bound_preserving_
     });
     let taken_before = harness.taken().len();
 
-    let replied = bound(
-        &mut harness,
-        units,
-        Instant::now() + Duration::from_secs(600),
-    );
+    let deadline = harness.now() + Duration::from_secs(600);
+    let replied = bound(&mut harness, units, deadline);
     // Compacting the tail must reach `units` WELL BEFORE the 48-token requests finish.
     harness.run_until(40, |_| !replied.is_empty());
     match replied.try_recv() {
@@ -997,7 +972,7 @@ fn a_bound_compacts_movable_tail_pages_and_shared_prefix_below_bound_preserving_
 fn a_rollback_shrink_reaches_the_epoch_s_units_past_the_target_s_cached_blocks() {
     // The region may grow past the serving epoch's 16 units into a segment of the target's.
     let mut serving = Deployment::tokens().kv_units(16).kv_limit(64).build();
-    let replied = serving.drain(Instant::now() + Duration::from_secs(60));
+    let replied = serving.drain(serving.now() + Duration::from_secs(60));
     serving.run_until(50, |_| replied.try_recv().is_ok());
 
     // The target's ranks create units 16 to 63, and its promotion grows the region into them;

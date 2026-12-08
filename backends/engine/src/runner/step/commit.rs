@@ -11,9 +11,10 @@ pub(super) struct Stated<'a> {
     pub(super) chosen: &'a Tensor,
     /// `[logits]` U32: which logits rows stand, `None` where the function states every one.
     pub(super) commit: Option<&'a Tensor>,
-    /// `[rows, width − 1]` U32 and I32: the tokens the function proposed for each row's next
-    /// step and their parents, with the `[rows, width − 1, vocabulary]` F32 distributions they
-    /// were drawn from where it states them; `None` where it proposed none.
+    /// `[rows, proposal_cols]` U32 and I32 where `0 <= proposal_cols <= width - 1`: the tokens
+    /// the function proposed for each row's next step and their parents, with the
+    /// `[rows, proposal_cols, vocabulary]` F32 distributions they were drawn from where it states
+    /// them; `None` where it proposed none.
     pub(super) proposal: Option<&'a crate::package::Proposed>,
     /// `[tokens]`: each token's rotary position, draw position and parent, as `prepare_inputs`
     /// computed them.
@@ -53,6 +54,56 @@ pub(super) fn successors(inputs: &Tensor, parents: &Tensor) -> Result<Tensor> {
         .flatten_all()?)
 }
 
+/// Validates `proposal` against the slot future capacity `width` (`1 + max_draft_tokens`),
+/// returning the variable proposal column count `0..=(width - 1)` to install.
+///
+/// A `[rows, 0]` proposal is treated as proposing no drafts and is valid for any `width >= 1`.
+fn validate_proposal(
+    proposal: Option<&crate::package::Proposed>,
+    rows: usize,
+    width: usize,
+    keeps_distributions: bool,
+    vocabulary: usize,
+) -> Result<usize> {
+    let Some(proposed) = proposal else {
+        return Ok(0);
+    };
+    let max_proposal = width.saturating_sub(1);
+    let (tokens, parents) = (&proposed.tokens, &proposed.parents);
+    let [token_rows, cols] = tokens.dims() else {
+        return Err(Error::Invariant(format!(
+            "a proposal of {:?} tokens and {:?} parents for {rows} rows whose slots hold \
+             {width} future tokens",
+            tokens.dims(),
+            parents.dims()
+        )));
+    };
+    if *token_rows != rows || *cols > max_proposal || parents.dims() != [rows, *cols] {
+        return Err(Error::Invariant(format!(
+            "a proposal of {:?} tokens and {:?} parents for {rows} rows whose slots hold \
+             {width} future tokens (at most {max_proposal} drafts)",
+            tokens.dims(),
+            parents.dims()
+        )));
+    }
+    if *cols > 0 && keeps_distributions {
+        let Some(drawn) = proposed.distributions.as_ref() else {
+            return Err(Error::Invariant(
+                "a proposal states no distributions its tokens were drawn from, under a \
+                 verification that reads them"
+                    .into(),
+            ));
+        };
+        if drawn.dims() != [rows, *cols, vocabulary] {
+            return Err(Error::Invariant(format!(
+                "a proposal's distributions are {:?}, expected [{rows}, {cols}, {vocabulary}]",
+                drawn.dims()
+            )));
+        }
+    }
+    Ok(*cols)
+}
+
 impl ModelRunner {
     /// Commits a step into its slots' progress, on the step's stream behind its forward: the
     /// `commit` operator (`hlse::progress::Commit`) over the step's rows, which also advances
@@ -69,9 +120,9 @@ impl ModelRunner {
     ///
     /// # Errors
     ///
-    /// [`Error::Invariant`] for a proposal that is not `[rows, width − 1]` for the slots' future
-    /// width, or that states no distributions where the slots keep them; what the operators
-    /// refuse.
+    /// [`Error::Invariant`] for a proposal whose width exceeds `width - 1` or whose shape does
+    /// not match `[rows, proposal_cols]`, or that states no distributions where the slots keep
+    /// them; what the operators refuse.
     pub(super) fn commit(
         &self,
         step: &Stated<'_>,
@@ -79,35 +130,20 @@ impl ModelRunner {
         pages: &[Blocks],
     ) -> Result<Tensor> {
         let width = self.active.slots.future().dim(1)?;
-        if let Some(proposed) = step.proposal {
-            let expected = [rows, width.saturating_sub(1)];
-            let (tokens, parents) = (&proposed.tokens, &proposed.parents);
-            if width < 2 || tokens.dims() != expected || parents.dims() != expected {
-                return Err(Error::Invariant(format!(
-                    "a proposal of {:?} tokens and {:?} parents for {rows} rows whose slots hold \
-                     {width} future tokens",
-                    tokens.dims(),
-                    parents.dims()
-                )));
-            }
-        }
         // The distributions a proposal's tokens were drawn from go into the slots that keep
         // them, and into none where the slots keep none (a deployment whose verification reads
-        // none). Slots that keep them take every proposal's: the next verification reads them.
+        // none). Slots that keep them take every non-empty proposal's: the next verification
+        // reads them.
         let distributions = self.active.slots.distributions();
-        if distributions.is_some()
-            && step
-                .proposal
-                .is_some_and(|proposed| proposed.distributions.is_none())
-        {
-            return Err(Error::Invariant(
-                "a proposal states no distributions its tokens were drawn from, under a \
-                 verification that reads them"
-                    .into(),
-            ));
-        }
-        let drawn_from = step
-            .proposal
+        let proposal_cols = validate_proposal(
+            step.proposal,
+            rows,
+            width,
+            distributions.is_some(),
+            self.active.model.vocabulary() as usize,
+        )?;
+        let active_proposal = step.proposal.filter(|_| proposal_cols > 0);
+        let drawn_from = active_proposal
             .and_then(|proposed| proposed.distributions.as_ref())
             .filter(|_| distributions.is_some());
         let (positions, drawn, parents) = step.prepared;
@@ -122,8 +158,8 @@ impl ModelRunner {
             sampled: ops::operand(&sampled)?,
             tokens: ops::operand(step.chosen)?,
             commit: lent(step.commit)?,
-            proposal: lent(step.proposal.map(|proposed| &proposed.tokens))?,
-            proposal_parents: lent(step.proposal.map(|proposed| &proposed.parents))?,
+            proposal: lent(active_proposal.map(|proposed| &proposed.tokens))?,
+            proposal_parents: lent(active_proposal.map(|proposed| &proposed.parents))?,
             proposal_distributions: lent(drawn_from)?,
             positions: ops::operand(positions)?,
             drawn: ops::operand(drawn)?,
@@ -1120,6 +1156,50 @@ pub(crate) mod output {
             assert!(calls[0].tokens.is_empty());
             assert_eq!(calls[1].tokens, [9]);
             assert_eq!((calls[0].committed, calls[1].committed), (3, 2));
+        }
+
+        #[test]
+        fn validate_proposal_accepts_variable_widths_up_to_slot_capacity() {
+            let cpu = tensor::Device::Cpu;
+            let make = |rows: usize, cols: usize, dist: bool| crate::package::Proposed {
+                tokens: tensor::Tensor::zeros((rows, cols), DType::U32, &cpu).unwrap(),
+                parents: tensor::Tensor::zeros((rows, cols), DType::I32, &cpu).unwrap(),
+                distributions: dist
+                    .then(|| tensor::Tensor::zeros((rows, cols, 32), DType::F32, &cpu).unwrap()),
+            };
+
+            // Slot future capacity `width = 4` holds at most `width - 1 = 3` draft proposals.
+            assert_eq!(
+                super::super::validate_proposal(None, 2, 4, false, 32).unwrap(),
+                0
+            );
+            for cols in 0..=3 {
+                let proposed = make(2, cols, false);
+                assert_eq!(
+                    super::super::validate_proposal(Some(&proposed), 2, 4, false, 32).unwrap(),
+                    cols
+                );
+            }
+            // Zero-column proposal is valid even when `width == 1` (no draft capacity) or when
+            // verification keeps distributions.
+            let empty = make(2, 0, false);
+            assert_eq!(
+                super::super::validate_proposal(Some(&empty), 2, 1, true, 32).unwrap(),
+                0
+            );
+
+            // Narrower proposals with distributions validate exact `[rows, cols, vocab]`.
+            let narrow_dist = make(2, 1, true);
+            assert_eq!(
+                super::super::validate_proposal(Some(&narrow_dist), 2, 4, true, 32).unwrap(),
+                1
+            );
+            let missing_dist = make(2, 1, false);
+            assert!(super::super::validate_proposal(Some(&missing_dist), 2, 4, true, 32).is_err());
+
+            // Exceeding `width - 1` is rejected.
+            let too_wide = make(2, 4, false);
+            assert!(super::super::validate_proposal(Some(&too_wide), 2, 4, false, 32).is_err());
         }
     }
 }

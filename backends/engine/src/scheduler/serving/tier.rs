@@ -1996,6 +1996,7 @@ mod tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         }))
     }
 
@@ -3185,6 +3186,7 @@ mod tests {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras: Default::default(),
         };
         sched.apply(Message::AddRequest(
             Request::Generation(Box::new(active_req)),

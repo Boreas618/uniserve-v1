@@ -709,6 +709,7 @@ impl MainProcess {
                 adapter: 0,
                 transfer: false,
                 lend: None,
+                extras: Default::default(),
             };
             // A deployment whose limits refuse the request a client could not submit either.
             let servable = engine.limits.features.contains(request.required_features())

@@ -11,7 +11,7 @@
 //! no batch until `Resume`. Every step of every case checks the scheduler's side of A1 to A4.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use engine::batch::cache::ContextPolicy;
 use engine::batch::{ErrorCode, ScheduleOutput};
@@ -62,7 +62,7 @@ fn waiting_requests_leave_at_once_and_running_ones_at_the_deadline() {
     harness.run_until(20, |harness| harness.tokens(running).len() >= 2);
     assert!(harness.events(waiting).is_empty(), "one slot: it waits");
 
-    let deadline = Instant::now() + Duration::from_millis(300);
+    let deadline = harness.now() + Duration::from_millis(300);
     let replied = harness.drain(deadline);
     let events = harness.events(waiting);
     assert!(events.len() == 1 && drained(events.first()), "{events:?}");
@@ -74,22 +74,25 @@ fn waiting_requests_leave_at_once_and_running_ones_at_the_deadline() {
     assert!(events.len() == 1 && drained(events.first()), "{events:?}");
     assert!(harness.batches_of(late).is_empty());
 
-    // The running request runs on until the deadline.
+    // The running request runs on until the deadline on the driven clock.
     let generated = harness.tokens(running).len();
-    while harness.terminal(running).is_none() {
-        assert!(
-            Instant::now() < deadline + Duration::from_secs(5),
-            "the running request did not leave at its deadline: {}",
-            harness.summary()
-        );
+    for _ in 0..100 {
+        if harness.terminal(running).is_some() {
+            break;
+        }
         assert!(
             replied.try_recv().is_err(),
             "the drain was responded to while a request ran"
         );
+        harness.advance(Duration::from_millis(10));
         harness.step();
-        std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(Instant::now() >= deadline, "it left before the deadline");
+    assert!(
+        harness.terminal(running).is_some(),
+        "the running request did not leave at its deadline: {}",
+        harness.summary()
+    );
+    assert!(harness.now() >= deadline, "it left before the deadline");
     assert!(
         harness.tokens(running).len() > generated,
         "it stepped while the drain waited for its deadline"
@@ -112,7 +115,7 @@ fn requests_that_end_before_the_deadline_end_on_this_engine() {
         ids.iter().all(|id| !harness.tokens(*id).is_empty())
     });
 
-    let replied = harness.drain(Instant::now() + Duration::from_secs(60));
+    let replied = harness.drain(harness.now() + Duration::from_secs(60));
     for _ in 0..100 {
         if ids.iter().all(|id| harness.terminal(*id).is_some()) {
             break;
@@ -151,7 +154,7 @@ fn a_shrinking_drain_resizes_the_arenas_after_its_requests_owners_left() {
     let running = harness.submit(unwritten);
     harness.run_until(20, |harness| harness.tokens(running).len() >= 2);
 
-    let replied = harness.drain_to(Instant::now(), true);
+    let replied = harness.drain_to(harness.now(), true);
     assert!(
         replied_within(&mut harness, &replied, 50),
         "{}",
@@ -184,7 +187,7 @@ pub(super) fn migrated(harness: &mut Harness, prompt: u32) -> (GenerationRequest
     let id = harness.submit(request.clone());
     harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
 
-    let replied = harness.drain(Instant::now());
+    let replied = harness.drain(harness.now());
     assert!(replied_within(harness, &replied, 10));
     assert!(drained(harness.events(id).last()));
     let generated = harness.tokens(id);
@@ -364,7 +367,7 @@ fn a_drained_request_whose_chunk_failed_commits_nothing_of_it() {
     );
     harness.fail_calls(id, Some((ErrorCode::ResourceError, None)));
 
-    let replied = harness.drain(Instant::now());
+    let replied = harness.drain(harness.now());
     harness.fake.resume();
     assert!(replied_within(&mut harness, &replied, 10));
     harness.run(10);
@@ -810,7 +813,7 @@ fn a_drained_request_s_terminal_waits_for_its_commits() {
     let id = harness.submit(token(1, 2 * BLOCK, BUDGET));
     harness.run_until(20, |harness| harness.tokens(id).len() >= 2);
 
-    let replied = harness.drain(Instant::now());
+    let replied = harness.drain(harness.now());
     assert!(!replied_within(&mut harness, &replied, 10));
     assert!(
         !drained(harness.events(id).last()),
@@ -866,7 +869,7 @@ fn a_drain_is_responded_to_after_stores_the_host_already_held() {
         "the successor offers a block the host holds"
     );
 
-    let replied = successor.drain(Instant::now() + Duration::from_secs(60));
+    let replied = successor.drain(successor.now() + Duration::from_secs(60));
     assert!(
         replied_within(&mut successor, &replied, 20),
         "{}",
@@ -889,7 +892,7 @@ fn a_drain_is_responded_to_after_stores_the_host_had_no_room_for() {
         "more blocks than the host holds are offered"
     );
 
-    let replied = harness.drain(Instant::now() + Duration::from_secs(60));
+    let replied = harness.drain(harness.now() + Duration::from_secs(60));
     assert!(
         replied_within(&mut harness, &replied, 20),
         "{}",

@@ -609,15 +609,19 @@ impl Schedule {
         }
     }
 
-    /// What the serving module's model says a request computes next (`Model::next`); `None`
-    /// when the scheduler asks no model.
-    pub(super) fn next(&mut self, waiting: Waiting) -> Option<Result<Option<Forward>, Fault>> {
+    /// What the serving module's model says a request computes next (`Model::next`) given its
+    /// progress `waiting` and opaque request `extras`; `None` when the scheduler asks no model.
+    pub(super) fn next(
+        &mut self,
+        waiting: Waiting,
+        extras: &std::collections::BTreeMap<String, String>,
+    ) -> Option<Result<Option<Forward>, Fault>> {
         let model = self.binding.serving_mut().model.as_mut()?;
         let started = Instant::now();
         // What the model's registry ran before (its `open`) is not this decision's fuel.
         model.take_fuel();
         let next = model
-            .next(waiting)
+            .next(waiting, extras)
             .map_err(|error| Fault::Model(error.to_string()));
         self.boundary
             .add(Decision::Next, model.take_fuel(), started);
@@ -897,14 +901,23 @@ fn served(
     })
 }
 
-/// The extra fields a schedule reads of `entry` (`Request::extra`): the isolation key of its
-/// cache, which names its tenant, in decimal.
+/// The extra fields a schedule or allocator reads of `entry` (`Request::extra`): all opaque
+/// handler extras carried on `entry.input.extras`, plus the cache isolation key under
+/// [`ISOLATION_KEY`] when present and not already set.
 fn extras(inputs: &mut Inputs, entry: &Entry) {
-    if let Some(key) = entry.input.cache.isolation_key {
-        inputs.extras.insert(
-            entry.id().0,
-            vec![(ISOLATION_KEY.to_owned(), key.to_string())],
-        );
+    let mut fields: Vec<(String, String)> = entry
+        .input
+        .extras
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(key) = entry.input.cache.isolation_key
+        && !entry.input.extras.contains_key(ISOLATION_KEY)
+    {
+        fields.push((ISOLATION_KEY.to_owned(), key.to_string()));
+    }
+    if !fields.is_empty() {
+        inputs.extras.insert(entry.id().0, fields);
     }
 }
 
@@ -930,7 +943,7 @@ impl Scheduler {
     /// the step's instant.
     pub(super) fn inputs(&self) -> Inputs {
         let mut inputs = Inputs {
-            now: Some(registry::clock::now()),
+            now: Some(registry::clock::at(self.clock.now())),
             options: hlse::abi::encode(&self.options()).unwrap_or_default(),
             ..Inputs::default()
         };
@@ -1254,7 +1267,7 @@ mod tests {
         };
         let next = |schedule: &mut Schedule| {
             schedule
-                .next(decoding())
+                .next(decoding(), &std::collections::BTreeMap::new())
                 .expect("the scheduler asks a model")
                 .expect("the model answers")
                 .expect("the request computes a step")
@@ -1267,6 +1280,65 @@ mod tests {
             next(&mut schedule),
             Forward::new("verify", DRAFTS + 1),
             "a decoding request verifies its token and the drafter's drafts"
+        );
+    }
+
+    #[test]
+    fn scheduler_records_expose_arbitrary_request_extras_and_isolation_key_fallback() {
+        let mut req = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(42),
+            trace: 0,
+            prompt_token_ids: vec![1, 2, 3],
+            multimodal_inputs: Default::default(),
+            sampling: Default::default(),
+            max_und_tokens: 4,
+            priority: 0,
+            cache: proto::request::CachePolicy {
+                isolation_key: Some(77),
+                ..Default::default()
+            },
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+            extras: std::collections::BTreeMap::from([
+                ("tenant_tier".to_owned(), "gold".to_owned()),
+                ("step_width".to_owned(), "2".to_owned()),
+            ]),
+        };
+        let entry = Entry::new(req.clone(), 1, Instant::now(), 16, false);
+        let mut inputs = Inputs::default();
+        extras(&mut inputs, &entry);
+
+        let records = Records::default();
+        *service::lock(&records.0) = inputs;
+        assert_eq!(
+            hlse::objects::Scheduler::request_extra(&records, 42, "tenant_tier").as_deref(),
+            Some("gold")
+        );
+        assert_eq!(
+            hlse::objects::Scheduler::request_extra(&records, 42, "step_width").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            hlse::objects::Scheduler::request_extra(&records, 42, ISOLATION_KEY).as_deref(),
+            Some("77")
+        );
+        assert_eq!(
+            hlse::objects::Scheduler::request_extra(&records, 42, "missing"),
+            None
+        );
+
+        // Explicit `isolation_key` extra is preserved without duplicate insertion.
+        req.extras
+            .insert(ISOLATION_KEY.to_owned(), "override".to_owned());
+        let entry = Entry::new(req, 1, Instant::now(), 16, false);
+        let mut inputs = Inputs::default();
+        extras(&mut inputs, &entry);
+        *service::lock(&records.0) = inputs;
+        assert_eq!(
+            hlse::objects::Scheduler::request_extra(&records, 42, ISOLATION_KEY).as_deref(),
+            Some("override")
         );
     }
 }

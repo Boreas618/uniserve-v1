@@ -79,10 +79,18 @@ impl Schedule for Ranked {
                 break;
             }
             // A running request computes on its group; a waiting one is admitted to group 0
-            // while the group's free positions hold its pending tokens.
-            let group = match (request.priority(), request.group()) {
-                (MOVED, Some(_)) if request.pending() == 1 => 1,
-                (_, group) => group.unwrap_or(0),
+            // while the group's free positions hold its pending tokens. An opaque test extra
+            // `route_group` selects the target group explicitly when present.
+            let group = if let Some(target) = request
+                .extra("route_group")
+                .and_then(|value| value.parse::<usize>().ok())
+            {
+                target
+            } else {
+                match (request.priority(), request.group()) {
+                    (MOVED, Some(_)) if request.pending() == 1 => 1,
+                    (_, group) => group.unwrap_or(0),
+                }
             };
             let Some(index) = groups.iter().position(|lent| lent.id() == group) else {
                 continue;
@@ -122,7 +130,10 @@ impl Schedule for Ranked {
         requests
             .split()
             .into_iter()
-            .filter(|(_, request)| request.priority() == REJECTED)
+            .filter(|(_, request)| {
+                request.priority() == REJECTED
+                    || request.extra("reject_tag").as_deref() == Some("drop")
+            })
             .map(|(request, _)| request)
             .collect()
     }
@@ -161,7 +172,47 @@ impl Model for Planned {
     }
 }
 
+/// The architecture a checkpoint names to be opened as [`Adaptive`].
+const ADAPTIVE: &str = "TestkitAdaptiveToken";
+
+/// A token model whose `next` chooses per-request `(function, positions)` from an opaque
+/// request extra (`step_width`), exercising variable step widths on one deployment and
+/// `Request::extra` in both `Model::next` and `Model::forward`.
+struct Adaptive;
+
+impl Model for Adaptive {
+    type Contexts = ();
+
+    fn open(_checkpoint: &Checkpoint, _mesh: &DeviceMesh) -> Result<Self> {
+        Ok(Self)
+    }
+
+    fn contexts(&self) {}
+
+    fn next(&self, request: &Request) -> Option<Forward> {
+        let issued = request.computed().saturating_add(request.in_flight());
+        if issued < request.prompt() {
+            return Some(Forward::new("prefill", request.prompt() - issued));
+        }
+        match request.extra("step_width").as_deref() {
+            Some("1") => Some(Forward::new("forward", 1)),
+            Some("2") => Some(Forward::new("verify", 2)),
+            _ => Some(Forward::new("verify", 4)),
+        }
+    }
+
+    fn forward(&self, batch: &mut Call<()>) -> Result<Outputs> {
+        let tag = batch
+            .requests
+            .first()
+            .and_then(|request| request.extra("forward_tag"))
+            .unwrap_or_default();
+        Err(Error::new(format!("forward_tag={tag}")))
+    }
+}
+
 fn main() {
     register::policy::schedule(Ranked);
     register::model::register::<Planned>(PLANNED);
+    register::model::register::<Adaptive>(ADAPTIVE);
 }

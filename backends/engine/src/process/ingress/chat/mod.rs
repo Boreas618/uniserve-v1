@@ -16,6 +16,7 @@ mod format;
 mod tests;
 mod tokenizer;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,8 +26,8 @@ use hlse::processor::{Messages, Piece, Prompt};
 use hlse::request::{Generate, Prompt as RequestPrompt, TokenBound, Truncation};
 use proto::request::{
     CachePolicy, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
-    ImageEncoderInput, ImageInput, MultimodalInputs, PositionLogprobs, RequestId, SamplingParams,
-    StopReason, TokenLogprob,
+    ImageEncoderInput, ImageInput, MAX_REQUEST_EXTRAS, MAX_REQUEST_EXTRAS_BYTES, MultimodalInputs,
+    PositionLogprobs, RequestId, SamplingParams, StopReason, TokenLogprob, validate_extras,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -269,6 +270,7 @@ impl ChatEngine {
     /// The refusal of a request whose prompt does not fit the model, whose bound or sampling
     /// the workers cannot compute, or whose resources the deployment does not have, its `param`
     /// naming the field of [`Generate`] it concerns.
+    #[cfg(test)]
     pub(super) fn lower(
         &self,
         modules: &Modules,
@@ -278,6 +280,31 @@ impl ChatEngine {
         limits: Option<&GenerationLimits>,
         fallback_max_logprobs: u32,
     ) -> Result<Vec<LoweredChatRequest>, Failure> {
+        self.lower_with_extras(
+            modules,
+            generate,
+            &[],
+            request_id,
+            trace,
+            limits,
+            fallback_max_logprobs,
+        )
+    }
+
+    /// Like [`Self::lower`], also validating and forwarding opaque handler `extras` onto every
+    /// lowered choice's [`GenerationRequest::extras`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_with_extras(
+        &self,
+        modules: &Modules,
+        generate: &Generate,
+        extras: &[(String, String)],
+        request_id: RequestId,
+        trace: u64,
+        limits: Option<&GenerationLimits>,
+        fallback_max_logprobs: u32,
+    ) -> Result<Vec<LoweredChatRequest>, Failure> {
+        let extras = lower_extras(extras)?;
         let params = &generate.params;
         if generate.prompts.is_empty() {
             return Err(invalid_request(
@@ -334,6 +361,7 @@ impl ChatEngine {
                         sampling,
                         max_und_tokens,
                         cache: cache.clone(),
+                        extras: extras.clone(),
                         tools: tokens.tools.clone(),
                         reasoning: tokens.reasoning,
                         modules: modules.clone(),
@@ -447,6 +475,7 @@ impl ChatEngine {
             sampling,
             max_und_tokens,
             cache,
+            extras,
             tools,
             reasoning,
             modules,
@@ -481,6 +510,7 @@ impl ChatEngine {
             adapter: 0,
             transfer: false,
             lend: None,
+            extras,
         };
 
         generation
@@ -946,6 +976,38 @@ fn read_context_length(config_text: &str) -> Option<u32> {
         .filter(|&n| n > 0)
 }
 
+/// Validates and lowers handler-provided opaque `(key, value)` pairs into a bounded
+/// [`BTreeMap`], preserving first-entry lookup semantics ([`hlse::request::Request::extra`]).
+fn lower_extras(entries: &[(String, String)]) -> Result<BTreeMap<String, String>, Failure> {
+    if entries.len() > MAX_REQUEST_EXTRAS {
+        return Err(invalid_request(
+            Some("extras"),
+            format!(
+                "request extras have {} entries, exceeding maximum of {MAX_REQUEST_EXTRAS}",
+                entries.len()
+            ),
+        ));
+    }
+    let raw_bytes = entries.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    });
+    if raw_bytes > MAX_REQUEST_EXTRAS_BYTES {
+        return Err(invalid_request(
+            Some("extras"),
+            format!(
+                "request extras total {raw_bytes} bytes, exceeding maximum of \
+                 {MAX_REQUEST_EXTRAS_BYTES} bytes"
+            ),
+        ));
+    }
+    let mut map = BTreeMap::new();
+    for (key, value) in entries {
+        map.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    validate_extras(&map).map_err(|err| invalid_request(Some("extras"), err.to_string()))?;
+    Ok(map)
+}
+
 fn invalid_request(param: Option<&str>, message: impl Into<String>) -> Failure {
     Failure {
         status: 400,
@@ -1087,6 +1149,7 @@ struct Lowering {
     sampling: SamplingParams,
     max_und_tokens: usize,
     cache: CachePolicy,
+    extras: BTreeMap<String, String>,
     /// The tools the model may call, as a JSON array.
     tools: Option<String>,
     /// Whether the completion begins inside the message's reasoning.
@@ -1160,4 +1223,102 @@ fn truncate_prompt(
 enum TruncationSide {
     Left,
     Right,
+}
+
+#[cfg(test)]
+mod extras_tests {
+    use super::*;
+
+    #[test]
+    fn lower_with_extras_propagates_opaque_extras_and_enforces_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ChatEngine::load(dir.path(), None, false, 128, &Default::default());
+        let modules = Modules::of(&proto::config::Package::default(), None);
+        let generate = Generate::new(
+            vec![RequestPrompt::Tokens(vec![1, 2, 3])],
+            hlse::request::SamplingParams::default(),
+        );
+
+        // Custom handler attaches opaque metadata via `Request::with_extra`.
+        let req = hlse::request::Request::generate(generate.clone())
+            .with_extra("tenant_tier", "gold")
+            .with_extra("route_group", "1");
+        let lowered = engine
+            .lower_with_extras(&modules, &generate, req.extras(), RequestId(7), 0, None, 20)
+            .expect("valid extras lower cleanly");
+        assert_eq!(lowered.len(), 1);
+        assert_eq!(
+            lowered[0]
+                .generation
+                .extras
+                .get("tenant_tier")
+                .map(String::as_str),
+            Some("gold")
+        );
+        assert_eq!(
+            lowered[0]
+                .generation
+                .extras
+                .get("route_group")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // Exactly 32 entries is accepted; 33 entries is refused with HTTP 400.
+        let at_entry_limit: Vec<(String, String)> = (0..MAX_REQUEST_EXTRAS)
+            .map(|i| (format!("k{i:02}"), "v".to_owned()))
+            .collect();
+        assert!(
+            engine
+                .lower_with_extras(
+                    &modules,
+                    &generate,
+                    &at_entry_limit,
+                    RequestId(8),
+                    0,
+                    None,
+                    20
+                )
+                .is_ok()
+        );
+        let mut too_many = at_entry_limit;
+        too_many.push(("overflow".to_owned(), "v".to_owned()));
+        let err = engine
+            .lower_with_extras(&modules, &generate, &too_many, RequestId(9), 0, None, 20)
+            .err()
+            .expect("33 entries must be refused");
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "invalid_request_error");
+        assert_eq!(err.param.as_deref(), Some("extras"));
+
+        // Exactly 4096 bytes is accepted; 4097 bytes is refused with HTTP 400.
+        let at_byte_limit = vec![(
+            "blob".to_owned(),
+            "x".repeat(MAX_REQUEST_EXTRAS_BYTES - "blob".len()),
+        )];
+        assert!(
+            engine
+                .lower_with_extras(
+                    &modules,
+                    &generate,
+                    &at_byte_limit,
+                    RequestId(10),
+                    0,
+                    None,
+                    20
+                )
+                .is_ok()
+        );
+        let too_large = vec![(
+            "blob".to_owned(),
+            "x".repeat(MAX_REQUEST_EXTRAS_BYTES - "blob".len() + 1),
+        )];
+        let err = engine
+            .lower_with_extras(&modules, &generate, &too_large, RequestId(11), 0, None, 20)
+            .err()
+            .expect("4097 bytes must be refused");
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "invalid_request_error");
+        assert_eq!(err.param.as_deref(), Some("extras"));
+    }
 }
