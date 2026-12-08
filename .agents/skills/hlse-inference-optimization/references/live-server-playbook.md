@@ -93,10 +93,11 @@ export XDG_CACHE_HOME=<cache-dir>
 
 ### Serializing Live Operations with `flock`
 
-Wrap all live-server operations—pushes, probe switches, benchmarks, and lossless checks—under a single host-local lock file so concurrent jobs never interleave updates or contaminate benchmark windows:
+Wrap all live-server operations—pushes, probe switches, benchmarks, and lossless checks—under a single host-local lock file so concurrent jobs never interleave updates or contaminate benchmark windows. When invoking `hlse-eval run`, export `HLSE_MEASURE_LOCK` pointing to that same lock file (`hlse-eval` requires `HLSE_MEASURE_LOCK` and automatically detects and reuses an inherited `flock(2)` descriptor passed down by `flock "$HLSE_MEASURE_LOCK"`):
 
 ```bash
-flock <ops.lock> bash -c '
+export HLSE_MEASURE_LOCK=<ops.lock>
+flock "$HLSE_MEASURE_LOCK" bash -c '
   target/release/hlse serve <package-dir>
 '
 ```
@@ -124,7 +125,8 @@ done
 ### Selecting `generation` vs. `epoch`
 
 - **Kernel / model / schedule / probe edits (`packages/`)**: Do **not** rebuild `hlse-cli`. Invoke the existing `target/release/hlse serve <package-dir>` directly so the daemon sees an identical binary digest and executes an in-process `effect generation` (or `program`) over retained weights and existing KV prefix cache.
-- **Native runtime edits (`backends/`, `core/`, `sdk/`, `cli/`)**: Run `cargo build --release -p hlse-cli`, then run `target/release/hlse serve <package-dir>`. The daemon detects the new executable digest, executes a live dual-process `Switchover` (`Checkpointable` + `FdTable` + `serve --succeed FD`, pre-copying `StorageServer` snapshots while serving), spawns a target `epoch` alongside the serving engine, migrates/drains active requests, and retires the old epoch.
+- **Same-build `epoch` updates (parallelism, KV layout, checkpoint, `builder_config`)**: Without rebuilding `hlse-cli`, each node's daemon multiplexes the target epoch as a new logical `EpochSlot` inside its persistent `EngineHost` (`--host-control FD`, `ToHost::SpawnEpoch`), isolating each slot's device build and kernel sources via thread-scoped `ops::SourceScope`. Co-resident slots reuse primary CUDA contexts, recycle adaptive coarse physical slabs from `SlabPool` (`adaptive_slab_bytes`: `16 MiB` on 8–24 GiB, `64 MiB` on 80 GiB H100, `128 MiB` on 180–192 GiB GB200, aligned to VMM granularity) via `SlabLease` with zero `cuMemCreate`/`cuMemRelease` churn, and execute same-PID device-to-device KV imports directly in-process on `CopyEngine` via Storage Server protocol v57 (`Event::LocalCopy` / `Request::LocalCopyDone`, over `DeviceBufferRegistry`) without Transfer Server IPC round-trips.
+- **Native runtime edits (`backends/`, `core/`, `sdk/`, `cli/`)**: Run `cargo build --release -p hlse-cli`, then run `target/release/hlse serve <package-dir>`. The daemon detects the new executable digest, executes a live dual-process `Switchover` (`Checkpointable` + `FdTable` + `serve --succeed FD`, pre-copying `StorageServer` snapshots while serving), spawns an isolated standalone target `hlse engine` process for the new build, migrates/drains active requests (via the Transfer Server across separate PIDs), and retires the old epoch.
 - **Fast tuning trial window**: Set `update_config.trial = "2s"` in development/tuning packages (default is `30s`) so converged updates commit promptly without idle waiting.
 
 ---
@@ -236,6 +238,15 @@ q "SELECT labels['stream'] AS stream, labels['state'] AS state, sum(value) AS se
 target/release/hlse-profile timeline --admin "unix:$ADMIN" --last 5 -o /tmp/recent.json
 ```
 
+### Stall, Lock-Contention & Slow-Driver Diagnosis
+
+Diagnose scheduling bubbles, mutex contention, and CUDA driver stalls using the existing lean observability channels without adding probes or parallel ring buffers:
+
+1. **Per-thread `service::span` rings (`events WHERE kind = 'span'`)**: Every process records request and batch stages lock-free into per-thread `service::span` rings (`sdk/service/src/span.rs`), queried via `/admin/query` or exported with `hlse-profile timeline` to inspect exact daemon → handler → scheduler → worker → storage stage gaps.
+2. **`hlse stats` SQL & `/metrics` Prometheus histograms**: Check GPU step latency distributions (`engine::profiling::stats`) and always-on CUPTI stream busy vs. gap time (`hlse_stream_seconds_total` when `profiling_config.counters = true`) directly from `stats` or `/metrics`.
+3. **Host mutex contention warnings (`service::lock`)**: All workspace mutexes enter through `service::lock` (`sdk/service/src/lib.rs`), keeping the uncontended `try_lock()` path zero-overhead and emitting rate-limited `tracing::warn!` lines in `<server.log>` with the `#[track_caller]` call site when lock waits exceed threshold.
+4. **Slow CUDA FFI & `driver_gate` warnings (`platform::set_slow_op_sink`)**: Engine and Storage Server processes wire `platform::set_slow_op_sink` directly to rate-limited `tracing::warn!` in `<server.log>`, attributing slow driver calls (`cuMemCreate`, `cuMemMap`, `cuMemRelease`, `cuMemHostRegister_v2`, `cuGraphInstantiateWithFlags`, `cuLibraryLoadData`, `cuMulticast*`) and `driver_gate` waits (with holder `tag@file:line`) with zero overhead below threshold.
+
 ---
 
 ## 7. Measurement Hygiene & Artifact Detection
@@ -284,7 +295,7 @@ After modifying any numerical kernel, state storage dtype, routing kernel, or sp
 1. **Missing `written_layouts` / `profile_difference` in offline `Sanitizer` `OperatorCheck`**:
    - Bucket profiling (`Graphs::profile_bucket`) must accumulate `context.take_written_layouts()` into graph state, and the `Sanitizer` loads `ops::comparison::profile_difference(...)` for those layouts before running offline per-operator diagnostics on a refusal. Without both, adding a kernel with a previously unseen output `(dtype, rank)` cannot diagnose its operator diff.
 2. **Adding Replicated Weights Under a Full KV Cache**:
-   - At `mem_fraction_static = 0.85–0.88`, remaining HBM is allocated to the single-pool dynamic KV `Arena` under exact `DeviceStorage` accounting (`ReclaimQueue`). Replicating a weight tensor across TP ranks (or triggering an unintended `epoch` with dual-process coexistence) reduces available quota, forcing `ReclaimQueue` to reclaim unheld cached KV (offloading to temporary host storage on shortfall) or cleanly refusing the update. The on-demand `Sanitizer` books its own device allocations outside the serving quota (`QuotaClass::DeviceRoomOnly`, `StorageTag::Sanitizer`, up to `sanitizer_config.memory_limit = "2GiB"`).
+   - At `mem_fraction_static = 0.85–0.88`, remaining HBM is allocated to the single-pool dynamic KV `Arena` (sized to `SlabPool`'s `adaptive_slab_bytes` 16–128 MiB coarse slab granularity and recycled across same-build co-resident `EpochSlot`s via `SlabLease`) under exact `DeviceStorage` accounting (`ReclaimQueue`). Replicating a weight tensor across TP ranks (or triggering an unintended `epoch` with co-resident `EpochSlot` or cross-build dual-process coexistence) reduces available quota, forcing `ReclaimQueue` to reclaim unheld cached KV (offloading to temporary host storage on shortfall) or cleanly refusing the update. For same-build co-resident slots, Storage Server v57 `LocalCopy` copies KV spans directly in-process via `CopyEngine` without Transfer Server staging overhead. The on-demand `Sanitizer` books its own device allocations outside the serving quota (`QuotaClass::DeviceRoomOnly`, `StorageTag::Sanitizer`, up to `sanitizer_config.memory_limit = "2GiB"`).
 3. **A Kernel That Consumes Its Input**:
    - When an operator's input is scratch the call may overwrite (the partial sum `x` of `all_reduce_add_rms_norm`, which one kernel reduces in place and another leaves as it was), declare it `Arg::Clobber` in the op's `arguments`: offline `Sanitizer` `OperatorCheck` then saves and restores it while comparing only the call's output.
 4. **Auxiliary Streams Under `CaptureMode::Relaxed`**:
