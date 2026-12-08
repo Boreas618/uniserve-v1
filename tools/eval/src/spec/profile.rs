@@ -2,15 +2,104 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail, ensure};
 use indexmap::IndexMap;
+use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    Change, DatasetKind, Direction, Image, Launch, Load, Metric, PUBLISHED_ENVIRONMENT, Point,
-    Profile, Sampling, Server, TOKEN_SAMPLING_CONTROLS, TaskName, Video,
+    Action, Change, DatasetKind, Direction, Image, Launch, Load, Metric, PUBLISHED_ENVIRONMENT,
+    Point, Profile, Sampling, Server, TOKEN_SAMPLING_CONTROLS, TaskName, Video,
 };
+
+#[expect(
+    clippy::expect_used,
+    reason = "the pattern is a constant that compiles"
+)]
+static ENV_REF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("a valid pattern"));
+
+/// Matches `${NAME}` and `${NAME:-default}` in a single pass so values
+/// substituted from the environment are never re-scanned.
+#[expect(
+    clippy::expect_used,
+    reason = "the pattern is a constant that compiles"
+)]
+static ENV_EXPR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").expect("a valid pattern")
+});
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfile {
+    root: Option<String>,
+    artifact_root: Option<String>,
+    #[serde(default)]
+    servers: IndexMap<String, toml::Value>,
+    #[serde(default)]
+    benchmarks: IndexMap<String, toml::Value>,
+    #[serde(default)]
+    suites: IndexMap<String, RawSuite>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSuite {
+    points: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawServer {
+    command: Option<Vec<String>>,
+    host: Option<String>,
+    port: Option<u64>,
+    #[serde(default)]
+    environment: BTreeMap<String, String>,
+    ready_path: Option<String>,
+    #[serde(default)]
+    ready_fd: bool,
+    replicas: Option<Vec<RawReplica>>,
+    #[serde(default)]
+    publish_environment: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReplica {
+    command: Vec<String>,
+    host: Option<String>,
+    port: u64,
+    #[serde(default)]
+    environment: BTreeMap<String, String>,
+    ready_path: Option<String>,
+    ready_fd: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPoint {
+    server: String,
+    task: String,
+    model: String,
+    dataset: String,
+    dataset_revision: Option<String>,
+    dataset_path: Option<String>,
+    tokenizer: Option<String>,
+    endpoint: Option<String>,
+    question: Option<String>,
+    load: Option<toml::Value>,
+    sampling: Option<toml::Value>,
+    image: Option<toml::Value>,
+    video: Option<toml::Value>,
+    #[serde(default)]
+    metrics: IndexMap<String, Direction>,
+    provenance: Option<toml::Table>,
+    changes: Option<toml::Value>,
+}
 
 /// Loads and validates a profile.
 ///
@@ -27,39 +116,29 @@ pub fn load(path: &Path) -> Result<Profile> {
         .with_context(|| format!("reading the profile {}", path.display()))?;
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("reading the profile {}", path.display()))?;
-    let raw: toml::Table =
+    let raw: RawProfile =
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    let raw = to_json(toml::Value::Table(raw));
-    let raw = object(&raw, &path.display().to_string())?;
-    reject_unknown(
-        raw,
-        &["root", "artifact_root", "servers", "benchmarks", "suites"],
-        &path.display().to_string(),
-    )?;
     let parent = path.parent().unwrap_or(Path::new("/"));
-    let root_value = raw.get("root").and_then(Value::as_str).unwrap_or(".");
+    let root_value = raw.root.as_deref().unwrap_or(".");
     let root = parent
         .join(root_value)
         .canonicalize()
         .with_context(|| format!("the profile's root {root_value}"))?;
 
     let mut servers = IndexMap::new();
-    for (name, value) in table(raw, "servers")? {
+    for (name, value) in &raw.servers {
         servers.insert(name.clone(), server(name, value)?);
     }
     let mut benchmarks = IndexMap::new();
-    for (name, value) in table(raw, "benchmarks")? {
+    for (name, value) in &raw.benchmarks {
         benchmarks.insert(name.clone(), point(name, value, &servers, &root)?);
     }
     own_media(&benchmarks)?;
     let mut suites = IndexMap::new();
-    for (name, value) in table(raw, "suites")? {
-        suites.insert(name.clone(), suite(name, value, &benchmarks)?);
+    for (name, value) in raw.suites {
+        suites.insert(name.clone(), suite(&name, value, &benchmarks)?);
     }
-    let artifact_root = raw
-        .get("artifact_root")
-        .and_then(Value::as_str)
-        .map(|artifact| root.join(artifact));
+    let artifact_root = raw.artifact_root.map(|artifact| root.join(artifact));
     Ok(Profile {
         root,
         artifact_root,
@@ -69,104 +148,148 @@ pub fn load(path: &Path) -> Result<Profile> {
     })
 }
 
-/// TOML's values as JSON values: tables become objects in their order.
-fn to_json(value: toml::Value) -> Value {
-    match value {
-        toml::Value::String(text) => Value::String(text),
-        toml::Value::Integer(number) => Value::from(number),
-        toml::Value::Float(number) => serde_json::Number::from_f64(number)
-            .map(Value::Number)
-            // JSON has no infinity: the one infinite value a profile states is
-            // an unbounded request rate, which reads `"inf"` too.
-            .unwrap_or_else(|| Value::String(if number > 0.0 { "inf" } else { "nan" }.into())),
-        toml::Value::Boolean(flag) => Value::Bool(flag),
-        toml::Value::Datetime(datetime) => Value::String(datetime.to_string()),
-        toml::Value::Array(items) => Value::Array(items.into_iter().map(to_json).collect()),
-        toml::Value::Table(entries) => Value::Object(
-            entries
-                .into_iter()
-                .map(|(key, item)| (key, to_json(item)))
-                .collect(),
-        ),
-    }
-}
-
 /// Expands `${NAME:-default}` to `NAME`'s value when it is set (empty
 /// included) and `default` otherwise, and `${NAME}` to `NAME`'s value when it
 /// is set, leaving it in place otherwise; recursively through arrays and object
 /// values.
 pub fn expand_environment(value: &Value) -> Value {
-    expand_named(value, &|_| true)
+    expand_json_named(value, &|_| true)
 }
 
-/// [`expand_environment`] of the references whose name `expands` accepts; every
-/// other reference stays as written, default included.
-fn expand_named(value: &Value, expands: &dyn Fn(&str) -> bool) -> Value {
+fn expand_json_named(value: &Value, expands: &dyn Fn(&str) -> bool) -> Value {
     match value {
         Value::String(text) => Value::String(expand_text(text, expands)),
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| expand_named(item, expands))
+                .map(|item| expand_json_named(item, expands))
                 .collect(),
         ),
         Value::Object(entries) => Value::Object(
             entries
                 .iter()
-                .map(|(key, item)| (key.clone(), expand_named(item, expands)))
+                .map(|(key, item)| (key.clone(), expand_json_named(item, expands)))
                 .collect(),
         ),
         other => other.clone(),
     }
 }
 
-/// One string's references expanded, those `expands` accepts. The default of
-/// `${NAME:-default}` ends at the first `}`.
+/// Recursively expands string environment references inside a TOML value
+/// without lossy conversion through JSON.
+fn expand_toml(value: &toml::Value, expands: &dyn Fn(&str) -> bool) -> toml::Value {
+    match value {
+        toml::Value::String(text) => toml::Value::String(expand_text(text, expands)),
+        toml::Value::Array(items) => toml::Value::Array(
+            items
+                .iter()
+                .map(|item| expand_toml(item, expands))
+                .collect(),
+        ),
+        toml::Value::Table(entries) => toml::Value::Table(
+            entries
+                .iter()
+                .map(|(key, item)| (key.clone(), expand_toml(item, expands)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Single-pass expansion of `${NAME}` and `${NAME:-default}` for names accepted
+/// by `expands`. Values returned by the environment are never re-expanded, so
+/// an environment variable containing `${OTHER}` stays literal.
 fn expand_text(text: &str, expands: &dyn Fn(&str) -> bool) -> String {
-    let with_default = environment_with_default();
-    let expanded = with_default.replace_all(text, |captures: &regex::Captures<'_>| {
-        if !expands(&captures[1]) {
-            return captures[0].to_owned();
-        }
-        std::env::var(&captures[1]).unwrap_or_else(|_| captures[2].to_owned())
-    });
-    environment_reference()
-        .replace_all(&expanded, |captures: &regex::Captures<'_>| {
-            if !expands(&captures[1]) {
+    expand_text_with(text, expands, &|name| std::env::var(name).ok())
+}
+
+fn expand_text_with(
+    text: &str,
+    expands: &dyn Fn(&str) -> bool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    ENV_EXPR
+        .replace_all(text, |captures: &regex::Captures<'_>| {
+            let name = &captures[1];
+            if !expands(name) {
                 return captures[0].to_owned();
             }
-            std::env::var(&captures[1]).unwrap_or_else(|_| captures[0].to_owned())
+            match (lookup(name), captures.get(2)) {
+                (Some(value), _) => value,
+                (None, Some(default)) => default.as_str().to_owned(),
+                (None, None) => captures[0].to_owned(),
+            }
         })
         .into_owned()
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "the pattern is a constant that compiles"
-)]
-fn environment_reference() -> regex::Regex {
-    regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("a valid pattern")
+/// Rejects any non-finite float (`inf`, `-inf`, `nan`) inside a TOML subtree
+/// destined for a JSON map, preventing silent `null` or string corruption.
+fn ensure_finite_toml(value: &toml::Value, context: &str) -> Result<()> {
+    match value {
+        toml::Value::Float(number) => {
+            ensure!(
+                number.is_finite(),
+                "{context}: non-finite float {number} is not valid in JSON"
+            );
+            Ok(())
+        }
+        toml::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                ensure_finite_toml(item, &format!("{context}[{index}]"))?;
+            }
+            Ok(())
+        }
+        toml::Value::Table(entries) => {
+            for (key, item) in entries {
+                ensure_finite_toml(item, &format!("{context}.{key}"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "the pattern is a constant that compiles"
-)]
-fn environment_with_default() -> regex::Regex {
-    regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-(.*?)\}").expect("a valid pattern")
+/// Strict conversion from a TOML value to JSON, rejecting non-finite floats.
+fn toml_to_json(value: toml::Value, context: &str) -> Result<Value> {
+    match value {
+        toml::Value::String(text) => Ok(Value::String(text)),
+        toml::Value::Integer(number) => Ok(Value::from(number)),
+        toml::Value::Float(number) => serde_json::Number::from_f64(number)
+            .map(Value::Number)
+            .with_context(|| format!("{context}: non-finite float {number} is not valid in JSON")),
+        toml::Value::Boolean(flag) => Ok(Value::Bool(flag)),
+        toml::Value::Datetime(datetime) => Ok(Value::String(datetime.to_string())),
+        toml::Value::Array(items) => items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| toml_to_json(item, &format!("{context}[{index}]")))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array),
+        toml::Value::Table(entries) => entries
+            .into_iter()
+            .map(|(key, item)| {
+                Ok((
+                    key.clone(),
+                    toml_to_json(item, &format!("{context}.{key}"))?,
+                ))
+            })
+            .collect::<Result<serde_json::Map<_, _>>>()
+            .map(Value::Object),
+    }
 }
 
 /// The environment names still referenced in a value, sorted.
 pub fn unresolved(value: &Value) -> Vec<String> {
-    let mut names = std::collections::BTreeSet::new();
+    let mut names = BTreeSet::new();
     collect_unresolved(value, &mut names);
     names.into_iter().collect()
 }
 
-fn collect_unresolved(value: &Value, names: &mut std::collections::BTreeSet<String>) {
+fn collect_unresolved(value: &Value, names: &mut BTreeSet<String>) {
     match value {
         Value::String(text) => {
-            for captures in environment_reference().captures_iter(text) {
+            for captures in ENV_REF.captures_iter(text) {
                 names.insert(captures[1].to_owned());
             }
         }
@@ -195,128 +318,95 @@ pub fn require_resolved(value: &Value, context: &str) -> Result<()> {
     Ok(())
 }
 
-fn object<'a>(value: &'a Value, context: &str) -> Result<&'a serde_json::Map<String, Value>> {
-    value
-        .as_object()
-        .with_context(|| format!("{context} must be a TOML table"))
-}
-
-fn table<'a>(
-    raw: &'a serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<Vec<(&'a String, &'a Value)>> {
-    match raw.get(key) {
-        None => Ok(Vec::new()),
-        Some(value) => Ok(object(value, key)?.iter().collect()),
-    }
-}
-
-fn reject_unknown(
-    value: &serde_json::Map<String, Value>,
-    allowed: &[&str],
-    context: &str,
-) -> Result<()> {
-    let mut unknown: Vec<&str> = value
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !allowed.contains(key))
-        .collect();
-    unknown.sort_unstable();
-    ensure!(
-        unknown.is_empty(),
-        "{context} has unknown fields: {}",
-        unknown.join(", ")
-    );
-    Ok(())
-}
-
 /// One `[servers.<name>]` table. A table with `replicas` lists two or more
 /// single-process tables, each inheriting the table's `host`, `ready_path` and
 /// `ready_fd` unless it names its own and its `environment` beneath its own, on
 /// distinct listeners. `publish_environment` (table level only) names the
 /// variables beyond [`PUBLISHED_ENVIRONMENT`] whose values a bundle records.
-fn server(name: &str, raw: &Value) -> Result<Server> {
+fn server(name: &str, raw: &toml::Value) -> Result<Server> {
     let context = format!("servers.{name}");
-    let expanded = expand_environment(raw);
-    let value = object(&expanded, &context)?;
-    reject_unknown(
-        value,
-        &[
-            "command",
-            "host",
-            "port",
-            "environment",
-            "ready_path",
-            "ready_fd",
-            "replicas",
-            "publish_environment",
-        ],
-        &context,
-    )?;
-    let published = published_names(value, &context)?;
+    ensure!(raw.is_table(), "{context} must be a TOML table");
+    let expanded: RawServer = expand_toml(raw, &|_| true)
+        .try_into()
+        .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
+    let mut published: BTreeSet<String> = PUBLISHED_ENVIRONMENT
+        .iter()
+        .map(|entry| (*entry).to_owned())
+        .collect();
+    published.extend(expanded.publish_environment.iter().cloned());
+
     // The commands as a bundle records them: the profile's text with only the
     // published variables' references expanded.
-    let recorded = expand_named(raw, &|name| published.contains(name));
-    let Some(replicas) = value.get("replicas") else {
-        let mut server = process(name, value, &context)?;
-        server.published_command = command(&recorded, &context)?;
-        server.published = published;
-        return Ok(server);
+    let recorded: RawServer = expand_toml(raw, &|var| published.contains(var))
+        .try_into()
+        .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
+
+    check_environment(&expanded.environment, &context)?;
+    let host = check_host(expanded.host, &context)?;
+    let ready_path = check_ready_path(expanded.ready_path, &context)?;
+    let ready_fd = expanded.ready_fd;
+
+    let Some(replicas) = expanded.replicas else {
+        let command = check_command(expanded.command, &context)?;
+        let published_command = check_command(recorded.command, &context)?;
+        let port = check_port(expanded.port, &context)?;
+        return Ok(Server {
+            name: name.to_owned(),
+            command,
+            published_command,
+            host,
+            port,
+            environment: expanded.environment,
+            published,
+            replicas: Vec::new(),
+            ready_path,
+            ready_fd,
+        });
     };
+
     ensure!(
-        !["command", "port"]
-            .iter()
-            .any(|key| value.contains_key(*key)),
+        expanded.command.is_none() && expanded.port.is_none(),
         "{context} declares replicas and cannot also declare a command or port"
     );
-    let replicas = replicas
-        .as_array()
-        .filter(|items| items.len() >= 2)
-        .with_context(|| format!("{context}.replicas must list two or more"))?;
-    let host = host(value, &context)?;
-    let shared = environment(value, &context)?;
-    let ready_path = ready_path(value, &context)?;
-    let ready_fd = ready_fd(value, &context)?;
-    let mut instances = Vec::new();
-    for (index, item) in replicas.iter().enumerate() {
+    ensure!(
+        replicas.len() >= 2,
+        "{context}.replicas must list two or more"
+    );
+    let recorded_replicas = recorded
+        .replicas
+        .with_context(|| format!("{context}.replicas missing in recorded profile"))?;
+    let mut instances = Vec::with_capacity(replicas.len());
+    for (index, (replica, recorded_replica)) in
+        replicas.into_iter().zip(recorded_replicas).enumerate()
+    {
         let where_ = format!("{context}.replicas[{index}]");
-        let item = object(item, &where_)?;
-        reject_unknown(
-            item,
-            &[
-                "command",
-                "host",
-                "port",
-                "environment",
-                "ready_path",
-                "ready_fd",
-            ],
-            &where_,
-        )?;
-        let mut merged = serde_json::Map::new();
-        merged.insert("host".into(), Value::String(host.clone()));
-        if let Some(path) = &ready_path {
-            merged.insert("ready_path".into(), Value::String(path.clone()));
-        }
-        merged.insert("ready_fd".into(), Value::Bool(ready_fd));
-        for (key, item) in item {
-            merged.insert(key.clone(), item.clone());
-        }
-        let mut environment = shared.clone();
-        environment.extend(self::environment(item, &where_)?);
-        merged.insert(
-            "environment".into(),
-            Value::Object(
-                environment
-                    .into_iter()
-                    .map(|(key, item)| (key, Value::String(item)))
-                    .collect(),
-            ),
-        );
-        let mut instance = process(&format!("{name}.replica-{index}"), &merged, &where_)?;
-        instance.published_command = command(&recorded["replicas"][index], &where_)?;
-        instance.published = published.clone();
-        instances.push(instance);
+        check_environment(&replica.environment, &where_)?;
+        let command = check_command(Some(replica.command), &where_)?;
+        let published_command = check_command(Some(recorded_replica.command), &where_)?;
+        let replica_host = match replica.host {
+            Some(custom) => check_host(Some(custom), &where_)?,
+            None => host.clone(),
+        };
+        let port = check_port(Some(replica.port), &where_)?;
+        let replica_ready_path = match replica.ready_path {
+            Some(custom) => check_ready_path(Some(custom), &where_)?,
+            None => ready_path.clone(),
+        };
+        let replica_ready_fd = replica.ready_fd.unwrap_or(ready_fd);
+        let mut environment = expanded.environment.clone();
+        environment.extend(replica.environment);
+        instances.push(Server {
+            name: format!("{name}.replica-{index}"),
+            command,
+            published_command,
+            host: replica_host,
+            port,
+            environment,
+            published: published.clone(),
+            replicas: Vec::new(),
+            ready_path: replica_ready_path,
+            ready_fd: replica_ready_fd,
+        });
     }
     let mut listeners: Vec<(String, u16)> = instances
         .iter()
@@ -334,7 +424,7 @@ fn server(name: &str, raw: &Value) -> Result<Server> {
         published_command: instances[0].published_command.clone(),
         host,
         port: instances[0].port,
-        environment: shared,
+        environment: expanded.environment,
         published,
         replicas: instances,
         ready_path,
@@ -342,295 +432,187 @@ fn server(name: &str, raw: &Value) -> Result<Server> {
     })
 }
 
-/// A table's `command`: a non-empty array of strings.
-fn command(value: &Value, context: &str) -> Result<Vec<String>> {
-    value
-        .get("command")
-        .and_then(Value::as_array)
+fn check_command(command: Option<Vec<String>>, context: &str) -> Result<Vec<String>> {
+    command
         .filter(|items| !items.is_empty())
-        .and_then(|items| {
-            items
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
         .with_context(|| format!("{context}.command must be a non-empty string array"))
 }
 
-/// The variables whose values a bundle of the server records:
-/// [`PUBLISHED_ENVIRONMENT`] and the names the table's `publish_environment`
-/// lists.
-fn published_names(
-    value: &serde_json::Map<String, Value>,
-    context: &str,
-) -> Result<BTreeSet<String>> {
-    let mut names: BTreeSet<String> = PUBLISHED_ENVIRONMENT
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    if let Some(listed) = value.get("publish_environment") {
-        let listed: Vec<String> = listed
-            .as_array()
-            .and_then(|items| {
-                items
-                    .iter()
-                    .map(|item| item.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .with_context(|| format!("{context}.publish_environment must be a string array"))?;
-        names.extend(listed);
-    }
-    Ok(names)
-}
-
-fn process(name: &str, value: &serde_json::Map<String, Value>, context: &str) -> Result<Server> {
-    let command = command(&Value::Object(value.clone()), context)?;
-    let port = value
-        .get("port")
-        .and_then(Value::as_u64)
+fn check_port(port: Option<u64>, context: &str) -> Result<u16> {
+    let port = port
         .filter(|port| (1..65536).contains(port))
         .with_context(|| format!("{context}.port must be a valid TCP port"))?;
-    Ok(Server {
-        name: name.to_owned(),
-        published_command: command.clone(),
-        command,
-        host: host(value, context)?,
-        port: u16::try_from(port)?,
-        environment: environment(value, context)?,
-        published: BTreeSet::new(),
-        replicas: Vec::new(),
-        ready_path: ready_path(value, context)?,
-        ready_fd: ready_fd(value, context)?,
-    })
+    Ok(u16::try_from(port)?)
 }
 
-/// Whether the server reports readiness records on the descriptor it is
-/// passed (`--ready-fd`); default false.
-fn ready_fd(value: &serde_json::Map<String, Value>, context: &str) -> Result<bool> {
-    match value.get("ready_fd") {
-        None => Ok(false),
-        Some(Value::Bool(stated)) => Ok(*stated),
-        Some(_) => bail!("{context}.ready_fd must be a boolean"),
-    }
-}
-
-fn ready_path(value: &serde_json::Map<String, Value>, context: &str) -> Result<Option<String>> {
-    match value.get("ready_path") {
+fn check_ready_path(path: Option<String>, context: &str) -> Result<Option<String>> {
+    match path {
         None => Ok(None),
-        Some(Value::String(path)) if path.starts_with('/') => Ok(Some(path.clone())),
+        Some(path) if path.starts_with('/') => Ok(Some(path)),
         Some(_) => bail!("{context}.ready_path must be an absolute URL path"),
     }
 }
 
-fn host(value: &serde_json::Map<String, Value>, context: &str) -> Result<String> {
-    match value.get("host") {
+fn check_host(host: Option<String>, context: &str) -> Result<String> {
+    match host {
         None => Ok("127.0.0.1".to_owned()),
-        Some(Value::String(host)) if !host.is_empty() => Ok(host.clone()),
+        Some(host) if !host.is_empty() => Ok(host),
         Some(_) => bail!("{context}.host must be a non-empty string"),
     }
 }
 
-/// A table's launch environment. Each deployment runs under a runtime
-/// directory the harness creates and removes, so its host services end with
-/// it: a profile may not state `XDG_RUNTIME_DIR`.
-fn environment(
-    value: &serde_json::Map<String, Value>,
-    context: &str,
-) -> Result<BTreeMap<String, String>> {
-    let Some(raw) = value.get("environment") else {
-        return Ok(BTreeMap::new());
-    };
-    let entries = raw
-        .as_object()
-        .and_then(|entries| {
-            entries
-                .iter()
-                .map(|(key, item)| item.as_str().map(|item| (key.clone(), item.to_owned())))
-                .collect::<Option<BTreeMap<_, _>>>()
-        })
-        .with_context(|| format!("{context}.environment must contain string values"))?;
+/// Each deployment runs under a runtime directory the harness creates and
+/// removes, so a profile may not state `XDG_RUNTIME_DIR`.
+fn check_environment(entries: &BTreeMap<String, String>, context: &str) -> Result<()> {
     ensure!(
         !entries.contains_key("XDG_RUNTIME_DIR"),
         "{context}.environment may not set XDG_RUNTIME_DIR: each deployment runs under a runtime \
          directory of its own"
     );
-    Ok(entries)
+    Ok(())
 }
 
-/// The path-valued fields of a benchmark table, by the nested table that holds
-/// them (`None` for the benchmark table itself).
-const PATH_FIELDS: &[(Option<&str>, &[&str])] = &[
-    (None, &["dataset_path"]),
-    (Some("load"), &["warmup_manifest", "priming_manifest"]),
-    (Some("video"), &["media_dir", "reference_root"]),
-];
-
-/// A benchmark table whose relative paths are joined to `root`. An empty path
-/// stays empty (unset, as `${NAME:-}` leaves it) and an unresolved one stays as
-/// written. A relative `tokenizer` becomes the directory under `root` when that
-/// directory exists, and stays a repository id otherwise.
-fn resolve_paths(value: &mut serde_json::Map<String, Value>, root: &Path) {
-    let rooted = |path: &str| -> String {
-        if path.is_empty()
-            || !unresolved(&Value::String(path.to_owned())).is_empty()
-            || Path::new(path).is_absolute()
+/// Resolves relative paths of `point` against `root`. Empty strings and paths
+/// with unresolved `${VAR}` placeholders stay as written. A relative
+/// `tokenizer` becomes the directory under `root` only when that directory
+/// exists (otherwise it stays a Hub repository ID).
+fn resolve_paths(point: &mut Point, root: &Path) {
+    let resolve = |slot: &mut Option<String>| {
+        if let Some(path) = slot.as_deref()
+            && !path.is_empty()
+            && !ENV_REF.is_match(path)
+            && !Path::new(path).is_absolute()
         {
-            path.to_owned()
-        } else {
-            root.join(path).display().to_string()
+            *slot = Some(root.join(path).display().to_string());
         }
     };
-    for (nested, fields) in PATH_FIELDS {
-        let target = match nested {
-            None => Some(&mut *value),
-            Some(key) => value.get_mut(*key).and_then(Value::as_object_mut),
-        };
-        let Some(target) = target else { continue };
-        for field in *fields {
-            if let Some(Value::String(path)) = target.get(*field) {
-                let resolved = rooted(path);
-                target.insert((*field).to_owned(), Value::String(resolved));
-            }
-        }
-    }
-    // Each change's package directory.
-    for change in value
-        .get_mut("changes")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object_mut)
-    {
-        // A git address is no path of the profile's directory.
-        if let Some(Value::String(path)) = change.get("package")
+    resolve(&mut point.dataset_path);
+    resolve(&mut point.load.warmup_manifest);
+    resolve(&mut point.load.priming_manifest);
+    resolve(&mut point.video.media_dir);
+    resolve(&mut point.video.reference_root);
+    for change in &mut point.changes {
+        if let Action::Package(path) = &mut change.action
+            && !path.is_empty()
             && !path.contains("://")
             && !path.starts_with("git@")
+            && !ENV_REF.is_match(path)
+            && !Path::new(path).is_absolute()
         {
-            let resolved = rooted(path);
-            change.insert("package".into(), Value::String(resolved));
+            *path = root.join(&*path).display().to_string();
         }
     }
-    if let Some(Value::String(tokenizer)) = value.get("tokenizer")
+    if let Some(tokenizer) = point.tokenizer.as_deref()
         && !tokenizer.is_empty()
         && !Path::new(tokenizer).is_absolute()
         && root.join(tokenizer).is_dir()
     {
-        let resolved = root.join(tokenizer).display().to_string();
-        value.insert("tokenizer".into(), Value::String(resolved));
-    }
-}
-
-fn settings<T: serde::de::DeserializeOwned + Default>(
-    value: Option<&Value>,
-    context: &str,
-) -> Result<T> {
-    match value {
-        None => Ok(T::default()),
-        Some(value) => {
-            object(value, context)?;
-            serde_json::from_value(value.clone())
-                .map_err(|error| anyhow::anyhow!("{context}: {error}"))
-        }
+        point.tokenizer = Some(root.join(tokenizer).display().to_string());
     }
 }
 
 /// One `[benchmarks.<name>]` table, which the task and dataset it names accept.
 fn point(
     name: &str,
-    raw: &Value,
+    raw: &toml::Value,
     servers: &IndexMap<String, Server>,
     root: &Path,
 ) -> Result<Point> {
     let context = format!("benchmarks.{name}");
-    let expanded = expand_environment(raw);
-    let mut value = object(&expanded, &context)?.clone();
-    reject_unknown(
-        &value,
-        &[
-            "server",
-            "task",
-            "model",
-            "dataset",
-            "dataset_revision",
-            "dataset_path",
-            "tokenizer",
-            "endpoint",
-            "question",
-            "load",
-            "sampling",
-            "image",
-            "video",
-            "metrics",
-            "provenance",
-            "changes",
-        ],
-        &context,
-    )?;
-    resolve_paths(&mut value, root);
-    let server_name = value
-        .get("server")
-        .and_then(Value::as_str)
-        .filter(|server| servers.contains_key(*server))
-        .with_context(|| format!("{context}.server must name a declared server"))?;
-    let task: TaskName = value
-        .get("task")
-        .and_then(Value::as_str)
-        .with_context(|| format!("{context}.task must be a string"))?
-        .parse()?;
-    let dataset = value
-        .get("dataset")
-        .and_then(Value::as_str)
-        .filter(|dataset| !dataset.is_empty())
-        .with_context(|| format!("{context}.dataset must be a non-empty string"))?;
-    let dataset_kind = DatasetKind::of(dataset)?;
-    let model = value
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.is_empty())
-        .with_context(|| format!("{context}.model must be a non-empty string"))?;
+    ensure!(raw.is_table(), "{context} must be a TOML table");
+    let expanded = expand_toml(raw, &|_| true);
+    let raw_point: RawPoint = expanded
+        .try_into()
+        .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
+    ensure!(
+        servers.contains_key(&raw_point.server),
+        "{context}.server must name a declared server"
+    );
+    let task: TaskName = raw_point.task.parse()?;
+    ensure!(
+        !raw_point.dataset.is_empty(),
+        "{context}.dataset must be a non-empty string"
+    );
+    let dataset_kind = DatasetKind::of(&raw_point.dataset)?;
+    ensure!(
+        !raw_point.model.is_empty(),
+        "{context}.model must be a non-empty string"
+    );
 
-    let metrics = metrics(value.get("metrics"), &context)?;
-    let load: Load = settings(value.get("load"), &format!("{context}.load"))?;
+    let metrics = parse_metrics(raw_point.metrics, &context)?;
+    let load: Load = match raw_point.load {
+        None => Load::default(),
+        Some(value) => {
+            ensure!(value.is_table(), "{context}.load must be a TOML table");
+            value
+                .try_into()
+                .map_err(|error| anyhow::anyhow!("{context}.load: {error}"))?
+        }
+    };
     load.check()
         .map_err(|error| anyhow::anyhow!("{context}.load: {error}"))?;
-    let changes = changes(value.get("changes"), &servers[server_name], &load, &context)?;
-    let sampling = sampling(value.get("sampling"), task, &format!("{context}.sampling"))?;
-    let image: Image = settings(value.get("image"), &format!("{context}.image"))?;
+    let changes = parse_changes(
+        raw_point.changes,
+        &servers[&raw_point.server],
+        &load,
+        &context,
+    )?;
+    let sampling = parse_sampling(raw_point.sampling, task, &format!("{context}.sampling"))?;
+    let image: Image = match raw_point.image {
+        None => Image::default(),
+        Some(value) => {
+            ensure!(value.is_table(), "{context}.image must be a TOML table");
+            value
+                .try_into()
+                .map_err(|error| anyhow::anyhow!("{context}.image: {error}"))?
+        }
+    };
     image
         .check()
         .map_err(|error| anyhow::anyhow!("{context}.image: {error}"))?;
-    let video: Video = settings(value.get("video"), &format!("{context}.video"))?;
+    let video: Video = match raw_point.video {
+        None => Video::default(),
+        Some(value) => {
+            ensure!(value.is_table(), "{context}.video must be a TOML table");
+            if let Some(extra) = value.as_table().and_then(|table| table.get("extra_params")) {
+                ensure_finite_toml(extra, &format!("{context}.video.extra_params"))?;
+            }
+            value
+                .try_into()
+                .map_err(|error| anyhow::anyhow!("{context}.video: {error}"))?
+        }
+    };
     video
         .check()
         .map_err(|error| anyhow::anyhow!("{context}.video: {error}"))?;
 
-    let string = |key: &str| -> Result<Option<String>> {
-        match value.get(key) {
-            None => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(_) => bail!("{context}.{key} must be a string"),
-        }
-    };
-    let endpoint = task.check_endpoint(string("endpoint")?, &context)?;
-    let question = task.check_question(string("question")?, &context)?;
-    let tokenizer = string("tokenizer")?;
-    let dataset_path = string("dataset_path")?;
-    dataset_kind.check_point(tokenizer.as_deref(), dataset_path.as_deref(), &context)?;
+    let endpoint = task.check_endpoint(raw_point.endpoint, &context)?;
+    let question = task.check_question(raw_point.question, &context)?;
+    dataset_kind.check_point(
+        raw_point.tokenizer.as_deref(),
+        raw_point.dataset_path.as_deref(),
+        &context,
+    )?;
     task.check_image(&image, &context)?;
     task.check_video(&video, &format!("{context}.video"))?;
-    let provenance = match value.get("provenance") {
+    let provenance = match raw_point.provenance {
         None => serde_json::Map::new(),
-        Some(provenance) => object(provenance, &format!("{context}.provenance"))?.clone(),
+        Some(table) => {
+            match toml_to_json(toml::Value::Table(table), &format!("{context}.provenance"))? {
+                Value::Object(map) => map,
+                _ => bail!("{context}.provenance must be a TOML table"),
+            }
+        }
     };
-    Ok(Point {
+    let mut point = Point {
         name: name.to_owned(),
-        server: server_name.to_owned(),
+        server: raw_point.server,
         task,
-        model: model.to_owned(),
-        dataset: dataset.to_owned(),
-        dataset_revision: string("dataset_revision")?,
-        dataset_path,
-        tokenizer,
+        model: raw_point.model,
+        dataset: raw_point.dataset,
+        dataset_revision: raw_point.dataset_revision,
+        dataset_path: raw_point.dataset_path,
+        tokenizer: raw_point.tokenizer,
         endpoint,
         question,
         provenance,
@@ -640,7 +622,9 @@ fn point(
         video,
         metrics,
         changes,
-    })
+    };
+    resolve_paths(&mut point, root);
+    Ok(point)
 }
 
 /// A point's media directory belongs to its run, which requires it empty and
@@ -667,15 +651,9 @@ fn own_media(benchmarks: &IndexMap<String, Point>) -> Result<()> {
 
 /// The protected metrics: dotted paths into the summary's `metrics`, each
 /// `higher` or `lower`, the direction it improves in.
-fn metrics(raw: Option<&Value>, context: &str) -> Result<Vec<Metric>> {
-    let table = object(raw.unwrap_or(&Value::Null), &format!("{context}.metrics"))?;
-    let mut metrics = Vec::new();
+fn parse_metrics(table: IndexMap<String, Direction>, context: &str) -> Result<Vec<Metric>> {
+    let mut metrics = Vec::with_capacity(table.len());
     for (path, direction) in table {
-        let direction = match direction.as_str() {
-            Some("higher") => Direction::Higher,
-            Some("lower") => Direction::Lower,
-            _ => bail!("{context}.metrics.{path} must be 'higher' or 'lower'"),
-        };
         let parts: Vec<String> = path.split('.').map(str::to_owned).collect();
         ensure!(
             parts.iter().all(|part| !part.is_empty()),
@@ -694,12 +672,11 @@ fn metrics(raw: Option<&Value>, context: &str) -> Result<Vec<Metric>> {
 }
 
 /// A point's `[[changes]]`: unique names, each `after` naming an earlier
-/// change; a change that applies a package or waits for an update's phase needs
-/// a single-process server that reports its readiness records (`ready_fd`),
-/// whose admin socket it uses; a `cancel` disconnects at most the streams of a
-/// closed loop.
-fn changes(
-    raw: Option<&Value>,
+/// change; a change that waits for an update's phase needs a single-process
+/// server that reports its readiness records (`ready_fd`); a `cancel`
+/// disconnects at most the streams of a closed loop.
+fn parse_changes(
+    raw: Option<toml::Value>,
     server: &Server,
     load: &Load,
     context: &str,
@@ -707,30 +684,29 @@ fn changes(
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
-    let items = raw
-        .as_array()
-        .with_context(|| format!("{context}.changes must be an array of tables"))?;
+    let items = match raw {
+        toml::Value::Array(items) => items,
+        _ => bail!("{context}.changes must be an array of tables"),
+    };
     ensure!(
         load.timeline(),
         "{context}.changes apply on a timeline load and require load.duration_s"
     );
-    let mut changes: Vec<Change> = Vec::new();
-    for (index, item) in items.iter().enumerate() {
+    let mut changes: Vec<Change> = Vec::with_capacity(items.len());
+    for (index, item) in items.into_iter().enumerate() {
         let where_ = format!("{context}.changes[{index}]");
-        object(item, &where_)?;
-        let change: Change = serde_json::from_value(item.clone())
-            .map_err(|error| anyhow::anyhow!("{where_}: {error}"))?;
-        change
-            .check()
+        ensure!(item.is_table(), "{where_} must be a TOML table");
+        let change: Change = item
+            .try_into()
             .map_err(|error| anyhow::anyhow!("{where_}: {error}"))?;
         ensure!(
             !changes.iter().any(|earlier| earlier.name == change.name),
             "{where_} repeats the name {:?}",
             change.name
         );
-        if let Some(after) = &change.after {
+        if let Some(after) = change.after() {
             ensure!(
-                changes.iter().any(|earlier| &earlier.name == after),
+                changes.iter().any(|earlier| earlier.name == after),
                 "{where_}.after must name an earlier change"
             );
         }
@@ -740,7 +716,7 @@ fn changes(
              with ready_fd",
             server.name
         );
-        if let Some(cancel) = change.cancel {
+        if let Some(cancel) = change.cancel_count() {
             ensure!(
                 load.request_rate.is_infinite() && cancel <= load.max_concurrency.unwrap_or(0),
                 "{where_}.cancel disconnects at most the max_concurrency streams of a closed loop \
@@ -754,21 +730,22 @@ fn changes(
 
 /// The sampling table, with the task's streaming default and the
 /// `server_sampling` declaration.
-fn sampling(raw: Option<&Value>, task: TaskName, context: &str) -> Result<Sampling> {
-    let mut value = match raw {
-        None => serde_json::Map::new(),
-        Some(raw) => object(raw, context)?.clone(),
+fn parse_sampling(raw: Option<toml::Value>, task: TaskName, context: &str) -> Result<Sampling> {
+    let mut table = match raw {
+        None => toml::Table::new(),
+        Some(toml::Value::Table(table)) => table,
+        Some(_) => bail!("{context} must be a TOML table"),
     };
-    let server_sampling = match value.remove("server_sampling") {
+    let server_sampling = match table.remove("server_sampling") {
         None => false,
-        Some(Value::Bool(flag)) => flag,
+        Some(toml::Value::Boolean(flag)) => flag,
         Some(_) => bail!("{context}.server_sampling must be a boolean"),
     };
     if server_sampling {
         let named: Vec<&str> = TOKEN_SAMPLING_CONTROLS
             .iter()
             .copied()
-            .filter(|control| value.contains_key(*control))
+            .filter(|control| table.contains_key(*control))
             .collect();
         ensure!(
             named.is_empty(),
@@ -776,42 +753,41 @@ fn sampling(raw: Option<&Value>, task: TaskName, context: &str) -> Result<Sampli
             named.join(", ")
         );
     }
-    if !value.contains_key("stream") {
-        value.insert("stream".into(), Value::Bool(task.default_stream()));
+    if let Some(extra) = table.get("extra_body") {
+        ensure_finite_toml(extra, &format!("{context}.extra_body"))?;
     }
-    let mut sampling: Sampling = serde_json::from_value(Value::Object(value))
+    table
+        .entry("stream")
+        .or_insert_with(|| toml::Value::Boolean(task.default_stream()));
+    let mut sampling: Sampling = toml::Value::Table(table)
+        .try_into()
         .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
     if server_sampling {
         sampling.temperature = None;
         sampling.top_p = None;
         sampling.ignore_eos = None;
     }
+    sampling
+        .check()
+        .map_err(|error| anyhow::anyhow!("{context}: {error}"))?;
     Ok(sampling)
 }
 
-fn suite(name: &str, raw: &Value, benchmarks: &IndexMap<String, Point>) -> Result<Vec<String>> {
+fn suite(name: &str, raw: RawSuite, benchmarks: &IndexMap<String, Point>) -> Result<Vec<String>> {
     let context = format!("suites.{name}");
-    let value = object(raw, &context)?;
-    reject_unknown(value, &["points"], &context)?;
-    let points: Vec<String> = value
-        .get("points")
-        .and_then(Value::as_array)
-        .filter(|items| !items.is_empty())
-        .and_then(|items| {
-            items
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .with_context(|| format!("{context}.points must be a non-empty string array"))?;
-    let mut unique = points.clone();
+    ensure!(
+        !raw.points.is_empty(),
+        "{context}.points must be a non-empty string array"
+    );
+    let mut unique = raw.points.clone();
     unique.sort();
     unique.dedup();
     ensure!(
-        unique.len() == points.len(),
+        unique.len() == raw.points.len(),
         "{context}.points must be unique"
     );
-    let unknown: Vec<&str> = points
+    let unknown: Vec<&str> = raw
+        .points
         .iter()
         .map(String::as_str)
         .filter(|point| !benchmarks.contains_key(*point))
@@ -821,7 +797,7 @@ fn suite(name: &str, raw: &Value, benchmarks: &IndexMap<String, Point>) -> Resul
         "{context} names unknown points: {}",
         unknown.join(", ")
     );
-    Ok(points)
+    Ok(raw.points)
 }
 
 /// The first executable file named `name` in a directory of `PATH`, as an
@@ -841,7 +817,7 @@ fn on_path(name: &Path) -> Option<PathBuf> {
 
 /// The launch of one single-process server, its executable replaced by
 /// `executable` when given. The executable resolves as a shell resolves a
-/// command: a bare name through `PATH` ([`on_path`]), a relative path against
+/// command: a bare name through `PATH`, a relative path against
 /// `root`; a bare name `PATH` does not hold stays as written, and starting it
 /// fails naming it.
 pub fn launch(server: &Server, executable: Option<&Path>, root: &Path) -> Launch {
@@ -872,5 +848,98 @@ pub fn launch(server: &Server, executable: Option<&Path>, root: &Path) -> Launch
         environment: server.environment.clone(),
         inherited,
         published: server.published.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_text_is_single_pass_and_handles_defaults() {
+        let env = BTreeMap::from([
+            ("FIRST".to_owned(), "${SECOND}".to_owned()),
+            ("SECOND".to_owned(), "expanded-second".to_owned()),
+            ("EMPTY".to_owned(), String::new()),
+        ]);
+        let lookup = |name: &str| env.get(name).cloned();
+        // Single-pass substitution must not re-expand placeholders produced by an earlier value.
+        assert_eq!(
+            expand_text_with("${FIRST}", &|_| true, &lookup),
+            "${SECOND}"
+        );
+        assert_eq!(
+            expand_text_with("${MISSING:-fallback}", &|_| true, &lookup),
+            "fallback"
+        );
+        // Set-but-empty stays empty per `expand_environment`'s documented contract.
+        assert_eq!(
+            expand_text_with("${EMPTY:-fallback}", &|_| true, &lookup),
+            ""
+        );
+        assert_eq!(
+            expand_text_with("${MISSING}", &|_| true, &lookup),
+            "${MISSING}"
+        );
+        assert_eq!(
+            expand_text_with("${FIRST}", &|name| name != "FIRST", &lookup),
+            "${FIRST}"
+        );
+    }
+
+    #[test]
+    fn profile_rejects_non_finite_floats_and_seed_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_float = dir.path().join("bad_float.toml");
+        std::fs::write(
+            &bad_float,
+            r#"
+[servers.s]
+host = "127.0.0.1"
+port = 8000
+command = ["hlse", "serve", "./pkg"]
+
+[benchmarks.b]
+server = "s"
+task = "text"
+model = "m"
+dataset = "jsonl"
+dataset_path = "rows.jsonl"
+load = { num_prompts = 1, request_rate = inf, max_concurrency = 1, seed = 1 }
+sampling = { extra_body = { x = inf } }
+metrics = { output_throughput = "higher" }
+"#,
+        )
+        .unwrap();
+        assert!(
+            load(&bad_float).is_err(),
+            "non-finite extra_body float must fail"
+        );
+
+        let bad_seed = dir.path().join("bad_seed.toml");
+        std::fs::write(
+            &bad_seed,
+            r#"
+[servers.s]
+host = "127.0.0.1"
+port = 8000
+command = ["hlse", "serve", "./pkg"]
+
+[benchmarks.b]
+server = "s"
+task = "text"
+model = "m"
+dataset = "jsonl"
+dataset_path = "rows.jsonl"
+load = { num_prompts = 1, request_rate = inf, max_concurrency = 1, seed = 4294967296 }
+metrics = { output_throughput = "higher" }
+"#,
+        )
+        .unwrap();
+        let err = load(&bad_seed).expect_err("seed above u32::MAX must fail");
+        assert!(
+            format!("{err:#}").contains("unsigned 32-bit integer"),
+            "unexpected error: {err:#}"
+        );
     }
 }

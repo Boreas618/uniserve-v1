@@ -8,6 +8,8 @@
 //! deciding form whose text does not reduce to one number is an incorrect
 //! answer, never a request failure: every measured row stays in the denominator.
 
+use std::sync::LazyLock;
+
 use regex::Regex;
 
 use crate::record::Record;
@@ -66,9 +68,8 @@ pub struct Answer {
     clippy::expect_used,
     reason = "the pattern is a constant that compiles"
 )]
-fn boxed() -> Regex {
-    Regex::new(r"\\boxed\{(?P<payload>[^{}]*)\}").expect("a valid pattern")
-}
+static BOXED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\boxed\{(?P<payload>[^{}]*)\}").expect("a valid pattern"));
 
 /// A value may sit between whitespace and punctuation (a `$`, parentheses, a
 /// full stop after it); a letter or digit next to it means the text is not the
@@ -78,13 +79,13 @@ fn boxed() -> Regex {
     clippy::expect_used,
     reason = "the pattern is a constant that compiles"
 )]
-fn answer_value() -> Regex {
+static ANSWER_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[^\w+\-]*(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)[^\w]*$")
         .expect("a valid pattern")
-}
+});
 
 fn parse_value(text: &str) -> Option<Number> {
-    answer_value()
+    ANSWER_VALUE
         .captures(text)
         .map(|captures| Number::parse(&captures["number"]))
 }
@@ -94,7 +95,7 @@ fn parse_value(text: &str) -> Option<Number> {
 /// malformed last form gives no answer rather than an earlier candidate's.
 pub fn extract_form(text: &str) -> Answer {
     let marker = text.rfind(ANSWER_MARKER);
-    let last_boxed = boxed().captures_iter(text).last();
+    let last_boxed = BOXED.captures_iter(text).last();
     if let Some(captures) = &last_boxed
         && let Some(whole) = captures.get(0)
         && marker.is_none_or(|marker| whole.start() > marker)

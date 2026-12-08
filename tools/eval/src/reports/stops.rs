@@ -24,12 +24,21 @@
 //!    at a window's end completed.
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
 use super::check::{Request, bundle, item, request_fault, verdict};
 use crate::metrics::percentile;
+
+#[expect(
+    clippy::expect_used,
+    reason = "the pattern is a constant that compiles"
+)]
+static CHECK_FAILURES: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(\d+) check failures").expect("check failures regex is valid")
+});
 
 /// The scheduler's statistics period in seconds: each report counts the calls
 /// left out since the previous one.
@@ -115,9 +124,20 @@ fn windows(timeline: &Map<String, Value>) -> Result<Vec<(f64, f64)>> {
         if stop["signal"] != "SIGSTOP" {
             continue;
         }
+        let stop_pid = stop.get("pid").and_then(Value::as_u64).with_context(|| {
+            format!(
+                "{} recorded no numeric pid",
+                stop.get("name").and_then(Value::as_str).unwrap_or_default()
+            )
+        })?;
+        let stop_host = stop.get("host").and_then(Value::as_str);
         let continued = signals[index + 1..]
             .iter()
-            .find(|change| change["signal"] == "SIGCONT" && change.get("pid") == stop.get("pid"))
+            .find(|change| {
+                change["signal"] == "SIGCONT"
+                    && change.get("pid").and_then(Value::as_u64) == Some(stop_pid)
+                    && change.get("host").and_then(Value::as_str) == stop_host
+            })
             .with_context(|| {
                 format!(
                     "{} is not continued by a SIGCONT",
@@ -306,12 +326,7 @@ pub fn stop_report(
     });
     if let Some(listing) = listing {
         let text = String::from_utf8_lossy(&std::fs::read(listing)?).into_owned();
-        let pattern = regex::Regex::new(r"(\d+) check failures")?;
-        report["check_failures"] = pattern
-            .captures_iter(&text)
-            .filter_map(|captures| captures[1].parse::<u64>().ok())
-            .collect::<Vec<_>>()
-            .into();
+        report["check_failures"] = listing_check_failures(&text).into();
     }
     if let Some(replay) = replay {
         let text = String::from_utf8_lossy(&std::fs::read(replay)?).into_owned();
@@ -434,7 +449,7 @@ fn measures(records: &[TokenArrivals<'_>], windows: &[(f64, f64)]) -> Value {
                 .collect();
             let ttfts: Vec<f64> = submitted
                 .iter()
-                .filter_map(|record| Some(record.request.first_s? - record.request.send_s))
+                .filter_map(|record| record.request.service_ttft_s())
                 .collect();
             let at = |p: f64| (!ttfts.is_empty()).then(|| percentile(&ttfts, p) * 1000.0);
             json!({"submitted": submitted.len(), "ttft_p50_ms": at(50.0), "ttft_p99_ms": at(99.0)})
@@ -623,4 +638,93 @@ pub fn render(report: &Value) -> String {
         lines.extend([String::new(), format!("Trace replay: `{replay}`.")]);
     }
     lines.join("\n") + "\n"
+}
+
+/// Extracts check-failure counts from a Storage Server listing: parses
+/// structured JSON output from `hlse storage-server list --json` first,
+/// falling back to the legacy plain-text `<n> check failures` form.
+fn listing_check_failures(text: &str) -> Vec<u64> {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        let mut counts = Vec::new();
+        collect_json_check_failures(&value, &mut counts);
+        return counts;
+    }
+    CHECK_FAILURES
+        .captures_iter(text)
+        .filter_map(|captures| captures[1].parse::<u64>().ok())
+        .collect()
+}
+
+fn collect_json_check_failures(value: &Value, counts: &mut Vec<u64>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key == "check_failures" {
+                    if let Some(count) = child.as_u64() {
+                        counts.push(count);
+                    } else if let Some(items) = child.as_array() {
+                        counts.extend(items.iter().filter_map(Value::as_u64));
+                    }
+                } else {
+                    collect_json_check_failures(child, counts);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_check_failures(item, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_requires_numeric_pid_and_matching_host() {
+        let missing_pid: Map<String, Value> = serde_json::from_value(json!({
+            "changes": [
+                {"name": "stop", "signal": "SIGSTOP", "issued_s": 1.0},
+                {"name": "cont", "signal": "SIGCONT", "issued_s": 2.0}
+            ]
+        }))
+        .unwrap();
+        assert!(
+            windows(&missing_pid).is_err(),
+            "missing pid must not pair None == None"
+        );
+
+        let mismatched_host: Map<String, Value> = serde_json::from_value(json!({
+            "changes": [
+                {"name": "stop", "signal": "SIGSTOP", "pid": 42, "host": "node-a", "issued_s": 1.0},
+                {"name": "cont", "signal": "SIGCONT", "pid": 42, "host": "node-b", "issued_s": 2.0}
+            ]
+        }))
+        .unwrap();
+        assert!(
+            windows(&mismatched_host).is_err(),
+            "same pid on different hosts must not pair"
+        );
+
+        let matched: Map<String, Value> = serde_json::from_value(json!({
+            "changes": [
+                {"name": "stop", "signal": "SIGSTOP", "pid": 42, "host": "node-a", "issued_s": 1.5},
+                {"name": "cont", "signal": "SIGCONT", "pid": 42, "host": "node-a", "issued_s": 3.5}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(windows(&matched).unwrap(), vec![(1.5, 3.5)]);
+    }
+
+    #[test]
+    fn listing_check_failures_parses_json_and_text() {
+        let json_listing = r#"{"buffer_pools": [{"check_failures": 0}, {"check_failures": 2}]}"#;
+        assert_eq!(listing_check_failures(json_listing), vec![0, 2]);
+
+        let text_listing = "pool a: 0 check failures\npool b: 3 check failures\n";
+        assert_eq!(listing_check_failures(text_listing), vec![0, 3]);
+    }
 }

@@ -29,7 +29,21 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 revision=${1:-HEAD}
-work=${2:-$(mktemp -d)}
+cleanup_dirs=()
+cleanup() {
+    local dir
+    for dir in "${cleanup_dirs[@]}"; do
+        rm -rf "$dir"
+    done
+}
+trap cleanup EXIT
+
+if [[ -n ${2:-} ]]; then
+    work=$2
+else
+    work=$(mktemp -d)
+    cleanup_dirs+=("$work")
+fi
 source_dir="$work/source"
 environment="$work/env"
 python=${PYTHON:-python3.12}
@@ -81,7 +95,7 @@ echo "ok    hlse serves the sysroot installed beside it"
 # The README's video quickstart: a package of its own, outside every Cargo workspace, composed of
 # the interface crate and the MiniMax-H3 package by their paths in the sysroot.
 quickstart=$(mktemp -d)
-trap 'rm -rf "$quickstart"' EXIT
+cleanup_dirs+=("$quickstart")
 (cd "$quickstart" && cargo new --quiet --vcs none fasth3)
 cat >> "$quickstart/fasth3/Cargo.toml" <<TOML
 hlse = { path = "$sysroot/sdk/hlse" }
@@ -104,7 +118,6 @@ for name in ("hlse", "minimax-h3"):
 ' "$sysroot"
 echo "ok    the video quickstart package resolves to the sysroot's packages"
 rm -rf "$quickstart"
-trap - EXIT
 
 "$environment/bin/python" -I - <<'PYTHON'
 import re
@@ -166,26 +179,41 @@ TOML
 
 # `hlse serve` of the package `$1` with no device visible and no media component reachable:
 # PATH holds the installation, the toolchain cargo reads the package with, and the system's
-# programs. Prints what it wrote; the start ends with an error, so the status is not checked.
-serve() {
-    local cargo
+# programs. Prints what it wrote; fails explicitly if `timeout` (124) expires or if the
+# command unexpectedly succeeds.
+serve_expect_refusal() {
+    local cargo status=0 output
     cargo=$(dirname "$(command -v cargo)")
-    env -u HLSE_MEDIA_BIN \
-        PATH="$environment/bin:$cargo:/usr/bin:/bin" \
-        CUDA_VISIBLE_DEVICES= \
-        XDG_RUNTIME_DIR="$runtime" XDG_STATE_HOME="$runtime" \
-        timeout 300 "$environment/bin/hlse" serve "$work/$1" 2>&1 || true
+    output=$(
+        env -u HLSE_MEDIA_BIN \
+            PATH="$environment/bin:$cargo:/usr/bin:/bin" \
+            CUDA_VISIBLE_DEVICES= \
+            XDG_RUNTIME_DIR="$runtime" XDG_STATE_HOME="$runtime" \
+            timeout 300 "$environment/bin/hlse" serve "$work/$1" 2>&1
+    ) || status=$?
+    if ((status == 0)); then
+        printf '%s\n' "$output" >&2
+        echo "FAIL: hlse serve $1 unexpectedly succeeded without a GPU" >&2
+        return 1
+    fi
+    if ((status == 124)); then
+        printf '%s\n' "$output" >&2
+        echo "FAIL: hlse serve $1 timed out after 300s" >&2
+        return 1
+    fi
+    printf '%s\n' "$output"
 }
 # The deployments' runtime directory, on a short path as a user's runtime directory is: the
 # sockets in it are bound by their paths, which a Unix socket address bounds to 107 bytes.
 runtime=$(mktemp -d /tmp/hlse-install-check.XXXXXX)
-trap 'rm -rf "$runtime"' EXIT
+cleanup_dirs+=("$runtime")
 
 # The text quickstart: its preparation needs no media component, and its start goes on to the
 # engine's, which a host with no visible device refuses.
 package text "$work/checkpoint"
-output=$(serve text)
-if [[ $output != *"failed to start the HLSE engine"* || $output == *hlse-media* ]]; then
+output=$(serve_expect_refusal text)
+if [[ $output == *hlse-media* ]] \
+    || [[ $output != *"failed to start the HLSE engine"* && $output != *"CUDA"* && $output != *"device"* ]]; then
     printf '%s\n' "$output" >&2
     echo "FAIL: the text deployment's preparation did not reach its engine's start" >&2
     exit 1
@@ -199,7 +227,7 @@ echo "ok    a text deployment is prepared without the media component"
 mkdir -p "$work/pipeline"
 echo '{"_class_name": "MiniMaxH3ModularPipeline"}' > "$work/pipeline/modular_model_index.json"
 package video "$work/pipeline"
-output=$(serve video)
+output=$(serve_expect_refusal video)
 for stated in "this host cannot serve a video deployment" "\`hlse-media\` is not installed" \
     "GPL-3.0-or-later" "--features vendored" "HLSE_MEDIA_BIN"; do
     if [[ $output != *"$stated"* ]]; then

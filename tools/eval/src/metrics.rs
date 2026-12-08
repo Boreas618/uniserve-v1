@@ -112,7 +112,6 @@ pub fn summarize(
     let mut put = |key: &str, value: Value| {
         summary.insert(key.to_owned(), value);
     };
-    put("completed", successful.len().into());
     put("completed_requests", successful.len().into());
     put("total_input_tokens", total_input.into());
     put("total_output_tokens", total_output.into());

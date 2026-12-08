@@ -16,20 +16,20 @@ HLSE is organized into three strict layers linked by a shared SDK ([docs/archite
 Each node runs two processes from the single `hlse` binary:
 
 - **`hlse serve` (daemon)** — owns listening sockets, shared-memory connection buffers, the single zero-clone in-memory `Wal` (`Recovery`) and `ReplayBuffer`, and `StorageServer` (`backends/storage-server`). It executes no package code (`wasmtime` is absent from `daemon`) and upgrades in place via dual-process `Switchover` (`Checkpoint`/`Restore` over `serve --succeed FD`) without dropping connections, request records, or cached blocks.
-- **`hlse engine`** — spawned by the daemon per epoch; owns CUDA contexts, hardware read-only `WeightStore`, single-pool dynamic `Arena` (`[ImmutableArena | GuardPage | MutableArena]`) with hardware-RO `TableRing`, communicators, compiled kernels, captured graphs (`ModelRunner`/`MediaRunner`), the WebAssembly `Registry`, and the on-demand colocated `Sanitizer` (`hlse engine --sanitizer`, 0 idle workers at cold start). Configuration and code updates verify candidates on real `ReplayBuffer` traffic (`NumericGate`) and switch without failing in-flight requests ([docs/admin.md](docs/admin.md)).
+- **`hlse engine` (`EngineHost`)** — persistent multi-slot host process for the daemon's current build (`--host-control FD`), multiplexing concurrent same-build logical `EpochSlot`s over one shared `DeviceRuntime` (primary CUDA contexts, `SlabPool` with `adaptive_slab_bytes` 16–128 MiB coarse slabs, and in-process zero-IPC `CopyEngine` / `LocalCopy` protocol v57) with per-slot thread-scoped `ops::SourceScope` isolation; cross-build upgrades run in an isolated standalone `hlse engine` process. Owns hardware read-only `WeightStore`, single-pool dynamic `Arena` (`[ImmutableArena | GuardPage | MutableArena]`) with hardware-RO `TableRing`, communicators, compiled kernels, captured graphs (`ModelRunner`/`MediaRunner`), the WebAssembly `Registry`, and the on-demand colocated `Sanitizer` (`hlse engine --sanitizer`, 0 idle workers at cold start). Configuration and code updates verify candidates on real `ReplayBuffer` traffic (`NumericGate`) and switch without failing in-flight requests ([docs/admin.md](docs/admin.md)).
 
 ## Formal Verification
 
-The shipped source files in `core/src/` are verified directly in place under Verus with zero `assume`, `admit`, `external_body`, `unsafe`, or `serde`, and zero duplicate model copies. One command verifies the whole crate; [tools/verification/README.md](tools/verification/README.md) publishes its count for a stated revision and Verus release, and what each model's proof covers:
+The shipped source files in `core/src/` are verified directly in place under Verus with zero `assume`, `admit`, `external_body`, `external_fn_specification`, `external_type_specification`, `verifier::external`, `unsafe`, or `serde`, and zero duplicate model copies. One command verifies the whole crate; [tools/verification/README.md](tools/verification/README.md) publishes the single crate-wide count for a stated revision and Verus release (`3,774 verified, 0 errors` at revision `61ed9aff7` with Verus `0.2026.11.22.1ce6a59`) and details what each model covers:
 
 ```bash
 VERUS_THREADS=16 tools/verification/scripts/verus_core.sh
 ```
 
-Every core machine also carries:
+Across the **13 formal models** in [`tools/verification/`](tools/verification/README.md):
 
-- **Unbounded TLAPS safety proofs** (`9/9` models, `0` failed obligations).
-- **Bidirectional TLC ↔ Rust cross-checks and dual-side hazards** (`8/8` state-machine suites: Rust traces accepted by TLC, TLC traces driving shipped Rust with exact output agreement, and every hazard breaking its invariant on both the TLA+ and Rust sides).
+- **Unbounded TLAPS safety proofs** (`11/13` models proved unboundedly with `0` failed obligations: `buffer-pool`, `data-plane`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests`, `request-events`, and `device` including `ResourceOwnership.tla`; the remaining `2` models — `client-release` and `graph-lease` — are checked exhaustively by TLC).
+- **Bidirectional TLC ↔ Rust cross-checks and dual-side hazards** (`8/8` core state-machine suites — `buffer-pool`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests` — plus live `DeviceLedger` / `device-verify --pool` + `trace.py` on `device` and serving handoff trace replay on `data-plane`, alongside TLC hazards/witnesses across all 13 models: Rust traces accepted by TLC, TLC traces driving shipped Rust with exact output agreement, and every hazard breaking its invariant on both the TLA+ and Rust sides).
 
 ## Requirements
 
@@ -188,13 +188,13 @@ sdk/
   hlse/                 Public package interface crate (6 registration families, 9 capability host APIs)
   proto/                Cross-build Protobuf/IPC schemas and configuration types (`builder_config`, `sanitizer_config`, `kv_cache_config`)
   service/              Deployment runtime directories, owner locks, detached starts, `Checkpointable`/`FdTable`, `shm`, and framing
-  storage/              `StorageServer` protocol/client, `QuotaClass`/`StorageTag`, `ByteSpan`, queue pair, and copy manifests
+  storage/              `StorageServer` protocol (v57 `LocalCopy`) and client, `QuotaClass`/`StorageTag`, `ByteSpan`, queue pair, and copy manifests
 backends/
-  daemon/               State-holding node daemon: connections, zero-clone `Wal`/`Recovery`, `ReplayBuffer`, `Switchover`, updates, supervision (no wasmtime)
-  engine/               Per-epoch main process: `process/{control,ingress,topology,updates,sanitizer}`, `storage/` (`KvStorage`, `Arena`, `PageTable<B>`, `CapacityPlanner`), `ModelRunner`/`MediaRunner`, `executor`, `worker`
+  daemon/               the node daemon: supervision, GPU claims, dual-process `Switchover`, `Wal`/`Recovery`, `ReplayBuffer`, routing, updates, observation
+  engine/               persistent multi-slot `EngineHost` (`--host-control FD`, `EpochSlot`s) and standalone cross-build engines: `process/{control,ingress,topology,updates,sanitizer}`, `storage/` (`KvStorage`, `Arena`, `DeviceBufferRegistry`, `PageTable<B>`, `CapacityPlanner`), `ModelRunner`/`MediaRunner`, `executor`, `worker`
   registry/             `wasmtime` package runtime (`HostObject`, `Tracer`, `hlse-builtins` embedding, fuel/epoch interruption, package builds)
   storage-server/       Multi-tier buffer pool, `StorageServer`, Transfer Server (`Transport` for NIXL/Mooncake)
-  platform/, tensor/, ops/, weights/  CUDA driver/VMM/NCCL (`DualMapping`, `GuardPage`, `Lease<A>`, `Event<S, T>`, `StorageAccounting`), tensor runtime, GPU/Meta operators, checkpoint/Safetensors weight loader
+  platform/, tensor/, ops/, weights/  CUDA driver/VMM/NCCL (`DualMapping`, `GuardPage`, `Lease<A>`, `Event<S, T>`, `StorageAccounting`, `SlabPool`/`adaptive_slab_bytes`, `CopyEngine`, `driver_gate`), tensor runtime, GPU/Meta operators (`SourceScope`), checkpoint/Safetensors weight loader
   builder/, download/, media/  Kernel builder cache and compile environment (`builder_config`), checkpoint fetch, FFmpeg
 packages/
   builtins/             Precompiled `hlse-builtins` WebAssembly bundle of built-in packages
@@ -225,7 +225,7 @@ docs/                   User and architecture documentation
 
 | Document | Topic |
 | --- | --- |
-| [docs/architecture.md](docs/architecture.md) | Three-layer architecture, hardware-protected storage, single-pool `Arena`, `Wal`/`Recovery`, `Sanitizer`, epochs, and transfers |
+| [docs/architecture.md](docs/architecture.md) | Three-layer architecture, `EngineHost`/`EpochSlot`/`SourceScope`, `SlabPool` & `LocalCopy` v57, hardware-protected `Arena`, `Wal`/`Recovery`, `Sanitizer`, transfers, and the system-wide concurrency & consistency model |
 | [docs/configuration.md](docs/configuration.md) | Deployment packages, option tree (`builder_config`, `sanitizer_config`, `kv_cache_config`), schedules, runners, handlers, and controllers |
 | [docs/admin.md](docs/admin.md) | Live updates, on-demand `Sanitizer`, dual-process daemon `Switchover`, revisions, `/admin/query` SQL observability, request timelines and `hlse stats` |
 | [docs/release-notes.md](docs/release-notes.md) | Release summary, upgrade boundaries, hardware/operational disclosures, and Wave 3/4 gate and benchmark tables |

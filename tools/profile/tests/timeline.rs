@@ -340,3 +340,45 @@ fn a_refused_statement_states_the_daemons_message() {
         "{message}"
     );
 }
+
+/// Process sort order places `engine_host` and `sanitizer` alongside the other
+/// runtime roles, and one `Admin` client handles repeated queries cleanly.
+#[test]
+fn engine_host_and_sanitizer_order_and_admin_reuse() {
+    let at = |process: &str| json!({"labels": {"process": process, "replica": "0"}, "fields": {"start": "0", "end": "1", "stage": "s"}});
+    let rows = json!([
+        at("storage"),
+        at("sanitizer"),
+        at("worker"),
+        at("engine_host"),
+        at("scheduler"),
+        at("handler"),
+        at("daemon")
+    ]);
+    let trace = timeline::convert(&spans(&rows)).expect("a trace");
+    let order = processes(&trace);
+    let mut ranked: Vec<(i64, String)> = order.into_iter().map(|(name, idx)| (idx, name)).collect();
+    ranked.sort_by_key(|(idx, _)| *idx);
+    let names: Vec<String> = ranked.into_iter().map(|(_, name)| name).collect();
+    assert_eq!(
+        names,
+        [
+            "daemon (replica 0)",
+            "handler (replica 0)",
+            "scheduler (replica 0)",
+            "engine_host (replica 0)",
+            "worker (replica 0)",
+            "sanitizer (replica 0)",
+            "storage (replica 0)",
+        ]
+    );
+
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let socket = directory.path().join("admin.sock");
+    serve(socket.clone(), request_path());
+    let admin = Admin::new(&format!("unix:{}", socket.display())).expect("a client");
+    for _ in 0..3 {
+        let read = timeline::read(&admin, &Filter::default()).expect("repeated read");
+        assert_eq!(read.len(), 6);
+    }
+}

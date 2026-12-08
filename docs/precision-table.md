@@ -51,7 +51,7 @@ Every change landed via the order-only disclosure path (identical math, precisio
 
 | Model | Stop Tokens Stripped in Comparator | Observed Difference vs Baseline | Handling & Impact |
 | --- | --- | --- | --- |
-| `Qwen3.6-35B-A3B` | `<|im_end|>` (`151645`), `<|endoftext|>` (`151643`) | `<PENDING: record any trailing stop-token rendering/omission difference vs vLLM 0.34.0>` | Comparator operates on integer token IDs and strips trailing stop tokens on both sides before near-tie comparison; where one side stops early, the other side's top-5 candidates at the stop position are scored directly. |
+| `Qwen3.6-35B-A3B` | `<|im_end|>` (`248046`), `<|endoftext|>` (`248044`) | `<PENDING: record any trailing stop-token rendering/omission difference vs vLLM 0.34.0>` | Comparator operates on integer token IDs and strips trailing stop tokens on both sides before near-tie comparison; where one side stops early, the other side's top-5 candidates at the stop position are scored directly. |
 | `DeepSeek-V4.1-Flash` | Model `generation_config.json` EOS IDs | `<PENDING>` | Identical token-ID comparison with trailing stop token stripped. |
 | `Qwen3.8-Flash-Next` | Model `generation_config.json` EOS IDs | `<PENDING>` | Identical token-ID comparison with trailing stop token stripped. |
 | `Amazon-FMR/Ergo` | Model `generation_config.json` EOS IDs | `<PENDING>` | Identical token-ID comparison; synthetic acceptance mapping `3.0` ↔ `SGLANG_SIMULATE_ACC_LEN=3` verified on first slice (`tokens_per_chunk_mean` within 1% of `server_committed_per_step`). |
