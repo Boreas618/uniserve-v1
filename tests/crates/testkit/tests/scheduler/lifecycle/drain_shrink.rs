@@ -670,12 +670,33 @@ fn a_shrinking_lending_drain_gives_back_unheld_tail_without_evicting_while_lends
             .any(|req| matches!(req, Request::Evict { .. })),
         "a shrinking lending drain must not submit Request::Evict while lends stand: {while_lent:?}"
     );
+    // While lent owners are still within `LENT_GIVE_BACK_GRACE`, `give_back` defers tail shrink
+    // so active cutover imports do not stall on `BufferPool::evict_past`; once the grace elapses
+    // without `Completion::Returned` progress, the stall-breaker shrinks unheld tail to lent reach.
+    let wait_start = Instant::now();
+    while !harness.taken()[before_drain..]
+        .iter()
+        .any(|req| matches!(req, Request::Resize { bytes, .. } if *bytes > 0))
+    {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "a shrinking lending drain must shrink unheld tail to lent reach after cutover grace \
+             so the successor can grow and import: {:?}",
+            &harness.taken()[before_drain..]
+        );
+        assert!(
+            replied.try_recv().is_err(),
+            "the drain replied while its lend stood"
+        );
+        harness.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(
-        while_lent
+        !harness.taken()[before_drain..]
             .iter()
-            .any(|req| matches!(req, Request::Resize { bytes, .. } if *bytes > 0)),
-        "a shrinking lending drain must shrink unheld tail to lent reach so the successor can \
-         grow and import: {while_lent:?}"
+            .any(|req| matches!(req, Request::Evict { .. })),
+        "a shrinking lending drain must not submit Request::Evict while lends stand: {:?}",
+        &harness.taken()[before_drain..]
     );
 
     assert!(harness.pool.give_back(lend.session, OwnerId(lend.owner)));
@@ -742,35 +763,48 @@ fn returning_a_tail_lend_re_evicts_published_blocks_and_shrinks_while_another_le
     let lend_hi = lend_of(&harness, wave2[1])
         .unwrap_or_else(|| panic!("expected Wave 2 drain lend for {:?}", wave2[1]));
 
-    // Let the initial tail-shrink settle while both Wave 2 lends stand.
-    assert!(!replied_within(&mut harness, &replied, 15));
+    // Let the initial tail-shrink settle once `LENT_GIVE_BACK_GRACE` elapses while both Wave 2
+    // lends stand.
     let kv = harness.region("kv-0");
-    let before_return = shrunk(&harness)
-        .into_iter()
-        .filter(|(region, _)| *region == kv)
-        .map(|(_, units)| units)
-        .min()
-        .unwrap_or(u32::MAX);
+    let min_kv_shrink = |harness: &Harness| {
+        shrunk(harness)
+            .into_iter()
+            .filter(|(region, _)| *region == kv)
+            .map(|(_, units)| units)
+            .min()
+            .unwrap_or(u32::MAX)
+    };
+    let wait_initial = Instant::now();
+    while min_kv_shrink(&harness) == u32::MAX {
+        assert!(
+            wait_initial.elapsed() < Duration::from_secs(2),
+            "initial tail shrink while both Wave 2 lends stand did not arrive after grace"
+        );
+        assert!(replied.try_recv().is_err());
+        harness.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let before_return = min_kv_shrink(&harness);
 
-    // Returning the higher-offset (tail) lend must evict its newly-unheld published blocks and
-    // shrink the arena strictly below `before_return` while `lend_lo` still stands.
+    // Returning the higher-offset (tail) lend refreshes `lent_progress_at`; once grace elapses
+    // again while `lend_lo` stands, it must evict its newly-unheld published blocks and shrink
+    // the arena strictly below `before_return`.
     assert!(
         harness
             .pool
             .give_back(lend_hi.session, OwnerId(lend_hi.owner))
     );
-    assert!(!replied_within(&mut harness, &replied, 20));
-    let after_tail_return = shrunk(&harness)
-        .into_iter()
-        .filter(|(region, _)| *region == kv)
-        .map(|(_, units)| units)
-        .min()
-        .unwrap_or(u32::MAX);
-    assert!(
-        after_tail_return < before_return,
-        "returning the tail lend must shrink arena strictly below {before_return}, got \
-         {after_tail_return}"
-    );
+    let wait_after = Instant::now();
+    while min_kv_shrink(&harness) >= before_return {
+        assert!(
+            wait_after.elapsed() < Duration::from_secs(2),
+            "returning the tail lend must shrink arena strictly below {before_return}, got {}",
+            min_kv_shrink(&harness)
+        );
+        assert!(replied.try_recv().is_err());
+        harness.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
 
     assert!(
         harness
