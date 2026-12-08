@@ -614,6 +614,11 @@ impl DualMapping {
             .sum()
     }
 
+    /// Number of unmapped physical segments currently parked in the shared free pool.
+    pub fn parked_count(&self) -> usize {
+        self.parked.len()
+    }
+
     /// The fabric handle exported by segment `index` when created here on a fabric-capable device.
     pub fn fabric_handle(&self, index: usize) -> Option<[u8; 64]> {
         match self.segments.get(index)?.backing.as_ref()? {

@@ -406,10 +406,6 @@ reason = "the guest half of the module boundary: the imports and exports of `abi
 crates = ["ops"]
 reason = "allocates and launches on devices through the raw API of `platform` (`context.rs`, `kernel.rs`, `backend.rs`, `moe/exchange/`)"
 
-[[workspace.metadata.rules.pending.unsafe]]
-crates = ["tensor"]
-reason = "the SIMD intrinsics of its CPU kernels (`cpu/`) and raw strided views of host storage (`cpu_backend/`)"
-
 [[workspace.metadata.rules.pending.wrappers]]
 crates = ["engine"]
 reason = "reaches devices itself, until the parts of it that perform outputs are backends"
@@ -437,10 +433,6 @@ reason = "opens and reads checkpoint files (`reads`, `shards`, `checkpoint`)"
 [[workspace.metadata.rules.pending.disallowed]]
 crates = ["ops"]
 reason = "reads the compile cache's files and the clock (`dispatch.rs`, `context.rs`)"
-
-[[workspace.metadata.rules.pending.disallowed]]
-crates = ["tensor"]
-reason = "starts the threads of its CPU executor (`cpu_backend/executor.rs`)"
 
 [profile.dev]
 panic = "abort"

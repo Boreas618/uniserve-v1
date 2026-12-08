@@ -13,7 +13,7 @@ use proto::request::wire::{self, from_engine};
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use crossbeam_channel::Sender;
