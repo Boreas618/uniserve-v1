@@ -73,60 +73,13 @@ impl Room {
         let free = self.free.saturating_add(given_back);
         bytes <= quota.min(free)
     }
-
-    /// Returns this room after setting aside `pd_bytes` for disaggregated prefill/decode (PD)
-    /// transfer staging or receiver pre-allocation. Any portion of `pd_bytes` beyond `self.quota`
-    /// is recorded in `quota_deficit` so subsequent [`Self::holds`] checks require reclaim to
-    /// cover both the reservation and the new allocation.
-    #[must_use]
-    pub(crate) fn with_pd_reserve(self, pd_bytes: u64) -> Self {
-        Self {
-            quota: self.quota.saturating_sub(pd_bytes),
-            quota_deficit: self
-                .quota_deficit
-                .saturating_add(pd_bytes.saturating_sub(self.quota)),
-            free: self.free.saturating_sub(pd_bytes),
-            ..self
-        }
-    }
 }
 
-/// One heterogeneous state demand (full-attention KV, sliding-window KV, recurrent state, draft
-/// KV, media buffer, or PD transfer pre-allocation) evaluated jointly against a single shared
-/// device storage pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StateDemand<'a> {
-    /// Human-readable name of the state class or reservation.
-    pub name: &'a str,
-    /// Bytes required from the shared pool.
-    pub bytes: u64,
-}
-
-/// Result of a joint multi-state capacity feasibility check on one device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CapacityFit {
-    /// Total bytes requested across all state demands and PD reservations.
-    pub demanded: u64,
-    /// Whether all demands fit immediately in currently unreserved capacity.
-    pub fits_now: bool,
-    /// Whether all demands fit once reclaimable storage and draining peer epochs return.
-    pub fits_after_reclaim: bool,
-    /// Remaining immediate bytes after satisfying all demands (0 when `shortfall_now > 0`).
-    pub remaining_now: u64,
-    /// Bytes short of fitting immediately (0 when `fits_now`).
-    pub shortfall_now: u64,
-    /// Bytes short even after reclaimable storage returns (0 when `fits_after_reclaim`).
-    pub shortfall_after_reclaim: u64,
-}
-
-/// Joint device capacity planner unifying startup quota division, runtime room checks,
-/// full-state feasibility across heterogeneous contexts, and disaggregated PD reservations.
+/// Device capacity planner unifying startup quota division and runtime room checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapacityPlanner {
-    room: Room,
     unreserved_now: u64,
     unreserved_alone: u64,
-    pd_reserved: u64,
 }
 
 impl CapacityPlanner {
@@ -147,87 +100,52 @@ impl CapacityPlanner {
         process: u64,
         free: u64,
     ) -> Result<Self> {
-        let room = Room::of(quota, free, epoch);
+        let elsewhere = Self::held_elsewhere(quota, epoch);
         let unreserved_now = Self::unreserved(quota, scope, epoch, kept, process, free)?;
         let unreserved_alone = Self::unreserved(
             quota,
             scope,
             epoch,
-            kept.saturating_add(room.elsewhere),
+            kept.saturating_add(elsewhere),
             process,
             free,
         )?;
 
         Ok(Self {
-            room,
             unreserved_now,
             unreserved_alone,
-            pd_reserved: 0,
         })
     }
 
-    /// Reserves `bytes` of device headroom for disaggregated prefill/decode (PD) KV transfer
-    /// staging or receiver pre-allocation.
-    #[must_use]
-    pub const fn with_pd_reserve(mut self, bytes: u64) -> Self {
-        self.pd_reserved = bytes;
-        self
-    }
-
-    /// Underlying quota/free [`Room`], after applying any PD reservation.
-    pub(crate) fn room(&self) -> Room {
-        self.room.with_pd_reserve(self.pd_reserved)
-    }
-
-    /// Bytes available to divide immediately after accounting for PD transfer headroom.
+    /// Bytes available to divide immediately.
     pub const fn unreserved_now(&self) -> u64 {
-        self.unreserved_now.saturating_sub(self.pd_reserved)
+        self.unreserved_now
     }
 
-    /// Bytes available to divide once peer epochs on this GPU drain, after PD headroom.
+    /// Bytes available to divide once peer epochs on this GPU drain.
     pub const fn unreserved_alone(&self) -> u64 {
-        self.unreserved_alone.saturating_sub(self.pd_reserved)
+        self.unreserved_alone
     }
 
-    /// Bytes set aside for disaggregated PD transfer staging and pre-allocation.
-    pub const fn pd_reserved(&self) -> u64 {
-        self.pd_reserved
-    }
-
-    /// Whether `bytes` fit on this device once `given_back` bytes leave, respecting PD headroom.
-    pub fn holds(&self, bytes: u64, given_back: u64) -> bool {
-        self.room().holds(bytes, given_back)
-    }
-
-    /// Evaluates joint feasibility across all heterogeneous `demands` (full-attention KV,
-    /// sliding-window KV, recurrent states, draft KV, media buffers, and PD pre-allocations)
-    /// competing for this device's single shared storage pool.
-    ///
-    /// `reclaimable` states additional bytes that eviction or compaction can free immediately on
-    /// top of peer epochs' draining storage (`room.elsewhere`).
-    pub fn check_joint(&self, demands: &[StateDemand<'_>], reclaimable: u64) -> CapacityFit {
-        let demanded = demands
-            .iter()
-            .fold(0_u64, |sum, demand| sum.saturating_add(demand.bytes));
-        let now = self.unreserved_now();
-        let after_reclaim = now
-            .saturating_add(reclaimable)
-            .max(self.unreserved_alone().saturating_add(reclaimable));
-
-        CapacityFit {
-            demanded,
-            fits_now: demanded <= now,
-            fits_after_reclaim: demanded <= after_reclaim,
-            remaining_now: now.saturating_sub(demanded),
-            shortfall_now: demanded.saturating_sub(now),
-            shortfall_after_reclaim: demanded.saturating_sub(after_reclaim),
-        }
-    }
-
-    /// `bytes` as a device pool maps them: multiples of the allocation granularity `granularity`,
-    /// and at least one, since a mapping of no bytes still takes one allocation granularity.
+    /// `bytes` as a non-empty device pool maps them: multiples of the allocation granularity
+    /// `granularity`, and at least one granularity, since a mapping of no bytes still takes one
+    /// allocation granularity.
     pub(crate) fn allocation_bytes(bytes: u64, granularity: u64) -> u64 {
         bytes.max(1).next_multiple_of(granularity.max(1))
+    }
+
+    /// Pure accounting calculation for [`Self::process_bytes`]: subtracts server-retained
+    /// created segments, graph/resident pools, and private VMM pages from NVML process usage.
+    pub(crate) const fn process_bytes_from(
+        nvml_process: u64,
+        retained: u64,
+        pools: u64,
+        private: u64,
+    ) -> u64 {
+        nvml_process
+            .saturating_sub(retained)
+            .saturating_sub(pools)
+            .saturating_sub(private)
     }
 
     /// The device bytes this process holds on `device` beside its pools, its private VMM
@@ -258,10 +176,7 @@ impl CapacityPlanner {
 
         let retained = platform::created_bytes(device);
         let private = platform::private::nvml_counted_bytes(device);
-        Ok(process
-            .saturating_sub(retained)
-            .saturating_sub(pools)
-            .saturating_sub(private))
+        Ok(Self::process_bytes_from(process, retained, pools, private))
     }
 
     /// The bytes of a GPU's quota a starting rank of `scope` and `epoch` may divide.
@@ -692,7 +607,7 @@ mod tests {
             70 * GIB - (20 + 35 + 1) * GIB - GIB
         );
         assert_eq!(planner.unreserved_alone(), 70 * GIB - (20 + 1) * GIB - GIB);
-        assert_eq!(planner.room().elsewhere, elsewhere);
+        assert_eq!(Room::of(&quota, 16 * GIB, 2).elsewhere, elsewhere);
 
         assert_eq!(CapacityPlanner::held_elsewhere(&quota, 1), 0);
     }
@@ -870,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn joint_feasibility_evaluates_all_state_classes_and_pd_disagg_headroom() {
+    fn planner_from_quota_computes_immediate_and_alone_budgets_and_process_bytes() {
         let first = scope(0);
         let quota = quota(
             70 * GIB,
@@ -880,53 +795,15 @@ mod tests {
             ],
         );
 
-        // Immediate unreserved = 12 GiB; alone after epoch 1 drains = 30 GiB.
-        // Setting aside 2 GiB for disaggregated PD transfer staging leaves 10 GiB now / 28 GiB
-        // alone.
-        let planner = CapacityPlanner::from_quota(&quota, &scope(0), 2, 0, 0, 30 * GIB)
-            .unwrap()
-            .with_pd_reserve(2 * GIB);
-        assert_eq!(planner.unreserved_now(), 10 * GIB);
-        assert_eq!(planner.unreserved_alone(), 28 * GIB);
-        assert!(planner.holds(10 * GIB, 0));
-        assert!(!planner.holds(10 * GIB + 1, 0));
-
-        // Joint demands across attention KV, recurrent state, draft KV, and PD receiver blocks.
-        let demands = [
-            StateDemand {
-                name: "full-attention kv",
-                bytes: 8 * GIB,
-            },
-            StateDemand {
-                name: "recurrent state",
-                bytes: 3 * GIB,
-            },
-            StateDemand {
-                name: "draft kv",
-                bytes: 2 * GIB,
-            },
-            StateDemand {
-                name: "pd receiver prealloc",
-                bytes: GIB,
-            },
-        ];
-        // Total = 14 GiB: does not fit immediately (4 GiB short), fits after reclaim/drain.
-        let fit = planner.check_joint(&demands, 5 * GIB);
-        assert_eq!(fit.demanded, 14 * GIB);
-        assert!(!fit.fits_now);
-        assert!(fit.fits_after_reclaim);
-        assert_eq!(fit.remaining_now, 0);
-        assert_eq!(fit.shortfall_now, 4 * GIB);
-        assert_eq!(fit.shortfall_after_reclaim, 0);
-
-        // Over-budget even after draining peer epoch + reclaimable storage.
-        let huge = [StateDemand {
-            name: "long context kv",
-            bytes: 40 * GIB,
-        }];
-        let over = planner.check_joint(&huge, 5 * GIB);
-        assert!(!over.fits_now);
-        assert!(!over.fits_after_reclaim);
-        assert_eq!(over.shortfall_after_reclaim, 7 * GIB);
+        let planner = CapacityPlanner::from_quota(&quota, &scope(0), 2, 0, 0, 30 * GIB).unwrap();
+        assert_eq!(planner.unreserved_now(), 12 * GIB);
+        assert_eq!(planner.unreserved_alone(), 30 * GIB);
+        let room = Room::of(&quota, 30 * GIB, 2);
+        assert!(room.holds(12 * GIB, 0));
+        assert!(!room.holds(12 * GIB + 1, 0));
+        assert_eq!(
+            CapacityPlanner::process_bytes_from(50 * GIB, 20 * GIB, 5 * GIB, 3 * GIB),
+            22 * GIB
+        );
     }
 }

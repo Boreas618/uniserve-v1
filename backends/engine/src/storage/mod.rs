@@ -12,7 +12,7 @@
 //! | [`context`] | The layout of the contexts a model declares, as the base derives it: each one's declaration ([`ContextLayout`](context::ContextLayout)) and the fields of an overwritten context's layers |
 //! | [`client`] | [`StorageClient`](client::StorageClient): the rank's connection to the Storage Server, the exclusive storages it takes there and its share of each GPU's quota |
 //! | [`exclusive`] | [`ExclusiveStorage`](exclusive::ExclusiveStorage): how an owner takes exclusive storage, at the server or local to the process |
-//! | [`capacity`] | [`CapacityPlanner`](capacity::CapacityPlanner) and [`Room`](capacity::Room): device quota division at rank startup, runtime room checks, joint multi-state feasibility, and PD transfer headroom |
+//! | [`capacity`] | [`CapacityPlanner`](capacity::CapacityPlanner) and [`Room`](capacity::Room): device quota division at rank startup and runtime room checks |
 //! | [`graph_pool`] | [`GraphPool`](graph_pool::GraphPool): the runners' regions and the resident pool of one device, mapped at fixed addresses and reserved in the GPU's quota |
 //! | [`weights`] | [`WeightStore`](weights::WeightStore): the retained weights of one device, which `weights::WeightLoader` publishes to and maps from |
 //! | [`manifest`] | The weights manifest a rank retains beside its weights: each weight's bytes stated as the copy manifest's fields of logical tensors |
