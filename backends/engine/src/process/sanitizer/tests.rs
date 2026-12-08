@@ -28,9 +28,10 @@ use super::poison::{
 use super::progress::Progress;
 use super::published::Identity;
 use super::replay::{
-    CalibratedPlan, FOLLOWUP_DECODE_STEPS, ReplayBatch, ReplayFilter, ReplayKind, ReplayPlan,
-    ReplayRing, ReplayRow, ReplayShape, ReplaySource, StepOutputs, batch_digest, candidate_buckets,
-    select_fitting_batch, shrink_prefix_caps, shrink_row_counts, trim_row_to_cap,
+    BatchLimits, CalibratedPlan, FOLLOWUP_DECODE_STEPS, ReplayBatch, ReplayFilter, ReplayKind,
+    ReplayPlan, ReplayRing, ReplayRow, ReplayShape, ReplaySource, StepOutputs, batch_digest,
+    candidate_buckets, is_verbatim_row_prefix, select_fitting_batch, shrink_prefix_caps,
+    shrink_row_counts, trim_row_to_cap,
 };
 use super::worker::{
     ReplaySide, merge_calibration_baselines, resolve_publish_calibration,
@@ -764,9 +765,12 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
         std::slice::from_ref(&batch),
         &layout,
         &shape,
-        8192,
-        None,
-        budget_for_two,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: budget_for_two,
+            prefer_verbatim: false,
+        },
         |_, _| 0,
     )
     .expect("2-row shrunk prefix must fit");
@@ -778,9 +782,12 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
         std::slice::from_ref(&batch),
         &layout,
         &shape,
-        8192,
-        Some(7),
-        u64::MAX,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: Some(7),
+            avail_bytes: u64::MAX,
+            prefer_verbatim: false,
+        },
         |_, _| 0,
     )
     .expect("capped prefix must fit");
@@ -794,9 +801,12 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
         std::slice::from_ref(&batch),
         &layout,
         &shape,
-        8192,
-        None,
-        budget_for_one + 100_000,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: budget_for_one + 100_000,
+            prefer_verbatim: false,
+        },
         |slots, buckets| {
             assert!(!buckets.is_empty());
             if slots > 2 { 10_000_000_000 } else { 100_000 }
@@ -806,7 +816,21 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
     assert_eq!(narrowed.rows.len(), 1);
 
     // Budget smaller than even 1 row returns `None` (never exceeds `memory_limit`).
-    assert!(select_fitting_batch(&[batch], &layout, &shape, 8192, None, 1024, |_, _| 0).is_none());
+    assert!(
+        select_fitting_batch(
+            &[batch],
+            &layout,
+            &shape,
+            BatchLimits {
+                max_replay_tokens: 8192,
+                max_rows_cap: None,
+                avail_bytes: 1024,
+                prefer_verbatim: false,
+            },
+            |_, _| 0,
+        )
+        .is_none()
+    );
 
     // Descending power-of-two shrink schedule preserves `upper` and every power of two below it,
     // ensuring narrowing from 5..=7 rows hits 4 (`2 + 2`) rather than dropping straight to 2.
@@ -826,9 +850,12 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
         &[two_row, five_row],
         &layout,
         &shape,
-        8192,
-        Some(4),
-        u64::MAX,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: Some(4),
+            avail_bytes: u64::MAX,
+            prefer_verbatim: false,
+        },
         |_, _| 0,
     )
     .expect("4-row prefix of 5-row batch must be selected");
@@ -851,9 +878,12 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
         &[long_four, short_four],
         &layout,
         &shape,
-        8192,
-        None,
-        u64::MAX,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: u64::MAX,
+            prefer_verbatim: false,
+        },
         |_, _| 0,
     )
     .expect("compact 4-row batch must win tie against larger 4-row batch");
@@ -1683,24 +1713,30 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         std::slice::from_ref(&long_batch),
         &layout,
         &shape,
-        8192,
-        None,
-        bytes_4x507,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: bytes_4x507,
+            prefer_verbatim: false,
+        },
         |_, _| 0,
     )
     .expect("verbatim 4x507 must fit");
     assert_eq!(batch_digest(&verbatim), batch_digest(&long_batch));
 
-    // 2. Under tighter budget (`bytes_4x256 < bytes_4x507`), `select_fitting_batch` preserves all
-    //    4 rows (`B = 4 -> B/2 = 2`) by trimming contiguous position-0 real tokens instead of
-    //    degrading `B` to 2.
+    // 2. Under tighter budget (`bytes_4x256 < bytes_4x507`), `select_fitting_batch` with
+    //    `prefer_verbatim = false` preserves all 4 rows (`B = 4 -> B/2 = 2`) by trimming
+    //    contiguous position-0 real tokens instead of degrading `B` to 2.
     let preserved_b4 = select_fitting_batch(
         std::slice::from_ref(&long_batch),
         &layout,
         &shape,
-        8192,
-        None,
-        bytes_4x256,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: bytes_4x256,
+            prefer_verbatim: false,
+        },
         |_, _| 0,
     )
     .expect("prefix-trimmed 4-row batch must fit");
@@ -1728,6 +1764,29 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         assert_eq!(trimmed_stream.as_slice(), &orig_stream[tail_start..]);
     }
 
+    // 2b. Under the exact same tight budget with `prefer_verbatim = true` (cross-epoch succession
+    //     comparing against a predecessor's published `GoldenRef`), narrowing to 2 verbatim rows
+    //     strictly beats trimming 4 rows so `is_verbatim_row_prefix` stays true and `NumericGate`
+    //     comparison is preserved instead of forcing `Uncompared("rebuilding GoldenRef")`.
+    let succession_verbatim = select_fitting_batch(
+        std::slice::from_ref(&long_batch),
+        &layout,
+        &shape,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: bytes_4x256,
+            prefer_verbatim: true,
+        },
+        |_, _| 0,
+    )
+    .expect("verbatim 2-row prefix must fit under succession budget");
+    assert_eq!(succession_verbatim.rows.len(), 2);
+    assert!(
+        is_verbatim_row_prefix(&succession_verbatim, &long_batch),
+        "succession selection must preserve verbatim row prefix over token trimming"
+    );
+
     // Every bucket required by the trimmed 4-row plan must be covered by `candidate_buckets`.
     let (profiled, max_slots) =
         candidate_buckets(std::slice::from_ref(&long_batch), &shape, 64).unwrap();
@@ -1745,9 +1804,12 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         std::slice::from_ref(&long_batch),
         &layout,
         &shape,
-        8192,
-        None,
-        bytes_4x507,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: bytes_4x507,
+            prefer_verbatim: false,
+        },
         |slots, _| if slots > 3 { bytes_4x507 + 1 } else { 0 },
     )
     .expect("must fall back to 2 rows when 5 slots exceed fixed budget");
@@ -1762,9 +1824,12 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         &[long_batch, short_verbatim.clone()],
         &layout,
         &shape,
-        8192,
-        None,
-        bytes_4x256,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: bytes_4x256,
+            prefer_verbatim: false,
+        },
         |_, _| 0,
     )
     .expect("verbatim 4-row batch must fit");
@@ -1967,9 +2032,12 @@ fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
         std::slice::from_ref(&batch),
         &layout,
         &shape,
-        8192,
-        None,
-        tight_avail,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: tight_avail,
+            prefer_verbatim: false,
+        },
         |_, _| fixed_plus_region + diag_bytes,
     )
     .expect("16-row batch must fit with compact PoisonPool guards plus diagnostic scratch");
