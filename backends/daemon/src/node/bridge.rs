@@ -454,17 +454,6 @@ impl Bridge {
         let mut models = vec![self.leader.served_model_name().to_string()];
         models.extend(self.leader.adapter_names());
 
-        // An engine of an interface before `proto::METRICS` reads the exported series of a
-        // `/metrics` request with the request.
-        let stats_json = match target.interface() {
-            Some(version)
-                if version < proto::METRICS && request_path_prefix(&input) == Some("/metrics") =>
-            {
-                self.recorder.store().prometheus_snapshot_json()
-            }
-            _ => Vec::new(),
-        };
-
         let slots = self.leader.routing_slots();
         let coordinates = slots
             .iter()
@@ -475,7 +464,7 @@ impl Bridge {
             input,
             models,
             capabilities: self.leader.capabilities(),
-            stats_json,
+            stats_json: Vec::new(),
             slots,
             is_admin: call.admin,
             api_key: call.api_key.clone(),

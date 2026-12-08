@@ -683,11 +683,9 @@ impl Joins {
                         _ => Ok(version),
                     }
                 });
-            // A member that speaks leases runs its processes under one from its join on.
-            let lease = agreed
-                .as_ref()
-                .is_ok_and(|version| *version >= proto::LEASES)
-                .then_some(self.lease);
+            // Every admitted member speaks `ENGINE_INTERFACE` (>= `LEADER_EXEC`) and runs under a
+            // lease from its join on.
+            let lease = agreed.is_ok().then_some(self.lease);
             let welcome = Welcome {
                 build: proto::BUILD.to_owned(),
                 refusal: agreed.err(),
