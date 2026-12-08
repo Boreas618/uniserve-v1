@@ -44,8 +44,8 @@ use crate::package::PackageModel;
 use crate::parallel::Rendezvous;
 use crate::process::topology::binding::Target;
 use crate::process::topology::ranks::{
-    Backing, Keys, Loaded, LoadedRank, Meeting, ModelRunner, load_model_weights, load_ranks,
-    open_sanitizer_ranks, sanitizer_diagnostic_bytes, sanitizer_fixed_bytes,
+    Backing, FIRST_GENERATION, Keys, Loaded, LoadedRank, Meeting, ModelRunner, load_model_weights,
+    load_ranks, open_sanitizer_ranks, sanitizer_diagnostic_bytes, sanitizer_fixed_bytes,
     sanitizer_region_bytes,
 };
 use crate::process::updates::generation::same_modules;
@@ -165,6 +165,349 @@ pub(crate) fn reserve_outside(
     Ok(())
 }
 
+/// Process-local staggered module-load gate for the independent sanitizer child process.
+///
+/// Serializes per-module GPU loads (`cuModuleLoadData` / native library binds) across all local
+/// sanitizer ranks and enforces a closed-loop cooldown outside all locks (`(dt * factor)` clamped
+/// to `[min_yield, max_yield]`) so loading 70–140 modules across 4 GPUs never saturates the
+/// NVIDIA RM driver lock beside the live serving engine.
+struct StaggeredModulePacer {
+    gate: Mutex<()>,
+    next_allowed: Mutex<Option<Instant>>,
+    factor: u32,
+    min_yield: Duration,
+    max_yield: Duration,
+}
+
+impl StaggeredModulePacer {
+    const fn new(factor: u32, min_yield: Duration, max_yield: Duration) -> Self {
+        Self {
+            gate: Mutex::new(()),
+            next_allowed: Mutex::new(None),
+            factor,
+            min_yield,
+            max_yield,
+        }
+    }
+
+    fn cooldown_for(&self, elapsed: Duration) -> Duration {
+        elapsed
+            .saturating_mul(self.factor)
+            .clamp(self.min_yield, self.max_yield)
+    }
+
+    fn run<T>(&self, op: impl FnOnce() -> T) -> T {
+        loop {
+            let wait = service::lock(&self.next_allowed)
+                .and_then(|deadline| deadline.checked_duration_since(Instant::now()));
+            if let Some(remaining) = wait {
+                std::thread::sleep(remaining);
+                continue;
+            }
+            let gate = service::lock(&self.gate);
+            let wait = service::lock(&self.next_allowed)
+                .and_then(|deadline| deadline.checked_duration_since(Instant::now()));
+            if let Some(remaining) = wait {
+                drop(gate);
+                std::thread::sleep(remaining);
+                continue;
+            }
+            let began = Instant::now();
+            let result = op();
+            let cooldown = self.cooldown_for(began.elapsed());
+            if !cooldown.is_zero() {
+                *service::lock(&self.next_allowed) = Some(Instant::now() + cooldown);
+            }
+            drop(gate);
+            return result;
+        }
+    }
+}
+
+fn sanitizer_module_pacer() -> &'static StaggeredModulePacer {
+    static PACER: OnceLock<StaggeredModulePacer> = OnceLock::new();
+    PACER.get_or_init(|| {
+        StaggeredModulePacer::new(4, Duration::from_millis(2), Duration::from_millis(40))
+    })
+}
+
+/// Runs a per-device initialization closure one device at a time with closed-loop pacing between
+/// consecutive devices so multi-GPU sanitizer cold startup does not hammer driver locks in
+/// parallel across all colocated devices.
+fn staggered_device_init<T, E>(
+    devices: &[DeviceId],
+    pace: IntraStepPace,
+    mut init: impl FnMut(DeviceId) -> std::result::Result<T, E>,
+) -> Vec<(DeviceId, std::result::Result<T, E>)> {
+    let mut results = Vec::with_capacity(devices.len());
+    for (idx, &device) in devices.iter().enumerate() {
+        let began = Instant::now();
+        let outcome = init(device);
+        results.push((device, outcome));
+        if idx + 1 < devices.len() {
+            let delay = pace.yield_for(began.elapsed());
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+        }
+    }
+    results
+}
+
+/// Builds a deterministic round-robin `(rank_index, key)` schedule from per-rank module key sets.
+///
+/// Iterating key-major, rank-minor interleaves consecutive GPU loads across distinct devices so
+/// each individual GPU gets `N×` cooldown between `cuModuleLoadData` calls when `N` local ranks
+/// share keys, while still handling asymmetric per-rank key sets (e.g. pipeline or block splits).
+fn staggered_load_schedule<K: Ord + Clone>(per_rank_keys: &[BTreeSet<K>]) -> Vec<(usize, K)> {
+    let mut union = BTreeSet::new();
+    for keys in per_rank_keys {
+        union.extend(keys.iter().cloned());
+    }
+    let total: usize = per_rank_keys.iter().map(BTreeSet::len).sum();
+    let mut schedule = Vec::with_capacity(total);
+    for key in union {
+        for (rank_idx, keys) in per_rank_keys.iter().enumerate() {
+            if keys.contains(&key) {
+                schedule.push((rank_idx, key.clone()));
+            }
+        }
+    }
+    schedule
+}
+
+/// Probes on pure CPU (`MetaWeights`) whether opening any local rank's weights launches GPU
+/// kernels (`open_keys`).
+///
+/// Deduplicates runners with identical placed block sets so symmetric TP ranks probe only once.
+/// Returns `Some(empty)` when `load_model_weights` launches no kernels (the universal fast path
+/// for safetensors models, allowing `load_ranks` to run with `compiler: None` and defer 100% of
+/// exact `rank.keys` module loading to [`load_golden_modules_staggered`]).
+fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeSet<builder::Key>> {
+    let mut seen_blocks: HashSet<Vec<String>> = HashSet::new();
+    let mut open_keys = Keys::default();
+    for runner in model_runners {
+        let blocks: Vec<String> = runner.placed_blocks().keys().cloned().collect();
+        if !seen_blocks.insert(blocks) {
+            continue;
+        }
+        let opening = ops::Context::meta(None);
+        opening.set_kernels(Arc::new(crate::modules::kernels::generation(
+            FIRST_GENERATION,
+        )));
+        opening.record_launches();
+        let meta = {
+            let _guard = opening.enter();
+            runner.load_text(&weights::MetaWeights::new(), &runner.experts())
+        }
+        .ok()?;
+        open_keys.extend(meta.open_keys().iter().cloned());
+        open_keys.extend(
+            opening
+                .take_launches()
+                .into_iter()
+                .map(|(operator, key, ..)| (operator, key)),
+        );
+    }
+    crate::modules::kernels::module_keys(&open_keys).ok()
+}
+
+/// Loads every golden module recorded in `loaded`'s exact `rank.keys` (discovered by
+/// `load_ranks(..., Backing::Sanitizer { compiler: None })` over the real NCCL/symmetric
+/// communicators) one `(module, device)` pair at a time under [`sanitizer_module_pacer`].
+///
+/// Host-stages all missing cubins/native libraries once before entering GPU loading, interleaves
+/// consecutive loads round-robin across devices via [`staggered_load_schedule`], settles each
+/// module's measured bytes under `StorageTag::Sanitizer`, and binds each rank's `rank.kernels`.
+fn load_golden_modules_staggered(
+    compiler: &crate::modules::kernels::Compiler,
+    loaded: &mut [LoadedRank],
+) -> Result<()> {
+    if loaded.is_empty() {
+        return Ok(());
+    }
+    let began = Instant::now();
+    let mut devices = Vec::with_capacity(loaded.len());
+    let mut per_rank_keys = Vec::with_capacity(loaded.len());
+    let mut all_keys = BTreeSet::new();
+    for rank in loaded.iter() {
+        let device = rank
+            .model_runner
+            .device()
+            .context("a sanitizer rank serves no device")?;
+        let keys = crate::modules::kernels::module_keys(&rank.keys)
+            .context("reading the sanitizer rank's profiled module keys")?;
+        all_keys.extend(keys.iter().cloned());
+        devices.push(device);
+        per_rank_keys.push(keys);
+    }
+    if all_keys.is_empty() {
+        return Ok(());
+    }
+
+    // Compile and host-stage all missing cubins/native libraries once on CPU (coalesced across
+    // ranks by `StageCache`) before touching any CUDA driver lock.
+    compiler
+        .prepare_load(devices[0], &all_keys)
+        .context("staging the sanitizer ranks' golden kernels on host")?;
+
+    let schedule = staggered_load_schedule(&per_rank_keys);
+    let mut per_rank_modules: Vec<Vec<_>> = per_rank_keys
+        .iter()
+        .map(|keys| Vec::with_capacity(keys.len()))
+        .collect();
+    let mut gpu_loads = 0_usize;
+
+    for (rank_idx, key) in schedule {
+        let device = devices[rank_idx];
+        let single = BTreeSet::from([key.clone()]);
+        let prepared = compiler
+            .prepare_load(device, &single)
+            .with_context(|| format!("preparing sanitizer golden module {key}"))?;
+        let modules = if prepared.needs_load() {
+            gpu_loads += 1;
+            sanitizer_module_pacer().run(|| -> Result<_> {
+                let window = platform::private::MeasuredWindow::enter(
+                    device,
+                    platform::private::StorageTag::Sanitizer,
+                    0,
+                )
+                .context("entering measurement window for staggered sanitizer module load")?;
+                let modules = compiler
+                    .finish_load(prepared)
+                    .with_context(|| format!("staggered loading sanitizer golden module {key}"))?;
+                let _ = window
+                    .settle_current()
+                    .context("settling staggered sanitizer module bytes")?;
+                Ok(modules)
+            })?
+        } else {
+            compiler
+                .finish_load(prepared)
+                .with_context(|| format!("reusing cached sanitizer golden module {key}"))?
+        };
+        per_rank_modules[rank_idx].extend(modules);
+    }
+
+    for (rank, modules) in loaded.iter_mut().zip(per_rank_modules) {
+        rank.kernels =
+            Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
+    }
+
+    tracing::info!(
+        ranks = loaded.len(),
+        unique_keys = all_keys.len(),
+        gpu_loads,
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "sanitizer loaded golden modules with single-module staggered pacing"
+    );
+    Ok(())
+}
+
+/// Fallback pre-loader for models whose weight opening (`load_text`) launches GPU kernels
+/// (`!open_keys.is_empty()`), so `load_ranks` must run with `compiler: Some(&compiler)`.
+///
+/// Stages and pre-loads `open_keys` (plus single-host `Backing::Meta` keys when all deployment
+/// ranks live on this host) into `compiler`'s image cache one `(module, device)` pair at a time
+/// under [`sanitizer_module_pacer`] so `load_ranks` hits cached images instead of firing parallel
+/// bulk `cuModuleLoadData` calls across all GPUs.
+fn preload_open_key_modules_staggered(
+    compiler: &crate::modules::kernels::Compiler,
+    model_runners: &[ModelRunner],
+    launch: &proto::config::EngineArgs,
+    devices: &[DeviceId],
+    open_keys: Option<BTreeSet<builder::Key>>,
+) {
+    if devices.is_empty() {
+        return;
+    }
+    let began = Instant::now();
+    let mut module_keys = open_keys.unwrap_or_default();
+    if model_runners.len() == launch.world_size as usize
+        && let Ok(meta_ranks) = load_ranks(
+            model_runners.to_vec(),
+            Backing::Meta {
+                multiprocessors: platform::DeviceId::multiprocessors,
+            },
+            launch,
+            Meeting::Local,
+        )
+    {
+        for rank in &meta_ranks {
+            if let Ok(keys) = crate::modules::kernels::module_keys(&rank.keys) {
+                module_keys.extend(keys);
+            }
+        }
+    }
+    if module_keys.is_empty() {
+        return;
+    }
+    if let Err(error) = compiler.prepare_load(devices[0], &module_keys) {
+        tracing::info!(
+            %error,
+            "sanitizer staggered open-key host staging fell back to rank-local loading"
+        );
+        return;
+    }
+
+    let mut loaded_count = 0_usize;
+    let mut hit_oom = false;
+    'outer: for key in &module_keys {
+        let single = BTreeSet::from([key.clone()]);
+        for &device in devices {
+            let Ok(prepared) = compiler.prepare_load(device, &single) else {
+                break 'outer;
+            };
+            if !prepared.needs_load() {
+                continue;
+            }
+            let load_result = sanitizer_module_pacer().run(|| -> Result<()> {
+                let window = platform::private::MeasuredWindow::enter(
+                    device,
+                    platform::private::StorageTag::Sanitizer,
+                    0,
+                )
+                .context("entering measurement window for staggered sanitizer pre-load")?;
+                let _ = compiler
+                    .finish_load(prepared)
+                    .with_context(|| format!("staggered pre-loading sanitizer module {key}"))?;
+                let _ = window
+                    .settle_current()
+                    .context("settling staggered sanitizer pre-load bytes")?;
+                Ok(())
+            });
+            match load_result {
+                Ok(()) => loaded_count += 1,
+                Err(error) => {
+                    if error
+                        .downcast_ref::<platform::Error>()
+                        .is_some_and(platform::Error::is_out_of_memory)
+                    {
+                        hit_oom = true;
+                    }
+                    tracing::info!(
+                        device = device.0,
+                        %key,
+                        hit_oom,
+                        %error,
+                        "sanitizer staggered pre-load stopped; deferring remainder to load_ranks"
+                    );
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    tracing::info!(
+        devices = devices.len(),
+        module_keys = module_keys.len(),
+        loaded = loaded_count,
+        hit_oom,
+        elapsed_ms = began.elapsed().as_millis() as u64,
+        "sanitizer pre-loaded open-key golden modules with single-module staggered pacing"
+    );
+}
+
 /// Measures exact NVML process storage on `device` (if NVML reports this process) and settles it
 /// into Storage Server's `DeviceStorage` (`Item::Sanitizer`).
 pub(crate) fn settle_nvml_outside(
@@ -191,10 +534,10 @@ struct CublasLtWarmup {
 }
 
 impl CublasLtWarmup {
-    /// Dynamically opens `libcublasLt` and creates one handle per `device` in parallel across
-    /// threads (overlapping with `load_ranks`). Non-fatal if `libcublasLt` is absent (CPU-only
-    /// tests) or if a device fails to initialize (the hard-limit reclaim-and-retry loop remains
-    /// active as safety net).
+    /// Dynamically opens `libcublasLt` and initializes one handle per `device` sequentially with
+    /// closed-loop pacing (overlapped with `load_ranks` on a background thread). Non-fatal if
+    /// `libcublasLt` is absent (CPU-only tests) or if a device fails to initialize (the hard-limit
+    /// reclaim-and-retry loop remains active as safety net).
     fn spawn(devices: Vec<DeviceId>) -> Option<std::thread::JoinHandle<Option<Self>>> {
         if devices.is_empty() {
             return None;
@@ -240,14 +583,14 @@ impl CublasLtWarmup {
             unsafe { std::mem::transmute::<*mut std::ffi::c_void, CublasLtDestroyFn>(destroy_ptr) }
         });
 
-        // Initialize cuBLASLt handles one device at a time with closed-loop duty-cycle yielding
-        // (`(4 * dt).clamp(4ms, 120ms)`) so background warmup overlaps with `load_ranks` without
-        // slamming CUDA driver locks across all colocated devices simultaneously.
+        // Initialize cuBLASLt handles one device at a time through `sanitizer_module_pacer` with
+        // closed-loop duty-cycle yielding so background warmup overlaps with host profiling without
+        // colliding on the CUDA RM lock with staggered module loads or other colocated devices.
         let pace = effective_intra_step_pace(Duration::ZERO);
         let mut handles = Vec::with_capacity(devices.len());
         for (idx, &device) in devices.iter().enumerate() {
             let dev_began = Instant::now();
-            let created = (|| -> Option<(DeviceId, usize)> {
+            let created = sanitizer_module_pacer().run(|| -> Option<(DeviceId, usize)> {
                 let _guard = platform::DeviceGuard::new(device).ok()?;
                 let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
                 // SAFETY: `_guard` binds `device`'s primary CUDA context on this thread;
@@ -264,7 +607,7 @@ impl CublasLtWarmup {
                     );
                     None
                 }
-            })();
+            });
             if let Some(pair) = created {
                 handles.push(pair);
             }
@@ -285,14 +628,21 @@ impl CublasLtWarmup {
         })
     }
 
-    /// Destroys all pre-initialized cuBLASLt handles in userspace before `PrimaryContext::reset_all`.
+    /// Destroys all pre-initialized cuBLASLt handles in userspace before `PrimaryContext::reset_all`,
+    /// pacing consecutive devices so orderly teardown does not stack driver locks across GPUs.
     fn shutdown(mut self, poisoned: bool) {
         if !poisoned && let Some(destroy) = self.destroy {
-            for (device, raw) in self.handles.drain(..) {
+            let pace = effective_intra_step_pace(Duration::ZERO);
+            let total = self.handles.len();
+            for (idx, (device, raw)) in self.handles.drain(..).enumerate() {
+                let began = Instant::now();
                 if let Ok(_guard) = platform::DeviceGuard::new(device) {
                     // SAFETY: `raw` is a live `cublasLtHandle_t` created on `device` while its
                     // primary context is still active.
                     let _ = unsafe { destroy(raw as *mut std::ffi::c_void) };
+                }
+                if idx + 1 < total {
+                    std::thread::sleep(pace.yield_for(began.elapsed()));
                 }
             }
         } else {
@@ -1125,21 +1475,29 @@ impl Session {
 
         crate::modules::kernels::serve(launch)?;
 
-        // Overlap CUDA primary context retention, builder environment/toolchain resolution (skipped
-        // when the parent engine handed down its pre-resolved `(Environment, Toolchain)`), and Wasm
-        // runner module loading across host threads.
-        let ctx_preload: Vec<_> = launch
+        // Overlap staggered CUDA primary context retention (one GPU at a time with closed-loop
+        // pacing so all colocated GPUs never lock the NVIDIA RM driver simultaneously), builder
+        // environment/toolchain resolution, and Wasm runner module loading across host threads.
+        let preload_ordinals: Vec<DeviceId> = launch
             .devices
             .iter()
-            .filter_map(|&ordinal| i32::try_from(ordinal).ok())
-            .map(|ordinal| {
-                let device = DeviceId(ordinal);
+            .filter_map(|&ordinal| i32::try_from(ordinal).ok().map(DeviceId))
+            .collect();
+        let ctx_preload = if preload_ordinals.is_empty() {
+            None
+        } else {
+            let pace = effective_intra_step_pace(Duration::ZERO);
+            Some(
                 std::thread::Builder::new()
-                    .name(format!("sanitizer-ctx-preload-{ordinal}"))
-                    .spawn(move || (device, platform::PrimaryContext::retain(device)))
-            })
-            .collect::<std::io::Result<Vec<_>>>()
-            .context("spawning sanitizer CUDA primary context preload threads")?;
+                    .name("sanitizer-ctx-preload".to_owned())
+                    .spawn(move || {
+                        staggered_device_init(&preload_ordinals, pace, |device| {
+                            platform::PrimaryContext::retain(device)
+                        })
+                    })
+                    .context("spawning sanitizer CUDA primary context preload thread")?,
+            )
+        };
         let pre_resolved_env = spec.pre_resolved_env.clone();
         let environment = if pre_resolved_env.is_some() {
             None
@@ -1152,34 +1510,36 @@ impl Session {
 
         let model_runner = ModelRunner::of(launch, None)?;
 
-        let mut _preloaded_contexts = Vec::with_capacity(ctx_preload.len());
-        let mut preloaded_devices = Vec::with_capacity(ctx_preload.len());
-        for handle in ctx_preload {
-            match handle
+        let preloaded_results = match ctx_preload {
+            Some(handle) => handle
                 .join()
-                .map_err(|_| anyhow!("sanitizer CUDA primary context preload panicked"))?
-            {
-                (device, Ok(ctx)) => {
+                .map_err(|_| anyhow!("sanitizer CUDA primary context preload panicked"))?,
+            None => Vec::new(),
+        };
+        let mut _preloaded_contexts = Vec::with_capacity(preloaded_results.len());
+        let mut preloaded_devices = Vec::with_capacity(preloaded_results.len());
+        for (device, outcome) in preloaded_results {
+            match outcome {
+                Ok(ctx) => {
                     _preloaded_contexts.push(ctx);
                     preloaded_devices.push(device);
                 }
-                (_, Err(err)) if err.is_out_of_memory() => {
+                Err(err) if err.is_out_of_memory() => {
                     tracing::info!(
                         %err,
                         "sanitizer CUDA primary context preload hit OOM before registration; \
                          deferring to rank load"
                     );
                 }
-                (_, Err(err)) => {
+                Err(err) => {
                     return Err(err).context("preloading sanitizer CUDA primary context");
                 }
             }
         }
-        // Pre-initialize cuBLASLt in parallel across all preloaded GPUs overlapped with
-        // `load_ranks` so driver/cuBLASLt memory is already resident and measured accurately
-        // before `PoisonPool` sizing (eliminating first-run overshoot + reclaim-and-retry) and
-        // `golden_full` step 1 hits an already-warm cuBLASLt context.
-        let cublaslt_warmup = CublasLtWarmup::spawn(preloaded_devices);
+        // Pre-initialize cuBLASLt sequentially with closed-loop pacing across preloaded GPUs
+        // overlapped with module pre-load and `load_ranks` so driver/cuBLASLt memory is resident
+        // and measured accurately before `PoisonPool` sizing.
+        let cublaslt_warmup = CublasLtWarmup::spawn(preloaded_devices.clone());
         let compiler = crate::modules::kernels::start(launch, false, || match pre_resolved_env {
             Some((env, mut toolchain)) => {
                 toolchain.rebuild_identities();
@@ -1244,15 +1604,45 @@ impl Session {
             bail!("the sanitizer's launch places no rank on this host");
         }
 
-        let mut loaded = load_ranks(
-            model_runners,
-            Backing::Sanitizer {
-                storage: &spec.storage,
-                compiler: Some(&compiler),
-            },
-            launch,
-            meeting(spec)?,
-        )?;
+        let open_keys = discover_open_keys(&model_runners);
+        let mut loaded = if open_keys.as_ref().is_some_and(BTreeSet::is_empty) {
+            // Universal fast path: `load_model_weights` launches no kernels, so let `load_ranks`
+            // form the real NCCL/symmetric communicators and profile the exact sanitizer keys
+            // without loading any CUDA module, then stagger-load 100% of those exact keys one
+            // `(module, device)` pair at a time under `sanitizer_module_pacer`.
+            let mut loaded = load_ranks(
+                model_runners,
+                Backing::Sanitizer {
+                    storage: &spec.storage,
+                    compiler: None,
+                },
+                launch,
+                meeting(spec)?,
+            )?;
+            load_golden_modules_staggered(&compiler, &mut loaded)?;
+            loaded
+        } else {
+            preload_open_key_modules_staggered(
+                &compiler,
+                &model_runners,
+                launch,
+                &preloaded_devices,
+                open_keys,
+            );
+            let loaded = load_ranks(
+                model_runners,
+                Backing::Sanitizer {
+                    storage: &spec.storage,
+                    compiler: Some(&compiler),
+                },
+                launch,
+                meeting(spec)?,
+            )?;
+            // Drop any pre-loaded image not retained by `Backing::Sanitizer`'s `rank.kernels`
+            // before measuring exact post-warmup NVML baseline and sizing `PoisonPool`.
+            let _ = compiler.release_unused_images();
+            loaded
+        };
 
         let cublaslt = match cublaslt_warmup {
             Some(handle) => handle.join().unwrap_or_else(|_| {
@@ -2540,10 +2930,10 @@ impl Session {
 
     /// Commits a verified generation while keeping Gen 0 `GoldenRef` permanently pinned.
     ///
-    /// Unlike the legacy shadow sandbox, committing generation `k` NEVER overwrites `GoldenRef`:
-    /// intermediate generation `k`'s staged candidate modules/runner are dropped and reclaimed via
-    /// [`Self::release_unused`], so generation `k + 1` is still judged against Gen 0 `GoldenRef`
-    /// (eliminating multi-generation cumulative drift).
+    /// Committing generation `k` never overwrites `GoldenRef`: intermediate generation `k`'s
+    /// staged candidate modules/runner are dropped and reclaimed via [`Self::release_unused`], so
+    /// generation `k + 1` is still judged against Gen 0 `GoldenRef` (eliminating multi-generation
+    /// cumulative drift).
     fn commit(&mut self, generation: u64, peers: &Peers) -> std::result::Result<(), Failure> {
         if self
             .staged
@@ -3046,12 +3436,28 @@ fn compile_and_load(
     if missing.is_empty() {
         return Ok(Vec::new());
     }
-    let prepared = compiler
+    // Compile and host-stage all missing modules first (pure CPU, coalesced across ranks by
+    // `StageCache`), then load onto `device` one module at a time through `sanitizer_module_pacer`
+    // so concurrent ranks never saturate the CUDA driver lock with bulk `cuModuleLoadData`.
+    let _staged = compiler
         .prepare_load(device, missing)
         .map_err(|error| Failure::clean(format!("compiling candidate kernels: {error:#}")))?;
-    compiler
-        .finish_load(prepared)
-        .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")))
+
+    let mut loaded = Vec::with_capacity(missing.len());
+    for key in missing {
+        let single = BTreeSet::from([key.clone()]);
+        let prepared = compiler.prepare_load(device, &single).map_err(|error| {
+            Failure::clean(format!("staging candidate kernel {key}: {error:#}"))
+        })?;
+        let images = if prepared.needs_load() {
+            sanitizer_module_pacer().run(|| compiler.finish_load(prepared))
+        } else {
+            compiler.finish_load(prepared)
+        }
+        .map_err(|error| Failure::poisoned(format!("loading candidate kernel {key}: {error:#}")))?;
+        loaded.extend(images);
+    }
+    Ok(loaded)
 }
 
 /// Exact non-arena device bytes required by `loaded` for `selected_slots` and `selected_buckets`:
@@ -4409,4 +4815,113 @@ fn target(model_runner: &ModelRunner, options: &GraphOptions) -> Target {
     target.package.clone_from(&options.package);
     target.builtins.clone_from(&options.builtins);
     target
+}
+
+#[cfg(test)]
+mod staggered_load_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn staggered_device_init_serializes_devices_in_order_with_pacing() {
+        let devices = [DeviceId(0), DeviceId(1), DeviceId(2), DeviceId(3)];
+        let pace = IntraStepPace {
+            collective_min_launches: 1,
+            launch_stride: 1,
+            duty_multiplier: 4,
+            min_yield: Duration::from_millis(5),
+            max_yield: Duration::from_millis(20),
+        };
+        let mut order = Vec::new();
+        let began = Instant::now();
+        let results = staggered_device_init(&devices, pace, |device| -> Result<i32, ()> {
+            order.push(device.0);
+            Ok(device.0)
+        });
+        let elapsed = began.elapsed();
+
+        assert_eq!(order, vec![0, 1, 2, 3]);
+        assert_eq!(results.len(), 4);
+        assert!(
+            elapsed >= Duration::from_millis(12),
+            "expected >= 3 inter-device yields of >= 5ms, got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn staggered_module_pacer_serializes_concurrent_ranks_and_enforces_cooldown() {
+        let pacer = Arc::new(StaggeredModulePacer::new(
+            2,
+            Duration::from_millis(6),
+            Duration::from_millis(30),
+        ));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let began = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let pacer = Arc::clone(&pacer);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let completed = Arc::clone(&completed);
+                scope.spawn(move || {
+                    for _ in 0..2 {
+                        pacer.run(|| {
+                            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                            peak.fetch_max(now, Ordering::AcqRel);
+                            std::thread::sleep(Duration::from_millis(2));
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            completed.fetch_add(1, Ordering::AcqRel);
+                        });
+                    }
+                });
+            }
+        });
+        let elapsed = began.elapsed();
+
+        assert_eq!(completed.load(Ordering::Acquire), 8);
+        assert_eq!(
+            peak.load(Ordering::Acquire),
+            1,
+            "staggered module pacer must allow at most one concurrent GPU module load"
+        );
+        // 8 serialized loads (2 ms each) with 7 inter-load cooldowns (>= 6 ms each) >= 58 ms.
+        assert!(
+            elapsed >= Duration::from_millis(45),
+            "expected closed-loop cooldown across 8 staggered loads, got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn staggered_load_schedule_interleaves_ranks_round_robin_per_key() {
+        let per_rank = vec![
+            BTreeSet::from(["k0", "k1", "k_only_r0"]),
+            BTreeSet::from(["k0", "k1"]),
+            BTreeSet::from(["k0", "k1", "k_only_r2"]),
+            BTreeSet::from(["k0", "k1"]),
+        ];
+        let schedule = staggered_load_schedule(&per_rank);
+        assert_eq!(
+            schedule,
+            vec![
+                (0, "k0"),
+                (1, "k0"),
+                (2, "k0"),
+                (3, "k0"),
+                (0, "k1"),
+                (1, "k1"),
+                (2, "k1"),
+                (3, "k1"),
+                (0, "k_only_r0"),
+                (2, "k_only_r2"),
+            ]
+        );
+        // Consecutive loads never hammer the same rank back-to-back while multiple ranks share keys.
+        for pair in schedule.windows(2) {
+            assert_ne!(pair[0].0, pair[1].0);
+        }
+    }
 }
