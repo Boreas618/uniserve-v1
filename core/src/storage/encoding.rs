@@ -15,6 +15,27 @@ pub open spec fn spec_tier_byte(tier: Medium) -> u8 {
     }
 }
 
+/// Whether `group` lies in the valid wire range `0..GROUPS`.
+pub open spec fn spec_valid_group(group: GroupId) -> bool {
+    group.0 < GROUPS
+}
+
+/// Whether `stamps` fits in a `u32` length prefix and carries only valid group identifiers.
+pub open spec fn spec_valid_stamps(stamps: Seq<(GroupId, u64)>) -> bool {
+    &&& stamps.len() <= u32::MAX
+    &&& forall|i: int| 0 <= i < stamps.len() ==> spec_valid_group((#[trigger] stamps[i]).0)
+}
+
+/// Whether `tier` is a valid offload target for [`Request::Store`] (`Host` or `Remote`).
+pub open spec fn spec_valid_store_tier(tier: Medium) -> bool {
+    !matches!(tier, Medium::Device)
+}
+
+/// Whether `code` lies in the valid wire transport domain (`0..=MAX_TRANSPORT_CODE`).
+pub open spec fn spec_valid_transport(code: TransportCode) -> bool {
+    code.0 <= 1
+}
+
 /// Wire tag byte for [`Cause`].
 pub open spec fn spec_cause_byte(cause: Cause) -> u8 {
     match cause {
@@ -566,6 +587,113 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
     }
 }
 
+/// Wire domain validity for [`Request`]: every list/text length fits in `u32`, every [`GroupId`]
+/// is below [`GROUPS`], `Store::tier` is an offload tier (`Host` or `Remote`), and
+/// `Import::transport` lies in `0..=MAX_TRANSPORT_CODE`.
+pub open spec fn spec_request_wire_valid(req: Request) -> bool {
+    match req {
+        Request::Attach { group, .. } => spec_valid_group(group),
+        Request::Detach { after, .. } => spec_valid_stamps(after@),
+        Request::Pin { keys, .. } => keys@.len() <= u32::MAX,
+        Request::Release { after, .. } => spec_valid_stamps(after@),
+        Request::Commit { after, .. } => spec_valid_stamps(after@),
+        Request::Clone { .. } => true,
+        Request::Lend { after, .. } => spec_valid_stamps(after@),
+        Request::Evict { keys } => keys@.len() <= u32::MAX,
+        Request::Load { keys, .. } => keys@.len() <= u32::MAX,
+        Request::Store { group, keys, tier } => {
+            &&& spec_valid_group(group)
+            &&& keys@.len() <= u32::MAX
+            &&& spec_valid_store_tier(tier)
+        }
+        Request::Save { .. } | Request::Restore { .. } => true,
+        Request::Finish { after, .. } => spec_valid_stamps(after@),
+        Request::Prefetch { group, keys, .. } => {
+            &&& spec_valid_group(group)
+            &&& keys@.len() <= u32::MAX
+        }
+        Request::List | Request::Resize { .. } => true,
+        Request::Replicate { group, after, .. } => {
+            &&& spec_valid_group(group)
+            &&& spec_valid_stamps(after@)
+        }
+        Request::Import { tables, lender, transport, .. } => {
+            &&& tables@.len() <= u32::MAX
+            &&& match lender.endpoint {
+                Some(s) => encode_utf8(s@).len() <= u32::MAX,
+                None => true,
+            }
+            &&& spec_valid_transport(transport)
+        }
+        Request::Grow { group, items, .. } => {
+            &&& spec_valid_group(group)
+            &&& items@.len() <= u32::MAX
+            &&& forall|i: int| 0 <= i < items@.len() ==> (#[trigger] items@[i]).1@.len() <= u32::MAX
+        }
+        Request::Reply { offsets, moves, .. } => {
+            &&& offsets@.len() <= u32::MAX
+            &&& moves@.len() <= u32::MAX
+        }
+        Request::Moved { after, .. } => spec_valid_stamps(after@),
+        Request::Instance | Request::Lease { .. } | Request::Owners | Request::Take { .. } => true,
+    }
+}
+
+/// Wire domain validity for [`Completion`]: every list/nested list length fits in `u32` and every
+/// [`GroupId`] is below [`GROUPS`].
+pub open spec fn spec_completion_wire_valid(comp: Completion) -> bool {
+    match comp {
+        Completion::Done
+        | Completion::Refused { .. }
+        | Completion::Attached { .. }
+        | Completion::Committed
+        | Completion::Duplicate
+        | Completion::Cloned
+        | Completion::Loaded
+        | Completion::Saved
+        | Completion::Restored
+        | Completion::Failed
+        | Completion::Prefetched { .. }
+        | Completion::Resized { .. }
+        | Completion::Shortage { .. }
+        | Completion::Returned { .. } => true,
+        Completion::Pinned { blocks, .. } => {
+            &&& blocks@.len() <= u32::MAX
+            &&& forall|i: int| 0 <= i < blocks@.len() ==> (#[trigger] blocks@[i])@.len() <= u32::MAX
+        }
+        Completion::Taken { blocks } => {
+            &&& blocks@.len() <= u32::MAX
+            &&& forall|i: int| 0 <= i < blocks@.len() ==> (#[trigger] blocks@[i])@.len() <= u32::MAX
+        }
+        Completion::Copy { group, keys, from, to, parts, .. } => {
+            &&& spec_valid_group(group)
+            &&& keys@.len() <= u32::MAX
+            &&& from@.len() <= u32::MAX
+            &&& to@.len() <= u32::MAX
+            &&& parts@.len() <= u32::MAX
+        }
+        Completion::Stored { keys } | Completion::Evicted { keys } => keys@.len() <= u32::MAX,
+        Completion::Imported { pages }
+        | Completion::Replicated { pages }
+        | Completion::Freed { pages }
+        | Completion::Fixed { pages, .. } => pages@.len() <= u32::MAX,
+        Completion::Listing { keys } => keys@.len() <= u32::MAX,
+        Completion::Upcall { demands, held, .. } => {
+            &&& demands@.len() <= u32::MAX
+            &&& match held {
+                Some(pages) => pages@.len() <= u32::MAX,
+                None => true,
+            }
+        }
+        Completion::Place { blocks, .. } => {
+            &&& blocks@.len() <= u32::MAX
+            &&& forall|i: int| 0 <= i < blocks@.len() ==> (#[trigger] blocks@[i]).2@.len() <= u32::MAX
+        }
+        Completion::Move { after, .. } => spec_valid_stamps(after@),
+        Completion::Owners { runs } => runs@.len() <= u32::MAX,
+    }
+}
+
 pub(super) fn push_u8_decimal(out: &mut String, n: u8) {
     if n >= 100 {
         out.push((b'0' + (n / 100)) as char);
@@ -591,14 +719,39 @@ pub(super) fn wire_err_u8(prefix: &str, value: u8, suffix: &str) -> WireError {
 }
 
 pub(super) fn tier_byte(tier: Medium) -> (res: u8)
+    requires
+        spec_valid_store_tier(tier),
     ensures
         res == spec_tier_byte(tier),
 {
+    assert!(!matches!(tier, Medium::Device), "store tier must be Host or Remote");
     match tier {
         Medium::Device => 0,
         Medium::Host => 1,
         Medium::Remote => 2,
     }
+}
+
+/// Appends a wire group byte after checking `group.0 < GROUPS`.
+pub(super) fn push_group(out: &mut Vec<u8>, group: GroupId)
+    requires
+        spec_valid_group(group),
+    ensures
+        final(out)@ =~= old(out)@ + seq![group.0],
+{
+    assert!(group.0 < GROUPS, "group id exceeds GROUPS");
+    out.push(group.0);
+}
+
+/// Appends a `u32` list length prefix after checking `len <= u32::MAX`.
+pub(super) fn push_len_u32(out: &mut Vec<u8>, len: usize)
+    requires
+        len <= u32::MAX,
+    ensures
+        final(out)@ =~= old(out)@ + spec_u32_to_le_bytes(len as u32),
+{
+    assert!(len <= u32::MAX as usize, "wire list length exceeds u32::MAX");
+    push_u32_le(out, len as u32);
 }
 
 pub(super) fn cause_byte(cause: Cause) -> (res: u8)
@@ -682,11 +835,13 @@ pub(super) fn push_slice(out: &mut Vec<u8>, bytes: &[u8])
 }
 
 pub(super) fn push_keys(out: &mut Vec<u8>, keys: &[Key])
+    requires
+        keys@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_keys(keys@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(keys@.len() as u32);
-    push_u32_le(out, keys.len() as u32);
+    push_len_u32(out, keys.len());
     let mut i: usize = 0;
     while i < keys.len()
         invariant
@@ -720,11 +875,13 @@ pub(super) fn push_table(out: &mut Vec<u8>, table: &(u8, u32, u32))
 }
 
 pub(super) fn push_tables(out: &mut Vec<u8>, tables: &[(u8, u32, u32)])
+    requires
+        tables@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_tables(tables@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(tables@.len() as u32);
-    push_u32_le(out, tables.len() as u32);
+    push_len_u32(out, tables.len());
     let mut i: usize = 0;
     while i < tables.len()
         invariant
@@ -759,11 +916,13 @@ pub(super) fn push_page(out: &mut Vec<u8>, page: &Page)
 }
 
 pub(super) fn push_pages(out: &mut Vec<u8>, pages: &[Page])
+    requires
+        pages@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_pages(pages@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(pages@.len() as u32);
-    push_u32_le(out, pages.len() as u32);
+    push_len_u32(out, pages.len());
     let mut i: usize = 0;
     while i < pages.len()
         invariant
@@ -839,11 +998,13 @@ pub(super) fn push_demand(out: &mut Vec<u8>, demand: &Demand)
 }
 
 pub(super) fn push_demands(out: &mut Vec<u8>, demands: &[Demand])
+    requires
+        demands@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_demands(demands@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(demands@.len() as u32);
-    push_u32_le(out, demands.len() as u32);
+    push_len_u32(out, demands.len());
     let mut i: usize = 0;
     while i < demands.len()
         invariant
@@ -869,11 +1030,13 @@ pub(super) fn push_demands(out: &mut Vec<u8>, demands: &[Demand])
 }
 
 pub(super) fn push_offsets(out: &mut Vec<u8>, offsets: &[Option<u64>])
+    requires
+        offsets@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_offsets(offsets@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(offsets@.len() as u32);
-    push_u32_le(out, offsets.len() as u32);
+    push_len_u32(out, offsets.len());
     let mut i: usize = 0;
     while i < offsets.len()
         invariant
@@ -905,11 +1068,13 @@ pub(super) fn push_offsets(out: &mut Vec<u8>, offsets: &[Option<u64>])
 }
 
 pub(super) fn push_moves(out: &mut Vec<u8>, moves: &[(Page, Location)])
+    requires
+        moves@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_moves(moves@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(moves@.len() as u32);
-    push_u32_le(out, moves.len() as u32);
+    push_len_u32(out, moves.len());
     let mut i: usize = 0;
     while i < moves.len()
         invariant
@@ -936,11 +1101,13 @@ pub(super) fn push_moves(out: &mut Vec<u8>, moves: &[(Page, Location)])
 }
 
 pub(super) fn push_reaches(out: &mut Vec<u8>, reaches: &[(u8, u32)])
+    requires
+        reaches@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_reaches(reaches@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(reaches@.len() as u32);
-    push_u32_le(out, reaches.len() as u32);
+    push_len_u32(out, reaches.len());
     let mut i: usize = 0;
     while i < reaches.len()
         invariant
@@ -967,15 +1134,19 @@ pub(super) fn push_reaches(out: &mut Vec<u8>, reaches: &[(u8, u32)])
 }
 
 pub(super) fn push_items(out: &mut Vec<u8>, items: &[(OwnerId, Vec<(u8, u32)>)])
+    requires
+        items@.len() <= u32::MAX,
+        forall|i: int| 0 <= i < items@.len() ==> (#[trigger] items@[i]).1@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_items(items@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(items@.len() as u32);
-    push_u32_le(out, items.len() as u32);
+    push_len_u32(out, items.len());
     let mut i: usize = 0;
     while i < items.len()
         invariant
             i <= items@.len(),
+            forall|k: int| 0 <= k < items@.len() ==> (#[trigger] items@[k]).1@.len() <= u32::MAX,
             out@ =~= base + spec_items_body(items@.subrange(0, i as int)),
         decreases items@.len() - i,
     {
@@ -998,15 +1169,19 @@ pub(super) fn push_items(out: &mut Vec<u8>, items: &[(OwnerId, Vec<(u8, u32)>)])
 }
 
 pub(super) fn push_placed_blocks(out: &mut Vec<u8>, blocks: &[(u8, u32, Vec<Page>)])
+    requires
+        blocks@.len() <= u32::MAX,
+        forall|i: int| 0 <= i < blocks@.len() ==> (#[trigger] blocks@[i]).2@.len() <= u32::MAX,
     ensures
         final(out)@ =~= old(out)@ + spec_encode_placed_blocks(blocks@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(blocks@.len() as u32);
-    push_u32_le(out, blocks.len() as u32);
+    push_len_u32(out, blocks.len());
     let mut i: usize = 0;
     while i < blocks.len()
         invariant
             i <= blocks@.len(),
+            forall|k: int| 0 <= k < blocks@.len() ==> (#[trigger] blocks@[k]).2@.len() <= u32::MAX,
             out@ =~= base + spec_placed_body(blocks@.subrange(0, i as int)),
         decreases blocks@.len() - i,
     {
@@ -1030,6 +1205,11 @@ pub(super) fn push_placed_blocks(out: &mut Vec<u8>, blocks: &[(u8, u32, Vec<Page
 }
 
 pub(super) fn push_held(out: &mut Vec<u8>, held: &Option<Vec<Page>>)
+    requires
+        match *held {
+            Some(pages) => pages@.len() <= u32::MAX,
+            None => true,
+        },
     ensures
         final(out)@ =~= old(out)@ + spec_encode_held(*held),
 {
@@ -1056,22 +1236,25 @@ pub(super) fn push_opt_owner(out: &mut Vec<u8>, owner: &Option<OwnerId>)
 }
 
 pub(super) fn push_stamps(out: &mut Vec<u8>, stamps: &Stamps)
+    requires
+        spec_valid_stamps(stamps@),
     ensures
         final(out)@ =~= old(out)@ + spec_encode_stamps(stamps@),
 {
     let ghost base = old(out)@ + spec_u32_to_le_bytes(stamps@.len() as u32);
-    push_u32_le(out, stamps.len() as u32);
+    push_len_u32(out, stamps.len());
     let mut i: usize = 0;
     while i < stamps.len()
         invariant
             i <= stamps@.len(),
+            spec_valid_stamps(stamps@),
             out@ =~= base + spec_stamps_body(stamps@.subrange(0, i as int)),
         decreases stamps@.len() - i,
     {
         let ghost prev = stamps@.subrange(0, i as int);
         let ghost next = stamps@.subrange(0, (i + 1) as int);
         let (group, sequence) = stamps[i];
-        out.push(group.0);
+        push_group(out, group);
         push_u64_le(out, sequence);
         proof {
             assert(next.drop_last() =~= prev);
@@ -1089,6 +1272,11 @@ pub(super) fn push_stamps(out: &mut Vec<u8>, stamps: &Stamps)
 }
 
 pub(super) fn push_opt_text(out: &mut Vec<u8>, text: &Option<String>)
+    requires
+        match *text {
+            Some(s) => encode_utf8(s@).len() <= u32::MAX,
+            None => true,
+        },
     ensures
         final(out)@ =~= old(out)@ + spec_encode_opt_bytes(
             match *text {
@@ -1104,7 +1292,7 @@ pub(super) fn push_opt_text(out: &mut Vec<u8>, text: &Option<String>)
         Some(s) => {
             out.push(1);
             let bytes = s.as_str().as_bytes();
-            push_u32_le(out, bytes.len() as u32);
+            push_len_u32(out, bytes.len());
             push_slice(out, bytes);
         }
     }
