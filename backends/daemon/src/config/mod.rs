@@ -797,40 +797,31 @@ pub fn served_model_name(config: &Config) -> &str {
 /// `video_config.max_seconds` lies outside the durations the video API
 /// admits.
 pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
+    validate_checkpoints_and_adapters(config)?;
+    validate_network_and_hosts(config)?;
+    validate_compute_and_graphs(config, stated)?;
+    validate_timeouts_and_updates(config)?;
+    Ok(())
+}
+
+/// Validates checkpoint source mutual exclusion (`model`/`model_dir`, `lora`/`lora_dir`) and
+/// static LoRA adapter entries.
+fn validate_checkpoints_and_adapters(config: &Config) -> anyhow::Result<()> {
     anyhow::ensure!(
         states_model(config),
         "the package names no model: set `model` or `model_dir` in its `[package.metadata.hlse]`"
     );
-    // Every scheduler binds the KV events' endpoints offset by its number from the first's.
-    let events = &config.kv_events_config;
-    for (name, endpoint) in [
-        ("endpoint", &events.endpoint),
-        ("replay_endpoint", &events.replay_endpoint),
+    // A checkpoint is stated once; the resolver checks a repository's name when it resolves
+    // the checkpoint (`api::model::assets::model_source`).
+    for (name, repository, directory) in [
+        ("model", config.model.is_some(), config.model_dir.is_some()),
+        ("lora", config.lora.is_some(), config.lora_dir.is_some()),
     ] {
-        if let Some(endpoint) = endpoint {
-            anyhow::ensure!(
-                proto::config::KvEventsConfig::offset(endpoint, 0).is_some(),
-                "`kv_events_config.{name}` {endpoint} is no `tcp://<host>:<port>` endpoint"
-            );
-        }
+        anyhow::ensure!(
+            !(repository && directory),
+            "`{name}` and `{name}_dir` both state one checkpoint: state one of them"
+        );
     }
-    // A kernel's records are CUPTI's, which a process whose counters are off never loads.
-    let profiling = &config.profiling_config;
-    anyhow::ensure!(
-        profiling.counters || profiling.kernel_records.is_none(),
-        "`profiling_config.kernel_records` is recorded by CUPTI, which `profiling_config.counters \
-         = false` keeps unloaded: switch the counters on or leave the records unset"
-    );
-    let mut hosts = std::collections::BTreeSet::new();
-    for host in &config.hosts {
-        anyhow::ensure!(!host.trim().is_empty(), "`hosts` names an empty host");
-        anyhow::ensure!(hosts.insert(host), "`hosts` names {host} twice");
-    }
-    anyhow::ensure!(
-        config.hosts.len() < 2 || config.admin_config.join != 0,
-        "`admin_config.join` is the port the other nodes reach the leader at: a deployment of \
-         several nodes states a fixed one"
-    );
     // An adapter is named as a request's model, which the served model's name already is.
     for (name, path) in &config.adapters {
         anyhow::ensure!(
@@ -846,28 +837,85 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
             "`adapters.{name}` states no directory of the adapter"
         );
     }
-    // A zero watchdog bound would report every job as it starts, and a zero report period
-    // would report at every turn of a control loop, whether a start or a change states it.
-    for (name, value) in [
-        ("watchdog_timeout", config.worker_config.watchdog_timeout),
-        ("report_period", config.worker_config.report_period),
+    Ok(())
+}
+
+/// Validates cluster `hosts`, daemon admin listener/lease settings, KV-events endpoints, and
+/// outbound egress/auth rules.
+fn validate_network_and_hosts(config: &Config) -> anyhow::Result<()> {
+    // Every scheduler binds the KV events' endpoints offset by its number from the first's.
+    let events = &config.kv_events_config;
+    for (name, endpoint) in [
+        ("endpoint", &events.endpoint),
+        ("replay_endpoint", &events.replay_endpoint),
     ] {
+        if let Some(endpoint) = endpoint {
+            anyhow::ensure!(
+                proto::config::KvEventsConfig::offset(endpoint, 0).is_some(),
+                "`kv_events_config.{name}` {endpoint} is no `tcp://<host>:<port>` endpoint"
+            );
+        }
+    }
+    let mut hosts = std::collections::BTreeSet::new();
+    for host in &config.hosts {
+        anyhow::ensure!(!host.trim().is_empty(), "`hosts` names an empty host");
+        anyhow::ensure!(hosts.insert(host), "`hosts` names {host} twice");
+    }
+    anyhow::ensure!(
+        config.hosts.len() < 2 || config.admin_config.join != 0,
+        "`admin_config.join` is the port the other nodes reach the leader at: a deployment of \
+         several nodes states a fixed one"
+    );
+    // A dial names one destination of the allowlist exactly, so an entry is one address.
+    for address in &config.server_config.egress {
         anyhow::ensure!(
-            !value.is_zero(),
-            "invalid `worker_config.{name}`: it must be positive"
+            proto::config::dialable(address),
+            "`server_config.egress` entry {address:?} is no `<host>:<port>` or `unix:<path>` address"
         );
     }
-    // A checkpoint is stated once; the resolver checks a repository's name when it resolves
-    // the checkpoint (`api::model::assets::model_source`).
-    for (name, repository, directory) in [
-        ("model", config.model.is_some(), config.model_dir.is_some()),
-        ("lora", config.lora.is_some(), config.lora_dir.is_some()),
-    ] {
-        anyhow::ensure!(
-            !(repository && directory),
-            "`{name}` and `{name}_dir` both state one checkpoint: state one of them"
-        );
+    // A stated key is the token itself: an empty one would admit an empty bearer token.
+    anyhow::ensure!(
+        config
+            .server_config
+            .api_key
+            .as_ref()
+            .is_none_or(|key| !key.is_empty()),
+        "`server_config.api_key` must not be empty"
+    );
+    // The daemon binds `admin_config`'s address, so an empty one fails here rather than at bind.
+    let admin = &config.admin_config;
+    anyhow::ensure!(
+        admin.node_lease >= MIN_NODE_LEASE,
+        "`admin_config.node_lease` must be at least {:?}: a node ends its processes a third of the \
+         lease after its last renewed heartbeat and kills them {:?} later, which must leave a \
+         third of the lease before the leader takes them as ended; got {:?}",
+        MIN_NODE_LEASE,
+        MIN_NODE_LEASE / 3,
+        admin.node_lease
+    );
+    match &admin.uds {
+        Some(path) => anyhow::ensure!(
+            !path.trim().is_empty(),
+            "`admin_config.uds` must not be empty"
+        ),
+        None => anyhow::ensure!(
+            !admin.host.trim().is_empty(),
+            "`admin_config.host` must not be empty"
+        ),
     }
+    Ok(())
+}
+
+/// Validates GPU placement, memory fraction, CUDA graph/video ladders, profiling counters, and
+/// speculative decoding configuration.
+fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Result<()> {
+    // A kernel's records are CUPTI's, which a process whose counters are off never loads.
+    let profiling = &config.profiling_config;
+    anyhow::ensure!(
+        profiling.counters || profiling.kernel_records.is_none(),
+        "`profiling_config.kernel_records` is recorded by CUPTI, which `profiling_config.counters \
+         = false` keeps unloaded: switch the counters on or leave the records unset"
+    );
     let graphs = &config.cuda_graph_config;
     increasing(
         "cuda_graph_config.decode_batch_sizes",
@@ -881,21 +929,6 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
         "video_config.text_capacities",
         &config.video_config.text_capacities,
     )?;
-    if let Some(slowdown) = config.update_config.transfer_slowdown {
-        anyhow::ensure!(
-            slowdown.is_finite() && slowdown > 0.0,
-            "invalid `update_config.transfer_slowdown`: {slowdown} must be positive"
-        );
-    }
-    anyhow::ensure!(
-        !config.update_config.baseline.is_zero(),
-        "invalid `update_config.baseline`: a baseline spans some time"
-    );
-    let share = config.update_config.share;
-    anyhow::ensure!(
-        (0.0..=1.0).contains(&share),
-        "invalid `update_config.share`: {share} must be in [0, 1]"
-    );
     // The shorthand puts its ranks, in rank order, on the CUDA devices
     // the order names (the engine refuses two ranks of a host on one).
     let devices = &config.device_config.devices;
@@ -935,44 +968,6 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
              place their own ranks"
         );
     }
-    // A dial names one destination of the allowlist exactly, so an entry is one address.
-    for address in &config.server_config.egress {
-        anyhow::ensure!(
-            proto::config::dialable(address),
-            "`server_config.egress` entry {address:?} is no `<host>:<port>` or `unix:<path>` address"
-        );
-    }
-    // A stated key is the token itself: an empty one would admit an empty bearer token.
-    anyhow::ensure!(
-        config
-            .server_config
-            .api_key
-            .as_ref()
-            .is_none_or(|key| !key.is_empty()),
-        "`server_config.api_key` must not be empty"
-    );
-    // The daemon binds `admin_config`'s address, so an empty one fails
-    // here rather than at the bind.
-    let admin = &config.admin_config;
-    anyhow::ensure!(
-        admin.node_lease >= MIN_NODE_LEASE,
-        "`admin_config.node_lease` must be at least {:?}: a node ends its processes a third of the \
-         lease after its last renewed heartbeat and kills them {:?} later, which must leave a \
-         third of the lease before the leader takes them as ended; got {:?}",
-        MIN_NODE_LEASE,
-        MIN_NODE_LEASE / 3,
-        admin.node_lease
-    );
-    match &admin.uds {
-        Some(path) => anyhow::ensure!(
-            !path.trim().is_empty(),
-            "`admin_config.uds` must not be empty"
-        ),
-        None => anyhow::ensure!(
-            !admin.host.trim().is_empty(),
-            "`admin_config.host` must not be empty"
-        ),
-    }
     // The model holds the capacity to its own bounds when its processor
     // is bound; a duration that is no positive number admits nothing.
     if let Some(seconds) = config.video_config.max_seconds {
@@ -981,6 +976,60 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
             "`video_config.max_seconds` must be a positive number of seconds, got {seconds}"
         );
     }
+    Ok(())
+}
+
+/// Validates worker, server, media, and update timing bounds and cross-timeout invariants.
+fn validate_timeouts_and_updates(config: &Config) -> anyhow::Result<()> {
+    // Zero worker bounds would trip watchdogs, rendezvous, or control-loop reports immediately.
+    for (name, value) in [
+        ("watchdog_timeout", config.worker_config.watchdog_timeout),
+        ("report_period", config.worker_config.report_period),
+        ("join_timeout", config.worker_config.join_timeout),
+    ] {
+        anyhow::ensure!(
+            !value.is_zero(),
+            "invalid `worker_config.{name}`: it must be positive"
+        );
+    }
+    if let Some(request_timeout) = config.server_config.request_timeout {
+        anyhow::ensure!(
+            !request_timeout.is_zero(),
+            "invalid `server_config.request_timeout`: it must be positive when set"
+        );
+    }
+    for (name, value) in [
+        ("timeout", config.media_config.timeout),
+        ("connect_timeout", config.media_config.connect_timeout),
+        ("probe_timeout", config.media_config.probe_timeout),
+    ] {
+        anyhow::ensure!(
+            !value.is_zero(),
+            "invalid `media_config.{name}`: it must be positive"
+        );
+    }
+    anyhow::ensure!(
+        config.media_config.connect_timeout <= config.media_config.timeout,
+        "invalid `media_config.connect_timeout` ({:?}): it must not exceed `media_config.timeout` \
+         ({:?})",
+        config.media_config.connect_timeout,
+        config.media_config.timeout
+    );
+    if let Some(slowdown) = config.update_config.transfer_slowdown {
+        anyhow::ensure!(
+            slowdown.is_finite() && slowdown > 0.0,
+            "invalid `update_config.transfer_slowdown`: {slowdown} must be positive"
+        );
+    }
+    anyhow::ensure!(
+        !config.update_config.baseline.is_zero(),
+        "invalid `update_config.baseline`: a baseline spans some time"
+    );
+    let share = config.update_config.share;
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&share),
+        "invalid `update_config.share`: {share} must be in [0, 1]"
+    );
     Ok(())
 }
 
@@ -1200,4 +1249,45 @@ fn increasing(path: &str, values: &Option<Vec<NonZeroU32>>) -> anyhow::Result<()
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_config() -> Config {
+        Config {
+            model: Some("org/model".to_owned()),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn validate_enforces_timeout_bounds_and_media_ordering() {
+        let stated = Stated::default();
+        validate(&valid_config(), &stated).expect("default config with model is valid");
+
+        let mut zero_join = valid_config();
+        zero_join.worker_config.join_timeout = Duration::ZERO;
+        let err = validate(&zero_join, &stated).unwrap_err().to_string();
+        assert!(err.contains("worker_config.join_timeout"), "{err}");
+
+        let mut zero_request = valid_config();
+        zero_request.server_config.request_timeout = Some(Duration::ZERO);
+        let err = validate(&zero_request, &stated).unwrap_err().to_string();
+        assert!(err.contains("server_config.request_timeout"), "{err}");
+
+        let mut zero_probe = valid_config();
+        zero_probe.media_config.probe_timeout = Duration::ZERO;
+        let err = validate(&zero_probe, &stated).unwrap_err().to_string();
+        assert!(err.contains("media_config.probe_timeout"), "{err}");
+
+        let mut connect_gt_total = valid_config();
+        connect_gt_total.media_config.timeout = Duration::from_secs(5);
+        connect_gt_total.media_config.connect_timeout = Duration::from_secs(10);
+        let err = validate(&connect_gt_total, &stated)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("media_config.connect_timeout"), "{err}");
+    }
 }

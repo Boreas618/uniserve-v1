@@ -181,15 +181,6 @@ pub(crate) async fn run<S: Source + 'static>(
             due = Instant::now() + RETRY;
             continue;
         };
-        // An engine of a version before `CONTROLLER_ANSWERS` keeps no periods and answers only
-        // the first controller's options: the calls wait for an engine of this image.
-        if client
-            .interface()
-            .is_some_and(|version| version < proto::CONTROLLER_ANSWERS)
-        {
-            due = Instant::now() + RETRY;
-            continue;
-        }
 
         let (read, op, kept) = match judged {
             Some((number, sample)) => (

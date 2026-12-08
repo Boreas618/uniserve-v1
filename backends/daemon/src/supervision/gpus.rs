@@ -366,6 +366,7 @@ impl Gpus {
     }
 
     /// The GPUs this daemon holds, by node ordinal.
+    #[cfg(test)]
     pub(crate) fn held(&self) -> &BTreeSet<u32> {
         &self.held
     }

@@ -109,10 +109,12 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
 
     let mut arms = Vec::new();
     let mut methods = Vec::new();
+    let mut method_consts = Vec::new();
     let mut accesses = Vec::new();
     let mut proxy_methods = Vec::new();
     let mut stub_methods = Vec::new();
     let mut decides = false;
+    let vis = &item.vis;
     let checkpointable = item.supertraits.iter().any(|bound| {
         matches!(
             bound,
@@ -136,7 +138,12 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
     {
         let index = index as u32;
         let ident = &method.sig.ident;
+        let const_ident = format_ident!("{}", ident.to_string().to_ascii_uppercase());
         methods.push(ident.to_string());
+        method_consts.push(quote! {
+            #[allow(dead_code)]
+            #vis const #const_ident: u32 = #index;
+        });
 
         let receiver_access = match method.sig.inputs.first() {
             Some(FnArg::Receiver(receiver)) if receiver.mutability.is_some() => {
@@ -347,6 +354,12 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
         let restore_index = save_index + 1;
         methods.push("save".to_owned());
         methods.push("restore".to_owned());
+        method_consts.push(quote! {
+            #[allow(dead_code)]
+            #vis const SAVE: u32 = #save_index;
+            #[allow(dead_code)]
+            #vis const RESTORE: u32 = #restore_index;
+        });
         accesses.push(quote!(::hlse::interface::Access::Write));
         accesses.push(quote!(::hlse::interface::Access::Write));
         arms.push(quote! {
@@ -427,6 +440,10 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
 
     quote! {
         #item
+
+        impl dyn #name {
+            #(#method_consts)*
+        }
 
         impl ::hlse::interface::Interface for dyn #name {
             const NAME: &'static str = #text;

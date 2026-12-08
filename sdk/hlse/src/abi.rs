@@ -39,6 +39,15 @@ pub const FREE: &str = "hlse_free";
 /// message packed ([`pack`]).
 pub const INVOKE: &str = "hlse_invoke";
 
+/// Fast-path variant of [`INVOKE`] that collapses 1-byte `Ok(())` replies to `0` inside the
+/// module so the host skips a re-entrant [`FREE`] crossing on unit-returning calls.
+pub const INVOKE_FAST: &str = "hlse_invoke_fast";
+
+/// Intra-instance `Kernel::launch(typed)` fast-path export: `(dispatch: i32, entry: i32,
+/// typed: i32) -> i64`, encoding the typed argument handle inside guest memory and collapsing
+/// `Ok(())` to `0`.
+pub const LAUNCH: &str = "hlse_launch";
+
 /// The import that calls a method of a registered native base object by handle:
 /// `(handle: u32, interface: u32, interface_len: u32, method: u32, input: u32, len: u32) -> i64`.
 pub const OBJECT: &str = "object";
@@ -117,24 +126,26 @@ pub enum Argument {
 }
 
 /// The methods of [`crate::allocator::Allocator`] by the index the base dispatches them at: their
-/// declaration order, as for every interface.
+/// declaration order, generated from `#[interface]` on `Allocator`.
 pub mod allocator {
+    use crate::allocator::Allocator;
+
     /// [`crate::allocator::Allocator::allocate`].
-    pub const ALLOCATE: u32 = 0;
+    pub const ALLOCATE: u32 = <dyn Allocator>::ALLOCATE;
     /// [`crate::allocator::Allocator::deallocate`].
-    pub const DEALLOCATE: u32 = 1;
+    pub const DEALLOCATE: u32 = <dyn Allocator>::DEALLOCATE;
     /// [`crate::allocator::Allocator::migrate`].
-    pub const MIGRATE: u32 = 2;
+    pub const MIGRATE: u32 = <dyn Allocator>::MIGRATE;
     /// [`crate::allocator::Allocator::room`].
-    pub const ROOM: u32 = 3;
+    pub const ROOM: u32 = <dyn Allocator>::ROOM;
     /// [`crate::allocator::Allocator::fix`].
-    pub const FIX: u32 = 4;
+    pub const FIX: u32 = <dyn Allocator>::FIX;
     /// [`crate::allocator::Allocator::vacancy`].
-    pub const VACANCY: u32 = 5;
+    pub const VACANCY: u32 = <dyn Allocator>::VACANCY;
     /// [`crate::Checkpointable::save`].
-    pub const SAVE: u32 = 6;
+    pub const SAVE: u32 = <dyn Allocator>::SAVE;
     /// [`crate::Checkpointable::restore`].
-    pub const RESTORE: u32 = 7;
+    pub const RESTORE: u32 = <dyn Allocator>::RESTORE;
 }
 
 /// The function a registration names to dispatch the base's calls to its implementation in wasm32:

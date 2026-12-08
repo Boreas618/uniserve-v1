@@ -1511,7 +1511,7 @@ pub(super) fn join_endpoint(
         return Err(anyhow::Error::new(refusal).context("the leader refused this node"));
     }
     let version = proto::agreed(window, welcome.version).map_err(anyhow::Error::msg)?;
-    let lease = (version >= proto::LEASES && welcome.lease_ms > 0)
+    let lease = (welcome.lease_ms > 0)
         .then(|| lease::Lease::new(Duration::from_millis(welcome.lease_ms), asked));
     tracing::info!(leader = %address, node_rank, version, lease_ms = welcome.lease_ms, "joined the leader");
     Ok(Some((connection, version, lease)))

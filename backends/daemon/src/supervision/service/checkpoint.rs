@@ -245,9 +245,7 @@ impl LeaderService {
             u64::try_from(super::super::lease::EXEC_DEADLINE.as_millis()).unwrap_or(u64::MAX);
         let mut member_snaps = Vec::with_capacity(members.len());
         for mut member in members {
-            if let Some(lease) = member.lease
-                && member.version >= proto::LEADER_EXEC
-            {
+            if let Some(lease) = member.lease {
                 member.held = member
                     .held
                     .max(super::super::lease::exec_floor(stated, lease));

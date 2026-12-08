@@ -685,16 +685,10 @@ impl LeaderService {
             match op {
                 SwitchoverOp::Check { target, reply } => {
                     let result = match self.members.iter().find(|member| member.host == target) {
-                        Some(member) if member.version >= proto::HANDOVER => Ok(SwitchoverTarget {
+                        Some(member) => Ok(SwitchoverTarget {
                             address: member.address.clone(),
                             peer_secret: self.local.claims.current_peer_secret().map(|s| s.0),
                         }),
-                        Some(member) => Err(anyhow::anyhow!(
-                            "target node {target} speaks engine interface v{}, which predates \
-                             planned leader switchover (v{})",
-                            member.version,
-                            proto::HANDOVER
-                        )),
                         None => Err(anyhow::anyhow!(
                             "target node {target} is not currently joined to this leader"
                         )),

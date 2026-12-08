@@ -67,11 +67,7 @@ pub(crate) async fn run(leader: Arc<Leader>, stats: Stats, stop: CancellationTok
             .replicas()
             .into_iter()
             .filter_map(|replica| replica.client())
-            .filter(|client| {
-                client
-                    .interface()
-                    .is_some_and(|version| version >= proto::SERIES)
-            })
+            .filter(|client| client.interface().is_some())
             .collect();
         if clients.is_empty() {
             continue;
