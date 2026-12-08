@@ -115,14 +115,10 @@ fn prefault_host_slice(pointer: *mut u8, len: usize, writable: bool) {
     }
     #[cfg(target_os = "linux")]
     {
-        // Linux 5.14+ ABI constants (`<asm-generic/mman-common.h>`): non-destructively populates
-        // read or write page-table entries without modifying existing bytes in the shared memfd.
-        const MADV_POPULATE_READ: libc::c_int = 22;
-        const MADV_POPULATE_WRITE: libc::c_int = 23;
         let advice = if writable {
-            MADV_POPULATE_WRITE
+            libc::MADV_POPULATE_WRITE
         } else {
-            MADV_POPULATE_READ
+            libc::MADV_POPULATE_READ
         };
         // SAFETY: `[pointer, pointer + len)` is a live `mmap` range owned by the caller; `madvise`
         // with `MADV_POPULATE_*` is strictly non-destructive and best-effort (ignores `EINVAL` on
@@ -135,6 +131,33 @@ fn prefault_host_slice(pointer: *mut u8, len: usize, writable: bool) {
     {
         let _ = (pointer, len, writable);
     }
+}
+
+/// Pre-faults `[pointer, pointer + len)` outside `driver_gate` and registers it with CUDA.
+///
+/// # Safety
+/// `[pointer, pointer + len)` must lie within a live mapping that outlives the returned
+/// [`HostRegistration`] and must not overlap any active registration on `device`.
+unsafe fn register_host_slice(
+    device: DeviceId,
+    read_only: bool,
+    writable: bool,
+    pointer: *mut u8,
+    len: usize,
+) -> Result<HostRegistration> {
+    // Pre-fault backing memfd pages outside `driver_gate` so kernel page allocation and
+    // zero-fill never block live collective decode.
+    prefault_host_slice(pointer, len, writable);
+    // SAFETY: caller guarantees `[pointer, pointer + len)` is live, disjoint, and outlives the
+    // registration.
+    let registration = unsafe {
+        if read_only {
+            HostRegistration::read_only(device, pointer, len)
+        } else {
+            HostRegistration::new(device, pointer, len)
+        }
+    }?;
+    Ok(registration)
 }
 
 fn gcd_usize(mut a: usize, mut b: usize) -> usize {
@@ -196,6 +219,7 @@ struct HostMapping {
 struct HostRegistrations {
     device: DeviceId,
     read_only: bool,
+    writable: bool,
     /// Total bytes registered from byte 0 across `slices`.
     registered_bytes: usize,
     /// Contiguous non-overlapping registrations `(start_offset, registration)` sorted by
@@ -299,19 +323,11 @@ impl HostMapping {
         while cursor < register_len {
             let slice_len = (register_len - cursor).min(chunk_bytes);
             let slice_ptr = pointer.wrapping_add(cursor);
-            // Pre-fault backing memfd pages outside `driver_gate` so kernel page allocation and
-            // zero-fill never block live collective decode.
-            prefault_host_slice(slice_ptr, slice_len, writable);
             // SAFETY: `[cursor, cursor + slice_len)` lies within `memory`, which outlives
             // every registration because `registrations` is declared before `_memory` and
             // drops first, and slices are strictly disjoint.
-            let registration = unsafe {
-                if read_only {
-                    HostRegistration::read_only(device, slice_ptr, slice_len)
-                } else {
-                    HostRegistration::new(device, slice_ptr, slice_len)
-                }
-            }?;
+            let registration =
+                unsafe { register_host_slice(device, read_only, writable, slice_ptr, slice_len) }?;
             slices.push((cursor, registration));
             cursor += slice_len;
             if cursor < register_len {
@@ -330,6 +346,7 @@ impl HostMapping {
             registrations: Mutex::new(HostRegistrations {
                 device,
                 read_only,
+                writable,
                 registered_bytes: register_len,
                 slices,
             }),
@@ -344,31 +361,28 @@ impl HostMapping {
     fn register_through(&self, target_bytes: usize) -> Result<()> {
         let clamped = target_bytes.min(self.total_bytes);
         let _extend = lock(&self.extend_lock);
-        let (device, read_only, mut cursor) = {
+        let (device, read_only, writable, mut cursor) = {
             let state = lock(&self.registrations);
             if clamped <= state.registered_bytes {
                 return Ok(());
             }
-            (state.device, state.read_only, state.registered_bytes)
+            (
+                state.device,
+                state.read_only,
+                state.writable,
+                state.registered_bytes,
+            )
         };
         while cursor < clamped {
             let slice_len = (clamped - cursor).min(self.chunk_bytes);
             let pointer = (self.address as *mut u8).wrapping_add(cursor);
-            // Pre-fault backing memfd pages outside `driver_gate` so kernel page allocation and
-            // zero-fill never block live collective decode.
-            prefault_host_slice(pointer, slice_len, !read_only);
             // SAFETY: `cursor + slice_len <= self.total_bytes`, so
             // `[base + cursor, base + cursor + slice_len)` lies strictly inside `_memory`,
             // outlives this registration (`registrations` drops before `_memory`), and does
             // not overlap any earlier slice in `state.slices` because `extend_lock` serializes
             // growth.
-            let registration = unsafe {
-                if read_only {
-                    HostRegistration::read_only(device, pointer, slice_len)
-                } else {
-                    HostRegistration::new(device, pointer, slice_len)
-                }
-            }?;
+            let registration =
+                unsafe { register_host_slice(device, read_only, writable, pointer, slice_len) }?;
             let next_cursor = cursor + slice_len;
             {
                 let mut state = lock(&self.registrations);
@@ -780,7 +794,7 @@ impl Storage {
                     .collect();
                 sorted.sort_unstable_by(|a, b| b.cmp(a));
                 sorted.dedup();
-                let (released, batch) = state.mapping.take_release_parked_indices(indices);
+                let (released, batch) = state.mapping.take_release_parked_indices(&sorted);
                 let mut slabs = Vec::new();
                 for idx in sorted {
                     if let Some(Some(entry)) = state.parked_slabs.remove(idx) {
@@ -975,7 +989,19 @@ impl Storage {
             ));
         }
 
-        lock(target).remap_from(&lock(replacement), Protection::ReadOnly, quiet)?;
+        // Lock both peer mappings in canonical pointer-address order so concurrent `(A, B)` and
+        // `(B, A)` rebinds cannot AB-BA deadlock.
+        let target_addr = std::ptr::from_ref(target) as usize;
+        let replacement_addr = std::ptr::from_ref(replacement) as usize;
+        if target_addr < replacement_addr {
+            let mut dst = lock(target);
+            let src = lock(replacement);
+            dst.remap_from(&src, Protection::ReadOnly, quiet)?;
+        } else {
+            let src = lock(replacement);
+            let mut dst = lock(target);
+            dst.remap_from(&src, Protection::ReadOnly, quiet)?;
+        }
         Ok(())
     }
 
