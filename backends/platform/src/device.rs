@@ -1,6 +1,6 @@
 //! Devices, their ordinals, attributes, identity and storage information.
 
-use crate::driver::{driver, in_context};
+use crate::driver::driver;
 use crate::sys::cuda as sys;
 use crate::{Error, Result};
 use std::fmt;
@@ -258,40 +258,9 @@ impl DeviceId {
 
     /// Free and total device storage, queried in the device's primary context.
     pub fn memory_info(self) -> Result<MemoryInfo> {
-        struct Retained {
-            handle: i32,
-        }
-        impl Drop for Retained {
-            fn drop(&mut self) {
-                if let Ok(driver) = driver() {
-                    // SAFETY: releases the single primary-context reference retained below.
-                    let _ = unsafe { (driver.primary_ctx_release)(self.handle) };
-                }
-            }
-        }
-
-        let driver = driver()?;
-        let handle = self.handle()?;
-        let mut raw = std::ptr::null_mut();
-        driver.check(
-            // SAFETY: the driver writes the primary context handle for valid device `handle`.
-            unsafe { (driver.primary_ctx_retain)(&mut raw, handle) },
-            "cuDevicePrimaryCtxRetain",
-        )?;
-        let _retained = Retained { handle };
-        in_context(raw, |driver| {
-            let (mut free, mut total) = (0, 0);
-            driver.check(
-                // SAFETY: the driver writes two size_t values to `free` and `total` for the
-                // primary context made current by `in_context`.
-                unsafe { driver.mem_get_info(&mut free, &mut total) },
-                "cuMemGetInfo_v2",
-            )?;
-            Ok(MemoryInfo {
-                free: free as u64,
-                total: total as u64,
-            })
-        })
+        let context = crate::PrimaryContext::retain(self)?;
+        let _guard = context.enter()?;
+        query_current_memory_info()
     }
 
     /// Releases unused device memory held by the CUDA graphs allocator on this
@@ -310,9 +279,6 @@ impl DeviceId {
     /// Returns `(used, reserved)` device bytes currently tracked by the CUDA
     /// graphs asynchronous allocator on this device (`cuDeviceGetGraphMemAttribute`).
     pub fn graph_memory_bytes(self) -> Result<(u64, u64)> {
-        const CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT: u32 = 0;
-        const CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT: u32 = 2;
-
         let driver = driver()?;
         let device = self.handle()?;
         let mut used = 0_u64;
@@ -322,7 +288,7 @@ impl DeviceId {
             unsafe {
                 (driver.device_get_graph_mem_attribute)(
                     device,
-                    CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT,
+                    sys::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT,
                     (&raw mut used).cast(),
                 )
             },
@@ -333,13 +299,88 @@ impl DeviceId {
             unsafe {
                 (driver.device_get_graph_mem_attribute)(
                     device,
-                    CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+                    sys::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
                     (&raw mut reserved).cast(),
                 )
             },
             "cuDeviceGetGraphMemAttribute",
         )?;
         Ok((used, reserved))
+    }
+}
+
+/// Queries free and total memory in the calling thread's current CUDA context.
+fn query_current_memory_info() -> Result<MemoryInfo> {
+    let driver = driver()?;
+    let (mut free, mut total) = (0, 0);
+    driver.check(
+        // SAFETY: the driver writes two `size_t` values to `free` and `total` for the
+        // calling thread's current CUDA context.
+        unsafe { driver.mem_get_info(&mut free, &mut total) },
+        "cuMemGetInfo_v2",
+    )?;
+    Ok(MemoryInfo {
+        free: free as u64,
+        total: total as u64,
+    })
+}
+
+/// A device this process uses: its ordinal, its compute capability and a
+/// retained reference to its primary context.
+///
+/// Cloning shares the retained context; the last handle releases the driver's
+/// reference. Everything in this crate that creates a driver object takes a
+/// `&Device`, so a caller never passes an ordinal whose context this process
+/// did not retain, and the retention outlives every object made through it.
+#[derive(Clone)]
+pub struct Device {
+    id: DeviceId,
+    /// (major, minor) of the compute capability, fixed for the device.
+    architecture: (i32, i32),
+    context: crate::PrimaryContext,
+}
+
+impl Device {
+    /// Retains `id`'s primary context and reads the device's fixed attributes.
+    pub fn new(id: DeviceId) -> Result<Self> {
+        let context = crate::PrimaryContext::retain(id)?;
+        let architecture = id.compute_capability()?;
+        // Enter the retained primary context once outside capture so its driver-side
+        // state is initialized before any concurrent worker stream capture begins.
+        let _guard = context.enter()?;
+
+        Ok(Self {
+            id,
+            architecture,
+            context,
+        })
+    }
+
+    /// The number of devices visible to this process.
+    pub fn count() -> Result<i32> {
+        DeviceId::count()
+    }
+
+    pub fn id(&self) -> DeviceId {
+        self.id
+    }
+
+    /// The compute capability as (major, minor), such as (10, 0) for sm_100.
+    pub fn architecture(&self) -> (i32, i32) {
+        self.architecture
+    }
+
+    /// Free and total storage now, queried in this device's primary context.
+    pub fn memory_info(&self) -> Result<MemoryInfo> {
+        let _guard = self.context.enter()?;
+        query_current_memory_info()
+    }
+
+    /// Makes this device's primary context current on the calling thread until
+    /// the guard drops, for driver calls that need a current context on a fresh
+    /// host thread.
+    pub fn enter(&self) -> Result<crate::DeviceGuard> {
+        self.context.enter()
     }
 }
 

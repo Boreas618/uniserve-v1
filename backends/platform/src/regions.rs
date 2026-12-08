@@ -15,7 +15,7 @@
 //! launch.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use hlse_core::machine::Machine;
 use hlse_core::regions::{PermissionMap, RegionInput, RegionOutput, RegionState};
@@ -36,7 +36,16 @@ struct Permissions {
     kept: Vec<(&'static str, String, String)>,
 }
 
-static PERMISSIONS: Mutex<Option<Permissions>> = Mutex::new(None);
+static PERMISSIONS: LazyLock<Mutex<Permissions>> = LazyLock::new(|| {
+    crate::context::on_reset(clear_permissions);
+    Mutex::default()
+});
+
+/// Drops every device's tracked regions when primary contexts are reset so stale VA entries
+/// cannot outlive a reset context.
+fn clear_permissions() {
+    lock(&PERMISSIONS).maps.clear();
+}
 
 impl Permissions {
     /// Counts a refused operation, keeps it while fewer than [`KEPT`] are, and returns the error
@@ -48,6 +57,35 @@ impl Permissions {
         }
         Error::Refused { operation, rule }
     }
+
+    /// Takes `input` on `device`'s map while the caller already holds [`PERMISSIONS`].
+    fn take(&mut self, device: DeviceId, input: RegionInput) -> Result<u64> {
+        let map = self.maps.entry(device).or_default();
+        map.take(input);
+        let output = map.next();
+        self.inputs += 1;
+        let rule = match output {
+            Some(RegionOutput::Granted { region }) => return Ok(region),
+            Some(RegionOutput::Refused { rule }) => format!("{rule:?}"),
+            // Every input is answered once; an unanswered one is refused all the same.
+            None => "Unanswered".to_owned(),
+        };
+        Err(self.refuse(describe(input), rule, format!("{input:?}")))
+    }
+
+    /// Refuses, as rule `Device`, a quiet observed on another device than `region`'s.
+    fn check_quiet(&mut self, region: &Region, quiet: &Quiet) -> Result<()> {
+        if quiet.device() == region.device {
+            return Ok(());
+        }
+        self.inputs += 1;
+        let input = format!(
+            "Quiesce {{ region: {}, quiet of: {} }}",
+            region.id,
+            quiet.device()
+        );
+        Err(self.refuse("quiesce", "Device".to_owned(), input))
+    }
 }
 
 /// Takes `input` on `device`'s map and returns the region it names when granted.
@@ -56,20 +94,7 @@ impl Permissions {
 ///
 /// [`Error::Refused`] naming the operation and the rule it broke.
 fn take(device: DeviceId, input: RegionInput) -> Result<u64> {
-    let mut held = lock(&PERMISSIONS);
-    let permissions = held.get_or_insert_with(Permissions::default);
-    let map = permissions.maps.entry(device).or_default();
-
-    map.take(input);
-    let output = map.next();
-    permissions.inputs += 1;
-    let rule = match output {
-        Some(RegionOutput::Granted { region }) => return Ok(region),
-        Some(RegionOutput::Refused { rule }) => format!("{rule:?}"),
-        // Every input is answered once; an unanswered one is refused all the same.
-        None => "Unanswered".to_owned(),
-    };
-    Err(permissions.refuse(describe(input), rule, format!("{input:?}")))
+    lock(&PERMISSIONS).take(device, input)
 }
 
 /// The operation's name, as reports state it.
@@ -89,10 +114,54 @@ fn describe(input: RegionInput) -> &'static str {
 
 /// One region of the process's device, as the permission map numbers it. The owner that mapped
 /// it holds it, and asks through it for every later operation.
+///
+/// Dropping an active `Region` without calling [`Region::unmap`] or [`Region::release_owned`]
+/// (for example on an early error unwind before the driver mapped the range) automatically
+/// retires, drains, and unmaps the entry so its VA range is never stranded in [`PERMISSIONS`].
 #[derive(Debug)]
 pub(crate) struct Region {
     device: DeviceId,
     id: u64,
+    active: bool,
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        if !self.active || crate::reclaim::discarding() {
+            return;
+        }
+        self.active = false;
+        let mut permissions = lock(&PERMISSIONS);
+        let Some(state) = permissions
+            .maps
+            .get(&self.device)
+            .and_then(|map| map.region(self.id))
+            .map(|region| region.state)
+        else {
+            return;
+        };
+        match state {
+            RegionState::Mapped => {
+                let _ = permissions.take(self.device, RegionInput::Retire { region: self.id });
+            }
+            RegionState::Quiet => {
+                let _ = permissions.take(self.device, RegionInput::Resume { region: self.id });
+                let _ = permissions.take(self.device, RegionInput::Retire { region: self.id });
+            }
+            RegionState::Suspended => {
+                let _ = permissions.take(self.device, RegionInput::Restore { region: self.id });
+                let _ = permissions.take(self.device, RegionInput::Resume { region: self.id });
+                let _ = permissions.take(self.device, RegionInput::Retire { region: self.id });
+            }
+            RegionState::Retiring => {}
+            RegionState::Drained => {
+                let _ = permissions.take(self.device, RegionInput::Unmap { region: self.id });
+                return;
+            }
+        }
+        let _ = permissions.take(self.device, RegionInput::Drain { region: self.id });
+        let _ = permissions.take(self.device, RegionInput::Unmap { region: self.id });
+    }
 }
 
 impl Region {
@@ -104,7 +173,11 @@ impl Region {
     pub(crate) fn map(device: DeviceId, start: u64, bytes: usize) -> Result<Self> {
         let bytes = u64::try_from(bytes).map_err(|_| Error::invalid("a region past u64 bytes"))?;
         let id = take(device, RegionInput::Map { start, bytes })?;
-        Ok(Self { device, id })
+        Ok(Self {
+            device,
+            id,
+            active: true,
+        })
     }
 
     /// The owner gives the region up: it lends no further lease of it, and unmaps it once it
@@ -123,12 +196,19 @@ impl Region {
     /// # Errors
     ///
     /// [`Error::Refused`] for a region not retired; the region is returned with the error.
-    pub(crate) fn unmap(self, drained: Drained) -> std::result::Result<(), (Self, Error)> {
+    pub(crate) fn unmap(mut self, drained: Drained) -> std::result::Result<(), (Self, Error)> {
         let _ = drained;
-        let granted = take(self.device, RegionInput::Drain { region: self.id })
-            .and_then(|_| take(self.device, RegionInput::Unmap { region: self.id }));
+        let granted = {
+            let mut permissions = lock(&PERMISSIONS);
+            permissions
+                .take(self.device, RegionInput::Drain { region: self.id })
+                .and_then(|_| permissions.take(self.device, RegionInput::Unmap { region: self.id }))
+        };
         match granted {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.active = false;
+                Ok(())
+            }
             Err(error) => Err((self, error)),
         }
     }
@@ -136,20 +216,37 @@ impl Region {
     /// Retires and unmaps the region whose owner's last share was dropped: every lease of a
     /// region holds a share of its owner, so its drop is the evidence that no lease is held.
     ///
+    /// Executes the state check, optional `Retire`, `Drain`, and `Unmap` under a single
+    /// [`PERMISSIONS`] lock acquisition to eliminate TOCTOU races.
+    ///
     /// # Errors
     ///
     /// As [`Region::retire`] and [`Region::unmap`].
-    pub(crate) fn release_owned(self) -> std::result::Result<(), (Self, Error)> {
-        // A region its owner retired already only drains and unmaps.
-        let retired = lock(&PERMISSIONS)
-            .as_ref()
-            .and_then(|held| held.maps.get(&self.device))
-            .and_then(|map| map.region(self.id))
-            .is_some_and(|region| region.state == RegionState::Retiring);
-        if !retired && let Err(error) = self.retire() {
-            return Err((self, error));
+    pub(crate) fn release_owned(mut self) -> std::result::Result<(), (Self, Error)> {
+        let _drained = Drained::of_dropped_owner();
+        let granted = {
+            let mut permissions = lock(&PERMISSIONS);
+            let retired = permissions
+                .maps
+                .get(&self.device)
+                .and_then(|map| map.region(self.id))
+                .is_some_and(|region| region.state == RegionState::Retiring);
+            let retired_ok = if retired {
+                Ok(self.id)
+            } else {
+                permissions.take(self.device, RegionInput::Retire { region: self.id })
+            };
+            retired_ok
+                .and_then(|_| permissions.take(self.device, RegionInput::Drain { region: self.id }))
+                .and_then(|_| permissions.take(self.device, RegionInput::Unmap { region: self.id }))
+        };
+        match granted {
+            Ok(_) => {
+                self.active = false;
+                Ok(())
+            }
+            Err(error) => Err((self, error)),
         }
-        self.unmap(Drained::of_dropped_owner())
     }
 
     /// Asks to replace the region's backing at its addresses with another allocation (a weight
@@ -169,33 +266,56 @@ impl Region {
     /// authorized and resumes every quiesced region afterward.
     ///
     /// If any region refuses `Quiesce` or `Rebind`, `replace` is not called and every region
-    /// already quiesced is resumed before returning the error.
+    /// already quiesced is resumed atomically inside the same [`PERMISSIONS`] lock acquisition
+    /// before returning the error.
     pub(crate) fn rebind_many(
         regions: &[&Self],
         quiet: &Quiet,
         replace: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        for region in regions {
-            region.quiet_of(quiet)?;
-        }
-        let mut quiesced: Vec<&Self> = Vec::with_capacity(regions.len());
-        let mut authorized = Ok(());
-        for &region in regions {
-            if let Err(error) = take(region.device, RegionInput::Quiesce { region: region.id }) {
-                authorized = Err(error);
-                break;
+        let quiesced = {
+            let mut permissions = lock(&PERMISSIONS);
+            for region in regions {
+                permissions.check_quiet(region, quiet)?;
             }
-            quiesced.push(region);
-            if let Err(error) = take(region.device, RegionInput::Rebind { region: region.id }) {
-                authorized = Err(error);
-                break;
+            let mut quiesced: Vec<&Self> = Vec::with_capacity(regions.len());
+            let mut authorized = Ok(());
+            for &region in regions {
+                if let Err(error) =
+                    permissions.take(region.device, RegionInput::Quiesce { region: region.id })
+                {
+                    authorized = Err(error);
+                    break;
+                }
+                quiesced.push(region);
+                if let Err(error) =
+                    permissions.take(region.device, RegionInput::Rebind { region: region.id })
+                {
+                    authorized = Err(error);
+                    break;
+                }
             }
-        }
-        let replaced = authorized.and_then(|_| replace());
+            if let Err(error) = authorized {
+                for region in quiesced {
+                    let _ =
+                        permissions.take(region.device, RegionInput::Resume { region: region.id });
+                }
+                return Err(error);
+            }
+            quiesced
+        };
+
+        let replaced = replace();
         let mut resumed = Ok(());
-        for region in quiesced {
-            resumed = resumed
-                .and(take(region.device, RegionInput::Resume { region: region.id }).map(drop));
+        {
+            let mut permissions = lock(&PERMISSIONS);
+            for region in quiesced {
+                resumed = resumed.and(
+                    permissions
+                        .take(region.device, RegionInput::Resume { region: region.id })
+                        .map(drop),
+                );
+            }
         }
         replaced.and(resumed)
     }
@@ -203,13 +323,22 @@ impl Region {
     /// Asks to give the region's backing back at its unchanged addresses, while `quiet` states the
     /// device ran every use it was given; nothing addresses it until it is restored.
     ///
+    /// If `Suspend` fails after `Quiesce` succeeds, resumes the region atomically within the same
+    /// lock so it is never stranded in `Quiet`.
+    ///
     /// # Errors
     ///
     /// As [`Region::rebind`], before anything was given back.
     pub(crate) fn suspend(&self, quiet: &Quiet) -> Result<()> {
-        self.quiet_of(quiet)?;
-        take(self.device, RegionInput::Quiesce { region: self.id })?;
-        take(self.device, RegionInput::Suspend { region: self.id }).map(drop)
+        let mut permissions = lock(&PERMISSIONS);
+        permissions.check_quiet(self, quiet)?;
+        permissions.take(self.device, RegionInput::Quiesce { region: self.id })?;
+        if let Err(error) = permissions.take(self.device, RegionInput::Suspend { region: self.id })
+        {
+            let _ = permissions.take(self.device, RegionInput::Resume { region: self.id });
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// The suspended region was mapped again at its addresses with its bytes: work may address it
@@ -219,24 +348,11 @@ impl Region {
     ///
     /// [`Error::Refused`] for a region that is not suspended.
     pub(crate) fn restore(&self) -> Result<()> {
-        take(self.device, RegionInput::Restore { region: self.id })?;
-        take(self.device, RegionInput::Resume { region: self.id }).map(drop)
-    }
-
-    /// Refuses, as rule `Device`, a quiet observed on another device than the region's.
-    fn quiet_of(&self, quiet: &Quiet) -> Result<()> {
-        if quiet.device() == self.device {
-            return Ok(());
-        }
-        let mut held = lock(&PERMISSIONS);
-        let permissions = held.get_or_insert_with(Permissions::default);
-        permissions.inputs += 1;
-        let input = format!(
-            "Quiesce {{ region: {}, quiet of: {} }}",
-            self.id,
-            quiet.device()
-        );
-        Err(permissions.refuse("quiesce", "Device".to_owned(), input))
+        let mut permissions = lock(&PERMISSIONS);
+        permissions.take(self.device, RegionInput::Restore { region: self.id })?;
+        permissions
+            .take(self.device, RegionInput::Resume { region: self.id })
+            .map(drop)
     }
 }
 
@@ -244,14 +360,12 @@ impl Region {
 /// checker of the process's device interface: the operations taken, those refused, and the
 /// refused ones kept, each as `(operation, rule, input)`.
 pub(crate) fn conformance() -> (u64, u64, Vec<(&'static str, String, String)>) {
-    let held = lock(&PERMISSIONS);
-    held.as_ref().map_or((0, 0, Vec::new()), |permissions| {
-        (
-            permissions.inputs,
-            permissions.refusals,
-            permissions.kept.clone(),
-        )
-    })
+    let permissions = lock(&PERMISSIONS);
+    (
+        permissions.inputs,
+        permissions.refusals,
+        permissions.kept.clone(),
+    )
 }
 
 #[cfg(test)]
@@ -350,5 +464,17 @@ mod tests {
         Region::rebind_many(&[&a], &quiet, || Ok(())).unwrap();
         a.release_owned().unwrap();
         b.unmap(Drained::of_dropped_owner()).unwrap();
+    }
+
+    #[test]
+    fn dropping_active_region_releases_va_range_for_reuse() {
+        let device = DeviceId(100);
+        {
+            let _leaked_on_error = Region::map(device, 0x60_0000, 0x20_0000).unwrap();
+            assert!(Region::map(device, 0x60_0000, 0x20_0000).is_err());
+        }
+        // `Drop` cleaned up the active region, so remapping the same VA succeeds.
+        let reused = Region::map(device, 0x60_0000, 0x20_0000).unwrap();
+        reused.release_owned().unwrap();
     }
 }
