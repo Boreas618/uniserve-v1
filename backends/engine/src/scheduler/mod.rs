@@ -573,6 +573,9 @@ pub struct Scheduler {
     /// Context classes temporarily attached to a switch-time host region when `host_tier = false`:
     /// eligible for `DemoteUnheld` and `Load`, never for steady-state `offer()`.
     switch_hosted: Vec<u8>,
+    /// Active `Message::DetachHost` reload state machine reloading host-only blocks back to GPU
+    /// before forgetting and detaching temporary switch-host regions.
+    detaching_host: Option<serving::SwitchHostDetach>,
     /// Calibrated host-link transfer rate (`bytes/s`) for load-phase lower-bound logging.
     host_link_bytes_per_second: Option<u64>,
     /// The keys the write policy offered to the host tier, each once ([`Scheduler::offer`]).
@@ -1075,6 +1078,7 @@ impl Scheduler {
             overwritten,
             hosted,
             switch_hosted: Vec::new(),
+            detaching_host: None,
             host_link_bytes_per_second: None,
             offered: HashSet::new(),
             unfilled_loaded: HashSet::new(),
@@ -1377,8 +1381,10 @@ impl Scheduler {
                 });
                 self.expand_take(ExpandInput::SetDraining { draining: true });
                 self.end_waiting(cause);
-                // The drain ends every bound: the epoch's memory is given back or handed on.
+                // The drain ends every bound and any best-effort pre-detach host reload: the
+                // epoch's memory is given back or handed on.
                 self.end_bounds(None);
+                self.abort_switch_host_detach();
                 let deadline = deadline.map(registry::clock::at);
                 let fallback = if lend {
                     deadline.map(|dl| {
@@ -1531,45 +1537,7 @@ impl Scheduler {
                 }
                 let _ = reply.send(());
             }
-            Message::DetachHost(classes, reply) => {
-                if classes.is_empty() {
-                    self.switch_hosted.clear();
-                } else {
-                    self.switch_hosted.retain(|c| !classes.contains(c));
-                }
-                // Drop every host-tier block belonging to a class that no longer has any attached
-                // host tier (`hosted` or `switch_hosted`), so future arrivals never try to `Load`
-                // from a detached host region and subsequent switches actually store recomputed
-                // blocks into their fresh host region.
-                let digests: Vec<hlse_core::key::Key> = self
-                    .serving
-                    .contexts()
-                    .tier_blocks()
-                    .into_iter()
-                    .filter(|(_, shared)| {
-                        self.contexts.get(shared.ctx).is_some_and(|class| {
-                            !self.hosted.contains(class) && !self.switch_hosted.contains(class)
-                        })
-                    })
-                    .map(|(digest, _)| digest)
-                    .collect();
-                for digest in &digests {
-                    let key = storage::Key(digest.0);
-                    self.offered.remove(&key);
-                    self.unfilled_loaded.remove(&key);
-                }
-                if !digests.is_empty() {
-                    self.take(Input::ForgetTier { digests });
-                    self.perform();
-                }
-                // If steady-state `hosted` is empty, forget remaining offered keys so a later
-                // switch can re-offload blocks into a fresh temporary host region.
-                if self.hosted.is_empty() && self.switch_hosted.is_empty() {
-                    self.offered.clear();
-                    self.unfilled_loaded.clear();
-                }
-                let _ = reply.send(());
-            }
+            Message::DetachHost(classes, reply) => self.detach_host(classes, reply),
             Message::LiftBound(region) => self.end_bounds(region.map(u32::from)),
             Message::Shutdown => self.shutdown(),
         }

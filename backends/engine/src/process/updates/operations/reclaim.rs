@@ -991,12 +991,6 @@ fn release_region_tail(
 /// decode stays flat even during 35 GiB cross-layout tail reclaim.
 const MAX_RECLAIM_RELEASE_CHUNK: u32 = 32;
 
-/// Maximum unheld cached KV block keys dispatched in one `Message::DemoteUnheld` D2H offload
-/// batch during live switch reclaim (64 blocks <= ~1 GiB), paced with closed-loop `4 * dt`
-/// (`[10 ms, 120 ms]`) between batches so large 35 GiB tail offloads do not saturate HBM/C2C
-/// bandwidth or stall live decode for seconds.
-const MAX_OFFLOAD_UNHELD_CHUNK: usize = 64;
-
 /// Produces descending `keep_owned` targets stepping from `start_owned` down to `keep_owned` in
 /// chunks of at most `max_chunk` segments (always ending at `keep_owned`).
 fn reclaim_release_steps(start_owned: u32, keep_owned: u32, max_chunk: u32) -> Vec<u32> {
@@ -1095,41 +1089,18 @@ fn offload_tail_unheld(
         )?;
     }
 
+    // Submit the full unheld key list in one `Message::DemoteUnheld`: the scheduler's
+    // `flush_stores` already waves `Request::Store` strictly within `copy_budget` on the
+    // low-priority CUDA copy stream without blind wall-clock sleeps.
     let offload_started = Instant::now();
-    let mut total_blocks = 0u32;
-    let mut total_bytes = 0u64;
-    if unheld_keys.is_empty() {
-        let demoted = ask(std::slice::from_ref(inbox), |reply| {
-            Message::DemoteUnheld(region, Vec::new(), reply)
-        })?
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-        total_blocks = demoted.blocks;
-        total_bytes = demoted.bytes;
-    } else {
-        let chunks: Vec<&[storage::Key]> = unheld_keys.chunks(MAX_OFFLOAD_UNHELD_CHUNK).collect();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let batch_started = Instant::now();
-            let demoted = ask(std::slice::from_ref(inbox), |reply| {
-                Message::DemoteUnheld(region, chunk.to_vec(), reply)
-            })?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-            total_blocks = total_blocks.saturating_add(demoted.blocks);
-            total_bytes = total_bytes.saturating_add(demoted.bytes);
-            if idx + 1 < chunks.len() && demoted.bytes > 0 {
-                // Closed-loop 4x duty-cycle pacing (<= 20% D2H copy share) between <= 64-block
-                // batches keeps HBM/NVLink-C2C headroom clear for live decode steps.
-                let pause = batch_started
-                    .elapsed()
-                    .saturating_mul(4)
-                    .clamp(Duration::from_millis(10), Duration::from_millis(120));
-                std::thread::sleep(pause);
-            }
-        }
-    }
+    let demoted = ask(std::slice::from_ref(inbox), |reply| {
+        Message::DemoteUnheld(region, unheld_keys.to_vec(), reply)
+    })?
+    .into_iter()
+    .next()
+    .unwrap_or_default();
+    let total_blocks = demoted.blocks;
+    let total_bytes = demoted.bytes;
     let offload_ms = offload_started.elapsed().as_secs_f64() * 1e3;
     let lower_bound_ms = host_link_bps
         .filter(|&bps| bps > 0)
@@ -2442,6 +2413,165 @@ fn ensure_switch_host_attached(
     }
     state.attached.extend(newly_recorded);
     Ok(())
+}
+
+/// Zero-copy adopts any live canonical temporary switch-time host regions (`host kv <class> <hash>`)
+/// already created by a same-layout predecessor on the Storage Server, maps their active host
+/// parts on every rank, attaches their classes on all schedulers (`Message::AttachHost`), and
+/// refreshes each scheduler's catalogue (`Message::Relist`).
+///
+/// Called for same-layout successors (`shares_regions == Some(true)`) before parking
+/// (`ReadyPromotionJob`) and again before opening admission (`OpenAdmissionJob`):
+/// - Keeps the Storage Server session refcount above zero so predecessor shutdown preserves host
+///   memfds until this epoch finishes regrowing `kv_ro` after predecessor exit.
+/// - Re-probes already-adopted classes idempotently to map any in-place active-unit growth the
+///   predecessor performed between `ReadyPromotion` and `Promote`, and re-issues `Message::Relist`
+///   so any additional blocks stored into the adopted host regions are learned before admission.
+/// - Returns the number of live switch-host classes currently attached after the probe.
+pub(crate) fn adopt_existing_switch_host(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    switch_host: &Mutex<SwitchHostState>,
+    config: &EngineConfig,
+) -> Result<usize> {
+    let Some((cache_layout, _arena_bytes)) = binding.cache_layout() else {
+        // Rankless CPU test harness: no device arena to map host parts onto.
+        return Ok(0);
+    };
+    let class_count = cache_layout.classes.len();
+    if class_count == 0 {
+        return Ok(0);
+    }
+
+    let ones = vec![1u32; class_count];
+    let empty_attached = BTreeMap::new();
+    let page_size = crate::storage::pool::host_pages::os_page_size();
+    let plans = {
+        let head = lock(head);
+        let (open, _) = epoch::session(&head)?;
+        switch_host_attachments(
+            config,
+            &cache_layout,
+            open,
+            &ones,
+            &ones,
+            &empty_attached,
+            u64::MAX / 2,
+            page_size,
+        )?
+    };
+    if plans.is_empty() {
+        return Ok(0);
+    }
+
+    let existing_attached = lock(switch_host).attached_units();
+    let mut entries: Vec<(u8, String, u64, u8)> = Vec::new();
+    let mut raw_attachments = Vec::new();
+    let mut new_classes = Vec::new();
+    let mut newly_recorded = Vec::new();
+    let mut grown_updates: Vec<(u8, u32, u64)> = Vec::new();
+    {
+        let mut head = lock(head);
+        for mut plan in plans {
+            let class = plan.class;
+            let name = plan.attachment.region.name.clone();
+            let part_bytes = plan.attachment.region.part_bytes;
+            let unit_bytes = plan.attachment.region.unit_bytes;
+
+            // Probe existence without creating a new host region: `BufferPool::region_peer_state`
+            // succeeds iff the deployment's buffer pool already numbers `name`.
+            if head.server_region_state(&name).is_err() {
+                continue;
+            }
+
+            // Reopen zero-copy (`units = 0` allocates zero new units and returns the live region's
+            // current `actual_units`). Immediately detach if the region was already closed/empty.
+            plan.attachment.region.units = 0;
+            let (region_number, actual_units) = head.attach_host(plan.attachment.clone())?;
+            if actual_units == 0 {
+                if !existing_attached.contains_key(&class) {
+                    let _ = head.detach_host(name);
+                }
+                continue;
+            }
+
+            if let Some(&(cur_active, _)) = existing_attached.get(&class) {
+                if actual_units <= cur_active {
+                    continue;
+                }
+                plan.attachment.region.units = actual_units;
+                plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
+                let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+                entries.push((class, name, part_bytes, region_number));
+                raw_attachments.push(plan.attachment);
+                grown_updates.push((class, actual_units, limit_bytes));
+            } else {
+                plan.attachment.region.units = actual_units;
+                plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
+                let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+                tracing::info!(
+                    class,
+                    region = %name,
+                    region_number,
+                    active_units = actual_units,
+                    part_bytes,
+                    pinned_bytes = limit_bytes,
+                    "adopted predecessor's live temporary switch-time host region"
+                );
+                entries.push((class, name.clone(), part_bytes, region_number));
+                raw_attachments.push(plan.attachment);
+                new_classes.push(class);
+                newly_recorded.push(TemporaryHost {
+                    class,
+                    name,
+                    limit_units: actual_units,
+                    active_units: actual_units,
+                    limit_bytes,
+                });
+            }
+        }
+    }
+
+    if !entries.is_empty() {
+        let attach_result = binding.attach_temporary_host_parts(&raw_attachments, &entries);
+        if let Err(error) = attach_result {
+            if !newly_recorded.is_empty() {
+                let names: Vec<String> = newly_recorded
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect();
+                let _ = binding.detach_temporary_host_parts(&names);
+                let mut head = lock(head);
+                for name in names {
+                    let _ = head.detach_host(name);
+                }
+            }
+            return Err(error.into());
+        }
+        if !new_classes.is_empty() {
+            ask(schedulers, |reply| {
+                Message::AttachHost(new_classes.clone(), None, reply)
+            })?;
+        }
+        let mut state = lock(switch_host);
+        for (class, active_units, limit_bytes) in grown_updates {
+            if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
+                entry.active_units = entry.active_units.max(active_units);
+                entry.limit_units = entry.limit_units.max(active_units);
+                entry.limit_bytes = entry.limit_bytes.max(limit_bytes);
+            }
+        }
+        state.attached.extend(newly_recorded);
+    }
+
+    let total_attached = lock(switch_host).attached.len();
+    if total_attached > 0 {
+        for scheduler in schedulers {
+            let _ = scheduler.send(Message::Relist);
+        }
+    }
+    Ok(total_attached)
 }
 
 /// Responds to `Event::LiftReclaim { gpu }` on the serial operations thread: regrows KV cache

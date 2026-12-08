@@ -416,7 +416,6 @@ impl Allocator {
         self.instances[self.instance_of(arena)].past_unowned(arena, end, owned)
     }
 
-    #[cfg(test)]
     pub(super) fn uses_builtin(&self) -> bool {
         self.instances.iter().all(LedgerAllocator::uses_builtin)
     }

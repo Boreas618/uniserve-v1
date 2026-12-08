@@ -50,9 +50,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use hlse_core::graph_lease::{
@@ -123,11 +123,6 @@ pub(crate) struct Work {
     /// actively idle (`Lifecycle::Serving && serving_idle()`) before running so neither `ops::plan`
     /// nor CUDA graph recording contends with live serving batches.
     pub(crate) idle_only: bool,
-    /// When `true` (co-resident replacement warm-up or live generation update beside active
-    /// serving), applies closed-loop `<= 14%` duty-cycle pacing (`6 * dt`, capped at `200 ms`)
-    /// outside all locks between buckets and across process-wide collective-free `ops::plan` and
-    /// `cuGraphInstantiate` calls. Cold starts set `false` for full speed.
-    pub(crate) pace_beside: bool,
 }
 
 /// Lock-free serving-idle notification shared between [`crate::worker::Worker`] and its capture
@@ -693,32 +688,19 @@ fn capture(
 ) {
     let generation = work.kernels.number();
 
-    // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first) across
-    // a small background worker pool so serving decode steps never pause during `cuGraphClone`.
-    // Pause and service any incoming priority requests (on-demand capture, Renew, DrainGeneration)
-    // between retarget chunks so live serving never stalls behind background retargeting.
+    // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first) through
+    // the process-wide serving-priority background lane (`try_enter_background`) so `cuGraphClone`
+    // and `cuGraphInstantiate` defer immediately to live serving collectives without blind sleeps.
+    // Service incoming priority requests (on-demand capture, Renew, DrainGeneration) between
+    // graphs so live serving never stalls behind background retargeting.
     if !work.retargets.is_empty() {
         let retargets = std::mem::take(&mut work.retargets);
         let total = retargets.len();
         let began = Instant::now();
-        let failed = AtomicBool::new(false);
-        let total_nodes = AtomicUsize::new(0);
-        let next = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<(Key, RetargetPlan)>>> = retargets
-            .into_iter()
-            .map(|item| Mutex::new(Some(item)))
-            .collect();
-        let workers = if work.pace_beside {
-            1
-        } else {
-            total.clamp(1, 4)
-        };
-        let pace_beside = work.pace_beside;
+        let mut failed = false;
+        let mut total_nodes = 0_usize;
 
-        while !work.cancelled.load(Ordering::Acquire)
-            && !readiness.is_bg_cancelled(generation)
-            && !failed.load(Ordering::Acquire)
-        {
+        for (key, plan) in retargets {
             while let Ok(pjob) = priority_rx.try_recv() {
                 handle_priority(
                     pjob,
@@ -731,84 +713,36 @@ fn capture(
                     pending_drains,
                 );
             }
-            if work.cancelled.load(Ordering::Acquire)
-                || readiness.is_bg_cancelled(generation)
-                || next.load(Ordering::Relaxed) >= total
-            {
+            if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
                 break;
             }
-
-            let cancelled = &work.cancelled;
-            let run_retarget = || {
-                while !cancelled.load(Ordering::Acquire)
-                    && !failed.load(Ordering::Acquire)
-                    && priority_rx.is_empty()
-                {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(slot) = slots.get(idx) else {
-                        break;
-                    };
-                    let Some((key, plan)) = lock(slot).take() else {
-                        continue;
-                    };
-                    let built_began = Instant::now();
-                    let built = plan.build();
-                    let built_dt = built_began.elapsed();
-                    let result = match built {
-                        Ok((graph, nodes)) => {
-                            total_nodes.fetch_add(nodes, Ordering::Relaxed);
-                            Ok(Some(graph))
-                        }
-                        Err(error) => Err(error),
-                    };
-                    if deliver_captured(readiness, queue, generation, key, result) {
-                        failed.store(true, Ordering::Release);
-                        break;
-                    }
-                    if pace_beside && idx + 1 < total {
-                        let pace = built_dt.saturating_mul(6).min(Duration::from_millis(200));
-                        wait_pace_interruptible(pace, cancelled, || {
-                            failed.load(Ordering::Acquire)
-                                || readiness.is_bg_cancelled(generation)
-                                || !priority_rx.is_empty()
-                        });
-                    }
-                }
+            let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
+                break;
             };
-
-            std::thread::scope(|scope| {
-                for slot in 1..workers {
-                    let name = match device {
-                        Some(d) => format!("retarget-s{slot_id}-d{}-w{slot}", d.0),
-                        None => format!("retarget-s{slot_id}-host-w{slot}"),
-                    };
-                    let _ = std::thread::Builder::new()
-                        .name(name)
-                        .spawn_scoped(scope, move || {
-                            let ctx = device.map(platform::PrimaryContext::retain);
-                            let _entered = match &ctx {
-                                Some(Ok(c)) => c.enter().ok(),
-                                _ => None,
-                            };
-                            crate::heap::bind();
-                            run_retarget();
-                        });
+            let built = plan.build();
+            drop(_bg);
+            let result = match built {
+                Ok((graph, nodes)) => {
+                    total_nodes = total_nodes.saturating_add(nodes);
+                    Ok(Some(graph))
                 }
-                run_retarget();
-            });
+                Err(error) => Err(error),
+            };
+            if deliver_captured(readiness, queue, generation, key, result) {
+                failed = true;
+                break;
+            }
         }
 
         tracing::info!(
             device = ?device,
             generation,
             retargeted = total,
-            nodes = total_nodes.load(Ordering::Relaxed),
+            nodes = total_nodes,
             elapsed_ms = began.elapsed().as_millis() as u64,
             "background graph retargeting finished"
         );
-        if failed.load(Ordering::Acquire)
-            || work.cancelled.load(Ordering::Acquire)
-            || readiness.is_bg_cancelled(generation)
+        if failed || work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation)
         {
             return;
         }
@@ -836,31 +770,7 @@ fn capture(
             (0..work.buckets.len()).collect()
         };
 
-        let mut pending_pace: Option<Instant> = None;
         for index in order {
-            if let Some(deadline) = pending_pace.take() {
-                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                    if work.cancelled.load(Ordering::Acquire)
-                        || readiness.is_bg_cancelled(generation)
-                    {
-                        break;
-                    }
-                    match priority_rx.recv_timeout(remaining) {
-                        Ok(pjob) => handle_priority(
-                            pjob,
-                            device,
-                            (instances, trial_instances),
-                            Some(&work),
-                            (work_rx, deferred_work),
-                            readiness,
-                            (used, planned),
-                            pending_drains,
-                        ),
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-            }
             while let Ok(pjob) = priority_rx.try_recv() {
                 handle_priority(
                     pjob,
@@ -935,7 +845,6 @@ fn capture(
                 }
             }
 
-            let capture_began = Instant::now();
             let result = match work.instances.get(runner).or_else(|| instances.get(runner)) {
                 Some((capture, planning)) => capture_bucket(
                     device,
@@ -949,16 +858,8 @@ fn capture(
                     instances.len()
                 ))),
             };
-            let captured_graph = matches!(&result, Ok(Some(_)));
-            let capture_dt = capture_began.elapsed();
             if deliver_captured(readiness, queue, generation, key, result) {
                 break;
-            }
-            if work.pace_beside && captured_graph {
-                let pace = capture_dt.saturating_mul(6).min(Duration::from_millis(200));
-                if !pace.is_zero() {
-                    pending_pace = Some(Instant::now() + pace);
-                }
             }
         }
     } else {
@@ -1170,111 +1071,6 @@ fn capture_bucket_recorded(
     Ok(Some(graph))
 }
 
-/// Sleeps up to `duration` in bounded cancel-checked slices (`<= 10 ms`) outside all locks,
-/// returning early if `cancelled` is raised or `interrupt()` becomes true.
-fn wait_pace_interruptible(
-    duration: Duration,
-    cancelled: &AtomicBool,
-    mut interrupt: impl FnMut() -> bool,
-) -> bool {
-    if duration.is_zero() {
-        return !cancelled.load(Ordering::Acquire) && !interrupt();
-    }
-    let deadline = Instant::now() + duration;
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if cancelled.load(Ordering::Acquire) || interrupt() {
-            return false;
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
-    }
-    !cancelled.load(Ordering::Acquire) && !interrupt()
-}
-
-/// Process-local cancel-aware gate serializing collective-free RM-heavy operations (`ops::plan`
-/// and `cuGraphInstantiate`) across coexisting ranks/slots with closed-loop duty-cycle pacing
-/// (`factor * dt`, capped at `cap`, sleeping strictly outside all locks).
-struct PacedRmGate {
-    gate: Mutex<()>,
-    next_allowed: Mutex<Option<Instant>>,
-    factor: u32,
-    cap: Duration,
-}
-
-impl PacedRmGate {
-    const fn new(factor: u32, cap: Duration) -> Self {
-        Self {
-            gate: Mutex::new(()),
-            next_allowed: Mutex::new(None),
-            factor,
-            cap,
-        }
-    }
-
-    /// Runs `op` under serialization + closed-loop pacing when `pace` is `true`, returning
-    /// `Ok(None)` immediately if `cancelled` fires while waiting on the cooldown deadline.
-    fn run<T>(
-        &self,
-        pace: bool,
-        cancelled: &AtomicBool,
-        op: impl FnOnce() -> Result<T>,
-    ) -> Result<Option<T>> {
-        if !pace {
-            return op().map(Some);
-        }
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            if let Some(remaining) = lock(&self.next_allowed)
-                .and_then(|next| next.checked_duration_since(Instant::now()))
-            {
-                if !wait_pace_interruptible(remaining, cancelled, || false) {
-                    return Ok(None);
-                }
-                continue;
-            }
-            let gate = lock(&self.gate);
-            if cancelled.load(Ordering::Acquire) {
-                drop(gate);
-                return Ok(None);
-            }
-            if let Some(remaining) = lock(&self.next_allowed)
-                .and_then(|next| next.checked_duration_since(Instant::now()))
-            {
-                drop(gate);
-                if !wait_pace_interruptible(remaining, cancelled, || false) {
-                    return Ok(None);
-                }
-                continue;
-            }
-            let began = Instant::now();
-            let res = op();
-            let sleep = began.elapsed().saturating_mul(self.factor).min(self.cap);
-            if !sleep.is_zero() {
-                *lock(&self.next_allowed) = Some(Instant::now() + sleep);
-            }
-            drop(gate);
-            return res.map(Some);
-        }
-    }
-}
-
-fn co_resident_rm_gate() -> &'static PacedRmGate {
-    static GATE: OnceLock<PacedRmGate> = OnceLock::new();
-    GATE.get_or_init(|| PacedRmGate::new(6, Duration::from_millis(200)))
-}
-
-/// Runs a collective-free RM-heavy operation (`ops::plan` or `cuGraphInstantiate`) under
-/// [`co_resident_rm_gate`] when `pace` is `true`, or directly when `false`. Returns `Ok(None)` if
-/// `cancelled` fires before `op` runs.
-fn run_paced_rm<T>(
-    pace: bool,
-    cancelled: &AtomicBool,
-    op: impl FnOnce() -> Result<T>,
-) -> Result<Option<T>> {
-    co_resident_rm_gate().run(pace, cancelled, op)
-}
-
 /// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
 /// graph it serves from. A bucket the generation `examined` already (every bucket of a warm-up,
 /// whose launches the start's profile pass states, and one a generation of another model
@@ -1308,16 +1104,14 @@ fn capture_bucket(
     let key = (runner, bucket.clone());
     let own_instances = work.instances.contains_key(&runner);
     if !first.is_empty() || (own_instances && work.force_replan) || !planned.contains(&key) {
-        // `platform::driver_gate::enter_plan` inside `ops::plan` keeps native planning mutually
-        // exclusive with active stream captures on peer threads across the process, so unplanned
-        // cold buckets can be planned safely in the background.
-        if run_paced_rm(work.pace_beside, &work.cancelled, || {
-            planning.graphs().plan(planning, bucket, &work.kernels)
-        })?
-        .is_none()
-        {
+        // Acquire the unified serving-priority background lane outside `ops::plan` (which enters
+        // `platform::driver_gate::enter_plan`) so native planning serializes across coexisting
+        // slots/ranks and yields immediately to live serving collectives via condvar.
+        let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
             return Ok(None);
-        }
+        };
+        planning.graphs().plan(planning, bucket, &work.kernels)?;
+        drop(_bg);
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
@@ -1340,13 +1134,11 @@ fn capture_bucket(
     let resident = work.resident.get(&(runner, bucket.clone())).copied();
     let instantiated = match (work.serving.is_some(), device, resident) {
         (true, Some(device), Some(_)) => {
-            if run_paced_rm(work.pace_beside, &work.cancelled, || {
-                graph.instantiate(device, None)
-            })?
-            .is_none()
-            {
+            let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
                 return Ok(None);
-            }
+            };
+            graph.instantiate(device, None)?;
+            drop(_bg);
             true
         }
         _ => false,
@@ -1498,6 +1290,7 @@ impl Readiness {
             (dropped_handles, cancelled_waiters)
         };
         drop(dropped_handles);
+        platform::driver_gate::notify_background_waiters();
         for state in cancelled_waiters {
             state.finish(Status::Cancelled);
         }
@@ -1533,6 +1326,7 @@ impl Readiness {
                 .collect()
         };
         drop(dropped_handles);
+        platform::driver_gate::notify_background_waiters();
     }
 
     /// Cancels, retires, and registers a drain waiter for `generation`, dropping stashed handles
@@ -1558,6 +1352,7 @@ impl Readiness {
                 .collect()
         };
         drop(dropped_handles);
+        platform::driver_gate::notify_background_waiters();
     }
 
     /// Enqueues a high-priority `Renew` replacing `runner`'s default instance with `generation`.
@@ -1868,70 +1663,6 @@ fn finish(settled: Vec<(Arc<SubmissionState>, std::result::Result<(), String>)>)
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn paced_rm_gate_serializes_concurrent_slots_and_exits_early_on_cancel() {
-        let gate = Arc::new(PacedRmGate::new(4, Duration::from_millis(40)));
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let completed = Arc::new(AtomicUsize::new(0));
-
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let gate = Arc::clone(&gate);
-                let active = Arc::clone(&active);
-                let peak = Arc::clone(&peak);
-                let completed = Arc::clone(&completed);
-                scope.spawn(move || {
-                    let cancelled = AtomicBool::new(false);
-                    let res = gate
-                        .run(true, &cancelled, || {
-                            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                            peak.fetch_max(now, Ordering::AcqRel);
-                            std::thread::sleep(Duration::from_millis(3));
-                            active.fetch_sub(1, Ordering::AcqRel);
-                            completed.fetch_add(1, Ordering::AcqRel);
-                            Ok(())
-                        })
-                        .unwrap();
-                    assert_eq!(res, Some(()));
-                });
-            }
-        });
-        assert_eq!(completed.load(Ordering::Acquire), 4);
-        assert_eq!(peak.load(Ordering::Acquire), 1);
-
-        // Trigger a 200 ms cooldown, then verify a second slot cancelled mid-wait exits well
-        // before the full cooldown expires.
-        let slow_gate = Arc::new(PacedRmGate::new(20, Duration::from_millis(200)));
-        let live_cancel = AtomicBool::new(false);
-        assert_eq!(
-            slow_gate
-                .run(true, &live_cancel, || {
-                    std::thread::sleep(Duration::from_millis(12));
-                    Ok(())
-                })
-                .unwrap(),
-            Some(())
-        );
-        let slot_b_cancel = Arc::new(AtomicBool::new(false));
-        let cancel_writer = Arc::clone(&slot_b_cancel);
-        let cancel_gate = Arc::clone(&slow_gate);
-        let began = Instant::now();
-        let handle = std::thread::spawn(move || {
-            cancel_gate
-                .run(true, &slot_b_cancel, || Ok(()))
-                .expect("cancelled wait must not error")
-        });
-        std::thread::sleep(Duration::from_millis(15));
-        cancel_writer.store(true, Ordering::Release);
-        assert_eq!(handle.join().unwrap(), None);
-        assert!(
-            began.elapsed() < Duration::from_millis(120),
-            "cancelled slot waited too long: {:?}",
-            began.elapsed()
-        );
-    }
 
     #[test]
     fn multi_slot_capturers_isolate_readiness_idle_signals_and_cancellation() {

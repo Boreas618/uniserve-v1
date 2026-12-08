@@ -25,11 +25,15 @@
 //!
 //! A cached block past the bound that a running request maps is no page of that request's: the
 //! block's pages are its publisher's, long ended, and no shrink evicts it while a request holds
-//! it. A block every request maps (a prompt prefix all requests share) is held as long as
-//! requests keep arriving. So while a bound is outstanding, a request its group admits reads no
-//! cached block (`Arrival::skip_reading_prefix_cache`) and computes its prompt within the bound;
-//! the requests that held a place when the bound began are the only ones that may map such a
-//! block, and the shrink is asked once the last of them ended.
+//! it. Under a yielding bound (which preempts holders past the bound) or a custom deployment
+//! allocator that may not compact tail pages below a bound, new admissions skip reading the prefix
+//! cache (`Arrival::skip_reading_prefix_cache`) so requests admitted after the bound do not keep
+//! pinning blocks past it. Under a non-yielding bound (such as switch-time reclaim) with the
+//! built-in `slab` allocator, periodic `migrate(&[])` (`Slabs::evacuate_tail`) compacts pinned
+//! tail pages below the bound and repoints their holders atomically, so new admissions keep
+//! reading both device and host prefix caches; any shared blocks that were held at bound start
+//! and lose their last holder before `Request::Resize` are stored to an attached host tier first
+//! so `BufferPool::evict_past` never drops them without a host copy.
 //!
 //! The bound lowers what the region places pages within, and what an admission finds free there,
 //! not what a request is judged by: no request is refused for size or ended at capacity for a
@@ -99,6 +103,16 @@ pub(in crate::scheduler) struct Bound {
     /// blocks past the bound, which no request admitted since maps. Once the last left, the
     /// shrink may evict every cached block past the bound.
     mapping: BTreeSet<RequestId>,
+    /// Whether this bound yields running requests past the bound (generation update room) or waits
+    /// without preempting (switch reclaim / dual-arena shrink).
+    yields: bool,
+    /// Shared published block keys pinned by running requests (`holder_count > 0`) on `arena` when
+    /// a non-yielding bound began while a host tier was attached (`hosted ∪ switch_hosted`), so
+    /// blocks that lose their last holder during the bound are stored to host before
+    /// `Request::Resize` (`evict_past`) evicts them from device.
+    held_at_start: HashSet<Key>,
+    /// Newly-unheld keys from `held_at_start` currently being stored to host before `Resize`.
+    offloading: HashSet<Key>,
     /// While the requests holding pages past the bound are to give way (a yielding bound), the
     /// host-tier stores they wait for, and whether one of them failed; `None` for a bound that
     /// waits for its requests, and once they gave way.
@@ -231,7 +245,7 @@ impl Scheduler {
         if self.context_arenas().contains(&arena) {
             self.pair.submit(runtime::Request::Lease { arena });
         }
-        self.begin_bound(arena, bytes, deadline, reply);
+        self.begin_bound(arena, bytes, deadline, yields, reply);
         if yields {
             self.begin_yield(arena);
         }
@@ -257,6 +271,9 @@ impl Scheduler {
             reply: None,
             freed: false,
             mapping: BTreeSet::new(),
+            yields: false,
+            held_at_start: HashSet::new(),
+            offloading: HashSet::new(),
             keeping: None,
         });
         self.sync_expand_bound(arena);
@@ -266,9 +283,22 @@ impl Scheduler {
     /// `reply`, at `deadline` at the latest, and moves the bound toward its region
     /// ([`Self::approach_bounds`]). The pool's `evict_past` evicts unheld cached blocks past
     /// `bytes` atomically on `Request::Resize`.
-    fn begin_bound(&mut self, arena: u32, bytes: u64, deadline: Instant, reply: Sender<Bounded>) {
+    fn begin_bound(
+        &mut self,
+        arena: u32,
+        bytes: u64,
+        deadline: Instant,
+        yields: bool,
+        reply: Sender<Bounded>,
+    ) {
         self.allocator.bound(arena, Some(bytes));
         let mapping = self.running_owners().into_values().collect();
+        let held_at_start =
+            if !yields && (!self.hosted.is_empty() || !self.switch_hosted.is_empty()) {
+                self.held_hosted_keys_on_arena(arena)
+            } else {
+                HashSet::new()
+            };
         self.bounds.push(Bound {
             arena,
             bytes,
@@ -276,10 +306,52 @@ impl Scheduler {
             reply: Some(reply),
             freed: true,
             mapping,
+            yields,
+            held_at_start,
+            offloading: HashSet::new(),
             keeping: None,
         });
         self.sync_expand_bound(arena);
         self.approach_bounds(Some(&[]));
+    }
+
+    /// Collects published device-resident shared keys on `arena` of host-eligible classes that are
+    /// currently held by running requests (`holder_count > 0`) and not yet present in the host
+    /// tier. Pages published after `begin_bound` are placed within `bound.bytes`, so only these
+    /// pre-existing held keys can later lose their last holder past `bound.bytes` during a
+    /// non-yielding bound.
+    fn held_hosted_keys_on_arena(&self, arena: u32) -> HashSet<Key> {
+        let contexts = self.serving.contexts();
+        let tier: HashSet<hlse_core::key::Key> = contexts
+            .tier_blocks()
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect();
+        let mut keys = HashSet::new();
+        for (group_idx, group) in self.groups.iter().enumerate() {
+            for (digest, shared) in contexts.shared_blocks(group_idx) {
+                if shared.id.is_none() || tier.contains(&digest) {
+                    continue;
+                }
+                let Some(&class) = self.contexts.get(shared.ctx) else {
+                    continue;
+                };
+                if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
+                    continue;
+                }
+                if !group
+                    .regions(class)
+                    .iter()
+                    .any(|&region| self.arena(region) == arena)
+                {
+                    continue;
+                }
+                if contexts.holder_count(group_idx, &digest) > 0 {
+                    keys.insert(Key(digest.0));
+                }
+            }
+        }
+        keys
     }
 
     /// Has the running requests that hold pages past the bound of `arena` give way: the
@@ -328,16 +400,33 @@ impl Scheduler {
         holders
     }
 
-    /// The host-tier store of `key` ended, `failed` or with the host holding its copy: the yields
-    /// that wait for it no longer do ([`Self::yield_kept`] then acts on those that wait for none).
-    pub(in crate::scheduler) fn bounds_stored(&mut self, key: &Key, failed: bool) {
+    /// Re-evaluates active `Message::Bound`s when a `Request::Release` or `Request::Detach`
+    /// completes (`Completion::Done`), because dropping a request's holder reference (`refs: 2 ->
+    /// 1`) on shared cached blocks produces no `Completion::Freed` yet unlocks both pre-resize
+    /// host offload (`held_at_start`) and `BufferPool::evict_past`.
+    pub(super) fn approach_bounds_on_release(&mut self) {
+        if self.bounds.iter().any(|bound| bound.reply.is_some()) {
+            self.approach_bounds(None);
+        }
+    }
+
+    /// The host-tier store of `key` ended, `failed` or with the host holding its copy: updates
+    /// both yielding bounds waiting on `keeping` and non-yielding bounds waiting on pre-resize
+    /// `offloading`, returning `true` when any bound's pre-resize offload set just drained to
+    /// empty so the caller re-runs [`Self::approach_bounds`].
+    pub(in crate::scheduler) fn bounds_stored(&mut self, key: &Key, failed: bool) -> bool {
+        let mut offload_drained = false;
         for bound in &mut self.bounds {
             if let Some((keys, failure)) = bound.keeping.as_mut()
                 && keys.remove(key)
             {
                 *failure |= failed;
             }
+            if bound.offloading.remove(key) && bound.offloading.is_empty() {
+                offload_drained = true;
+            }
         }
+        offload_drained
     }
 
     /// Makes the requests of every yield whose stores all ended give way
@@ -402,11 +491,13 @@ impl Scheduler {
             return;
         }
         let running = self.running_owners();
-        for index in 0..self.bounds.len() {
-            let (arena, bytes, is_bound) = (
+        let mut index = 0;
+        while index < self.bounds.len() {
+            let (arena, bytes, is_bound, yields) = (
                 self.bounds[index].arena,
                 self.bounds[index].bytes,
                 self.bounds[index].reply.is_some(),
+                self.bounds[index].yields,
             );
             let freed_relevant = match freed {
                 None => true,
@@ -424,6 +515,7 @@ impl Scheduler {
             // `held_eq`) and preserves every block still held by a running request.
             let (past, owners) = self.allocator.past(arena, bytes);
             if owners.iter().any(|owner| running.contains_key(owner)) {
+                index += 1;
                 continue;
             }
             // Any shrinking bound calls `BufferPool::evict_past`, which may evict published
@@ -432,11 +524,120 @@ impl Scheduler {
             // shrinking bound so the machine forgets evicted blocks before later maps pin them.
             let cached = past > 0 || bytes < self.allocator.bytes(arena);
             if !self.bounds[index].freed || self.resizing(arena) {
+                index += 1;
                 continue;
             }
-            self.bounds[index].freed = false;
+            // Before `Request::Resize` invokes `BufferPool::evict_past`, store any block from
+            // `held_at_start` that has now lost its last holder (`holder_count == 0`) to an
+            // attached host tier (`Input::Store`, preserving blocks below `bytes` on GPU while
+            // ensuring blocks evicted past `bytes` survive in host tier). Uses `cached` (not just
+            // local `past > 0`) so blocks placed by dual-arena publish or an earlier epoch past
+            // `bytes` are also protected before `evict_past`.
+            if is_bound && !yields && cached {
+                if !self.bounds[index].offloading.is_empty() {
+                    index += 1;
+                    continue;
+                }
+                if !self.bounds[index].held_at_start.is_empty() {
+                    if self.hosted.is_empty() && self.switch_hosted.is_empty() {
+                        self.bounds[index].held_at_start.clear();
+                    } else if self.offload_unheld_bound_blocks(arena) {
+                        index += 1;
+                        continue;
+                    }
+                }
+            }
+            if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
+                bound.freed = false;
+            }
             self.submit_resize(arena, bytes, Owed::Bound { evicts: cached });
+            index += 1;
         }
+    }
+
+    /// Offloads any blocks in the bound of `arena`'s `held_at_start` set that are now unheld
+    /// (`holder_count == 0`) and not yet in the host tier via `Input::Store`, returning `true` if
+    /// any host stores are now in flight and `Request::Resize` should wait for them to settle.
+    fn offload_unheld_bound_blocks(&mut self, arena: u32) -> bool {
+        let Some(pos) = self.bounds.iter().position(|bound| bound.arena == arena) else {
+            return false;
+        };
+        let tracked = self.bounds[pos].held_at_start.clone();
+        let contexts = self.serving.contexts();
+        let tier: HashSet<hlse_core::key::Key> = contexts
+            .tier_blocks()
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect();
+
+        // Aggregate per-key residency and total holders across all groups so a block pinned by a
+        // second group is not treated as unheld.
+        let mut resident: HashMap<Key, (usize, usize)> = HashMap::new();
+        for group_idx in 0..self.groups.len() {
+            for (digest, shared) in contexts.shared_blocks(group_idx) {
+                let Some(block) = shared.id else {
+                    continue;
+                };
+                let key = Key(digest.0);
+                if !tracked.contains(&key) {
+                    continue;
+                }
+                let holders = contexts.holder_count(group_idx, &digest);
+                resident
+                    .entry(key)
+                    .and_modify(|(_, count)| *count = count.saturating_add(holders))
+                    .or_insert((block, holders));
+            }
+        }
+
+        let mut prune = Vec::new();
+        let mut to_store = Vec::new();
+        let mut waiting = HashSet::new();
+        for key in tracked {
+            let digest = hlse_core::key::Key(key.0);
+            if tier.contains(&digest) {
+                prune.push(key);
+                continue;
+            }
+            let Some(&(block, holders)) = resident.get(&key) else {
+                // Already evicted or vanished from device cache.
+                prune.push(key);
+                continue;
+            };
+            if holders > 0 {
+                continue;
+            }
+            prune.push(key);
+            if self.storing.contains_key(&key) {
+                waiting.insert(key);
+            } else {
+                to_store.push((block, key));
+            }
+        }
+
+        if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
+            for key in prune {
+                bound.held_at_start.remove(&key);
+            }
+        }
+        if !to_store.is_empty() {
+            self.issuing = Some(HashSet::new());
+            for (block, key) in to_store {
+                self.offered.insert(key);
+                self.take(hlse_core::serving::Input::Store { block });
+            }
+            self.perform();
+            let issued = self.issuing.take().unwrap_or_default();
+            waiting.extend(issued);
+            self.flush_stores();
+        }
+        if waiting.is_empty() {
+            return false;
+        }
+        if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
+            bound.offloading.extend(waiting);
+        }
+        true
     }
 
     /// A `Resized` stated that arena `arena` takes `bytes`: its bound, when they are within it,
@@ -512,10 +713,9 @@ impl Scheduler {
     }
 
     /// Whether an arena group `index` takes context pages from has a `Message::Bound`
-    /// outstanding: its admissions read no cached block, which may lie past the bound, and a
-    /// lone decoding request short of pages waits for the bound's room. A held shrink
-    /// ([`Self::hold_shrink`]) counts for neither: every page and cached block of this engine
-    /// lies within it, and it takes no room from a request.
+    /// outstanding: a lone decoding request short of pages waits for the bound's room. A held
+    /// shrink ([`Self::hold_shrink`]) counts for neither: every page and cached block of this
+    /// engine lies within it, and it takes no room from a request.
     pub(super) fn bounded(&self, index: usize) -> bool {
         let Some(group) = self.groups.get(index) else {
             return false;
@@ -526,6 +726,29 @@ impl Scheduler {
                 self.bounds
                     .iter()
                     .any(|bound| bound.arena == arena && bound.reply.is_some())
+            })
+        })
+    }
+
+    /// Whether an active `Message::Bound` on group `index` requires new admissions to skip
+    /// reading the prefix cache (`Arrival::skip_reading_prefix_cache`).
+    ///
+    /// Yielding bounds (`yields == true`, generation update room) preempt holders past the bound
+    /// and rely on new arrivals not pinning cached blocks there, and custom deployment allocators
+    /// may not compact tail pages below a bound. Non-yielding bounds (such as switch-time reclaim)
+    /// under the built-in `slab` allocator compact pinned tail pages below the bound via
+    /// `Slabs::evacuate_tail`, so new arrivals continue reading both device and host prefix caches.
+    pub(super) fn bound_skips_prefix_read(&self, index: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        let builtin = self.allocator.uses_builtin();
+        self.contexts.iter().any(|&class| {
+            group.regions(class).iter().any(|&region| {
+                let arena = self.arena(region);
+                self.bounds.iter().any(|bound| {
+                    bound.arena == arena && bound.reply.is_some() && (bound.yields || !builtin)
+                })
             })
         })
     }
@@ -570,5 +793,656 @@ impl Scheduler {
     /// The units `bytes` of arena `arena` hold.
     fn units_of(&self, arena: u32, bytes: u64) -> u32 {
         u32::try_from(bytes / self.part(arena)).unwrap_or(u32::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU32;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use proto::config::{DeviceKind, KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
+    use proto::request::{
+        CachePolicy, FinishReason, GenerationFeatures, GenerationLimits, GenerationRequest,
+        MultimodalInputs, Request, RequestId as ProtoRequestId, SamplingParams,
+    };
+    use storage::runtime::{
+        Class, Completion, Context, Group, GroupId, Medium, Open, Opened, Page, Region, Registers,
+        Request as PoolRequest, RequestId as PoolRequestId, Segments,
+    };
+    use storage::{Key, QueuePair};
+
+    use crate::batch::cache::ContextPolicy;
+    use crate::batch::capacity::CapturedShapes;
+    use crate::batch::{
+        BatchOutput, CallOutput, CallStatus, Generations, ScheduleOutput, Shape, StepMode,
+        TimingCounters,
+    };
+    use crate::scheduler::types::tests::{built_in, capacity, tuned};
+    use crate::scheduler::{Bounded, Executor, Message, Scheduler};
+
+    const PAGE: u64 = 4096;
+
+    #[derive(Default)]
+    struct TestExecutor {
+        submitted: Arc<Mutex<Vec<ScheduleOutput>>>,
+        stamped: Arc<Mutex<Vec<PoolRequest>>>,
+    }
+
+    impl Executor for TestExecutor {
+        fn submit(&self, batch: ScheduleOutput) {
+            self.submitted.lock().unwrap().push(batch);
+        }
+
+        fn map(&self, _: GroupId, _: u32, _: PoolRequestId, _: Option<PoolRequest>, _: Completion) {
+        }
+
+        fn stamp(&self, _: GroupId, requests: Vec<PoolRequest>) {
+            self.stamped.lock().unwrap().extend(requests);
+        }
+    }
+
+    type TestHarness = (
+        Scheduler,
+        QueuePair,
+        Arc<Mutex<Vec<ScheduleOutput>>>,
+        Arc<Mutex<Vec<PoolRequest>>>,
+    );
+
+    fn make_scheduler() -> TestHarness {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 2,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 2), (1, 4)],
+            segments: vec![Segments::default(), Segments::default()],
+            limits: vec![4, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+
+        let mut cap = capacity();
+        cap.call_window = 1;
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+            Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+            Shape::decode(16, true),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            1,
+            BTreeMap::new(),
+        )
+        .remove(0);
+
+        let executor = TestExecutor::default();
+        let submitted = Arc::clone(&executor.submitted);
+        let stamped = Arc::clone(&executor.stamped);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(executor),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("scheduler builds on CPU");
+        (sched, pool, submitted, stamped)
+    }
+
+    fn flush_stamped(sched: &mut Scheduler, stamped: &Arc<Mutex<Vec<PoolRequest>>>) {
+        let reqs: Vec<PoolRequest> = std::mem::take(&mut *stamped.lock().unwrap());
+        if !reqs.is_empty() {
+            sched.apply(Message::Submit(reqs));
+            sched.step();
+        }
+    }
+
+    fn drain_requests(pool: &mut QueuePair) -> Vec<(PoolRequestId, PoolRequest)> {
+        let mut out = Vec::new();
+        let mut record = Vec::new();
+        while pool.next_request(&mut record).unwrap() {
+            out.push(PoolRequest::decode(&record).unwrap());
+        }
+        out
+    }
+
+    fn push_completion(pool: &mut QueuePair, id: PoolRequestId, completion: Completion) {
+        let mut record = Vec::new();
+        completion.encode(id, &mut record);
+        assert!(pool.complete(&record).unwrap());
+    }
+
+    fn finish_initial_listing(sched: &mut Scheduler, pool: &mut QueuePair) {
+        sched.step();
+        for (id, req) in drain_requests(pool) {
+            if matches!(req, PoolRequest::List) {
+                push_completion(pool, id, Completion::Listing { keys: Vec::new() });
+            }
+        }
+        sched.step();
+        let _ = drain_requests(pool);
+    }
+
+    fn gen_request(id: u64, prompt: Vec<u32>) -> Request {
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: ProtoRequestId(id),
+            trace: 0,
+            prompt_token_ids: prompt,
+            multimodal_inputs: MultimodalInputs::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        }))
+    }
+
+    /// Runs a 24-token prompt through its initial prefill step so block 0 (`16` tokens) is
+    /// committed into the cache while the request remains running and holding that block.
+    fn run_and_commit_prefix(
+        sched: &mut Scheduler,
+        pool: &mut QueuePair,
+        submitted: &Arc<Mutex<Vec<ScheduleOutput>>>,
+        stamped: &Arc<Mutex<Vec<PoolRequest>>>,
+        req_id: u64,
+        prompt: Vec<u32>,
+    ) -> Key {
+        sched.apply(Message::AddRequest(
+            gen_request(req_id, prompt),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        // Answer `Request::Attach` and `Request::Grow` (which `Pair` may emit in the same step
+        // or consecutive steps) until the scheduler submits the prefill batch.
+        let mut seen = Vec::new();
+        let batch = loop {
+            sched.step();
+            if let Some(batch) = submitted.lock().unwrap().pop() {
+                break batch;
+            }
+            let reqs = drain_requests(pool);
+            let mut progressed = false;
+            for (id, req) in reqs {
+                seen.push(req.clone());
+                match req {
+                    PoolRequest::Attach { .. } => {
+                        push_completion(pool, id, Completion::Attached { slot: 0 });
+                        progressed = true;
+                    }
+                    PoolRequest::Grow { items, .. } => {
+                        for (owner, reaches) in items {
+                            let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                            let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                                .iter()
+                                .flat_map(|&(class, through)| {
+                                    (0..through).map(move |at| {
+                                        (
+                                            class,
+                                            at,
+                                            vec![Page {
+                                                arena: 0,
+                                                offset: u64::from(at) * PAGE,
+                                                bytes: PAGE,
+                                            }],
+                                        )
+                                    })
+                                })
+                                .collect();
+                            push_completion(
+                                pool,
+                                id,
+                                Completion::Place {
+                                    owner,
+                                    through,
+                                    blocks,
+                                },
+                            );
+                        }
+                        progressed = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                progressed,
+                "prefill batch submitted; saw pool requests {seen:?}"
+            );
+        };
+        sched.apply(Message::Output(
+            batch,
+            Ok(BatchOutput {
+                calls: vec![CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: vec![99],
+                    committed: 24,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                }],
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+        sched.step();
+        flush_stamped(sched, stamped);
+
+        // Answer any follow-up decode `Grow` launched in the same step so no `Grow` stays
+        // unanswered in `Pair::outstanding` blocking later `Release`/`Detach`.
+        let mut commit_id = None;
+        let mut key = None;
+        for (id, req) in drain_requests(pool) {
+            match req {
+                PoolRequest::Commit { key: k, .. } => {
+                    commit_id = Some(id);
+                    key = Some(k);
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        push_completion(
+                            pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let commit_id = commit_id.expect("prefill crossing block boundary submits Request::Commit");
+        let key = key.expect("prefill crossing block boundary submits Request::Commit");
+        push_completion(pool, commit_id, Completion::Committed);
+        sched.step();
+        for (id, req) in drain_requests(pool) {
+            if let PoolRequest::Grow { items, .. } = req {
+                for (owner, reaches) in items {
+                    let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                    push_completion(
+                        pool,
+                        id,
+                        Completion::Place {
+                            owner,
+                            through,
+                            blocks: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+        sched.step();
+        let _ = drain_requests(pool);
+        key
+    }
+
+    fn finish_request(
+        sched: &mut Scheduler,
+        pool: &mut QueuePair,
+        submitted: &Arc<Mutex<Vec<ScheduleOutput>>>,
+        stamped: &Arc<Mutex<Vec<PoolRequest>>>,
+        req_id: u64,
+    ) -> bool {
+        sched.apply(Message::Cancel(ProtoRequestId(req_id), FinishReason::Stop));
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            let calls = (0..batch.requests.len())
+                .map(|_| CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: vec![100],
+                    committed: 25,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                })
+                .collect();
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        sched.step();
+        flush_stamped(sched, stamped);
+        let mut saw_release_or_detach = false;
+        let drained = drain_requests(pool);
+        for (id, req) in &drained {
+            if matches!(
+                req,
+                PoolRequest::Release { .. } | PoolRequest::Detach { .. }
+            ) {
+                saw_release_or_detach = true;
+                push_completion(pool, *id, Completion::Done);
+            }
+        }
+        if !saw_release_or_detach {
+            panic!(
+                "finish_request({req_id}) saw no Release/Detach; drained={drained:?}, \
+                 stamped={:?}, submitted_left={}, stopped={}, view={:?}, bounds_len={}",
+                stamped.lock().unwrap(),
+                submitted.lock().unwrap().len(),
+                sched.stopped,
+                sched.serving.view(req_id),
+                sched.bounds.len(),
+            );
+        }
+        sched.step();
+        saw_release_or_detach
+    }
+
+    #[test]
+    fn non_yielding_bound_keeps_prefix_cache_reads_while_yielding_bound_skips_them() {
+        let (mut sched, mut pool, submitted, stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let prompt: Vec<u32> = (1..=24).collect();
+        let key = run_and_commit_prefix(
+            &mut sched,
+            &mut pool,
+            &submitted,
+            &stamped,
+            1,
+            prompt.clone(),
+        );
+
+        // End request 1 so the cached prefix block stays resident in the cache for later arrivals.
+        assert!(finish_request(
+            &mut sched, &mut pool, &submitted, &stamped, 1
+        ));
+        let _ = drain_requests(&mut pool);
+
+        // Start a non-yielding switch-reclaim bound (`yields = false`) on arena 0 (`2 -> 1` unit).
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            1,
+            Instant::now() + Duration::from_secs(30),
+            false,
+            reply_tx,
+        ));
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        assert!(
+            sched.bounded(0),
+            "non-yielding bound still reports bounded(0) == true for relief"
+        );
+        assert!(
+            !sched.bound_skips_prefix_read(0),
+            "non-yielding bound under built-in slab allocator must not skip prefix cache reads"
+        );
+
+        // Request 2 with the same prefix MUST pin the cached block while the non-yielding bound
+        // is active.
+        sched.apply(Message::AddRequest(
+            gen_request(2, prompt.clone()),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        let pinned_key = reqs.iter().find_map(|(_, req)| match req {
+            PoolRequest::Pin { keys, .. } => keys.first().copied(),
+            _ => None,
+        });
+        assert_eq!(
+            pinned_key,
+            Some(key),
+            "arrival during non-yielding bound must read and pin cached prefix block: {reqs:?}"
+        );
+
+        // Now install a yielding bound (`yields = true`, generation update room): arrivals MUST
+        // skip reading the prefix cache.
+        let (reply_tx2, _reply_rx2) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            1,
+            Instant::now() + Duration::from_secs(30),
+            true,
+            reply_tx2,
+        ));
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        assert!(sched.bounded(0));
+        assert!(
+            sched.bound_skips_prefix_read(0),
+            "yielding bound must skip prefix cache reads"
+        );
+
+        sched.apply(Message::AddRequest(
+            gen_request(3, prompt),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        sched.step();
+        let reqs3 = drain_requests(&mut pool);
+        assert!(
+            !reqs3
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Pin { .. })),
+            "arrival during yielding bound must not pin cached prefix blocks: {reqs3:?}"
+        );
+    }
+
+    #[test]
+    fn non_yielding_bound_offloads_newly_unheld_blocks_before_resize_and_handles_store_shortage() {
+        let (mut sched, mut pool, submitted, stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Attach temporary switch host tier on class 0.
+        let (host_tx, host_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0], None, host_tx));
+        sched.step();
+        assert_eq!(host_rx.try_recv(), Ok(()));
+
+        // Request 1 commits block 0 and keeps holding it (`holder_count == 1`).
+        let prompt: Vec<u32> = (10..34).collect();
+        let key = run_and_commit_prefix(&mut sched, &mut pool, &submitted, &stamped, 1, prompt);
+
+        // Start a non-yielding bound (`2 -> 1` unit) while Request 1 holds `key`.
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            1,
+            Instant::now() + Duration::from_secs(30),
+            false,
+            bound_tx,
+        ));
+        // Answer the initial `Lease`, short `Resize` (still `2 * PAGE` because Request 1 pins it),
+        // and the post-resize `relist_shrunk()` `List` so no `List` stays outstanding blocking
+        // `Pair::post`.
+        for _ in 0..3 {
+            sched.step();
+            let batch = drain_requests(&mut pool);
+            if batch.is_empty() {
+                break;
+            }
+            for (id, req) in batch {
+                match req {
+                    PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                    PoolRequest::Resize { arena: 0, .. } => {
+                        push_completion(&mut pool, id, Completion::Resized { bytes: 2 * PAGE });
+                    }
+                    PoolRequest::List => {
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Listing {
+                                keys: vec![(key, 0, 16, 0, 1, 0)],
+                            },
+                        );
+                    }
+                    PoolRequest::Grow { items, .. } => {
+                        for (owner, reaches) in items {
+                            let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                            push_completion(
+                                &mut pool,
+                                id,
+                                Completion::Place {
+                                    owner,
+                                    through,
+                                    blocks: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Cancel Request 1 (completing any in-flight decode batch so the request finishes and
+        // drops `key`'s `holder_count` from `1 -> 0` mid-bound).
+        assert!(
+            finish_request(&mut sched, &mut pool, &submitted, &stamped, 1),
+            "cancelling Request 1 must emit Release/Detach"
+        );
+
+        // Scheduler MUST submit `Request::Store` for `key` BEFORE submitting `Request::Resize`.
+        let after_unhold = drain_requests(&mut pool);
+        let store_id = after_unhold
+            .iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Store {
+                    keys,
+                    tier: Medium::Host,
+                    ..
+                } if keys.contains(&key) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "newly unheld bound block must be stored to host before Resize; \
+                     after_unhold={after_unhold:?}"
+                )
+            });
+        assert!(
+            !after_unhold
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Resize { .. })),
+            "Request::Resize must wait until pre-resize host Store completes: {after_unhold:?}"
+        );
+
+        // Simulate host-tier `Shortage` on `Store`: bound MUST still proceed to `Request::Resize`
+        // and settle `Bounded::Reached(1)` without deadlocking.
+        push_completion(&mut pool, store_id, Completion::Shortage { owner: None });
+        sched.step();
+        let after_shortage = drain_requests(&mut pool);
+        let resize_id = after_shortage
+            .iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Resize {
+                    arena: 0,
+                    bytes: PAGE,
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("Resize must proceed immediately after pre-resize Store fails with Shortage");
+        push_completion(&mut pool, resize_id, Completion::Resized { bytes: PAGE });
+        sched.step();
+        assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
     }
 }

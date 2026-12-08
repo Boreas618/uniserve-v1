@@ -1,8 +1,9 @@
 //! Host-tier prefix caching: listing, loading, storing, demotion, and tail-copy completion.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
+use crossbeam_channel::Sender;
 use hlse_core::contexts::KeyForm;
 use hlse_core::serving::{Catalogue, Input, Load, Store};
 use proto::request::RequestId;
@@ -11,6 +12,41 @@ use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::{Listing, Scheduler};
 use super::{Loading, StoreEnd};
+
+/// Upper bound on keys submitted in a single pre-detach Host->Device reload wave so each wave
+/// fits cleanly inside `copy_budget` and any slot page table.
+const MAX_RELOAD_WAVE_KEYS: usize = 64;
+
+/// Event-driven Host->Device reload executed during `Message::DetachHost` before dropping
+/// temporary switch-time host regions, restoring surviving host-only prefix blocks (prioritizing
+/// overwritten `KeyForm::Snapshot` checkpoints) into free GPU cache capacity without evicting live
+/// GPU blocks or preempting requests.
+pub(in crate::scheduler) struct SwitchHostDetach {
+    /// Original class filter passed to `Message::DetachHost` (`empty` detaches all `switch_hosted`).
+    classes: Vec<u8>,
+    /// Reply channel sent once reload (if any), catalogue relist, and `ForgetTier` finish.
+    reply: Sender<()>,
+    /// `(group_index, temporary_owner)` attached to receive `Request::Load` copies (`None` once
+    /// detached).
+    owner: Option<(usize, OwnerId)>,
+    /// Remaining host-only `(class, key)` blocks to reload onto GPU (overwritten snapshots first).
+    queue: VecDeque<(u8, Key)>,
+    /// Classes whose reload stopped early because the device arena filled or returned `Shortage`.
+    stopped_classes: HashSet<u8>,
+    /// Active wave's in-flight `Request::Load` positions: `(class, at) -> (key, settled)` where
+    /// `Some(true)` indicates `owner` holds the loaded position and needs `Request::Release`, and
+    /// `Some(false)` indicates `owner` holds nothing at `(class, at)`.
+    in_flight: HashMap<(u8, u32), (Key, Option<bool>)>,
+    /// Count of coalesced `Request::Release` RPCs still pending for the just-finished wave.
+    pending_releases: usize,
+    /// Remaining `Listing::Catalogue` completions before finalizing detach after reload so
+    /// `Serving` learns every reloaded device block before `ForgetTier` drops the host tier.
+    awaiting_catalogue: Option<usize>,
+    reloaded: usize,
+    skipped: usize,
+    stopped_short: usize,
+    started: Instant,
+}
 
 impl Scheduler {
     /// The pool's listing of the blocks it holds, the answer to the oldest `List` submitted.
@@ -47,6 +83,7 @@ impl Scheduler {
             }
             Some(Listing::Catalogue { forget, asked }) => {
                 self.catalogued(completion, forget, asked);
+                self.switch_host_detach_catalogued();
                 // The first catalogue answered, refused or not, admits the waiting requests.
                 return !std::mem::replace(&mut self.catalogue_known, true);
             }
@@ -134,7 +171,9 @@ impl Scheduler {
             if let (true, Some(context)) =
                 (loadable, self.contexts.iter().position(|of| *of == class))
             {
-                let form = if decls.get(context).is_some_and(|decl| decl.by_content) {
+                let form = if self.overwritten.contains(&class) {
+                    KeyForm::Snapshot
+                } else if decls.get(context).is_some_and(|decl| decl.by_content) {
                     KeyForm::Content
                 } else {
                     KeyForm::Prefix
@@ -390,6 +429,9 @@ impl Scheduler {
     /// the request finds cached independent of the device's occupancy. A block of a load that
     /// gives way is not loaded.
     pub(super) fn load_short(&mut self, owner: OwnerId, class: u8, at: u32) {
+        if self.switch_host_detach_short(owner, class, at) {
+            return;
+        }
         let Some(position) = self
             .loading
             .iter()
@@ -465,6 +507,7 @@ impl Scheduler {
             self.pair.submit(load);
         }
         self.start_loads();
+        self.advance_switch_host_detach();
     }
 
     /// The pool's answer to a block's `Load` of `owner`, at `(class, at)`: loaded (`Some`), the
@@ -472,6 +515,9 @@ impl Scheduler {
     /// (`Some(false)`), or not loaded (`None`). A `Load` whose blocks are all answered ends
     /// ([`Scheduler::finish_load`]).
     pub(super) fn loaded(&mut self, owner: OwnerId, class: u8, at: u32, loaded: Option<bool>) {
+        if self.switch_host_detach_loaded(owner, class, at, loaded) {
+            return;
+        }
         let ok = loaded.is_some();
         let Some(position) = self.loading.iter().position(|loading| {
             loading.owner == owner
@@ -695,14 +741,20 @@ impl Scheduler {
             {
                 self.load_room();
             }
-            (
-                Some(
-                    runtime::Request::Release { .. }
-                    | runtime::Request::Detach { .. }
-                    | runtime::Request::Resize { .. },
-                ),
-                Completion::Done | Completion::Resized { .. },
-            ) => self.load_room(),
+            (Some(runtime::Request::Release { owner, .. }), completion) => {
+                self.switch_host_detach_released(*owner);
+                if matches!(completion, Completion::Done) {
+                    self.load_room();
+                    self.approach_bounds_on_release();
+                }
+            }
+            (Some(runtime::Request::Detach { .. }), Completion::Done) => {
+                self.load_room();
+                self.approach_bounds_on_release();
+            }
+            (Some(runtime::Request::Resize { .. }), Completion::Resized { .. }) => {
+                self.load_room();
+            }
             (Some(runtime::Request::Finish { copy, .. }), completion)
                 if self.load_copies.contains_key(&copy.0) =>
             {
@@ -770,6 +822,7 @@ impl Scheduler {
     /// ended is replied to with the blocks it demoted, and a drain no store holds back any more
     /// is responded to.
     pub(super) fn stored(&mut self, ended: impl IntoIterator<Item = (Key, StoreEnd)>) {
+        let mut offload_drained = false;
         for (key, end) in ended {
             let block_bytes = self
                 .store_key_bytes
@@ -817,7 +870,7 @@ impl Scheduler {
                 }
                 demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
             }
-            self.bounds_stored(&key, end == StoreEnd::Failed);
+            offload_drained |= self.bounds_stored(&key, end == StoreEnd::Failed);
         }
         // The reclaimed blocks whose stores ended give their device pages back now.
         if !self.behind_stores.is_empty() {
@@ -833,6 +886,9 @@ impl Scheduler {
         }
         self.perform();
         self.flush_evicts();
+        if offload_drained {
+            self.approach_bounds(None);
+        }
         self.reply_to_demote();
         self.yield_kept();
         self.respond_to_drain();
@@ -955,5 +1011,1331 @@ impl Scheduler {
                     .map(|&(bytes, _)| bytes)
                     .fold(0u64, u64::saturating_add)
             })
+    }
+
+    /// `Message::DetachHost`: when serving (not draining), reloads surviving host-only blocks of
+    /// the detaching temporary switch-host classes back into free GPU cache capacity (prioritizing
+    /// overwritten `KeyForm::Snapshot` checkpoints, never evicting live GPU blocks or preempting
+    /// requests), refreshes the scheduler catalogue so `Serving` learns them on GPU, and then
+    /// forgets the detached host tier and replies.
+    pub(in crate::scheduler) fn detach_host(&mut self, classes: Vec<u8>, reply: Sender<()>) {
+        if let Some(earlier) = self.detaching_host.take() {
+            if let Some((home, owner)) = earlier.owner {
+                self.detaching.insert(owner, home);
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+            }
+            self.finalize_detach_host(&earlier.classes, earlier.reply);
+        }
+
+        let detaching: Vec<u8> = if classes.is_empty() {
+            self.switch_hosted
+                .iter()
+                .copied()
+                .filter(|c| !self.hosted.contains(c))
+                .collect()
+        } else {
+            classes
+                .iter()
+                .copied()
+                .filter(|c| self.switch_hosted.contains(c) && !self.hosted.contains(c))
+                .collect()
+        };
+
+        if detaching.is_empty()
+            || self.draining.is_some()
+            || self.paused
+            || self.stopped
+            || self.groups.is_empty()
+        {
+            self.finalize_detach_host(&classes, reply);
+            return;
+        }
+
+        let Some(home) = (0..self.groups.len())
+            .filter(|&index| self.groups[index].held < self.slots(index))
+            .max_by_key(|&index| self.slots(index) - self.groups[index].held)
+        else {
+            self.finalize_detach_host(&classes, reply);
+            return;
+        };
+
+        let queue = self.host_only_blocks_for_detach(home, &detaching);
+        if queue.is_empty() {
+            self.finalize_detach_host(&classes, reply);
+            return;
+        }
+
+        let owner = OwnerId(self.next_owner);
+        self.next_owner += 1;
+        let group = self.groups[home].id();
+        self.groups[home].held += 1;
+        self.pair.submit(runtime::Request::Attach { owner, group });
+
+        self.detaching_host = Some(SwitchHostDetach {
+            classes,
+            reply,
+            owner: Some((home, owner)),
+            queue,
+            stopped_classes: HashSet::new(),
+            in_flight: HashMap::new(),
+            pending_releases: 0,
+            awaiting_catalogue: None,
+            reloaded: 0,
+            skipped: 0,
+            stopped_short: 0,
+            started: Instant::now(),
+        });
+        self.advance_switch_host_detach();
+    }
+
+    /// Aborts any remaining pre-detach Host->Device reload waves once a drain begins so drain
+    /// never waits behind best-effort host-tier reload.
+    pub(in crate::scheduler) fn abort_switch_host_detach(&mut self) {
+        let Some(detach) = self.detaching_host.as_mut() else {
+            return;
+        };
+        detach.stopped_short = detach.stopped_short.saturating_add(detach.queue.len());
+        detach.queue.clear();
+        let finalize_now = detach.awaiting_catalogue.is_some()
+            || (detach.in_flight.is_empty() && detach.pending_releases == 0);
+        if finalize_now && let Some(mut detach) = self.detaching_host.take() {
+            if let Some((home, owner)) = detach.owner.take() {
+                self.detaching.insert(owner, home);
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+            }
+            self.finalize_detach_host(&detach.classes, detach.reply);
+        }
+    }
+
+    /// Collects host-tier blocks of `detaching` classes that are not currently resident on GPU in
+    /// `home`, ordered with overwritten `KeyForm::Snapshot` checkpoints first so hybrid models
+    /// restore their recurrent checkpoints before appended KV blocks.
+    fn host_only_blocks_for_detach(&self, home: usize, detaching: &[u8]) -> VecDeque<(u8, Key)> {
+        let contexts = self.serving.contexts();
+        let resident: HashSet<hlse_core::key::Key> = contexts
+            .shared_blocks(home)
+            .into_iter()
+            .filter_map(|(digest, shared)| shared.id.map(|_| digest))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut snapshots = Vec::new();
+        let mut prefixes = Vec::new();
+        for (digest, shared) in contexts.tier_blocks() {
+            if resident.contains(&digest) {
+                continue;
+            }
+            let Some(&class) = self.contexts.get(shared.ctx) else {
+                continue;
+            };
+            if !detaching.contains(&class) {
+                continue;
+            }
+            let key = Key(digest.0);
+            if !seen.insert(key) {
+                continue;
+            }
+            if self.overwritten.contains(&class) {
+                snapshots.push((class, key));
+            } else {
+                prefixes.push((class, key));
+            }
+        }
+        let mut queue = VecDeque::with_capacity(snapshots.len() + prefixes.len());
+        queue.extend(snapshots);
+        queue.extend(prefixes);
+        queue
+    }
+
+    /// Drives the next Host->Device reload wave for an active [`SwitchHostDetach`], bounded by
+    /// exact free device allocator bytes and `copy_budget`, or finishes reload and submits
+    /// `Detach` + `List` once all eligible blocks have been processed.
+    pub(super) fn advance_switch_host_detach(&mut self) {
+        let (home, owner) = match self.detaching_host.as_ref() {
+            Some(detach)
+                if detach.awaiting_catalogue.is_none()
+                    && detach.in_flight.is_empty()
+                    && detach.pending_releases == 0 =>
+            {
+                let Some(owner) = detach.owner else {
+                    return;
+                };
+                owner
+            }
+            _ => return,
+        };
+
+        if self.draining.is_some() || self.paused || self.stopped {
+            if let Some(detach) = self.detaching_host.as_mut() {
+                detach.stopped_short = detach.stopped_short.saturating_add(detach.queue.len());
+                detach.queue.clear();
+            }
+            self.finish_switch_host_detach_loads();
+            return;
+        }
+
+        let max_blocks =
+            (self.groups[home].capacity.max_model_len as usize / self.block_size.max(1)).max(1);
+        let group_id = self.groups[home].id();
+        let group_busy =
+            self.groups[home].in_flight > 0 || self.pending_carriers.contains_key(&group_id);
+
+        loop {
+            let next_class = {
+                let Some(detach) = self.detaching_host.as_mut() else {
+                    return;
+                };
+                while let Some(&(class, _)) = detach.queue.front() {
+                    if detach.stopped_classes.contains(&class) {
+                        detach.queue.pop_front();
+                        detach.stopped_short += 1;
+                    } else {
+                        break;
+                    }
+                }
+                detach.queue.front().map(|&(class, _)| class)
+            };
+
+            let Some(class) = next_class else {
+                self.finish_switch_host_detach_loads();
+                return;
+            };
+
+            let block_bytes = self.class_block_bytes(class).max(1);
+            let regions = self.groups[home].regions(class);
+            let Some(&rw_region) = regions.first() else {
+                if let Some(detach) = self.detaching_host.as_mut() {
+                    detach.stopped_classes.insert(class);
+                }
+                continue;
+            };
+            let rw_arena = self.arena(rw_region);
+            let ro_arena = regions.get(1).map(|&region| self.arena(region));
+
+            // In dual-arena mode, reloaded blocks publish into `ro` (`publish_block_if_dual`);
+            // bound total reload strictly by exact free `ro` bytes so we never evict GPU cache.
+            let by_ro = if let Some(ro) = ro_arena {
+                let (held, capacity) = self.allocator.usage(ro);
+                let free = capacity.saturating_sub(held);
+                if free < block_bytes {
+                    if let Some(detach) = self.detaching_host.as_mut() {
+                        detach.stopped_classes.insert(class);
+                    }
+                    continue;
+                }
+                usize::try_from(free / block_bytes).unwrap_or(usize::MAX)
+            } else {
+                usize::MAX
+            };
+
+            let (rw_held, rw_cap) = self.allocator.usage(rw_arena);
+            let rw_free = rw_cap.saturating_sub(rw_held);
+            if rw_free < block_bytes {
+                // In dual-arena mode, a previous wave's `publish_block_if_dual` `Move` may still
+                // be draining `rw -> ro` on the active/pending carrier batch; wait for its `Freed`
+                // or batch completion before giving up on `class`.
+                if ro_arena.is_some() && group_busy {
+                    return;
+                }
+                if let Some(detach) = self.detaching_host.as_mut() {
+                    detach.stopped_classes.insert(class);
+                }
+                continue;
+            }
+
+            let by_rw = usize::try_from(rw_free / block_bytes).unwrap_or(usize::MAX);
+            let by_budget = usize::try_from(self.budget.copy_budget / block_bytes)
+                .unwrap_or(usize::MAX)
+                .max(1);
+            let limit = by_budget
+                .min(by_rw)
+                .min(by_ro)
+                .min(max_blocks)
+                .min(MAX_RELOAD_WAVE_KEYS);
+
+            let mut wave = Vec::with_capacity(limit);
+            if let Some(detach) = self.detaching_host.as_mut() {
+                while wave.len() < limit
+                    && detach
+                        .queue
+                        .front()
+                        .is_some_and(|&(queued_class, _)| queued_class == class)
+                {
+                    if let Some((_, key)) = detach.queue.pop_front() {
+                        wave.push(key);
+                    }
+                }
+            }
+            if wave.is_empty() {
+                continue;
+            }
+
+            // Overwritten checkpoints live at column `1..=max_blocks`; appended blocks at `0..`.
+            let base_at: u32 = if self.overwritten.contains(&class) {
+                1
+            } else {
+                0
+            };
+            for (offset, key) in wave.into_iter().enumerate() {
+                let at = base_at.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
+                self.pair.submit(runtime::Request::Load {
+                    owner,
+                    class,
+                    at,
+                    keys: vec![key],
+                });
+                if let Some(detach) = self.detaching_host.as_mut() {
+                    detach.in_flight.insert((class, at), (key, None));
+                }
+            }
+            return;
+        }
+    }
+
+    /// Handles `Load` / `Finish` completions for an active [`SwitchHostDetach`] reload owner.
+    fn switch_host_detach_loaded(
+        &mut self,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        loaded: Option<bool>,
+    ) -> bool {
+        let wave_done = {
+            let Some(detach) = self.detaching_host.as_mut() else {
+                return false;
+            };
+            if detach.owner.map(|(_, o)| o) != Some(owner) {
+                return false;
+            }
+            if let Some((_, settled)) = detach.in_flight.get_mut(&(class, at)) {
+                match loaded {
+                    Some(true) => {
+                        detach.reloaded += 1;
+                        *settled = Some(true);
+                    }
+                    Some(false) => {
+                        detach.skipped += 1;
+                        *settled = Some(false);
+                    }
+                    None => {
+                        detach.stopped_short += 1;
+                        *settled = Some(false);
+                    }
+                }
+            }
+            !detach.in_flight.is_empty()
+                && detach
+                    .in_flight
+                    .values()
+                    .all(|(_, settled)| settled.is_some())
+        };
+        if wave_done {
+            self.settle_switch_host_detach_wave();
+        }
+        true
+    }
+
+    /// Handles `Completion::Shortage` for an active [`SwitchHostDetach`] reload owner without
+    /// evicting live GPU blocks or preempting requests: stops further reload for `class`.
+    fn switch_host_detach_short(&mut self, owner: OwnerId, class: u8, at: u32) -> bool {
+        let wave_done = {
+            let Some(detach) = self.detaching_host.as_mut() else {
+                return false;
+            };
+            if detach.owner.map(|(_, o)| o) != Some(owner) {
+                return false;
+            }
+            detach.stopped_classes.insert(class);
+            if let Some((_, settled)) = detach.in_flight.get_mut(&(class, at)) {
+                detach.stopped_short += 1;
+                *settled = Some(false);
+            }
+            !detach.in_flight.is_empty()
+                && detach
+                    .in_flight
+                    .values()
+                    .all(|(_, settled)| settled.is_some())
+        };
+        if wave_done {
+            self.settle_switch_host_detach_wave();
+        }
+        true
+    }
+
+    /// Releases positions filled by the completed reload wave so `owner`'s reference drops while
+    /// newly loaded shared blocks remain cached on GPU (`refs: 2 -> 1`) and positions `0..` / `1..=`
+    /// can be reused by the next wave.
+    fn settle_switch_host_detach_wave(&mut self) {
+        let (owner, mut positions) = {
+            let Some(detach) = self.detaching_host.as_mut() else {
+                return;
+            };
+            let Some((_, owner)) = detach.owner else {
+                return;
+            };
+            let positions: Vec<(u8, u32)> = detach
+                .in_flight
+                .drain()
+                .filter_map(|(pos, (_, settled))| (settled == Some(true)).then_some(pos))
+                .collect();
+            (owner, positions)
+        };
+        if positions.is_empty() {
+            self.advance_switch_host_detach();
+            return;
+        }
+        positions.sort_unstable();
+        let mut runs: Vec<(u8, u32, u32)> = Vec::new();
+        for (class, at) in positions {
+            match runs.last_mut() {
+                Some((last_class, start, count))
+                    if *last_class == class && start.checked_add(*count) == Some(at) =>
+                {
+                    *count += 1;
+                }
+                _ => runs.push((class, at, 1)),
+            }
+        }
+        if let Some(detach) = self.detaching_host.as_mut() {
+            detach.pending_releases = runs.len();
+        }
+        for (class, at, count) in runs {
+            self.pair.submit(runtime::Request::Release {
+                owner,
+                class,
+                at,
+                count,
+                after: Vec::new(),
+            });
+        }
+    }
+
+    /// Tracks `Request::Release` completion for an active [`SwitchHostDetach`] reload owner.
+    fn switch_host_detach_released(&mut self, owner: OwnerId) {
+        let ready = {
+            let Some(detach) = self.detaching_host.as_mut() else {
+                return;
+            };
+            if detach.owner.map(|(_, o)| o) != Some(owner) || detach.pending_releases == 0 {
+                return;
+            }
+            detach.pending_releases -= 1;
+            detach.pending_releases == 0
+        };
+        if ready {
+            self.advance_switch_host_detach();
+        }
+    }
+
+    /// Detaches the temporary reload owner and, when any block was reloaded onto GPU while not
+    /// draining, lists the pool catalogue so `Serving` learns the newly GPU-resident blocks before
+    /// `ForgetTier` removes the temporary host tier.
+    fn finish_switch_host_detach_loads(&mut self) {
+        let (owner, reloaded, skip_catalogue) = {
+            let Some(detach) = self.detaching_host.as_mut() else {
+                return;
+            };
+            (
+                detach.owner.take(),
+                detach.reloaded,
+                self.draining.is_some() || self.paused || self.stopped,
+            )
+        };
+        if let Some((home, owner)) = owner {
+            self.detaching.insert(owner, home);
+            self.pair.submit(runtime::Request::Detach {
+                owner,
+                after: Vec::new(),
+            });
+        }
+        if reloaded > 0 && !skip_catalogue {
+            let prior_catalogues = self
+                .listing
+                .iter()
+                .filter(|listing| matches!(listing, Listing::Catalogue { .. }))
+                .count();
+            if let Some(detach) = self.detaching_host.as_mut() {
+                detach.awaiting_catalogue = Some(prior_catalogues + 1);
+            }
+            self.list_catalogue(false);
+            return;
+        }
+        if let Some(detach) = self.detaching_host.take() {
+            tracing::info!(
+                scheduler = self.index,
+                reloaded = detach.reloaded,
+                skipped = detach.skipped,
+                stopped_short = detach.stopped_short,
+                elapsed_ms = detach.started.elapsed().as_secs_f64() * 1e3,
+                "finished pre-detach switch-host reload check"
+            );
+            self.finalize_detach_host(&detach.classes, detach.reply);
+        }
+    }
+
+    /// Called right after `catalogued(...)` completes a `Listing::Catalogue`: finalizes a waiting
+    /// [`SwitchHostDetach`] once its post-reload catalogue listing has been learned.
+    fn switch_host_detach_catalogued(&mut self) {
+        let done = match self.detaching_host.as_mut() {
+            Some(detach) => match detach.awaiting_catalogue.as_mut() {
+                Some(remaining) => {
+                    *remaining = remaining.saturating_sub(1);
+                    *remaining == 0
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if done && let Some(detach) = self.detaching_host.take() {
+            tracing::info!(
+                scheduler = self.index,
+                reloaded = detach.reloaded,
+                skipped = detach.skipped,
+                stopped_short = detach.stopped_short,
+                elapsed_ms = detach.started.elapsed().as_secs_f64() * 1e3,
+                "reloaded switch-host blocks to GPU before detaching temporary host tier"
+            );
+            self.finalize_detach_host(&detach.classes, detach.reply);
+        }
+    }
+
+    /// Drops `classes` (or all classes when empty) from `self.switch_hosted`, emits
+    /// `Input::ForgetTier` for tier blocks whose classes no longer have a host tier, clears stale
+    /// offer tracking, and replies to `Message::DetachHost`.
+    fn finalize_detach_host(&mut self, classes: &[u8], reply: Sender<()>) {
+        if classes.is_empty() {
+            self.switch_hosted.clear();
+        } else {
+            self.switch_hosted.retain(|c| !classes.contains(c));
+        }
+        // Drop every host-tier block belonging to a class that no longer has any attached host
+        // tier (`hosted` or `switch_hosted`), so future arrivals never try to `Load` from a
+        // detached host region and subsequent switches actually store recomputed blocks into their
+        // fresh host region.
+        let digests: Vec<hlse_core::key::Key> = self
+            .serving
+            .contexts()
+            .tier_blocks()
+            .into_iter()
+            .filter(|(_, shared)| {
+                self.contexts.get(shared.ctx).is_some_and(|class| {
+                    !self.hosted.contains(class) && !self.switch_hosted.contains(class)
+                })
+            })
+            .map(|(digest, _)| digest)
+            .collect();
+        for digest in &digests {
+            let key = storage::Key(digest.0);
+            self.offered.remove(&key);
+            self.unfilled_loaded.remove(&key);
+        }
+        if !digests.is_empty() {
+            self.take(Input::ForgetTier { digests });
+            self.perform();
+        }
+        // If steady-state `hosted` is empty, forget remaining offered keys so a later switch can
+        // re-offload blocks into a fresh temporary host region.
+        if self.hosted.is_empty() && self.switch_hosted.is_empty() {
+            self.offered.clear();
+            self.unfilled_loaded.clear();
+        }
+        let _ = reply.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU32;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use hlse_core::contexts::KeyForm;
+    use proto::config::{DeviceKind, KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
+    use proto::request::{
+        CachePolicy, GenerationFeatures, GenerationLimits, GenerationRequest, MigrationCause,
+        MultimodalInputs, Request, RequestId as ProtoRequestId, SamplingParams,
+    };
+    use storage::runtime::{
+        Class, Completion, Context, Group, GroupId, Medium, Open, Opened, Page, Region, Registers,
+        Request as PoolRequest, RequestId as PoolRequestId, Segments,
+    };
+    use storage::{Key, QueuePair};
+
+    use crate::batch::cache::ContextPolicy;
+    use crate::batch::capacity::CapturedShapes;
+    use crate::batch::{
+        BatchOutput, CallOutput, CallStatus, Generations, ScheduleOutput, Shape, StepMode,
+        TimingCounters,
+    };
+    use crate::scheduler::types::tests::{built_in, capacity, tuned};
+    use crate::scheduler::{Executor, Message, Scheduler};
+
+    const PAGE: u64 = 4096;
+
+    #[derive(Default)]
+    struct TestExecutor {
+        submitted: Arc<Mutex<Vec<ScheduleOutput>>>,
+        stamped: Arc<Mutex<Vec<PoolRequest>>>,
+    }
+
+    impl Executor for TestExecutor {
+        fn submit(&self, batch: ScheduleOutput) {
+            self.submitted.lock().unwrap().push(batch);
+        }
+
+        fn map(&self, _: GroupId, _: u32, _: PoolRequestId, _: Option<PoolRequest>, _: Completion) {
+        }
+
+        fn stamp(&self, _: GroupId, requests: Vec<PoolRequest>) {
+            self.stamped.lock().unwrap().extend(requests);
+        }
+    }
+
+    type TestHarness = (
+        Scheduler,
+        QueuePair,
+        Arc<Mutex<Vec<ScheduleOutput>>>,
+        Arc<Mutex<Vec<PoolRequest>>>,
+    );
+
+    /// Hybrid scheduler with class 0 (`Appended`, arena 0) + class 1 (`Overwritten`, arena 1),
+    /// matching hybrid attention + GDN state-checkpoint deployments with `host_tier = false`.
+    fn make_hybrid_scheduler() -> TestHarness {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv-appended".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-appended".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 8,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-state".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-state".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: 8,
+                    limit: 8,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Overwritten),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], vec![1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 8), (1, 8), (2, 4)],
+            segments: vec![
+                Segments::default(),
+                Segments::default(),
+                Segments::default(),
+            ],
+            limits: vec![8, 8, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+
+        let mut cap = capacity();
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![
+            (ContextPolicy::append(), 16),
+            (ContextPolicy::overwrite(), 16),
+        ];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+            Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+            Shape::decode(16, true),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            2,
+            BTreeMap::new(),
+        )
+        .remove(0);
+
+        let executor = TestExecutor::default();
+        let submitted = Arc::clone(&executor.submitted);
+        let stamped = Arc::clone(&executor.stamped);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(executor),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("hybrid scheduler builds on CPU");
+        (sched, pool, submitted, stamped)
+    }
+
+    fn flush_stamped(sched: &mut Scheduler, stamped: &Arc<Mutex<Vec<PoolRequest>>>) {
+        let reqs: Vec<PoolRequest> = std::mem::take(&mut *stamped.lock().unwrap());
+        if !reqs.is_empty() {
+            sched.apply(Message::Submit(reqs));
+            sched.step();
+        }
+    }
+
+    fn drain_requests(pool: &mut QueuePair) -> Vec<(PoolRequestId, PoolRequest)> {
+        let mut out = Vec::new();
+        let mut record = Vec::new();
+        while pool.next_request(&mut record).unwrap() {
+            out.push(PoolRequest::decode(&record).unwrap());
+        }
+        out
+    }
+
+    fn push_completion(pool: &mut QueuePair, id: PoolRequestId, completion: Completion) {
+        let mut record = Vec::new();
+        completion.encode(id, &mut record);
+        assert!(pool.complete(&record).unwrap());
+    }
+
+    fn finish_listing(
+        sched: &mut Scheduler,
+        pool: &mut QueuePair,
+        keys: Vec<(Key, u8, u16, u8, u64, u64)>,
+    ) {
+        sched.step();
+        for (id, req) in drain_requests(pool) {
+            if matches!(req, PoolRequest::List) {
+                push_completion(pool, id, Completion::Listing { keys: keys.clone() });
+            }
+        }
+        sched.step();
+        let _ = drain_requests(pool);
+    }
+
+    fn gen_request(id: u64, prompt: Vec<u32>) -> Request {
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: ProtoRequestId(id),
+            trace: 0,
+            prompt_token_ids: prompt,
+            multimodal_inputs: MultimodalInputs::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+        }))
+    }
+
+    /// Discovers the exact prefix (class 0) and overwritten snapshot (class 1) block keys that
+    /// `Serving` derives for `prompt` (24 tokens -> block 0 of 16 tokens) by running one prefill
+    /// step on a scratch hybrid scheduler.
+    fn derive_hybrid_block_keys(prompt: &[u32]) -> (Key, Key) {
+        let (mut sched, mut pool, submitted, stamped) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        sched.apply(Message::AddRequest(
+            gen_request(1, prompt.to_vec()),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        let mut seen = Vec::new();
+        let batch = loop {
+            sched.step();
+            if let Some(batch) = submitted.lock().unwrap().pop() {
+                break batch;
+            }
+            let reqs = drain_requests(&mut pool);
+            let mut progressed = false;
+            for (id, req) in reqs {
+                seen.push(req.clone());
+                match req {
+                    PoolRequest::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                        progressed = true;
+                    }
+                    PoolRequest::Grow { items, .. } => {
+                        for (owner, reaches) in items {
+                            let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                            let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                                .iter()
+                                .flat_map(|&(class, through)| {
+                                    (0..through).map(move |at| {
+                                        (
+                                            class,
+                                            at,
+                                            vec![Page {
+                                                arena: u32::from(class),
+                                                offset: u64::from(at) * PAGE,
+                                                bytes: PAGE,
+                                            }],
+                                        )
+                                    })
+                                })
+                                .collect();
+                            push_completion(
+                                &mut pool,
+                                id,
+                                Completion::Place {
+                                    owner,
+                                    through,
+                                    blocks,
+                                },
+                            );
+                        }
+                        progressed = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                progressed,
+                "prefill batch submitted; saw pool requests {seen:?}"
+            );
+        };
+        sched.apply(Message::Output(
+            batch,
+            Ok(BatchOutput {
+                calls: vec![CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: vec![77],
+                    committed: 24,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                }],
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        let reqs = drain_requests(&mut pool);
+        let key_prefix = reqs
+            .iter()
+            .find_map(|(_, req)| match *req {
+                PoolRequest::Commit { class: 0, key, .. } => Some(key),
+                _ => None,
+            })
+            .expect("class 0 prefix commit");
+        let key_snapshot = reqs
+            .iter()
+            .find_map(|(_, req)| match *req {
+                PoolRequest::Commit { class: 1, key, .. } => Some(key),
+                _ => None,
+            })
+            .expect("class 1 overwritten snapshot commit");
+        (key_prefix, key_snapshot)
+    }
+
+    #[test]
+    fn catalogue_learns_overwritten_host_tier_blocks_as_snapshot_and_matches_arrival() {
+        let prompt: Vec<u32> = (100..124).collect();
+        let (key_prefix, key_snapshot) = derive_hybrid_block_keys(&prompt);
+
+        let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        // Attach temporary switch host tier for both appended (0) and overwritten (1) classes.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+        sched.step();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        // Relist catalogue where BOTH blocks exist ONLY on the host tier (`held = 0, hosts = 1`).
+        sched.apply(Message::Relist);
+        finish_listing(
+            &mut sched,
+            &mut pool,
+            vec![(key_prefix, 0, 16, 0, 0, 1), (key_snapshot, 1, 16, 0, 0, 1)],
+        );
+
+        let snapshot_entry = sched
+            .serving
+            .contexts()
+            .tier_blocks()
+            .into_iter()
+            .find(|(digest, _)| digest.0 == key_snapshot.0)
+            .expect("overwritten host block learned in tier_blocks");
+        assert_eq!(
+            snapshot_entry.1.form,
+            KeyForm::Snapshot,
+            "overwritten host-tier block must be tagged KeyForm::Snapshot, not KeyForm::Prefix"
+        );
+
+        // Admit an arrival with the matching prompt: answer `Attach` and each `Request::Load`
+        // (`Pair::post` serializes `Request::Load` one at a time against the completion ring
+        // budget) and verify BOTH class 0 and overwritten class 1 are loaded from the host tier.
+        sched.apply(Message::AddRequest(
+            gen_request(2, prompt),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+        let mut loaded_classes: Vec<(u8, Key)> = Vec::new();
+        for _ in 0..4 {
+            sched.step();
+            let batch = drain_requests(&mut pool);
+            let mut progressed = false;
+            for (id, req) in batch {
+                match req {
+                    PoolRequest::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                        progressed = true;
+                    }
+                    PoolRequest::Load { class, keys, .. } => {
+                        loaded_classes.push((class, keys[0]));
+                        push_completion(&mut pool, id, Completion::Loaded);
+                        progressed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        assert!(
+            loaded_classes.contains(&(0, key_prefix)),
+            "arrival must load appended prefix block from host tier: {loaded_classes:?}"
+        );
+        assert!(
+            loaded_classes.contains(&(1, key_snapshot)),
+            "arrival must match and load overwritten snapshot from host tier: {loaded_classes:?}"
+        );
+    }
+
+    #[test]
+    fn detach_host_reloads_snapshots_then_prefixes_relists_and_forgets_tier() {
+        let (mut sched, mut pool, _, stamped) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+        sched.step();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        let key_prefix = Key([0x11; 32]);
+        let key_snapshot = Key([0x22; 32]);
+        sched.apply(Message::Relist);
+        finish_listing(
+            &mut sched,
+            &mut pool,
+            vec![(key_prefix, 0, 16, 0, 0, 1), (key_snapshot, 1, 16, 0, 0, 1)],
+        );
+
+        // Begin `Message::DetachHost`: must reload host-only blocks (overwritten snapshot class 1
+        // FIRST, then appended prefix class 0) before replying.
+        let (detach_tx, detach_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DetachHost(vec![0, 1], detach_tx));
+        sched.step();
+        assert!(
+            detach_rx.try_recv().is_err(),
+            "DetachHost must wait until pre-detach GPU reload and relist finish"
+        );
+
+        // Wave 1: temporary owner attaches first, then `Pair` releases Wave 1's `Request::Load`
+        // for overwritten snapshot (class 1, at = 1) ahead of appended prefix (class 0).
+        let mut wave1 = drain_requests(&mut pool);
+        let temp_owner = wave1
+            .iter()
+            .find_map(|(id, req)| match *req {
+                PoolRequest::Attach { owner, .. } => {
+                    push_completion(&mut pool, *id, Completion::Attached { slot: 0 });
+                    Some(owner)
+                }
+                _ => None,
+            })
+            .expect("DetachHost attaches temporary reload owner");
+        sched.step();
+        wave1.extend(drain_requests(&mut pool));
+        let snap_load_id = wave1
+            .iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Attach { .. } => None,
+                PoolRequest::Load {
+                    owner,
+                    class: 1,
+                    at: 1,
+                    keys,
+                } if *owner == temp_owner && *keys == vec![key_snapshot] => Some(*id),
+                other => panic!("unexpected wave 1 request before snapshot loads: {other:?}"),
+            })
+            .expect("Wave 1 must prioritize overwritten KeyForm::Snapshot block");
+
+        // Complete snapshot H2D copy (`Copy` -> `Finish -> Loaded`).
+        push_completion(
+            &mut pool,
+            snap_load_id,
+            Completion::Copy {
+                group: GroupId(0),
+                keys: vec![key_snapshot],
+                from: Vec::new(),
+                to: Vec::new(),
+                encodings: None,
+                parts: Vec::new(),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        sched.apply(Message::Submit(vec![PoolRequest::Finish {
+            copy: snap_load_id,
+            ok: true,
+            after: Vec::new(),
+        }]));
+        sched.step();
+        let finish_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| matches!(req, PoolRequest::Finish { .. }).then_some(id))
+            .expect("Finish submitted for snapshot load");
+        push_completion(&mut pool, finish_id, Completion::Loaded);
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+
+        // Wave 1 releases `(temp_owner, class=1, at=1, count=1)` keeping the block cached on GPU.
+        let rel1_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(
+                    req,
+                    PoolRequest::Release {
+                        owner,
+                        class: 1,
+                        at: 1,
+                        count: 1,
+                        ..
+                    } if owner == temp_owner
+                )
+                .then_some(id)
+            })
+            .expect("Wave 1 releases reloaded snapshot position");
+        push_completion(&mut pool, rel1_id, Completion::Done);
+        sched.step();
+
+        // Wave 2: loads appended prefix block (`class = 0, at = 0`).
+        let pref_load_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(
+                    req,
+                    PoolRequest::Load {
+                        owner,
+                        class: 0,
+                        at: 0,
+                        ref keys,
+                    } if owner == temp_owner && *keys == vec![key_prefix]
+                )
+                .then_some(id)
+            })
+            .expect("Wave 2 loads appended prefix block");
+        push_completion(
+            &mut pool,
+            pref_load_id,
+            Completion::Copy {
+                group: GroupId(0),
+                keys: vec![key_prefix],
+                from: Vec::new(),
+                to: Vec::new(),
+                encodings: None,
+                parts: Vec::new(),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        sched.apply(Message::Submit(vec![PoolRequest::Finish {
+            copy: pref_load_id,
+            ok: true,
+            after: Vec::new(),
+        }]));
+        sched.step();
+        let finish2_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| matches!(req, PoolRequest::Finish { .. }).then_some(id))
+            .expect("Finish submitted for prefix load");
+        push_completion(&mut pool, finish2_id, Completion::Loaded);
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        let rel2_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(
+                    req,
+                    PoolRequest::Release {
+                        owner,
+                        class: 0,
+                        at: 0,
+                        count: 1,
+                        ..
+                    } if owner == temp_owner
+                )
+                .then_some(id)
+            })
+            .expect("Wave 2 releases reloaded prefix position");
+        push_completion(&mut pool, rel2_id, Completion::Done);
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+
+        // After all waves: scheduler submits `Request::List` before `ForgetTier` (which consumes
+        // the completion ring budget while outstanding, holding the stamped `Request::Detach` in
+        // `Pair::held` until `Completion::Listing` completes).
+        let finalize_reqs = drain_requests(&mut pool);
+        let list_id = finalize_reqs
+            .iter()
+            .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(*id))
+            .expect("DetachHost lists catalogue before ForgetTier");
+        push_completion(
+            &mut pool,
+            list_id,
+            Completion::Listing {
+                keys: vec![(key_prefix, 0, 16, 0, 1, 1), (key_snapshot, 1, 16, 0, 1, 1)],
+            },
+        );
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+
+        let after_list_reqs = drain_requests(&mut pool);
+        let detach_id = finalize_reqs
+            .iter()
+            .chain(after_list_reqs.iter())
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::Detach { owner, .. } if *owner == temp_owner)
+                    .then_some(*id)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "DetachHost detaches temporary reload owner {temp_owner:?}; \
+                     finalize_reqs={finalize_reqs:?}, after_list_reqs={after_list_reqs:?}"
+                )
+            });
+        push_completion(&mut pool, detach_id, Completion::Done);
+        sched.step();
+
+        assert_eq!(
+            detach_rx.try_recv(),
+            Ok(()),
+            "DetachHost replies once post-reload catalogue has been learned and tier forgotten"
+        );
+        assert_eq!(
+            sched.groups[0].held, 0,
+            "temporary reload owner's slot must be returned after Detach completes"
+        );
+        assert!(sched.switch_hosted.is_empty());
+        assert!(
+            sched.serving.contexts().tier_blocks().is_empty(),
+            "host tier blocks must be forgotten after DetachHost"
+        );
+        let gpu_keys: Vec<Key> = sched
+            .serving
+            .contexts()
+            .shared_blocks(0)
+            .into_iter()
+            .filter_map(|(digest, shared)| shared.id.map(|_| Key(digest.0)))
+            .collect();
+        assert!(
+            gpu_keys.contains(&key_snapshot) && gpu_keys.contains(&key_prefix),
+            "both reloaded blocks must remain learned on GPU after DetachHost: {gpu_keys:?}"
+        );
+    }
+
+    #[test]
+    fn detach_host_stops_cleanly_on_shortage_and_skips_reload_when_draining() {
+        // (a) Shortage stops reload cleanly without evicting GPU cache or hanging.
+        let (mut sched, mut pool, _, stamped) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0], None, tx));
+        sched.step();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        let k1 = Key([0x31; 32]);
+        let k2 = Key([0x32; 32]);
+        sched.apply(Message::Relist);
+        finish_listing(
+            &mut sched,
+            &mut pool,
+            vec![(k1, 0, 16, 0, 0, 1), (k2, 0, 16, 0, 0, 1)],
+        );
+
+        let (detach_tx, detach_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DetachHost(vec![0], detach_tx));
+        sched.step();
+        let mut temp_owner = None;
+        for (id, req) in drain_requests(&mut pool) {
+            if let PoolRequest::Attach { owner, .. } = req {
+                temp_owner = Some(owner);
+                push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+            }
+        }
+        let temp_owner = temp_owner.expect("temporary owner attached");
+        // Wave 1 may contain multiple `Request::Load`s (up to `copy_budget` / free capacity);
+        // answer every load in the wave with `Shortage` and confirm no second wave is issued.
+        let mut saw_load = 0usize;
+        let mut cleanup = Vec::new();
+        for _ in 0..4 {
+            sched.step();
+            flush_stamped(&mut sched, &stamped);
+            let batch = drain_requests(&mut pool);
+            let mut answered_load = false;
+            for (id, req) in batch {
+                if let PoolRequest::Load { owner, .. } = req {
+                    saw_load += 1;
+                    answered_load = true;
+                    push_completion(&mut pool, id, Completion::Shortage { owner: Some(owner) });
+                } else {
+                    cleanup.push((id, req));
+                }
+            }
+            if !answered_load && !cleanup.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            saw_load > 0,
+            "expected at least one pre-detach Request::Load"
+        );
+        assert!(
+            cleanup.iter().any(
+                |(_, req)| matches!(req, PoolRequest::Detach { owner, .. } if *owner == temp_owner)
+            ),
+            "Shortage must immediately detach temporary owner: {cleanup:?}"
+        );
+        assert!(
+            !cleanup
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Evict { .. })),
+            "pre-detach reload Shortage must never evict existing GPU blocks: {cleanup:?}"
+        );
+        assert_eq!(detach_rx.try_recv(), Ok(()));
+        assert!(sched.switch_hosted.is_empty());
+        assert!(sched.serving.contexts().tier_blocks().is_empty());
+
+        // (b) When draining, `DetachHost` skips reload completely and replies at once.
+        let (mut sched2, mut pool2, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched2, &mut pool2, Vec::new());
+
+        let (tx2, rx2) = crossbeam_channel::bounded(1);
+        sched2.apply(Message::AttachHost(vec![0], None, tx2));
+        sched2.step();
+        assert_eq!(rx2.try_recv(), Ok(()));
+
+        sched2.apply(Message::Relist);
+        finish_listing(&mut sched2, &mut pool2, vec![(k1, 0, 16, 0, 0, 1)]);
+
+        let (drain_tx, _drain_rx) = crossbeam_channel::bounded(1);
+        sched2.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(Instant::now()),
+            false,
+            false,
+            drain_tx,
+        ));
+        sched2.step();
+        let _ = drain_requests(&mut pool2);
+
+        let (detach_tx2, detach_rx2) = crossbeam_channel::bounded(1);
+        sched2.apply(Message::DetachHost(vec![0], detach_tx2));
+        sched2.step();
+        let drain_reqs = drain_requests(&mut pool2);
+        assert!(
+            !drain_reqs.iter().any(|(_, req)| matches!(
+                req,
+                PoolRequest::Attach { .. } | PoolRequest::Load { .. }
+            )),
+            "draining scheduler must skip pre-detach host reload: {drain_reqs:?}"
+        );
+        assert_eq!(detach_rx2.try_recv(), Ok(()));
+        assert!(sched2.switch_hosted.is_empty());
+        assert!(sched2.serving.contexts().tier_blocks().is_empty());
     }
 }

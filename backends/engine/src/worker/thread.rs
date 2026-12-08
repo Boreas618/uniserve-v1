@@ -1300,14 +1300,13 @@ impl Thread {
             .into_iter()
             .map(|(key, held)| (key, held, true))
             .collect();
-        let pace_beside = !matches!(profile, crate::runner::buckets::WarmupProfile::Cold);
         self.hand_with_retargets(
             kernels,
             None,
             buckets,
             Vec::new(),
             (capture::Instances::new(), extra_capturers, false),
-            (hot_len, false, pace_beside),
+            (hot_len, false),
         )
         .inspect_err(|error| self.readiness.fail(number, error.to_string()))
     }
@@ -1358,7 +1357,6 @@ impl Thread {
             resident: BTreeMap::new(),
             cancelled,
             idle_only: true,
-            pace_beside: false,
         })
     }
 
@@ -1486,7 +1484,7 @@ impl Thread {
             buckets,
             retargets,
             (instances, BTreeMap::new(), recapture),
-            (foreground, force_replan, true),
+            (foreground, force_replan),
         )
     }
 
@@ -1606,7 +1604,7 @@ impl Thread {
             buckets,
             retargets,
             (capture::Instances::new(), BTreeMap::new(), false),
-            (foreground, false, true),
+            (foreground, false),
         )
     }
 
@@ -1793,7 +1791,7 @@ impl Thread {
         buckets: Vec<capture::Handed>,
         retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
         (instances, extra_capturers, recapture): CaptureExtras,
-        (foreground, force_replan, pace_beside): (usize, bool, bool),
+        (foreground, force_replan): (usize, bool),
     ) -> Result<()> {
         let number = kernels.number();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1841,7 +1839,6 @@ impl Thread {
             resident,
             cancelled,
             idle_only: false,
-            pace_beside,
         })
     }
 
