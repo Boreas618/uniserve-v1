@@ -242,7 +242,7 @@ impl QuotaLedger {
                 private = platform::private::reserved_bytes(rank.device),
                 "the serving rank settles its process's exact device storage"
             );
-            if reservation.process > 0 || !platform::private::has_accounting(rank.device) {
+            if reservation.process > 0 || !platform::private::is_registered(rank.device) {
                 Self::reserve_device_process(&rank, reservation.process)?;
             }
         }
@@ -300,7 +300,7 @@ impl QuotaLedger {
                 continue;
             };
             let pools = devices.get(&device).cloned().unwrap_or_default();
-            if platform::private::has_accounting(device) {
+            if platform::private::is_registered(device) {
                 let prior = platform::private::process_bytes(device);
                 let window = platform::private::MeasuredWindow::enter(
                     device,
@@ -386,7 +386,7 @@ impl QuotaLedger {
     }
 
     fn reserve_device_process(rank: &Rank, process: u64) -> Result<()> {
-        if platform::private::has_accounting(rank.device) {
+        if platform::private::is_registered(rank.device) {
             let prior = platform::private::process_bytes(rank.device);
             let window = platform::private::MeasuredWindow::enter(
                 rank.device,

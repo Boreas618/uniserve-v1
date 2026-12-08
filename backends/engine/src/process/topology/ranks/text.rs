@@ -250,12 +250,8 @@ pub(crate) fn profile(
 }
 
 /// Every kernel `runner` launches: its graphs' profiled launches.
-///
-/// # Errors
-///
-/// None at present; the result keeps the callers' form.
-pub(crate) fn keys(runner: &step::ModelRunner) -> Result<Keys> {
-    Ok(crate::runner::Forward::graphs(runner).keys())
+pub(crate) fn keys(runner: &step::ModelRunner) -> Keys {
+    crate::runner::Forward::graphs(runner).keys()
 }
 
 impl ModelRunner {

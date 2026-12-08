@@ -186,7 +186,7 @@ impl ModelRunner {
     /// # Errors
     ///
     /// As [`Self::media_config`] for a model of no token step; none for a token model.
-    pub(crate) fn causal_config(&self, model: &crate::package::PackageModel) -> Result<StepConfig> {
+    pub(crate) fn step_config(&self, model: &crate::package::PackageModel) -> Result<StepConfig> {
         if !super::model::computes_tokens(model) {
             return self.media_config();
         }
@@ -201,7 +201,7 @@ impl ModelRunner {
             Arc::new(Processors::new(
                 self.checkpoint(),
                 self.base(),
-                crate::process::ingress::video::serves(config),
+                video_serves(config),
                 &config.chat,
             )),
             Modules::of(&config.builtins, config.package.as_ref()),
@@ -225,7 +225,7 @@ impl ModelRunner {
         modules: &Modules,
     ) -> Result<Vec<Arc<Media>>> {
         let config = self.engine_config();
-        let served = crate::process::ingress::video::served(config, config.model.max_model_len)
+        let served = video_served(config, config.model.max_model_len)
             .map_err(|error| anyhow::anyhow!("reading the deployment's video sizes: {error}"))?;
         let largest = processors
             .dummy_requests(modules, &served)
@@ -236,6 +236,55 @@ impl ModelRunner {
 
         capacity_records(&largest, &served.text_capacities)
     }
+}
+
+/// Whether the deployment serves a diffusers modular video pipeline (`RootFile::ModularIndex`).
+fn video_serves(config: &proto::config::EngineConfig) -> bool {
+    config.model.root == Some(proto::checkpoint::RootFile::ModularIndex)
+}
+
+/// Derives the video capabilities (`hlse::processor::Served`) directly from `config` without
+/// depending on `process::ingress::video`.
+fn video_served(
+    config: &proto::config::EngineConfig,
+    max_model_len: u32,
+) -> std::result::Result<hlse::processor::Served, String> {
+    let video = &config.video;
+    let sizes = video
+        .sizes
+        .iter()
+        .flatten()
+        .map(|size| {
+            let parsed = size.split_once(['x', 'X']).and_then(|(w, h)| {
+                let dims = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+                (dims.0 > 0 && dims.1 > 0).then_some(dims)
+            });
+            parsed.ok_or_else(|| format!("`video_config.sizes` holds `{size}`"))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let mut text_capacities = video.stated_text_capacities(max_model_len);
+    if text_capacities.last() != Some(&max_model_len) {
+        text_capacities.push(max_model_len);
+    }
+    let blocks: std::collections::BTreeSet<&String> = config
+        .parallel
+        .worker_groups
+        .iter()
+        .flat_map(|group| group.blocks.keys())
+        .collect();
+    Ok(hlse::processor::Served {
+        sizes,
+        max_seconds: video.max_seconds,
+        text_capacities,
+        max_condition_rows: video.max_condition_rows,
+        blocks: blocks.into_iter().cloned().collect(),
+        options: if config.processor_options.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&config.processor_options)
+                .map_err(|error| format!("`mm_processor_kwargs`: {error}"))?
+        },
+    })
 }
 
 /// The records `largest` lowers to in the prompt `capacities`: each request in every capacity

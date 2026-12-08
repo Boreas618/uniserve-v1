@@ -26,7 +26,6 @@
 //! change.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::storage::pool::info::CacheTable;
@@ -34,7 +33,6 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use proto::config::ParallelConfig;
 use proto::request::MigrationCause;
-use service::lock;
 use storage::Segment;
 use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
@@ -131,9 +129,7 @@ pub(crate) fn release(
         )
     };
 
-    let bounded_mapped = crate::process::updates::operations::reclaim::bounded_mapped_segments(
-        &table, reserved, units,
-    );
+    let bounded_mapped = bounded_mapped_segments(&table, reserved, units);
 
     let mut dual_info: Option<crate::storage::pool::info::DualReclaimInfo> = None;
     let mut owned_before_dual: Option<(u32, u32)> = None;
@@ -152,36 +148,18 @@ pub(crate) fn release(
                         .unwrap_or_default();
                     (name, scheduler_of(&open, &opened, region).ok())
                 };
-                let single_session = head
-                    .server_region_state(&ro_name)
-                    .ok()
-                    .and_then(|(_, _, sessions)| sessions)
-                    .is_some_and(|sessions| sessions <= 1);
-                if single_session {
-                    if let Some(inbox) = ro_sched.and_then(|s| schedulers.get(s)) {
-                        let mapped_usable = info
-                            .mapped
-                            .saturating_mul(info.seg_units)
-                            .saturating_sub(reserved);
-                        let (tx, rx) = crossbeam_channel::bounded(1);
-                        if inbox
-                            .send(Message::Resize(region, mapped_usable, tx))
-                            .is_ok()
-                        {
-                            let _ = rx.recv();
-                        }
-                    }
-                    let (w_from, w_res) = withdraw_from(head, index, info.mapped as usize);
-                    if w_res.is_ok() && w_from <= info.mapped as usize {
-                        let _ = binding.rehome_dual_segments(&groups, info.peer_region)?;
-                        binding.place_peers(head, Some(&groups))?;
-                        if let Some(updated) = binding.dual_reclaim_info(&groups, region)? {
-                            info = updated;
-                        }
-                        let (open, opened) = session(head)?;
-                        table =
-                            region_segment_table(&open, &opened, binding, index, region, &groups)?;
-                    }
+                if let Some((_, updated)) = try_rehome_unmapped_ro_tail(
+                    head,
+                    binding,
+                    ro_sched.and_then(|s| schedulers.get(s)),
+                    &ro_name,
+                    (index, region, reserved),
+                    &groups,
+                    &info,
+                )? {
+                    info = updated;
+                    let (open, opened) = session(head)?;
+                    table = region_segment_table(&open, &opened, binding, index, region, &groups)?;
                 }
                 if info.peer_borrowed > 0 {
                     tracing::info!(
@@ -1565,8 +1543,19 @@ fn precopy_beside(
                         );
                         // Keep every rank symmetric at `cur_owned` if a subset of ranks created
                         // segments before another GPU's Storage Server returned `Resource`.
-                        let _ = binding
-                            .release_segments_bounded(&groups, rw_num, cur_owned, cur_mapped);
+                        if let Err(rollback_error) =
+                            binding.release_segments_bounded(&groups, rw_num, cur_owned, cur_mapped)
+                        {
+                            tracing::error!(
+                                region = rw_num,
+                                cur_owned,
+                                cur_mapped,
+                                rollback_error = %format!("{rollback_error:#}"),
+                                "pre-copy kv_rw rollback failed after capacity refusal; \
+                                 rank segment tables may be asymmetric"
+                            );
+                            return Err(rollback_error.into());
+                        }
                         break;
                     }
                 }
@@ -2256,7 +2245,7 @@ pub(crate) fn expand_arena(
     inbox: &Sender<Message>,
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<crate::process::updates::operations::reclaim::SwitchHostState>,
+    reclaim_active: bool,
     target: u8,
     donor: u8,
     units: u32,
@@ -2305,7 +2294,7 @@ pub(crate) fn expand_arena(
     let target_is_ro = target == ro_num;
     // Never expand retained `kv_ro` from `free_slots` or `RwToRo` while switch reclaim is actively
     // shrinking GPU KV arenas, preventing free-pool tug-of-war loops during epoch switches.
-    if target_is_ro && lock(switch_host).has_active_reclaim() {
+    if target_is_ro && reclaim_active {
         cancel_local(0, false);
         return Ok(());
     }
@@ -2619,8 +2608,16 @@ pub(crate) fn expand_arena(
         let migrated = match binding.migrate_dual_segments(&groups, target, freed_segs) {
             Ok(migrated) => migrated,
             Err(error) => {
-                if new_donor_units != cur_donor {
-                    let _ = send_resize(donor, cur_donor.saturating_sub(donor_reserved));
+                if new_donor_units != cur_donor
+                    && let Err(restore_error) =
+                        send_resize(donor, cur_donor.saturating_sub(donor_reserved))
+                {
+                    tracing::error!(
+                        donor,
+                        cur_donor,
+                        restore_error = %format!("{restore_error:#}"),
+                        "failed to restore donor resize after migrate_dual_segments error"
+                    );
                 }
                 cancel_local(0, false);
                 return Err(error.into());
@@ -2628,7 +2625,7 @@ pub(crate) fn expand_arena(
         };
         let Some((new_ro, new_rw, new_free, _)) = migrated else {
             if new_donor_units != cur_donor {
-                let _ = send_resize(donor, cur_donor.saturating_sub(donor_reserved));
+                send_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
             }
             cancel_local(0, false);
             return Ok(());
@@ -2646,6 +2643,15 @@ pub(crate) fn expand_arena(
         if !target_is_ro && let Some(ro_index) = ro_idx {
             let new_ro_segs = (new_ro / seg_units) as usize;
             let (w_from, w_res) = withdraw_from(head, ro_index, new_ro_segs);
+            if let Err(withdraw_error) = &w_res {
+                tracing::warn!(
+                    ro_num,
+                    new_ro_segs,
+                    w_from,
+                    error = %format!("{withdraw_error:#}"),
+                    "withdrawing migrated kv_ro tail before rehome failed"
+                );
+            }
             if w_res.is_ok() && w_from <= new_ro_segs {
                 let _ = binding.rehome_dual_segments(&groups, rw_num)?;
                 binding.place_peers(head, Some(&groups))?;
@@ -2995,175 +3001,78 @@ pub(crate) fn at_boundary<T>(
     done
 }
 
-/// Coordinates a peer process's staged module load with the scheduler node's batch boundary so
-/// `cuLibraryLoadData` / `cuKernelGetFunction` never run on a peer while TP/EP collectives are in
-/// flight.
+/// Returns the number of leading segments required to cover `units` usable units past `reserved`,
+/// enforcing the `NoUnboundedDetach` lower bound for `DualPool::detach`.
+pub(super) fn bounded_mapped_segments(
+    table: &[(storage::Segment, u32, u32)],
+    reserved: u32,
+    units: u32,
+) -> u32 {
+    let end = reserved.saturating_add(units);
+    let table_end = table
+        .last()
+        .map_or(0, |&(_, start, seg_units)| start.saturating_add(seg_units));
+    if end <= table_end {
+        let pos = table
+            .iter()
+            .position(|&(_, start, _)| start.max(reserved) >= end)
+            .unwrap_or(table.len());
+        u32::try_from(pos).unwrap_or(u32::MAX)
+    } else {
+        let tail_units = table
+            .last()
+            .map_or(1, |&(_, _, seg_units)| seg_units.max(1));
+        let extra = (end - table_end).div_ceil(tail_units);
+        u32::try_from(table.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(extra)
+    }
+}
+
+/// Under `ExpandSingleSession` (`sessions <= 1`), shrinks `kv_ro` to `info.mapped`, withdraws the
+/// already-unmapped tail past `info.mapped` from Storage Server's segment table, and atomically
+/// transfers ownership of the borrowed handles to `Mutable` (`DualPoolInput::Rehome`).
 ///
-/// The peer's preparation thread compiles and reads modules off-boundary, then calls
-/// [`Self::stage_and_wait`] (when at least one uncached module needs a CUDA driver load) or
-/// [`Self::finish_early`] (when nothing needs loading or staging failed). The peer's operations
-/// thread handles [`DataOperation::AwaitModules`] and [`DataOperation::LoadModules`] from the
-/// scheduler node.
-#[derive(Default)]
-pub(crate) struct PeerModules {
-    state: Mutex<PeerModulesState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct PeerModulesState {
-    closed: bool,
-    entries: HashMap<u64, StagedPeer>,
-}
-
-enum StagedPeer {
-    /// Host staging succeeded; `load` is `Some` when a CUDA driver load is needed at the boundary.
-    Ready {
-        load: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
-        done: Option<Sender<Result<()>>>,
-    },
-    /// Host staging failed before reaching the boundary.
-    Failed(String),
-    /// The generation was discarded or cancelled before the boundary ran.
-    Cancelled,
-}
-
-impl PeerModules {
-    /// Records that generation `generation` finished host staging without needing a CUDA driver
-    /// load (`Ok(())`) or failed before loading (`Err(reason)`).
-    pub(crate) fn finish_early(&self, generation: u64, result: std::result::Result<(), String>) {
-        let mut state = lock(&self.state);
-        if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
-            return;
-        }
-        let entry = match result {
-            Ok(()) => StagedPeer::Ready {
-                load: None,
-                done: None,
-            },
-            Err(reason) => StagedPeer::Failed(reason),
-        };
-        state.entries.insert(generation, entry);
-        self.changed.notify_all();
+/// Returns `Some((withdrawn_from, updated_info))` when the tail withdrawal and rehome ran.
+pub(super) fn try_rehome_unmapped_ro_tail(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    ro_inbox: Option<&Sender<Message>>,
+    ro_name: &str,
+    (ro_index, ro_region, ro_reserved): (usize, u8, u32),
+    groups: &[GroupId],
+    info: &crate::storage::pool::info::DualReclaimInfo,
+) -> Result<Option<(usize, crate::storage::pool::info::DualReclaimInfo)>> {
+    let single_session = head
+        .server_region_state(ro_name)
+        .ok()
+        .and_then(|(_, _, sessions)| sessions)
+        .is_some_and(|sessions| sessions <= 1);
+    if !single_session {
+        return Ok(None);
     }
 
-    /// Publishes `load` for generation `generation` and waits until the scheduler node executes it
-    /// inside a batch boundary (`DataOperation::LoadModules`) or the generation is cancelled.
-    pub(crate) fn stage_and_wait(
-        &self,
-        generation: u64,
-        load: Box<dyn FnOnce() -> Result<()> + Send>,
-    ) -> Result<()> {
-        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-        {
-            let mut state = lock(&self.state);
-            if state.closed {
-                bail!("the peer closed before loading generation {generation}'s modules");
-            }
-            if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
-                bail!("generation {generation} was discarded before its modules loaded");
-            }
-            state.entries.insert(
-                generation,
-                StagedPeer::Ready {
-                    load: Some(load),
-                    done: Some(done_tx),
-                },
-            );
-            self.changed.notify_all();
-        }
-        done_rx.recv().map_err(|_| {
-            anyhow!("generation {generation} was cancelled before its modules loaded")
-        })?
+    if let Some(inbox) = ro_inbox {
+        let mapped_usable = info
+            .mapped
+            .saturating_mul(info.seg_units)
+            .saturating_sub(ro_reserved);
+        let _ = ask(std::slice::from_ref(inbox), |reply| {
+            Message::Resize(ro_region, mapped_usable, reply)
+        })?;
     }
 
-    /// Waits on the peer's operations thread until host staging for `generation` completes and
-    /// returns whether `DataOperation::LoadModules` must run inside the scheduler node's boundary.
-    pub(crate) fn await_staged(&self, generation: u64, bound: Duration) -> Result<bool> {
-        let deadline = Instant::now() + bound;
-        let mut state = lock(&self.state);
-        loop {
-            if state.closed {
-                bail!("the peer closed while waiting for generation {generation}'s modules");
-            }
-            match state.entries.get(&generation) {
-                Some(StagedPeer::Ready { load, .. }) => {
-                    let needs_load = load.is_some();
-                    if !needs_load {
-                        state.entries.remove(&generation);
-                    }
-                    return Ok(needs_load);
-                }
-                Some(StagedPeer::Failed(reason)) => {
-                    let reason = reason.clone();
-                    state.entries.remove(&generation);
-                    bail!("staging generation {generation}'s modules failed: {reason}");
-                }
-                Some(StagedPeer::Cancelled) => {
-                    state.entries.remove(&generation);
-                    bail!("generation {generation} was cancelled while staging its modules");
-                }
-                None => {}
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!(
-                    "this process did not stage generation {generation}'s modules within {} s",
-                    bound.as_secs()
-                );
-            }
-            let (guard, _) = self
-                .changed
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = guard;
-        }
+    let (from, withdrawn) = withdraw_from(head, ro_index, info.mapped as usize);
+    if withdrawn.is_err() || from > info.mapped as usize {
+        return Ok(None);
     }
 
-    /// Executes the staged CUDA module load for `generation` (called while the scheduler node
-    /// holds a batch boundary) and delivers the outcome to both the peer's preparation thread and
-    /// the scheduler node.
-    pub(crate) fn run_load(&self, generation: u64) -> Result<()> {
-        let entry = lock(&self.state).entries.remove(&generation);
-        let Some(StagedPeer::Ready { load, done }) = entry else {
-            return Ok(());
-        };
-        let result = match load {
-            Some(load) => load(),
-            None => Ok(()),
-        };
-        match result {
-            Ok(()) => {
-                if let Some(done) = done {
-                    let _ = done.send(Ok(()));
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                if let Some(done) = done {
-                    let _ = done.send(Err(anyhow!("{message}")));
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Cancels any pending staged load for `generation`, waking both the preparation thread and
-    /// the peer operations thread.
-    pub(crate) fn cancel(&self, generation: u64) {
-        let mut state = lock(&self.state);
-        state.entries.insert(generation, StagedPeer::Cancelled);
-        self.changed.notify_all();
-    }
-
-    /// Marks the peer closed, waking any waiting thread so shutdown never blocks.
-    pub(crate) fn close(&self) {
-        let mut state = lock(&self.state);
-        state.closed = true;
-        state.entries.clear();
-        self.changed.notify_all();
-    }
+    let _ = binding.rehome_dual_segments(groups, info.peer_region)?;
+    binding.place_peers(head, Some(groups))?;
+    let updated = binding
+        .dual_reclaim_info(groups, ro_region)?
+        .unwrap_or(*info);
+    Ok(Some((from, updated)))
 }
 
 #[cfg(test)]

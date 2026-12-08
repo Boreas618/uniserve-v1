@@ -29,9 +29,9 @@ use super::progress::Progress;
 use super::published::Identity;
 use super::replay::{
     BatchLimits, CalibratedPlan, FOLLOWUP_DECODE_STEPS, ReplayBatch, ReplayFilter, ReplayKind,
-    ReplayPlan, ReplayRing, ReplayRow, ReplayShape, ReplaySource, StepOutputs, batch_digest,
-    candidate_buckets, is_verbatim_row_prefix, select_fitting_batch, shrink_prefix_caps,
-    shrink_row_counts, trim_row_to_cap,
+    ReplayPlan, ReplayRing, ReplayRow, ReplayShape, StepOutputs, batch_digest, candidate_buckets,
+    is_verbatim_row_prefix, select_fitting_batch, shrink_prefix_caps, shrink_row_counts,
+    trim_row_to_cap,
 };
 use super::worker::{
     ReplaySide, merge_calibration_baselines, resolve_publish_calibration,
@@ -991,6 +991,31 @@ fn sanitizer_pacer_narrows_and_paces_after_sustained_2x_p99() {
     assert_eq!(narrowed.replay_tokens, 4096);
     assert!(narrowed.replay_tokens >= MIN_NARROWED_REPLAY_TOKENS);
     assert_eq!(narrowed.inter_step_pause, BASE_INTER_STEP_PAUSE);
+
+    // Sustained calm steps below threshold decay the escalation back to zero.
+    let t_calm = t0 + JITTER_SUSTAINED + Duration::from_secs(1);
+    assert_eq!(pacer.evaluate(&(Duration::from_millis(10), t_calm)), None);
+    assert_eq!(
+        pacer.evaluate(&(Duration::from_millis(10), t_calm + CALM_DECAY_WINDOW)),
+        None
+    );
+    assert!(!pacer.is_throttled());
+    assert_eq!(pacer.escalations(), 0);
+    assert_eq!(pacer.pacing(8192).replay_tokens, 8192);
+    assert_eq!(pacer.pacing(8192).inter_step_pause, Duration::ZERO);
+
+    // Steady-state idle steps also decay escalations after STEADY_DECAY_STEPS calm steps.
+    let t_spike2 = t_calm + CALM_DECAY_WINDOW + Duration::from_secs(1);
+    let _ = pacer.evaluate(&(Duration::from_millis(30), t_spike2));
+    let _ = pacer.evaluate(&(
+        Duration::from_millis(30),
+        t_spike2 + JITTER_SUSTAINED + Duration::from_millis(10),
+    ));
+    assert_eq!(pacer.escalations(), 1);
+    for _ in 0..STEADY_DECAY_STEPS {
+        pacer.record_steady_step(Duration::from_millis(10));
+    }
+    assert_eq!(pacer.escalations(), 0);
 }
 
 // =========================================================================
@@ -1012,7 +1037,7 @@ fn on_demand_sandbox_starts_idle_pins_gen0_and_closes_without_stall() {
     };
     let mut gen0 = default_graph_options();
     gen0.max_logprobs = 5;
-    let sandbox = Sanitizer::spawn(launch, storage, gen0.clone(), true, None);
+    let sandbox = Sanitizer::spawn(launch, storage, gen0.clone(), None);
 
     // Steady-state handle holds zero child processes and keeps Gen 0 pinned across commits.
     let mut gen1 = gen0.clone();
@@ -1030,6 +1055,48 @@ fn on_demand_sandbox_starts_idle_pins_gen0_and_closes_without_stall() {
     assert!(
         began.elapsed() < Duration::from_millis(50),
         "idle on-demand sanitizer close must be instant"
+    );
+}
+
+#[test]
+fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
+    let launch = testkit::serving::launch();
+    let storage = StorageLaunch {
+        socket: "/tmp/unused-sanitizer-test.sock".to_owned(),
+        deployment: "sanitizer-test".to_owned(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 1,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+    let gen0 = default_graph_options();
+    let sandbox = Sanitizer::spawn(launch, storage, gen0.clone(), None);
+
+    // Empty batches fail fast instead of blocking for `sanitizer.timeout`.
+    let began = Instant::now();
+    let err = sandbox
+        .verify(1, gen0.clone(), Vec::new(), Duration::from_secs(10))
+        .expect_err("empty batches must fail fast");
+    assert!(
+        err.to_string().contains("zero real batches"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "empty-batch refusal must not wait on a placeholder timeout"
+    );
+
+    // Once `close()` sets the closing fence, a racing spawn is refused before spawning a child.
+    sandbox.close();
+    assert!(service::lock(&sandbox.core).closing);
+    let err = sandbox
+        .verify(2, gen0, Vec::new(), Duration::from_secs(1))
+        .expect_err("closed sanitizer must refuse new verification runs");
+    assert!(
+        err.to_string().contains("cannot start"),
+        "unexpected error after close: {err:#}"
     );
 }
 

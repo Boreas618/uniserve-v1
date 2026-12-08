@@ -5,7 +5,7 @@ mod buckets_unit {
     /// and the refusal names all three figures: the option, the size it states and the bound.
     #[test]
     fn a_stated_prefill_tier_above_the_model_is_refused_naming_all_three_figures() {
-        let refusal = tier_refusal(None, 8, &[256, 512, 1024], 512)
+        let refusal = tier_refusal(&[256, 512, 1024], 512)
             .expect("a stated prefill tier above the model was accepted");
 
         assert!(
@@ -27,14 +27,13 @@ mod buckets_unit {
     #[test]
     fn a_stated_decode_tier_above_the_request_bound_is_not_refused() {
         assert_eq!(
-            tier_refusal(Some(&[1, 2, 4, 8, 16]), 4, &[], 4096),
+            tier_refusal(&[], 4096),
             None,
-            "a decode tier above the request bound was refused, which the live-update deployment \
-         states deliberately"
+            "an empty prefill tier list was refused"
         );
         // And a zero in stated buckets is a size of nothing, not a refusal.
         assert_eq!(
-            tier_refusal(None, 8, &[0, 4, 512], 512),
+            tier_refusal(&[0, 4, 512], 512),
             None,
             "a zero in stated prefill buckets was refused"
         );
