@@ -23,7 +23,7 @@
 //! the two members it joins ([`Formation::Pair`]), and each process accepts the connections of
 //! the higher members on its listener. A process connects on a thread of its own while it
 //! accepts, so no two processes wait on each other's backlog. Every frame states the build, the
-//! epoch and which of the epoch's groups forms (its serving ranks, or one shadow sandbox's): a
+//! epoch and which of the epoch's groups forms (its serving ranks, or one verifier group's): a
 //! frame of another build, epoch or group fails the formation by name. A connection whose
 //! first frame is no frame of the formation is closed, and it holds up nothing: the formation
 //! reads every connection as its bytes arrive.
@@ -76,9 +76,9 @@ pub(crate) struct Rendezvous {
     /// another epoch is refused.
     pub(crate) epoch: u64,
     /// Which group of the epoch's ranks forms here: [`SERVING`] for the serving ranks, and a
-    /// shadow sandbox's instance number for that sandbox's ranks (`process::shadow`), so a
-    /// process of an ended sandbox that reaches a later sandbox's rendezvous is refused rather
-    /// than taken for one of its members.
+    /// distinct formation number for auxiliary verification groups, so a process of an ended group
+    /// that reaches a later group's rendezvous is refused rather than taken for one of its
+    /// members.
     pub(crate) formation: u64,
     /// How long the processes wait for one another to form the group
     /// (`worker_config.join_timeout`).
@@ -178,7 +178,7 @@ impl HostGroup {
         }
 
         let (dialled, accepted) = std::thread::scope(|scope| {
-            let dialling = scope.spawn(|| dial(&table, &identity, held));
+            let dialling = scope.spawn(|| dial(&table, &identity, held, deadline));
             let accepted = accept_pairs(&listener, &identity, held, size, deadline);
             let dialled = dialling
                 .join()
@@ -429,8 +429,10 @@ impl HostGroup {
         mut take: impl FnMut(usize, Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let mut peers = lock(&self.peers);
+        let peer_count = peers.len();
+        let mut want_write = vec![false; peer_count];
         if let Some(value) = value {
-            let frame = Value(value.to_vec());
+            let frame = BorrowedValue(value);
             for &member in targets {
                 let connection = peers[member].as_mut().ok_or_else(|| {
                     Error::Invariant(format!("host group has no connection to {member}"))
@@ -438,10 +440,17 @@ impl HostGroup {
                 connection
                     .send(&frame)
                     .map_err(|error| lost(member, error))?;
+                want_write[member] = connection.wants_write();
             }
         }
 
         let mut waiting: Vec<usize> = sources.to_vec();
+        let mut want_read = vec![false; peer_count];
+        for &member in &waiting {
+            want_read[member] = true;
+        }
+        let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(peer_count);
+
         loop {
             // Every value that arrived whole is taken.
             let mut index = 0;
@@ -453,6 +462,7 @@ impl HostGroup {
                 match connection.try_recv::<Value>() {
                     Ok(Some(Value(received))) => {
                         take(member, received)?;
+                        want_read[member] = false;
                         waiting.swap_remove(index);
                     }
                     Ok(None) => index += 1,
@@ -463,12 +473,14 @@ impl HostGroup {
             // Every send writes what its socket takes now.
             let mut writing = false;
             for &member in targets {
-                if let Some(connection) = peers[member].as_mut()
-                    && connection.wants_write()
+                if want_write[member]
+                    && let Some(connection) = peers[member].as_mut()
                 {
-                    writing |= !connection
+                    let flushed = connection
                         .try_flush()
                         .map_err(|error| lost(member, error))?;
+                    want_write[member] = !flushed;
+                    writing |= !flushed;
                 }
             }
             if waiting.is_empty() && !writing {
@@ -476,24 +488,70 @@ impl HostGroup {
             }
 
             // Sleep until a value can be read or a send can be written.
-            let mut descriptors: Vec<libc::pollfd> = peers
-                .iter()
-                .enumerate()
-                .filter_map(|(member, peer)| {
-                    let connection = peer.as_ref()?;
-                    let mut events = 0;
-                    if waiting.contains(&member) {
-                        events |= libc::POLLIN;
-                    }
-                    if targets.contains(&member) && connection.wants_write() {
-                        events |= libc::POLLOUT;
-                    }
-                    (events != 0).then(|| poll_fd(connection.as_raw_fd(), events))
-                })
-                .collect();
+            descriptors.clear();
+            for (member, peer) in peers.iter().enumerate() {
+                let Some(connection) = peer.as_ref() else {
+                    continue;
+                };
+                let mut events = 0;
+                if want_read[member] {
+                    events |= libc::POLLIN;
+                }
+                if want_write[member] {
+                    events |= libc::POLLOUT;
+                }
+                if events != 0 {
+                    descriptors.push(poll_fd(connection.as_raw_fd(), events));
+                }
+            }
             wait_until(&mut descriptors, None)
                 .map_err(|error| Error::transport_source("waiting on a host group", error))?;
         }
+    }
+}
+
+/// Borrowed slice frame for sends so collectives copy once (into the connection's outbox) rather
+/// than cloning into an owned `Value` first.
+struct BorrowedValue<'a>(&'a [u8]);
+
+impl service::Message for BorrowedValue<'_> {
+    fn encode(&self) -> std::io::Result<Vec<u8>> {
+        Ok(self.0.to_vec())
+    }
+
+    fn decode(_payload: &[u8]) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "BorrowedValue is send-only",
+        ))
+    }
+}
+
+/// Sends `message` and flushes every queued byte on `connection` before `deadline`, preventing
+/// handshake deadlocks when a non-blocking `send()` experiences a short write before the caller
+/// waits for a reply (`POLLIN`).
+fn deliver_until(
+    connection: &mut Connection,
+    message: &impl service::Message,
+    deadline: Instant,
+    what: &str,
+) -> Result<()> {
+    connection
+        .send(message)
+        .map_err(|error| Error::transport_source(what, error))?;
+    loop {
+        if connection
+            .try_flush()
+            .map_err(|error| Error::transport_source(what, error))?
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::transport(format!("{what} did not finish in time")));
+        }
+        let mut writable = [poll_fd(connection.as_raw_fd(), libc::POLLOUT)];
+        wait_until(&mut writable, Some(deadline))
+            .map_err(|error| Error::transport_source(what, error))?;
     }
 }
 
@@ -631,9 +689,12 @@ fn serve(
         endpoints: table.clone(),
     };
     for mut connection in joined {
-        connection.deliver(&response).map_err(|error| {
-            Error::transport_source("responding to a host group's process", error)
-        })?;
+        deliver_until(
+            &mut connection,
+            &response,
+            deadline,
+            "responding to a host group's process",
+        )?;
     }
     Ok(table)
 }
@@ -674,13 +735,16 @@ fn join(
                 .map_err(|_| Error::Invalid("a host group member beyond u32".into()))
         })
         .collect::<Result<Vec<u32>>>()?;
-    connection
-        .send(&Formation::Join {
+    deliver_until(
+        &mut connection,
+        &Formation::Join {
             identity: identity.clone(),
             members,
             endpoint: listener.endpoint().to_string(),
-        })
-        .map_err(|error| Error::transport_source("stating this process's members", error))?;
+        },
+        deadline,
+        "stating this process's members",
+    )?;
 
     let left = deadline.saturating_duration_since(Instant::now());
     let response = connection
@@ -712,10 +776,16 @@ fn dial(
     table: &[String],
     identity: &Identity,
     held: &[usize],
+    deadline: Instant,
 ) -> Result<Vec<(usize, usize, Connection)>> {
     let mut dialled = Vec::new();
     for &from in held {
         for to in (0..from).filter(|to| !held.contains(to)) {
+            if Instant::now() >= deadline {
+                return Err(Error::transport(format!(
+                    "connecting to host group member {to} did not end in time"
+                )));
+            }
             let endpoint: Endpoint = table[to].parse().map_err(|error| {
                 Error::transport_source(
                     format!("host group member {to}'s endpoint {}", table[to]),
@@ -725,15 +795,16 @@ fn dial(
             let mut connection = Connection::connect(&endpoint).map_err(|error| {
                 Error::transport_source(format!("connecting to host group member {to}"), error)
             })?;
-            connection
-                .send(&Formation::Pair {
+            deliver_until(
+                &mut connection,
+                &Formation::Pair {
                     identity: identity.clone(),
                     from: from as u32,
                     to: to as u32,
-                })
-                .map_err(|error| {
-                    Error::transport_source(format!("joining host group member {to}"), error)
-                })?;
+                },
+                deadline,
+                &format!("joining host group member {to}"),
+            )?;
             dialled.push((from, to, connection));
         }
     }

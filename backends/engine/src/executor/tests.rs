@@ -43,24 +43,21 @@ fn page((region, first, units): (u8, u32, u32)) -> runtime::Page {
 const FAILING: u64 = 13;
 
 /// The batch whose work runs on beyond its runner's `start`, as a device step a worker issues and
-/// does not wait for: it ends once its test calls the waker the runner holds in [`HELD`].
+/// does not wait for: it ends once its test calls the waker recorded in the runner's per-test
+/// `held` vector.
 const RUNNING: u64 = 17;
 
-/// Distinct overlapping batch id for the remote-peer stamp test so parallel tests never contend
-/// on [`HELD`].
-const REMOTE_RUNNING: u64 = 19;
-
-/// The wakers that end batch [`RUNNING`]'s work, one per rank that started it.
-static HELD: std::sync::Mutex<Vec<crate::error::Waker>> = std::sync::Mutex::new(Vec::new());
-
-/// The wakers that end batch [`REMOTE_RUNNING`]'s work on a remote peer.
-static REMOTE_HELD: std::sync::Mutex<Vec<crate::error::Waker>> = std::sync::Mutex::new(Vec::new());
+/// Shared per-test container for wakers held by a stub runner.
+type HeldWakers = Arc<std::sync::Mutex<Vec<crate::error::Waker>>>;
 
 /// A decode runner that holds no device and no model: every call of a batch samples the batch's
 /// number, and a copy is issued with the batch.
 struct Stub {
     functions: Vec<String>,
     graphs: Graphs,
+    /// Optional `(batch_id, wakers)` hook for tests that park a specific in-flight batch without
+    /// relying on process-global static state.
+    hold: Option<(u64, HeldWakers)>,
 }
 
 impl Forward for Stub {
@@ -107,8 +104,8 @@ impl Runner for Stub {
         Ok(Bucket::decode(batch.shape.rows, batch.shape.mode.greedy))
     }
 
-    /// ScheduleOutput [`RUNNING`]'s work runs on until its test ends it; every other batch's runs in
-    /// `execute`.
+    /// The configured held batch's work runs on until its test ends it; every other batch's runs
+    /// in `execute`.
     fn start(
         &mut self,
         batch: &Arc<ScheduleOutput>,
@@ -116,12 +113,10 @@ impl Runner for Stub {
         _: &mut Option<platform::Event<platform::Pending>>,
         resume: crate::error::Waker,
     ) -> crate::worker::Result<bool> {
-        if batch.id.0 == RUNNING {
-            HELD.lock().unwrap().push(resume);
-            return Ok(true);
-        }
-        if batch.id.0 == REMOTE_RUNNING {
-            REMOTE_HELD.lock().unwrap().push(resume);
+        if let Some((held_id, wakers)) = &self.hold
+            && batch.id.0 == *held_id
+        {
+            wakers.lock().unwrap().push(resume);
             return Ok(true);
         }
         Ok(false)
@@ -176,6 +171,14 @@ fn sampled(token: u64) -> CallOutput {
 /// A node's `ranks` ranks of `GROUP` serving generation 1, each a worker over one [`Stub`], and
 /// the route over them.
 pub(crate) fn node(ranks: usize) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
+    node_with_hold(ranks, None)
+}
+
+/// As [`node`], injecting a per-test `hold` hook into every stub runner.
+fn node_with_hold(
+    ranks: usize,
+    hold: Option<(u64, HeldWakers)>,
+) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
     let kernels = Arc::new(crate::modules::kernels::generation(1));
     let watermark = Watermark::new(GROUP, ranks, Vec::new());
 
@@ -184,6 +187,7 @@ pub(crate) fn node(ranks: usize) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>
             let runner = Stub {
                 functions: vec!["decode".to_owned()],
                 graphs: Graphs::meta(Arc::clone(&kernels), 0),
+                hold: hold.as_ref().map(|(id, w)| (*id, Arc::clone(w))),
             };
             let worker = crate::worker::Worker::spawn(
                 None,
@@ -404,7 +408,9 @@ fn a_stamped_request_returns_as_submit_with_the_last_batch_its_group_launched() 
 /// (`scheduler::queue`), so a stamp held until the running batch's output idles the device.
 #[test]
 fn a_stamp_returns_while_a_batch_its_group_launched_before_it_still_runs() {
-    let (groups, messages) = served(1);
+    let held: HeldWakers = Arc::default();
+    let (route, _) = node_with_hold(1, Some((RUNNING, Arc::clone(&held))));
+    let (groups, messages) = groups(&route);
     let release = |after| Request::Release {
         owner: OwnerId(1),
         class: 0,
@@ -447,7 +453,7 @@ fn a_stamp_returns_while_a_batch_its_group_launched_before_it_still_runs() {
     let first = messages.recv_timeout(LONG);
 
     // The batch's work ends, whatever came first, so that the executor's waiters can end.
-    for resume in HELD.lock().unwrap().drain(..) {
+    for resume in held.lock().unwrap().drain(..) {
         resume();
     }
     let Ok(Message::Submit(stamped)) = &first else {
@@ -571,7 +577,8 @@ fn a_remote_peer_returns_stamps_while_a_batch_still_runs() {
     use super::upstream::{Operate, Upstream};
     use service::{Endpoint, Listener};
 
-    let (peer_route, _peer_workers) = node(1);
+    let held: HeldWakers = Arc::default();
+    let (peer_route, _peer_workers) = node_with_hold(1, Some((RUNNING, Arc::clone(&held))));
 
     let listener = Listener::bind(&Endpoint::Tcp {
         host: "127.0.0.1".into(),
@@ -642,13 +649,13 @@ fn a_remote_peer_returns_stamps_while_a_batch_still_runs() {
     );
 
     // Launch an overlapping batch that parks on the peer, then immediately submit a `Stamp`.
-    groups.submit(decode(REMOTE_RUNNING, 1));
+    groups.submit(decode(RUNNING, 1));
     groups.stamp(GROUP, vec![release(Vec::new())]);
 
     let first = messages.recv_timeout(LONG);
 
     // Release the held batch on the peer before asserting so threads always clean up cleanly.
-    for resume in REMOTE_HELD.lock().unwrap().drain(..) {
+    for resume in held.lock().unwrap().drain(..) {
         resume();
     }
     let Ok(Message::Submit(stamped)) = &first else {
@@ -660,7 +667,7 @@ fn a_remote_peer_returns_stamps_while_a_batch_still_runs() {
     let [Message::Output(batch, Ok(_))] = sent.as_slice() else {
         panic!("expected running remote batch output after stamp: {sent:?}");
     };
-    assert_eq!(batch.id, BatchId(REMOTE_RUNNING));
+    assert_eq!(batch.id, BatchId(RUNNING));
 
     remote.close();
     upstream.close();
