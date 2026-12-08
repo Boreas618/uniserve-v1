@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::driver::{ContextScope, Handle, driver, in_context};
 use crate::sys::cuda as sys;
-use crate::{
-    DeviceGuard, DeviceId, Error, Event, Lease, MemoryInfo, PrimaryContext, Recording, Result, lock,
-};
+use crate::{DeviceId, Error, Event, Lease, PrimaryContext, Recording, Result, lock};
 
 /// Target SM count for the process-local background CUDA Green Context partition used by
 /// non-capture background compute (e.g. co-resident weight conversion waves). Aligned upward to
@@ -225,28 +223,46 @@ unsafe impl Send for Stream {}
 // handles only to thread-safe driver calls.
 unsafe impl Sync for Stream {}
 
-/// A driver stream this process created, destroyed on drop, or kept for reuse when it was made
-/// by [`Stream::with_priority`].
-struct OwnedStream {
-    raw: Handle,
-    /// Keeps the stream's context alive until the stream is destroyed.
-    _retention: Retention,
-    /// The device and the priority the stream was asked for, when its drop keeps it in the
-    /// process's idle streams ([`IDLE`]) rather than destroying it.
-    reuse: Option<(DeviceId, i32)>,
-}
-
-/// A created stream no handle holds, kept for the next [`Stream::with_priority`] of its device
-/// and priority: `cuStreamCreateWithPriority` takes the driver's resource-manager lock, which a
-/// thread of a serving process must not wait for, so a stream once made beside serving is reused
-/// rather than made again ([`Stream::reserve`] makes them ahead).
-struct Idle {
+/// Every stream this process created and has not destroyed, backed by one shared [`LiveStream`].
+///
+/// [`CREATED`] holds only [`std::sync::Weak`] references so it never leaks a [`PrimaryContext`]
+/// past its owners; [`quiesce`] upgrades live entries into temporary [`Arc<LiveStream>`] clones
+/// under a short lock and performs all CUDA FFI calls outside the lock without risk of
+/// concurrent `cuStreamDestroy_v2`.
+struct LiveStream {
+    device: DeviceId,
     raw: Handle,
     retention: Retention,
 }
 
-// SAFETY: as for `OwnedStream`: an idle stream is only handed to the next owner.
-unsafe impl Send for Idle {}
+// SAFETY: CUDA stream handles are thread-safe; destruction runs once on the last `Arc<LiveStream>`
+// drop while `retention` keeps the context alive.
+unsafe impl Send for LiveStream {}
+// SAFETY: shared references only read immutable handles for thread-safe CUDA calls.
+unsafe impl Sync for LiveStream {}
+
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        lock(&CREATED).retain(|entry| entry.strong_count() > 0);
+        if crate::reclaim::discarding() {
+            return;
+        }
+        if let Ok(driver) = driver() {
+            // SAFETY: the stream was created by this process and its last strong owner
+            // (including any `quiesce` snapshot) has dropped while `self.retention` is alive.
+            let _ = unsafe { (driver.stream_destroy)(self.raw) };
+        }
+    }
+}
+
+/// A driver stream this process created, destroyed on drop, or kept for reuse when it was made
+/// by [`Stream::with_priority`].
+struct OwnedStream {
+    live: Option<Arc<LiveStream>>,
+    /// The device and the priority the stream was asked for, when its drop keeps it in the
+    /// process's idle streams ([`IDLE`]) rather than destroying it.
+    reuse: Option<(DeviceId, i32)>,
+}
 
 /// Default per-(device, priority) ceiling on retained idle streams when
 /// [`Stream::reserve`] has not requested a higher floor.
@@ -288,16 +304,15 @@ impl<T> IdlePool<T> {
             .and_then(|bucket| bucket.streams.pop())
     }
 
-    /// Retains a stream created by `make` when `key`'s bucket has room below
-    /// its limit; returns `false` without invoking `make` when the bucket is
-    /// full so the caller destroys the excess stream immediately.
-    fn try_push(&mut self, key: (DeviceId, i32), make: impl FnOnce() -> T) -> bool {
+    /// Retains `value` when `key`'s bucket has room below its limit; returns `Err(value)` when
+    /// full so the caller can drop the excess stream outside the pool lock.
+    fn try_push(&mut self, key: (DeviceId, i32), value: T) -> std::result::Result<(), T> {
         let bucket = self.buckets.entry(key).or_default();
         if bucket.streams.len() < bucket.limit {
-            bucket.streams.push(make());
-            true
+            bucket.streams.push(value);
+            Ok(())
         } else {
-            false
+            Err(value)
         }
     }
 
@@ -318,51 +333,39 @@ impl<T> IdlePool<T> {
     }
 }
 
-/// The process's idle streams by device and asked priority ([`Idle`]). A stream kept here may
+/// The process's idle streams by device and asked priority. A stream kept here may
 /// still have work queued from its last owner: the next owner's work follows it, as work on one
 /// stream does.
-static IDLE: std::sync::LazyLock<Mutex<IdlePool<Idle>>> = std::sync::LazyLock::new(|| {
-    crate::context::on_reset(clear_idle);
-    Mutex::default()
-});
+static IDLE: std::sync::LazyLock<Mutex<IdlePool<Arc<LiveStream>>>> =
+    std::sync::LazyLock::new(|| {
+        crate::context::on_reset(clear_idle);
+        Mutex::default()
+    });
 
-/// One stream this process created and has not destroyed: its device, its handle and the
-/// retention of its context, by which [`quiesce`] records a point on it.
-struct Created {
-    device: DeviceId,
-    raw: Handle,
-    retention: Retention,
-}
+/// Weak handles to every stream this process created and has not destroyed, idle ones included:
+/// the streams any device work of the process was issued on, which [`quiesce`] observes.
+static CREATED: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<LiveStream>>>> =
+    std::sync::LazyLock::new(|| {
+        crate::context::on_reset(clear_created);
+        Mutex::default()
+    });
 
-// SAFETY: as for `Stream`: the handle is only passed to thread-safe driver calls (an event
-// record) while the registry's lock keeps its stream from being destroyed.
-unsafe impl Send for Created {}
-
-/// Every stream this process created and has not destroyed, idle ones included: the streams any
-/// device work of the process was issued on, which [`quiesce`] observes. A stream is entered when
-/// it is created and leaves when it is destroyed, under this lock, so a point is never recorded
-/// on a destroyed stream.
-static CREATED: Mutex<Vec<Created>> = Mutex::new(Vec::new());
-
-/// Enters a stream the process just created into [`CREATED`].
-fn created(device: DeviceId, raw: Handle, retention: &Retention) {
-    lock(&CREATED).push(Created {
+/// Registers a newly created stream in [`CREATED`] and returns its shared [`LiveStream`] owner.
+fn register_stream(device: DeviceId, raw: Handle, retention: Retention) -> Arc<LiveStream> {
+    let live = Arc::new(LiveStream {
         device,
         raw,
-        retention: retention.clone(),
+        retention,
     });
+    let mut created = lock(&CREATED);
+    created.retain(|entry| entry.strong_count() > 0);
+    created.push(Arc::downgrade(&live));
+    live
 }
 
-/// Destroys `raw`, a stream this process created, and takes it out of [`CREATED`].
-fn destroy(raw: Handle) {
-    let mut created = lock(&CREATED);
-    created.retain(|stream| stream.raw != raw);
-    if let Ok(driver) = driver() {
-        // SAFETY: the stream was created by this process and is destroyed once, here, while
-        // its context's retention is alive. The driver defers physical release until its queued
-        // work completes.
-        let _ = unsafe { (driver.stream_destroy)(raw) };
-    }
+/// Clears [`CREATED`] during [`PrimaryContext::reset_all`].
+fn clear_created() {
+    lock(&CREATED).clear();
 }
 
 /// The observation that a device ran every use it was given: every stream of the device this
@@ -401,24 +404,38 @@ impl Quiet {
 /// A device fault reported for a point: whether the device ran the work is then unknown, and no
 /// observation is made.
 pub fn quiesce(device: DeviceId) -> Result<Quiet> {
-    let points = {
-        let created = lock(&CREATED);
-        let mut points = Vec::new();
-        for stream in created.iter().filter(|stream| stream.device == device) {
-            let view = Stream {
-                raw: stream.raw,
-                device,
-                context: stream.retention.primary_raw(),
-                retention: stream.retention.clone(),
-                _created: None,
-            };
-            if view.capture_status()? != CaptureStatus::None {
-                continue;
+    // Snapshot live streams under a short lock, then perform all CUDA driver calls outside
+    // `CREATED`. Holding `Arc<LiveStream>` keeps every snapshotted stream alive until its point
+    // has been recorded.
+    let live_streams: Vec<Arc<LiveStream>> = {
+        let mut created = lock(&CREATED);
+        let mut snapshot = Vec::new();
+        created.retain(|weak| match weak.upgrade() {
+            Some(live) => {
+                if live.device == device {
+                    snapshot.push(live);
+                }
+                true
             }
-            points.push(Point::record_blocking(&view)?);
-        }
-        points
+            None => false,
+        });
+        snapshot
     };
+    let mut points = Vec::with_capacity(live_streams.len());
+    for live in &live_streams {
+        let view = Stream {
+            raw: live.raw,
+            device,
+            context: live.retention.primary_raw(),
+            retention: live.retention.clone(),
+            _created: None,
+        };
+        if view.capture_status()? != CaptureStatus::None {
+            continue;
+        }
+        points.push(Point::record_blocking(&view)?);
+    }
+    drop(live_streams);
     for point in points {
         point.wait()?;
     }
@@ -426,19 +443,10 @@ pub fn quiesce(device: DeviceId) -> Result<Quiet> {
 }
 
 /// Removes every idle stream cached in [`IDLE`], releasing their retained
-/// primary contexts. When called outside process teardown (when
-/// [`crate::reclaim::discarding`] is `false`), each removed stream is also
-/// destroyed through the driver while its context retention is still alive.
+/// primary contexts outside the [`IDLE`] lock.
 fn clear_idle() {
     let drained = lock(&IDLE).drain_all();
-    if crate::reclaim::discarding() {
-        return;
-    }
-    for idle in drained {
-        // `idle.raw` was created by this process and removed from `IDLE`; `idle.retention`
-        // keeps its primary context alive while it is destroyed.
-        destroy(idle.raw);
-    }
+    drop(drained);
 }
 
 #[cfg(test)]
@@ -450,19 +458,14 @@ mod idle_pool_tests {
     fn idle_pool_enforces_default_limit_and_reuses_entries() {
         let mut pool = IdlePool::<usize>::default();
         let key = (DeviceId(0), 0);
-        let mut created = 0usize;
 
         for i in 0..(DEFAULT_IDLE_LIMIT + 5) {
-            let kept = pool.try_push(key, || {
-                created += 1;
-                i
-            });
+            let kept = pool.try_push(key, i).is_ok();
             assert_eq!(kept, i < DEFAULT_IDLE_LIMIT);
         }
-        assert_eq!(created, DEFAULT_IDLE_LIMIT);
         assert_eq!(pool.pop(key), Some(DEFAULT_IDLE_LIMIT - 1));
-        assert!(pool.try_push(key, || 999));
-        assert!(!pool.try_push(key, || 1000));
+        assert!(pool.try_push(key, 999).is_ok());
+        assert_eq!(pool.try_push(key, 1000), Err(1000));
     }
 
     #[test]
@@ -475,9 +478,9 @@ mod idle_pool_tests {
         pool.raise_limit(key, 4);
 
         for i in 0..reserved {
-            assert!(pool.try_push(key, || i));
+            assert!(pool.try_push(key, i).is_ok());
         }
-        assert!(!pool.try_push(key, || reserved));
+        assert_eq!(pool.try_push(key, reserved), Err(reserved));
     }
 
     #[test]
@@ -486,9 +489,9 @@ mod idle_pool_tests {
         let k0 = (DeviceId(0), 0);
         let k1 = (DeviceId(1), -1);
 
-        assert!(pool.try_push(k0, || 10));
-        assert!(pool.try_push(k0, || 11));
-        assert!(pool.try_push(k1, || 20));
+        assert!(pool.try_push(k0, 10).is_ok());
+        assert!(pool.try_push(k0, 11).is_ok());
+        assert!(pool.try_push(k1, 20).is_ok());
 
         let mut drained = pool.drain_all();
         drained.sort_unstable();
@@ -546,19 +549,17 @@ unsafe impl Send for OwnedStream {}
 unsafe impl Sync for OwnedStream {}
 
 impl OwnedStream {
-    fn new(raw: Handle, retention: &Retention) -> Option<Arc<Self>> {
+    fn new(live: Arc<LiveStream>) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
-            raw,
-            _retention: retention.clone(),
+            live: Some(live),
             reuse: None,
         }))
     }
 
     /// A stream whose drop keeps it for reuse as a stream of `device` asked at `priority`.
-    fn reused(raw: Handle, retention: &Retention, reuse: (DeviceId, i32)) -> Option<Arc<Self>> {
+    fn reused(live: Arc<LiveStream>, reuse: (DeviceId, i32)) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
-            raw,
-            _retention: retention.clone(),
+            live: Some(live),
             reuse: Some(reuse),
         }))
     }
@@ -566,18 +567,20 @@ impl OwnedStream {
 
 impl Drop for OwnedStream {
     fn drop(&mut self) {
+        let Some(live) = self.live.take() else {
+            return;
+        };
         if crate::reclaim::discarding() {
             return;
         }
-        if let Some(key) = self.reuse
-            && lock(&IDLE).try_push(key, || Idle {
-                raw: self.raw,
-                retention: self._retention.clone(),
-            })
-        {
-            return;
+        if let Some(key) = self.reuse {
+            let overflow = lock(&IDLE).try_push(key, live).err();
+            // Drop any excess stream outside the `IDLE` lock so `LiveStream::drop` never runs
+            // while `IDLE` is held.
+            drop(overflow);
+        } else {
+            drop(live);
         }
-        destroy(self.raw);
     }
 }
 
@@ -612,14 +615,15 @@ impl Stream {
     /// [`Self::with_least_priority`], [`Self::with_side_priority`],
     /// [`Self::with_background_green_context`]) over raw numeric priorities.
     pub fn with_priority(device: DeviceId, priority: i32) -> Result<Self> {
-        let idle = lock(&IDLE).pop((device, priority));
-        if let Some(Idle { raw, retention }) = idle {
+        if let Some(live) = lock(&IDLE).pop((device, priority)) {
+            let raw = live.raw;
+            let retention = live.retention.clone();
             let context = retention.primary_raw();
             return Ok(Self {
                 raw,
                 device,
                 context,
-                _created: OwnedStream::reused(raw, &retention, (device, priority)),
+                _created: OwnedStream::reused(live, (device, priority)),
                 retention,
             });
         }
@@ -642,12 +646,12 @@ impl Stream {
 
         let context_handle = context.raw();
         let retention = Retention::Primary { _context: context };
-        created(device, raw, &retention);
+        let live = register_stream(device, raw, retention.clone());
         Ok(Self {
             raw,
             device,
             context: context_handle,
-            _created: OwnedStream::reused(raw, &retention, (device, priority)),
+            _created: OwnedStream::reused(live, (device, priority)),
             retention,
         })
     }
@@ -682,12 +686,12 @@ impl Stream {
 
         let context_handle = context.raw();
         let retention = Retention::Primary { _context: context };
-        created(device, raw, &retention);
+        let live = register_stream(device, raw, retention.clone());
         Ok(Self {
             raw,
             device,
             context: context_handle,
-            _created: OwnedStream::new(raw, &retention),
+            _created: OwnedStream::new(live),
             retention,
         })
     }
@@ -805,12 +809,12 @@ impl Stream {
         {
             let context = green.primary.raw();
             let retention = Retention::Green { green };
-            created(device, raw, &retention);
+            let live = register_stream(device, raw, retention.clone());
             return Ok(Self {
                 raw,
                 device,
                 context,
-                _created: OwnedStream::new(raw, &retention),
+                _created: OwnedStream::new(live),
                 retention,
             });
         }
@@ -863,17 +867,17 @@ impl Stream {
             }
         };
 
-        created(self.device, raw, &self.retention);
+        let live = register_stream(self.device, raw, self.retention.clone());
         Ok(Self {
             raw,
             device: self.device,
             context: self.context,
-            _created: OwnedStream::new(raw, &self.retention),
+            _created: OwnedStream::new(live),
             retention: self.retention.clone(),
         })
     }
 
-    /// The `CUstream` handle, as passed to `torch.cuda.ExternalStream`.
+    /// The raw `CUstream` handle as an integer for native FFI interop.
     pub fn raw(&self) -> usize {
         self.raw as usize
     }
@@ -1184,11 +1188,24 @@ impl Drop for EventHandle {
         if crate::reclaim::discarding() {
             return;
         }
-        if let Ok(driver) = driver() {
-            // SAFETY: owned and destroyed once. The driver defers physical
-            // destruction while recorded work is pending.
-            let _ = unsafe { (driver.event_destroy)(self.raw) };
-        }
+        let raw = self.raw as usize;
+        let retention = self._retention.clone();
+        // Defer `cuEventDestroy_v2` to the reclaimer thread so dropping an event under a caller
+        // lock or on a capturing thread never blocks or interacts with active graph capture.
+        crate::reclaim::defer(move || {
+            let _keep_context = retention;
+            if crate::reclaim::discarding() {
+                return Ok(());
+            }
+            let Ok(driver) = driver() else {
+                return Ok(());
+            };
+            // SAFETY: owned and destroyed once while `_keep_context` retains the context.
+            driver.check(
+                unsafe { (driver.event_destroy)(raw as Handle) },
+                "cuEventDestroy_v2",
+            )
+        });
     }
 }
 
@@ -1367,66 +1384,6 @@ mod tests {
         let event = CudaEvent::new(EventFlags::default());
         assert!(event.query()?);
         Ok(())
-    }
-}
-
-/// A device this process uses: its ordinal, its compute capability and a
-/// retained reference to its primary context.
-///
-/// Cloning shares the retained context; the last handle releases the driver's
-/// reference. Everything in this crate that creates a driver object takes a
-/// `&Device`, so a caller never passes an ordinal whose context this process
-/// did not retain, and the retention outlives every object made through it.
-#[derive(Clone)]
-pub struct Device {
-    id: DeviceId,
-    /// (major, minor) of the compute capability, fixed for the device.
-    architecture: (i32, i32),
-    context: Arc<PrimaryContext>,
-}
-
-impl Device {
-    /// Retains `id`'s primary context and reads the device's fixed attributes.
-    pub fn new(id: DeviceId) -> Result<Self> {
-        let context = PrimaryContext::retain(id)?;
-        let architecture = id.compute_capability()?;
-        // The first call that needs the context finishes its initialization here, on this thread
-        // and outside any capture. Without it the expert exchange cells (alltoall, megamoe) never
-        // finish capturing their `expert_join` bucket: most likely the initialization then falls
-        // inside one device thread's capture while the other device waits on it.
-        id.memory_info()?;
-
-        Ok(Self {
-            id,
-            architecture,
-            context: Arc::new(context),
-        })
-    }
-
-    /// The number of devices visible to this process.
-    pub fn count() -> Result<i32> {
-        DeviceId::count()
-    }
-
-    pub fn id(&self) -> DeviceId {
-        self.id
-    }
-
-    /// The compute capability as (major, minor), such as (10, 0) for sm_100.
-    pub fn architecture(&self) -> (i32, i32) {
-        self.architecture
-    }
-
-    /// Free and total storage now, queried in this device's primary context.
-    pub fn memory_info(&self) -> Result<MemoryInfo> {
-        self.id.memory_info()
-    }
-
-    /// Makes this device's primary context current on the calling thread until
-    /// the guard drops, for driver calls that need a current context on a fresh
-    /// host thread.
-    pub fn enter(&self) -> Result<DeviceGuard> {
-        self.context.enter()
     }
 }
 

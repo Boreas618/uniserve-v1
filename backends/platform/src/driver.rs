@@ -540,6 +540,32 @@ const RESERVATIONS_END: u64 = 1 << 47;
 /// The hint of the next reservation: past the end of the last one.
 static NEXT_RESERVATION: AtomicU64 = AtomicU64::new(RESERVATIONS_BASE);
 
+/// Computes the next aligned virtual address hint for `span` bytes with `alignment`, wrapping
+/// within `[RESERVATIONS_BASE, RESERVATIONS_END]` and returning `(0, RESERVATIONS_BASE)` (driver-
+/// chosen placement) if `span` cannot fit in the hint window or any addition overflows.
+fn next_reservation_hint(current: u64, span: u64, alignment: u64) -> (u64, u64) {
+    let alignment = alignment.max(1);
+    let aligned_base = match RESERVATIONS_BASE.checked_next_multiple_of(alignment) {
+        Some(base) if base <= RESERVATIONS_END => base,
+        _ => return (0, RESERVATIONS_BASE),
+    };
+    let try_start = current
+        .checked_next_multiple_of(alignment)
+        .filter(|&start| start >= RESERVATIONS_BASE)
+        .and_then(|start| start.checked_add(span).map(|end| (start, end)))
+        .filter(|&(_, end)| end <= RESERVATIONS_END);
+    if let Some((start, end)) = try_start {
+        return (start, end);
+    }
+    match aligned_base
+        .checked_add(span)
+        .filter(|&end| end <= RESERVATIONS_END)
+    {
+        Some(end) => (aligned_base, end),
+        None => (0, RESERVATIONS_BASE),
+    }
+}
+
 /// Reserves `bytes` of device addresses aligned to `alignment` (both
 /// multiples of the allocation granularity), hinted past the last such
 /// reservation from [`RESERVATIONS_BASE`] on; returns the range's base. The
@@ -554,13 +580,9 @@ pub(crate) fn reserve_addresses(driver: &Driver, bytes: usize, alignment: usize)
     let span = bytes as u64;
     let mut hint = 0;
     let _ = NEXT_RESERVATION.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-        let start = next.next_multiple_of(alignment);
-        hint = if start + span <= RESERVATIONS_END {
-            start
-        } else {
-            RESERVATIONS_BASE.next_multiple_of(alignment)
-        };
-        Some(hint + span)
+        let (chosen, updated) = next_reservation_hint(next, span, alignment);
+        hint = chosen;
+        Some(updated)
     });
     let mut address = 0;
     let _gate = crate::driver_gate::enter_driver_op("cuMemAddressReserve");
@@ -811,5 +833,25 @@ mod tests {
         assert_eq!(std::mem::align_of::<CuDevResource>(), 4);
         assert_eq!(std::mem::offset_of!(CuDevResource, kind), 0);
         assert_eq!(std::mem::offset_of!(CuDevResource, sm), 96);
+    }
+
+    #[test]
+    fn reservation_hint_wraps_and_falls_back_on_overflow() {
+        let align = 2 << 20;
+        let span = 64 << 20;
+
+        let (hint, next) = next_reservation_hint(RESERVATIONS_BASE, span, align);
+        assert_eq!(hint, RESERVATIONS_BASE);
+        assert_eq!(next, RESERVATIONS_BASE + span);
+
+        // Near the top of the 47-bit window: wraps cleanly back to `RESERVATIONS_BASE`.
+        let (wrapped, next_wrapped) = next_reservation_hint(RESERVATIONS_END - align, span, align);
+        assert_eq!(wrapped, RESERVATIONS_BASE);
+        assert_eq!(next_wrapped, RESERVATIONS_BASE + span);
+
+        // Overflowing `span` falls back to driver-selected placement (`0`) without wrapping UB.
+        let (huge_hint, huge_next) = next_reservation_hint(u64::MAX - 16, u64::MAX, align);
+        assert_eq!(huge_hint, 0);
+        assert_eq!(huge_next, RESERVATIONS_BASE);
     }
 }
