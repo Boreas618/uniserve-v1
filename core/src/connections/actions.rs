@@ -31,6 +31,7 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs()
             == pre.spec_outputs().push(Output::spec_accepted(listener, connection))
     }
@@ -47,6 +48,7 @@ impl Connections {
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_dial(address))
     }
 
@@ -69,6 +71,7 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs()
             == pre.spec_outputs().push(Output::spec_established(connection))
     }
@@ -83,6 +86,7 @@ impl Connections {
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
@@ -98,6 +102,7 @@ impl Connections {
         &&& post.spec_listeners() == pre.spec_listeners()
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
         &&& post.spec_cstate(connection) == ConnState::Open
         &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection) + bytes
@@ -105,6 +110,7 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
@@ -128,6 +134,7 @@ impl Connections {
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
         &&& post.spec_engine_alive() == pre.spec_engine_alive()
         &&& post.spec_engine_gen() == pre.spec_engine_gen()
         &&& post.spec_loss_count() == pre.spec_loss_count()
@@ -139,6 +146,7 @@ impl Connections {
         })
         &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
         &&& forall|c: ConnId| post.spec_peek_off(c) == pre.spec_peek_off(c)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& exists|bytes: Vec<u8>|
             bytes@ == pre.spec_rx_buf(connection).subrange(
                 rx_off as int + peek_off as int,
@@ -166,6 +174,7 @@ impl Connections {
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
         &&& post.spec_engine_alive() == pre.spec_engine_alive()
         &&& post.spec_engine_gen() == pre.spec_engine_gen()
         &&& post.spec_loss_count() == pre.spec_loss_count()
@@ -173,6 +182,7 @@ impl Connections {
         &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
         &&& post.spec_peek_off(connection) == pre.spec_flight(connection).unwrap().len
         &&& forall|c: ConnId| c != connection ==> post.spec_peek_off(c) == pre.spec_peek_off(c)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
@@ -201,6 +211,7 @@ impl Connections {
             &&& post.spec_listeners() == pre.spec_listeners()
             &&& post.spec_execing() == pre.spec_execing()
             &&& post.spec_exec_count() == pre.spec_exec_count()
+            &&& Self::spec_intake_unchanged(pre, post)
             &&& post.spec_engine_alive() == pre.spec_engine_alive()
             &&& post.spec_engine_gen() == pre.spec_engine_gen()
             &&& post.spec_loss_count() == pre.spec_loss_count()
@@ -214,6 +225,7 @@ impl Connections {
             &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
             &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
             &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+            &&& post.spec_refusals() == pre.spec_refusals()
             &&& exists|chunk: Vec<u8>|
                 chunk@ == pre.spec_rx_buf(connection).subrange(off as int, off as int + consumed as int)
                 && post.spec_outputs()
@@ -233,6 +245,7 @@ impl Connections {
         &&& pre.spec_engine_alive()
         &&& generation == pre.spec_engine_gen()
         &&& pre.spec_cstate(connection) == ConnState::Open
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& if bytes@.len() == 0 {
             Self::spec_all_state_unchanged(pre, post)
             && post.spec_outputs() == pre.spec_outputs()
@@ -240,6 +253,7 @@ impl Connections {
             &&& post.spec_listeners() == pre.spec_listeners()
             &&& post.spec_execing() == pre.spec_execing()
             &&& post.spec_exec_count() == pre.spec_exec_count()
+            &&& Self::spec_intake_unchanged(pre, post)
             &&& Self::spec_engine_unchanged(pre, post)
             &&& post.spec_cstate(connection) == ConnState::Open
             &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
@@ -272,6 +286,7 @@ impl Connections {
         &&& post.spec_listeners() == pre.spec_listeners()
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
         &&& post.spec_cstate(connection) == ConnState::Open
         &&& post.spec_rx_buf(connection) == pre.spec_rx_buf(connection)
@@ -279,6 +294,7 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) as int == off as int + count as int
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& exists|chunk: Vec<u8>|
             chunk@ == pre.spec_tx_buf(connection).subrange(off as int, off as int + count as int)
             && post.spec_outputs() == pre.spec_outputs().push(Output::Flushed {
@@ -300,6 +316,7 @@ impl Connections {
         &&& post.spec_listeners() == pre.spec_listeners()
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
         &&& post.spec_engine_alive() == pre.spec_engine_alive()
         &&& post.spec_engine_gen() == pre.spec_engine_gen()
         &&& post.spec_loss_count() == pre.spec_loss_count()
@@ -313,6 +330,7 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_close(connection))
     }
 
@@ -327,6 +345,7 @@ impl Connections {
         &&& post.spec_listeners() == pre.spec_listeners()
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
         &&& post.spec_engine_alive() == pre.spec_engine_alive()
         &&& post.spec_engine_gen() == pre.spec_engine_gen()
         &&& post.spec_loss_count() == pre.spec_loss_count()
@@ -340,6 +359,7 @@ impl Connections {
         &&& post.spec_tx_buf(connection) == pre.spec_tx_buf(connection)
         &&& post.spec_tx_off(connection) == pre.spec_tx_off(connection)
         &&& forall|c: ConnId| c != connection ==> Self::spec_conn_unchanged(pre, post, c)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_close(connection))
     }
 
@@ -356,6 +376,7 @@ impl Connections {
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs().push(Output::spec_grant(listener))
     }
 
@@ -369,6 +390,7 @@ impl Connections {
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
@@ -383,6 +405,7 @@ impl Connections {
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
@@ -396,6 +419,7 @@ impl Connections {
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
@@ -413,19 +437,25 @@ impl Connections {
         &&& post.spec_exec_count() == next_cnt
         &&& Self::spec_durable_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs()
             == pre.spec_outputs().push(Output::spec_handover(next_cnt))
     }
 
     /// The outputs an image queues once it goes on with the machine after an exec's handover:
-    /// `first`, then one `Write` per open connection of exactly its unwritten bytes, from the
-    /// offset the machine committed. The OS backend's writers stopped at the handover having
-    /// reported every byte they wrote, so the backend writes each pending byte exactly once.
+    /// `first`, then exactly one `Write` per open connection with unwritten bytes, in strictly
+    /// ascending `ConnId` order, carrying its exact unwritten bytes from `tx_off`. The OS
+    /// backend's writers stopped at the handover having reported every byte they wrote, so the
+    /// backend writes each pending byte exactly once.
     pub open spec fn spec_resumed_writes(pre: Connections, post: Connections, first: Output) -> bool {
-        &&& post.spec_outputs().len() > pre.spec_outputs().len()
-        &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int) == pre.spec_outputs()
-        &&& post.spec_outputs()[pre.spec_outputs().len() as int] == first
-        &&& forall|k: int| pre.spec_outputs().len() + 1 <= k < post.spec_outputs().len() ==>
+        let base = pre.spec_outputs().len() as int;
+        let end = post.spec_outputs().len() as int;
+        &&& end > base
+        &&& post.spec_outputs().subrange(0, base) == pre.spec_outputs()
+        &&& post.spec_outputs()[base] == first
+        // Soundness: every appended item after `first` is a non-empty `Write` of an open
+        // connection's pending outbound bytes starting at `tx_off`.
+        &&& forall|k: int| base + 1 <= k < end ==>
             match #[trigger] post.spec_outputs()[k] {
                 Output::Write(write) =>
                     pre.spec_cstate(write.spec_connection()) == ConnState::Open
@@ -435,6 +465,20 @@ impl Connections {
                         pre.spec_tx_buf(write.spec_connection()).len() as int,
                     )
                     && write.spec_bytes().len() > 0,
+                _ => false,
+            }
+        // Completeness: every open connection with pending outbound bytes gets a resumed `Write`.
+        &&& forall|c: ConnId|
+            pre.spec_cstate(c) == ConnState::Open
+                && (pre.spec_tx_off(c) as int) < pre.spec_tx_buf(c).len()
+            ==> exists|k: int| base + 1 <= k < end && match #[trigger] post.spec_outputs()[k] {
+                Output::Write(write) => write.spec_connection() == c,
+                _ => false,
+            }
+        // Strictly ascending `ConnId` order (implies no connection receives duplicate `Write`s).
+        &&& forall|k1: int, k2: int| base + 1 <= k1 < k2 < end ==>
+            match (#[trigger] post.spec_outputs()[k1], #[trigger] post.spec_outputs()[k2]) {
+                (Output::Write(w1), Output::Write(w2)) => w1.spec_connection() < w2.spec_connection(),
                 _ => false,
             }
     }
@@ -455,6 +499,7 @@ impl Connections {
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& Self::spec_resumed_writes(
             pre,
             post,
@@ -479,6 +524,7 @@ impl Connections {
         &&& post.spec_exec_count() == pre.spec_exec_count()
         &&& Self::spec_durable_unchanged(pre, post)
         &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& Self::spec_resumed_writes(
             pre,
             post,
@@ -498,6 +544,8 @@ impl Connections {
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs().push(Output::EngineLost { loss_count: next_loss })
     }
 
@@ -513,6 +561,8 @@ impl Connections {
         &&& Self::spec_durable_unchanged(pre, post)
         &&& post.spec_execing() == pre.spec_execing()
         &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
+        &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs() == pre.spec_outputs().push(Output::EngineRestarted { generation: next_gen })
     }
 

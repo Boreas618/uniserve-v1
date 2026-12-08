@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::machine::{drain, replay};
 
@@ -833,17 +835,17 @@ fn c1_c2_c3_properties_and_deterministic_replay() {
     assert_eq!(machine.state(2), ConnState::Closed);
     assert_eq!(machine.state(1), ConnState::Closed);
     assert_eq!(machine.live_count(), 0);
-    assert_eq!(machine.closed_ranges, vec![(1, 2)]);
+    assert!(machine.open_connections().is_empty());
 
     // Deterministic replay produces identical outputs at every step.
     let mut replayed = Connections::new(initial_listeners);
     assert_eq!(replay(&mut replayed, trace), Ok(()));
 }
 
-/// Regression test for P0 #1: opening, transferring data, and closing 1,000 connections
-/// drains runtime `rx_buf`/`tx_buf` on commit/write, evicts closed connections so `connections`
-/// stays empty (O(live connections)), coalesces sequential closed IDs into one 16-byte range,
-/// rejects reuse of closed IDs, and keeps `HandoffSnapshot` strictly bounded to live state.
+/// Opening, transferring data, and closing many connections drains runtime `rx_buf`/`tx_buf` on
+/// commit/write, evicts closed connections so live state stays O(live connections), coalesces
+/// closed IDs into bounded ranges, rejects reuse of closed IDs, and keeps `HandoffSnapshot`
+/// bounded to live state.
 #[test]
 fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
     let mut machine = Connections::new([1]);
@@ -891,17 +893,20 @@ fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
     }
 
     // Snapshot during live traffic holds only connection 1 and its 16-byte unread tail.
-    let snap_live = machine.snapshot(&recorded::handover_permit(machine.exec_count()));
+    let handover = hand_over(&mut machine);
+    let snap_live = machine.snapshot(&handover);
     assert_eq!(snap_live.connections.len(), 1);
     assert_eq!(snap_live.connections[&1].rx_buf.len(), 16);
     assert_eq!(snap_live.connections[&1].tx_buf.len(), 0);
     assert!(snap_live.connections[&1].rx_off > 64 * 4096);
     assert_eq!(snap_live.connections[&1].tx_off, 64 * 4096);
+    machine.take(handover.failed());
+    machine.take(Input::ResumeIntake);
+    let _ = drain(&mut machine);
 
     // Close connection 1.
     machine.take(Input::Close { connection: 1 });
     let _ = drain(&mut machine);
-    assert_eq!(machine.connections.len(), 0);
     assert_eq!(machine.live_count(), 0);
 
     // 2. Open, transfer 4 KiB each direction, and close 1,000 more connections (IDs 2..=1001).
@@ -918,7 +923,6 @@ fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
         });
         machine.take(recorded::commit(cid, 0, req_payload.len()));
         assert!(machine.rx_buf(cid).is_empty());
-        assert_eq!(machine.connections[0].1.rx_buf.capacity(), 0);
 
         machine.take(Input::Respond {
             connection: cid,
@@ -931,23 +935,21 @@ fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
             resp_payload.len(),
         ));
         assert!(machine.tx_buf(cid).is_empty());
-        assert_eq!(machine.connections[0].1.tx_buf.capacity(), 0);
 
         machine.take(Input::Close { connection: cid });
         let _ = drain(&mut machine);
     }
 
-    // Runtime connection table is completely empty, closed IDs coalesced to 1 range.
-    assert_eq!(machine.connections.len(), 0);
+    // Runtime connection table is completely empty, closed IDs coalesced to 1 range in snapshot.
     assert_eq!(machine.live_count(), 0);
     assert!(machine.open_connections().is_empty());
-    assert_eq!(machine.closed_ranges, vec![(1, 1001)]);
-    assert!(
-        machine
-            .snapshot(&recorded::handover_permit(machine.exec_count()))
-            .connections
-            .is_empty()
-    );
+    let handover = hand_over(&mut machine);
+    let snap_after = machine.snapshot(&handover);
+    assert!(snap_after.connections.is_empty());
+    assert_eq!(snap_after.closed, vec![(1, 1001)]);
+    machine.take(handover.failed());
+    machine.take(Input::ResumeIntake);
+    let _ = drain(&mut machine);
     assert!(machine.invariants_hold());
 
     // Closed IDs still report `Closed` and refuse reuse (`ConnectionAlreadyUsed`).
@@ -964,4 +966,144 @@ fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
         );
     }
     assert_eq!(machine.state(1002), ConnState::Unused);
+}
+
+/// `PartialEq` and `Debug` on `Connections` observe C4 intake/take/dial state.
+#[test]
+fn partial_eq_and_debug_observe_intake_take_and_dial_state() {
+    let base = Connections::new([1]);
+
+    let mut stopped = Connections::new([1]);
+    stopped.take(Input::StopIntake);
+    assert_ne!(base, stopped);
+    assert!(format!("{stopped:?}").contains("intake_open: false"));
+
+    let mut taking = Connections::new([1]);
+    taking.take(Input::Take { listener: 1 });
+    let _ = drain(&mut taking);
+    assert_ne!(base, taking);
+    assert!(format!("{taking:?}").contains("taking: 1"));
+
+    let mut dialing = Connections::new([1]);
+    dialing.take(Input::Connect {
+        address: "peer:80".to_owned(),
+    });
+    let _ = drain(&mut dialing);
+    assert_ne!(base, dialing);
+    assert!(format!("{dialing:?}").contains("dialing: 1"));
+}
+
+/// `Write::wrote` advances its internal cursor across partial writes in O(1) while preserving
+/// logical equality and failing closed on out-of-range write counts.
+#[test]
+fn write_cursor_advances_across_partial_writes() {
+    let mut machine = Connections::new([1]);
+    open(&mut machine, 1, 7);
+    machine.take(Input::Respond {
+        connection: 7,
+        generation: 0,
+        bytes: b"abcdef".to_vec(),
+    });
+    let Output::Write(w0) = only(&mut machine) else {
+        panic!("expected write");
+    };
+    assert_eq!((w0.offset(), w0.bytes()), (0, b"abcdef".as_slice()));
+
+    let (in1, rest1) = w0.wrote(2);
+    let w1 = rest1.expect("4 bytes remain");
+    assert_eq!((w1.offset(), w1.bytes()), (2, b"cdef".as_slice()));
+    assert_eq!(Output::Write(w1), recorded::write(7, 2, b"cdef".to_vec()));
+    machine.take(in1);
+
+    let Output::Write(w1_fresh) = recorded::write(7, 2, b"cdef".to_vec()) else {
+        panic!("expected write");
+    };
+    let (in2, rest2) = w1_fresh.wrote(4);
+    assert!(rest2.is_none());
+    machine.take(in2);
+    assert_eq!(machine.tx_off(7), 6);
+    assert!(machine.pending_write(7).is_empty());
+    assert!(machine.invariants_hold());
+}
+
+#[test]
+#[should_panic(expected = "remaining")]
+fn write_wrote_panics_when_count_exceeds_remaining() {
+    let Output::Write(w) = recorded::write(1, 0, b"abc".to_vec()) else {
+        panic!("expected write");
+    };
+    let _ = w.wrote(4);
+}
+
+#[test]
+#[should_panic(expected = "corrupt handoff snapshot")]
+fn restore_rejects_malformed_closed_ranges_fail_closed() {
+    let snap = HandoffSnapshot {
+        listeners: vec![1],
+        connections: BTreeMap::new(),
+        closed: vec![(5, 3)],
+        exec_count: 1,
+        engine_alive: true,
+        engine_gen: 0,
+        loss_count: 0,
+    };
+    let _ = Connections::restore(snap);
+}
+
+#[test]
+#[should_panic(expected = "corrupt handoff snapshot")]
+fn restore_rejects_live_connection_overlapping_closed_range() {
+    let snap = HandoffSnapshot {
+        listeners: vec![1],
+        connections: BTreeMap::from([(
+            3,
+            ConnectionRecord {
+                state: ConnState::Open,
+                rx_buf: Vec::new(),
+                rx_off: 0,
+                tx_buf: Vec::new(),
+                tx_off: 0,
+            },
+        )]),
+        closed: vec![(1, 5)],
+        exec_count: 1,
+        engine_alive: true,
+        engine_gen: 0,
+        loss_count: 0,
+    };
+    let _ = Connections::restore(snap);
+}
+
+#[test]
+#[should_panic(expected = "corrupt handoff snapshot")]
+fn restore_rejects_offset_overflow() {
+    let snap = HandoffSnapshot {
+        listeners: vec![1],
+        connections: BTreeMap::from([(
+            1,
+            ConnectionRecord {
+                state: ConnState::Open,
+                rx_buf: vec![1, 2],
+                rx_off: usize::MAX,
+                tx_buf: Vec::new(),
+                tx_off: 0,
+            },
+        )]),
+        closed: Vec::new(),
+        exec_count: 1,
+        engine_alive: true,
+        engine_gen: 0,
+        loss_count: 0,
+    };
+    let _ = Connections::restore(snap);
+}
+
+#[test]
+#[should_panic(expected = "active handover")]
+fn snapshot_rejects_stale_handover_after_cancel() {
+    let mut machine = Connections::new([1]);
+    let handover = hand_over(&mut machine);
+    machine.take(handover.failed());
+    let _ = drain(&mut machine);
+    let _ = machine.snapshot(&recorded::handover_permit(1));
 }

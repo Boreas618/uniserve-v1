@@ -26,7 +26,7 @@ impl Connections {
         ensures
             res == self.spec_cstate(connection),
     {
-        if conn_search(&self.connections, connection).is_ok() {
+        if entries_search(&self.connections, connection).is_ok() {
             ConnState::Open
         } else if range_contains(&self.closed_ranges, connection).is_ok() {
             ConnState::Closed
@@ -79,11 +79,11 @@ impl Connections {
                 if out@.to_set().contains(c) {
                     let k = choose|k: int| 0 <= k < out@.len() && out@[k] == c;
                     assert(self.connections@[k].0 == c);
-                    lemma_conns_map_at(self.connections@, k);
+                    lemma_entries_map_at(self.connections@, k);
                 }
                 if self.spec_cstate(c) == ConnState::Open {
-                    assert(conns_to_map(self.connections@).dom().contains(c));
-                    lemma_conns_dom_index(self.connections@, c);
+                    assert(entries_to_map(self.connections@).dom().contains(c));
+                    lemma_entries_dom_index(self.connections@, c);
                     let k = choose|k: int| 0 <= k < self.connections@.len() && self.connections@[k].0 == c;
                     assert(out@[k] == c);
                 }
@@ -104,11 +104,11 @@ impl Connections {
                 ),
             self.spec_cstate(connection) != ConnState::Open ==> res@ =~= Seq::empty(),
     {
-        match conn_search(&self.connections, connection) {
+        match entries_search(&self.connections, connection) {
             Ok(idx) => {
                 proof {
                     self.lemma_inv_conn_at(idx as int);
-                    lemma_conns_map_at(self.connections@, idx as int);
+                    lemma_entries_map_at(self.connections@, idx as int);
                 }
                 self.connections[idx].1.rx_buf.as_slice()
             }
@@ -124,7 +124,7 @@ impl Connections {
             self.spec_cstate(connection) == ConnState::Open ==> res == self.spec_rx_off(connection),
             self.spec_cstate(connection) != ConnState::Open ==> res == 0,
     {
-        match conn_search(&self.connections, connection) {
+        match entries_search(&self.connections, connection) {
             Ok(idx) => self.connections[idx].1.rx_off,
             Err(_) => 0,
         }
@@ -157,11 +157,11 @@ impl Connections {
                 ),
             self.spec_cstate(connection) != ConnState::Open ==> res@ =~= Seq::empty(),
     {
-        match conn_search(&self.connections, connection) {
+        match entries_search(&self.connections, connection) {
             Ok(idx) => {
                 proof {
                     self.lemma_inv_conn_at(idx as int);
-                    lemma_conns_map_at(self.connections@, idx as int);
+                    lemma_entries_map_at(self.connections@, idx as int);
                 }
                 self.connections[idx].1.tx_buf.as_slice()
             }
@@ -177,7 +177,7 @@ impl Connections {
             self.spec_cstate(connection) == ConnState::Open ==> res == self.spec_tx_off(connection),
             self.spec_cstate(connection) != ConnState::Open ==> res == 0,
     {
-        match conn_search(&self.connections, connection) {
+        match entries_search(&self.connections, connection) {
             Ok(idx) => self.connections[idx].1.tx_off,
             Err(_) => 0,
         }
@@ -280,7 +280,7 @@ impl Connections {
         ensures
             res == self.spec_flight(connection),
     {
-        match flight_search(&self.accept_flight, connection) {
+        match entries_search(&self.accept_flight, connection) {
             Ok(idx) if self.accept_flight[idx].1.peek_off < self.accept_flight[idx].1.len => {
                 Some(self.accept_flight[idx].1)
             },
@@ -298,20 +298,29 @@ impl Connections {
         ensures
             res == self.spec_peek_off(connection),
     {
-        match flight_search(&self.accept_flight, connection) {
+        match entries_search(&self.accept_flight, connection) {
             Ok(idx) => self.accept_flight[idx].1.peek_off,
             Err(_) => 0,
         }
     }
 
     /// Verifies the local runtime invariants (`TypeOK`, `C1_InboundOrder`, `C2_OutboundOrder`,
-    /// `FlightInv`, live/closed disjointness). Proven always `true` whenever `self.inv()` holds.
+    /// `C4_HandoverHoldsTaken`, `FlightInv`, table order, range well-formedness, and live/closed
+    /// disjointness). Proven always `true` whenever `self.inv()` holds.
     pub fn invariants_hold(&self) -> (ok: bool)
         requires
             self.inv(),
         ensures
             ok,
     {
+        if (self.execing && (self.intake_open || self.taking != 0 || self.dialing != 0))
+            || !listeners_check_sorted(&self.listeners)
+            || !entries_check_sorted(&self.connections)
+            || !ranges_check(&self.closed_ranges)
+            || !entries_check_sorted(&self.accept_flight)
+        {
+            return false;
+        }
         let mut i: usize = 0;
         while i < self.connections.len()
             invariant
@@ -323,7 +332,7 @@ impl Connections {
             let rec = &self.connections[i].1;
             proof {
                 self.lemma_inv_conn_at(i as int);
-                lemma_conns_map_at(self.connections@, i as int);
+                lemma_entries_map_at(self.connections@, i as int);
             }
             if !matches!(rec.state, ConnState::Open)
                 || range_contains(&self.closed_ranges, cid).is_ok()
@@ -331,21 +340,6 @@ impl Connections {
                 || rec.tx_off > usize::MAX - rec.tx_buf.len()
             {
                 return false;
-            }
-            if let Ok(fi) = flight_search(&self.accept_flight, cid) {
-                let flight = self.accept_flight[fi].1;
-                proof {
-                    self.lemma_inv_flight_at(fi as int);
-                }
-                if !self.engine_alive
-                    || flight.generation != self.engine_gen
-                    || flight.off != rec.rx_off
-                    || flight.len == 0
-                    || flight.peek_off > flight.len
-                    || flight.len > rec.rx_buf.len()
-                {
-                    return false;
-                }
             }
             i += 1;
         }
@@ -361,7 +355,7 @@ impl Connections {
             proof {
                 self.lemma_inv_flight_at(f as int);
             }
-            let Ok(ci) = conn_search(&self.connections, cid) else {
+            let Ok(ci) = entries_search(&self.connections, cid) else {
                 return false;
             };
             let rec = &self.connections[ci].1;
