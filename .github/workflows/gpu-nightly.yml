@@ -18,10 +18,15 @@ on:
 
 jobs:
   gpu:
+    concurrency:
+      group: gpu-nightly-${{ matrix.suite }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         include:
+          - suite: test-python-kernels
+            timeout: 120
           - suite: test-python-gpu
             timeout: 360
           - suite: test-python-sanitizer

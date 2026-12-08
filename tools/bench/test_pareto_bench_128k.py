@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.unit
+
 _SPEC = importlib.util.spec_from_file_location(
     "pareto_bench_128k", Path(__file__).with_name("pareto_bench_128k.py")
 )
@@ -98,3 +100,61 @@ def test_sglang_cadence_plateau_matches_truth(phase):
     truth_user = TAU / STEP_S
     assert abs(point["per_user_tok_s"] / truth_user - 1.0) <= bound
     assert abs(point["step_ms"] / (STEP_S * 1000.0) - 1.0) <= bound
+    assert "tick_tpot_p95_ms" in point
+    assert "tick_tpot_p99_ms" in point
+    assert point["tick_tpot_p99_ms"] >= point["tick_tpot_p95_ms"]
+    for obsolete in (
+        "overlap_s",
+        "throughput_per_gpu",
+        "tpot_p50_ms",
+        "tpot_p99_ms",
+        "itl_p50_ms",
+    ):
+        assert obsolete not in point
+
+
+def test_hlse_metrics_and_replica_revision_extraction():
+    text = (
+        "hlse_scheduler_running_requests 16\n"
+        "hlse_spec_verify_rows_total 100\n"
+        "hlse_spec_verify_accepted_tokens_total 225\n"
+        "hlse_spec_verify_committed_tokens_total 325\n"
+        "hlse_spec_verify_draft_tokens_total 300\n"
+        'hlse_replica_revision{replica="0"} 42\n'
+    )
+    parsed = pb.parse_prometheus_metrics(text)
+    sample = pb.extract_engine_sample(1.5, parsed)
+    assert "engine" not in sample
+    assert sample["running"] == 16.0
+    assert sample["verify_rows"] == 100.0
+    assert sample["committed"] == 325.0
+    assert sample["gen_toks"] == 325.0
+    assert sample["draft_tokens"] == 300.0
+    assert pb.extract_replica_revision(parsed) == 42
+
+    fallback = pb.parse_prometheus_metrics(
+        "hlse_scheduler_running_requests 4\nhlse_generation_tokens_total 88\n"
+    )
+    sample_fb = pb.extract_engine_sample(2.0, fallback)
+    assert sample_fb["gen_toks"] == 88.0
+    assert pb.extract_replica_revision(fallback) is None
+
+    # Legacy uniserve_* metrics are not read.
+    legacy = pb.parse_prometheus_metrics(
+        "uniserve_scheduler_running_requests 8\n"
+        "uniserve_replica_revision 7\n"
+        "uniserve_generation_tokens_total 50\n"
+    )
+    sample_legacy = pb.extract_engine_sample(3.0, legacy)
+    assert sample_legacy["running"] == 0.0
+    assert sample_legacy["gen_toks"] == 0.0
+    assert pb.extract_replica_revision(legacy) is None
+
+
+def test_compute_prompt_target_alignment_and_validation():
+    prompt_target, safe_cap = pb.compute_prompt_target(131072, 768)
+    assert prompt_target == 129036
+    assert safe_cap == 1972
+
+    with pytest.raises(ValueError, match="context_length"):
+        pb.compute_prompt_target(2048, 768)

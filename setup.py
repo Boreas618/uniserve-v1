@@ -21,12 +21,10 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 import tomllib
 from collections import defaultdict
 from pathlib import Path
-
-import setuptools_rust
-from setuptools import setup
 
 #: The repository: this file's directory, which every path below is relative
 #: to.
@@ -65,17 +63,17 @@ SKIPPED = re.compile(
 )
 
 
-def _workspace() -> dict:
-    with (ROOT / "Cargo.toml").open("rb") as manifest:
+def _workspace(root: Path = ROOT) -> dict:
+    with (root / "Cargo.toml").open("rb") as manifest:
         return tomllib.load(manifest)
 
 
-def _path_dependencies(member: str, workspace: dict) -> set[str]:
+def path_dependencies(root: Path, member: str, workspace: dict) -> set[str]:
     """The members `member` depends on by path, by their directories
-    relative to the repository, in every dependency table of its manifest
+    relative to `root`, in every dependency table of its manifest
     (normal, build and development, and each target's).
     """  # noqa: D205
-    with (ROOT / member / "Cargo.toml").open("rb") as manifest:
+    with (root / member / "Cargo.toml").open("rb") as manifest:
         package = tomllib.load(manifest)
     inherited = workspace["workspace"].get("dependencies", {})
 
@@ -97,19 +95,22 @@ def _path_dependencies(member: str, workspace: dict) -> set[str]:
     return found
 
 
-def _members(workspace: dict) -> list[str]:
-    """The workspace members the sysroot holds: every member under
-    :data:`PACKAGES` and every member they reach by path, sorted.
-    """  # noqa: D205
+def workspace_closure(root: Path, seeds: set[str]) -> list[str]:
+    """Sorted workspace members reachable from `seeds` by path dependencies."""
+    workspace = _workspace(root)
     members = set(workspace["workspace"]["members"])
-    reached = {member for member in members if member.startswith(PACKAGES)}
+    unknown = sorted(seeds - members)
+    if unknown:
+        raise RuntimeError(
+            f"seed crates not in workspace members: {', '.join(unknown)}"
+        )
+    reached = set(seeds)
     pending = list(reached)
     while pending:
-        for dependency in _path_dependencies(pending.pop(), workspace):
+        for dependency in path_dependencies(root, pending.pop(), workspace):
             if dependency not in members:
                 raise RuntimeError(
-                    f"{dependency} is a path dependency of the sysroot's "
-                    "packages and no member of the workspace"
+                    f"{dependency} is a path dependency and no workspace member"
                 )
             if dependency not in reached:
                 reached.add(dependency)
@@ -117,23 +118,87 @@ def _members(workspace: dict) -> list[str]:
     return sorted(reached)
 
 
-def _manifest(members: list[str]) -> Path:
-    """The sysroot's workspace manifest: the repository's, its members those
-    the sysroot holds alone, so that Cargo loads the sysroot's workspace
-    without the repository's other crates. Written under :data:`GENERATED`.
-    """  # noqa: D205
-    text = (ROOT / "Cargo.toml").read_text()
-    listed = "".join(f'    "{member}",\n' for member in members)
-    written, replaced = re.subn(
-        r"(?ms)^members = \[\n.*?^\]\n", f"members = [\n{listed}]\n", text
+def subset_manifest_text(root: Path, members: list[str]) -> str:
+    """Return `root/Cargo.toml` with `[workspace].members` set to `members`.
+
+    Replaces the bracketed `members = [...]` block inside `[workspace]` using
+    section/bracket tracking rather than a regex across the whole file, then
+    verifies the result parses back to the exact `members` list via `tomllib`.
+    """
+    lines = (
+        (root / "Cargo.toml")
+        .read_text(encoding="utf-8")
+        .splitlines(keepends=True)
     )
-    stated = tomllib.loads(written)["workspace"]["members"]
-    if replaced != 1 or stated != members:
+    in_workspace = False
+    start_idx: int | None = None
+    end_idx: int | None = None
+    depth = 0
+
+    for idx, line in enumerate(lines):
+        stripped = line.split("#", 1)[0].strip()
+        if stripped.startswith("[") and not stripped.startswith("[["):
+            if start_idx is None:
+                in_workspace = stripped == "[workspace]"
+        if not in_workspace:
+            continue
+        if start_idx is None:
+            if re.match(r"^members\s*=\s*\[", stripped):
+                start_idx = idx
+                depth = stripped.count("[") - stripped.count("]")
+                if depth == 0:
+                    end_idx = idx
+                    break
+        else:
+            depth += stripped.count("[") - stripped.count("]")
+            if depth == 0:
+                end_idx = idx
+                break
+
+    if start_idx is None or end_idx is None:
         raise RuntimeError("the workspace manifest states no members array")
 
+    listed = "".join(f'    "{member}",\n' for member in members)
+    written = "".join(
+        [*lines[:start_idx], f"members = [\n{listed}]\n", *lines[end_idx + 1 :]]
+    )
+    if tomllib.loads(written)["workspace"]["members"] != members:
+        raise RuntimeError("rewritten workspace manifest members mismatch")
+    return written
+
+
+def _members(workspace: dict) -> list[str]:
+    """The workspace members the sysroot holds: every member under
+    :data:`PACKAGES` and every member they reach by path, sorted.
+    """  # noqa: D205
+    seeds = {
+        member
+        for member in workspace["workspace"]["members"]
+        if member.startswith(PACKAGES)
+    }
+    return workspace_closure(ROOT, seeds)
+
+
+def _manifest(members: list[str]) -> Path:
+    """Write the sysroot manifest atomically under :data:`GENERATED`."""
+    written = subset_manifest_text(ROOT, members)
     path = ROOT / GENERATED / "Cargo.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(written)
+    if path.is_file() and path.read_text(encoding="utf-8") == written:
+        return path
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".Cargo.toml.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(written)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -174,24 +239,30 @@ def sysroot_files() -> list[tuple[str, list[str]]]:
     return sorted(placed.items())
 
 
-class build_rust(setuptools_rust.build_rust):  # noqa: N801
-    """setuptools-rust's build of the executables, whose editable install
-    builds ``hlse`` as a development build.
+if __name__ == "__main__":
+    import sys
 
-    ``pyproject.toml`` builds ``hlse`` without its default features, as
-    an installation's executable, which finds its sysroot beside itself. An
-    editable install (setuptools builds it in place) installs no sysroot: its
-    executable serves the checkout it is built from, so it is built with the
-    ``live-source`` feature.
-    """  # noqa: D205
+    import setuptools_rust
+    from setuptools import setup
 
-    def run_for_extension(self, ext: setuptools_rust.RustExtension) -> None:
-        if self.inplace and ext.name == "hlse":
-            ext.features = [*ext.features, "live-source"]
-        super().run_for_extension(ext)
+    class build_rust(setuptools_rust.build_rust):  # noqa: N801
+        """setuptools-rust's build of the executables, whose editable install
+        builds ``hlse`` as a development build.
 
+        ``pyproject.toml`` builds ``hlse`` without its default features, as
+        an installation's executable, which finds its sysroot beside itself. An
+        editable install (setuptools builds it in place) installs no sysroot:
+        its executable serves the checkout it is built from, so it is built with
+        the ``live-source`` feature.
+        """  # noqa: D205
 
-setup(
-    cmdclass={"build_rust": build_rust},
-    data_files=sysroot_files(),
-)
+        def run_for_extension(self, ext: setuptools_rust.RustExtension) -> None:
+            if self.inplace and ext.name == "hlse":
+                ext.features = [*ext.features, "live-source"]
+            super().run_for_extension(ext)
+
+    editable = any(arg in ("editable_wheel", "develop") for arg in sys.argv[1:])
+    setup(
+        cmdclass={"build_rust": build_rust},
+        data_files=[] if editable else sysroot_files(),
+    )

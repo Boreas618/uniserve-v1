@@ -1,11 +1,10 @@
-//! The readers of `profile` at their public boundary: an Nsight Systems export's
-//! hints (`nsys::analyze`) and a cProfile capture's call edges (`calls::analyze`).
+//! The Nsight Systems reader at its public boundary (`nsys::analyze`).
 
 #![cfg(test)]
 
 use std::path::{Path, PathBuf};
 
-use profile::{calls, nsys};
+use profile::nsys;
 
 /// A fragment of an Nsight Systems export: two threads of one process share a
 /// correlation id; the first thread's Runtime wait has a backtrace record of its
@@ -81,111 +80,57 @@ fn the_scope_keeps_batch_context_and_counts_each_call_once() {
     );
 }
 
-/// A wait overlapping the GIL held on its own thread is a hint, which keeps
-/// that hold and the waits for the GIL of other threads of its process that
-/// overlap both: not a waiter of another process, of another domain, or one
-/// outside the overlap, and not an unclosed range, which coverage counts.
+/// Call stacks resolved through `CUDA_CALLCHAINS` are cached and attached to
+/// matching scoped calls; GPU copies trigger copy hints without Python GIL noise.
 #[test]
-fn the_gil_evidence_is_the_hold_on_the_waiting_thread_and_its_process_waiters() {
+fn call_stacks_and_copy_hints_are_reported_without_gil_notes() {
     let directory = tempfile::tempdir().expect("a scratch directory");
     let path = export(directory.path());
     rusqlite::Connection::open(&path)
         .expect("the export")
         .execute_batch(
-            "INSERT INTO NVTX_EVENTS (start, eventType, text, globalTid, domainId) VALUES
-                 (0, 75, 'GIL Trace', 16777217, 3), (0, 75, 'GIL Trace', 33554433, 3);
-             INSERT INTO NVTX_EVENTS (start, end, eventType, text, globalTid, domainId) VALUES
-                 (120, 135, 59, 'Holding GIL', 16777217, 3),
-                 (126, 129, 59, 'Waiting for GIL', 16777218, 3),
-                 (124, 131, 59, 'Waiting for GIL', 33554433, 3),
-                 (100, 125, 59, 'Waiting for GIL', 16777219, 3),
-                 (130, 140, 59, 'Waiting for GIL', 16777220, 3),
-                 (124, 131, 59, 'Holding GIL', 16777218, 4),
-                 (124, NULL, 59, 'Waiting for GIL', 16777221, 3);",
+            "INSERT INTO StringIds VALUES
+                 (4, 'hlse::worker::step'), (5, 'hlse'),
+                 (6, 'cudaMemcpy'), (7, 'cudaMemcpyAsync');
+             CREATE TABLE CUDA_CALLCHAINS (
+                 id INTEGER, stackDepth INTEGER, symbol INTEGER, module INTEGER);
+             INSERT INTO CUDA_CALLCHAINS VALUES (5, 0, 4, 5);
+             CREATE TABLE ENUM_CUDA_MEMCPY_OPER (id INTEGER, label TEXT);
+             INSERT INTO ENUM_CUDA_MEMCPY_OPER VALUES
+                 (1, 'Host-to-Device'), (2, 'Device-to-Host');
+             CREATE TABLE ENUM_CUDA_MEM_KIND (id INTEGER, label TEXT);
+             INSERT INTO ENUM_CUDA_MEM_KIND VALUES
+                 (0, 'Pageable'), (1, 'Pinned'), (2, 'Device');
+             CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (
+                 start INTEGER, end INTEGER, deviceId INTEGER, streamId INTEGER, bytes INTEGER,
+                 copyKind INTEGER, srcKind INTEGER, dstKind INTEGER, globalPid INTEGER,
+                 correlationId INTEGER);
+             INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES
+                 (140, 145, 0, 16777217, 18, 6, 0, NULL),
+                 (160, 165, 0, 16777217, 19, 7, 0, NULL);
+             INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES
+                 (141, 144, 0, 1, 4096, 2, 2, 0, 16777216, 18),
+                 (161, 164, 0, 1, 4096, 1, 1, 2, 16777216, 19);",
         )
-        .expect("the GIL ranges");
+        .expect("stacks and copy tables");
 
     let report = nsys::analyze(&path, "model.").expect("the export is read");
-    let hints: Vec<&nsys::Hint> = report
+    assert_eq!(report.coverage["scoped_calls_with_stack"], 1);
+    assert_eq!(report.coverage["scoped_copies"], 2);
+    assert!(
+        !report.notes.iter().any(|note| note.contains("GIL")),
+        "unexpected Python GIL note: {:?}",
+        report.notes
+    );
+    let rules: Vec<&str> = report.hints.iter().map(|hint| hint.rule.as_str()).collect();
+    assert!(rules.contains(&"host-sync"), "{rules:?}");
+    assert!(rules.contains(&"sync-copy"), "{rules:?}");
+    assert!(rules.contains(&"pageable-copy"), "{rules:?}");
+    assert!(rules.contains(&"device-roundtrip"), "{rules:?}");
+    let wait = report
         .hints
         .iter()
-        .filter(|hint| hint.rule == "gil-held-wait")
-        .collect();
-    assert_eq!(hints.len(), 1);
-    assert!(
-        hints[0].observation.contains("for 5 ns"),
-        "{}",
-        hints[0].observation
-    );
-    assert!(
-        hints[0].observation.contains("1 other thread(s)"),
-        "{}",
-        hints[0].observation
-    );
-    let event = &hints[0].evidence[0];
-    assert_eq!(event.global_tid, 16_777_217);
-    let gil: Vec<(&str, i64)> = event
-        .gil
-        .iter()
-        .map(|state| (state.name.as_str(), state.global_tid))
-        .collect();
-    assert_eq!(
-        gil,
-        [("Holding GIL", 16_777_217), ("Waiting for GIL", 16_777_218)]
-    );
-    assert_eq!(report.coverage["gil_holds"], 1);
-    assert_eq!(report.coverage["gil_open_ranges"], 1);
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|note| note.contains("Unclosed GIL ranges"))
-    );
-}
-
-/// Without the profiler's GIL domain, ownership is unknown and no GIL hint is
-/// given.
-#[test]
-fn the_gil_is_unknown_without_the_profilers_evidence() {
-    let directory = tempfile::tempdir().expect("a scratch directory");
-    let report = nsys::analyze(&export(directory.path()), "model.").expect("the export is read");
-    assert!(!report.hints.iter().any(|hint| hint.rule == "gil-held-wait"));
-    assert!(
-        report
-            .notes
-            .iter()
-            .any(|note| note.contains("GIL ownership during waits is unknown"))
-    );
-}
-
-/// Calls from Python into a selected builtin and its callbacks into Python are
-/// edges of their own direction (`tests/fixtures/sorted.py` sorts twice, each
-/// sort calling its Python key three times); a selection the capture holds no
-/// builtin of reports unknown coverage.
-#[test]
-fn native_callbacks_and_python_calls_have_separate_directions() {
-    let capture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sorted.pstats");
-
-    let report = calls::analyze(&capture, &["sorted".to_owned()]).expect("the capture is read");
-    let edge = |direction: &str| {
-        report
-            .hints
-            .iter()
-            .find(|hint| hint.direction == direction)
-            .unwrap_or_else(|| panic!("no {direction} edge: {:?}", report.hints))
-    };
-    assert_eq!(edge("python-to-native").calls, 2);
-    assert_eq!(edge("native-to-python").calls, 6);
-    assert!(edge("native-to-python").callee.ends_with("(key)"));
-    assert!(report.notes.iter().any(|note| note.contains("no timeline")));
-
-    let missing =
-        calls::analyze(&capture, &["not_captured".to_owned()]).expect("the capture is read");
-    assert!(missing.hints.is_empty());
-    assert!(
-        missing
-            .notes
-            .iter()
-            .any(|note| note.contains("coverage is unknown"))
-    );
+        .find(|hint| hint.rule == "host-sync" && hint.evidence[0].global_tid == 16_777_217)
+        .expect("runtime wait hint");
+    assert_eq!(wait.evidence[0].stack, vec!["hlse::worker::step (hlse)"]);
 }

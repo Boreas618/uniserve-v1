@@ -9,10 +9,10 @@
 
 ## Major Capabilities & Architectural Convergence
 
-1. **Hardware-Protected Immutable GPU Storage & Single-Pool Dynamic `Arena`**:
-   - Three-layer storage architecture (`StorageServer` + `DeviceStorage` → `DualMapping` / `GuardPage` / `PermissionMap` / `Lease<ReadOnly | ReadWrite>` → `WeightStore` / single-pool dynamic `Arena` / `PageTable<B: PageTableStorage>` / `TableRing` / `SmCopier`).
-   - Single physical 2 MiB segment pool (`immut_segs + mut_segs <= N`) with dual full-span virtual windows (`[ImmutableArena | GuardPage | MutableArena]`) and no static immutable/mutable split; proactive low-watermark batched range VMM remap with hysteresis and async non-blocking drain keeps steady-state VMM calls at `0` with zero host synchronization on the inference hot path.
-   - `PageTable<B: PageTableStorage>` unifies host table authority and pre-mapped hardware-RO `TableRing` (bounded history, `scatter_u32.ptx` with `pdl = false`), and `PerPageLayout` converges on the single 2 MiB VMM-aligned representation.
+1. **Hardware-Protected Immutable GPU Storage, `SlabPool`, & Single-Pool Dynamic `Arena`**:
+   - Three-layer storage architecture (`StorageServer` + `DeviceStorage` + resident `SlabPool` → `DualMapping` / `GuardPage` / `PermissionMap` / `Lease<ReadOnly | ReadWrite>` → `WeightStore` / single-pool dynamic `Arena` / `PageTable<B: PageTableStorage>` / `TableRing` / `SmCopier`).
+   - Single dynamic VMM-aligned physical segment pool (`immut_segs + mut_segs <= N`) with dual full-span virtual windows (`[ImmutableArena | GuardPage | MutableArena]`) and no static immutable/mutable split; `SlabPool` sizes coarse physical slabs via `adaptive_slab_bytes` (`clamp(total_hbm / 1536, 16 MiB, 128 MiB)` aligned to a power-of-two multiple of CUDA VMM granularity: `16 MiB` on 8–24 GiB GPUs, `64 MiB` on 80 GiB H100, `128 MiB` on 180–192 GiB GB200) and recycles process-local slabs across co-resident `EpochSlot`s via `SlabLease` with zero `cuMemCreate`/`cuMemRelease` churn, while proactive low-watermark batched range VMM remap with hysteresis and async non-blocking drain keeps steady-state VMM calls at `0` with zero host synchronization on the inference hot path.
+   - `PageTable<B: PageTableStorage>` unifies host table authority and pre-mapped hardware-RO `TableRing` (bounded history, `scatter_u32.ptx` with `pdl = false`), and `PerPageLayout` uses the VMM-aligned per-page layout.
 2. **Host-RAM Zero-Clone `Wal`, `Recovery`, and `ReplayBuffer`**:
    - Single authoritative `Wal` (`backends/daemon/src/leader/wal`) eliminates per-request 128K token cloning, persists `RecoveryCursor` across daemon switchover inside `Continuity`, and supports both soft-fault recovery (discard mutable state, O(1) repoint `TableRing`, restore recurrent checkpoints via `copy_states`, recompute uncommitted tail, terminate streams whose corruption crossed `emitted_cursor`) and hard GPU-fault recovery (cleanly terminate in-flight streams, respawn kept engine, zero-copy re-import `WeightStore` and `ImmutableArena` from `StorageServer`).
 3. **On-Demand Colocated `Sanitizer` & Matched-Sample `B/2` `NumericGate`**:
@@ -28,6 +28,9 @@
    - Compute stack converges from 4 layers to 3: `backends/tensor` → `backends/ops` + `backends/weights` → `packages/layers`; kernel build pipeline converges in `backends/builder` (`builder_config` + `timeout = "5m"`).
    - Engine execution and storage align with classic terminology: `ModelRunner`, `ForwardBatch`, `ScheduleOutput`, `KvStorage` (`backends/engine/src/storage/`), `CapacityPlanner`, `KvConnector`, `HostCache`, `Transport` (unifying NIXL/Mooncake + `ByteSpan`), `Watermark`, and 5 `process/` subdomains + `trait Job`.
    - `sdk/hlse` consolidates to 6 registration families and 9 capability host APIs; `backends/registry` unifies `HostObject` + `Tracer`; 19 small Wasm package crates merge into `packages/schedules` (`SchedClass` + `Compose`), `packages/allocators`, `packages/controllers`, and `packages/probes`.
+7. **Persistent Multi-Slot `EngineHost`, Thread-Scoped `SourceScope`, & Zero-IPC `LocalCopy` (Protocol v57)**:
+   - Same-build epochs on a node multiplex as isolated logical `EpochSlot`s inside one persistent `EngineHost` (`--host-control FD`, `ToHost::{SpawnEpoch, StopEpoch}`), sharing one `DeviceRuntime` (primary CUDA contexts, `SlabPool`, and intra-process `CopyEngine`) while isolating each slot's device `Build` and kernel `Sources` via thread-scoped `ops::SourceScope`; cross-build upgrades launch an isolated standalone `hlse engine` process without `--host-control`.
+   - Storage Server protocol version `57` (`Event::LocalCopy` / `Request::LocalCopyDone`) delegates same-PID device-to-device buffer-pool import spans directly to the importing engine head over `DeviceBufferRegistry` and `CopyEngine` (persistent least-priority background and normal-priority critical copy streams, `driver_gate`-deferred behind serving collectives), eliminating Transfer Server IPC round-trips while falling back cleanly to the Transfer Server for cross-process and cross-host spans.
 
 ## Mandatory Upgrade Boundaries & Operational Disclosures
 
@@ -79,10 +82,12 @@ Workload: 131,072-token prompt (126,976 cached prefix + 4,096 unique suffix per 
 
 ## Formal Verification Summary (`<RELEASE_COMMIT>`)
 
+See [`tools/verification/README.md`](../tools/verification/README.md) for the complete 13-model matrix, assumption composition, and the single published Verus count policy (`3,774 verified, 0 errors` at baseline revision `61ed9aff7` with Verus `0.2026.11.22.1ce6a59`; release-cut totals below are populated on `<RELEASE_COMMIT>`):
+
 | Suite | Result | Details |
 | --- | :---: | --- |
-| In-place Verus (`tools/verification/scripts/verus_core.sh`) | `<PENDING>` | `<N> verified, 0 errors, 0 escapes (assume/admit/external_body/unsafe/serde), 0 new rlimits` |
-| Unbounded TLAPS proofs (`9/9` models) | `<PENDING>` | `<TOTAL_OBLIGATIONS> obligations, 0 failed` |
-| Bidirectional TLC ↔ Rust & dual-side hazards (`core::replay`) | `<PENDING>` | `0 mismatches, all dual-side hazards verified` |
+| In-place Verus (`tools/verification/scripts/verus_core.sh`) | `<PENDING>` | `<N> verified, 0 errors, 0 escapes (assume/admit/external_body/external_fn_specification/external_type_specification/verifier::external/unsafe/serde), 0 new rlimits` |
+| Formal models (`13` total: `11` TLAPS-proved, `2` TLC-checked) | `<PENDING>` | `11/11` unbounded TLAPS safety proofs (`buffer-pool`, `data-plane`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests`, `request-events`, `device` incl. `ResourceOwnership.tla`, `<TOTAL_OBLIGATIONS>` obligations, `0` failed) + `2/2` TLC-checked models (`client-release` R1–R3, `graph-lease` `NoUnmappedUse`/`RetiredReleased`) |
+| Bidirectional TLC ↔ Rust & dual-side hazards (`core::replay`) | `<PENDING>` | `8/8` core state-machine suites (`buffer-pool`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests`) + `device` (`DeviceLedger`/`device-verify --pool`/`trace.py`) + `data-plane` serving handoff traces, `0` mismatches, all dual-side and TLC hazards verified |
 
 See [docs/precision-table.md](precision-table.md) for the complete model precision matrix, greedy near-tie records, `Sanitizer` `NumericGate` figures, disclosed order-only numerics, and stop-token handling differences.

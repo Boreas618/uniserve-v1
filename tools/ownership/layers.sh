@@ -41,6 +41,12 @@ direct() {
     tail -n +2 <<<"$1"
 }
 
+# Strips trailing ` (<path>)` annotations so workspace directory names (such as a worktree named
+# `engine-host`) cannot falsely match crate names in `cargo tree` output.
+crates() {
+    sed 's/ ([^)]*)$//' <<<"$1"
+}
+
 failed=0
 violation() {
     echo "FAIL: $1" >&2
@@ -59,7 +65,7 @@ weights_direct=$(tree weights -e normal --depth 1)
 
 # The core: no serde in its default build and no edge to another workspace crate, whose lines
 # name a path under the workspace root.
-if grep -qw serde <<<"$core"; then
+if crates "$core" | grep -qE '\bserde v'; then
     violation "default hlse-core dependency tree contains serde"
 fi
 if direct "$core_direct" | grep -Fq "($root/"; then
@@ -67,13 +73,13 @@ if direct "$core_direct" | grep -Fq "($root/"; then
 fi
 
 # The daemon executes no package code and holds no numerical or protocol crate.
-if grep -qE '\b(engine|tensor|ops|weights|media|wasmtime|axum|datafusion|arrow|hf-hub|reqwest|zeromq)\b' <<<"$daemon"; then
+if crates "$daemon" | grep -qE '\b(engine|tensor|ops|weights|media|wasmtime|axum|datafusion|arrow|hf-hub|reqwest|zeromq) v'; then
     violation "daemon violates its layer boundary"
 fi
-if grep -qE '\bdaemon v' <<<"$engine"; then
+if crates "$engine" | grep -qE '\bdaemon v'; then
     violation "engine depends on daemon"
 fi
-if grep -qE '\b(daemon|engine|tensor|weights) v' <<<"$storage"; then
+if crates "$storage" | grep -qE '\b(daemon|engine|tensor|weights) v'; then
     violation "storage-server violates its layer boundary"
 fi
 

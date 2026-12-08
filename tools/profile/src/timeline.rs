@@ -2,7 +2,7 @@
 //! the Perfetto UI opens (`docs/admin.md`, Observation).
 //!
 //! The engine-side timeline writes every host stage as a row of the observation store's `events` table with `kind = 'span'`:
-//! labels `process` (`daemon`, `handler`, `scheduler`, `worker`, `storage`), an engine's
+//! labels `process` (`daemon`, `handler`, `scheduler`, `engine_host`, `worker`, `sanitizer`, `storage`), an engine's
 //! `replica`, a daemon's or Storage Server's `host`, a scheduler's `scheduler`
 //! and a worker's `group` and `rank`; fields `start` and `end` (nanoseconds
 //! since the Unix epoch on the host clock), `request` (a request's trace id)
@@ -11,7 +11,8 @@
 //! the scheduler's membership record of the request in the batch.
 //!
 //! The trace has a process per place a span ran (replica, host, process,
-//! scheduler, group, rank), ordered daemon, handler, scheduler, worker, storage. In
+//! scheduler, group, rank), ordered daemon, handler, scheduler, engine_host,
+//! worker, sanitizer, storage. In
 //! each, the spans of one request share a track and the spans of batches
 //! share tracks of their own; a span that overlaps an earlier one of its
 //! track without nesting in it takes another track of the same name. A
@@ -152,9 +153,11 @@ impl Place {
             "daemon" => 0,
             "handler" => 1,
             "scheduler" => 2,
-            "worker" => 3,
-            "storage" => 4,
-            _ => 5,
+            "engine_host" => 3,
+            "worker" => 4,
+            "sanitizer" => 5,
+            "storage" => 6,
+            _ => 7,
         };
         Ok(Self {
             replica: ordinal(span.labels.get("replica")),

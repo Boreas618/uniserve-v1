@@ -74,13 +74,19 @@ impl Lines {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buffer.extend_from_slice(chunk);
         let mut lines = Vec::new();
-        while let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            lines.push(String::from_utf8_lossy(&line).into_owned());
+        let mut cursor = 0;
+        while let Some(offset) = self.buffer[cursor..].iter().position(|byte| *byte == b'\n') {
+            let end = cursor + offset;
+            let raw = self.buffer[cursor..end]
+                .strip_suffix(b"\r")
+                .unwrap_or(&self.buffer[cursor..end]);
+            lines.push(String::from_utf8_lossy(raw).into_owned());
+            cursor = end + 1;
+        }
+        if cursor == self.buffer.len() {
+            self.buffer.clear();
+        } else if cursor > 0 {
+            self.buffer.drain(..cursor);
         }
         lines
     }
@@ -111,7 +117,10 @@ pub struct Status {
 }
 
 impl Status {
-    pub fn observe(&mut self, event: &Event) {
+    /// Records one event. `has_output` reports whether the caller already found
+    /// generated text, images, or tool calls in a JSON object payload so the
+    /// event is parsed once per stream chunk.
+    pub fn observe(&mut self, event: &Event, has_output: bool) {
         self.events += 1;
         let payload = match event {
             Event::Done => {
@@ -136,10 +145,8 @@ impl Status {
         if !self.terminal {
             self.terminal = has_finish_reason(payload);
         }
-        if !self.output {
-            self.output = !delta_text(payload).is_empty()
-                || !delta_images(payload).is_empty()
-                || has_tool_call(payload);
+        if has_output {
+            self.output = true;
         }
     }
 
@@ -211,18 +218,6 @@ fn has_finish_reason(event: &Map<String, Value>) -> bool {
         choice
             .get("finish_reason")
             .is_some_and(|reason| !reason.is_null())
-    })
-}
-
-/// Whether a choice's delta of an event carries a function call: a response
-/// may consist of calls alone, with no content.
-fn has_tool_call(event: &Map<String, Value>) -> bool {
-    choices(event).any(|choice| {
-        choice
-            .get("delta")
-            .and_then(|delta| delta.get("tool_calls"))
-            .and_then(Value::as_array)
-            .is_some_and(|calls| !calls.is_empty())
     })
 }
 
@@ -335,7 +330,9 @@ mod tests {
         let mut lines = Lines::default();
         assert_eq!(lines.push(b"data: x\r\nda"), ["data: x"]);
         assert_eq!(lines.push(b"ta: y\n"), ["data: y"]);
+        assert_eq!(lines.push(b"a\nb\r\nc\nrest"), ["a", "b", "c"]);
         assert_eq!(lines.push(b"tail"), Vec::<String>::new());
-        assert_eq!(lines.finish().as_deref(), Some("tail"));
+        assert_eq!(lines.finish().as_deref(), Some("resttail"));
+        assert_eq!(lines.finish(), None);
     }
 }

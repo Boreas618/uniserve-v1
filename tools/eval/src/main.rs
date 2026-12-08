@@ -357,10 +357,10 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
                     return Ok(ExitCode::from(1));
                 }
             };
-            std::fs::write(run.join("result.md"), case::render(&report))?;
-            std::fs::write(
-                run.join("case.json"),
-                serde_json::to_string_pretty(&record::sorted(&report))?,
+            bundle::write_atomic(&run.join("result.md"), case::render(&report).as_bytes())?;
+            bundle::write_atomic(
+                &run.join("case.json"),
+                serde_json::to_string_pretty(&record::sorted(&report))?.as_bytes(),
             )?;
             if let Some(report) = report.as_object_mut() {
                 report.remove("streams");
@@ -432,7 +432,7 @@ fn report(
         }
     };
     let path = result.unwrap_or_else(|| run.join("result.md"));
-    std::fs::write(&path, render(&report))
+    bundle::write_atomic(&path, render(&report).as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     println!("{}", serde_json::to_string(&record::sorted(&report))?);
     Ok(if report["pass"] == true {
@@ -541,11 +541,15 @@ fn describe(launch: &spec::Launch) -> Value {
         .into();
     }
     let mut query = vec!["nvidia-smi".to_owned()];
-    if let Some(selector) = launch
-        .variable("CUDA_VISIBLE_DEVICES")
-        .filter(|selector| !selector.contains(',') && !selector.is_empty())
-    {
-        query.push(format!("--id={selector}"));
+    if let Some(raw) = launch.variable("CUDA_VISIBLE_DEVICES") {
+        let selector: Vec<&str> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        if !selector.is_empty() {
+            query.push(format!("--id={}", selector.join(",")));
+        }
     }
     query.extend([
         "--query-gpu=name,driver_version".to_owned(),
@@ -652,83 +656,91 @@ async fn run(
         }
         let mut deployment =
             server::Deployment::start(processes, Duration::from_secs_f64(launch_timeout_s)).await?;
-        launch_record["deployment"]["startup_s"] = deployment.startup_s().into();
-        // A comparison of GSM8K runs claims that they served one checkpoint:
-        // its identity is read now that the deployment serves, from what the
-        // deployment resolved, before any measured request.
-        if group
-            .iter()
-            .any(|point| point.task == spec::TaskName::Gsm8k)
-            && let Some(launch) = deployment.launch().cloned()
-        {
-            // Reading every file of a checkpoint takes a while: off the runtime's threads.
-            let identified =
-                tokio::task::spawn_blocking(move || checkpoint::identity(&launch)).await?;
-            launch_record["checkpoint"] = match identified {
-                Ok(identity) => identity,
-                Err(error) => {
-                    eprintln!("hlse-eval: the served checkpoint is not identified: {error:#}");
-                    json!({"error": format!("{error:#}")})
-                }
-            };
-        }
-        let admin_sockets = deployment.admin_sockets();
-        // Where the deployment's processes serve: the endpoint each readiness
-        // record reported, else the profile's.
-        let base_urls = deployment.base_urls();
-        let acting = Arc::new(load::Deployment {
-            admin_socket: admin_sockets.first().cloned().flatten(),
-            executable: deployment
-                .launch()
-                .and_then(|launch| launch.command.first())
-                .map(PathBuf::from),
-            pids: Arc::new(deployment.pid_reader()),
-            working_directory: deployment
-                .launch()
-                .map(|launch| launch.working_directory.clone())
-                .unwrap_or_default(),
-            environment: deployment
-                .launch()
-                .map(spec::Launch::process_environment)
-                .unwrap_or_default(),
-        });
-        for point in group {
-            let exited = deployment.exited();
-            anyhow::ensure!(
-                exited.is_empty(),
-                "a deployment process exited before {}; see {}",
-                point.name,
-                exited[0].display()
-            );
-            let summary = pipeline::run_point(
-                point,
-                pipeline::Target {
-                    base_urls: base_urls.clone(),
-                    admin_sockets: admin_sockets.clone(),
-                    launch: launch_record.clone(),
-                    timeout: request_timeout_s.map(Duration::from_secs_f64),
-                    deployment: Some(Arc::clone(&acting)),
-                    output: &output_root.join(&point.name),
-                },
-            )
-            .await?;
-            let valid = summary["validation"]["valid"] == true;
-            println!(
-                "{}: {} ({}/{} requests)",
-                point.name,
-                if valid { "pass" } else { "fail" },
-                summary["ok_count"],
-                summary["request_count"]
-            );
-            if !valid {
-                invalid += 1;
-                if !keep_going {
-                    deployment.stop()?;
-                    return Ok(ExitCode::from(2));
+        let group_result: Result<bool> = async {
+            launch_record["deployment"]["startup_s"] = deployment.startup_s().into();
+            // A comparison of GSM8K runs claims that they served one checkpoint:
+            // its identity is read now that the deployment serves, from what the
+            // deployment resolved, before any measured request.
+            if group
+                .iter()
+                .any(|point| point.task == spec::TaskName::Gsm8k)
+                && let Some(launch) = deployment.launch().cloned()
+            {
+                // Reading every file of a checkpoint takes a while: off the runtime's threads.
+                let identified =
+                    tokio::task::spawn_blocking(move || checkpoint::identity(&launch)).await?;
+                launch_record["checkpoint"] = match identified {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        eprintln!("hlse-eval: the served checkpoint is not identified: {error:#}");
+                        json!({"error": format!("{error:#}")})
+                    }
+                };
+            }
+            let admin_sockets = deployment.admin_sockets();
+            // Where the deployment's processes serve: the endpoint each readiness
+            // record reported, else the profile's.
+            let base_urls = deployment.base_urls();
+            let acting = Arc::new(load::Deployment {
+                admin_socket: admin_sockets.first().cloned().flatten(),
+                executable: deployment
+                    .launch()
+                    .and_then(|launch| launch.command.first())
+                    .map(PathBuf::from),
+                pids: Arc::new(deployment.pid_reader()),
+                working_directory: deployment
+                    .launch()
+                    .map(|launch| launch.working_directory.clone())
+                    .unwrap_or_default(),
+                environment: deployment
+                    .launch()
+                    .map(spec::Launch::process_environment)
+                    .unwrap_or_default(),
+            });
+            for point in group {
+                let exited = deployment.exited();
+                anyhow::ensure!(
+                    exited.is_empty(),
+                    "a deployment process exited before {}; see {}",
+                    point.name,
+                    exited[0].display()
+                );
+                let summary = pipeline::run_point(
+                    point,
+                    pipeline::Target {
+                        base_urls: base_urls.clone(),
+                        admin_sockets: admin_sockets.clone(),
+                        launch: launch_record.clone(),
+                        timeout: request_timeout_s.map(Duration::from_secs_f64),
+                        deployment: Some(Arc::clone(&acting)),
+                        output: &output_root.join(&point.name),
+                    },
+                )
+                .await?;
+                let valid = summary["validation"]["valid"] == true;
+                println!(
+                    "{}: {} ({}/{} requests)",
+                    point.name,
+                    if valid { "pass" } else { "fail" },
+                    summary["ok_count"],
+                    summary["request_count"]
+                );
+                if !valid {
+                    invalid += 1;
+                    if !keep_going {
+                        return Ok(true);
+                    }
                 }
             }
+            Ok(false)
         }
-        deployment.stop()?;
+        .await;
+        let stop_result = deployment.stop().await;
+        let stop_early = group_result?;
+        stop_result?;
+        if stop_early {
+            return Ok(ExitCode::from(2));
+        }
     }
     Ok(if invalid > 0 {
         ExitCode::from(2)

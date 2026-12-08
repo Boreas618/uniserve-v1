@@ -38,54 +38,24 @@ with open(sys.argv[1], "rb") as manifest:
 name=hlse-media-$version
 release=$work/$name
 
-# The crates of the release and its workspace manifest.
+# The crates of the release and its workspace manifest (reusing setup.py's
+# single workspace-closure & manifest-subset implementation).
 python3 -I - "$work/tree" "$release" <<'PYTHON'
-import os
-import re
+import importlib.util
 import shutil
 import sys
-import tomllib
 from pathlib import Path
 
 tree, release = Path(sys.argv[1]), Path(sys.argv[2])
 START = "backends/media"
 FILES = ("Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "LICENSE", "NOTICE")
 
-with (tree / "Cargo.toml").open("rb") as manifest:
-    workspace = tomllib.load(manifest)
-members = set(workspace["workspace"]["members"])
-inherited = workspace["workspace"].get("dependencies", {})
+spec = importlib.util.spec_from_file_location("hlse_setup", tree / "setup.py")
+assert spec is not None and spec.loader is not None
+setup_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup_mod)
 
-
-def path_dependencies(member: str) -> set[str]:
-    """The members `member` depends on by path, in every dependency table."""
-    with (tree / member / "Cargo.toml").open("rb") as manifest:
-        package = tomllib.load(manifest)
-    tables = [package, *package.get("target", {}).values()]
-    found = set()
-    for table in tables:
-        for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
-            for key, dependency in table.get(kind, {}).items():
-                if not isinstance(dependency, dict):
-                    continue
-                if dependency.get("workspace"):
-                    declared = inherited.get(dependency.get("package", key))
-                    if isinstance(declared, dict) and "path" in declared:
-                        found.add(os.path.normpath(declared["path"]))
-                elif "path" in dependency:
-                    found.add(os.path.normpath(os.path.join(member, dependency["path"])))
-    return found
-
-
-reached, pending = {START}, [START]
-while pending:
-    for dependency in path_dependencies(pending.pop()):
-        if dependency not in members:
-            raise SystemExit(f"{dependency} is a path dependency and no workspace member")
-        if dependency not in reached:
-            reached.add(dependency)
-            pending.append(dependency)
-crates = sorted(reached)
+crates = setup_mod.workspace_closure(tree, {START})
 
 release.mkdir(parents=True)
 for crate in crates:
@@ -95,12 +65,9 @@ for file in FILES:
     (release / file).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(tree / file, release / file)
 
-text = (tree / "Cargo.toml").read_text()
-listed = "".join(f'    "{crate}",\n' for crate in crates)
-written, replaced = re.subn(r"(?ms)^members = \[\n.*?^\]\n", f"members = [\n{listed}]\n", text)
-if replaced != 1 or tomllib.loads(written)["workspace"]["members"] != crates:
-    raise SystemExit("the workspace manifest states no members array")
-(release / "Cargo.toml").write_text(written)
+(release / "Cargo.toml").write_text(
+    setup_mod.subset_manifest_text(tree, crates), encoding="utf-8"
+)
 print("crates:", " ".join(crates))
 PYTHON
 
@@ -140,8 +107,13 @@ for name, source in sources.items():
     print(f"archive: {name} {source['file']} {digest}")
 PYTHON
 
-# One archive whose entries carry the revision's commit time and no owner, sorted by name.
+# One archive whose entries carry the revision's commit time and no owner, sorted by name,
+# written to a sibling temporary file and moved atomically into place.
 stamp=$(git -C "$root" log -1 --format=%ct "$revision")
+final_archive="$out/$name-source.tar.gz"
+tmp_archive="$out/.$name-source.tar.gz.tmp.$$"
+trap 'rm -rf "$work" "$tmp_archive"' EXIT
 tar --sort=name --mtime="@$stamp" --owner=0 --group=0 --numeric-owner \
-    -czf "$out/$name-source.tar.gz" -C "$work" "$name"
-echo "$out/$name-source.tar.gz"
+    -czf "$tmp_archive" -C "$work" "$name"
+mv -f "$tmp_archive" "$final_archive"
+echo "$final_archive"

@@ -33,13 +33,13 @@ pub const MEDIA_TYPES: &[(&str, &str)] = &[
 ];
 
 /// A task bound to the point it serves.
-pub struct Task<'a> {
-    pub point: &'a Point,
+pub struct Task {
+    pub point: Point,
     reference_root: Option<PathBuf>,
 }
 
-impl<'a> Task<'a> {
-    pub fn new(point: &'a Point) -> Self {
+impl Task {
+    pub fn new(point: Point) -> Self {
         let reference_root = point
             .video
             .reference_root
@@ -68,7 +68,7 @@ impl<'a> Task<'a> {
     /// references that fit the video request API, or a video request its
     /// backend cannot take as the same work.
     pub fn build_request(&self, example: &Example) -> Result<TaskRequest> {
-        let point = self.point;
+        let point = &self.point;
         match point.task {
             TaskName::Text => {
                 // A row's non-empty messages replace its prompt as the
@@ -80,7 +80,7 @@ impl<'a> Task<'a> {
                     payload.insert("max_completion_tokens".into(), limit.into());
                 }
                 self.apply_sampling(&mut payload);
-                Ok(TaskRequest::new(&point.endpoint, payload, true))
+                Ok(TaskRequest::chat(&point.endpoint, payload, true))
             }
             TaskName::Gsm8k => {
                 let limit = example.max_tokens.or(point.sampling.max_tokens);
@@ -99,7 +99,7 @@ impl<'a> Task<'a> {
                     payload.insert("max_completion_tokens".into(), limit.into());
                 }
                 self.apply_sampling(&mut payload);
-                Ok(TaskRequest::new(&point.endpoint, payload, true))
+                Ok(TaskRequest::chat(&point.endpoint, payload, true))
             }
             TaskName::T2i => {
                 // The images endpoint takes no text-sampling fields: the image
@@ -111,7 +111,7 @@ impl<'a> Task<'a> {
                     payload.insert("prompt".into(), example.prompt.clone().into());
                     self.apply_image_generations(&mut payload, example);
                     payload.extend(point.sampling.extra_body.clone());
-                    return Ok(TaskRequest::new(&point.endpoint, payload, false));
+                    return Ok(TaskRequest::images(&point.endpoint, payload));
                 }
                 let mut payload = Map::new();
                 payload.insert("model".into(), point.model.clone().into());
@@ -125,7 +125,7 @@ impl<'a> Task<'a> {
                     Value::Object(self.image_fields(example, true)),
                 );
                 self.apply_sampling(&mut payload);
-                Ok(TaskRequest::new(&point.endpoint, payload, false))
+                Ok(TaskRequest::chat(&point.endpoint, payload, false))
             }
             TaskName::I2i => {
                 let mut payload = Map::new();
@@ -137,7 +137,7 @@ impl<'a> Task<'a> {
                     Value::Object(self.image_fields(example, point.image.image_count.is_some())),
                 );
                 self.apply_sampling(&mut payload);
-                Ok(TaskRequest::new(&point.endpoint, payload, false))
+                Ok(TaskRequest::chat(&point.endpoint, payload, false))
             }
             TaskName::I2t => {
                 // This task honours sampling.stream; a stream carries the usage
@@ -157,7 +157,7 @@ impl<'a> Task<'a> {
                     payload.insert("stream".into(), true.into());
                     payload.insert("stream_options".into(), json!({"include_usage": true}));
                 }
-                Ok(TaskRequest::new(&point.endpoint, payload, stream))
+                Ok(TaskRequest::chat(&point.endpoint, payload, stream))
             }
             TaskName::Interleave => {
                 let limit = example
@@ -179,7 +179,7 @@ impl<'a> Task<'a> {
                     Value::Object(self.image_fields(example, false)),
                 );
                 self.apply_sampling(&mut payload);
-                Ok(TaskRequest::new(&point.endpoint, payload, true))
+                Ok(TaskRequest::chat(&point.endpoint, payload, true))
             }
             TaskName::Video => self.video_request(example),
         }
@@ -320,7 +320,7 @@ impl<'a> Task<'a> {
     /// count or the point's, the row's seed or the load's, and the row's
     /// references, whose media are read here, before measurement.
     fn video_request(&self, example: &Example) -> Result<TaskRequest> {
-        let point = self.point;
+        let point = &self.point;
         let video = &point.video;
         TaskName::Video.check_video(video, &format!("benchmark {} video", point.name))?;
         let frames = example
@@ -355,12 +355,11 @@ impl<'a> Task<'a> {
         if !references.is_empty() {
             payload.insert("input_references".into(), Value::Array(references));
         }
-        let request = TaskRequest {
+        let request = TaskRequest::Video {
             endpoint: point.endpoint.clone(),
             payload,
-            stream: false,
-            video: Some(video.clone()),
-            video_shape: Some(shape),
+            video: Box::new(video.clone()),
+            shape,
             reference_media: media,
         };
         // A request its backend cannot take as the same work fails here, before
@@ -466,7 +465,7 @@ impl<'a> Task<'a> {
 
     /// The checks the task makes of its outputs.
     pub fn validate_output(&self, records: &[&Record]) -> Validation {
-        let point = self.point;
+        let point = &self.point;
         let any = !records.is_empty();
         match point.task {
             TaskName::Text | TaskName::I2t => {

@@ -66,10 +66,6 @@ pub struct Example {
     /// Always written, empty or not, as the row identity's digest covers it.
     pub metadata: Map<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub questions: Option<Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub images: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_salt: Option<String>,
@@ -132,6 +128,14 @@ pub fn canonical(value: &Value) -> String {
 /// Lowercase hexadecimal of bytes.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Renders a JSON value as text without adding quotes around strings.
+pub(crate) fn text_of(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// A video's raster in pixels, its frame count and its frame rate.
@@ -265,15 +269,51 @@ pub struct Token {
     pub candidates: Vec<(Value, Value)>,
 }
 
+/// Per-chunk trace data dropped once a spooled timeline record is written to
+/// disk, so long runs keep memory bounded.
+#[derive(Debug, Clone, Default)]
+struct StreamTrace {
+    chunk_times: Vec<f64>,
+    tokens: Vec<Token>,
+    tool_calls: Vec<Map<String, Value>>,
+}
+
+/// Image modality outputs and timings; absent for text-only and video requests.
+#[derive(Debug, Clone, Default)]
+struct ImageData {
+    count: usize,
+    latencies: Vec<f64>,
+    first_latency: Option<f64>,
+    first_done_time: Option<f64>,
+    steps: Vec<u64>,
+    decoded: Vec<DecodedImage>,
+}
+
+/// Video modality outputs, server timings, and media check results; absent for
+/// text and image requests.
+#[derive(Debug, Clone, Default)]
+struct VideoData {
+    decoded: Option<DecodedVideo>,
+    body: Option<Vec<u8>>,
+    mime: String,
+    shape: Option<VideoShape>,
+    served_shape: Option<VideoShape>,
+    server_inference_s: Option<f64>,
+    server_stage_s: BTreeMap<String, f64>,
+    server_peak_storage_mib: Option<f64>,
+    media_checks: BTreeMap<String, bool>,
+    original_output: Option<Value>,
+}
+
 /// What one request observably did.
 ///
-/// The transport creates a record per request and calls [`Record::begin`]
-/// before dispatch; the endpoint transports record the HTTP status, close the
-/// record and classify it. Times are seconds on the run's monotonic clock
-/// ([`Clock`]); `scheduled_time` is the arrival time the load assigned (`None`
-/// for warm-up), and `start_time` is taken after any concurrency queueing, so
-/// their difference is the client's dispatch wait. `latency`, `ttft` and the
-/// image latencies are seconds from `start_time`, milliseconds only in
+/// The transport creates a record per request and records its HTTP status,
+/// timings, token counts, and modality payload before closing and classifying
+/// it. Times are seconds on the run's monotonic clock ([`Clock`]);
+/// `scheduled_time` is the arrival time the load assigned (`None` for warm-up),
+/// and `start_time` is taken after any concurrency queueing, so their
+/// difference is the client's dispatch wait. `latency`, `ttft` and the image
+/// latencies are seconds from `start_time`, milliseconds only in
 /// [`Record::to_value`].
 ///
 /// `itl` holds the gaps between consecutive text-bearing stream events, not
@@ -287,7 +327,6 @@ pub struct Record {
     success: bool,
     classifier: String,
     error: Option<String>,
-    warnings: Vec<String>,
     endpoint: String,
     /// The origin the request was routed to: replicas make this per request.
     base_url: String,
@@ -295,18 +334,11 @@ pub struct Record {
     start_time: f64,
     http_response_time: Option<f64>,
     first_text_time: Option<f64>,
-    first_image_done_time: Option<f64>,
     final_event_time: Option<f64>,
     latency: f64,
     ttft: f64,
     itl: Vec<f64>,
     text_times: Vec<f64>,
-    /// The arrival of every chunk of a stream, whether it carries a token or not.
-    chunk_times: Vec<f64>,
-    tokens: Vec<Token>,
-    /// The function calls a chat stream carried, each assembled from its
-    /// deltas by index: `{"index", "id", "name", "arguments"}`.
-    tool_calls: Vec<Map<String, Value>>,
     token_timing_available: bool,
     prompt_len: u64,
     output_len: u64,
@@ -315,25 +347,12 @@ pub struct Record {
     output_len_source: Option<Source>,
     cached_prompt_tokens: Option<u64>,
     generated_text: String,
-    images: usize,
-    image_latencies: Vec<f64>,
-    first_image_latency: Option<f64>,
-    image_steps: Vec<u64>,
-    decoded_images: Vec<DecodedImage>,
-    decoded_video: Option<DecodedVideo>,
-    video_body: Option<Vec<u8>>,
-    video_mime: String,
-    /// The shape the request stated, which the output is held to.
-    video_shape: Option<VideoShape>,
-    /// The shape the server reported generating.
-    served_shape: Option<VideoShape>,
-    /// What a video server reported of this request: its inference time, its
-    /// named stage durations, and its peak device storage in MiB.
-    server_inference_s: Option<f64>,
-    server_stage_s: BTreeMap<String, f64>,
-    server_peak_storage_mib: Option<f64>,
-    media_checks: BTreeMap<String, bool>,
-    original_output: Option<Value>,
+    /// Per-chunk tokens, timestamps, and tool calls; dropped on [`Record::spooled`].
+    stream: Option<StreamTrace>,
+    /// Image outputs and timings, allocated only for requests that produce images.
+    image: Option<Box<ImageData>>,
+    /// Video outputs and timings, allocated only for video requests.
+    video: Option<Box<VideoData>>,
     example: Option<Value>,
     status_code: Option<u16>,
     finish_reason: Option<String>,
@@ -391,6 +410,12 @@ impl Record {
         requested_output_len: u64,
         video_shape: Option<VideoShape>,
     ) -> Self {
+        let video = video_shape.map(|shape| {
+            Box::new(VideoData {
+                shape: Some(shape),
+                ..VideoData::default()
+            })
+        });
         Self {
             request_id: example.id.clone(),
             task: task.to_owned(),
@@ -400,7 +425,7 @@ impl Record {
             start_time: clock.now(),
             prompt_len,
             requested_output_len,
-            video_shape,
+            video,
             example: Some(example.as_value()),
             ..Self::default()
         }
@@ -445,7 +470,11 @@ impl Record {
 
     /// Whether the record carries generated text or decoded images.
     pub fn has_output(&self) -> bool {
-        !self.generated_text.is_empty() || !self.decoded_images.is_empty()
+        !self.generated_text.is_empty()
+            || self
+                .image
+                .as_ref()
+                .is_some_and(|image| !image.decoded.is_empty())
     }
 
     /// Closes the record at `start_time + timeout` as a request deadline failure.
@@ -480,17 +509,20 @@ impl Record {
         data: Vec<u8>,
     ) -> bool {
         self.note_http(clock, status);
-        self.video_mime = mime;
         self.close_now(clock);
         if status >= 400 {
             self.mark_failure(
                 &format!("transport_status_{status}"),
                 Some(String::from_utf8_lossy(&data).chars().take(500).collect()),
             );
-            self.video_body = Some(data);
+            let video = self.video.get_or_insert_with(Default::default);
+            video.mime = mime;
+            video.body = Some(data);
             return false;
         }
-        self.video_body = Some(data);
+        let video = self.video.get_or_insert_with(Default::default);
+        video.mime = mime;
+        video.body = Some(data);
         self.mark_success();
         true
     }
@@ -502,15 +534,16 @@ impl Record {
         stages: Option<&Value>,
         peak: Option<&Value>,
     ) {
-        self.server_inference_s = inference.and_then(finite_number);
-        self.server_peak_storage_mib = peak.and_then(finite_number);
+        let video = self.video.get_or_insert_with(Default::default);
+        video.server_inference_s = inference.and_then(finite_number);
+        video.server_peak_storage_mib = peak.and_then(finite_number);
         let stages = match stages {
             Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
             Some(other) => Some(other.clone()),
             None => None,
         };
         if let Some(Value::Object(stages)) = stages {
-            self.server_stage_s = stages
+            video.server_stage_s = stages
                 .iter()
                 .filter_map(|(name, seconds)| Some((name.clone(), finite_number(seconds)?)))
                 .collect();
@@ -524,7 +557,8 @@ impl Record {
         frames: Option<&str>,
         fps: Option<&str>,
     ) {
-        self.served_shape = parse_served_shape(size, frames, fps);
+        self.video.get_or_insert_with(Default::default).served_shape =
+            parse_served_shape(size, frames, fps);
     }
 
     pub fn is_success(&self) -> bool {
@@ -544,7 +578,7 @@ impl Record {
     }
 
     pub fn image_count(&self) -> usize {
-        self.images
+        self.image.as_ref().map_or(0, |image| image.count)
     }
 
     pub fn token_timing_available(&self) -> bool {
@@ -576,23 +610,33 @@ impl Record {
     }
 
     pub fn first_image_latency(&self) -> Option<f64> {
-        self.first_image_latency
+        self.image.as_ref().and_then(|image| image.first_latency)
     }
 
     pub fn decoded_video_bytes(&self) -> Option<usize> {
-        self.decoded_video.as_ref().map(|video| video.data.len())
+        self.video
+            .as_ref()
+            .and_then(|video| video.decoded.as_ref())
+            .map(|video| video.data.len())
     }
 
     pub fn video_body_bytes(&self) -> usize {
-        self.video_body.as_ref().map_or(0, Vec::len)
+        self.video
+            .as_ref()
+            .and_then(|video| video.body.as_ref())
+            .map_or(0, Vec::len)
     }
 
     pub fn server_inference_s(&self) -> Option<f64> {
-        self.server_inference_s
+        self.video
+            .as_ref()
+            .and_then(|video| video.server_inference_s)
     }
 
     pub fn server_peak_storage_mib(&self) -> Option<f64> {
-        self.server_peak_storage_mib
+        self.video
+            .as_ref()
+            .and_then(|video| video.server_peak_storage_mib)
     }
 
     /// The `(start_time, final_event_time)` window bounds of a closed record.
@@ -625,9 +669,11 @@ impl Record {
 
     /// Whether every decoded image matches any stated `width` and `height`.
     pub fn images_match_size(&self, width: Option<u32>, height: Option<u32>) -> bool {
-        self.decoded_images.iter().all(|decoded| {
-            width.is_none_or(|expected| decoded.width == expected)
-                && height.is_none_or(|expected| decoded.height == expected)
+        self.image.as_ref().is_none_or(|image| {
+            image.decoded.iter().all(|decoded| {
+                width.is_none_or(|expected| decoded.width == expected)
+                    && height.is_none_or(|expected| decoded.height == expected)
+            })
         })
     }
 
@@ -640,11 +686,18 @@ impl Record {
         if !self.success {
             return;
         }
-        match inspect(
-            self.video_body.as_deref().unwrap_or_default(),
-            &self.video_mime,
-        ) {
-            Ok(decoded) => self.decoded_video = Some(decoded),
+        let result = {
+            let (body, mime) = match self.video.as_deref() {
+                Some(video) => (
+                    video.body.as_deref().unwrap_or_default(),
+                    video.mime.as_str(),
+                ),
+                None => (&[][..], ""),
+            };
+            inspect(body, mime)
+        };
+        match result {
+            Ok(decoded) => self.video.get_or_insert_with(Default::default).decoded = Some(decoded),
             Err(error) => {
                 let (classifier, message) = on_err(error);
                 self.mark_failure(classifier, Some(message));
@@ -664,14 +717,15 @@ impl Record {
             let detail = failed.join(", ");
             self.mark_failure("invalid_video_output", Some(detail));
         }
-        self.media_checks = checks;
+        self.video.get_or_insert_with(Default::default).media_checks = checks;
     }
 
     /// Decoded video, stated shape, and whether the server reported the stated shape.
     pub fn video_check_inputs(&self) -> Option<(&DecodedVideo, VideoShape, bool)> {
-        let decoded = self.decoded_video.as_ref()?;
-        let shape = self.video_shape?;
-        let served_matches = self.served_shape.is_some() && self.served_shape == self.video_shape;
+        let video = self.video.as_deref()?;
+        let decoded = video.decoded.as_ref()?;
+        let shape = video.shape?;
+        let served_matches = video.served_shape.is_some() && video.served_shape == video.shape;
         Some((decoded, shape, served_matches))
     }
 
@@ -694,12 +748,16 @@ impl Record {
     }
 
     pub fn extend_image_latencies(&self, out: &mut Vec<f64>) {
-        out.extend(self.image_latencies.iter().copied());
+        if let Some(image) = &self.image {
+            out.extend(image.latencies.iter().copied());
+        }
     }
 
     pub fn extend_server_stages(&self, stages: &mut BTreeMap<String, Vec<f64>>) {
-        for (name, seconds) in &self.server_stage_s {
-            stages.entry(name.clone()).or_default().push(*seconds);
+        if let Some(video) = &self.video {
+            for (name, seconds) in &video.server_stage_s {
+                stages.entry(name.clone()).or_default().push(*seconds);
+            }
         }
     }
 
@@ -723,10 +781,6 @@ impl Record {
         }
     }
 
-    pub fn extend_warnings(&self, out: &mut Vec<String>) {
-        out.extend(self.warnings.iter().cloned());
-    }
-
     /// Increments this record's classifier entry in `counts`.
     pub fn count_classifier(&self, counts: &mut Map<String, Value>) {
         let count = counts
@@ -742,16 +796,20 @@ impl Record {
         mut save_image: impl FnMut(&DecodedImage) -> anyhow::Result<()>,
         save_video: impl FnOnce(&str, &[u8]) -> anyhow::Result<(PathBuf, String)>,
     ) -> anyhow::Result<()> {
-        for image in &self.decoded_images {
-            save_image(image)?;
+        if let Some(image) = &self.image {
+            for decoded in &image.decoded {
+                save_image(decoded)?;
+            }
         }
-        if let Some(body) = &self.video_body {
+        if let Some(video) = self.video.as_deref_mut()
+            && let Some(body) = &video.body
+        {
             let (path, checksum) = save_video(&self.request_id, body)?;
-            self.original_output = Some(json!({
+            video.original_output = Some(json!({
                 "path": path.display().to_string(),
                 "sha256": checksum,
                 "byte_size": body.len(),
-                "mime": self.video_mime,
+                "mime": video.mime,
             }));
         }
         Ok(())
@@ -759,12 +817,17 @@ impl Record {
 
     /// One row of `media_index.jsonl`.
     pub fn media_index_value(&self, run: &Path, timing: &Path) -> Value {
+        let (original_output, media_checks) = match self.video.as_deref() {
+            Some(video) => (video.original_output.as_ref(), Some(&video.media_checks)),
+            None => (None, None),
+        };
+        let empty_checks: BTreeMap<String, bool> = BTreeMap::new();
         json!({
             "request_id": self.request_id,
             "success": self.success,
             "classifier": self.classifier,
-            "original_output": self.original_output,
-            "media_checks": self.media_checks,
+            "original_output": original_output,
+            "media_checks": media_checks.unwrap_or(&empty_checks),
             "example": self.example,
             "run": run.display().to_string(),
             "timing_records": timing.display().to_string(),
@@ -774,12 +837,17 @@ impl Record {
     /// One row of `media_validity.jsonl`, for video requests.
     pub fn media_validity_value(&self) -> Option<Value> {
         self.is_video().then(|| {
+            let empty_checks: BTreeMap<String, bool> = BTreeMap::new();
+            let (checks, decoded) = match self.video.as_deref() {
+                Some(video) => (&video.media_checks, video.decoded.as_ref()),
+                None => (&empty_checks, None),
+            };
             json!({
                 "request_id": self.request_id,
                 "valid": self.success,
                 "classifier": self.classifier,
-                "checks": self.media_checks,
-                "video": self.decoded_video.as_ref().map(DecodedVideo::metadata),
+                "checks": checks,
+                "video": decoded.map(DecodedVideo::metadata),
             })
         })
     }
@@ -840,16 +908,20 @@ impl Record {
 
     /// Folds one choice's `delta.tool_calls` into the calls by their index: the
     /// first delta of an index names the call's `id` and function `name`, and
-    /// every delta appends to its `arguments`.
-    pub fn add_tool_calls(&mut self, choice: &Map<String, Value>) {
+    /// every delta appends to its `arguments`. Returns whether any tool call
+    /// delta was present.
+    pub fn add_tool_calls(&mut self, choice: &Map<String, Value>) -> bool {
         let deltas = choice
             .get("delta")
             .and_then(|delta| delta.get("tool_calls"))
             .and_then(Value::as_array);
-        for delta in deltas.into_iter().flatten().filter_map(Value::as_object) {
+        let Some(deltas) = deltas.filter(|deltas| !deltas.is_empty()) else {
+            return false;
+        };
+        let tool_calls = &mut self.stream.get_or_insert_with(Default::default).tool_calls;
+        for delta in deltas.iter().filter_map(Value::as_object) {
             let index = delta.get("index").and_then(Value::as_u64).unwrap_or(0);
-            let position = match self
-                .tool_calls
+            let position = match tool_calls
                 .iter()
                 .position(|call| call.get("index").and_then(Value::as_u64) == Some(index))
             {
@@ -858,11 +930,11 @@ impl Record {
                     let mut call = Map::new();
                     call.insert("index".into(), index.into());
                     call.insert("arguments".into(), String::new().into());
-                    self.tool_calls.push(call);
-                    self.tool_calls.len() - 1
+                    tool_calls.push(call);
+                    tool_calls.len() - 1
                 }
             };
-            let call = &mut self.tool_calls[position];
+            let call = &mut tool_calls[position];
             if let Some(id) = delta.get("id").and_then(Value::as_str) {
                 call.insert("id".into(), id.into());
             }
@@ -882,6 +954,7 @@ impl Record {
                 call.insert("arguments".into(), text.into());
             }
         }
+        true
     }
 
     /// The server's token and image-step usage, which replaces any count
@@ -898,7 +971,7 @@ impl Record {
         if let Some(Value::Array(steps)) = usage.get("image_steps_per_image") {
             let parsed: Option<Vec<u64>> = steps.iter().map(|step| count(Some(step))).collect();
             if let Some(parsed) = parsed {
-                self.image_steps = parsed;
+                self.image.get_or_insert_with(Default::default).steps = parsed;
             }
         }
         if let Some(cached) = usage
@@ -948,19 +1021,20 @@ impl Record {
     }
 
     /// The record as a timeline load keeps it once its durable form is on disk
-    /// (`requests.jsonl`, written as the request ended): its tokens with their
-    /// candidates and its chunks' arrivals are dropped, which the metrics do not
-    /// read, so a load's memory does not grow with its tokens.
+    /// (`requests.jsonl`, written as the request ended): drops its stream trace
+    /// (tokens, chunk arrivals, tool calls), which summary metrics do not read,
+    /// keeping memory bounded over long runs.
     pub fn spooled(mut self) -> Self {
-        self.tokens = Vec::new();
-        self.chunk_times = Vec::new();
-        self.tool_calls = Vec::new();
+        self.stream = None;
         self
     }
 
     /// The arrival of one stream chunk.
     pub fn add_chunk(&mut self, time: f64) {
-        self.chunk_times.push(time);
+        self.stream
+            .get_or_insert_with(Default::default)
+            .chunk_times
+            .push(time);
     }
 
     /// The tokens one streamed choice carries. A server names generated ids in
@@ -982,6 +1056,10 @@ impl Record {
                 .map(|entry| token_identity(entry.get("token")))
                 .collect(),
         };
+        if ids.is_empty() {
+            return;
+        }
+        let tokens = &mut self.stream.get_or_insert_with(Default::default).tokens;
         for (index, id) in ids.into_iter().enumerate() {
             let candidates = entries
                 .get(index)
@@ -1000,7 +1078,7 @@ impl Record {
                         .collect()
                 })
                 .unwrap_or_default();
-            self.tokens.push(Token {
+            tokens.push(Token {
                 id,
                 time,
                 candidates,
@@ -1012,22 +1090,26 @@ impl Record {
     pub fn add_image_arrival(&mut self, count: usize, time: Option<f64>) {
         let Some(time) = time else { return };
         let latency = time - self.start_time;
-        if self.first_image_latency.is_none() {
-            self.first_image_latency = Some(latency);
-            self.first_image_done_time = Some(time);
+        let image = self.image.get_or_insert_with(Default::default);
+        if image.first_latency.is_none() {
+            image.first_latency = Some(latency);
+            image.first_done_time = Some(time);
         }
-        self.image_latencies
-            .extend(std::iter::repeat_n(latency, count));
+        image.latencies.extend(std::iter::repeat_n(latency, count));
     }
 
     /// Attaches the validated images; with `json_latency`, each takes the whole
     /// request's latency, so the record must already be closed.
     pub fn attach_images(&mut self, decoded: Vec<DecodedImage>, json_latency: bool) {
-        self.images = decoded.len();
-        if json_latency && !decoded.is_empty() {
-            self.image_latencies = vec![self.latency; decoded.len()];
+        if decoded.is_empty() && self.image.is_none() {
+            return;
         }
-        self.decoded_images = decoded;
+        let image = self.image.get_or_insert_with(Default::default);
+        image.count = decoded.len();
+        if json_latency && !decoded.is_empty() {
+            image.latencies = vec![self.latency; decoded.len()];
+        }
+        image.decoded = decoded;
     }
 
     /// The durable record: identity and classification, the raw times, the
@@ -1044,20 +1126,25 @@ impl Record {
         let ttft = (self.token_timing_available && self.ttft != 0.0).then_some(self.ttft * 1000.0);
         let tpot = (self.token_timing_available && self.output_len > 1)
             .then(|| (self.latency - self.ttft) / (self.output_len - 1) as f64 * 1000.0);
+        let empty_stream = StreamTrace::default();
+        let stream = self.stream.as_ref().unwrap_or(&empty_stream);
+        let empty_image = ImageData::default();
+        let image = self.image.as_deref().unwrap_or(&empty_image);
+        let empty_video = VideoData::default();
+        let video = self.video.as_deref().unwrap_or(&empty_video);
         json!({
             "request_id": self.request_id,
             "task": self.task,
             "success": self.success,
             "classifier": self.classifier,
             "error": self.error,
-            "warnings": self.warnings,
             "endpoint": self.endpoint,
             "base_url": self.base_url,
             "scheduled_time": self.scheduled_time,
             "client_send_time": self.start_time,
             "http_response_time": self.http_response_time,
             "first_text_time": self.first_text_time,
-            "first_image_done_time": self.first_image_done_time,
+            "first_image_done_time": image.first_done_time,
             "final_event_time": self.final_event_time,
             "client_dispatch_wait_ms": dispatch_wait,
             "http_response_ms": http_response,
@@ -1067,13 +1154,13 @@ impl Record {
             "tpot_ms": tpot,
             "itl_count": self.itl.len(),
             "text_times": self.text_times,
-            "chunk_times": self.chunk_times,
-            "token_ids": self.tokens.iter().map(|token| token.id.clone()).collect::<Vec<_>>(),
-            "token_times": self.tokens.iter().map(|token| token.time).collect::<Vec<_>>(),
-            "top_logprobs": self.tokens.iter().map(|token| {
+            "chunk_times": stream.chunk_times,
+            "token_ids": stream.tokens.iter().map(|token| token.id.clone()).collect::<Vec<_>>(),
+            "token_times": stream.tokens.iter().map(|token| token.time).collect::<Vec<_>>(),
+            "top_logprobs": stream.tokens.iter().map(|token| {
                 token.candidates.iter().map(|(id, logprob)| json!([id, logprob])).collect::<Vec<_>>()
             }).collect::<Vec<_>>(),
-            "tool_calls": self.tool_calls,
+            "tool_calls": stream.tool_calls,
             "prompt_len": self.prompt_len,
             "output_len": self.output_len,
             "requested_output_len": self.requested_output_len,
@@ -1088,21 +1175,21 @@ impl Record {
             "generated_text": self.generated_text,
             "generated_text_bytes": text.len(),
             "generated_text_sha256": (!text.is_empty()).then(|| hex(&Sha256::digest(text))),
-            "images": self.images,
-            "image_outputs": self.decoded_images.iter().map(DecodedImage::metadata).collect::<Vec<_>>(),
-            "first_image_latency_ms": self.first_image_latency.map(|latency| latency * 1000.0),
-            "image_latencies_ms": self.image_latencies.iter().map(|latency| latency * 1000.0).collect::<Vec<_>>(),
-            "image_steps": self.image_steps,
-            "video_output": self.decoded_video.as_ref().map(DecodedVideo::metadata),
-            "video_shape": self.video_shape,
-            "served_shape": self.served_shape,
-            "server_inference_s": self.server_inference_s,
-            "server_stage_s": self.server_stage_s,
-            "server_peak_storage_mib": self.server_peak_storage_mib,
-            "media_checks": self.media_checks,
-            "original_output": self.original_output,
+            "images": image.count,
+            "image_outputs": image.decoded.iter().map(DecodedImage::metadata).collect::<Vec<_>>(),
+            "first_image_latency_ms": image.first_latency.map(|latency| latency * 1000.0),
+            "image_latencies_ms": image.latencies.iter().map(|latency| latency * 1000.0).collect::<Vec<_>>(),
+            "image_steps": image.steps,
+            "video_output": video.decoded.as_ref().map(DecodedVideo::metadata),
+            "video_shape": video.shape,
+            "served_shape": video.served_shape,
+            "server_inference_s": video.server_inference_s,
+            "server_stage_s": video.server_stage_s,
+            "server_peak_storage_mib": video.server_peak_storage_mib,
+            "media_checks": video.media_checks,
+            "original_output": video.original_output,
             "example": self.example,
-            "real_time_factor": self.decoded_video.as_ref().map(|video| self.latency / video.video_duration_s()),
+            "real_time_factor": video.decoded.as_ref().map(|decoded| self.latency / decoded.video_duration_s()),
             "status_code": self.status_code,
             "finish_reason": self.finish_reason,
             "stop_reason": self.stop_reason,
@@ -1168,12 +1255,11 @@ fn parse_served_shape(
     })
 }
 
-/// Named observable checks, statistics and warnings.
+/// Named observable checks and statistics.
 #[derive(Debug, Clone, Default)]
 pub struct Validation {
     checks: BTreeMap<String, bool>,
     statistics: Map<String, Value>,
-    warnings: Vec<String>,
 }
 
 impl Validation {
@@ -1228,7 +1314,6 @@ impl Validation {
         );
         self.checks.extend(other.checks);
         self.statistics.extend(other.statistics);
-        self.warnings.extend(other.warnings);
         Ok(self)
     }
 
@@ -1237,7 +1322,6 @@ impl Validation {
             "valid": self.valid(),
             "checks": self.checks,
             "statistics": self.statistics,
-            "warnings": self.warnings,
         })
     }
 }

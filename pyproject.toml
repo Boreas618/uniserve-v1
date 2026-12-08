@@ -111,9 +111,11 @@ override-dependencies = [
 # `include_bytes!`).
 cache-keys = [
     { file = "pyproject.toml" },
+    { file = "setup.py" },
     { file = "Cargo.toml" },
     { file = "Cargo.lock" },
     { file = "rust-toolchain.toml" },
+    { file = ".cargo/config.toml" },
     { file = "cli/Cargo.toml" },
     { file = "cli/src/**/*.rs" },
     { file = "core/Cargo.toml" },
@@ -129,6 +131,9 @@ cache-keys = [
     { file = "backends/**/*.json" },
     { file = "backends/**/*.wat" },
     { file = "backends/**/*.ptx" },
+    { file = "backends/builder/python/pyproject.toml" },
+    { file = "backends/builder/python/uv.lock" },
+    { file = "backends/builder/python/src/**/*.py" },
     { file = "packages/**/*.rs" },
     { file = "packages/**/*.toml" },
     { file = "packages/**/*.py" },
@@ -179,7 +184,7 @@ debug = false
 # host's GPUs and read released checkpoints; a run that names its own marker
 # expression (`-m "e2e and gpu"`, `-m "unit and not gpu"`) replaces it.
 [tool.pytest.ini_options]
-testpaths = ["tests/python"]
+testpaths = ["tests/python", "tools/bench"]
 addopts = '-ra --import-mode=importlib -m "not (e2e and gpu)"'
 markers = [
     "unit: pure local tests without server or external model files",

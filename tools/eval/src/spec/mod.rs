@@ -513,7 +513,7 @@ impl Default for Load {
 }
 
 impl Load {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(self.num_prompts >= 1, "num_prompts must be positive");
         ensure!(
             self.request_rate > 0.0 && !self.request_rate.is_nan(),
@@ -522,6 +522,11 @@ impl Load {
         ensure!(
             self.max_concurrency != Some(0),
             "max_concurrency must be positive"
+        );
+        ensure!(
+            u32::try_from(self.seed).is_ok(),
+            "seed must fit in an unsigned 32-bit integer (<= {})",
+            u32::MAX
         );
         ensure!(
             self.request_timeout_s.is_finite() && self.request_timeout_s > 0.0,
@@ -613,61 +618,256 @@ fn rate_out<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S
     }
 }
 
+/// When a timeline change triggers: at a fixed time from load start, or after
+/// an earlier change ends (or enters an update phase).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trigger {
+    /// Fires at `at_s` seconds from the load's start.
+    At { at_s: f64 },
+    /// Fires `delay_s` seconds after `after` ends, or after `after`'s update
+    /// enters `phase` when `phase` is stated.
+    After {
+        after: String,
+        phase: Option<String>,
+        delay_s: f64,
+    },
+}
+
+/// Which streams a `cancel` change disconnects from a closed loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CancelOrder {
+    #[default]
+    Oldest,
+    Newest,
+}
+
+/// What a timeline change does when triggered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Applies a deployment package by running `<executable> serve <package>`.
+    Package(String),
+    /// Sends a POSIX signal to the one process matching `process` (locally or
+    /// on `host` over ssh).
+    Signal {
+        signal: String,
+        process: String,
+        host: Option<String>,
+    },
+    /// Runs an arbitrary command in the deployment's working directory and
+    /// environment.
+    Command(Vec<String>),
+    /// Disconnects `count` in-flight closed-loop streams in `order`.
+    Cancel { count: usize, order: CancelOrder },
+}
+
 /// One change a timeline load applies to the deployment as it runs.
 ///
-/// A change acts once: `at_s` seconds after the load's start, or `delay_s`
-/// seconds after the earlier change `after` ended; with `phase`, the delay
-/// counts from the first update event (a `log` event of source `update`),
-/// recorded after `after` was issued, that reports the update entering that
-/// phase (`trial` is the end of a switch). Its action is exactly one of a
-/// `package`, the address of the package the deployment is to serve (a
-/// directory, relative to the profile, or a git address), applied by running
-/// the deployment's executable (its first server's command's first word) as
-/// `serve <package>` beside it, which succeeds on exit status 0 once the
-/// change converged; a `signal` to the one process whose
-/// command line matches `process` (with `host`, found and signalled there over
-/// ssh); a `command`, which succeeds on exit status 0; or `cancel`, that many of
-/// a closed loop's streams disconnected by the client at once, the earliest
-/// issued or, with `cancel_order = "newest"`, the latest. `configuration` names
-/// the configuration the deployment serves once the change ended, which
-/// `check-change` and `check-case` compare requests after it with;
-/// `trial_configuration` names a configuration served only during the change's
-/// window (such as a rolled-back update's trial) without changing what serves
-/// after it ends.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Deserializes from and serializes to the flat TOML/JSON table format while
+/// enforcing mutually exclusive triggers and actions by type.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     pub name: String,
-    #[serde(default)]
-    pub at_s: Option<f64>,
-    #[serde(default)]
-    pub after: Option<String>,
-    #[serde(default)]
-    pub phase: Option<String>,
-    #[serde(default)]
-    pub delay_s: f64,
-    #[serde(default)]
-    pub package: Option<String>,
-    #[serde(default)]
-    pub signal: Option<String>,
-    #[serde(default)]
-    pub process: Option<String>,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
-    pub command: Vec<String>,
-    #[serde(default)]
-    pub cancel: Option<usize>,
-    #[serde(default = "oldest")]
-    pub cancel_order: String,
-    #[serde(default)]
+    pub trigger: Trigger,
+    pub action: Action,
     pub configuration: Option<String>,
-    #[serde(default)]
     pub trial_configuration: Option<String>,
 }
 
-fn oldest() -> String {
-    "oldest".to_owned()
+/// Flat wire representation of [`Change`] for TOML/JSON serde compatibility.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChange {
+    name: String,
+    #[serde(default)]
+    at_s: Option<f64>,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    delay_s: f64,
+    #[serde(default)]
+    package: Option<String>,
+    #[serde(default)]
+    signal: Option<String>,
+    #[serde(default)]
+    process: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    command: Vec<String>,
+    #[serde(default)]
+    cancel: Option<usize>,
+    #[serde(default)]
+    cancel_order: Option<CancelOrder>,
+    #[serde(default)]
+    configuration: Option<String>,
+    #[serde(default)]
+    trial_configuration: Option<String>,
+}
+
+impl TryFrom<RawChange> for Change {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawChange) -> Result<Self> {
+        ensure!(!raw.name.is_empty(), "a change needs a name");
+        let trigger = match (raw.at_s, raw.after) {
+            (Some(at_s), None) => {
+                ensure!(
+                    at_s.is_finite() && at_s >= 0.0,
+                    "at_s must be finite and non-negative"
+                );
+                ensure!(
+                    raw.phase.is_none() && raw.delay_s == 0.0,
+                    "phase and delay_s count from the change after"
+                );
+                Trigger::At { at_s }
+            }
+            (None, Some(after)) => {
+                ensure!(
+                    raw.delay_s.is_finite() && raw.delay_s >= 0.0,
+                    "delay_s must be finite and non-negative"
+                );
+                Trigger::After {
+                    after,
+                    phase: raw.phase,
+                    delay_s: raw.delay_s,
+                }
+            }
+            _ => bail!("a change states exactly one of at_s and after"),
+        };
+
+        let action_count = usize::from(raw.package.is_some())
+            + usize::from(raw.signal.is_some())
+            + usize::from(!raw.command.is_empty())
+            + usize::from(raw.cancel.is_some());
+        ensure!(
+            action_count == 1,
+            "a change states exactly one of package, signal, command and cancel"
+        );
+        ensure!(
+            raw.signal.is_some() == raw.process.is_some(),
+            "signal and process go together"
+        );
+        if let Some(host) = &raw.host {
+            ensure!(
+                raw.signal.is_some() && !host.is_empty() && !host.starts_with('-'),
+                "host names the host of a signal's process"
+            );
+        }
+        ensure!(
+            raw.cancel_order.is_none() || raw.cancel.is_some(),
+            "cancel_order applies only with cancel"
+        );
+
+        let action = if let Some(package) = raw.package {
+            ensure!(!package.is_empty(), "package must name a package's address");
+            Action::Package(package)
+        } else if let Some(signal) = raw.signal {
+            ensure!(
+                SIGNALS.iter().any(|(name, _)| *name == signal),
+                "unknown signal {signal:?}"
+            );
+            let process = raw.process.context("signal and process go together")?;
+            regex::Regex::new(&process).context("process is not a pattern")?;
+            Action::Signal {
+                signal,
+                process,
+                host: raw.host,
+            }
+        } else if !raw.command.is_empty() {
+            Action::Command(raw.command)
+        } else {
+            let count = raw.cancel.context("a change states an action")?;
+            ensure!(count > 0, "cancel must be a positive number of streams");
+            Action::Cancel {
+                count,
+                order: raw.cancel_order.unwrap_or_default(),
+            }
+        };
+
+        ensure!(
+            raw.configuration.as_deref() != Some(""),
+            "configuration must be a non-empty name"
+        );
+        ensure!(
+            raw.trial_configuration.as_deref() != Some(""),
+            "trial_configuration must be a non-empty name"
+        );
+        ensure!(
+            raw.configuration.is_none() || raw.trial_configuration.is_none(),
+            "a change states at most one of configuration and trial_configuration"
+        );
+        Ok(Self {
+            name: raw.name,
+            trigger,
+            action,
+            configuration: raw.configuration,
+            trial_configuration: raw.trial_configuration,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for Change {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawChange::deserialize(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for Change {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("name", &self.name)?;
+        match &self.trigger {
+            Trigger::At { at_s } => {
+                map.serialize_entry("at_s", at_s)?;
+            }
+            Trigger::After {
+                after,
+                phase,
+                delay_s,
+            } => {
+                map.serialize_entry("after", after)?;
+                if let Some(phase) = phase {
+                    map.serialize_entry("phase", phase)?;
+                }
+                map.serialize_entry("delay_s", delay_s)?;
+            }
+        }
+        match &self.action {
+            Action::Package(package) => {
+                map.serialize_entry("package", package)?;
+            }
+            Action::Signal {
+                signal,
+                process,
+                host,
+            } => {
+                map.serialize_entry("signal", signal)?;
+                map.serialize_entry("process", process)?;
+                if let Some(host) = host {
+                    map.serialize_entry("host", host)?;
+                }
+            }
+            Action::Command(command) => {
+                map.serialize_entry("command", command)?;
+            }
+            Action::Cancel { count, order } => {
+                map.serialize_entry("cancel", count)?;
+                map.serialize_entry("cancel_order", order)?;
+            }
+        }
+        if let Some(configuration) = &self.configuration {
+            map.serialize_entry("configuration", configuration)?;
+        }
+        if let Some(trial) = &self.trial_configuration {
+            map.serialize_entry("trial_configuration", trial)?;
+        }
+        map.end()
+    }
 }
 
 /// The signals a change may send, by name.
@@ -684,98 +884,32 @@ pub const SIGNALS: &[(&str, i32)] = &[
 ];
 
 impl Change {
-    fn check(&self) -> Result<()> {
-        ensure!(!self.name.is_empty(), "a change needs a name");
-        ensure!(
-            self.at_s.is_some() != self.after.is_some(),
-            "a change states exactly one of at_s and after"
-        );
-        if let Some(at) = self.at_s {
-            ensure!(
-                at.is_finite() && at >= 0.0,
-                "at_s must be finite and non-negative"
-            );
-        }
-        ensure!(
-            self.delay_s.is_finite() && self.delay_s >= 0.0,
-            "delay_s must be finite and non-negative"
-        );
-        ensure!(
-            self.after.is_some() || (self.phase.is_none() && self.delay_s == 0.0),
-            "phase and delay_s count from the change after"
-        );
-        let actions = [
-            self.package.is_some(),
-            self.signal.is_some(),
-            !self.command.is_empty(),
-            self.cancel.is_some(),
-        ];
-        ensure!(
-            actions.iter().filter(|stated| **stated).count() == 1,
-            "a change states exactly one of package, signal, command and cancel"
-        );
-        ensure!(
-            self.package.as_deref() != Some(""),
-            "package must name a package's address"
-        );
-        ensure!(
-            self.signal.is_some() == self.process.is_some(),
-            "signal and process go together"
-        );
-        if let Some(signal) = &self.signal {
-            ensure!(
-                SIGNALS.iter().any(|(name, _)| name == signal),
-                "unknown signal {signal:?}"
-            );
-        }
-        if let Some(process) = &self.process {
-            regex::Regex::new(process).context("process is not a pattern")?;
-        }
-        // A host is an ssh destination; one that starts with "-" would be read
-        // as an option.
-        if let Some(host) = &self.host {
-            ensure!(
-                self.signal.is_some() && !host.is_empty() && !host.starts_with('-'),
-                "host names the host of a signal's process"
-            );
-        }
-        ensure!(
-            self.cancel != Some(0),
-            "cancel must be a positive number of streams"
-        );
-        ensure!(
-            ["oldest", "newest"].contains(&self.cancel_order.as_str()),
-            "cancel_order must be \"oldest\" or \"newest\""
-        );
-        ensure!(
-            self.cancel_order == "oldest" || self.cancel.is_some(),
-            "cancel_order applies only with cancel"
-        );
-        ensure!(
-            self.configuration.as_deref() != Some(""),
-            "configuration must be a non-empty name"
-        );
-        ensure!(
-            self.trial_configuration.as_deref() != Some(""),
-            "trial_configuration must be a non-empty name"
-        );
-        ensure!(
-            self.configuration.is_none() || self.trial_configuration.is_none(),
-            "a change states at most one of configuration and trial_configuration"
-        );
-        Ok(())
-    }
-
     /// Whether the change uses the admin socket: to wait for an update's
     /// phase.
     pub fn calls_admin(&self) -> bool {
-        self.phase.is_some()
+        matches!(self.trigger, Trigger::After { phase: Some(_), .. })
     }
 
     /// Whether the change signals a local process of the deployment rather
     /// than a process on a remote host.
     pub fn is_local_signal(&self) -> bool {
-        self.signal.is_some() && self.host.is_none()
+        matches!(self.action, Action::Signal { host: None, .. })
+    }
+
+    /// The earlier change this change depends on, if any.
+    pub fn after(&self) -> Option<&str> {
+        match &self.trigger {
+            Trigger::After { after, .. } => Some(after.as_str()),
+            Trigger::At { .. } => None,
+        }
+    }
+
+    /// The number of streams cancelled when this change is a cancel action.
+    pub fn cancel_count(&self) -> Option<usize> {
+        match self.action {
+            Action::Cancel { count, .. } => Some(count),
+            _ => None,
+        }
     }
 }
 
@@ -825,6 +959,24 @@ impl Default for Sampling {
     }
 }
 
+impl Sampling {
+    pub(crate) fn check(&self) -> Result<()> {
+        for (name, value) in [
+            ("temperature", self.temperature),
+            ("top_p", self.top_p),
+            ("min_p", self.min_p),
+            ("repetition_penalty", self.repetition_penalty),
+            ("frequency_penalty", self.frequency_penalty),
+            ("presence_penalty", self.presence_penalty),
+        ] {
+            if let Some(value) = value {
+                ensure!(value.is_finite(), "{name} must be finite");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The request-level controls a point with server-owned sampling may not set:
 /// every token-sampling parameter and `ignore_eos`. A seed only selects the
 /// random stream the server's schedule draws from.
@@ -855,9 +1007,24 @@ pub struct Image {
 }
 
 impl Image {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(self.steps != Some(0), "steps must be positive");
         ensure!(self.image_count != Some(0), "image_count must be positive");
+        for (name, value) in [
+            ("guidance_scale", self.guidance_scale),
+            ("image_guidance_scale", self.image_guidance_scale),
+            ("timestep_shift", self.timestep_shift),
+        ] {
+            if let Some(value) = value {
+                ensure!(value.is_finite(), "{name} must be finite");
+            }
+        }
+        if let Some([low, high]) = self.cfg_interval {
+            ensure!(
+                low.is_finite() && high.is_finite(),
+                "cfg_interval values must be finite"
+            );
+        }
         Ok(())
     }
 
@@ -995,7 +1162,7 @@ impl Default for Video {
 }
 
 impl Video {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if let Some(size) = &self.size {
             parse_size(size)?;
         }

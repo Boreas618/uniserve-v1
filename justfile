@@ -66,9 +66,9 @@ licenses:
     uv sync --locked --inexact --no-install-project --extra dev
     .venv/bin/python -I tools/release/licenses.py
 
-# The Python the repository maintains: the test suites and the tools' scripts (the formal
-# verification scripts keep their own style).
-python_sources := "tests tools/ownership tools/profile tools/release"
+# The Python the repository maintains: packaging, the test suites and the tools' scripts
+# (the formal verification scripts keep their own style).
+python_sources := "setup.py tests tools/bench tools/ownership tools/profile tools/release"
 
 [doc("Lint: fmt + clippy + ruff")]
 lint: fmt clippy

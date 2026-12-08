@@ -8,11 +8,14 @@
 //! samples are content-addressed (the digest of their bytes and an extension),
 //! so identical outputs of different requests share one file.
 
-use std::io::Write as _;
+use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
+use service::lock;
 use sha2::{Digest, Sha256};
 
 use crate::record::{DecodedImage, canonical, hex, sorted};
@@ -25,8 +28,11 @@ pub struct Bundle {
 
 /// Writes `data` to `path` atomically: a temporary file in the same directory,
 /// synced, renamed into place.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let directory = path.parent().context("a file in a directory")?;
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     let mut temporary = tempfile::Builder::new()
         .prefix(&format!(
             ".{}.",
@@ -203,13 +209,48 @@ pub fn supersede(
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // A rename within a filesystem; across one, a copy and a removal.
-        if std::fs::rename(path, &destination).is_err() {
-            copy_tree(path, &destination)?;
-            if path.is_dir() {
-                std::fs::remove_dir_all(path)?;
-            } else {
-                std::fs::remove_file(path)?;
+        // Atomic rename within one filesystem; cross-device moves (`EXDEV`)
+        // stage into a temporary path on the destination mount, rename into
+        // place, and only then remove the source. Any other rename error fails
+        // without touching the source.
+        match std::fs::rename(path, &destination) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::CrossesDevices
+                    || error.raw_os_error() == Some(libc::EXDEV) =>
+            {
+                let parent = destination
+                    .parent()
+                    .context("archive destination has no parent directory")?;
+                if path.is_dir() {
+                    let staged = tempfile::Builder::new()
+                        .prefix(".supersede.")
+                        .tempdir_in(parent)?;
+                    copy_tree(path, staged.path())?;
+                    std::fs::rename(staged.keep(), &destination).with_context(|| {
+                        format!("committing staged archive {}", destination.display())
+                    })?;
+                    std::fs::remove_dir_all(path)?;
+                } else {
+                    let staged = tempfile::Builder::new()
+                        .prefix(".supersede.")
+                        .tempfile_in(parent)?;
+                    std::fs::copy(path, staged.path())?;
+                    staged.as_file().sync_data()?;
+                    staged.persist(&destination).map_err(|err| {
+                        anyhow::anyhow!(
+                            "committing staged {}: {}",
+                            destination.display(),
+                            err.error
+                        )
+                    })?;
+                    std::fs::remove_file(path)?;
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("moving {} to {}", path.display(), destination.display())
+                });
             }
         }
     }
@@ -234,73 +275,187 @@ pub fn digest_text(value: &Value) -> String {
     canonical(&sorted(value))
 }
 
-/// A JSON Lines file of a bundle written one line at a time as its records
-/// arrive, from any task of a load: each line is complete on disk once
-/// [`Spool::write`] returns.
+/// A JSON Lines file of a bundle written one line at a time on a dedicated
+/// writer thread as records arrive, so Tokio worker threads never block on
+/// disk I/O. [`Spool::finish`] flushes and calls `sync_data()` before closing.
 #[derive(Clone)]
 pub struct Spool {
-    file: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>,
+    inner: Arc<SpoolInner>,
+}
+
+struct SpoolInner {
     path: PathBuf,
-    error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    state: Mutex<SpoolState>,
+}
+
+struct SpoolState {
+    sender: Option<mpsc::Sender<String>>,
+    writer: Option<JoinHandle<Result<()>>>,
+    error: Option<String>,
+}
+
+impl Drop for SpoolInner {
+    fn drop(&mut self) {
+        let mut state = lock(&self.state);
+        state.sender.take();
+        let writer = state.writer.take();
+        drop(state);
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+    }
 }
 
 impl Spool {
-    /// Appends one value as a line. A write that fails is kept and returned by
-    /// [`Spool::finish`], since a load's request cannot stop the load.
+    /// Queues one value to be written as a JSON line. Serialization or channel
+    /// errors are retained and returned by [`Spool::finish`], since a load's
+    /// request cannot stop the load.
     pub fn write(&self, value: &Value) {
-        use std::io::Write as _;
-        let mut file = self
-            .file
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(file) = file.as_mut() else { return };
-        let mut line = serde_json::to_string(&sorted(value)).unwrap_or_default();
+        let mut line = match serde_json::to_string(&sorted(value)) {
+            Ok(line) => line,
+            Err(error) => {
+                lock(&self.inner.state).error.get_or_insert_with(|| {
+                    format!(
+                        "serializing record for {}: {error}",
+                        self.inner.path.display()
+                    )
+                });
+                return;
+            }
+        };
         line.push('\n');
-        if let Err(error) = file.write_all(line.as_bytes()) {
-            self.error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_insert_with(|| format!("writing {}: {error}", self.path.display()));
+        let mut state = lock(&self.inner.state);
+        let Some(sender) = state.sender.as_ref() else {
+            return;
+        };
+        if sender.send(line).is_err() {
+            state.error.get_or_insert_with(|| {
+                format!(
+                    "writing {}: spool writer exited early",
+                    self.inner.path.display()
+                )
+            });
         }
     }
 
-    /// Closes the file; the first failed write, if any, is the error.
+    /// Flushes, syncs (`sync_data`), and closes the file; returns the first
+    /// serialization, write, or sync error, if any.
     ///
     /// # Errors
     ///
-    /// When a line could not be written.
+    /// When any record could not be serialized, written, or synced.
     pub fn finish(&self) -> Result<()> {
-        self.file
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        match self
-            .error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            Some(error) => anyhow::bail!(error),
+        let writer = {
+            let mut state = lock(&self.inner.state);
+            state.sender.take();
+            state.writer.take()
+        };
+        let writer_result = match writer {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("spool writer thread panicked"))),
             None => Ok(()),
+        };
+        let queued_error = lock(&self.inner.state).error.take();
+        writer_result?;
+        if let Some(error) = queued_error {
+            bail!(error);
         }
+        Ok(())
     }
 }
 
 impl Bundle {
     /// Opens the bundle's JSON Lines file `name` afresh, to be written a line
-    /// at a time.
+    /// at a time by a dedicated background writer thread.
     ///
     /// # Errors
     ///
-    /// When the file cannot be created.
+    /// When the file cannot be created or the writer thread cannot start.
     pub fn spool(&self, name: &str) -> Result<Spool> {
         let path = self.directory.join(name);
         let file =
             std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+        let (sender, receiver) = mpsc::channel::<String>();
+        let writer_path = path.clone();
+        let writer = std::thread::Builder::new()
+            .name("eval-spool".to_owned())
+            .spawn(move || -> Result<()> {
+                let mut out = BufWriter::new(file);
+                let mut first_error: Option<anyhow::Error> = None;
+                for line in receiver {
+                    if first_error.is_none()
+                        && let Err(error) = out.write_all(line.as_bytes())
+                    {
+                        first_error = Some(
+                            anyhow::Error::new(error)
+                                .context(format!("writing {}", writer_path.display())),
+                        );
+                    }
+                }
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
+                out.flush()
+                    .with_context(|| format!("flushing {}", writer_path.display()))?;
+                out.into_inner()
+                    .map_err(|error| error.into_error())
+                    .and_then(|file| file.sync_data())
+                    .with_context(|| format!("syncing {}", writer_path.display()))?;
+                Ok(())
+            })
+            .context("starting spool writer thread")?;
         Ok(Spool {
-            file: std::sync::Arc::new(std::sync::Mutex::new(Some(file))),
-            path,
-            error: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            inner: Arc::new(SpoolInner {
+                path,
+                state: Mutex::new(SpoolState {
+                    sender: Some(sender),
+                    writer: Some(writer),
+                    error: None,
+                }),
+            }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn spool_writes_in_order_and_syncs_on_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = Bundle::create(dir.path()).unwrap();
+        let spool = bundle.spool("requests.jsonl").unwrap();
+        spool.write(&json!({"b": 1, "a": 2}));
+        spool.write(&json!({"id": "second"}));
+        spool.finish().unwrap();
+        // Second finish call is idempotent.
+        spool.finish().unwrap();
+
+        let content = std::fs::read_to_string(dir.path().join("requests.jsonl")).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines, vec![r#"{"a":2,"b":1}"#, r#"{"id":"second"}"#]);
+    }
+
+    #[test]
+    fn supersede_preserves_source_on_non_exdev_rename_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("point");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("run.json"), "{}").unwrap();
+        // Passing an existing regular file as output_root forces a non-EXDEV failure
+        // without touching the source evidence.
+        let bad_root = dir.path().join("not-a-dir");
+        std::fs::write(&bad_root, "blocker").unwrap();
+
+        let result = supersede(&bad_root, "point", &[("bundle".to_owned(), source.clone())]);
+        assert!(result.is_err());
+        assert!(
+            source.join("run.json").exists(),
+            "source must remain intact on failure"
+        );
     }
 }
