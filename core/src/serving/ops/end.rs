@@ -105,7 +105,13 @@ impl Serving {
         let reserved = e.reserved;
         e.reserved = false;
         e.ended = Some(cause);
-        e.question = None;
+        e.restart();
+        // The pool's late answer to a withdrawn reservation of the ended request is refused,
+        // and the cells it or a commit left to such an answer are forgotten with the request:
+        // its owner's detachment ([`Forget`]) frees them once no row of it runs, so nothing is
+        // released while a launched row of it still reads its cells.
+        e.unanswered = None;
+        e.held = Vec::new();
         let idle = e.rows == 0 && e.handoff.is_none();
         let ghost before = *self;
         self.put_entry(slot, Some(e));

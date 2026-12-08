@@ -502,8 +502,9 @@ impl Serving {
         };
         e.reserved = false;
         e.rows = 0;
-        e.question = None;
-        e.asked_at = (usize::MAX, usize::MAX);
+        // The request computes from its committed positions: it is asked again, and a shortage
+        // park would keep that question from being asked once the scheduler dropped it.
+        e.restart();
         // A copy into the group's pages from another host is lost with the group (E3: the loss
         // is reported once nothing of the group runs): the request computes its positions here,
         // and the copy's late answer is refused.
@@ -787,7 +788,7 @@ impl Serving {
                 }
             }
             let idle = slot < self.entries.len() && slot < self.contexts.reqs.len() && match &self.entries[slot] {
-                Some(e) => !e.reserved && e.rows == 0 && e.ended.is_none(),
+                Some(e) => !e.reserved && e.rows == 0 && e.ended.is_none() && e.handoff.is_none(),
                 None => false,
             } && match self.contexts.reqs[slot].state {
                 RequestState::Running => true,

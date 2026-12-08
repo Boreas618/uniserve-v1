@@ -1,5 +1,6 @@
 //! A change of the deployment's declaration ([`Input::Replace`]), taken once no request has
-//! a reservation or a row on the device.
+//! a reservation, a row on the device, a copy between hosts or an unanswered withdrawn
+//! reservation.
 
 // The transitions' imports, the serving machine's types and the shared helpers.
 use super::*;
@@ -7,24 +8,26 @@ use super::*;
 verus! {
 
 impl Serving {
-    /// Whether no request `Serving` holds has a reservation of the pending answer or a row on
-    /// the device.
+    /// Whether no request `Serving` holds has a reservation of the pending answer, a row on the
+    /// device, a copy of its positions between hosts the pool performs ([`Handoff`]) or a
+    /// withdrawn reservation whose `Grow` the pool has not answered ([`Unanswered`]): the pool
+    /// reads or may still change the cells of each, so none of them is released or renamed.
     pub(super) fn all_idle(&self) -> (res: bool)
         ensures
             res ==> forall|s: int| 0 <= s < self.entries@.len() && (#[trigger] self.entries@[s]) is Some
-                ==> !self.entries@[s].unwrap().reserved && self.entries@[s].unwrap().rows == 0,
+                ==> spec_idle(self.entries@[s].unwrap()),
     {
         let mut slot: usize = 0;
         while slot < self.entries.len()
             invariant
                 slot <= self.entries@.len(),
                 forall|s: int| 0 <= s < slot && (#[trigger] self.entries@[s]) is Some
-                    ==> !self.entries@[s].unwrap().reserved && self.entries@[s].unwrap().rows == 0,
+                    ==> spec_idle(self.entries@[s].unwrap()),
             decreases self.entries@.len() - slot,
         {
             match &self.entries[slot] {
                 Some(e) => {
-                    if e.reserved || e.rows > 0 {
+                    if e.reserved || e.rows > 0 || e.handoff.is_some() || e.unanswered.is_some() {
                         return false;
                     }
                 },
@@ -42,8 +45,10 @@ impl Serving {
     /// its declaration version and takes the new declaration's tables for every slot, so a key
     /// of the old version names no block a request maps again. The backend resumes the preempted
     /// requests ([`Input::Resume`]). Refused, changing nothing, while an answer waits for its
-    /// placements, a request has a reservation or a row on the device, a step is in flight, the
-    /// version is exhausted, or a declaration is one the layer cannot run.
+    /// placements, a request has a reservation or a row on the device, a copy of a request's
+    /// positions between hosts runs (its cells are read until the copy ends), a withdrawn
+    /// reservation awaits the pool's answer, a step is in flight, the version is exhausted, or a
+    /// declaration is one the layer cannot run.
     pub(super) fn replace(&mut self, decls: Option<Vec<ContextDecl>>, snapshots: Option<Vec<usize>>)
         requires
             old(self).spec_inv(),
@@ -70,7 +75,7 @@ impl Serving {
                 n == self.entries@.len(),
                 spec_replace_enabled(self.contexts, arg),
                 forall|s: int| 0 <= s < n && (#[trigger] self.entries@[s]) is Some
-                    ==> !self.entries@[s].unwrap().reserved && self.entries@[s].unwrap().rows == 0,
+                    ==> spec_idle(self.entries@[s].unwrap()),
                 forall|s: int| 0 <= s < slot && s < self.contexts.reqs@.len()
                     ==> (#[trigger] self.contexts.reqs@[s]).state != RequestState::Running,
             decreases n - slot,
@@ -88,7 +93,7 @@ impl Serving {
                 self.preempt_slot(slot);
                 proof {
                     assert forall|s: int| 0 <= s < n && (#[trigger] self.entries@[s]) is Some implies
-                        !self.entries@[s].unwrap().reserved && self.entries@[s].unwrap().rows == 0 by {
+                        spec_idle(self.entries@[s].unwrap()) by {
                         if s != slot {
                             assert(self.entries@[s] == before.entries@[s]);
                         }
@@ -148,6 +153,16 @@ impl Serving {
             None => {},
         }
     }
+}
+
+/// The entry has no reservation of the pending answer, no row on the device, no copy between
+/// hosts and no unanswered withdrawn reservation: nothing the pool reads or may still change
+/// names its cells.
+pub(super) open spec fn spec_idle(e: Entry) -> bool {
+    &&& !e.reserved
+    &&& e.rows == 0
+    &&& e.handoff is None
+    &&& e.unanswered is None
 }
 
 /// `Replace` with no running request: every slot keeps its agreements, a preempted request's

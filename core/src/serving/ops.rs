@@ -627,7 +627,9 @@ impl Serving {
         cells
     }
 
-    /// Sets whether a lending drain holds the request in `slot` for its lend.
+    /// Sets whether a lending drain holds the request in `slot` for its lend. A request held for
+    /// its lend is parked by the drain, not for room: a shortage park and the demand it saved
+    /// are dropped, so no wake gives it demand again ([`Serving::wake_shortage`]).
     fn set_lend_due(&mut self, slot: usize, due: bool)
         requires
             old(self).wf(),
@@ -653,6 +655,10 @@ impl Serving {
         match self.take_entry(slot) {
             Some(mut e) => {
                 e.lend_due = due;
+                if due {
+                    e.shortage_wait = false;
+                    e.deferred_pending = 0;
+                }
                 self.put_entry(slot, Some(e));
             },
             None => {},

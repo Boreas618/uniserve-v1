@@ -713,7 +713,8 @@ impl Serving {
                 e.id == request && e.reserved && e.ended.is_none(),
                 e.group,
                 e.rows,
-                e.id == request && match &e.unanswered {
+                // An ended request awaits no answer: its cells go with its detachment.
+                e.id == request && e.ended.is_none() && match &e.unanswered {
                     Some(u) => u.through == through,
                     None => false,
                 },

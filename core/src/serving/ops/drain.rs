@@ -453,7 +453,8 @@ impl Serving {
     /// Holds the running request `request` in `slot` for a drain's lend: the model is asked
     /// nothing more about it ([`Serving::ask_next`]), and the scheduler holds no positions for
     /// its next step, so no decision picks it again; its steps in flight and a reservation the
-    /// pending answer holds for it run to their ends.
+    /// pending answer holds for it run to their ends. A shortage park it had is dropped with
+    /// its saved demand ([`Serving::wake_shortage`] gives a held request none).
     pub(super) fn hold(&mut self, slot: usize, request: RequestId)
         requires
             old(self).spec_inv(),

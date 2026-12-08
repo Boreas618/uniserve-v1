@@ -473,6 +473,58 @@ fn a_lending_drain_lends_a_request_once_its_step_in_flight_lands() {
     assert!(s.drained());
 }
 
+/// A request a lending drain holds for its lend is held by the drain, not for room: a shortage
+/// park it had is dropped with its saved demand, and no wake, whether it was parked before the
+/// drain held it or after, gives it demand again, so no decision picks it.
+#[test]
+fn a_shortage_wake_gives_a_request_held_for_a_drain_s_lend_no_demand() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("the prompt launches");
+    let _ = answer_next(&mut s, out, 1);
+    assert_eq!(s.stated(7), Some(1));
+    s.take(Input::DeferShortage { request: 7 });
+    let _ = settled(&mut s);
+    assert!(s.is_shortage_waiting(7));
+
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: None,
+        wave_limit: None,
+    });
+    let out = settled(&mut s);
+    assert!(
+        lends(out).is_empty(),
+        "a request with a step in flight does not lend"
+    );
+    assert!(!s.is_shortage_waiting(7));
+
+    for _ in 0..2 {
+        s.take(Input::WakeShortage { group: None });
+        let _ = settled(&mut s);
+        assert_eq!(s.stated(7), Some(0));
+        assert!(
+            s.candidates().0.is_empty(),
+            "no decision picks a held request"
+        );
+        // Parked again while held, the next wake gives it no demand either.
+        s.take(Input::DeferShortage { request: 7 });
+        let _ = settled(&mut s);
+    }
+
+    let out = finish(&mut s, launch, &[&[10]]);
+    let lent = lends(out);
+    assert_eq!(
+        lent.iter().map(|l| l.request()).collect::<Vec<_>>(),
+        [7],
+        "the held request lends once its step landed"
+    );
+}
+
 /// A request a lending drain holds for its lend is asked nothing more when the model's answers
 /// are invalidated (a kernel generation's graphs switch): no decision picks it, and it lends once
 /// its step in flight lands.
