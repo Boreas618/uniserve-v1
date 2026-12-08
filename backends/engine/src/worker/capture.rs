@@ -721,7 +721,9 @@ fn capture(
             if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
                 break;
             }
-            let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
+            let Some(_bg) =
+                platform::driver_gate::try_enter_background("retarget_template", &work.cancelled)
+            else {
                 break;
             };
             let templated = plan.build_template();
@@ -747,8 +749,10 @@ fn capture(
                     {
                         break;
                     }
-                    let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled)
-                    else {
+                    let Some(_bg) = platform::driver_gate::try_enter_background(
+                        "retarget_instantiate",
+                        &work.cancelled,
+                    ) else {
                         break;
                     };
                     let bytes = graph.costs().bytes;
@@ -1145,7 +1149,9 @@ fn capture_bucket(
         // Acquire the unified serving-priority background lane outside `ops::plan` (which enters
         // `platform::driver_gate::enter_plan`) so native planning serializes across coexisting
         // slots/ranks and yields immediately to live serving collectives via condvar.
-        let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
+        let Some(_bg) =
+            platform::driver_gate::try_enter_background("capture_plan", &work.cancelled)
+        else {
             return Ok(None);
         };
         planning.graphs().plan(planning, bucket, &work.kernels)?;
@@ -1163,7 +1169,9 @@ fn capture_bucket(
     // background lane (`try_enter_background`) so concurrent local-GPU capture threads serialize
     // and yield to active serving collectives between buckets without blind sleeps.
     let mut graph = if work.co_resident || work.serving.is_some() {
-        let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
+        let Some(_bg) =
+            platform::driver_gate::try_enter_background("capture_record", &work.cancelled)
+        else {
             return Ok(None);
         };
         registry::take_crossings();
@@ -1185,7 +1193,9 @@ fn capture_bucket(
     let resident = work.resident.get(&(runner, bucket.clone())).copied();
     let instantiated = match (work.serving.is_some(), device, resident) {
         (true, Some(device), Some(_)) => {
-            let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
+            let Some(_bg) =
+                platform::driver_gate::try_enter_background("capture_instantiate", &work.cancelled)
+            else {
                 return Ok(None);
             };
             graph.instantiate(device, None)?;

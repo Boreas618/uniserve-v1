@@ -78,10 +78,10 @@ impl Drop for LinearMemory {
         }
         let (context, address) = (self.context.clone(), self.address);
         reclaim::defer(move || {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemFree_v2");
             in_context(context.raw(), |driver| {
                 // SAFETY: the allocation is owned and freed once.
-                driver.check(unsafe { (driver.mem_free)(address) }, "cuMemFree_v2")
+                driver.check(unsafe { driver.mem_free(address) }, "cuMemFree_v2")
             })
         });
     }
@@ -106,7 +106,7 @@ impl DeviceAllocation {
         driver.check(
             // SAFETY: the driver writes the base of a new allocation to the local
             // `address`, in the context the guard made current.
-            unsafe { (driver.mem_alloc)(&mut address, bytes) },
+            unsafe { driver.mem_alloc(&mut address, bytes) },
             "cuMemAlloc_v2",
         )?;
         // The allocation is freed by its drop from here on, the region granted or not.
@@ -325,12 +325,12 @@ impl PinnedBuffer {
 
         let mut pointer = std::ptr::null_mut();
         {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemHostAlloc");
             driver.check(
                 // SAFETY: the driver writes the base of a new host allocation to the
                 // local `pointer`.
                 unsafe {
-                    (driver.mem_host_alloc)(
+                    driver.mem_host_alloc(
                         &mut pointer,
                         bytes,
                         sys::CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
@@ -354,9 +354,9 @@ impl PinnedBuffer {
             },
             "cuMemHostGetDevicePointer_v2",
         ) {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
             // SAFETY: release the allocation we just created before propagating the error.
-            let _ = unsafe { (driver.mem_free_host)(pointer.as_ptr().cast()) };
+            let _ = unsafe { driver.mem_free_host(pointer.as_ptr().cast()) };
             return Err(error);
         }
 
@@ -419,11 +419,11 @@ impl Drop for PinnedBuffer {
         let context = self.context.clone();
         let address = self.pointer.as_ptr() as usize;
         reclaim::defer(move || {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
             in_context(context.raw(), |driver| {
                 // SAFETY: the allocation is owned and freed once.
                 driver.check(
-                    unsafe { (driver.mem_free_host)(address as *mut _) },
+                    unsafe { driver.mem_free_host(address as *mut _) },
                     "cuMemFreeHost",
                 )
             })
@@ -502,12 +502,12 @@ impl HostRegistration {
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuMemHostRegister_v2");
 
         driver.check(
             // SAFETY: the caller guarantees the range is mapped and stays mapped
             // until it is unregistered.
-            unsafe { (driver.mem_host_register)(pointer.as_ptr().cast(), bytes, flags) },
+            unsafe { driver.mem_host_register(pointer.as_ptr().cast(), bytes, flags) },
             "cuMemHostRegister_v2",
         )?;
 
@@ -536,11 +536,11 @@ impl HostRegistration {
 impl Drop for HostRegistration {
     fn drop(&mut self) {
         let pointer = self.pointer.as_ptr();
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuMemHostUnregister");
         let _ = in_context(self.context.raw(), |driver| {
             // SAFETY: the range was registered by this owner and is still mapped.
             driver.check(
-                unsafe { (driver.mem_host_unregister)(pointer.cast()) },
+                unsafe { driver.mem_host_unregister(pointer.cast()) },
                 "cuMemHostUnregister",
             )
         });

@@ -2085,7 +2085,7 @@ fn plan_load(
     for bucket in &buckets {
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
         let cost = {
-            let _background = platform::driver_gate::enter_background();
+            let _background = platform::driver_gate::enter_background("load_weights");
             graphs
                 .plan(&runner, bucket, kernels)
                 .with_context(|| format!("planning bucket {bucket} at the rank's load"))?

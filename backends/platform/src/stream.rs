@@ -43,7 +43,7 @@ impl Drop for GreenContext {
         if let Ok(driver) = driver()
             && let Some(api) = &driver.green_ctx
         {
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuGreenCtxDestroy");
             // SAFETY: `self.raw` was created by `cuGreenCtxCreate` and is destroyed once here
             // after every stream referencing this `Arc<GreenContext>` has been destroyed, while
             // `self.primary` keeps the device's primary context alive.
@@ -127,7 +127,7 @@ fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>
     let primary = PrimaryContext::retain(device)?;
     let dev_handle = device.handle()?;
     let created = (|| -> Option<Arc<GreenContext>> {
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuGreenCtxCreate");
 
         let mut sm_res = CuDevResource::default();
         // SAFETY: `dev_handle` is valid and `sm_res` matches CUDA 13.0 `CUdevResource_v1`.
@@ -1020,7 +1020,7 @@ impl Stream {
         };
         driver.check(
             // SAFETY: self is a live stream.
-            unsafe { (driver.stream_synchronize)(self.raw) },
+            unsafe { driver.stream_synchronize(self.raw) },
             "cuStreamSynchronize",
         )?;
         let observed = crate::trace::try_observe(point);
@@ -1378,7 +1378,7 @@ impl CudaEvent {
         let driver = driver()?;
         driver.check(
             // SAFETY: the handle is live while the Arc is held.
-            unsafe { (driver.event_synchronize)(handle.raw) },
+            unsafe { driver.event_synchronize(handle.raw) },
             "cuEventSynchronize",
         )?;
         crate::trace::try_observe(point)?;

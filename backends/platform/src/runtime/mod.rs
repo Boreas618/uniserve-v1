@@ -700,8 +700,8 @@ impl CopyEngine for MockCopyEngine {
         let mut bytes = 0u64;
         let chunk_count = chunks.len() as u64;
         for chunk in chunks {
-            let _bg =
-                (priority == CopyPriority::Background).then(crate::driver_gate::enter_background);
+            let _bg = (priority == CopyPriority::Background)
+                .then(|| crate::driver_gate::enter_background("runtime_bg_copy"));
             let mut log = lock(&self.recorded_ops);
             for op in chunk {
                 log.push((priority, op));

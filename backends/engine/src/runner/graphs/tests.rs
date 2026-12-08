@@ -1354,7 +1354,7 @@ fn union_launch_barrier_keys_by_agreed_round_and_ignores_pre_agreement_batch_abo
     // attention rank: this would deadlock if the expert rank already held `driver_gate`.
     std::thread::sleep(Duration::from_millis(5));
     {
-        let _instantiate = platform::driver_gate::enter_driver_op();
+        let _instantiate = platform::driver_gate::enter_driver_op("test_instantiate");
         instantiated.store(true, Ordering::Release);
     }
     let attn_barrier = attention.launch_barrier().expect("union barrier attached");
@@ -1436,7 +1436,7 @@ fn media_launch_barriers_align_lazy_instantiation_abort_before_replay_and_close_
 
     std::thread::sleep(Duration::from_millis(5));
     {
-        let _instantiate = platform::driver_gate::enter_driver_op();
+        let _instantiate = platform::driver_gate::enter_driver_op("test_instantiate");
         instantiated.store(true, Ordering::Release);
     }
     let local_barrier = rank0.launch_barrier().expect("active media barrier");

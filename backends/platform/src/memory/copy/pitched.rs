@@ -239,7 +239,7 @@ unsafe fn submit_layers(copy: &Pitched, stream: &Stream) -> Result<()> {
         driver.check(
             // SAFETY: the driver reads the parameters during the call only;
             // the caller guarantees the addressed rows.
-            unsafe { (driver.memcpy_2d_async)(&parameters, stream.handle() as Handle) },
+            unsafe { driver.memcpy_2d_async(&parameters, stream.handle() as Handle) },
             PITCHED_ENTRY_CALL,
         )?;
     }
@@ -255,7 +255,6 @@ const PITCHED_BATCH_CALL: &str = "cuMemcpy3DBatchAsync_v2";
 /// As for [`PitchedBatch::submit`]; the stream's context is current.
 unsafe fn submit_pitched_batch(copies: &[&Pitched], stream: &Stream) -> Result<()> {
     let driver = driver()?;
-    let copy = driver.memcpy_3d_batch_async;
 
     let mut operations: Vec<sys::CUDA_MEMCPY3D_BATCH_OP> = copies
         .iter()
@@ -280,7 +279,7 @@ unsafe fn submit_pitched_batch(copies: &[&Pitched], stream: &Stream) -> Result<(
     // caller guarantees the addressed rows.
     driver.check(
         unsafe {
-            copy(
+            driver.memcpy_3d_batch_async(
                 operations.len(),
                 operations.as_mut_ptr(),
                 0,

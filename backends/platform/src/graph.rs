@@ -60,11 +60,11 @@ impl Drop for Core {
             if reclaim::discarding() {
                 return Ok(());
             }
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuGraphDestroy");
             driver::in_context(context.raw(), |driver| {
                 driver.check(
                     // SAFETY: the graph is owned and destroyed once.
-                    unsafe { (driver.graph_destroy)(raw as Handle) },
+                    unsafe { driver.graph_destroy(raw as Handle) },
                     "cuGraphDestroy",
                 )
             })
@@ -96,12 +96,12 @@ impl Graph {
     pub fn instantiate(&self) -> Result<GraphExec> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuGraphInstantiateWithFlags");
         let mut raw = std::ptr::null_mut();
         driver.check(
             // SAFETY: the template graph is live; the driver writes one
             // executable handle to the local `raw`.
-            unsafe { (driver.graph_instantiate)(&mut raw, self.core.raw, 0) },
+            unsafe { driver.graph_instantiate(&mut raw, self.core.raw, 0) },
             "cuGraphInstantiateWithFlags",
         )?;
         Ok(GraphExec {
@@ -155,7 +155,7 @@ impl Graph {
         let mut raw = std::ptr::null_mut();
         driver.check(
             // SAFETY: the template is live; the driver writes the copy's handle to `raw`.
-            unsafe { (driver.graph_clone)(&mut raw, self.core.raw) },
+            unsafe { driver.graph_clone(&mut raw, self.core.raw) },
             "cuGraphClone",
         )?;
         let copy = Self {
@@ -205,7 +205,7 @@ impl Graph {
                 // SAFETY: `copied` is a kernel node of the live copy; the argument array is the
                 // original node's, which the driver copies, and the function takes the same
                 // parameters by the caller's guarantee.
-                unsafe { (driver.graph_kernel_node_set_params)(copied, &params) },
+                unsafe { driver.graph_kernel_node_set_params(copied, &params) },
                 "cuGraphKernelNodeSetParams",
             )?;
             replaced += 1;
@@ -338,7 +338,7 @@ impl GraphExec {
         driver.check(
             // SAFETY: the executable is live while this value is, and the
             // stream is a live handle.
-            unsafe { (driver.graph_launch)(self.raw, stream.handle()) },
+            unsafe { driver.graph_launch(self.raw, stream.handle()) },
             "cuGraphLaunch",
         )
     }
@@ -355,7 +355,7 @@ impl GraphExec {
     pub fn update(&self, graph: &Graph) -> Result<()> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
-        let _gate = crate::driver_gate::enter_driver_op();
+        let _gate = crate::driver_gate::enter_driver_op("cuGraphExecUpdate_v2");
         let mut info = driver::ExecUpdateInfo {
             result: 0,
             error_node: std::ptr::null_mut(),
@@ -364,7 +364,7 @@ impl GraphExec {
         let checked = driver.check(
             // SAFETY: both handles are live while their values are; the driver writes the
             // result into the local `info`.
-            unsafe { (driver.graph_exec_update)(self.raw, graph.core.raw, &mut info) },
+            unsafe { driver.graph_exec_update(self.raw, graph.core.raw, &mut info) },
             "cuGraphExecUpdate_v2",
         );
         if checked.is_err() && info.result != 0 {
@@ -389,11 +389,11 @@ impl Drop for GraphExec {
             if reclaim::discarding() {
                 return Ok(());
             }
-            let _gate = crate::driver_gate::enter_driver_op();
+            let _gate = crate::driver_gate::enter_driver_op("cuGraphExecDestroy");
             driver::in_context(core.context.raw(), |driver| {
                 driver.check(
                     // SAFETY: the executable is owned and destroyed once.
-                    unsafe { (driver.graph_exec_destroy)(raw as Handle) },
+                    unsafe { driver.graph_exec_destroy(raw as Handle) },
                     "cuGraphExecDestroy",
                 )
             })
@@ -463,7 +463,7 @@ impl Capture {
         driver.check(
             // SAFETY: the stream is live and not capturing, by this type's
             // invariant.
-            unsafe { (driver.stream_begin_capture)(stream.handle(), mode.raw()) },
+            unsafe { driver.stream_begin_capture(stream.handle(), mode.raw()) },
             "cuStreamBeginCapture",
         )?;
 
@@ -493,7 +493,7 @@ impl Capture {
         let mut raw = std::ptr::null_mut();
         driver.check(
             // SAFETY: the capture is active on this stream, on this thread.
-            unsafe { (driver.stream_end_capture)(self.stream.handle(), &mut raw) },
+            unsafe { driver.stream_end_capture(self.stream.handle(), &mut raw) },
             "cuStreamEndCapture",
         )?;
         self.ended = true;
@@ -518,7 +518,7 @@ impl Drop for Capture {
             // SAFETY: the capture is active on this stream, on this thread;
             // the returned graph is the one this capture owns, which is
             // destroyed when the capture's values drop.
-            let _ = unsafe { (driver.stream_end_capture)(self.stream.handle(), &mut raw) };
+            let _ = unsafe { driver.stream_end_capture(self.stream.handle(), &mut raw) };
         }
     }
 }
