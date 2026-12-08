@@ -873,7 +873,9 @@ impl Server {
             self.respond(client, request, error_reply(unavailable()), &[]);
             return;
         };
-        if let Some(entry) = self.clients.get_mut(&client) {
+        if let Some(entry) = self.clients.get_mut(&client)
+            && !entry.is_multiplexed()
+        {
             entry.held = true;
         }
         let (number, ranges, transport, write) =
@@ -2114,7 +2116,9 @@ impl Server {
             .into_iter()
             .filter(|storage| self.transfers.releasing.contains(storage))
             .collect();
-        if let Some(entry) = self.clients.get_mut(&client) {
+        if let Some(entry) = self.clients.get_mut(&client)
+            && !entry.is_multiplexed()
+        {
             entry.held = true;
         }
         self.transfers.unreleased.push(Unreleased {

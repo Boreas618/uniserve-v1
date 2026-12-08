@@ -476,7 +476,8 @@ impl Parked {
             role: self.role,
             version: self.version,
             child: self.child,
-            queue: VecDeque::new(),
+            high: VecDeque::new(),
+            low: VecDeque::new(),
             held: false,
             challenge: None,
         }
@@ -912,7 +913,7 @@ impl Server {
             && self.events.is_empty()
             && self.clients.values().all(|client| {
                 !client.held
-                    && client.queue.is_empty()
+                    && client.queues_empty()
                     && client.challenge.is_none()
                     && client.connection.can_checkpoint()
             })
@@ -1341,7 +1342,8 @@ impl Server {
                     role: client.role,
                     version: client.version,
                     child: client.child,
-                    queue: VecDeque::new(),
+                    high: VecDeque::new(),
+                    low: VecDeque::new(),
                     held: false,
                     challenge: None,
                 },
@@ -1410,6 +1412,8 @@ impl Server {
             directory,
             settings: state.settings.clone(),
             node,
+            low_cursor: 0,
+            pending_low_slice: false,
         };
         // Re-register connected local workers and engine heads with the reclaim coordinator.
         let connected: Vec<(ClientId, String, u64, bool)> = server

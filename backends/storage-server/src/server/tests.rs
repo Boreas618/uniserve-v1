@@ -263,3 +263,295 @@ fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
     assert!(server.local_copies.is_empty());
     assert!(server.local_copy_done(2, 77, true, false).is_err());
 }
+
+#[test]
+fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_blocks_multiplexed_head()
+{
+    use ::storage::protocol::{ClientMessage, Request, Response, ServerMessage, StorageTag};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage.sock"));
+    let mut server = server_on(listener);
+
+    let scope_a = Scope {
+        deployment: "dep".to_owned(),
+        group: "g".to_owned(),
+        rank: 0,
+    };
+    let scope_b = Scope {
+        deployment: "dep".to_owned(),
+        group: "g".to_owned(),
+        rank: 1,
+    };
+
+    // Connect a head to claim epochs 1 and 2 so workers enter the ledger cleanly.
+    let (srv_head, cli_head) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut conn_head = service::Connection::new(cli_head).unwrap();
+    let mut head = server.admit(srv_head).unwrap();
+    head.version = ::storage::protocol::LOCAL_COPY_VERSION;
+    head.role = Some(Role::Head {
+        deployment: "dep".to_owned(),
+        epoch: 1,
+        generation: 1,
+        claim: None,
+    });
+    server.clients.insert(100, head);
+    let hpid = server.clients[&100].pid;
+    let hpidfd = server.clients[&100].pidfd.clone().unwrap();
+    let hrole = server.clients[&100].role.clone().unwrap();
+    server.enter_ledger(100, &hrole, (hpid, hpidfd));
+
+    conn_head
+        .deliver(&ClientMessage::Request {
+            id: 1,
+            request: Request::Claim {
+                claimant: Claimant::Head,
+                scopes: vec![scope_a.clone()],
+                epoch: 1,
+                retire: Vec::new(),
+            },
+        })
+        .unwrap();
+    conn_head
+        .deliver(&ClientMessage::Request {
+            id: 2,
+            request: Request::Claim {
+                claimant: Claimant::Head,
+                scopes: vec![scope_b.clone()],
+                epoch: 2,
+                retire: Vec::new(),
+            },
+        })
+        .unwrap();
+    server.read(100);
+    server.serve_queues();
+    server.flush_and_reap();
+    let (
+        ServerMessage::Response {
+            id: 1,
+            response: Response::Claimed { claim: claim1 },
+        },
+        _,
+    ) = conn_head.recv_next_with::<ServerMessage>().unwrap()
+    else {
+        panic!("expected Claimed for epoch 1");
+    };
+    let (
+        ServerMessage::Response {
+            id: 2,
+            response: Response::Claimed { claim: claim2 },
+        },
+        _,
+    ) = conn_head.recv_next_with::<ServerMessage>().unwrap()
+    else {
+        panic!("expected Claimed for epoch 2");
+    };
+
+    let (srv_a, cli_a) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (srv_b, cli_b) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut conn_a = service::Connection::new(cli_a).unwrap();
+    let mut conn_b = service::Connection::new(cli_b).unwrap();
+
+    let mut head_client = server.admit(srv_a).unwrap();
+    head_client.version = ::storage::protocol::LOCAL_COPY_VERSION;
+    head_client.role = Some(Role::Worker {
+        scope: scope_a,
+        generation: 1,
+        claim: claim1,
+        epoch: 1,
+    });
+    server.clients.insert(1, head_client);
+    let pid = server.clients[&1].pid;
+    let pidfd = server.clients[&1].pidfd.clone().unwrap();
+    let role = server.clients[&1].role.clone().unwrap();
+    server.enter_ledger(1, &role, (pid, pidfd));
+
+    let mut holder_client = server.admit(srv_b).unwrap();
+    holder_client.version = ::storage::protocol::LOCAL_COPY_VERSION;
+    holder_client.role = Some(Role::Worker {
+        scope: scope_b,
+        generation: 2,
+        claim: claim2,
+        epoch: 2,
+    });
+    server.clients.insert(2, holder_client);
+    let pid2 = server.clients[&2].pid;
+    let pidfd2 = server.clients[&2].pidfd.clone().unwrap();
+    let role2 = server.clients[&2].role.clone().unwrap();
+    server.enter_ledger(2, &role2, (pid2, pidfd2));
+
+    // Part A: enqueue 3 low-priority `List` requests followed by a high-priority `Usage` request
+    // on the same client. One `serve_queues()` turn must serve `Usage` FIRST and bound the low
+    // lane to `LOW_PRIORITY_SLICE` (1 `List`), setting `pending_low_slice = true` for the rest.
+    conn_a
+        .deliver(&ClientMessage::Request {
+            id: 1,
+            request: Request::List,
+        })
+        .unwrap();
+    conn_a
+        .deliver(&ClientMessage::Request {
+            id: 2,
+            request: Request::List,
+        })
+        .unwrap();
+    conn_a
+        .deliver(&ClientMessage::Request {
+            id: 3,
+            request: Request::List,
+        })
+        .unwrap();
+    conn_a
+        .deliver(&ClientMessage::Request {
+            id: 4,
+            request: Request::Usage { gpus: Vec::new() },
+        })
+        .unwrap();
+
+    server.read(1);
+    server.serve_queues();
+    server.flush_and_reap();
+    assert!(
+        server.pending_low_slice,
+        "remaining low-priority List requests must schedule an immediate follow-up poll"
+    );
+
+    let (first, _) = conn_a.recv_next_with::<ServerMessage>().unwrap();
+    let (second, _) = conn_a.recv_next_with::<ServerMessage>().unwrap();
+    assert!(
+        matches!(
+            first,
+            ServerMessage::Response {
+                id: 4,
+                response: Response::Usage(_)
+            }
+        ),
+        "high-priority Usage (id=4) must preempt queued low-priority List requests, got {first:?}"
+    );
+    assert!(
+        matches!(
+            second,
+            ServerMessage::Response {
+                id: 1,
+                response: Response::Listing(_)
+            }
+        ),
+        "expected first low-priority List slice (id=1), got {second:?}"
+    );
+    assert!(
+        conn_a.try_recv_with::<ServerMessage>().unwrap().is_none(),
+        "only one low-priority request may run per serve_queues turn"
+    );
+
+    // Drain the remaining two `List` slices; once drained, `pending_low_slice` must clear so
+    // `poll(2)` does not spin.
+    server.serve_queues();
+    server.flush_and_reap();
+    assert!(server.pending_low_slice);
+    server.serve_queues();
+    server.flush_and_reap();
+    assert!(!server.pending_low_slice);
+    for expected_id in [2_u64, 3_u64] {
+        let (msg, _) = conn_a.recv_next_with::<ServerMessage>().unwrap();
+        assert!(matches!(
+            msg,
+            ServerMessage::Response {
+                id,
+                response: Response::Listing(_)
+            } if id == expected_id
+        ));
+    }
+
+    // Part B: client 2 holds a GPU measurement window. Client 1 (`Role::Head`, multiplexed)
+    // submits `WindowBegin` (which suspends in `ReclaimQueue` via `Handling::Held`) AND
+    // immediately submits `Usage` on the same connection. Client 1 must NOT be head-of-line
+    // blocked: `Usage` succeeds immediately while `WindowBegin` settles once client 2 exits.
+    let gpu = [0x77_u8; 16];
+    conn_b
+        .deliver(&ClientMessage::Request {
+            id: 10,
+            request: Request::WindowBegin { gpu },
+        })
+        .unwrap();
+    server.read(2);
+    server.serve_queues();
+    server.flush_and_reap();
+    let (entered, _) = conn_b.recv_next_with::<ServerMessage>().unwrap();
+    assert!(matches!(
+        entered,
+        ServerMessage::Response {
+            id: 10,
+            response: Response::WindowEntered
+        }
+    ));
+
+    conn_a
+        .deliver(&ClientMessage::Request {
+            id: 20,
+            request: Request::WindowBegin { gpu },
+        })
+        .unwrap();
+    conn_a
+        .deliver(&ClientMessage::Request {
+            id: 21,
+            request: Request::Usage { gpus: vec![gpu] },
+        })
+        .unwrap();
+    server.read(1);
+    server.serve_queues();
+    server.flush_and_reap();
+
+    assert!(
+        !server.clients[&1].held,
+        "multiplexed Role::Head must never set client.held on Handling::Held"
+    );
+    let (usage_reply, _) = conn_a.recv_next_with::<ServerMessage>().unwrap();
+    assert!(
+        matches!(
+            usage_reply,
+            ServerMessage::Response {
+                id: 21,
+                response: Response::Usage(_)
+            }
+        ),
+        "high-priority Usage (id=21) must complete while WindowBegin (id=20) is held, got {usage_reply:?}"
+    );
+
+    // Client 2 exits the window -> client 1's suspended `WindowBegin` (id=20) now completes.
+    conn_b
+        .deliver(&ClientMessage::Request {
+            id: 11,
+            request: Request::WindowEnd {
+                gpu,
+                total: 1024,
+                tag: StorageTag::Process,
+                bytes: 0,
+            },
+        })
+        .unwrap();
+    server.read(2);
+    server.serve_queues();
+    server.flush_and_reap();
+    let (settled_reply, _) = conn_b.recv_next_with::<ServerMessage>().unwrap();
+    assert!(
+        matches!(
+            settled_reply,
+            ServerMessage::Response {
+                id: 11,
+                response: Response::WindowSettled(_)
+            }
+        ),
+        "expected WindowSettled for client 2, got {settled_reply:?}"
+    );
+    let (window_reply, _) = conn_a.recv_next_with::<ServerMessage>().unwrap();
+    assert!(
+        matches!(
+            window_reply,
+            ServerMessage::Response {
+                id: 20,
+                response: Response::WindowEntered
+            }
+        ),
+        "suspended WindowBegin (id=20) must settle once window frees, got {window_reply:?}"
+    );
+}
