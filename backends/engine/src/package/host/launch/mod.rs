@@ -366,8 +366,17 @@ impl TensorHost {
         let mut generator = hlse::noise::Mt19937::new(seed);
         let mut drawn = Vec::with_capacity(shapes.len());
         for shape in shapes {
-            let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
-            let count: usize = shape.iter().product();
+            let shape: Vec<usize> = shape
+                .iter()
+                .map(|&extent| {
+                    usize::try_from(extent)
+                        .map_err(|_| format!("normal shape dimension {extent} overflows usize"))
+                })
+                .collect::<Result<_, _>>()?;
+            let count = shape
+                .iter()
+                .try_fold(1_usize, |acc, &dim| acc.checked_mul(dim))
+                .ok_or_else(|| format!("normal draws shape {shape:?} overflows element count"))?;
             if count < 16 {
                 return Err(format!(
                     "normal draws of {count} elements: the grouped transform draws at least 16"
@@ -386,15 +395,18 @@ impl TensorHost {
                     }
                 });
             });
-            let bytes: Vec<u8> = values
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect();
-            let made = host_tensor(&shape, DType::F32, &bytes)?;
-            let slot = if self.opening && self.loader.is_some() {
-                Slot::Opened(made, bytes_origin(b"normal", DType::F32, &shape, &bytes))
-            } else {
-                Slot::Bound(made)
+            let origin = (self.opening && self.loader.is_some()).then(|| {
+                let bytes: Vec<u8> = values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect();
+                bytes_origin(b"normal", DType::F32, &shape, &bytes)
+            });
+            let made = Tensor::from_vec(values, Shape::from(shape), &Device::Cpu)
+                .map_err(|error| format!("tensor_normal: {error}"))?;
+            let slot = match origin {
+                Some(origin) => Slot::Opened(made, origin),
+                None => Slot::Bound(made),
             };
             drawn.push(adopt_slot(handles, slot, Access::Write));
         }
@@ -651,14 +663,7 @@ impl TensorHost {
                             src.to_dtype(to_dtype)
                                 .map_err(|error| format!("copy to dtype: {error}"))?
                         };
-                        let dst_op =
-                            ops::operand(&to_pending.meta).map_err(|error| error.to_string())?;
-                        let src_op = ops::operand(&meta_src).map_err(|error| error.to_string())?;
-                        ops::call::<ops::copy_strided::CopyStrided>(ops::copy_strided::Args {
-                            source: src_op,
-                            destination: dst_op,
-                        })
-                        .map_err(|error| format!("copy_strided: {error}"))?;
+                        run_copy_strided(&meta_src, &to_pending.meta)?;
                     }
                     self.derived.record_copy(
                         RecordedSource::Bound {
@@ -684,14 +689,7 @@ impl TensorHost {
                             .meta
                             .to_dtype(to_dtype)
                             .map_err(|error| format!("copy to dtype: {error}"))?;
-                        let dst_op =
-                            ops::operand(&to_pending.meta).map_err(|error| error.to_string())?;
-                        let src_op = ops::operand(&meta_src).map_err(|error| error.to_string())?;
-                        ops::call::<ops::copy_strided::CopyStrided>(ops::copy_strided::Args {
-                            source: src_op,
-                            destination: dst_op,
-                        })
-                        .map_err(|error| format!("copy_strided: {error}"))?;
+                        run_copy_strided(&meta_src, &to_pending.meta)?;
                     }
                     self.derived.record_copy(
                         RecordedSource::Pending {
@@ -833,11 +831,10 @@ impl TensorHost {
         // kernel may write (each request's page, its checkpoint's, and in a verification the
         // page after each token) are kept first, on the device from the lent columns, so the
         // comparison puts them back before the other side runs.
-        if !self.lent.is_empty() {
+        if self.comparing {
             self.save_overwritten_field(
                 handles,
                 present,
-                layer,
                 name,
                 dtype,
                 (&lent[2], &lent[4], token_pages.as_ref(), &lent[5]),
@@ -1028,8 +1025,13 @@ impl TensorHost {
 
         let operand =
             |tensor: &Tensor| ops::operand(tensor).map_err(|error| format!("dispatch: {error}"));
+        let hidden_rows = hidden
+            .dims()
+            .first()
+            .copied()
+            .ok_or_else(|| "dispatch: scalar hidden tensor has no row dimension".to_owned())?;
         ops::collective::expert_exchange(ops::moe::ExchangeArgs {
-            tokens: Self::exchanged_rows(hidden.dims()[0], &exchange)?,
+            tokens: Self::exchanged_rows(hidden_rows, &exchange)?,
             state: operand(&hidden)?,
             ids: operand(&ids)?,
             weights: operand(&weights)?,
@@ -1082,8 +1084,13 @@ impl TensorHost {
 
         let out = self.storage(handles, out)?;
         let live = self.live_tokens();
+        let out_rows = out
+            .dims()
+            .first()
+            .copied()
+            .ok_or_else(|| "combine: scalar output tensor has no row dimension".to_owned())?;
         ops::collective::expert_exchange(ops::moe::ExchangeArgs {
-            tokens: Self::exchanged_rows(out.dims()[0], &exchange)?,
+            tokens: Self::exchanged_rows(out_rows, &exchange)?,
             live: live.as_ref().map(operand).transpose()?,
             out: operand(&out)?,
             ..exchange.launch(ops::moe::exchange::Mode::Combine)
@@ -1559,10 +1566,21 @@ impl TensorHost {
 
 /// The device the installed context launches on, a meta device under a meta context; `None`
 /// when no context is installed.
-fn active_device() -> Option<Device> {
+pub(super) fn active_device() -> Option<Device> {
     match ops::compute::device() {
         Ok(Some(id)) => Some(ops::cuda(id.0 as usize)),
         Ok(None) => Some(ops::meta()),
         Err(_) => None,
     }
+}
+
+/// Invokes the registered `CopyStrided` operator from `src` into `dst`.
+pub(super) fn run_copy_strided(src: &Tensor, dst: &Tensor) -> Result<(), String> {
+    let dst_op = ops::operand(dst).map_err(|error| error.to_string())?;
+    let src_op = ops::operand(src).map_err(|error| error.to_string())?;
+    ops::call::<ops::copy_strided::CopyStrided>(ops::copy_strided::Args {
+        source: src_op,
+        destination: dst_op,
+    })
+    .map_err(|error| format!("copy_strided: {error}"))
 }

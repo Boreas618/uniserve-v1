@@ -25,10 +25,7 @@ use super::backends::{
     interface_access,
 };
 use super::files::{Files, concatenated, extents, holds, shard, staged};
-use super::{
-    FIELD, PAGES, Paged, Record, code, contiguous_strides, declared_fields, dtype, opened_key,
-    selected_key,
-};
+use super::{FIELD, PAGES, Paged, Record, code, contiguous_strides, declared_fields, dtype};
 
 /// A strided, offset tensor view on the `"meta"` device: holds zero device storage while
 /// preserving exact shapes, element strides, storage offsets, dtypes, and optional host bytes.
@@ -90,8 +87,8 @@ impl MetaTensor {
             .get(axis)
             .copied()
             .ok_or_else(|| format!("a tensor of {rank} axes has no axis {axis}"))?;
-        if start.saturating_add(len) > extent {
-            return Err(format!("entries {start}..{} of {extent}", start + len));
+        if start.checked_add(len).is_none_or(|end| end > extent) {
+            return Err(format!("entries {start}..+{len} of {extent}"));
         }
         let mut shape = self.shape.clone();
         shape[axis] = len;
@@ -329,6 +326,8 @@ pub(crate) struct ShapeSummary {
 /// `Graph::replay`.
 pub(crate) struct ShapeHost {
     checkpoint: Arc<weights::Checkpoint>,
+    /// Cached checkpoint file reader filtered by unread components.
+    files: Files,
     load_format: String,
     drafts: u32,
     /// How the deployment's verifications accept drafts (`Checkpoint::acceptance`).
@@ -341,9 +340,6 @@ pub(crate) struct ShapeHost {
     routed_blocks: BTreeMap<String, u32>,
     history: Option<(usize, usize)>,
     routed: Option<ExpertShape>,
-    sources: HashMap<u32, String>,
-    opening: bool,
-    open_tensors: u32,
     order: ExpertOrder,
     /// The identity of the present half of each context lent to the call in progress (the same
     /// in every instance whose handle names it), its name, and the fields each of its layers
@@ -353,16 +349,15 @@ pub(crate) struct ShapeHost {
     /// The rank's place in each block of the model that holds it (`Checkpoint::mesh`), for a
     /// model placed by its blocks; `None` for a whole model, which reads no block's place.
     blocks: Option<BTreeMap<String, DeviceMesh>>,
-    /// The checkpoint components no block of the deployment reads, whose files the model is
-    /// shown none of (`Files::without`).
-    unread: Vec<String>,
 }
 
 impl ShapeHost {
     /// Creates a meta-device host for `checkpoint` using `"safetensors"` load format by default.
     pub(crate) fn new(checkpoint: Arc<weights::Checkpoint>) -> Self {
+        let files = Files::of(&checkpoint);
         Self {
             checkpoint,
+            files,
             load_format: "safetensors".to_owned(),
             drafts: 0,
             acceptance: hlse::progress::Acceptance::default(),
@@ -373,14 +368,10 @@ impl ShapeHost {
             routed_blocks: BTreeMap::new(),
             history: None,
             routed: None,
-            sources: HashMap::new(),
-            opening: true,
-            open_tensors: 0,
             order: ExpertOrder::new(),
             contexts: Vec::new(),
             record: None,
             blocks: None,
-            unread: Vec::new(),
         }
     }
 
@@ -392,7 +383,7 @@ impl ShapeHost {
         unread: Vec<String>,
     ) -> Self {
         self.blocks = Some(blocks);
-        self.unread = unread;
+        self.files = Files::of(&self.checkpoint).without(&unread);
         self
     }
 
@@ -467,7 +458,6 @@ impl ShapeHost {
         handles: &mut Handles<ObjectEntry>,
         contexts: &[(String, hlse::context::Context)],
     ) -> (hlse::model::BatchHandles, Vec<(String, u32, u32)>) {
-        self.opening = false;
         // The one token's draws, and a draw of each draft after it for a drafter that draws its
         // drafts (`PrepareArgs::draws`).
         let draws = 2 + match self.acceptance.drafting {
@@ -576,19 +566,6 @@ impl ShapeHost {
             routed: self.routed,
             routed_blocks: self.routed_blocks.clone(),
         }
-    }
-
-    fn adopt_read(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        tensor: MetaTensor,
-        key: Option<String>,
-    ) -> u32 {
-        let handle = adopt_meta(handles, tensor, Access::Read);
-        if let Some(key) = key {
-            self.sources.insert(handle, key);
-        }
-        handle
     }
 
     fn lend_context(
@@ -709,7 +686,7 @@ impl ShapeHost {
     }
 
     fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
-        Files::of(&self.checkpoint).without(&self.unread).read(name)
+        self.files.read(name)
     }
 
     fn checkpoint_holds(&self, name: &str) -> Result<bool, String> {
@@ -748,9 +725,8 @@ impl ShapeHost {
             }
         }
         weights::check_arrange(name, &dims, layout).map_err(|error| error.to_string())?;
-        let key = opened_key(name, axis, split);
         let read = MetaTensor::contiguous(layout.extents(&dims), read_type(stored, dtype));
-        Ok(self.adopt_read(handles, read, Some(key)))
+        Ok(adopt_meta(handles, read, Access::Read))
     }
 
     /// The read of the entries `parts` names, viewed with the extents `shape`, as a meta tensor
@@ -780,7 +756,7 @@ impl ShapeHost {
         };
         weights::check_arrange(first, &shape, layout).map_err(|error| error.to_string())?;
         let read = MetaTensor::contiguous(layout.extents(&shape), read_type(stored, dtype));
-        Ok(self.adopt_read(handles, read, Some(selected_key(parts))))
+        Ok(adopt_meta(handles, read, Access::Read))
     }
 
     /// Records routed block `block` and the model's routed shape, the last block's.
@@ -838,19 +814,14 @@ impl ShapeHost {
     }
 
     fn tensor_reshape(
-        &mut self,
+        &self,
         handles: &mut Handles<ObjectEntry>,
         tensor: u32,
         shape: &[u64],
     ) -> Result<u32, String> {
         let shape: Vec<usize> = shape.iter().map(|&extent| extent as usize).collect();
         let viewed = meta_ref(handles, tensor)?.reshape(shape)?;
-        let key = self.sources.get(&tensor).cloned();
-        let handle = reshape_meta(handles, tensor, viewed)?;
-        if let Some(key) = key {
-            self.sources.insert(handle, key);
-        }
-        Ok(handle)
+        reshape_meta(handles, tensor, viewed)
     }
 
     fn tensor_narrow(
@@ -1132,28 +1103,14 @@ impl HostObject for ShapeDeviceBackend {
                 let (shape, element): (Vec<u64>, u32) = hlse::abi::decode(input)?;
                 let shape = shape.iter().map(|&extent| extent as usize).collect();
                 reply(dtype(element).map(|dt| {
-                    let handle =
-                        adopt_meta(handles, MetaTensor::contiguous(shape, dt), Access::Write);
-                    if host.opening {
-                        let seq = host.open_tensors;
-                        host.open_tensors += 1;
-                        host.sources.insert(handle, format!("open_tensor_{seq}"));
-                    }
-                    handle
+                    adopt_meta(handles, MetaTensor::contiguous(shape, dt), Access::Write)
                 }))
             }
             2 => {
                 let (shape, element, bytes): (Vec<u64>, u32, Vec<u8>) = hlse::abi::decode(input)?;
                 let shape = shape.iter().map(|&extent| extent as usize).collect();
                 reply(dtype(element).map(|dt| {
-                    let handle =
-                        adopt_meta(handles, MetaTensor::host(shape, dt, bytes), Access::Write);
-                    if host.opening {
-                        let seq = host.open_tensors;
-                        host.open_tensors += 1;
-                        host.sources.insert(handle, format!("open_tensor_{seq}"));
-                    }
-                    handle
+                    adopt_meta(handles, MetaTensor::host(shape, dt, bytes), Access::Write)
                 }))
             }
             3 => {
@@ -1191,6 +1148,23 @@ impl HostObject for ShapeDeviceBackend {
             11 => {
                 let (width, fill): (u32, u32) = hlse::abi::decode(input)?;
                 ok_reply(&host.token_history(handles, width, fill))
+            }
+            // Device::normal: return meta F32 tensors matching each requested shape (ABI parity
+            // with `DeviceBackend` method 12).
+            12 => {
+                let (shapes, _seed): (Vec<Vec<u64>>, u64) = hlse::abi::decode(input)?;
+                let drawn: Vec<u32> = shapes
+                    .iter()
+                    .map(|shape| {
+                        let shape = shape.iter().map(|&extent| extent as usize).collect();
+                        adopt_meta(
+                            handles,
+                            MetaTensor::contiguous(shape, DType::F32),
+                            Access::Write,
+                        )
+                    })
+                    .collect();
+                ok_reply(&drawn)
             }
             // A meta forward starts nothing, so it finishes nothing.
             13 => ok_reply(&()),
@@ -1230,11 +1204,11 @@ impl HostObject for ShapeModuleBackend {
         method: u32,
         _input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
-        // A meta forward launches nothing, a collective launch (1) or a started one (2) as
+        // A meta forward launches nothing, a collective launch (1) or a started one (2, 3) as
         // little as another; a started launch is named to its finish as none.
         match method {
             0 | 1 => ok_reply(&()),
-            2 => ok_reply(&0u32),
+            2 | 3 => ok_reply(&0u32),
             // A plan's workspace is sized by the module's plan entry on a device, and a meta
             // model loads no module: it has no answer to give, and a guessed one would size the
             // model's memory wrong.

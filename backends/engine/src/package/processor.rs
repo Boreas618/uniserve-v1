@@ -259,8 +259,13 @@ impl Processors {
 
         let declared: Vec<String> = match pool.outcome(DELIMITERS, &())? {
             Ok(declared) => declared,
-            // The method's implementations fail only where the module lacks it.
-            Err(registry::Error::Call(_)) => Vec::new(),
+            // Modules built before `Processor::delimiters` existed refuse the unknown method id;
+            // propagate all other application errors and faults.
+            Err(registry::Error::Call(message))
+                if message.contains(&format!("{PROCESSOR} declares no method {DELIMITERS}")) =>
+            {
+                Vec::new()
+            }
             Err(error) => return Err(error.to_string()),
         };
         let mut kept: Vec<u32> = declared.iter().flat_map(|text| resolve(text)).collect();
@@ -292,25 +297,7 @@ impl Processors {
         let Some(pool) = self.pooled(builtins.clone(), package.cloned()) else {
             return Ok(());
         };
-        let mut objects = crate::stats::objects();
-        let files = FileBackend {
-            files: Files::over(self.checkpoint.clone(), self.base.clone()),
-            chat: Arc::clone(&self.chat),
-            vocabulary: self.vocabulary.clone(),
-        };
-        if self.vocabulary.is_some() {
-            objects.register_backend_service(files, Access::Read);
-        } else {
-            objects.register_backend(files);
-        }
-        objects.register_charged_service::<dyn Media>(Box::new(HostMedia), Access::Read);
-        let mut registry = Registry::with_builtins(
-            &pool.builtins,
-            pool.package.as_ref(),
-            objects,
-            Budget::MODEL,
-        )
-        .map_err(|error| error.to_string())?;
+        let mut registry = pool.build_registry()?;
         if !registry.resolves(PROCESSOR, &pool.architecture) {
             return Ok(());
         }
@@ -333,7 +320,7 @@ impl Processors {
     pub(crate) fn open(&self, modules: &Modules) -> Result<(), String> {
         let pool = self.pool(modules)?;
         let instance = pool.open()?;
-        lock(&pool.idle).push(instance);
+        pool.return_idle(instance);
         Ok(())
     }
 
@@ -360,22 +347,40 @@ impl Processors {
         crate::reaper::reap(replaced);
     }
 
-    /// The pool of `modules`, opened when none is.
+    /// The pool of `modules`, opened outside the pool-table lock when none is cached.
     fn pool(&self, modules: &Modules) -> Result<Arc<Pool>, String> {
-        let mut pools = lock(&self.pools);
-        if let Some(at) = pools.iter().position(|(named, _)| named == modules) {
-            let entry = pools.remove(at).ok_or("a pool vanished from its list")?;
-            let pool = Arc::clone(&entry.1);
-            pools.push_front(entry);
-            return Ok(pool);
+        {
+            let mut pools = lock(&self.pools);
+            if let Some(at) = pools.iter().position(|(named, _)| named == modules) {
+                let entry = pools.remove(at).ok_or("a pool vanished from its list")?;
+                let pool = Arc::clone(&entry.1);
+                pools.push_front(entry);
+                return Ok(pool);
+            }
         }
 
+        // Load and compile WASM modules without holding `self.pools` so concurrent HTTP requests
+        // targeting already-open generations never block on disk I/O or compilation.
         let (builtins, package) = modules.load().map_err(|error| error.to_string())?;
-        let pool = self
+        let candidate = self
             .pooled(builtins, package)
             .ok_or_else(|| "the checkpoint declares no architecture".to_owned())?;
-        pools.push_front((modules.clone(), Arc::clone(&pool)));
-        pools.truncate(POOLS);
+
+        let (pool, evicted) = {
+            let mut pools = lock(&self.pools);
+            if let Some(at) = pools.iter().position(|(named, _)| named == modules) {
+                let entry = pools.remove(at).ok_or("a pool vanished from its list")?;
+                let existing = Arc::clone(&entry.1);
+                pools.push_front(entry);
+                (existing, (Some(candidate), VecDeque::new()))
+            } else {
+                pools.push_front((modules.clone(), Arc::clone(&candidate)));
+                let kept = pools.len().min(POOLS);
+                let beyond = pools.split_off(kept);
+                (candidate, (None, beyond))
+            }
+        };
+        crate::reaper::reap(evicted);
         Ok(pool)
     }
 
@@ -453,12 +458,35 @@ impl Pool {
         instance.registry.end_call();
         // A failure the processor returned leaves the instance as it was; a fault ends it.
         if matches!(called, Ok(_) | Err(registry::Error::Call(_))) {
-            lock(&self.idle).push(instance);
+            self.return_idle(instance);
         }
         Ok(called)
     }
 
-    fn open(&self) -> Result<Instance, String> {
+    /// Returns a healthy `Instance` to the idle pool up to the bounded cap, reaping excess
+    /// instances off the request path so transient concurrency spikes do not retain unbounded
+    /// Wasm linear memories.
+    fn return_idle(&self, instance: Instance) {
+        let cap = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(32);
+        let overflow = {
+            let mut idle = lock(&self.idle);
+            if idle.len() < cap {
+                idle.push(instance);
+                None
+            } else {
+                Some(instance)
+            }
+        };
+        if let Some(overflow) = overflow {
+            crate::reaper::reap(overflow);
+        }
+    }
+
+    /// Instantiates a fresh [`Registry`] populated with this checkpoint's file, chat, vocabulary,
+    /// and media host services.
+    fn build_registry(&self) -> Result<Registry, String> {
         let mut objects = crate::stats::objects();
         // A processor that tokenizes prompts of its own (`Processor::process`) reads the
         // checkpoint's tokenizer, or its base's, parsed once for every instance and exposed on
@@ -474,13 +502,17 @@ impl Pool {
             objects.register_backend(files);
         }
         objects.register_charged_service::<dyn Media>(Box::new(HostMedia), Access::Read);
-        let mut registry = Registry::with_builtins(
+        Registry::with_builtins(
             &self.builtins,
             self.package.as_ref(),
             objects,
             Budget::MODEL,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+    }
+
+    fn open(&self) -> Result<Instance, String> {
+        let mut registry = self.build_registry()?;
         if !registry.resolves(PROCESSOR, &self.architecture) {
             return Err(format!(
                 "no processor is registered for {}",
