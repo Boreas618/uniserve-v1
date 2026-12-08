@@ -37,6 +37,7 @@ impl Scheduler {
         self.evict_kept();
         self.advance_switch_host_detach();
         if self.draining.is_some() && self.groups.iter().all(|group| group.in_flight == 0) {
+            self.flush_deferred_lends();
             self.give_back();
             self.retry_drain_shrink(true);
             self.respond_to_drain();
