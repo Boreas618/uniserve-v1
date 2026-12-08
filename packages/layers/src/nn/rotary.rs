@@ -7,8 +7,8 @@ use hlse::tensor::{DType, Tensor};
 use serde::Deserialize;
 
 use crate::ops::{
-    InvFreq, InvFreqArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs,
-    RotaryFactors, RotaryFactorsArgs, concat, made,
+    InvFreq, InvFreqArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, concat,
+    made,
 };
 
 /// Rotary embedding parameters as Hugging Face Transformers states them (`rope_parameters`).
@@ -62,12 +62,13 @@ pub struct Rotary {
 
 impl Rotary {
     pub fn new(theta: f32, dim: usize) -> Result<Self> {
-        let mut inv_freq = Tensor::unbound();
-
-        call::<InvFreq>(InvFreqArgs {
-            theta,
-            dim,
-            out: &mut inv_freq,
+        let inv_freq = made(|out| {
+            call::<InvFreq>(InvFreqArgs {
+                theta,
+                dim,
+                axes: 1,
+                out,
+            })
         })?;
 
         Ok(Self {
@@ -79,7 +80,7 @@ impl Rotary {
 
     pub fn repeated(theta: f32, dim: usize, axes: usize) -> Result<Self> {
         let inv_freq = made(|out| {
-            call::<RopeFrequencies>(RopeFrequenciesArgs {
+            call::<InvFreq>(InvFreqArgs {
                 theta,
                 dim,
                 axes,

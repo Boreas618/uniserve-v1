@@ -18,9 +18,10 @@ use hlse::primitives::{RgbBytes, RgbBytesArgs};
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
     DenseAttentionVarlen, DenseAttentionVarlenArgs, Gemm, GemmArgs, GridPositions,
-    GridPositionsArgs, QkRmsRope, QkRmsRopeArgs, RmsNormAs, RmsNormAsArgs, ScaledResidualLayerNorm,
-    ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, StitchTiles,
-    StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, made,
+    GridPositionsArgs, QkNormRope, QkNormRopeArgs, RmsNormAs, RmsNormAsArgs,
+    ScaledResidualLayerNorm, ScaledResidualLayerNormArgs, ScaledResidualRmsNorm,
+    ScaledResidualRmsNormArgs, StitchTiles, StitchTilesArgs, ValueFirstSwiglu,
+    ValueFirstSwigluArgs, made,
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
@@ -304,12 +305,17 @@ impl DecoderBlock {
         let value = headed(&self.value)?;
         drop(normalized);
 
-        call::<QkRmsRope>(QkRmsRopeArgs {
-            query: &mut query,
+        let unbound = Tensor::unbound();
+        call::<QkNormRope>(QkNormRopeArgs {
+            query: Some(&mut query),
             key: &mut key,
+            query_weight: &unbound,
+            key_weight: &unbound,
             cos,
             sin,
             eps: self.eps,
+            centred: false,
+            interleaved: false,
         })?;
         let attended = made(|out| {
             call::<DenseAttentionVarlen>(DenseAttentionVarlenArgs {
