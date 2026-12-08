@@ -77,7 +77,7 @@ pub trait PhysicalSlab: Send + Sync {
     fn bytes(&self) -> usize;
 
     /// Shared handle to the underlying CUDA [`PhysicalAllocation`] when backed by CUDA VMM,
-    /// allowing zero-allocation mapping via [`crate::DualMapping::map_allocation_segment`].
+    /// allowing zero-allocation mapping via [`crate::DualMapping::map_allocation_segments`].
     fn physical_allocation(&self) -> Option<Arc<PhysicalAllocation>> {
         None
     }

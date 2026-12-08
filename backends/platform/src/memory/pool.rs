@@ -956,7 +956,8 @@ impl Drop for VirtualPool {
         let mut kept = 0;
         for chunk in std::mem::take(&mut self.chunks) {
             let block = crate::trace::Range::Address(address + chunk.offset);
-            if chunk.region.release_owned().is_err() {
+            if let Err((region, _)) = chunk.region.release_owned() {
+                region.leak();
                 kept += 1;
                 continue;
             }

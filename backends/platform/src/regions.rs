@@ -165,6 +165,39 @@ impl Drop for Region {
 }
 
 impl Region {
+    /// Disarms automatic [`Drop`] cleanup so a region whose unmap was refused stays permanently
+    /// marked occupied in [`PERMISSIONS`], preventing VA reuse over live device memory.
+    pub(crate) fn leak(mut self) {
+        self.active = false;
+    }
+
+    /// Verifies under one [`PERMISSIONS`] lock that every region in `regions` can be retired and
+    /// unmapped via [`Self::release_owned`] without mutating any state. When any region is not
+    /// eligible (for example `Quiet`, `Suspended`, or unknown), records the refusal and returns
+    /// [`Error::Refused`] before any driver unmap runs.
+    pub(crate) fn check_releasable(regions: &[&Self]) -> Result<()> {
+        let mut permissions = lock(&PERMISSIONS);
+        for &region in regions {
+            let state = permissions
+                .maps
+                .get(&region.device)
+                .and_then(|map| map.region(region.id))
+                .map(|r| r.state);
+            if !matches!(
+                state,
+                Some(
+                    RegionState::Mapped
+                        | RegionState::Quiet
+                        | RegionState::Suspended
+                        | RegionState::Retiring
+                )
+            ) {
+                permissions.take(region.device, RegionInput::Retire { region: region.id })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Asks to map `bytes` at `start` on `device`, before the driver maps it.
     ///
     /// # Errors
@@ -476,5 +509,26 @@ mod tests {
         // `Drop` cleaned up the active region, so remapping the same VA succeeds.
         let reused = Region::map(device, 0x60_0000, 0x20_0000).unwrap();
         reused.release_owned().unwrap();
+    }
+
+    #[test]
+    fn check_releasable_refuses_unknown_without_mutating_siblings_and_leak_keeps_va_occupied() {
+        let device = DeviceId(101);
+        let a = Region::map(device, 0x10_0000, 0x1000).unwrap();
+        let b = Region::map(device, 0x20_0000, 0x1000).unwrap();
+        let stale = Region {
+            device,
+            id: u64::MAX - 1,
+            active: false,
+        };
+
+        assert!(Region::check_releasable(&[&a, &stale]).is_err());
+        // `a` was not mutated by the failed check on `stale`, so `a` can still be checked & released.
+        Region::check_releasable(&[&a]).unwrap();
+        a.release_owned().unwrap();
+
+        // Leaking an active region disarms Drop so its VA stays permanently occupied.
+        b.leak();
+        assert!(Region::map(device, 0x20_0000, 0x1000).is_err());
     }
 }
