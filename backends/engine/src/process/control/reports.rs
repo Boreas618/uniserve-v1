@@ -490,17 +490,9 @@ impl MainProcess {
     /// # Errors
     ///
     /// While the engine starts, or for an engine that holds no session head of its own.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the three parts a segment job takes, each its own owner's type"
-    )]
     pub(in crate::process) fn segment_parts(
         &self,
-    ) -> Result<(
-        Vec<Sender<Message>>,
-        Arc<Mutex<StorageClient>>,
-        Arc<WeightBinding>,
-    )> {
+    ) -> Result<(Vec<Sender<Message>>, StorageClient, Arc<WeightBinding>)> {
         let engine = self.engine.as_ref().ok_or_else(starting)?;
         let head = engine.head.clone().context(
             "this engine holds no session with a Storage Server of its own, whose segments an \
@@ -1088,7 +1080,7 @@ struct LowerFractionsJob {
     front: usize,
     id: u64,
     schedulers: Vec<Sender<Message>>,
-    head: Arc<Mutex<StorageClient>>,
+    head: StorageClient,
     binding: Arc<WeightBinding>,
     config: Box<proto::config::EngineConfig>,
     fractions: BTreeMap<u32, f64>,

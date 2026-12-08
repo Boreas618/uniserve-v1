@@ -6,7 +6,6 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use proto::config::{ParallelConfig, WorkerGroupConfig, WorkerGroupId, WorkerRank};
-use service::lock;
 
 use super::ask;
 use super::{by_host, drain, promote, release, state_growth};
@@ -176,7 +175,8 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
         epoch: 2,
         ordinal: 2,
     };
-    lock(&target.head)
+    target
+        .head
         .grant("kv", &[(created, 2 * SEGMENT_UNITS, SEGMENT_UNITS)])
         .unwrap();
     promote(
@@ -196,12 +196,12 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
     // region, so it leaves the space (the Storage Server withdraws it once nothing live holds
     // it; here the node's head stands in), and the node grants its own segment there.
     drop(target);
-    lock(&node.head).withdraw("kv", created).unwrap();
+    node.head.withdraw("kv", created).unwrap();
     let own = storage::Segment {
         epoch: 1,
         ordinal: 2,
     };
-    lock(&node.head)
+    node.head
         .grant("kv", &[(own, 2 * SEGMENT_UNITS, SEGMENT_UNITS)])
         .unwrap();
     assert_eq!(
@@ -261,11 +261,7 @@ fn a_release_is_reported_once_per_host_its_ranks_gave_memory_back_on() {
 fn unshared_kv_units_selects_only_regions_owned_solely_by_this_epoch() {
     let node = Node::start();
     let kv = node.kv();
-    let (open, opened) = {
-        let head = lock(&node.head);
-        let (open, opened) = super::session(&head).unwrap();
-        (open.clone(), opened.clone())
-    };
+    let (open, opened) = super::session(&node.head).unwrap();
     // Epoch 1 owns every segment of its device KV region -> resized to its mapped units.
     assert_eq!(
         super::unshared_kv_units(&open, &opened, 0, 1),
@@ -300,7 +296,7 @@ fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
     // Epoch 2 opens while all 4 segments (`0..4`) are granted on the Storage Server.
     let target = node.successor(2, KV_UNITS);
     assert_eq!(
-        lock(&target.head).session().unwrap().1.segments[0].len(),
+        target.head.session().unwrap().1.segments[0].len(),
         4,
         "target initially caches all 4 segments from Open"
     );
@@ -325,17 +321,14 @@ fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
             .collect(),
         held,
     };
-    let granted = {
-        let mut head = lock(&target.head);
-        super::grant_held(&mut head, 0, &[Some(make_table(3))]).unwrap()
-    };
+    let granted = super::grant_held(&target.head, 0, &[Some(make_table(3))]).unwrap();
     assert_eq!(granted, 1);
     assert_eq!(
         node.segments_seen(READER),
         [segment(0), segment(1), segment(2)]
     );
     assert_eq!(
-        lock(&target.head).session().unwrap().1.segments[0],
+        target.head.session().unwrap().1.segments[0],
         [segment(0), segment(1), segment(2)]
     );
 
@@ -343,34 +336,29 @@ fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
     // Epoch 1 withdraws segment 2 again (server has `[0, 1]`), then target promotes with all 4
     // local segments (`held = 4`) -> must re-grant `[2, 3]` contiguously with zero gap.
     {
-        let mut head = lock(&node.head);
-        let region_name = super::session(&head).unwrap().0.regions[0].name.clone();
-        head.withdraw(&region_name, segment(2).0).unwrap();
+        let region_name = super::session(&node.head).unwrap().0.regions[0]
+            .name
+            .clone();
+        node.head.withdraw(&region_name, segment(2).0).unwrap();
     }
     assert_eq!(node.segments_seen(READER), [segment(0), segment(1)]);
-    let granted = {
-        let mut head = lock(&target.head);
-        super::grant_held(&mut head, 0, &[Some(make_table(4))]).unwrap()
-    };
+    let granted = super::grant_held(&target.head, 0, &[Some(make_table(4))]).unwrap();
     assert_eq!(granted, 2);
     assert_eq!(
         node.segments_seen(READER),
         [segment(0), segment(1), segment(2), segment(3)]
     );
     assert_eq!(
-        lock(&target.head).session().unwrap().1.segments[0],
+        target.head.session().unwrap().1.segments[0],
         [segment(0), segment(1), segment(2), segment(3)]
     );
 
     // Case C (rollback safety): if another epoch's segments lie above this engine's `held`,
     // `grant_held` grants 0 and never extends this engine's local table past `held`.
-    let granted = {
-        let mut head = lock(&node.head);
-        super::grant_held(&mut head, 0, &[Some(make_table(2))]).unwrap()
-    };
+    let granted = super::grant_held(&node.head, 0, &[Some(make_table(2))]).unwrap();
     assert_eq!(granted, 0);
     assert_eq!(
-        lock(&node.head).session().unwrap().1.segments[0],
+        node.head.session().unwrap().1.segments[0],
         [segment(0), segment(1)]
     );
 
@@ -379,23 +367,23 @@ fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
     // mapped units; when `missing.is_empty()` (e.g. an explicit `arena_bytes` shrink), it leaves
     // `stated.units` intact.
     {
-        let mut head = lock(&target.head);
-        let region_name = super::session(&head).unwrap().0.regions[0].name.clone();
+        let head = &target.head;
+        let region_name = super::session(head).unwrap().0.regions[0].name.clone();
         head.withdraw(&region_name, segment(3).0).unwrap();
         head.set_region_units(0, 31).unwrap();
         // `missing` is empty for `held = 3`: explicit smaller `stated.units` stays 31.
         assert_eq!(
-            super::grant_held(&mut head, 0, &[Some(make_table(3))]).unwrap(),
+            super::grant_held(head, 0, &[Some(make_table(3))]).unwrap(),
             0
         );
-        assert_eq!(super::session(&head).unwrap().0.regions[0].units, 31);
+        assert_eq!(super::session(head).unwrap().0.regions[0].units, 31);
         // Granting newly created segment 3 (`held = 4`) raises `stated.units` to 63.
         assert_eq!(
-            super::grant_held(&mut head, 0, &[Some(make_table(4))]).unwrap(),
+            super::grant_held(head, 0, &[Some(make_table(4))]).unwrap(),
             1
         );
         assert_eq!(
-            super::session(&head).unwrap().0.regions[0].units,
+            super::session(head).unwrap().0.regions[0].units,
             KV_UNITS - 1
         );
     }
@@ -417,15 +405,15 @@ fn withdraw_from_reclaim_preserves_contiguous_server_table_below_peer_tail() {
     let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 15, reply)).unwrap();
     assert_eq!(reached, [15]);
     {
-        let mut head = lock(&node.head);
-        let (from, res) = super::withdraw_from_reclaim(&mut head, 0, 3, true);
+        let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 3, true);
         res.unwrap();
         assert_eq!(from, 3);
     }
     {
-        let mut head = lock(&target.head);
-        let region_name = super::session(&head).unwrap().0.regions[0].name.clone();
-        head.grant(&region_name, &[segment(3)]).unwrap();
+        let region_name = super::session(&target.head).unwrap().0.regions[0]
+            .name
+            .clone();
+        target.head.grant(&region_name, &[segment(3)]).unwrap();
     }
     assert_eq!(
         node.segments_seen(READER),
@@ -435,8 +423,7 @@ fn withdraw_from_reclaim_preserves_contiguous_server_table_below_peer_tail() {
     // Retained withdrawal on Epoch 1 from index 1 must NOT withdraw segment 2 out from under
     // segment 3 (zero hole in server table).
     {
-        let mut head = lock(&node.head);
-        let (from, res) = super::withdraw_from_reclaim(&mut head, 0, 1, true);
+        let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 1, true);
         res.unwrap();
         assert_eq!(from, 3);
     }
@@ -448,11 +435,13 @@ fn withdraw_from_reclaim_preserves_contiguous_server_table_below_peer_tail() {
     // Non-retained (process-local MutableArena) withdrawal on Epoch 1 from index 1 drops local
     // entries `[1, 2]` so the rank frees its local VMM while keeping server table contiguous.
     {
-        let mut head = lock(&node.head);
-        let (from, res) = super::withdraw_from_reclaim(&mut head, 0, 1, false);
+        let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 1, false);
         res.unwrap();
         assert_eq!(from, 1);
-        assert_eq!(super::session(&head).unwrap().1.segments[0], [segment(0)]);
+        assert_eq!(
+            super::session(&node.head).unwrap().1.segments[0],
+            [segment(0)]
+        );
     }
     assert_eq!(
         node.segments_seen(READER),
@@ -553,8 +542,6 @@ fn dual_open(
 /// epoch defers cross-frontier migration merely because another epoch occupies the GPU.
 #[test]
 fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_epoch() {
-    use std::sync::Mutex;
-
     use crate::storage::client::StorageClient;
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
@@ -587,7 +574,7 @@ fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_ep
         )
         .unwrap();
 
-    let mut head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, claim1).unwrap();
+    let head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, claim1).unwrap();
     let _ = head1
         .open(dual_open(1, "kv-rw-e1-tp4", "kv-ro-tp4", true))
         .unwrap();
@@ -595,9 +582,8 @@ fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_ep
         let (_, opened) = super::session(&head1).unwrap();
         (opened.regions[0].0, opened.regions[1].0)
     };
-    let head1 = Mutex::new(head1);
 
-    let mut head2 =
+    let head2 =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
     let _ = head2
         .open(dual_open(2, "kv-rw-e2-tp2", "kv-ro-tp2", true))
@@ -606,7 +592,6 @@ fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_ep
         let (_, opened) = super::session(&head2).unwrap();
         (opened.regions[0].0, opened.regions[1].0)
     };
-    let head2 = Mutex::new(head2);
 
     assert_eq!(
         super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
@@ -627,8 +612,6 @@ fn dual_pair_sessions_reports_cross_layout_private_pair_unshared_beside_other_ep
 /// GPU reservations (such as retained weights) remain on the GPU.
 #[test]
 fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_closes() {
-    use std::sync::Mutex;
-
     use crate::storage::client::StorageClient;
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
@@ -660,13 +643,12 @@ fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_clos
         )
         .unwrap();
 
-    let mut head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, claim1).unwrap();
+    let head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, claim1).unwrap();
     let _ = head1
         .open(dual_open(1, "kv-rw-e1", "kv-ro-shared", true))
         .unwrap();
-    let head1 = Mutex::new(head1);
 
-    let mut head2 =
+    let head2 =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
     let _ = head2
         .open(dual_open(2, "kv-rw-e2", "kv-ro-shared", false))
@@ -675,7 +657,6 @@ fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_clos
         let (_, opened) = super::session(&head2).unwrap();
         (opened.regions[0].0, opened.regions[1].0)
     };
-    let head2 = Mutex::new(head2);
 
     assert_eq!(
         super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
@@ -685,7 +666,7 @@ fn dual_pair_sessions_tracks_shared_ro_and_unlocks_when_predecessor_session_clos
 
     // Once epoch 1 ends its buffer-pool session, epoch 2 is the sole session on `kv_ro` even
     // though epoch 1's weight reservation stays on the GPU.
-    lock(&head1).close().unwrap();
+    head1.close().unwrap();
     assert_eq!(
         super::dual_pair_sessions(&head2, rw2, ro2).unwrap(),
         (1, 1),
@@ -728,7 +709,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
         SEGMENT_UNITS,
     )];
 
-    let mut head =
+    let head =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
     let mut pairs = head.open(open).unwrap();
     let mut pair = pairs.remove(0);
@@ -812,7 +793,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
 
     let mut blocked = BTreeSet::new();
     let granted =
-        super::grant_held_with_blocked(&mut head, 1, &[Some(table.clone())], &mut blocked).unwrap();
+        super::grant_held_with_blocked(&head, 1, &[Some(table.clone())], &mut blocked).unwrap();
     assert_eq!(
         granted, 0,
         "already-held segment 1/1 must stop contiguous grant before tail segments 1/2 and 1/3"
@@ -826,13 +807,13 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
 
     // Subsequent grow round in the same blocked state returns 0 without punching a hole.
     let second =
-        super::grant_held_with_blocked(&mut head, 1, &[Some(table.clone())], &mut blocked).unwrap();
+        super::grant_held_with_blocked(&head, 1, &[Some(table.clone())], &mut blocked).unwrap();
     assert_eq!(second, 0);
 
     // A second epoch opening the same shared `kv-ro-grow` region (as in `soft-rollback` or
     // `hard-fault` respawn) MUST succeed and produce a gap-free table accepted by
     // `segments::of_table`.
-    let mut head2 =
+    let head2 =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 1, server.claim(2)).unwrap();
     let mut open2 = dual_open(2, "kv-rw-grow-2", "kv-ro-grow", false);
     open2.regions[0].units = SEGMENT_UNITS - 1;
@@ -863,7 +844,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     );
     let mut fresh_blocked = BTreeSet::new();
     let recovered =
-        super::grant_held_with_blocked(&mut head, 1, &[Some(table)], &mut fresh_blocked).unwrap();
+        super::grant_held_with_blocked(&head, 1, &[Some(table)], &mut fresh_blocked).unwrap();
     assert_eq!(
         recovered, 3,
         "after kv_ro shrinks back to its granted prefix, all 3 contiguous segments grant cleanly"
@@ -875,7 +856,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     );
 
     // Verify a third `Open` observes all 4 back-to-back segments cleanly via `of_table`.
-    let mut head3 =
+    let head3 =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 3, 1, server.claim(3)).unwrap();
     let mut open3 = dual_open(3, "kv-rw-grow-3", "kv-ro-grow", false);
     open3.regions[0].units = SEGMENT_UNITS - 1;
@@ -902,7 +883,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
         held: 5,
     };
     let err =
-        super::grant_held_with_blocked(&mut head, 1, &[Some(past_limit_table)], &mut fresh_blocked)
+        super::grant_held_with_blocked(&head, 1, &[Some(past_limit_table)], &mut fresh_blocked)
             .unwrap_err();
     assert!(
         !super::is_unit_already_held(&err),
@@ -1103,7 +1084,7 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
     let server = StorageServer::start();
-    let mut client =
+    let client =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
     let mut pairs = client
         .open(dual_open(1, "kv-rw-park-drain", "kv-ro-park-drain", true))
@@ -1139,7 +1120,7 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
             );
         }
     }
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
 
     // Seed 4 RO segments + 4 RW segments, then park 2 RO segments and 1 RW segment into
@@ -1348,7 +1329,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
     let server = StorageServer::start();
-    let mut client =
+    let client =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1)).unwrap();
     let mut open = dual_open(1, "kv-rw-cap", "kv-ro-cap", false);
     // Grant only 1 segment (`SEGMENT_UNITS`, usable = `SEGMENT_UNITS - 1` after reserved unit 0)
@@ -1371,7 +1352,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
             open.regions[1].reserved,
         )
     };
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
 
     let mut pool = DualPool::new((KV_UNITS / SEGMENT_UNITS) as usize);

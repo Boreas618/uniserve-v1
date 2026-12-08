@@ -133,7 +133,7 @@ pub(in crate::process) struct Node {
     /// The node's route over its rank.
     pub(in crate::process) route: Arc<crate::executor::Route>,
     pub(in crate::process) binding: Arc<WeightBinding>,
-    pub(in crate::process) head: Mutex<StorageClient>,
+    pub(in crate::process) head: StorageClient,
     /// The generation the scheduler's batches carry.
     pub(in crate::process) served: Arc<crate::batch::Generations>,
     threads: Vec<JoinHandle<()>>,
@@ -163,12 +163,9 @@ impl Node {
     /// running over the session as the head keeps it.
     fn open(server: Arc<StorageServer>, layout: Open) -> Self {
         let epoch = layout.epoch;
-        let mut head = head(&server, epoch);
+        let head = head(&server, epoch);
         let mut pairs = head.open(layout).unwrap();
-        let (layout, opened) = head
-            .session()
-            .map(|(layout, opened)| (layout.clone(), opened.clone()))
-            .unwrap();
+        let (layout, opened) = head.session().unwrap();
 
         let (route, workers) = node(1);
         let (inbox, messages) = crossbeam_channel::unbounded();
@@ -212,7 +209,7 @@ impl Node {
                 Target::of(&testkit::serving::launch().engine_config, BTreeMap::new()),
                 Vec::new(),
             )),
-            head: Mutex::new(head),
+            head,
             served,
             threads: vec![thread],
             server,
@@ -221,7 +218,7 @@ impl Node {
 
     /// The number the buffer pool gave the region of the KV planes.
     pub(in crate::process) fn kv(&self) -> u8 {
-        lock(&self.head).session().unwrap().1.regions[0].0
+        self.head.session().unwrap().1.regions[0].0
     }
 
     /// The segment table of the KV planes' memory space as the Storage Server holds it: what a
@@ -239,7 +236,7 @@ impl Node {
     /// The buffer pool's response to a session of the same layout, of epoch `epoch`, opened now
     /// and closed again.
     fn seen(&self, epoch: u64) -> Opened {
-        let mut head = head(&self.server, epoch);
+        let head = head(&self.server, epoch);
         head.open(layout(epoch)).unwrap();
         let opened = head.session().unwrap().1.clone();
         head.close().unwrap();
@@ -276,7 +273,7 @@ impl Drop for Node {
         for thread in self.threads.drain(..) {
             thread.join().unwrap();
         }
-        let _ = lock(&self.head).close();
+        let _ = self.head.close();
     }
 }
 
@@ -389,7 +386,7 @@ fn switch_reclaim_withdraws_tail_segments_and_attaches_detaches_host_region() {
         bindings: vec![(0, 1)],
         parts: vec![(GROUP, vec![(0, vec![("localhost".to_owned(), 0)])])],
     };
-    let (region_num, units) = lock(&node.head).attach_host(attachment).unwrap();
+    let (region_num, units) = node.head.attach_host(attachment).unwrap();
     assert_eq!(units, 16);
     assert!(region_num > 0);
 
@@ -411,7 +408,7 @@ fn switch_reclaim_withdraws_tail_segments_and_attaches_detaches_host_region() {
         Message::DetachHost(vec![0], reply)
     })
     .unwrap();
-    let retired = lock(&node.head).detach_host(host_name).unwrap();
+    let retired = node.head.detach_host(host_name).unwrap();
     assert!(retired);
 
     // Lifting reclaim leaves `switch_host` with zero active GPUs and completes cleanly.
@@ -427,7 +424,7 @@ fn switch_reclaim_withdraws_tail_segments_and_attaches_detaches_host_region() {
     .unwrap();
 
     // Verify `ReclaimWatch` starts and drops cleanly without hanging.
-    let head = Arc::new(Mutex::new(head(&node.server, 3)));
+    let head = head(&node.server, 3);
     let (tx, _rx) = crossbeam_channel::unbounded();
     let watch = super::reclaim::ReclaimWatch::start(&head, move |sig| {
         let _ = tx.send(sig);
@@ -506,7 +503,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
     use std::time::{Duration, Instant};
 
     let server = StorageServer::start();
-    let mut client = head(&server, 1);
+    let client = head(&server, 1);
     let mut open = two_region_dual_open(1);
     // Add a second retained `kv ro 2` sibling region (class 1) so Pass 1 and Pass 2 exercise both
     // sibling retained regions while verifying `kv rw` is never touched ahead of retained caches
@@ -524,7 +521,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
     let rw_num = opened.regions[0].0;
     let ro0_num = opened.regions[1].0;
     let ro1_num = opened.regions[2].0;
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
     let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
     let gpu = [0x55_u8; 16];
@@ -648,17 +645,17 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         "writable kv rw must never receive a Bound while retained kv ro still holds releasable segments"
     );
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[0].len(),
+        head.session().unwrap().1.segments[0].len(),
         4,
         "writable kv rw stays untouched while retained kv ro satisfies reclaim"
     );
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[1].len(),
+        head.session().unwrap().1.segments[1].len(),
         4,
         "pinned kv ro 0 stays untouched"
     );
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[2].len(),
+        head.session().unwrap().1.segments[2].len(),
         2,
         "unpinned sibling kv ro 2 must release 2 empty tail segments"
     );
@@ -741,14 +738,14 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
     use std::time::{Duration, Instant};
 
     let server = StorageServer::start();
-    let mut client = head(&server, 1);
+    let client = head(&server, 1);
     let layout = two_region_dual_open(1);
     let mut pairs = client.open(layout).unwrap();
     let mut pair = pairs.remove(0);
     let (_, opened) = client.session().unwrap();
     let rw_num = opened.regions[0].0;
     let ro_num = opened.regions[1].0;
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
     let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
     let gpu = [0x66_u8; 16];
@@ -858,12 +855,12 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
         "kv_rw must not be bounded or squeezed when kv_ro's unpinned tail meets demand"
     );
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[1].len(),
+        head.session().unwrap().1.segments[1].len(),
         2,
         "kv_ro must release its 2 unpinned tail segments above running_reach"
     );
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[0].len(),
+        head.session().unwrap().1.segments[0].len(),
         4,
         "kv_rw must remain at all 4 segments"
     );
@@ -874,10 +871,10 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
 #[test]
 fn lift_reclaim_reissues_region_resizes_for_mapped_shared_kv() {
     let server = StorageServer::start();
-    let mut client = head(&server, 1);
+    let client = head(&server, 1);
     let layout = two_region_dual_open(1);
     let _pairs = client.open(layout).unwrap();
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
     let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
     let gpu = [0x77_u8; 16];
@@ -929,15 +926,13 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
     // Two distinct Storage Servers modeling the scheduler host (`head_server`) and a peer host
     // (`peer_server`).
     let head_server = StorageServer::start();
-    let mut head_client = head(&head_server, 1);
+    let head_client = head(&head_server, 1);
     let layout = two_region_dual_open(1);
     let _pairs = head_client.open(layout.clone()).unwrap();
-    let head_client = Mutex::new(head_client);
 
     let peer_server = StorageServer::start();
-    let mut peer_hosts = head(&peer_server, 1);
+    let peer_hosts = head(&peer_server, 1);
     peer_hosts.open_hosts(&layout).unwrap();
-    let peer_hosts = Arc::new(Mutex::new(peer_hosts));
 
     // Real peer TCP link (`Upstream` on peer <-> `Remote` on scheduler node).
     let listener =
@@ -950,7 +945,7 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
         Target::of(&config, BTreeMap::new()),
         Vec::new(),
     ));
-    let peer_hosts_for_op = Arc::clone(&peer_hosts);
+    let peer_hosts_for_op = peer_hosts.clone();
     let peer_modules = Arc::new(crate::process::updates::epoch::PeerModules::default());
     let peer_storage = crate::storage::client::StorageLaunch {
         socket: peer_server.socket.to_string_lossy().into_owned(),
@@ -1129,7 +1124,7 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
         bindings: vec![(0, 1)],
         parts: vec![(GROUP, vec![(0, vec![(region_name.clone(), 0)])])],
     };
-    let (head_region_num, head_units) = lock(&head_client)
+    let (head_region_num, head_units) = head_client
         .attach_host(attachment.clone())
         .expect("head attach_host succeeds");
     assert_eq!(head_units, 4);
@@ -1144,7 +1139,7 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
     binding
         .detach_temporary_host_parts(std::slice::from_ref(&region_name))
         .expect("peer DetachHost must succeed");
-    let _ = lock(&head_client).detach_host(region_name);
+    let _ = head_client.detach_host(region_name);
 
     drop(peer_watch);
     remote.close();
@@ -1181,14 +1176,14 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
     use crate::storage::pool::info::DualReclaimInfo;
 
     let server = StorageServer::start();
-    let mut client = head(&server, 1);
+    let client = head(&server, 1);
     let layout = two_region_dual_open(1);
     let mut pairs = client.open(layout).unwrap();
     let mut pair = pairs.remove(0);
     let (_, opened) = client.session().unwrap();
     let rw_num = opened.regions[0].0;
     let ro_num = opened.regions[1].0;
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
     let gpu = [0x88_u8; 16];
 
@@ -1531,7 +1526,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         assert_eq!(p.owned_count(Subregion::Immutable), 3);
     }
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[1].len(),
+        head.session().unwrap().1.segments[1].len(),
         3,
         "Storage Server kv_ro table must shrink contiguously from 4 to 3"
     );
@@ -1572,7 +1567,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         );
     }
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[1].len(),
+        head.session().unwrap().1.segments[1].len(),
         1,
         "Storage Server kv_ro table must keep contiguous segment 0"
     );
@@ -1645,9 +1640,9 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
     // (`epoch=1, generation=2`) on `gpu_foreign`.
     let mut owned_layout = layout(1);
     owned_layout.regions[0].segments.truncate(1);
-    let mut client = head(&server, 1);
+    let client = head(&server, 1);
     let _pairs = client.open(owned_layout).unwrap();
-    let head = Mutex::new(client);
+    let head = client;
 
     let mut owned_worker = storage::Client::connect(
         &server.socket,
@@ -1932,13 +1927,13 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
     use crate::storage::pool::info::DualReclaimInfo;
 
     let server = StorageServer::start();
-    let mut client = head(&server, 1);
+    let client = head(&server, 1);
     let layout = two_region_dual_open(1);
     let mut pairs = client.open(layout).unwrap();
     let _pair = pairs.remove(0);
     // Open a second live session sharing `kv_ro` (`ro_sessions == 2`) so `ExpandSingleSession`
     // forbids `Rehome` and `NoStarveWriteArena` must defer promptly without bounding `kv_rw`.
-    let mut peer_client = head(&server, 2);
+    let peer_client = head(&server, 2);
     let mut peer_layout = two_region_dual_open(2);
     peer_layout.regions[0].name = "kv rw 2".to_owned();
     peer_layout.regions[0].space = "kv rw 2".to_owned();
@@ -1947,7 +1942,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
     let (_, opened) = client.session().unwrap();
     let rw_num = opened.regions[0].0;
     let ro_num = opened.regions[1].0;
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
     let gpu = [0x91_u8; 16];
 
@@ -2224,14 +2219,14 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
     use crate::storage::pool::info::DualReclaimInfo;
 
     let server = StorageServer::start();
-    let mut client = head(&server, 1);
+    let client = head(&server, 1);
     let layout = two_region_dual_open(1);
     let mut pairs = client.open(layout).unwrap();
     let mut pair = pairs.remove(0);
     let (_, opened) = client.session().unwrap();
     let rw_num = opened.regions[0].0;
     let ro_num = opened.regions[1].0;
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
     let gpu = [0x92_u8; 16];
 
@@ -2641,7 +2636,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
         assert_eq!(p.owned_count(Subregion::Mutable), 4);
     }
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[1].len(),
+        head.session().unwrap().1.segments[1].len(),
         2,
         "Storage Server kv_ro table must shrink contiguously from 4 to 2"
     );
@@ -2761,14 +2756,14 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
     use crate::storage::pool::info::DualReclaimInfo;
 
     let server = StorageServer::start();
-    let mut client = head(&server, 1);
+    let client = head(&server, 1);
     let layout = two_region_dual_open(1);
     let mut pairs = client.open(layout).unwrap();
     let mut pair = pairs.remove(0);
     let (_, opened) = client.session().unwrap();
     let rw_num = opened.regions[0].0;
     let ro_num = opened.regions[1].0;
-    let head = Mutex::new(client);
+    let head = client;
     let config = testkit::serving::launch().engine_config;
     let gpu = [0x93_u8; 16];
 
@@ -3140,7 +3135,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
         bound_log.lock().unwrap()
     );
     assert_eq!(
-        lock(&head).session().unwrap().1.segments[1].len(),
+        head.session().unwrap().1.segments[1].len(),
         2,
         "Storage Server kv_ro table must shrink contiguously from 4 -> 3 (rehome) -> 2 (reclaim)"
     );

@@ -24,9 +24,7 @@
 //!    reclaim remains active.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::AsRawFd as _;
-use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -50,11 +48,11 @@ pub(crate) enum ReclaimSignal {
     LiftReclaim { gpu: [u8; 16] },
 }
 
-/// Background watcher polling the head's Storage Server socket for `Event::Reclaim`,
-/// `Event::LiftReclaim`, and same-PID `Event::LocalCopy` without holding the head mutex while
-/// sleeping.
+/// Background watcher consuming unsolicited `Event::Reclaim`, `Event::LiftReclaim`, and same-PID
+/// `Event::LocalCopy` directly from the full-duplex [`StorageClient`] event channel without
+/// polling or lock contention against concurrent RPCs.
 pub(crate) struct ReclaimWatch {
-    stop: UnixStream,
+    head: StorageClient,
     thread: Option<JoinHandle<()>>,
     local_copy_tx: Option<Sender<(u64, Vec<storage::protocol::Span>)>>,
     local_copy_thread: Option<JoinHandle<()>>,
@@ -261,21 +259,18 @@ fn run_local_copy_pipeline<R, F>(
 impl ReclaimWatch {
     /// Starts watching `head` for unsolicited reclaim and same-PID `LocalCopy` events, invoking
     /// `deliver` on each reclaim signal and executing `Event::LocalCopy` on a dedicated pipelined
-    /// copy worker so reclaim polling never blocks on P2P transfers and concurrent imports overlap
-    /// without host-side head-of-line stalls.
+    /// copy worker so reclaim delivery never blocks on P2P transfers and concurrent imports
+    /// overlap without host-side head-of-line stalls or lock inversion.
     pub(crate) fn start(
-        head: &Arc<Mutex<StorageClient>>,
+        head: &StorageClient,
         deliver: impl Fn(ReclaimSignal) + Send + 'static,
     ) -> Result<Self> {
-        let fd = lock(head).dup_fd()?;
-        let (stop, stopped) =
-            UnixStream::pair().context("creating stop socket pair for head reclaim watcher")?;
-        let weak: Weak<Mutex<StorageClient>> = Arc::downgrade(head);
+        head.enable_events();
         let slot_ctx = crate::process::control::host::SlotContext::current();
 
         let (local_copy_tx, local_copy_rx) =
             crossbeam_channel::unbounded::<(u64, Vec<storage::protocol::Span>)>();
-        let copy_weak = Weak::clone(&weak);
+        let copy_head = head.clone();
         let copy_ctx = slot_ctx.clone();
         let local_copy_thread = std::thread::Builder::new()
             .name("head-local-copy".into())
@@ -286,9 +281,7 @@ impl ReclaimWatch {
                     crate::process::control::host::current_runtime,
                     crate::storage::pool::local_copy::host_buffers(),
                     move |number, ok, fallback| {
-                        if let Some(head) = copy_weak.upgrade()
-                            && let Err(error) = lock(&head).local_copy_done(number, ok, fallback)
-                        {
+                        if let Err(error) = copy_head.local_copy_done(number, ok, fallback) {
                             tracing::warn!(
                                 number,
                                 ok,
@@ -303,78 +296,30 @@ impl ReclaimWatch {
             .context("spawning head local-copy executor thread")?;
 
         let watch_copy_tx = local_copy_tx.clone();
+        let watch_head = head.clone();
         let thread = std::thread::Builder::new()
             .name("head-reclaim-watch".into())
             .spawn(move || {
                 let _ctx = slot_ctx.enter();
-                // Poll with a short timeout so any event already read into `Client::events` during
-                // a synchronous head RPC (`grant`/`withdraw`) is still noticed promptly.
-                const POLL_MS: libc::c_int = 100;
-                loop {
-                    let mut fds = [
-                        libc::pollfd {
-                            fd: fd.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                        libc::pollfd {
-                            fd: stopped.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                    ];
-                    // SAFETY: `fds` is a valid stack-allocated array of two `pollfd` structs.
-                    let polled = unsafe { libc::poll(fds.as_mut_ptr(), 2, POLL_MS) };
-                    if polled < 0 {
-                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                        {
-                            continue;
+                while let Some(event) = watch_head.recv_event() {
+                    match event {
+                        Event::Reclaim { gpu, bytes } => {
+                            deliver(ReclaimSignal::Reclaim { gpu, bytes });
                         }
-                        return;
-                    }
-                    if fds[1].revents != 0 {
-                        return;
-                    }
-                    let Some(head) = weak.upgrade() else {
-                        return;
-                    };
-                    let drained = lock(&head).drain_events();
-                    drop(head);
-                    match drained {
-                        Ok(events) => {
-                            for event in events {
-                                match event {
-                                    Event::Reclaim { gpu, bytes } => {
-                                        deliver(ReclaimSignal::Reclaim { gpu, bytes });
-                                    }
-                                    Event::LiftReclaim { gpu } => {
-                                        deliver(ReclaimSignal::LiftReclaim { gpu });
-                                    }
-                                    Event::LocalCopy { number, spans } => {
-                                        let _ = watch_copy_tx.send((number, spans));
-                                    }
-                                    _ => {}
-                                }
-                            }
+                        Event::LiftReclaim { gpu } => {
+                            deliver(ReclaimSignal::LiftReclaim { gpu });
                         }
-                        Err(error) => {
-                            if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
-                                != 0
-                            {
-                                return;
-                            }
-                            tracing::debug!(
-                                %error,
-                                "head reclaim watcher paused after transient Storage Server pump error"
-                            );
+                        Event::LocalCopy { number, spans } => {
+                            let _ = watch_copy_tx.send((number, spans));
                         }
+                        _ => {}
                     }
                 }
             })
             .context("spawning head reclaim watcher thread")?;
 
         Ok(Self {
-            stop,
+            head: head.clone(),
             thread: Some(thread),
             local_copy_tx: Some(local_copy_tx),
             local_copy_thread: Some(local_copy_thread),
@@ -384,7 +329,7 @@ impl ReclaimWatch {
 
 impl Drop for ReclaimWatch {
     fn drop(&mut self) {
-        let _ = self.stop.shutdown(std::net::Shutdown::Both);
+        self.head.stop_events();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -551,7 +496,7 @@ impl SwitchHostState {
 /// satisfied the demand.
 pub(crate) fn reclaim_queued_gpu(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     config: &EngineConfig,
@@ -587,7 +532,7 @@ fn wait_slice(now: Instant, budget_end: Instant, remaining_candidates: usize) ->
 
 /// Parameters shared by every region-tail withdrawal/release inside one [`reclaim_gpu`] run.
 struct ReleaseContext<'a> {
-    head: &'a Mutex<StorageClient>,
+    head: &'a StorageClient,
     binding: &'a WeightBinding,
     switch_host: &'a Mutex<SwitchHostState>,
     gpu: [u8; 16],
@@ -599,20 +544,20 @@ struct ReleaseContext<'a> {
 /// `shared_cache_segments`, `has_other_epoch`) from the host that owns `gpu` (local `head` on
 /// this host, or the peer's local `hosts` connection over the peer link).
 pub(crate) fn gpu_reclaim_info(
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     gpu: [u8; 16],
 ) -> Result<ReclaimGpuInfo> {
     if let Some(info) = binding.peer_reclaim_info(gpu)? {
         return Ok(info);
     }
-    Ok(lock(head).reclaim_gpu_info(gpu))
+    Ok(head.reclaim_gpu_info(gpu))
 }
 
 /// Reports switch reclaim outcome (`Request::Reclaimed`) for `gpu` to the host Storage Server that
 /// owns `gpu` (the peer's local `hosts` connection for a peer GPU, or local `head` otherwise).
 pub(crate) fn report_reclaimed(
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     gpu: [u8; 16],
     exhausted: bool,
@@ -620,7 +565,7 @@ pub(crate) fn report_reclaimed(
     if binding.report_peer_reclaimed(gpu, exhausted)? {
         return Ok(());
     }
-    lock(head).reclaimed(gpu, exhausted)
+    head.reclaimed(gpu, exhausted)
 }
 
 /// Converts a scheduler-bounded unreserved unit extent `units` into the exact leading mapped
@@ -704,7 +649,7 @@ enum PeerReturn {
 /// zero-eviction release.
 fn return_peer_borrowed_segments(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     gpu: [u8; 16],
     candidate: &mut ReclaimCandidate,
@@ -719,11 +664,10 @@ fn return_peer_borrowed_segments(
     }
 
     let (peer_scheduler, peer_reserved, peer_part_bytes, peer_retained) = {
-        let head = lock(head);
-        let (open, opened) = epoch::session(&head)?;
+        let (open, opened) = epoch::session(head)?;
         let peer_sched =
-            epoch::scheduler_of(open, opened, info.peer_region).unwrap_or(candidate.scheduler);
-        let dual_mutable = epoch::dual_mutable_regions(open);
+            epoch::scheduler_of(&open, &opened, info.peer_region).unwrap_or(candidate.scheduler);
+        let dual_mutable = epoch::dual_mutable_regions(&open);
         let peer_idx = opened
             .regions
             .iter()
@@ -773,13 +717,11 @@ fn return_peer_borrowed_segments(
             // handles to `Mutable` (`DualPoolInput::Rehome`), driving `peer_borrowed -> 0` so
             // `kv_ro` reclaims its unpinned cache without touching active `kv_rw` mappings.
             if !candidate.unsegmented {
-                let single_session = {
-                    let head = lock(head);
-                    head.server_region_state(&candidate.name)
-                        .ok()
-                        .and_then(|(_, _, sessions)| sessions)
-                        .is_some_and(|sessions| sessions <= 1)
-                };
+                let single_session = head
+                    .server_region_state(&candidate.name)
+                    .ok()
+                    .and_then(|(_, _, sessions)| sessions)
+                    .is_some_and(|sessions| sessions <= 1);
                 if single_session {
                     let mapped_usable = info
                         .mapped
@@ -790,11 +732,8 @@ fn return_peer_borrowed_segments(
                             Message::Resize(candidate.number, mapped_usable, reply)
                         })?;
                     }
-                    let (from, withdrawn) = epoch::withdraw_from(
-                        &mut lock(head),
-                        candidate.index,
-                        info.mapped as usize,
-                    );
+                    let (from, withdrawn) =
+                        epoch::withdraw_from(head, candidate.index, info.mapped as usize);
                     if withdrawn.is_ok() && from <= info.mapped as usize {
                         // Keep `candidate.table` aligned with Storage Server's withdrawn table
                         // so subsequent `tail_plan` and `release_region_tail` steps target the
@@ -802,7 +741,7 @@ fn return_peer_borrowed_segments(
                         candidate.table.truncate(from);
                         let _ =
                             binding.rehome_dual_segments(&candidate.groups, info.peer_region)?;
-                        binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+                        binding.place_peers(head, Some(&candidate.groups))?;
                         if let Some(updated) =
                             binding.dual_reclaim_info(&candidate.groups, candidate.number)?
                         {
@@ -883,7 +822,7 @@ fn return_peer_borrowed_segments(
                     )?
                 {
                     restored_peer_owned = restore_segs;
-                    binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+                    binding.place_peers(head, Some(&candidate.groups))?;
                     let restored_units = (if candidate.unsegmented {
                         new_ro
                     } else {
@@ -897,7 +836,7 @@ fn return_peer_borrowed_segments(
                 }
             }
             if restored_peer_owned == 0 {
-                binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+                binding.place_peers(head, Some(&candidate.groups))?;
             }
             sync_dual_pool_capacity(binding, peer_inbox, candidate, info.peer_region)?;
             tracing::info!(
@@ -946,7 +885,7 @@ fn return_peer_borrowed_segments(
                 let parkable = info.peer_mapped.saturating_sub(actual_segs).min(park_count);
                 if parkable > 0 {
                     binding.park_dual_segments(&candidate.groups, info.peer_region, parkable)?;
-                    binding.place_peers(&mut lock(head), Some(&candidate.groups))?;
+                    binding.place_peers(head, Some(&candidate.groups))?;
                     sync_dual_pool_capacity(binding, peer_inbox, candidate, info.peer_region)?;
                     let updated = binding.dual_reclaim_info(&candidate.groups, candidate.number)?;
                     if updated.is_none_or(|u| u.peer_borrowed == 0) {
@@ -1052,8 +991,7 @@ fn release_region_tail(
     let (from, withdrawn) = if candidate.unsegmented {
         (release_from, Ok(()))
     } else {
-        let mut head = lock(ctx.head);
-        epoch::withdraw_from_reclaim(&mut head, candidate.index, release_from, candidate.retained)
+        epoch::withdraw_from_reclaim(ctx.head, candidate.index, release_from, candidate.retained)
     };
     let mut released_bytes = 0u64;
     if from < candidate.table.len() {
@@ -1083,8 +1021,7 @@ fn release_region_tail(
                 bounded_mapped,
             )?;
         }
-        ctx.binding
-            .place_peers(&mut lock(ctx.head), Some(&candidate.groups))?;
+        ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
         if let Some(peer_region) = dual_peer {
             sync_dual_pool_capacity(ctx.binding, inbox, candidate, peer_region)?;
         }
@@ -1202,7 +1139,7 @@ fn partial_release_from(
 fn offload_tail_unheld(
     schedulers: &[Sender<Message>],
     inbox: &Sender<Message>,
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     config: &EngineConfig,
@@ -1272,7 +1209,7 @@ fn offload_tail_unheld(
 /// Queries authoritative tail occupancy from `BufferPool` (`Request::Tail`) and classifies
 /// unheld tail blocks on the owning scheduler (`Message::InspectTail`).
 fn inspect_candidate_tail(
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,
@@ -1280,7 +1217,7 @@ fn inspect_candidate_tail(
     let part = candidate.part_bytes.max(1);
     let bound_bytes = u64::from(kept).saturating_mul(part);
     let (pool_reach_bytes, pool_running_reach_bytes, unheld_keys) =
-        lock(head).region_tail(&candidate.name, bound_bytes)?;
+        head.region_tail(&candidate.name, bound_bytes)?;
     let Some(mut tail) = ask(std::slice::from_ref(inbox), |reply| {
         Message::InspectTail(candidate.number, kept, unheld_keys.clone(), reply)
     })?
@@ -1407,7 +1344,7 @@ pub(super) fn switch_reclaim_pass1_target(
 ///    Server's 120 s reclaim deadline.
 pub(crate) fn reclaim_gpu(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     config: &EngineConfig,
@@ -1430,7 +1367,7 @@ pub(crate) fn reclaim_gpu(
 #[expect(clippy::too_many_arguments)]
 pub(super) fn reclaim_gpu_with_budgets(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     config: &EngineConfig,
@@ -1449,16 +1386,15 @@ pub(super) fn reclaim_gpu_with_budgets(
     let mut saw_kv_region = false;
     let mut matching_regions = Vec::new();
     {
-        let head = lock(head);
-        let (open, opened) = epoch::session(&head)?;
-        for index in epoch::kv_regions(open) {
+        let (open, opened) = epoch::session(head)?;
+        for index in epoch::kv_regions(&open) {
             let (Some(stated), Some(&(number, _))) =
                 (open.regions.get(index), opened.regions.get(index))
             else {
                 continue;
             };
             saw_kv_region = true;
-            let groups = epoch::groups_of(open, index);
+            let groups = epoch::groups_of(&open, index);
             let rooms = binding.device_rooms(&groups, number)?;
             // If the binding has ranks (real serving), only touch regions that include `gpu`;
             // in rankless CPU tests (`rooms.is_empty()`), use `stated.part_bytes`.
@@ -1506,8 +1442,7 @@ pub(super) fn reclaim_gpu_with_budgets(
     // epoch even when `kv_ro` shares `(epoch, ordinal)` indices in `SegmentIndex`.
     let mut candidates = Vec::new();
     {
-        let head = lock(head);
-        let (open, opened) = epoch::session(&head)?;
+        let (open, opened) = epoch::session(head)?;
         let retained_regions: BTreeSet<usize> = open
             .groups
             .iter()
@@ -1526,13 +1461,14 @@ pub(super) fn reclaim_gpu_with_budgets(
                 device_regs.get(1).or_else(|| device_regs.first()).copied()
             })
             .collect();
-        let dual_mutable = epoch::dual_mutable_regions(open);
+        let dual_mutable = epoch::dual_mutable_regions(&open);
         for (index, number, groups, unit_bytes, touched_gpus) in matching_regions {
             let Some(stated) = open.regions.get(index) else {
                 continue;
             };
             let unsegmented = dual_mutable.contains(&index);
-            let table = epoch::region_segment_table(open, opened, binding, index, number, &groups)?;
+            let table =
+                epoch::region_segment_table(&open, &opened, binding, index, number, &groups)?;
             if table.len() <= 1 {
                 continue;
             }
@@ -1551,7 +1487,7 @@ pub(super) fn reclaim_gpu_with_budgets(
             if releasable_units == 0 {
                 continue;
             }
-            let scheduler = epoch::scheduler_of(open, opened, number)?;
+            let scheduler = epoch::scheduler_of(&open, &opened, number)?;
             candidates.push(ReclaimCandidate {
                 index,
                 name: stated.name.clone(),
@@ -2432,7 +2368,7 @@ pub(super) fn reclaim_gpu_with_budgets(
 #[expect(clippy::too_many_arguments)]
 fn ensure_switch_host_attached(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     config: &EngineConfig,
@@ -2476,12 +2412,11 @@ fn ensure_switch_host_attached(
         .saturating_sub(already_bytes);
     let page_size = crate::storage::pool::host_pages::os_page_size();
     let plans = {
-        let head = lock(head);
-        let (open, _) = epoch::session(&head)?;
+        let (open, _) = epoch::session(head)?;
         switch_host_attachments(
             config,
             &cache_layout,
-            open,
+            &open,
             &needed_by_class,
             resident_by_class,
             &attached_units,
@@ -2497,9 +2432,8 @@ fn ensure_switch_host_attached(
         plans,
         &attached_regions,
         switch_host,
-        |attachment| lock(head).attach_host(attachment),
+        |attachment| head.attach_host(attachment),
         |names| {
-            let mut head = lock(head);
             for name in names {
                 let _ = head.detach_host(name.clone());
             }
@@ -2721,7 +2655,7 @@ fn apply_switch_host_plans(
 /// - Returns the number of live switch-host classes currently attached after the probe.
 pub(crate) fn adopt_existing_switch_host(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     config: &EngineConfig,
@@ -2739,12 +2673,11 @@ pub(crate) fn adopt_existing_switch_host(
     let empty_attached = BTreeMap::new();
     let page_size = crate::storage::pool::host_pages::os_page_size();
     let plans = {
-        let head = lock(head);
-        let (open, _) = epoch::session(&head)?;
+        let (open, _) = epoch::session(head)?;
         switch_host_attachments(
             config,
             &cache_layout,
-            open,
+            &open,
             &ones,
             &ones,
             &empty_attached,
@@ -2762,77 +2695,67 @@ pub(crate) fn adopt_existing_switch_host(
     let mut new_classes = Vec::new();
     let mut newly_recorded = Vec::new();
     let mut grown_updates: Vec<(u8, u8, u32, u64)> = Vec::new();
-    {
-        let mut head = lock(head);
-        for mut plan in plans {
-            let class = plan.class;
-            let name = plan.attachment.region.name.clone();
-            let part_bytes = plan.attachment.region.part_bytes;
-            let unit_bytes = plan.attachment.region.unit_bytes;
+    for mut plan in plans {
+        let class = plan.class;
+        let name = plan.attachment.region.name.clone();
+        let part_bytes = plan.attachment.region.part_bytes;
+        let unit_bytes = plan.attachment.region.unit_bytes;
 
-            // Probe existence and current live host units without mutating session state:
-            // `BufferPool::region_peer_state` succeeds iff the deployment's buffer pool already
-            // numbers `name`, and `Deployment::segments` reports live host units in the second
-            // tuple slot. Skip `attach_host` completely when an already-adopted class has not
-            // grown.
-            let Ok((_, server_units, _)) = head.server_region_state(&name) else {
-                continue;
-            };
-            if server_units == Some(0) {
-                continue;
-            }
-            if let Some(&(cur_active, _)) = existing_attached.get(&class)
-                && server_units.is_some_and(|units| units <= cur_active)
-            {
-                continue;
-            }
+        let Ok((_, server_units, _)) = head.server_region_state(&name) else {
+            continue;
+        };
+        if server_units == Some(0) {
+            continue;
+        }
+        if let Some(&(cur_active, _)) = existing_attached.get(&class)
+            && server_units.is_some_and(|units| units <= cur_active)
+        {
+            continue;
+        }
 
-            // Reopen zero-copy (`units = 0` allocates zero new units and returns the live region's
-            // current `actual_units`). Immediately detach if the region was already closed/empty.
-            plan.attachment.region.units = 0;
-            let (region_number, actual_units) = head.attach_host(plan.attachment.clone())?;
-            if actual_units == 0 {
-                if !existing_attached.contains_key(&class) {
-                    let _ = head.detach_host(name);
-                }
+        plan.attachment.region.units = 0;
+        let (region_number, actual_units) = head.attach_host(plan.attachment.clone())?;
+        if actual_units == 0 {
+            if !existing_attached.contains_key(&class) {
+                let _ = head.detach_host(name);
+            }
+            continue;
+        }
+
+        if let Some(&(cur_active, _)) = existing_attached.get(&class) {
+            if actual_units <= cur_active {
                 continue;
             }
-
-            if let Some(&(cur_active, _)) = existing_attached.get(&class) {
-                if actual_units <= cur_active {
-                    continue;
-                }
-                plan.attachment.region.units = actual_units;
-                plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
-                let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
-                entries.push((class, name, part_bytes, region_number));
-                raw_attachments.push(plan.attachment);
-                grown_updates.push((class, region_number, actual_units, limit_bytes));
-            } else {
-                plan.attachment.region.units = actual_units;
-                plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
-                let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
-                tracing::info!(
-                    class,
-                    region = %name,
-                    region_number,
-                    active_units = actual_units,
-                    part_bytes,
-                    pinned_bytes = limit_bytes,
-                    "adopted predecessor's live temporary switch-time host region"
-                );
-                entries.push((class, name.clone(), part_bytes, region_number));
-                raw_attachments.push(plan.attachment);
-                new_classes.push(class);
-                newly_recorded.push(TemporaryHost {
-                    class,
-                    name,
-                    region_number,
-                    limit_units: actual_units,
-                    active_units: actual_units,
-                    limit_bytes,
-                });
-            }
+            plan.attachment.region.units = actual_units;
+            plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
+            let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            entries.push((class, name, part_bytes, region_number));
+            raw_attachments.push(plan.attachment);
+            grown_updates.push((class, region_number, actual_units, limit_bytes));
+        } else {
+            plan.attachment.region.units = actual_units;
+            plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
+            let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            tracing::info!(
+                class,
+                region = %name,
+                region_number,
+                active_units = actual_units,
+                part_bytes,
+                pinned_bytes = limit_bytes,
+                "adopted predecessor's live temporary switch-time host region"
+            );
+            entries.push((class, name.clone(), part_bytes, region_number));
+            raw_attachments.push(plan.attachment);
+            new_classes.push(class);
+            newly_recorded.push(TemporaryHost {
+                class,
+                name,
+                region_number,
+                limit_units: actual_units,
+                active_units: actual_units,
+                limit_bytes,
+            });
         }
     }
 
@@ -2845,7 +2768,6 @@ pub(crate) fn adopt_existing_switch_host(
                     .map(|entry| entry.name.clone())
                     .collect();
                 let _ = binding.detach_temporary_host_parts(&names);
-                let mut head = lock(head);
                 for name in names {
                     let _ = head.detach_host(name);
                 }
@@ -2881,7 +2803,7 @@ pub(crate) fn adopt_existing_switch_host(
 /// remains under active reclaim and this lift has not been superseded by a newer reclaim.
 pub(crate) fn lift_reclaim(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
     gpu: [u8; 16],
@@ -2942,7 +2864,7 @@ pub(crate) fn lift_reclaim(
 /// the Storage Server head connection, restoring steady-state `host_tier = false` cleanly.
 pub(crate) fn detach_switch_host(
     schedulers: &[Sender<Message>],
-    head: &Mutex<StorageClient>,
+    head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
 ) -> Result<()> {
@@ -2966,7 +2888,6 @@ pub(crate) fn detach_switch_host(
     if let Err(error) = detach_result {
         tracing::warn!(%error, "detaching temporary switch host parts on ranks failed");
     }
-    let mut head = lock(head);
     for name in names {
         match head.detach_host(name.clone()) {
             Ok(retired) => {

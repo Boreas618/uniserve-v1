@@ -338,10 +338,12 @@ impl Publisher {
         let key = Key(hasher.finalize().into());
         let at = || Location::Host { numa_node: None };
 
-        let (storage, _, descriptor) = client
-            .call("creating the sanitizer reference's host storage", |c| {
-                c.allocate(at(), length, None)
-            })?;
+        let (storage, _, descriptor) = client.allocate(
+            "creating the sanitizer reference's host storage",
+            at(),
+            length,
+            None,
+        )?;
         std::fs::File::from(descriptor)
             .write_all_at(&bytes, 0)
             .context("writing the sanitizer reference to its host storage")?;
@@ -359,12 +361,16 @@ impl Publisher {
             strides: vec![1],
             access: Sharing::Shared,
         };
-        client.call("publishing the sanitizer reference", |c| {
-            c.put(vec![storage], vec![record])
-        })?;
-        client.call("releasing the earlier sanitizer reference", |c| {
-            c.retain(vec![key], vec![at()])
-        })?;
+        client.put(
+            "publishing the sanitizer reference",
+            vec![storage],
+            vec![record],
+        )?;
+        client.retain(
+            "releasing the earlier sanitizer reference",
+            vec![key],
+            vec![at()],
+        )?;
         self.latest = Some(key);
         tracing::info!(
             epoch = self.storage.epoch,
@@ -383,7 +389,7 @@ impl Publisher {
     /// Reads the latest Gen 0 `GoldenRef` reference published by `epoch` on this host, if any.
     pub(crate) fn read(&mut self, epoch: u64) -> Result<Option<Published>> {
         let client = self.client()?;
-        let listing = client.call("listing the host's sanitizer references", |c| c.list())?;
+        let listing = client.list("listing the host's sanitizer references")?;
         let prefix = name_prefix(epoch);
         let latest = listing
             .tensors
@@ -398,14 +404,12 @@ impl Publisher {
             return Ok(None);
         };
 
-        let (got, descriptors) =
-            client.call("reading the predecessor's sanitizer reference", |c| {
-                c.get(
-                    vec![key],
-                    Mode::Read,
-                    vec![Location::Host { numa_node: None }],
-                )
-            })?;
+        let (got, descriptors) = client.get(
+            "reading the predecessor's sanitizer reference",
+            vec![key],
+            Mode::Read,
+            vec![Location::Host { numa_node: None }],
+        )?;
         let Some(tensor) = got.tensors.first() else {
             bail!("epoch {epoch}'s sanitizer reference was released as it was read");
         };
@@ -418,9 +422,11 @@ impl Publisher {
             .read_exact_at(&mut bytes, tensor.offset)
             .context("reading the sanitizer reference from its host storage")?;
         let own: Vec<Key> = self.latest.into_iter().collect();
-        client.call("releasing the predecessor's sanitizer reference", |c| {
-            c.retain(own, vec![Location::Host { numa_node: None }])
-        })?;
+        client.retain(
+            "releasing the predecessor's sanitizer reference",
+            own,
+            vec![Location::Host { numa_node: None }],
+        )?;
         let published = decode_published(&bytes)?;
         Ok(Some(published))
     }

@@ -77,12 +77,10 @@ impl TransferSessionGuard {
 
 impl Drop for TransferSessionGuard {
     fn drop(&mut self) {
-        if let Err(error) = self
-            .client
-            .call("closing the weight migration transfer session", |client| {
-                client.close_session(self.session)
-            })
-        {
+        if let Err(error) = self.client.close_transfer_session(
+            "closing the weight migration transfer session",
+            self.session,
+        ) {
             tracing::debug!(
                 session = self.session,
                 error = %crate::error::report(&error),
@@ -852,12 +850,11 @@ mod tests {
                     scope.spawn(move || {
                         share.state(Some(stated(member)), |_, lend| {
                             lend.lend(client, 1 - member, [key]);
-                            client.call("publishing the lent record", |client| {
-                                let (number, _, storage) = client.allocate(HOST, 4, None)?;
-                                std::fs::File::from(storage).write_all(&[7; 4]).unwrap();
-                                let record = byte_tensor(key, "lent".into(), 0, 4, Sharing::Shared);
-                                client.put(vec![number], vec![record])
-                            })?;
+                            let (number, _, storage) =
+                                client.allocate("publishing the lent record", HOST, 4, None)?;
+                            std::fs::File::from(storage).write_all(&[7; 4]).unwrap();
+                            let record = byte_tensor(key, "lent".into(), 0, 4, Sharing::Shared);
+                            client.put("publishing the lent record", vec![number], vec![record])?;
                             client.record_retained_at([key], HOST);
                             if fails {
                                 return Err(Error::Invalid("the lender failed".into()));
@@ -921,9 +918,7 @@ mod tests {
         let taking = handed.remove(taker);
 
         let (found, _) = clients[taker]
-            .call("taking the lent record", |client| {
-                client.get(vec![key], Mode::Read, vec![HOST])
-            })
+            .get("taking the lent record", vec![key], Mode::Read, vec![HOST])
             .unwrap();
         assert_eq!(found.tensors.len(), 1);
         clients[taker].record_retained_at([key], HOST);
@@ -952,9 +947,7 @@ mod tests {
         assert_eq!(retainers(&mut head, key), Some(vec![lender as u32]));
 
         let (found, _) = clients[taker]
-            .call("taking the lent record", |client| {
-                client.get(vec![key], Mode::Read, vec![HOST])
-            })
+            .get("taking the lent record", vec![key], Mode::Read, vec![HOST])
             .unwrap();
         assert_eq!(found.tensors.len(), 1);
         clients[taker].record_retained_at([key], HOST);
