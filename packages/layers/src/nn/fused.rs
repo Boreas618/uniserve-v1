@@ -51,7 +51,7 @@ pub fn ar_grn_direct_publish_mode(axis: Axis, tokens: usize, hidden: usize) -> R
         || hidden == 0
         || hidden > 8192
         || !hidden.is_multiple_of(8)
-        || compute::properties()?.capability < (9, 0)
+        || !compute::properties().is_ok_and(|properties| properties.capability >= (9, 0))
     {
         return Ok(0);
     }
