@@ -9,7 +9,7 @@ HLSE is licensed under the Apache License, Version 2.0 ([LICENSE](../LICENSE)). 
 | Source release | The repository's tracked files at a revision (`git archive`) | Apache-2.0, except the third-party files [Third-party source](#third-party-source) lists, each under its own license |
 | `hlse` (Python distribution, `pyproject.toml`) | The `hlse` and `hlse-download` executables, and the sysroot `<prefix>/share/hlse`: the packages' sources, the interface crates, the lockfile and the compile environment's project ([configuration](configuration.md#sysroot)) | Apache-2.0 (`License-Expression: Apache-2.0`, with LICENSE and NOTICE); the executables link the crates of [rust-hlse](licenses/rust-hlse.md) and [rust-hlse-download](licenses/rust-hlse-download.md) |
 | `hlse-media` (`backends/media/package`) | The `hlse-media` executable and the FFmpeg 8.1.2 and libx264 shared libraries it links | GPL-3.0-or-later as a whole ([media component](#media-component)); its Rust crates are [rust-hlse-media](licenses/rust-hlse-media.md) |
-| Tools built from the source release | `hlse-eval` ([rust-hlse-eval](licenses/rust-hlse-eval.md)) and `hlse-profile` | Apache-2.0 |
+| Tools built from the source release | `hlse-eval` ([rust-hlse-eval](licenses/rust-hlse-eval.md)) and `hlse-profile` ([rust-hlse-profile](licenses/rust-hlse-profile.md)) | Apache-2.0 |
 
 What a host installs or fetches at run time is not part of any distribution: HLSE names it by a lock or a pin, and the host obtains it from its publisher under the publisher's license.
 
@@ -41,7 +41,7 @@ Every other source file is HLSE's, Apache-2.0. A kernel source that implements a
 
 `just licenses` checks the policy with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and the inventory with `tools/release/licenses.py`:
 
-- **Base licenses** ([`deny.toml`](../deny.toml), `[licenses]`): every crate the workspace builds with its default features, which is every crate of `hlse`, `hlse-download`, the tools and the sysroot's packages, has a license expression satisfiable by the allowed licenses alone: 0BSD, Apache-2.0 (also WITH LLVM-exception), BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0, CDLA-Permissive-2.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0, Unlicense and Zlib. No GPL, AGPL or LGPL license is allowed: Cargo links every crate statically. A crate that offers one only as an alternative is taken under a permissive alternative. A crate that builds bundled native code licensed apart from it is clarified in `deny.toml` (`onig_sys` builds Oniguruma, BSD-2-Clause).
+- **Base licenses** ([`deny.toml`](../deny.toml), `[licenses]`): every crate the workspace builds with its default features, which is every crate of `hlse`, `hlse-download`, the tools and the sysroot's packages, has a license expression satisfiable by the allowed licenses alone: 0BSD, Apache-2.0 (also WITH LLVM-exception), BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0, CDLA-Permissive-2.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0, Unlicense and Zlib. No GPL, AGPL or LGPL license is allowed: Cargo links every crate statically. A crate that offers one only as an alternative is taken under a permissive alternative. A crate that builds bundled native code licensed apart from it is clarified in `deny.toml` (`onig_sys` builds Oniguruma, BSD-2-Clause; `tikv-jemalloc-sys` builds jemalloc, BSD-2-Clause).
 - **MPL-2.0**: `option-ext` (in `hlse-download` and `hlse-eval`, through `dirs`) and `smartstring` (in the packages, through `serde-json-fmt`) are used unmodified from crates.io, where their source is published; a binary distribution that includes them states that.
 - **Media component** ([`backends/media/deny.toml`](../backends/media/deny.toml)): the crates of `hlse-media`, built with the `vendored` feature, may also carry GPL-2.0-or-later, GPL-3.0-or-later, LGPL-2.1-or-later or LGPL-3.0-or-later, the licenses a GPL-3.0-or-later work can combine; GPL-2.0-only, GPL-3.0-only and AGPL are not allowed.
 - **Advisories**: no crate of the workspace, with every feature, has a RustSec vulnerability, unsound or yanked release; a crate the workspace depends on directly is not unmaintained. `deny.toml` lists each ignored advisory with its reason.
@@ -57,6 +57,7 @@ Every other source file is HLSE's, Apache-2.0. A kernel source that implements a
 | [rust-hlse.md](licenses/rust-hlse.md) | `hlse`, built without its default features, as an installation builds it |
 | [rust-hlse-download.md](licenses/rust-hlse-download.md) | `hlse-download` |
 | [rust-hlse-eval.md](licenses/rust-hlse-eval.md) | `hlse-eval` |
+| [rust-hlse-profile.md](licenses/rust-hlse-profile.md) | `hlse-profile` |
 | [rust-hlse-media.md](licenses/rust-hlse-media.md) | `hlse-media`, built with the `vendored` feature |
 | [rust-packages.md](licenses/rust-packages.md) | The sysroot's packages, for a deployment's `wasm32-unknown-unknown` module |
 | [python-hlse.md](licenses/python-hlse.md) | The runtime dependencies of the `hlse` distribution (none) |

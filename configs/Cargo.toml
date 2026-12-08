@@ -1,4 +1,4 @@
-# Unified workspace for published deployment configurations under `configs/`,
+# Workspace for published deployment configurations under `configs/`,
 # sharing a single Cargo.lock synchronized with the repository workspace.
 
 [workspace]
