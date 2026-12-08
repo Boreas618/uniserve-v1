@@ -1,6 +1,6 @@
 //! Advisory execution hints from an Nsight Systems SQLite export: the CUDA
 //! calls made inside synchronous NVTX ranges of a name prefix, with their GPU
-//! copies, call stacks and the GIL's ownership around them.
+//! copies and call stacks.
 //!
 //! Hints are candidates for inspection, not errors: no duration threshold proves
 //! a wait unnecessary (even a short one can prevent schedule-ahead, and a long one
@@ -16,9 +16,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 /// The rules, by name.
-pub const RULES: [&str; 5] = [
+pub const RULES: [&str; 4] = [
     "host-sync",
-    "gil-held-wait",
     "sync-copy",
     "pageable-copy",
     "device-roundtrip",
@@ -34,8 +33,14 @@ const HOST_WAITS: [&str; 6] = [
     "cuEventSynchronize",
 ];
 
-/// The low bits of a global thread id that name the thread within its process.
-const THREAD_BITS: i64 = 0xFF_FFFF;
+/// Nsight Systems packs `globalTid = (pid << 24) | tid` in its SQLite schema;
+/// masking off the low 24 bits recovers the process-level identifier (`globalPid`).
+const NSYS_TID_MASK: i64 = 0xFF_FFFF;
+
+/// Extracts the Nsight process identifier from a `globalTid`.
+const fn global_pid(global_tid: i64) -> i64 {
+    global_tid & !NSYS_TID_MASK
+}
 
 /// A synchronous NVTX range.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -60,7 +65,7 @@ pub struct Copy {
     pub destination_storage: String,
 }
 
-/// One CUDA API call, with its stack, its copies and the GIL around it.
+/// One CUDA API call, with its stack and correlated GPU copies.
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
     pub name: String,
@@ -71,7 +76,6 @@ pub struct Event {
     pub scope: Scope,
     pub stack: Vec<String>,
     pub copies: Vec<Copy>,
-    pub gil: Vec<Scope>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,39 +134,6 @@ pub fn inspect(events: &[Event]) -> Vec<Hint> {
                 format!("Host synchronization API {} inside {}.", event.name, event.scope.name),
                 "Consider querying completion or using a stream dependency to keep submitting ready work. Result \
                  consumption, startup, shutdown and cleanup may require this wait.",
-                vec![event.clone()],
-            ));
-        }
-        let holds: Vec<&Scope> = event
-            .gil
-            .iter()
-            .filter(|state| state.name == "Holding GIL")
-            .collect();
-        if !holds.is_empty() {
-            let held: i64 = holds
-                .iter()
-                .map(|state| event.end_ns.min(state.end_ns) - event.start_ns.max(state.start_ns))
-                .sum();
-            let waiters: BTreeSet<i64> = event
-                .gil
-                .iter()
-                .filter(|state| state.name == "Waiting for GIL")
-                .map(|state| state.global_tid)
-                .collect();
-            let contention = if waiters.is_empty() {
-                " No overlapping GIL waiter was captured.".to_owned()
-            } else {
-                format!(
-                    " {} other thread(s) in this process were waiting for the GIL during that overlap.",
-                    waiters.len()
-                )
-            };
-            hints.push(hint(
-                "gil-held-wait",
-                format!("{} overlapped GIL ownership on its thread for {held} ns.{contention}", event.name),
-                "Inspect the native binding or resource destructor. A necessary GPU wait can still release the GIL. \
-                 The overlap alone does not prove deadlock or a latency bottleneck; interpreter identity is not in \
-                 this trace.",
                 vec![event.clone()],
             ));
         }
@@ -274,7 +245,6 @@ pub fn analyze(path: &Path, prefix: &str) -> Result<Report> {
     }
     let events = calls(&db, &tables, &scopes, prefix, &mut report)?;
     let events = copies(&db, &tables, events, &mut report)?;
-    let events = gil(&db, events, &mut report)?;
     report.hints = inspect(&events);
     report.notes.push(
         "Hints are candidates for inspection, not errors. Trace timing includes profiler overhead; it is not a speedup \
@@ -431,7 +401,6 @@ fn calls(
             scope,
             stack,
             copies: Vec::new(),
-            gil: Vec::new(),
         });
     }
     report
@@ -460,7 +429,7 @@ fn calls(
 }
 
 fn stack_of(db: &rusqlite::Connection, chain: i64) -> Result<Vec<String>> {
-    let mut statement = db.prepare(
+    let mut statement = db.prepare_cached(
         "SELECT s.value, m.value FROM CUDA_CALLCHAINS c LEFT JOIN StringIds s ON s.id = c.symbol \
          LEFT JOIN StringIds m ON m.id = c.module WHERE c.id = ?1 ORDER BY c.stackDepth",
     )?;
@@ -492,7 +461,7 @@ fn copies(
     }
     let keys: BTreeSet<(i64, i64)> = events
         .iter()
-        .map(|event| (event.global_tid & !THREAD_BITS, event.correlation_id))
+        .map(|event| (global_pid(event.global_tid), event.correlation_id))
         .collect();
     let mut statement = db.prepare(
         "SELECT c.start, c.end, c.deviceId, c.streamId, c.bytes, d.label, s.label, t.label, c.globalPid, c.correlationId \
@@ -534,127 +503,9 @@ fn copies(
     );
     for event in &mut events {
         event.copies = by_call
-            .get(&(event.global_tid & !THREAD_BITS, event.correlation_id))
+            .get(&(global_pid(event.global_tid), event.correlation_id))
             .cloned()
             .unwrap_or_default();
     }
     Ok(events)
-}
-
-/// The GIL around each host wait: Nsight records ownership and contention as
-/// synchronous ranges of its own GIL domain (domain ids are process-local, so an
-/// application range of the same label is not taken for them). A wait keeps the
-/// holds on its thread that overlap it, and the waits of other threads of its
-/// process that overlap both.
-fn gil(db: &rusqlite::Connection, events: Vec<Event>, report: &mut Report) -> Result<Vec<Event>> {
-    let domains: BTreeSet<(i64, i64)> = {
-        let mut statement = db.prepare(
-            "SELECT n.globalTid, n.domainId FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId \
-             WHERE n.eventType = 75 AND coalesce(n.text, s.value) = 'GIL Trace'",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)? & !THREAD_BITS, row.get::<_, i64>(1)?))
-        })?;
-        rows.collect::<Result<_, _>>()?
-    };
-    for kind in ["gil_holds", "gil_waits", "gil_open_ranges"] {
-        report.coverage.insert(kind.into(), 0);
-    }
-    if domains.is_empty() {
-        report.notes.push(
-            "No Python GIL trace; GIL ownership during waits is unknown. Capture with --trace=cuda,nvtx,python-gil.".into(),
-        );
-        return Ok(events);
-    }
-    let mut statement = db.prepare(
-        "SELECT n.start, n.end, n.globalTid, n.domainId, coalesce(n.text, s.value) \
-         FROM NVTX_EVENTS n LEFT JOIN StringIds s ON s.id = n.textId \
-         WHERE n.eventType = 59 AND coalesce(n.text, s.value) IN ('Holding GIL', 'Waiting for GIL') ORDER BY n.start",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, Option<i64>>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    })?;
-    let mut states = Vec::new();
-    for row in rows {
-        let (start, end, tid, domain, name) = row?;
-        if !domains.contains(&(tid & !THREAD_BITS, domain)) {
-            continue;
-        }
-        let Some(end) = end else {
-            *report.coverage.entry("gil_open_ranges".into()).or_default() += 1;
-            continue;
-        };
-        let kind = if name == "Holding GIL" {
-            "gil_holds"
-        } else {
-            "gil_waits"
-        };
-        *report.coverage.entry(kind.into()).or_default() += 1;
-        states.push(Scope {
-            name,
-            start_ns: start,
-            end_ns: end,
-            global_tid: tid,
-            batch_id: None,
-        });
-    }
-    if report.coverage["gil_open_ranges"] > 0 {
-        report
-            .notes
-            .push("Unclosed GIL ranges were omitted; capture boundaries may hide ownership or contention.".into());
-    }
-    if report.coverage["gil_holds"] == 0 {
-        report
-            .notes
-            .push("No closed GIL ownership intervals were captured.".into());
-    }
-    // Both lists are in time order: one pass through the GIL timeline keeps the
-    // intervals that can overlap the current or a nested wait.
-    let mut position = 0;
-    let mut active: Vec<Scope> = Vec::new();
-    let mut result = Vec::with_capacity(events.len());
-    for mut event in events {
-        if !is_host_wait(&event.name) {
-            result.push(event);
-            continue;
-        }
-        while position < states.len() && states[position].start_ns < event.end_ns {
-            if states[position].end_ns > event.start_ns {
-                active.push(states[position].clone());
-            }
-            position += 1;
-        }
-        active.retain(|state| state.end_ns > event.start_ns);
-        let holds: Vec<Scope> = active
-            .iter()
-            .filter(|state| {
-                state.name == "Holding GIL"
-                    && state.global_tid == event.global_tid
-                    && state.start_ns < event.end_ns
-            })
-            .cloned()
-            .collect();
-        let waiters: Vec<Scope> = active
-            .iter()
-            .filter(|state| {
-                state.name == "Waiting for GIL"
-                    && state.global_tid != event.global_tid
-                    && state.global_tid & !THREAD_BITS == event.global_tid & !THREAD_BITS
-                    && holds.iter().any(|hold| {
-                        event.start_ns.max(hold.start_ns).max(state.start_ns)
-                            < event.end_ns.min(hold.end_ns).min(state.end_ns)
-                    })
-            })
-            .cloned()
-            .collect();
-        event.gil = holds.into_iter().chain(waiters).collect();
-        result.push(event);
-    }
-    Ok(result)
 }

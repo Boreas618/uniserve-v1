@@ -97,10 +97,140 @@ def metadata(root: Path) -> dict:
         "--all-features",
         "--locked",
     ]
-    output = subprocess.run(command, cwd=root, capture_output=True, text=True)
+    try:
+        output = subprocess.run(
+            command, cwd=root, capture_output=True, text=True
+        )
+    except FileNotFoundError:
+        sys.exit(
+            f"FAIL `cargo` not found on PATH (needed by `{' '.join(command)}`)"
+        )
     if output.returncode != 0:
         sys.exit(f"FAIL {' '.join(command)}:\n{output.stderr}")
     return json.loads(output.stdout)
+
+
+def normal_graph(graph: dict, packages: dict) -> dict[str, set[str]]:
+    """Every resolved package's direct normal (non-dev/build) dependencies."""
+    edges: dict[str, set[str]] = {}
+    for node in graph["resolve"]["nodes"]:
+        name = packages[node["id"]]["name"]
+        deps = edges.setdefault(name, set())
+        for dependency in node["deps"]:
+            kinds = [kind["kind"] for kind in dependency["dep_kinds"]]
+            if any(kind is None for kind in kinds):
+                deps.add(packages[dependency["pkg"]]["name"])
+    return edges
+
+
+def reachable(start: str, edges: dict[str, set[str]]) -> set[str]:
+    """Transitive normal dependencies of `start`, excluding `start` itself."""
+    seen: set[str] = set()
+    stack = list(edges.get(start, ()))
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        stack.extend(edges.get(current, ()))
+    seen.discard(start)
+    return seen
+
+
+# Transitive and direct crate-layering boundaries verified structurally on the
+# `cargo metadata` graph so `rules.py` enforces full-workspace layering with
+# `unsafe`/`wrappers`/`disallowed`.
+DAEMON_FORBIDDEN = {
+    "engine",
+    "tensor",
+    "ops",
+    "weights",
+    "media",
+    "wasmtime",
+    "axum",
+    "datafusion",
+    "arrow",
+    "hf-hub",
+    "reqwest",
+    "zeromq",
+}
+STORAGE_FORBIDDEN = {"daemon", "engine", "tensor", "weights"}
+PLUGIN_FORBIDDEN = {
+    "daemon",
+    "engine",
+    "storage-server",
+    "hlse-cli",
+    "platform",
+    "wasmtime",
+}
+
+
+def check_configs_lockfile(root: Path, errors: list[str]) -> None:
+    """Check `configs/Cargo.lock` external crates against root `Cargo.lock`."""
+    configs_lock = root / "configs" / "Cargo.lock"
+    root_lock = root / "Cargo.lock"
+    if not configs_lock.is_file() or not root_lock.is_file():
+        return
+    with root_lock.open("rb") as file:
+        root_pkgs = {
+            (pkg["name"], pkg["version"])
+            for pkg in tomllib.load(file).get("package", [])
+        }
+    with configs_lock.open("rb") as file:
+        for pkg in tomllib.load(file).get("package", []):
+            if "source" not in pkg:
+                continue
+            key = (pkg["name"], pkg["version"])
+            if key not in root_pkgs:
+                errors.append(
+                    f"`configs/Cargo.lock` drifts from root `Cargo.lock`: "
+                    f"{pkg['name']} {pkg['version']}"
+                )
+
+
+def check_layers(
+    graph: dict,
+    packages: dict,
+    names: dict,
+    classes: dict[str, str],
+    errors: list[str],
+) -> None:
+    """Checks structural crate-layering boundaries from `cargo metadata`."""
+    edges = normal_graph(graph, packages)
+    workspace_names = set(names)
+
+    if "daemon" in names:
+        bad = sorted(reachable("daemon", edges) & DAEMON_FORBIDDEN)
+        if bad:
+            errors.append(
+                f"`daemon` reaches forbidden crates: {', '.join(bad)}"
+            )
+    if "engine" in names and "daemon" in reachable("engine", edges):
+        errors.append("`engine` depends on `daemon`")
+    if "storage-server" in names:
+        bad = sorted(reachable("storage-server", edges) & STORAGE_FORBIDDEN)
+        if bad:
+            errors.append(
+                f"`storage-server` reaches forbidden crates: {', '.join(bad)}"
+            )
+    if "tensor" in names:
+        bad = sorted(
+            (edges.get("tensor", set()) & workspace_names) - {"tensor"}
+        )
+        if bad:
+            errors.append(
+                f"`tensor` depends on workspace crates: {', '.join(bad)}"
+            )
+    if "weights" in names and "platform" in edges.get("weights", set()):
+        errors.append("`weights` directly depends on `platform`")
+    for crate, kind in sorted(classes.items()):
+        if kind != "plugin":
+            continue
+        bad = sorted(reachable(crate, edges) & PLUGIN_FORBIDDEN)
+        if bad:
+            errors.append(
+                f"plugin `{crate}` reaches forbidden crates: {', '.join(bad)}"
+            )
 
 
 def shipped_edges(graph: dict, packages: dict, members: dict) -> dict:
@@ -327,6 +457,8 @@ def main() -> int:
         print(f"wrote the clippy.toml of {len(configs)} plugin crates")
         return 0
     check_plugin_configs(configs, expected, root, errors)
+    check_layers(graph, packages, names, classes, errors)
+    check_configs_lockfile(root, errors)
 
     # A crate outside the served system reaches none of it: no served crate
     # ships one.
