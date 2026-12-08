@@ -13,17 +13,12 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "hlse_device_ops.cuh"
 #include "hlse_pdl.h"
 
 namespace {
 
-__device__ __forceinline__ float warp_reduce_sum(float v) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
+using hlse::warp_reduce_sum;
 
 __device__ __forceinline__ uint4 load_bf16x8(const __nv_bfloat16* ptr, bool aligned) {
     if (aligned) {

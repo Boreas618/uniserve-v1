@@ -145,14 +145,39 @@ int32_t refuse(char* error, const char* message) {
   return 1;
 }
 
+struct HandleCache {
+  std::mutex mutex;
+  std::map<int32_t, cudnnHandle_t> handles;
+
+  ~HandleCache() { clear(); }
+
+  void clear() {
+    const std::lock_guard<std::mutex> guard(mutex);
+    int device = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      for (auto& [dev, handle] : handles) {
+        (void)dev;
+        if (handle != nullptr) {
+          cudnnDestroy(handle);
+        }
+      }
+    }
+    handles.clear();
+  }
+};
+
+HandleCache& handle_cache() {
+  static HandleCache cache;
+  return cache;
+}
+
 /// One device's cuDNN handle, created once per process: the handle holds no
 /// per-launch state and is not cheap to make. Inside a capture (`capturing`) a handle no
 /// earlier call created is refused: creating one is host work a capture cannot record.
 cudnnHandle_t handle_of(int32_t device, bool capturing, char* error, int32_t* status) {
-  static std::mutex mutex;
-  static std::map<int32_t, cudnnHandle_t> handles;
-  const std::lock_guard<std::mutex> guard(mutex);
-  if (const auto found = handles.find(device); found != handles.end()) {
+  HandleCache& cache = handle_cache();
+  const std::lock_guard<std::mutex> guard(cache.mutex);
+  if (const auto found = cache.handles.find(device); found != cache.handles.end()) {
     return found->second;
   }
   if (capturing) {
@@ -170,7 +195,7 @@ cudnnHandle_t handle_of(int32_t device, bool capturing, char* error, int32_t* st
     *status = refuse(error, "cudnnCreate failed for this convolution's device");
     return nullptr;
   }
-  handles[device] = handle;
+  cache.handles[device] = handle;
   *status = 0;
   return handle;
 }
@@ -184,15 +209,40 @@ struct Executable {
   bool staged = false;
 };
 
+struct ExecutableCache {
+  std::mutex mutex;
+  std::map<std::string, Executable> executables;
+
+  ~ExecutableCache() { clear(); }
+
+  void clear() {
+    const std::lock_guard<std::mutex> guard(mutex);
+    int device = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      for (auto& [key, exec] : executables) {
+        (void)key;
+        if (exec.descriptor != nullptr) {
+          cudnnBackendDestroyDescriptor(exec.descriptor);
+        }
+      }
+    }
+    executables.clear();
+  }
+};
+
+ExecutableCache& executable_cache() {
+  static ExecutableCache cache;
+  return cache;
+}
+
 /// The executable of a shape, from the process's cache or from cuDNN's heuristic. Inside a
 /// capture (`capturing`) only the cache is read: a shape it lacks is refused, because building
 /// an executable is host work a capture cannot record.
 Executable executable_of(const hlse_conv_call& call, const std::string& key,
                          cudnnHandle_t handle, bool capturing, char* error, int32_t* status) {
-  static std::mutex mutex;
-  static std::map<std::string, Executable> executables;
-  const std::lock_guard<std::mutex> guard(mutex);
-  if (const auto found = executables.find(key); found != executables.end()) {
+  ExecutableCache& cache = executable_cache();
+  const std::lock_guard<std::mutex> guard(cache.mutex);
+  if (const auto found = cache.executables.find(key); found != cache.executables.end()) {
     return found->second;
   }
   if (capturing) {
@@ -652,7 +702,7 @@ Executable executable_of(const hlse_conv_call& call, const std::string& key,
       workspace > 0) {
     made.workspace = static_cast<size_t>(workspace);
   }
-  executables.emplace(key, made);
+  cache.executables.emplace(key, made);
   *status = 0;
   return made;
 }
@@ -1098,4 +1148,9 @@ extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
     }
   }
   return 0;
+}
+
+extern "C" void hlse_unload() {
+  executable_cache().clear();
+  handle_cache().clear();
 }

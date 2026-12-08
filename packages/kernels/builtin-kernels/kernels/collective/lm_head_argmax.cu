@@ -36,6 +36,7 @@
 #include <exception>
 
 #include "lm_head_argmax.h"
+#include "hlse_device.h"
 #include "hlse_plan.h"
 #include "hlse_pdl.h"
 
@@ -633,21 +634,8 @@ int refuse(hlse_lm_head_argmax_call* call, const char* message) {
 // which the launch refuses: the grid is sized to keep every CTA co-resident, which only the
 // device's own count guarantees. The plan entry fills it before any capture of a launch.
 int cached_sm_count() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
-    return 0;
-  }
-  int count = counts[device].load(std::memory_order_relaxed);
-  if (count > 0) {
-    return count;
-  }
-  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-      count <= 0) {
-    return 0;
-  }
-  counts[device].store(count, std::memory_order_relaxed);
-  return count;
+  static hlse::SmCountCache cache;
+  return cache.current();
 }
 
 // The CTAs of the single-rank kernel the current device holds resident at once: its
@@ -656,14 +644,17 @@ int cached_sm_count() {
 // device, read once per device (the plan entry reads it before any capture of a launch); `0`
 // when the multiprocessor count or the occupancy cannot be read, which the caller refuses.
 int resident_local_ctas() {
-  static std::atomic<int> counts[64]{};
+  static hlse::PerDevice<std::atomic<int>> counts;
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+  if (cudaGetDevice(&device) != cudaSuccess) {
     return 0;
   }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached > 0) {
-    return cached;
+  std::atomic<int>* slot = counts.of(device);
+  if (slot != nullptr) {
+    int cached = slot->load(std::memory_order_relaxed);
+    if (cached > 0) {
+      return cached;
+    }
   }
   const int sms = cached_sm_count();
   int blocks_per_sm = 0;
@@ -673,11 +664,13 @@ int resident_local_ctas() {
       blocks_per_sm < 1) {
     return 0;
   }
-  cached = sms * blocks_per_sm;
+  int cached = sms * blocks_per_sm;
   if (cached > kMaxLocalCtas) {
     cached = kMaxLocalCtas;
   }
-  counts[device].store(cached, std::memory_order_relaxed);
+  if (slot != nullptr) {
+    slot->store(cached, std::memory_order_relaxed);
+  }
   return cached;
 }
 

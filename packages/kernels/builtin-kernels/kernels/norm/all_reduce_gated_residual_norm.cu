@@ -65,6 +65,8 @@
 #include <type_traits>
 
 #include "all_reduce_gated_residual_norm.h"
+#include "hlse_device.h"
+#include "hlse_device_ops.cuh"
 #include "hlse_plan.h"
 #include "hlse_pdl.h"
 
@@ -196,17 +198,9 @@ __device__ __forceinline__ void gpu_mc_barrier_subset(
   }
 }
 
-__device__ __forceinline__ float warp_reduce_sum_f32(float val) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    val += __shfl_xor_sync(0xffffffffu, val, offset);
-  }
-  return val;
-}
-
 template <int kWarps>
 __device__ __forceinline__ float block_reduce_sum(float val, float* slot, int warp, int lane) {
-  const float w = warp_reduce_sum_f32(val);
+  const float w = hlse::warp_reduce_sum(val);
   if (lane == 0) {
     slot[warp] = w;
   }
@@ -1765,22 +1759,12 @@ int32_t refuse(hlse_all_reduce_gated_residual_norm_call* call, const char* messa
 bool aligned(const void* pointer) { return reinterpret_cast<uintptr_t>(pointer) % 16 == 0; }
 
 int sms_count() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+  static hlse::SmCountCache cache;
+  const int multiprocessors = cache.current();
+  if (multiprocessors <= 0) {
     return 0;
   }
-  int cached = counts[device].load(std::memory_order_relaxed);
-  if (cached == 0) {
-    int multiprocessors = 0;
-    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) !=
-        cudaSuccess) {
-      return 0;
-    }
-    cached = multiprocessors < kMaxSms ? multiprocessors : kMaxSms;
-    counts[device].store(cached, std::memory_order_relaxed);
-  }
-  return cached;
+  return multiprocessors < kMaxSms ? multiprocessors : kMaxSms;
 }
 
 template <typename... Args>

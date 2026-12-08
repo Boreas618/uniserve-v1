@@ -43,6 +43,7 @@
 
 #include "lamport.cuh"
 #include "markov_chain.h"
+#include "hlse_device.h"
 #include "hlse_plan.h"
 #include "hlse_pdl.h"
 
@@ -460,21 +461,8 @@ int refuse(hlse_markov_chain_call* call, const char* message) {
 
 // The current device's multiprocessor count, read once per device; `0` when it cannot be read.
 int multiprocessors() {
-  static std::atomic<int> counts[64]{};
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
-    return 0;
-  }
-  int count = counts[device].load(std::memory_order_relaxed);
-  if (count > 0) {
-    return count;
-  }
-  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-      count <= 0) {
-    return 0;
-  }
-  counts[device].store(count, std::memory_order_relaxed);
-  return count;
+  static hlse::SmCountCache cache;
+  return cache.current();
 }
 
 // Raises the dynamic shared memory the kernel instance may take on the current device to its
@@ -482,23 +470,20 @@ int multiprocessors() {
 // the device finds it raised and changes nothing (the plan entry raises it before any capture).
 template <int NT, int NRanks, bool Rounded>
 cudaError_t raise_shared_memory() {
-  static std::atomic<bool> raised[64]{};
+  static hlse::OncePerDevice raised;
   int device = 0;
   cudaError_t err = cudaGetDevice(&device);
   if (err != cudaSuccess) {
     return err;
   }
-  if (device < 0 || device >= 64) {
-    return cudaErrorInvalidDevice;
-  }
-  if (raised[device].load(std::memory_order_acquire)) {
+  if (raised.is_set(device)) {
     return cudaSuccess;
   }
   err = cudaFuncSetAttribute(
       reinterpret_cast<const void*>(hlse_markov_chain_kernel<NT, NRanks, Rounded>),
       cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(Smem<NT>)));
   if (err == cudaSuccess) {
-    raised[device].store(true, std::memory_order_release);
+    raised.mark_set(device);
   }
   return err;
 }
