@@ -99,6 +99,11 @@ pub(in crate::scheduler) struct Bound {
     /// refuses a shrink while a place it holds reaches past it, so a refused resize is asked
     /// again only after a `Freed`.
     freed: bool,
+    /// Arena reach (in `part_bytes` units) observed when `approach_bounds` last submitted
+    /// `Request::Resize` (`u64::MAX` before the initial resize): intra-segment `Completion::Freed`
+    /// events that leave `reach` in the same top unit past `bytes` cannot shrink even one unit
+    /// and must not spam `Request::Resize` + `relist_shrunk` (`Request::List`) storms.
+    last_resize_reach_units: u64,
     /// The requests that held a place when the bound began and still run: they may map cached
     /// blocks past the bound, which no request admitted since maps. Once the last left, the
     /// shrink may evict every cached block past the bound.
@@ -273,6 +278,7 @@ impl Scheduler {
             deadline: None,
             reply: None,
             freed: false,
+            last_resize_reach_units: u64::MAX,
             mapping: BTreeSet::new(),
             yields: false,
             held_at_start: HashSet::new(),
@@ -308,6 +314,7 @@ impl Scheduler {
             deadline: Some(deadline),
             reply: Some(reply),
             freed: true,
+            last_resize_reach_units: u64::MAX,
             mapping,
             yields,
             held_at_start,
@@ -507,11 +514,19 @@ impl Scheduler {
                 self.bounds[index].reply.is_some(),
                 self.bounds[index].yields,
             );
+            let part = self.part(arena);
+            let (reach_bytes, _) = self.allocator.reach(arena);
+            let reach_units = reach_bytes.div_ceil(part);
             let freed_relevant = match freed {
                 None => true,
-                Some(pages) if is_bound => pages
-                    .iter()
-                    .any(|p| p.arena == arena && p.offset.saturating_add(p.bytes) > bytes),
+                Some(pages) if is_bound => {
+                    let any_past = pages
+                        .iter()
+                        .any(|p| p.arena == arena && p.offset.saturating_add(p.bytes) > bytes);
+                    let unit_dropped = reach_bytes <= bytes
+                        || reach_units < self.bounds[index].last_resize_reach_units;
+                    any_past && unit_dropped
+                }
                 Some(pages) => !pages.is_empty(),
             };
             self.bounds[index].freed |= freed_relevant;
@@ -557,6 +572,7 @@ impl Scheduler {
             }
             if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
                 bound.freed = false;
+                bound.last_resize_reach_units = reach_units;
             }
             self.submit_resize(arena, bytes, Owed::Bound { evicts: cached });
             index += 1;
@@ -1452,6 +1468,234 @@ mod tests {
             })
             .expect("Resize must proceed immediately after pre-resize Store fails with Shortage");
         push_completion(&mut pool, resize_id, Completion::Resized { bytes: PAGE });
+        sched.step();
+        assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
+    }
+
+    /// Under a non-yielding bound whose arena reach lies in a top unit containing multiple pages,
+    /// freeing an individual page inside that same top unit (`reach_units` unchanged) must NOT
+    /// re-submit redundant `Request::Resize` (and `relist_shrunk` `Request::List`) calls; once the
+    /// last page in that top unit frees and `reach_units` drops, `Request::Resize` fires at once.
+    #[test]
+    fn non_yielding_bound_skips_intra_segment_freed_resizes_until_reach_unit_drops() {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+
+        let part = 2 * PAGE;
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: part,
+                    part_bytes: part,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 4), (1, 4)],
+            segments: vec![Segments::default(), Segments::default()],
+            limits: vec![4, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+        let mut cap = capacity();
+        cap.call_window = 1;
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            1,
+            BTreeMap::new(),
+        )
+        .remove(0);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(TestExecutor::default()),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("scheduler builds on CPU");
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Seed 2 pages inside unit 3 (`[6*PAGE, 8*PAGE)`) so `reach_units == 4`.
+        let page_a = Page {
+            arena: 0,
+            offset: 6 * PAGE,
+            bytes: PAGE,
+        };
+        let page_b = Page {
+            arena: 0,
+            offset: 7 * PAGE,
+            bytes: PAGE,
+        };
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(0),
+                demands: Vec::new(),
+                held: Some(vec![page_a, page_b]),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        // Start a non-yielding bound (`4 -> 1` unit): answer initial `Lease`, short `Resize`, and
+        // `relist_shrunk` `List`.
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            1,
+            Instant::now() + Duration::from_secs(30),
+            false,
+            bound_tx,
+        ));
+        for _ in 0..3 {
+            sched.step();
+            let batch = drain_requests(&mut pool);
+            if batch.is_empty() {
+                break;
+            }
+            for (id, req) in batch {
+                match req {
+                    PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                    PoolRequest::Resize { arena: 0, .. } => {
+                        push_completion(&mut pool, id, Completion::Resized { bytes: 4 * part });
+                    }
+                    PoolRequest::List => {
+                        push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // (1) Freeing `page_a` leaves `page_b` at `7*PAGE..8*PAGE` (`reach_units` still `4`):
+        //     must NOT emit redundant `Request::Resize` or `Request::List`.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Freed {
+                pages: vec![page_a],
+            },
+        );
+        sched.step();
+        let intra_reqs = drain_requests(&mut pool);
+        assert!(
+            !intra_reqs
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Resize { .. } | PoolRequest::List)),
+            "intra-segment Freed must not spam Resize/List while reach_units is unchanged: {intra_reqs:?}"
+        );
+
+        // (2) Freeing `page_b` drops `reach_units` (`4 -> 0 <= 1`): `Request::Resize(0, part)`
+        //     must fire immediately and settle `Bounded::Reached(1)`.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Freed {
+                pages: vec![page_b],
+            },
+        );
+        sched.step();
+        let after_unit_drop = drain_requests(&mut pool);
+        let resize_id = after_unit_drop
+            .iter()
+            .find_map(|(id, req)| {
+                matches!(
+                    req,
+                    PoolRequest::Resize {
+                        arena: 0,
+                        bytes
+                    } if *bytes == part
+                )
+                .then_some(*id)
+            })
+            .expect("Resize must fire immediately once reach_units drops");
+        push_completion(&mut pool, resize_id, Completion::Resized { bytes: part });
         sched.step();
         assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
     }

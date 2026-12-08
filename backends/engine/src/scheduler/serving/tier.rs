@@ -787,7 +787,11 @@ impl Scheduler {
                     self.stored(skipped);
                 }
                 self.store_copies.insert(number.0, copied.clone());
-                self.pending_carriers.insert(*group, true);
+                // Background D2H `Store` copies piggyback on the next real decode batch while
+                // `in_flight > 0` (landing asynchronously via the runner's lander thread without
+                // firing a synchronous empty carrier that blocks `Job::Stamp`), and still launch
+                // an immediate empty carrier whenever the group is idle (`in_flight == 0`).
+                self.pending_carriers.entry(*group).or_insert(false);
             }
             // Answered at once, the store copied nothing but the keys it names.
             (Some(runtime::Request::Store { keys, .. }), Completion::Stored { keys: held }) => {
@@ -2555,5 +2559,97 @@ mod tests {
             ),
             "superseded decode checkpoint must evict directly: {reqs_c:?}"
         );
+    }
+
+    /// Background D2H `Request::Store` copies (`Completion::Copy`) must piggyback on active decode
+    /// batches while `in_flight > 0` (avoiding synchronous empty-carrier waits that block
+    /// `Job::Stamp` on the worker thread), and must emit an empty carrier immediately once the
+    /// group becomes idle (`in_flight == 0`) so offload/drain never deadlocks.
+    #[test]
+    fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
+        let (mut sched, mut pool, submitted, _stamped) = make_hybrid_scheduler();
+        sched.groups[0].config.queue_depth = 2;
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        let (host_tx, host_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0], None, host_tx));
+        sched.step();
+        assert_eq!(host_rx.try_recv(), Ok(()));
+
+        // Learn one cached block in class 0 and trigger a host-tier `DemoteUnheld` store.
+        let key = Key([0x42; 32]);
+        sched.apply(Message::Relist);
+        sched.step();
+        let list_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(id))
+            .expect("Relist submits Request::List");
+        push_completion(
+            &mut pool,
+            list_id,
+            Completion::Listing {
+                keys: vec![(key, 0, 16, 0, 1, 0)],
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DemoteUnheld(0, vec![key], demote_tx));
+        sched.step();
+        let store_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(
+                    req,
+                    PoolRequest::Store {
+                        ref keys,
+                        tier: Medium::Host,
+                        ..
+                    } if keys.contains(&key)
+                )
+                .then_some(id)
+            })
+            .expect("DemoteUnheld submits Request::Store");
+
+        // (1) While a real decode batch is in flight (`in_flight == 1 < depth == 2`), answering
+        //     `Request::Store` with `Completion::Copy` must NOT launch an empty carrier batch.
+        sched.groups[0].in_flight = 1;
+        submitted.lock().unwrap().clear();
+        push_completion(
+            &mut pool,
+            store_id,
+            Completion::Copy {
+                group: GroupId(0),
+                keys: vec![key],
+                from: Vec::new(),
+                to: Vec::new(),
+                encodings: None,
+                parts: Vec::new(),
+            },
+        );
+        sched.step();
+        assert!(
+            submitted.lock().unwrap().is_empty(),
+            "background Store copy must piggyback while in_flight > 0 instead of launching an empty carrier"
+        );
+        assert_eq!(
+            sched.pending_carriers.get(&GroupId(0)),
+            Some(&false),
+            "pending_carriers must stay non-urgent while waiting for next real batch or idle"
+        );
+
+        // (2) Once the group becomes idle (`in_flight == 0`), the very next step launches one
+        //     empty carrier batch so background host stores drain with zero deadlock.
+        sched.groups[0].in_flight = 0;
+        sched.step();
+        let batches = submitted.lock().unwrap();
+        assert_eq!(
+            batches.len(),
+            1,
+            "idle group must immediately launch one empty carrier batch for pending Store copy"
+        );
+        assert_eq!(batches[0].shape.rows, 0);
+        assert!(!sched.pending_carriers.contains_key(&GroupId(0)));
     }
 }

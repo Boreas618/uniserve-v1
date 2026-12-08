@@ -341,10 +341,10 @@ impl Scheduler {
             need.add_all(&class.places, class.demand);
         }
         // When an active `Message::Bound` (`reply.is_some()`) still has movable pages extending
-        // strictly past `bound_bytes`, include their exact per-size counts in `need` so the page
-        // reserve evicts only the exact shortfall of oldest LRU unheld blocks below `bound_bytes`
-        // required for periodic `migrate(&[])` (`Slabs::evacuate_tail`) to compact them below the
-        // bound without waiting for long-running requests to finish.
+        // strictly past `bound_bytes`, include a bounded sliding window of their per-size counts
+        // in `need` so the page reserve keeps `Slabs::evacuate_tail` continuously fed below
+        // `bound_bytes` without dumping thousands of blocks into a single-step eviction/offload
+        // burst on multi-hundred-segment switch reclaims.
         for (bound_arena, bound_bytes) in self.active_bounds() {
             let tail_counts = self
                 .allocator
@@ -359,7 +359,8 @@ impl Scheduler {
                     .filter(|&(arena, bytes, _)| arena == bound_arena && bytes == page_bytes)
                     .max_by_key(|&(_, _, align)| align);
                 if let Some(size) = target_size {
-                    need.add(size, count);
+                    let window = self.bound_tail_evac_window(page_bytes, horizon as u64);
+                    need.add(size, count.min(window));
                 }
             }
         }
@@ -466,6 +467,10 @@ impl Scheduler {
         for class in &ro_classes {
             ro_need.add_all(&class.places, class.demand);
         }
+        let horizon = self
+            .groups
+            .get(index)
+            .map_or(2, |group| group.config.queue_depth.max(1) + 1) as u64;
         let active_bounds = self.active_bounds();
         for &(bound_arena, bound_bytes) in &active_bounds {
             let tail_counts = self
@@ -481,7 +486,8 @@ impl Scheduler {
                     .filter(|&(arena, bytes, _)| arena == bound_arena && bytes == page_bytes)
                     .max_by_key(|&(_, _, align)| align);
                 if let Some(size) = target_size {
-                    ro_need.add(size, count);
+                    let window = self.bound_tail_evac_window(page_bytes, horizon);
+                    ro_need.add(size, count.min(window));
                 }
             }
         }
@@ -618,12 +624,32 @@ impl Scheduler {
         has_free_seg || has_unheld
     }
 
-    /// Whether immutable arena `ro` is still waiting on initial or post-switch segment growth
-    /// (`ro` currently maps zero bytes or carries outstanding `Message::Growing` growth), so
-    /// proactive or reactive immutable-arena relief must wait for growth instead of evicting
-    /// freshly seeded or active prefix-cache blocks from `Serving`.
+    /// Sliding per-size page window below a shrinking `Message::Bound` kept ready for periodic
+    /// `migrate(&[])` (`Slabs::evacuate_tail`): bounded to one modest host-offload wave
+    /// (`copy_budget / 8` bytes, clamped to `[horizon, 64]` pages) so large switch reclaims
+    /// replenish room incrementally as compaction advances instead of dumping thousands of blocks
+    /// into `pending_stores` in one step.
+    fn bound_tail_evac_window(&self, page_bytes: u64, horizon: u64) -> u64 {
+        const MAX_BOUND_TAIL_WINDOW_PAGES: u64 = 64;
+
+        let page = page_bytes.max(1);
+        let target_bytes = (self.budget.copy_budget / 8).max(page);
+        let by_bytes = target_bytes / page;
+        let min_pages = horizon.clamp(1, MAX_BOUND_TAIL_WINDOW_PAGES);
+        by_bytes.clamp(min_pages, MAX_BOUND_TAIL_WINDOW_PAGES)
+    }
+
+    /// Whether immutable arena `ro` is still waiting on initial or cross-layout post-switch
+    /// segment growth (`ro` currently maps zero bytes, or carries outstanding `Message::Growing`
+    /// growth while unshared with any co-resident predecessor, `region_sessions(ro) <= 1`).
+    ///
+    /// When a same-layout successor shares an already-populated `kv_ro` (`bytes(ro) > 0` and
+    /// `region_sessions(ro) >= 2`) while waiting for its predecessor to retire, cold unheld
+    /// blocks in `kv_ro` must recycle in place (with `AdoptedHolders` protecting active shared
+    /// prefixes) so `kv_rw` does not fill with unpublished commits and stall decode.
     fn immutable_awaiting_growth(&self, ro: u32) -> bool {
-        self.allocator.bytes(ro) == 0 || self.growth.contains_key(&ro)
+        self.allocator.bytes(ro) == 0
+            || (self.growth.contains_key(&ro) && self.region_sessions(ro) <= 1)
     }
 
     /// Whether immutable arena `ro` on group `index` still has cold unheld cached blocks or
