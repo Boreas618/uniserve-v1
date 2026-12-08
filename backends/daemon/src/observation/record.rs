@@ -4,8 +4,8 @@
 //! The daemon itself executes no wasm probes; probe samples reported by
 //! engine schedulers (`SchedulerStats::samples`) are stored directly as time series.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use proto::admin::{ManagedProcess, Rates};
@@ -21,9 +21,27 @@ use super::{Error, Fields, Kind, Labels, Store};
 #[derive(Clone)]
 pub(crate) struct Recorder {
     inner: Arc<Shared>,
+    /// Unique identifier of this writer (`0` for the deployment's root recorder, positive for
+    /// each engine target created via [`Self::target`]). Used to aggregate per-engine queue
+    /// gauges across overlapping predecessor/successor engines on the same `(replica, scheduler)`.
+    target_id: u64,
     /// The series an engine's reports wrote through this recorder, which [`Self::retire`] marks
     /// stale once the engine ended; `None` for the deployment's own writer ([`Self::target`]).
     reported: Option<Arc<std::sync::Mutex<Reported>>>,
+}
+
+/// Queue occupancy last reported by one engine target for a `(replica, scheduler)` slot.
+#[derive(Clone, Default)]
+struct QueueOccupancy {
+    running: u64,
+    waiting: u64,
+    queued_tokens: u64,
+    revision: u64,
+    /// Weak handle to the owning target's [`Reported`] record so a retiring peer that re-emits
+    /// surviving summed gauges advances the surviving targets' `last` timestamp, allowing their
+    /// own future [`Recorder::retire`] to mark the re-emitted series stale even without another
+    /// intervening report.
+    reported: Option<Weak<std::sync::Mutex<Reported>>>,
 }
 
 /// What one engine reported: the metrics it wrote, the `replica` label values of its series,
@@ -33,6 +51,7 @@ pub(crate) struct Recorder {
 struct Reported {
     names: std::collections::BTreeSet<String>,
     replicas: std::collections::BTreeSet<String>,
+    schedulers: std::collections::BTreeSet<Scheduler>,
     last: Option<SystemTime>,
     /// How many of each checker's kept refusals this target appended as events, by epoch and
     /// checker: an engine states every kept refusal in each report ([`Recorder::conformance`]).
@@ -43,6 +62,15 @@ struct Shared {
     store: Store,
     /// The revision the deployment serves: the one the last change converged to.
     revision: Arc<AtomicU64>,
+    /// Monotonic counter assigning a unique ID to each engine target created by [`Recorder::target`].
+    next_target: AtomicU64,
+    /// Per-`(replica, scheduler)` live queue occupancy keyed by `target_id`, summed when writing
+    /// `num_requests_running`, `num_requests_waiting`, `hlse_scheduler_running_requests`,
+    /// `hlse_scheduler_waiting_requests`, and `hlse_scheduler_queued_prompt_tokens` so overlapping
+    /// draining and serving engines never overwrite each other's gauges during hot switchovers.
+    scheduler_queues: std::sync::Mutex<
+        std::collections::BTreeMap<Scheduler, std::collections::BTreeMap<u64, QueueOccupancy>>,
+    >,
     /// What the statistics log line states.
     log: StatsLog,
     /// The names of the metrics probes wrote, reported by engine schedulers.
@@ -114,7 +142,7 @@ fn record_samples(
 }
 
 /// Where in the deployment a scheduler's report was measured.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Scheduler {
     pub(crate) replica: u32,
     pub(crate) scheduler: u32,
@@ -137,10 +165,13 @@ impl Recorder {
             inner: Arc::new(Shared {
                 store,
                 revision: Arc::new(AtomicU64::new(revision)),
+                next_target: AtomicU64::new(1),
+                scheduler_queues: std::sync::Mutex::new(std::collections::BTreeMap::new()),
                 log: StatsLog::default(),
                 probed: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
                 requests: Counters::default(),
             }),
+            target_id: 0,
             reported: None,
         }
     }
@@ -157,6 +188,7 @@ impl Recorder {
     pub(crate) fn target(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            target_id: self.inner.next_target.fetch_add(1, Ordering::Relaxed),
             reported: Some(Arc::default()),
         }
     }
@@ -164,25 +196,87 @@ impl Recorder {
     /// Marks stale the series this target's engine reported ([`Self::target`]), as a Prometheus
     /// server marks a gone target's series: once the engine ended, its gauges, counters and
     /// histograms leave `/metrics` and keep their history. A series another engine of the same
-    /// replica wrote after this one's last report is that engine's, and stays. Does nothing for
-    /// the deployment's own writer.
+    /// replica wrote after this one's last report is that engine's, and stays. If another live
+    /// engine target still reports on the same `(replica, scheduler)`, removes this target's
+    /// queue contribution and immediately refreshes the summed queue gauges so they stay live
+    /// without oscillating to zero. Does nothing for the deployment's own writer.
     pub(crate) fn retire(&self) {
         let Some(reported) = &self.reported else {
             return;
         };
         let reported = std::mem::take(&mut *service::lock(reported));
-        let Some(last) = reported.last else {
-            return;
-        };
-        // A series whose latest write is at or before the engine's last one is the engine's.
-        let before = last + Duration::from_nanos(1);
-        let replicas = &reported.replicas;
-        for name in &reported.names {
-            self.inner.store.mark_stale(name, before, |labels| {
-                labels
-                    .get("replica")
-                    .is_some_and(|replica| replicas.contains(replica))
-            });
+
+        // Remove this target's per-scheduler queue contribution and snapshot any surviving
+        // targets' summed queue gauges so we can refresh them after `mark_stale`.
+        let mut surviving = Vec::new();
+        {
+            let mut queues = service::lock(&self.inner.scheduler_queues);
+            for at in &reported.schedulers {
+                let mut remove_slot = false;
+                if let Some(by_target) = queues.get_mut(at) {
+                    by_target.remove(&self.target_id);
+                    if by_target.is_empty() {
+                        remove_slot = true;
+                    } else {
+                        let mut running = 0_u64;
+                        let mut waiting = 0_u64;
+                        let mut queued = 0_u64;
+                        let mut revision = 0_u64;
+                        let mut peers = Vec::with_capacity(by_target.len());
+                        for occ in by_target.values() {
+                            running = running.saturating_add(occ.running);
+                            waiting = waiting.saturating_add(occ.waiting);
+                            queued = queued.saturating_add(occ.queued_tokens);
+                            revision = revision.max(occ.revision);
+                            if let Some(peer) = &occ.reported {
+                                peers.push(Weak::clone(peer));
+                            }
+                        }
+                        surviving.push((*at, running, waiting, queued, revision, peers));
+                    }
+                }
+                if remove_slot {
+                    queues.remove(at);
+                }
+            }
+        }
+
+        if let Some(last) = reported.last {
+            // A series whose latest write is at or before the engine's last one is the engine's.
+            let before = last + Duration::from_nanos(1);
+            let replicas = &reported.replicas;
+            for name in &reported.names {
+                self.inner.store.mark_stale(name, before, |labels| {
+                    labels
+                        .get("replica")
+                        .is_some_and(|replica| replicas.contains(replica))
+                });
+            }
+        }
+
+        // Re-emit summed queue gauges for any `(replica, scheduler)` where another engine target
+        // is still active, keeping their series live even if the retiring engine wrote last.
+        for (at, running, waiting, queued, revision, peers) in surviving {
+            let labels = at.labels();
+            for (name, value) in [
+                ("num_requests_running", running as f64),
+                ("num_requests_waiting", waiting as f64),
+                ("hlse_scheduler_running_requests", running as f64),
+                ("hlse_scheduler_waiting_requests", waiting as f64),
+                ("hlse_scheduler_queued_prompt_tokens", queued as f64),
+            ] {
+                written(name, self.inner.store.set(name, &labels, revision, value));
+            }
+            let refreshed_at = self.inner.store.now();
+            for peer in peers {
+                if let Some(peer_reported) = peer.upgrade() {
+                    let mut guard = service::lock(&peer_reported);
+                    guard.last = Some(match guard.last {
+                        Some(prev) => prev.max(refreshed_at),
+                        None => refreshed_at,
+                    });
+                }
+            }
         }
     }
 
@@ -260,35 +354,68 @@ impl Recorder {
 
     /// Records one scheduler's interval report under where it was measured.
     pub(crate) fn scheduler(&self, at: Scheduler, stats: &SchedulerStats) {
-        self.inner.log.scheduler(at.replica, at.scheduler, stats);
-
         let labels = at.labels();
         let revision = stats.revision;
         self.samples(&labels, revision, &stats.samples);
         let seconds = |us: u64| us as f64 * 1e-6;
 
+        // Track queue occupancy per active engine target and sum across concurrent targets on
+        // the same `(replica, scheduler)` so overlapping predecessor and successor engines during
+        // hot switchovers report `old + new` continuously instead of oscillating between `0` and
+        // `N`. Write the summed queue gauges under the highest active revision on `at` so
+        // concurrent cross-revision targets update a single active bucket cleanly.
+        if let Some(reported) = &self.reported {
+            service::lock(reported).schedulers.insert(at);
+        }
+        let (total_running, total_waiting, total_queued, queue_revision) = {
+            let mut queues = service::lock(&self.inner.scheduler_queues);
+            let by_target = queues.entry(at).or_default();
+            by_target.insert(
+                self.target_id,
+                QueueOccupancy {
+                    running: stats.num_running_reqs,
+                    waiting: stats.num_waiting_reqs,
+                    queued_tokens: stats.queued_tokens,
+                    revision,
+                    reported: self.reported.as_ref().map(Arc::downgrade),
+                },
+            );
+            by_target
+                .values()
+                .fold((0_u64, 0_u64, 0_u64, 0_u64), |(r, w, q, rev), occ| {
+                    (
+                        r.saturating_add(occ.running),
+                        w.saturating_add(occ.waiting),
+                        q.saturating_add(occ.queued_tokens),
+                        rev.max(occ.revision),
+                    )
+                })
+        };
+        self.inner.log.scheduler(
+            at.replica,
+            at.scheduler,
+            total_running,
+            total_waiting,
+            stats,
+        );
+
         // vLLM's queue gauges (`vllm/v1/metrics/loggers.py`, without the `vllm:` prefix) state
         // the scheduler as its report leaves, as the `hlse_` ones do: a report leaves every
         // period whether or not a step ran, so an idle scheduler reads none running.
         for (name, value) in [
-            ("num_requests_running", stats.num_running_reqs as f64),
-            ("num_requests_waiting", stats.num_waiting_reqs as f64),
-            (
-                "hlse_scheduler_running_requests",
-                stats.num_running_reqs as f64,
-            ),
-            (
-                "hlse_scheduler_waiting_requests",
-                stats.num_waiting_reqs as f64,
-            ),
+            ("num_requests_running", total_running as f64),
+            ("num_requests_waiting", total_waiting as f64),
+            ("hlse_scheduler_running_requests", total_running as f64),
+            ("hlse_scheduler_waiting_requests", total_waiting as f64),
+            ("hlse_scheduler_queued_prompt_tokens", total_queued as f64),
+        ] {
+            self.set(name, &labels, queue_revision, value);
+        }
+        for (name, value) in [
             ("hlse_kv_cache_usage_ratio", stats.prefix_cache_usage),
             (
                 "hlse_scheduler_queue_wait_max_seconds",
                 seconds(stats.max_queue_wait_us),
-            ),
-            (
-                "hlse_scheduler_queued_prompt_tokens",
-                stats.queued_tokens as f64,
             ),
         ] {
             self.set(name, &labels, revision, value);
@@ -1273,6 +1400,168 @@ mod tests {
             let last = stats.series(name).window(span).last();
             assert_eq!(last, Some(0.0), "{name}");
         }
+    }
+
+    /// Overlapping predecessor and successor engine targets reporting on the same
+    /// `(replica, scheduler)` during a hot switchover sum their `running`/`waiting` gauges so
+    /// both `/metrics` and `Store::stats()` stay continuous at `old + new` instead of oscillating
+    /// between `0` and `16` (or double-counting across revisions), and retiring the draining
+    /// predecessor drops only its own contribution while keeping the successor's live series
+    /// intact until the successor itself retires.
+    #[test]
+    fn overlapping_engine_targets_sum_queue_gauges_across_switchover_and_retire() {
+        struct Manual(std::sync::Mutex<SystemTime>);
+        impl crate::observation::Clock for Manual {
+            fn now(&self) -> SystemTime {
+                *service::lock(&self.0)
+            }
+        }
+
+        let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+        let clock = Arc::new(Manual(std::sync::Mutex::new(origin)));
+        let tick = |secs: u64| {
+            *service::lock(&clock.0) = origin + Duration::from_secs(secs);
+        };
+        let store = Store::new(
+            Arc::clone(&clock) as Arc<dyn crate::observation::Clock>,
+            Retention::default(),
+        )
+        .unwrap();
+        let recorder = Recorder::new(store, 1);
+        let old = recorder.target();
+        let new = recorder.target();
+        let replica1 = recorder.target();
+        let at0 = Scheduler {
+            replica: 0,
+            scheduler: 0,
+        };
+        let at1 = Scheduler {
+            replica: 1,
+            scheduler: 0,
+        };
+        let report = |revision, running, waiting| SchedulerStats {
+            revision,
+            num_running_reqs: running,
+            num_waiting_reqs: waiting,
+            ..SchedulerStats::default()
+        };
+        let latest = |name: &str, replica: &str| {
+            recorder
+                .store()
+                .stats()
+                .series(name)
+                .label("replica", replica)
+                .label("scheduler", "0")
+                .window(Duration::from_secs(60))
+                .last()
+        };
+        let exposed = |name: &str, replica: &str| -> Option<f64> {
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+            rows.iter()
+                .find(|row| {
+                    row["name"] == name
+                        && row["labels"]["replica"] == replica
+                        && row["labels"]["scheduler"] == "0"
+                })
+                .and_then(|row| row["value"].as_f64())
+        };
+
+        // Steady state on predecessor (rev 1) + second replica: 16 on r0, 8 on r1.
+        tick(1);
+        old.scheduler(at0, &report(1, 16, 2));
+        replica1.scheduler(at1, &report(1, 8, 0));
+        assert_eq!(latest("num_requests_running", "0"), Some(16.0));
+        assert_eq!(exposed("num_requests_running", "0"), Some(16.0));
+        assert_eq!(latest("hlse_scheduler_running_requests", "0"), Some(16.0));
+        assert_eq!(latest("num_requests_waiting", "0"), Some(2.0));
+        // Distinct replicas still sum across label sets (16 + 8 = 24).
+        assert_eq!(
+            recorder
+                .store()
+                .stats()
+                .series("num_requests_running")
+                .window(Duration::from_secs(60))
+                .last(),
+            Some(24.0)
+        );
+
+        // Successor comes up empty (rev 2, 0 running) before migration: gauge stays 16 in both
+        // `/metrics` and `stats()`, never dipping to 0 or double-counting to 32.
+        tick(2);
+        new.scheduler(at0, &report(2, 0, 0));
+        assert_eq!(latest("num_requests_running", "0"), Some(16.0));
+        assert_eq!(exposed("num_requests_running", "0"), Some(16.0));
+        assert_eq!(latest("hlse_scheduler_running_requests", "0"), Some(16.0));
+        assert_eq!(exposed("hlse_scheduler_running_requests", "0"), Some(16.0));
+        assert_eq!(latest("num_requests_waiting", "0"), Some(2.0));
+        assert_eq!(
+            recorder
+                .store()
+                .stats()
+                .series("num_requests_running")
+                .window(Duration::from_secs(60))
+                .last(),
+            Some(24.0)
+        );
+
+        // Mid-drain split (6 on old, 10 on new) and full handoff (0 on old, 16 on new): both
+        // interleaved report orders stay constant at 16, including in `StatsLog`.
+        tick(3);
+        old.scheduler(at0, &report(1, 6, 0));
+        new.scheduler(at0, &report(2, 10, 1));
+        assert_eq!(latest("num_requests_running", "0"), Some(16.0));
+        assert_eq!(exposed("num_requests_running", "0"), Some(16.0));
+        assert_eq!(latest("num_requests_waiting", "0"), Some(1.0));
+
+        tick(4);
+        new.scheduler(at0, &report(2, 16, 1));
+        tick(5);
+        old.scheduler(at0, &report(1, 0, 0));
+        assert_eq!(latest("num_requests_running", "0"), Some(16.0));
+        assert_eq!(exposed("num_requests_running", "0"), Some(16.0));
+        assert_eq!(latest("hlse_scheduler_running_requests", "0"), Some(16.0));
+        assert_eq!(latest("num_requests_waiting", "0"), Some(1.0));
+        let log_line = recorder.log().take_line(1.0);
+        assert_eq!(log_line.running, 24);
+        assert_eq!(log_line.waiting, 1);
+
+        // Retiring the old engine at t=6 (after it wrote last at t=5) drops only its contribution
+        // and preserves the surviving successor's live series in `/metrics`.
+        tick(6);
+        old.retire();
+        assert_eq!(latest("num_requests_running", "0"), Some(16.0));
+        assert_eq!(exposed("num_requests_running", "0"), Some(16.0));
+        assert_eq!(exposed("hlse_scheduler_running_requests", "0"), Some(16.0));
+        assert_eq!(exposed("num_requests_waiting", "0"), Some(1.0));
+
+        // Retiring the surviving successor at t=7 with no intervening report still removes
+        // replica 0's re-emitted queue series cleanly from `/metrics`, leaving replica 1 intact.
+        tick(7);
+        new.retire();
+        assert_eq!(exposed("num_requests_running", "0"), None);
+        assert_eq!(exposed("hlse_scheduler_running_requests", "0"), None);
+        assert_eq!(exposed("num_requests_running", "1"), Some(8.0));
+
+        // Same-revision switchover (e.g. live resharding): predecessor and successor share rev 2.
+        let same_old = recorder.target();
+        let same_new = recorder.target();
+        tick(8);
+        same_old.scheduler(at0, &report(2, 12, 3));
+        tick(9);
+        same_new.scheduler(at0, &report(2, 0, 0));
+        assert_eq!(exposed("num_requests_running", "0"), Some(12.0));
+        assert_eq!(latest("num_requests_running", "0"), Some(12.0));
+        tick(10);
+        same_new.scheduler(at0, &report(2, 12, 3));
+        same_old.scheduler(at0, &report(2, 0, 0));
+        assert_eq!(exposed("num_requests_running", "0"), Some(12.0));
+        tick(11);
+        same_old.retire();
+        assert_eq!(exposed("num_requests_running", "0"), Some(12.0));
+        tick(12);
+        same_new.retire();
+        assert_eq!(exposed("num_requests_running", "0"), None);
     }
 
     #[test]

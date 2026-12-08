@@ -201,7 +201,7 @@ impl Series {
                     .entry(group)
                     .or_insert_with(|| Fold {
                         window: Window::new(Some(instrument), span),
-                        current: None,
+                        gauge: None,
                     })
                     .add(&row, instrument);
             });
@@ -237,37 +237,97 @@ fn labelled(labels: &super::Labels) -> String {
     format!("{{{}}}", pairs.join(","))
 }
 
-/// One window being combined from rows, with the newest row of the series
-/// being visited: rows of a series arrive together and in time order, so a
-/// change of series ends the previous one's newest reading.
+/// One window being combined from rows. Rows of one `(labels, revision)` series arrive together
+/// and in time order, and all revisions of one `labels` arrive consecutively (`Table::rows`).
+///
+/// Counters add and histograms merge across every selected series (label sets and revisions).
+/// Gauges collapse across revisions of the same label set by keeping the latest
+/// `(bucket.start, revision)` per bucket and overall (matching `Table::prometheus_rows`), then
+/// add across distinct label sets.
 struct Fold<'a> {
     window: Window,
-    current: Option<(&'a super::Labels, u64, f64)>,
+    gauge: Option<GaugeLabel<'a>>,
+}
+
+/// Gauge accumulator for one label set across its configuration revisions.
+struct GaugeLabel<'a> {
+    labels: &'a super::Labels,
+    /// Per-bucket latest reading across revisions of `labels`: `start -> (revision, value)`.
+    buckets: BTreeMap<i64, (u64, f64)>,
+    /// Newest reading across revisions of `labels`: `(start, revision, value)`.
+    latest: Option<(i64, u64, f64)>,
+}
+
+impl<'a> GaugeLabel<'a> {
+    fn new(labels: &'a super::Labels) -> Self {
+        Self {
+            labels,
+            buckets: BTreeMap::new(),
+            latest: None,
+        }
+    }
+
+    fn record(&mut self, row: &super::stats::Row<'a>) {
+        let start = row.bucket.start;
+        let revision = row.revision;
+        let value = row.bucket.value.number();
+        self.buckets
+            .entry(start)
+            .and_modify(|(best_rev, best_val)| {
+                if revision >= *best_rev {
+                    *best_rev = revision;
+                    *best_val = value;
+                }
+            })
+            .or_insert((revision, value));
+        match self.latest {
+            Some((best_start, best_rev, _)) if (start, revision) < (best_start, best_rev) => {}
+            _ => self.latest = Some((start, revision, value)),
+        }
+    }
+
+    fn flush_into(self, window: &mut Window) {
+        if let Some((_, _, last)) = self.latest {
+            window.add_latest(last);
+        }
+        for (start, (_, value)) in self.buckets {
+            // Across distinct label sets a gauge adds; within one label set revisions were
+            // already collapsed above.
+            window.merge_bucket(
+                start,
+                &super::stats::Value::Number(value),
+                Instrument::Counter,
+            );
+        }
+    }
 }
 
 impl<'a> Fold<'a> {
     fn add(&mut self, row: &super::stats::Row<'a>, instrument: Instrument) {
-        match self.current {
-            Some((labels, revision, _))
-                if std::ptr::eq(labels, row.labels) && revision == row.revision => {}
-            Some((_, _, last)) => self.window.add_latest(last),
-            None => {}
+        if instrument == Instrument::Gauge {
+            let same_labels = self
+                .gauge
+                .as_ref()
+                .is_some_and(|current| std::ptr::eq(current.labels, row.labels));
+            if !same_labels {
+                if let Some(previous) = self.gauge.take() {
+                    previous.flush_into(&mut self.window);
+                }
+                self.gauge = Some(GaugeLabel::new(row.labels));
+            }
+            if let Some(current) = &mut self.gauge {
+                current.record(row);
+            }
+            return;
         }
-        self.current = Some((row.labels, row.revision, row.bucket.value.number()));
 
-        let fold = match instrument {
-            // Across series a gauge adds; within one, `Value::fold`
-            // would keep the later reading.
-            Instrument::Gauge => Instrument::Counter,
-            instrument => instrument,
-        };
         self.window
-            .merge_bucket(row.bucket.start, &row.bucket.value, fold);
+            .merge_bucket(row.bucket.start, &row.bucket.value, instrument);
     }
 
     fn finish(mut self) -> Window {
-        if let Some((_, _, last)) = self.current {
-            self.window.add_latest(last);
+        if let Some(current) = self.gauge.take() {
+            current.flush_into(&mut self.window);
         }
         self.window
     }

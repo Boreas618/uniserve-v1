@@ -69,8 +69,10 @@ use super::storage::{HostMap, Mapping};
 use super::transport::{RegionHandle, RegisteredRange};
 
 /// How long an idle GPU transfer session without cross-host RDMA registrations stays warm after
-/// its last hold drops before its CUDA context and mappings are torn down.
-pub const IDLE_GRACE: Duration = Duration::from_secs(2);
+/// its last hold drops before its CUDA context and mappings are torn down. Kept warm across
+/// multi-stage update lulls so consecutive transfers do not repeatedly pay `PrimaryContext::retain`
+/// / teardown driver stalls; released immediately on shutdown or OOM/memory pressure.
+pub const IDLE_GRACE: Duration = Duration::from_secs(180);
 
 /// How long an idle GPU transfer session that holds cross-host NIXL or Mooncake DMABUF
 /// registrations stays warm after its last hold drops. Tearing down and re-registering hundreds of
@@ -78,7 +80,13 @@ pub const IDLE_GRACE: Duration = Duration::from_secs(2);
 /// across serving phase lulls and still release when the deployment goes idle or shuts down. The
 /// registrations a session keeps are the local ends of this host's own copies with other hosts,
 /// which no exposure hands another host.
-pub const RDMA_IDLE_GRACE: Duration = Duration::from_secs(120);
+pub const RDMA_IDLE_GRACE: Duration = Duration::from_secs(180);
+
+/// Closed-loop pacing bounds inserted between serialized cross-GPU `PrimaryContext::retain` calls
+/// so retaining contexts on multiple GPUs concurrently does not lock the CUDA driver across all
+/// GPUs at once and stall a live co-resident serving engine.
+const RETAIN_PACE_MIN: Duration = Duration::from_millis(5);
+const RETAIN_PACE_MAX: Duration = Duration::from_millis(25);
 
 /// A value made once, or why it could not be made.
 type Once<T> = OnceLock<Result<T, String>>;
@@ -147,6 +155,9 @@ impl Reservations {
 struct Reaper {
     /// `(deadline, slot_index, generation)` so `Reaper` holds no reference back to `Slot`.
     pending: Vec<(Instant, usize, u64)>,
+    /// Set under memory/OOM pressure to evict all idle sessions immediately rather than waiting
+    /// out their grace timers.
+    flush_idle: bool,
     stopping: bool,
 }
 
@@ -196,7 +207,19 @@ impl Contexts {
     ///
     /// Fails when either background thread cannot start (joining any thread already started).
     pub(super) fn new(gpus: Vec<GpuContext>, reservations: Reservations) -> std::io::Result<Self> {
+        Self::with_grace(gpus, reservations, IDLE_GRACE, RDMA_IDLE_GRACE)
+    }
+
+    /// Constructs [`Contexts`] with explicit idle grace durations (used by [`Self::new`] with
+    /// [`IDLE_GRACE`]/[`RDMA_IDLE_GRACE`] and by unit tests with short deterministic timers).
+    fn with_grace(
+        gpus: Vec<GpuContext>,
+        reservations: Reservations,
+        idle_grace: Duration,
+        rdma_idle_grace: Duration,
+    ) -> std::io::Result<Self> {
         let reservations = Arc::new(reservations);
+        let retain_gate = Arc::new(Mutex::new(Instant::now()));
         let (releases, released) = mpsc::channel::<Vec<Hold>>();
         // The thread ends when the contexts, and with them the queue's sender, drop.
         let release_thread = std::thread::Builder::new()
@@ -209,6 +232,7 @@ impl Contexts {
         let reaper = Arc::new((
             Mutex::new(Reaper {
                 pending: Vec::new(),
+                flush_idle: false,
                 stopping: false,
             }),
             Condvar::new(),
@@ -222,6 +246,9 @@ impl Contexts {
                     gpu,
                     reservations: Arc::clone(&reservations),
                     reaper: Arc::clone(&reaper),
+                    retain_gate: Arc::clone(&retain_gate),
+                    idle_grace,
+                    rdma_idle_grace,
                     state: Mutex::new(State {
                         holders: 0,
                         generation: 0,
@@ -345,8 +372,18 @@ impl Contexts {
     }
 }
 
+/// Signals the idle reaper to immediately tear down every idle GPU session waiting out its grace
+/// timer (invoked on CUDA OOM / memory pressure so idle contexts return their device memory at
+/// once instead of waiting for [`IDLE_GRACE`]).
+fn flush_idle_on_pressure(reaper: &(Mutex<Reaper>, Condvar)) {
+    let (lock, wake) = reaper;
+    ::service::lock(lock).flush_idle = true;
+    wake.notify_all();
+}
+
 /// Tears down idle GPU sessions once their [`IDLE_GRACE`] expires without a new hold arriving,
-/// or immediately when [`Contexts`] is shutting down.
+/// immediately on memory pressure (`flush_idle`), or immediately when [`Contexts`] is shutting
+/// down.
 fn reap_idle(reaper: &(Mutex<Reaper>, Condvar), slots: &[Arc<Slot>]) {
     let (lock, wake) = reaper;
     loop {
@@ -366,6 +403,17 @@ fn reap_idle(reaper: &(Mutex<Reaper>, Condvar), slots: &[Arc<Slot>]) {
                         }
                     }
                     return;
+                }
+                if state.flush_idle {
+                    state.flush_idle = false;
+                    let drained: Vec<_> = state
+                        .pending
+                        .drain(..)
+                        .map(|(_, index, generation)| (index, generation))
+                        .collect();
+                    if !drained.is_empty() {
+                        break drained;
+                    }
                 }
                 let now = Instant::now();
                 if let Some(earliest) = state.pending.iter().map(|(at, _, _)| *at).min() {
@@ -389,9 +437,12 @@ fn reap_idle(reaper: &(Mutex<Reaper>, Condvar), slots: &[Arc<Slot>]) {
                 }
             }
         };
-        for (index, generation) in due {
+        for (pos, (index, generation)) in due.iter().copied().enumerate() {
             if let Some(slot) = slots.get(index) {
                 slot.release_if_idle(generation, false);
+                if pos + 1 < due.len() {
+                    std::thread::yield_now();
+                }
             }
         }
     }
@@ -403,6 +454,15 @@ pub(super) struct Slot {
     gpu: GpuContext,
     reservations: Arc<Reservations>,
     reaper: Arc<(Mutex<Reaper>, Condvar)>,
+    /// Process-local mutex serializing `PrimaryContext::retain` + initial entry across GPUs and
+    /// holding the earliest instant the next GPU may enter `retain`, so multi-GPU startup does not
+    /// lock the NVIDIA RM driver across all GPUs simultaneously while adding zero sleep after the
+    /// final GPU finishes.
+    retain_gate: Arc<Mutex<Instant>>,
+    /// Grace period before tearing down an idle local GPU session.
+    idle_grace: Duration,
+    /// Grace period before tearing down an idle GPU session holding RDMA registrations.
+    rdma_idle_grace: Duration,
     state: Mutex<State>,
     /// Signalled when a session started or closed.
     changed: Condvar,
@@ -477,6 +537,15 @@ impl Slot {
         let mut reclaim_step = INITIAL_RECLAIM_BYTES;
 
         for attempt in 0..=MAX_OOM_ATTEMPTS {
+            // Serialize cross-GPU primary-context creation and measurement so multi-GPU transfer
+            // session startups do not concurrently hammer the CUDA driver lock and stall a live
+            // co-resident serving engine. Released before any OOM reclaim RPC to prevent blocking
+            // other GPUs while waiting on Storage Server reclaim.
+            let mut next_retain_allowed = ::service::lock(&self.retain_gate);
+            if let Some(wait) = next_retain_allowed.checked_duration_since(Instant::now()) {
+                std::thread::yield_now();
+                std::thread::sleep(wait);
+            }
             let (win_tx, win_rx) = mpsc::sync_channel(1);
             self.reservations.send(Reservation::WindowBegin {
                 gpu: self.gpu.uuid,
@@ -493,6 +562,7 @@ impl Slot {
                 })?;
 
             let _ = platform::reclaim::flush();
+            let driver_started = Instant::now();
             match PrimaryContext::retain(self.gpu.device) {
                 Ok(context) => {
                     // Enter the context once to ensure driver initialization completes before
@@ -519,6 +589,7 @@ impl Slot {
                             driver_context_bytes(nvml_bytes, created_bytes, private_bytes),
                         )
                     };
+                    let driver_elapsed = driver_started.elapsed();
                     let (end_tx, end_rx) = mpsc::sync_channel(1);
                     self.reservations.send(Reservation::WindowEnd {
                         gpu: self.gpu.uuid,
@@ -528,6 +599,12 @@ impl Slot {
                         response: Some(end_tx),
                     })?;
                     let _ = end_rx.recv();
+                    // Pace the next GPU's `PrimaryContext::retain` outside the measurement window
+                    // so live co-resident decode steps always get driver-lock breathing room,
+                    // without delaying the returning thread itself.
+                    let pace = (driver_elapsed / 4).clamp(RETAIN_PACE_MIN, RETAIN_PACE_MAX);
+                    *next_retain_allowed = Instant::now() + pace;
+                    drop(next_retain_allowed);
                     tracing::info!(
                         gpu = %self.name(),
                         nvml_bytes,
@@ -550,8 +627,10 @@ impl Slot {
                 Err(error) => {
                     let _ = platform::reclaim::flush();
                     self.end_window_with(0);
+                    drop(next_retain_allowed);
                     let is_oom = matches!(error, platform::Error::Driver { code: 2, .. });
                     if is_oom && attempt < MAX_OOM_ATTEMPTS {
+                        flush_idle_on_pressure(&self.reaper);
                         tracing::warn!(
                             gpu = %self.name(),
                             attempt,
@@ -687,9 +766,9 @@ impl Drop for Guard {
                 return;
             }
             let grace = if session.has_remote_registrations() {
-                RDMA_IDLE_GRACE
+                slot.rdma_idle_grace
             } else {
-                IDLE_GRACE
+                slot.idle_grace
             };
             (state.generation, grace)
         };
@@ -699,6 +778,7 @@ impl Drop for Guard {
             if reaper.stopping {
                 true
             } else {
+                reaper.pending.retain(|&(_, index, _)| index != slot.index);
                 reaper
                     .pending
                     .push((Instant::now() + grace, slot.index, generation));
@@ -1087,5 +1167,118 @@ mod tests {
                 "unexpected WindowBegin during shutdown"
             );
         }
+    }
+
+    #[test]
+    fn idle_session_is_reused_within_grace_and_released_on_pressure_or_expiry() {
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let gpu0 = [1u8; 16];
+        let gpu1 = [2u8; 16];
+        let contexts = Contexts::with_grace(
+            vec![
+                GpuContext {
+                    device: DeviceId(0),
+                    uuid: gpu0,
+                    total: 1 << 30,
+                    read_only_registration: false,
+                },
+                GpuContext {
+                    device: DeviceId(1),
+                    uuid: gpu1,
+                    total: 1 << 30,
+                    read_only_registration: false,
+                },
+            ],
+            Reservations {
+                sender,
+                wake: Arc::new(writer),
+            },
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        )
+        .unwrap();
+
+        // Answer `WindowBegin` RPCs from the reaper/pressure path on a helper thread.
+        let responder = std::thread::spawn(move || {
+            let mut ended = Vec::new();
+            while let Ok(msg) = receiver.recv() {
+                match msg {
+                    Reservation::WindowBegin { response, .. } => {
+                        let _ = response.send(Ok(()));
+                    }
+                    Reservation::WindowEnd { gpu, bytes, .. } => {
+                        ended.push((gpu, bytes));
+                    }
+                    _ => {}
+                }
+            }
+            ended
+        });
+
+        let seed_session = |slot: &Slot| {
+            let session = Arc::new(Session {
+                device: slot.gpu.device,
+                read_only_registration: false,
+                live: Mutex::new(None),
+            });
+            slot.lock().session = Some(Arc::clone(&session));
+            session
+        };
+
+        // 1. Dropping the last hold keeps the session warm within the grace window, and a new
+        //    hold reuses the exact same `Arc<Session>` without teardown.
+        let hold0 = contexts.hold(DeviceId(0)).unwrap();
+        let session0 = seed_session(&contexts.slots[0]);
+        drop(hold0);
+        std::thread::sleep(Duration::from_millis(20));
+        let reused_hold = contexts.hold(DeviceId(0)).unwrap();
+        let current = contexts.slots[0]
+            .lock()
+            .session
+            .clone()
+            .expect("session must stay warm inside idle grace");
+        assert!(Arc::ptr_eq(&session0, &current));
+        drop(reused_hold);
+
+        // 2. Memory/OOM pressure immediately tears down idle sessions before their grace timer
+        //    elapses, returning their `TransferContext` reservation via `WindowEnd(0)`.
+        let hold1 = contexts.hold(DeviceId(1)).unwrap();
+        let _session1 = seed_session(&contexts.slots[1]);
+        drop(hold1);
+        flush_idle_on_pressure(&contexts.reaper);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while contexts.slots[0].lock().session.is_some()
+            || contexts.slots[1].lock().session.is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "idle sessions were not released promptly on memory pressure"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 3. Without pressure, once the grace timer elapses with no new holds, the reaper tears
+        //    down the idle session cleanly.
+        let hold0_again = contexts.hold(DeviceId(0)).unwrap();
+        let _session0_again = seed_session(&contexts.slots[0]);
+        drop(hold0_again);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while contexts.slots[0].lock().session.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "idle session on gpu0 was not reaped after grace expired"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(contexts);
+        let ended = responder.join().unwrap();
+        assert_eq!(ended.len(), 3);
+        assert!(ended.iter().all(|&(_, bytes)| bytes == 0));
+        assert_eq!(ended[2], (gpu0, 0));
     }
 }

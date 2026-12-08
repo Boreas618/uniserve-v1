@@ -52,18 +52,22 @@ impl StatsLog {
         interval.generation_tokens += generation_tokens;
     }
 
-    /// Adds one scheduler's interval report.
-    pub(crate) fn scheduler(&self, replica: u32, scheduler: u32, stats: &SchedulerStats) {
+    /// Adds one scheduler's interval report using the aggregated `(running, waiting)` occupancy
+    /// across any overlapping engine targets sharing `(replica, scheduler)`.
+    pub(crate) fn scheduler(
+        &self,
+        replica: u32,
+        scheduler: u32,
+        running: u64,
+        waiting: u64,
+        stats: &SchedulerStats,
+    ) {
         let mut interval = service::lock(&self.interval);
         interval.prefix_cache_queries += stats.prefix_cache_stats.base.queries;
         interval.prefix_cache_hits += stats.prefix_cache_stats.base.hits;
         interval.occupancy.insert(
             (replica, scheduler),
-            (
-                stats.num_running_reqs,
-                stats.num_waiting_reqs,
-                stats.prefix_cache_usage,
-            ),
+            (running, waiting, stats.prefix_cache_usage),
         );
     }
 
