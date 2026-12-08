@@ -831,12 +831,13 @@ fn release_region_tail(
                 bounded_mapped,
             )?;
             if idx + 1 < steps.len() {
-                // Give TransferServer's async fabric-handle releases and live serving steps
-                // clean breathing room between <= 256-segment tail chunks.
-                let breath = platform::live_release_pace_delay(chunk_started.elapsed());
-                if !breath.is_zero() {
-                    std::thread::sleep(breath);
-                }
+                // Give TransferServer's async fabric-handle releases (in a separate OS process
+                // sharing the kernel RM lock) and live serving steps clean breathing room between
+                // <= 32-segment tail chunks.
+                let breath = chunk_started
+                    .elapsed()
+                    .clamp(Duration::from_millis(15), Duration::from_millis(120));
+                std::thread::sleep(breath);
             }
         }
         drop(_pace);
@@ -889,10 +890,16 @@ fn release_region_tail(
 }
 
 /// Maximum segments detached and released in a single `release_segments_bounded` batch during
-/// live switch reclaim (128 segments = ~2 GiB on 16 MiB segments). Splitting multi-thousand-segment
-/// tail releases (e.g., 2,088 segments / 35 GiB) prevents both multi-second VMM unmap storms and
-/// monolithic TransferServer fabric-handle releases from starving live decode.
-const MAX_RECLAIM_RELEASE_CHUNK: u32 = 128;
+/// live switch reclaim (32 segments = ~512 MiB on 16 MiB segments). Keeping each batch small
+/// bounds both Engine VMM unmap runs and TransferServer fabric-handle release bursts so live
+/// decode stays flat even during 35 GiB cross-layout tail reclaim.
+const MAX_RECLAIM_RELEASE_CHUNK: u32 = 32;
+
+/// Maximum unheld cached KV block keys dispatched in one `Message::DemoteUnheld` D2H offload
+/// batch during live switch reclaim (64 blocks <= ~1 GiB), paced with closed-loop `4 * dt`
+/// (`[10 ms, 120 ms]`) between batches so large 35 GiB tail offloads do not saturate HBM/C2C
+/// bandwidth or stall live decode for seconds.
+const MAX_OFFLOAD_UNHELD_CHUNK: usize = 64;
 
 /// Produces descending `keep_owned` targets stepping from `start_owned` down to `keep_owned` in
 /// chunks of at most `max_chunk` segments (always ending at `keep_owned`).
@@ -993,24 +1000,52 @@ fn offload_tail_unheld(
     }
 
     let offload_started = Instant::now();
-    let demoted = ask(std::slice::from_ref(inbox), |reply| {
-        Message::DemoteUnheld(region, unheld_keys.to_vec(), reply)
-    })?
-    .into_iter()
-    .next()
-    .unwrap_or_default();
+    let mut total_blocks = 0u32;
+    let mut total_bytes = 0u64;
+    if unheld_keys.is_empty() {
+        let demoted = ask(std::slice::from_ref(inbox), |reply| {
+            Message::DemoteUnheld(region, Vec::new(), reply)
+        })?
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+        total_blocks = demoted.blocks;
+        total_bytes = demoted.bytes;
+    } else {
+        let chunks: Vec<&[storage::Key]> = unheld_keys.chunks(MAX_OFFLOAD_UNHELD_CHUNK).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let batch_started = Instant::now();
+            let demoted = ask(std::slice::from_ref(inbox), |reply| {
+                Message::DemoteUnheld(region, chunk.to_vec(), reply)
+            })?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+            total_blocks = total_blocks.saturating_add(demoted.blocks);
+            total_bytes = total_bytes.saturating_add(demoted.bytes);
+            if idx + 1 < chunks.len() && demoted.bytes > 0 {
+                // Closed-loop 4x duty-cycle pacing (<= 20% D2H copy share) between <= 64-block
+                // batches keeps HBM/NVLink-C2C headroom clear for live decode steps.
+                let pause = batch_started
+                    .elapsed()
+                    .saturating_mul(4)
+                    .clamp(Duration::from_millis(10), Duration::from_millis(120));
+                std::thread::sleep(pause);
+            }
+        }
+    }
     let offload_ms = offload_started.elapsed().as_secs_f64() * 1e3;
     let lower_bound_ms = host_link_bps
         .filter(|&bps| bps > 0)
-        .map(|bps| demoted.bytes as f64 / bps as f64 * 1e3);
+        .map(|bps| total_bytes as f64 / bps as f64 * 1e3);
     tracing::info!(
         phase = "offload",
         gpu = %platform::DeviceUuid(gpu),
         region,
         kept,
         past_unowned = tail.past_unowned,
-        blocks = demoted.blocks,
-        bytes = demoted.bytes,
+        blocks = total_blocks,
+        bytes = total_bytes,
         offload_ms,
         lower_bound_ms,
         "offloaded unheld cached KV blocks to host tier for switch reclaim"
@@ -2546,12 +2581,15 @@ mod tests {
 
     #[test]
     fn reclaim_release_steps_chunks_large_tails_to_bounded_descending_targets() {
-        assert!(reclaim_release_steps(100, 100, 128).is_empty());
-        assert!(reclaim_release_steps(100, 120, 128).is_empty());
-        assert_eq!(reclaim_release_steps(6956, 6951, 128), vec![6951]);
+        assert!(reclaim_release_steps(100, 100, MAX_RECLAIM_RELEASE_CHUNK).is_empty());
+        assert!(reclaim_release_steps(100, 120, MAX_RECLAIM_RELEASE_CHUNK).is_empty());
         assert_eq!(
-            reclaim_release_steps(500, 100, 128),
-            vec![372, 244, 116, 100]
+            reclaim_release_steps(6956, 6951, MAX_RECLAIM_RELEASE_CHUNK),
+            vec![6951]
+        );
+        assert_eq!(
+            reclaim_release_steps(150, 50, MAX_RECLAIM_RELEASE_CHUNK),
+            vec![118, 86, 54, 50]
         );
     }
 }

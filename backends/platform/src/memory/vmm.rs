@@ -1469,7 +1469,7 @@ impl SegmentedMapping {
             });
         }
 
-        let runs = coalesce_unmap_runs(spans, UNMAP_CHUNK_BYTES);
+        let runs = coalesce_unmap_runs(spans, active_unmap_chunk_bytes());
         let run_count = runs.len();
         let mut unmap_result = Ok(());
         for (idx, (address, bytes)) in runs.into_iter().enumerate() {
@@ -2632,8 +2632,9 @@ impl DualMapping {
             });
         }
 
-        let rw_runs = coalesce_unmap_runs(rw_spans, UNMAP_CHUNK_BYTES);
-        let kernel_runs = coalesce_unmap_runs(kernel_spans, UNMAP_CHUNK_BYTES);
+        let chunk = active_unmap_chunk_bytes();
+        let rw_runs = coalesce_unmap_runs(rw_spans, chunk);
+        let kernel_runs = coalesce_unmap_runs(kernel_spans, chunk);
         let rw_count = rw_runs.len();
         let kernel_count = kernel_runs.len();
         let mut rw_ok = true;
@@ -2787,8 +2788,9 @@ impl DualMapping {
 
         // Coalesced `cuMemUnmap` in <= `UNMAP_CHUNK_BYTES` runs, releasing `driver_gate` between
         // chunks so live collective graph launches interleave without multi-hundred-ms stalls.
-        let rw_runs = coalesce_unmap_runs(rw_spans, UNMAP_CHUNK_BYTES);
-        let kernel_runs = coalesce_unmap_runs(kernel_spans, UNMAP_CHUNK_BYTES);
+        let chunk = active_unmap_chunk_bytes();
+        let rw_runs = coalesce_unmap_runs(rw_spans, chunk);
+        let kernel_runs = coalesce_unmap_runs(kernel_spans, chunk);
         let rw_count = rw_runs.len();
         let kernel_count = kernel_runs.len();
         for (idx, (rw_addr, bytes)) in rw_runs.into_iter().enumerate() {
@@ -3702,8 +3704,12 @@ static LIVE_RELEASE_PACING_DEPTH: std::sync::atomic::AtomicUsize =
 /// Maximum closed-loop cooldown sleep after a single VMM release or host-registration slice.
 const MAX_LIVE_RELEASE_PACE: std::time::Duration = std::time::Duration::from_millis(60);
 
-/// Minimum cooldown threshold below which a cooperative `yield_now()` suffices without timer sleep.
-const MIN_LIVE_RELEASE_SLEEP: std::time::Duration = std::time::Duration::from_micros(100);
+/// Minimum active duration below which a slice is treated as a no-op with zero sleep.
+const MIN_LIVE_RELEASE_WORK: std::time::Duration = std::time::Duration::from_micros(20);
+
+/// Floor cooldown between consecutive live VMM/RM slices (>= 2 ms ensures at least one full
+/// decode step executes uncontended between sub-millisecond kernel RM lock acquisitions).
+const MIN_LIVE_RELEASE_SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// RAII guard enabling closed-loop `<= 20%` duty-cycle pacing for live-serving VMM releases and
 /// switch-time host registrations/unregistrations until dropped.
@@ -3731,14 +3737,15 @@ pub fn live_release_pacing_active() -> bool {
     LIVE_RELEASE_PACING_DEPTH.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
-/// Computes the closed-loop cooldown delay (`6 * elapsed`, capped at 60 ms; zero below 100 us)
+/// Computes the closed-loop cooldown delay (`(6 * elapsed).clamp(2 ms, 60 ms)`; zero below 20 us)
 /// targeting `<= 14%` background duty cycle for a slice that ran for `elapsed`.
 pub fn live_release_pace_delay(elapsed: std::time::Duration) -> std::time::Duration {
-    let delay = elapsed.saturating_mul(6).min(MAX_LIVE_RELEASE_PACE);
-    if delay < MIN_LIVE_RELEASE_SLEEP {
+    if elapsed < MIN_LIVE_RELEASE_WORK {
         std::time::Duration::ZERO
     } else {
-        delay
+        elapsed
+            .saturating_mul(6)
+            .clamp(MIN_LIVE_RELEASE_SLEEP, MAX_LIVE_RELEASE_PACE)
     }
 }
 
@@ -3775,13 +3782,20 @@ fn run_paced_vmm_op<R>(op: impl FnOnce() -> R) -> R {
     out
 }
 
-/// Maximum bytes unmapped in a single `cuMemUnmap` call while holding
-/// [`crate::driver_gate::enter_driver_op`].
-///
-/// Bounding each coalesced run at `<= 64 MiB` (~1–2 ms per `cuMemUnmap` call, never splitting an
-/// individual segment) paired with process-wide closed-loop `4 * dt` pacing keeps live collective
-/// decode running at >= 80% hardware share even during multi-GiB KV tail releases.
+/// Maximum bytes unmapped in a single `cuMemUnmap` call during non-live teardown.
 const UNMAP_CHUNK_BYTES: usize = 64 << 20;
+
+/// Maximum bytes unmapped in a single `cuMemUnmap` call while live serving is active (`32 MiB`,
+/// keeping every GPU TLB shootdown micro-sliced so live collective decode stays flat).
+const LIVE_UNMAP_CHUNK_BYTES: usize = 32 << 20;
+
+fn active_unmap_chunk_bytes() -> usize {
+    if live_release_pacing_active() {
+        LIVE_UNMAP_CHUNK_BYTES
+    } else {
+        UNMAP_CHUNK_BYTES
+    }
+}
 
 /// Number of `cuMemRelease` operations batched per `VMM_RELEASE_GATE` + `driver_gate` acquisition
 /// (~0.3 ms per batch) before releasing both gates and pacing live releases.
@@ -4289,6 +4303,10 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(
+            live_release_pace_delay(Duration::from_micros(100)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
             live_release_pace_delay(Duration::from_millis(2)),
             Duration::from_millis(12)
         );
@@ -4298,9 +4316,11 @@ mod tests {
         );
 
         assert!(!live_release_pacing_active());
+        assert_eq!(active_unmap_chunk_bytes(), UNMAP_CHUNK_BYTES);
         {
             let _outer = enter_live_release_pacing();
             assert!(live_release_pacing_active());
+            assert_eq!(active_unmap_chunk_bytes(), LIVE_UNMAP_CHUNK_BYTES);
             {
                 let _inner = enter_live_release_pacing();
                 assert!(live_release_pacing_active());
@@ -4308,5 +4328,6 @@ mod tests {
             assert!(live_release_pacing_active());
         }
         assert!(!live_release_pacing_active());
+        assert_eq!(active_unmap_chunk_bytes(), UNMAP_CHUNK_BYTES);
     }
 }
