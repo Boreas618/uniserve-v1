@@ -50,7 +50,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -210,6 +210,11 @@ pub(crate) struct Capturer {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Monotonic per-`Capturer` slot identifier so multiple coexisting `EpochSlot`s inside one
+/// resident `hlse engine` process spawn uniquely named capture and retarget threads with zero
+/// cross-slot static interference.
+static NEXT_CAPTURER_SLOT: AtomicUsize = AtomicUsize::new(1);
+
 impl Capturer {
     /// Starts the capture thread of `device` (`None` for a worker of no device) over
     /// `instances`, each runner's capture instance and planning instance in the worker's order
@@ -239,9 +244,10 @@ impl Capturer {
         let idle_thread = Arc::clone(&idle_signal);
         let readiness_thread = Arc::clone(&readiness);
         let mut instances = instances;
+        let slot_id = NEXT_CAPTURER_SLOT.fetch_add(1, Ordering::Relaxed);
         let name = match device {
-            Some(device) => format!("capture-{}", device.0),
-            None => "capture-host".to_owned(),
+            Some(device) => format!("capture-s{slot_id}-d{}", device.0),
+            None => format!("capture-s{slot_id}-host"),
         };
 
         let thread = std::thread::Builder::new()
@@ -294,6 +300,7 @@ impl Capturer {
                             && readiness_thread.start_bg_work_for(generation)
                         {
                             capture(
+                                slot_id,
                                 device,
                                 (&mut instances, &mut trial_instances),
                                 &queue,
@@ -669,6 +676,7 @@ fn capture_on_demand(
 /// captured concurrently across the primary and extra capture instances.
 #[expect(clippy::too_many_arguments)]
 fn capture(
+    slot_id: usize,
     device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     queue: &Queue,
@@ -759,9 +767,11 @@ fn capture(
                     }
                     if pace_beside && idx + 1 < total {
                         let pace = built_dt.saturating_mul(6).min(Duration::from_millis(200));
-                        if !pace.is_zero() {
-                            std::thread::sleep(pace);
-                        }
+                        wait_pace_interruptible(pace, cancelled, || {
+                            failed.load(Ordering::Acquire)
+                                || readiness.is_bg_cancelled(generation)
+                                || !priority_rx.is_empty()
+                        });
                     }
                 }
             };
@@ -769,8 +779,8 @@ fn capture(
             std::thread::scope(|scope| {
                 for slot in 1..workers {
                     let name = match device {
-                        Some(d) => format!("retarget-{}-w{slot}", d.0),
-                        None => format!("retarget-host-w{slot}"),
+                        Some(d) => format!("retarget-s{slot_id}-d{}-w{slot}", d.0),
+                        None => format!("retarget-s{slot_id}-host-w{slot}"),
                     };
                     let _ = std::thread::Builder::new()
                         .name(name)
@@ -1068,8 +1078,8 @@ fn capture(
                         let failed_ref = &failed;
                         let buckets_ref = &buckets;
                         let name = match device {
-                            Some(d) => format!("capture-{}-w{}", d.0, slot + 1),
-                            None => format!("capture-host-w{}", slot + 1),
+                            Some(d) => format!("capture-s{slot_id}-d{}-w{}", d.0, slot + 1),
+                            None => format!("capture-s{slot_id}-host-w{}", slot + 1),
                         };
                         let _ =
                             std::thread::Builder::new()
@@ -1160,42 +1170,109 @@ fn capture_bucket_recorded(
     Ok(Some(graph))
 }
 
-/// Runs a collective-free RM-heavy operation (`ops::plan` or `cuGraphInstantiate`) under a
-/// process-wide gate with aggregate `<= 14%` closed-loop duty-cycle pacing (`6 * dt`, capped at
-/// `200 ms`, sleeping strictly outside all locks) when `pace` is `true`, or directly when `false`.
-fn run_paced_rm<T>(pace: bool, op: impl FnOnce() -> Result<T>) -> Result<T> {
-    if !pace {
-        return op();
+/// Sleeps up to `duration` in bounded cancel-checked slices (`<= 10 ms`) outside all locks,
+/// returning early if `cancelled` is raised or `interrupt()` becomes true.
+fn wait_pace_interruptible(
+    duration: Duration,
+    cancelled: &AtomicBool,
+    mut interrupt: impl FnMut() -> bool,
+) -> bool {
+    if duration.is_zero() {
+        return !cancelled.load(Ordering::Acquire) && !interrupt();
     }
-    static CO_RESIDENT_CAPTURE_RM_GATE: Mutex<()> = Mutex::new(());
-    static CO_RESIDENT_CAPTURE_RM_NEXT: Mutex<Option<Instant>> = Mutex::new(None);
-    loop {
-        if let Some(remaining) = lock(&CO_RESIDENT_CAPTURE_RM_NEXT)
-            .and_then(|next| next.checked_duration_since(Instant::now()))
-        {
-            std::thread::sleep(remaining);
-            continue;
+    let deadline = Instant::now() + duration;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if cancelled.load(Ordering::Acquire) || interrupt() {
+            return false;
         }
-        let gate = lock(&CO_RESIDENT_CAPTURE_RM_GATE);
-        if let Some(remaining) = lock(&CO_RESIDENT_CAPTURE_RM_NEXT)
-            .and_then(|next| next.checked_duration_since(Instant::now()))
-        {
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    !cancelled.load(Ordering::Acquire) && !interrupt()
+}
+
+/// Process-local cancel-aware gate serializing collective-free RM-heavy operations (`ops::plan`
+/// and `cuGraphInstantiate`) across coexisting ranks/slots with closed-loop duty-cycle pacing
+/// (`factor * dt`, capped at `cap`, sleeping strictly outside all locks).
+struct PacedRmGate {
+    gate: Mutex<()>,
+    next_allowed: Mutex<Option<Instant>>,
+    factor: u32,
+    cap: Duration,
+}
+
+impl PacedRmGate {
+    const fn new(factor: u32, cap: Duration) -> Self {
+        Self {
+            gate: Mutex::new(()),
+            next_allowed: Mutex::new(None),
+            factor,
+            cap,
+        }
+    }
+
+    /// Runs `op` under serialization + closed-loop pacing when `pace` is `true`, returning
+    /// `Ok(None)` immediately if `cancelled` fires while waiting on the cooldown deadline.
+    fn run<T>(
+        &self,
+        pace: bool,
+        cancelled: &AtomicBool,
+        op: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        if !pace {
+            return op().map(Some);
+        }
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if let Some(remaining) = lock(&self.next_allowed)
+                .and_then(|next| next.checked_duration_since(Instant::now()))
+            {
+                if !wait_pace_interruptible(remaining, cancelled, || false) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let gate = lock(&self.gate);
+            if cancelled.load(Ordering::Acquire) {
+                drop(gate);
+                return Ok(None);
+            }
+            if let Some(remaining) = lock(&self.next_allowed)
+                .and_then(|next| next.checked_duration_since(Instant::now()))
+            {
+                drop(gate);
+                if !wait_pace_interruptible(remaining, cancelled, || false) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let began = Instant::now();
+            let res = op();
+            let sleep = began.elapsed().saturating_mul(self.factor).min(self.cap);
+            if !sleep.is_zero() {
+                *lock(&self.next_allowed) = Some(Instant::now() + sleep);
+            }
             drop(gate);
-            std::thread::sleep(remaining);
-            continue;
+            return res.map(Some);
         }
-        let began = Instant::now();
-        let res = op();
-        let sleep = began
-            .elapsed()
-            .saturating_mul(6)
-            .min(Duration::from_millis(200));
-        if !sleep.is_zero() {
-            *lock(&CO_RESIDENT_CAPTURE_RM_NEXT) = Some(Instant::now() + sleep);
-        }
-        drop(gate);
-        return res;
     }
+}
+
+fn co_resident_rm_gate() -> &'static PacedRmGate {
+    static GATE: OnceLock<PacedRmGate> = OnceLock::new();
+    GATE.get_or_init(|| PacedRmGate::new(6, Duration::from_millis(200)))
+}
+
+/// Runs a collective-free RM-heavy operation (`ops::plan` or `cuGraphInstantiate`) under
+/// [`co_resident_rm_gate`] when `pace` is `true`, or directly when `false`. Returns `Ok(None)` if
+/// `cancelled` fires before `op` runs.
+fn run_paced_rm<T>(
+    pace: bool,
+    cancelled: &AtomicBool,
+    op: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
+    co_resident_rm_gate().run(pace, cancelled, op)
 }
 
 /// The result of one bucket: its graph under `work`'s generation, or `None` when it keeps the
@@ -1234,9 +1311,13 @@ fn capture_bucket(
         // `platform::driver_gate::enter_plan` inside `ops::plan` keeps native planning mutually
         // exclusive with active stream captures on peer threads across the process, so unplanned
         // cold buckets can be planned safely in the background.
-        run_paced_rm(work.pace_beside, || {
+        if run_paced_rm(work.pace_beside, &work.cancelled, || {
             planning.graphs().plan(planning, bucket, &work.kernels)
-        })?;
+        })?
+        .is_none()
+        {
+            return Ok(None);
+        }
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
@@ -1259,7 +1340,13 @@ fn capture_bucket(
     let resident = work.resident.get(&(runner, bucket.clone())).copied();
     let instantiated = match (work.serving.is_some(), device, resident) {
         (true, Some(device), Some(_)) => {
-            run_paced_rm(work.pace_beside, || graph.instantiate(device, None))?;
+            if run_paced_rm(work.pace_beside, &work.cancelled, || {
+                graph.instantiate(device, None)
+            })?
+            .is_none()
+            {
+                return Ok(None);
+            }
             true
         }
         _ => false,
@@ -1775,5 +1862,128 @@ fn finish(settled: Vec<(Arc<SubmissionState>, std::result::Result<(), String>)>)
             }
         };
         state.finish(status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paced_rm_gate_serializes_concurrent_slots_and_exits_early_on_cancel() {
+        let gate = Arc::new(PacedRmGate::new(4, Duration::from_millis(40)));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let gate = Arc::clone(&gate);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let completed = Arc::clone(&completed);
+                scope.spawn(move || {
+                    let cancelled = AtomicBool::new(false);
+                    let res = gate
+                        .run(true, &cancelled, || {
+                            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                            peak.fetch_max(now, Ordering::AcqRel);
+                            std::thread::sleep(Duration::from_millis(3));
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            completed.fetch_add(1, Ordering::AcqRel);
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(res, Some(()));
+                });
+            }
+        });
+        assert_eq!(completed.load(Ordering::Acquire), 4);
+        assert_eq!(peak.load(Ordering::Acquire), 1);
+
+        // Trigger a 200 ms cooldown, then verify a second slot cancelled mid-wait exits well
+        // before the full cooldown expires.
+        let slow_gate = Arc::new(PacedRmGate::new(20, Duration::from_millis(200)));
+        let live_cancel = AtomicBool::new(false);
+        assert_eq!(
+            slow_gate
+                .run(true, &live_cancel, || {
+                    std::thread::sleep(Duration::from_millis(12));
+                    Ok(())
+                })
+                .unwrap(),
+            Some(())
+        );
+        let slot_b_cancel = Arc::new(AtomicBool::new(false));
+        let cancel_writer = Arc::clone(&slot_b_cancel);
+        let cancel_gate = Arc::clone(&slow_gate);
+        let began = Instant::now();
+        let handle = std::thread::spawn(move || {
+            cancel_gate
+                .run(true, &slot_b_cancel, || Ok(()))
+                .expect("cancelled wait must not error")
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        cancel_writer.store(true, Ordering::Release);
+        assert_eq!(handle.join().unwrap(), None);
+        assert!(
+            began.elapsed() < Duration::from_millis(120),
+            "cancelled slot waited too long: {:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
+    fn multi_slot_capturers_isolate_readiness_idle_signals_and_cancellation() {
+        let (idle_a, idle_rx_a) = IdleSignal::new();
+        let (idle_b, idle_rx_b) = IdleSignal::new();
+        let readiness_a = Arc::new(Readiness::default());
+        let readiness_b = Arc::new(Readiness::default());
+        let queue_a = Queue::new(Vec::new());
+        let queue_b = Queue::new(Vec::new());
+
+        let cap_a = Capturer::spawn(
+            None,
+            Instances::new(),
+            1,
+            queue_a,
+            Arc::clone(&readiness_a),
+            (FirstUses::new(), BTreeSet::new()),
+            (Arc::clone(&idle_a), idle_rx_a),
+        )
+        .expect("slot A capturer starts");
+        let cap_b = Capturer::spawn(
+            None,
+            Instances::new(),
+            1,
+            queue_b,
+            Arc::clone(&readiness_b),
+            (FirstUses::new(), BTreeSet::new()),
+            (Arc::clone(&idle_b), idle_rx_b),
+        )
+        .expect("slot B capturer starts");
+
+        let bucket = Bucket::decode(4, true);
+        let key = (0_usize, bucket);
+        readiness_a.begin(2, vec![key.clone()], 1, 1);
+        readiness_b.begin(2, vec![key.clone()], 1, 1);
+
+        // Busy state and cancellation on slot A never leak into slot B.
+        idle_a.set_idle(false);
+        assert!(!idle_a.is_idle());
+        assert!(idle_b.is_idle());
+
+        cap_a
+            .cancel_and_drain(2)
+            .expect("slot A cancels and drains independently");
+        assert!(readiness_a.is_bg_cancelled(2));
+        assert!(!readiness_b.is_bg_cancelled(2));
+
+        let wait_b = readiness_b.wait(2, None);
+        readiness_b.ready(2, key);
+        assert!(matches!(wait_b.wait(), Status::Success(_)));
+
+        drop(cap_a);
+        drop(cap_b);
     }
 }
