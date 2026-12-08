@@ -2178,3 +2178,84 @@ fn tier_hits_reuses_chained_digests_truncates_unbounded_miss_and_clears_digests_
     assert!(m.requests()[r2].digests.is_none());
     m.check().unwrap();
 }
+
+#[test]
+fn tail_count_tracks_keep_tail_and_reclaim_and_narrow_stops_on_unbounded_miss() {
+    let mut m = Contexts::new(2, 16, 8, 2, vec![kv()], 2);
+
+    // Group 0 starts with no tail blocks; a multi-block prompt misses block 0 and starts at 0.
+    let r0 = add(&mut m, 0, vec![10, 11, 12, 13, 14]);
+    assert_eq!(admit_request(&mut m, r0).0, 0);
+    let landed = step(&mut m, r0, 5, vec![15]);
+    assert_eq!(landed.committed_pos, 5);
+
+    // Publish the 1-token tail at block 2 into group 0 and learn its pool identity.
+    let tail_key = match take(&mut m, Input::KeepTail { request: r0 }).as_slice() {
+        [Output::TailKept { published, .. }] => match published.as_slice() {
+            [(0, 2, key)] => {
+                assert_eq!(key.form, KeyForm::Tail);
+                key.clone()
+            }
+            other => panic!("expected one tail key, got {other:?}"),
+        },
+        other => panic!("expected TailKept, got {other:?}"),
+    };
+    let tail_id = 77;
+    let _ = take(
+        &mut m,
+        Input::Learned {
+            group: 0,
+            block: tail_id,
+            key: tail_key,
+        },
+    );
+    let _ = take(&mut m, Input::Discard { request: r0 });
+
+    // Group 0 hits the tail (prefix 5), while group 1 has zero tails and starts at 0.
+    let cont = vec![10, 11, 12, 13, 14, 15];
+    let r1 = add(&mut m, 0, cont.clone());
+    assert_eq!(admit_request(&mut m, r1).0, 5);
+    let r2 = add(&mut m, 1, cont.clone());
+    assert_eq!(admit_request(&mut m, r2).0, 0);
+    let _ = take(&mut m, Input::Discard { request: r1 });
+    let _ = take(&mut m, Input::Discard { request: r2 });
+
+    // Reclaiming the tail drops group 0's tail count back to 0: the next continuation falls back
+    // to the 2 whole prefix blocks (depth 4), and a cold prompt stops at block 0 (depth 0).
+    let _ = take(&mut m, Input::Reclaim { block: tail_id });
+    let r3 = add(&mut m, 0, cont);
+    assert_eq!(admit_request(&mut m, r3).0, 4);
+    let r4 = add(&mut m, 0, vec![99, 98, 97, 96, 95, 94, 93]);
+    assert_eq!(admit_request(&mut m, r4).0, 0);
+    m.check().unwrap();
+}
+
+#[test]
+fn free_slot_hint_reuses_lowest_forgotten_slot_and_skips_done() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+
+    let r0 = add(&mut m, 0, vec![1, 2]);
+    let r1 = add(&mut m, 0, vec![3, 4]);
+    let r2 = add(&mut m, 0, vec![5, 6]);
+    assert_eq!((r0, r1, r2), (0, 1, 2));
+
+    // Discarding r1 leaves it Done (not Free), so a new request must allocate slot 3.
+    let _ = take(&mut m, Input::Discard { request: r1 });
+    let r3 = add(&mut m, 0, vec![7, 8]);
+    assert_eq!(r3, 3);
+
+    // Forgetting r1 frees slot 1, so the next request reuses slot 1.
+    let _ = take(&mut m, Input::Forget { request: r1 });
+    let r4 = add(&mut m, 0, vec![9, 10]);
+    assert_eq!(r4, 1);
+
+    // Out-of-order forgets (slot 2, then slot 0) still allocate lowest free slot first (0, then 2).
+    let _ = take(&mut m, Input::Discard { request: r2 });
+    let _ = take(&mut m, Input::Forget { request: r2 });
+    let _ = take(&mut m, Input::Discard { request: r0 });
+    let _ = take(&mut m, Input::Forget { request: r0 });
+    assert_eq!(add(&mut m, 0, vec![11, 12]), 0);
+    assert_eq!(add(&mut m, 0, vec![13, 14]), 2);
+    assert_eq!(add(&mut m, 0, vec![15, 16]), 4);
+    m.check().unwrap();
+}

@@ -18,8 +18,10 @@ use super::ops_fault::{
 use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_digests_frame, lemma_group_unheld_insert_unnamed, lemma_held_inv_frame,
-    lemma_id_index_frame, lemma_snap_frame, lemma_snap_slot_frame, spec_snaps_kept,
+    has_holder, lemma_digests_frame, lemma_free_hint_frame, lemma_group_tails_insert,
+    lemma_group_unheld_insert_unnamed, lemma_held_inv_frame, lemma_id_index_frame,
+    lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_can_inc, lemma_tail_count_same_shared,
+    spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -66,6 +68,8 @@ spec fn move_copied(pre: Contexts, cur: Contexts, r: int, g2: int, c: int, k: in
     &&& cur.outputs == pre.outputs
     &&& cur.reqs@ == pre.reqs@
     &&& cur.by_id == pre.by_id
+    &&& cur.free_hint == pre.free_hint
+    &&& cur.tail_count_inv()
     &&& cur.shared@.len() == pre.shared@.len()
     &&& forall|g: int| 0 <= g < pre.shared@.len() && g != g2 ==> #[trigger] cur.shared@[g] == pre.shared@[g]
     &&& cur.shared@[g2].wf()
@@ -183,6 +187,7 @@ proof fn lemma_move_spec(pre: Contexts, cur: Contexts, post: Contexts, request: 
             &&& q.rec@ == p.rec@
             &&& q.inputs@ == p.inputs@
             &&& q.salt@ == p.salt@
+            &&& q.skip_reading_prefix_cache == p.skip_reading_prefix_cache
             &&& q.no_write == p.no_write
             &&& q.chain@ == p.chain@
             &&& q.steps@ == p.steps@
@@ -722,6 +727,21 @@ impl Contexts {
                 }
             };
             lemma_digests_frame(pre, *self);
+            if !running {
+                lemma_tail_count_same_shared(pre, *self);
+            } else {
+                assert(self.tail_count_inv()) by {
+                    reveal(Contexts::tail_count_inv);
+                };
+            }
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != request as int {
+                    assert(self.reqs@[i] == pre.reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::MovedGroup { request, from, to: group, copied });
@@ -860,6 +880,7 @@ impl Contexts {
             assert(p.snap_slot@.len() == nc) by {
                 reveal(Contexts::snap_slot_inv);
             };
+            lemma_tail_count_same_shared(pre, *self);
         }
 
         let mut c: usize = 0;
@@ -938,6 +959,7 @@ impl Contexts {
                                         tokens: e.tokens,
                                         val: e.val,
                                     };
+                                    let f_is_tail = matches!(f.form, KeyForm::Tail);
                                     let ghost copy = f;
                                     proof {
                                         assert(move_copy(pre.entry(g1 as int, d), copy));
@@ -945,8 +967,40 @@ impl Contexts {
                                         assert(!pre.has(g2 as int, d));
                                     }
                                     self.shared[g2].insert(d, f);
+                                    if f_is_tail {
+                                        let _shared_len = self.shared[g2].len();
+                                        proof {
+                                            reveal(Contexts::tail_count_inv);
+                                            lemma_tail_count_can_inc(
+                                                before.shared@[g2 as int].map_view(),
+                                                self.shared@[g2 as int],
+                                                d,
+                                                copy,
+                                                before.tail_count@[g2 as int],
+                                            );
+                                        }
+                                        let cur = self.tail_count[g2];
+                                        self.tail_count.set(g2, cur + 1);
+                                    }
                                     copied.push(d);
                                     proof {
+                                        assert(self.tail_count_inv()) by {
+                                            reveal(Contexts::tail_count_inv);
+                                            lemma_group_tails_insert(
+                                                before.shared@[g2 as int].map_view(),
+                                                self.shared@[g2 as int].map_view(),
+                                                d,
+                                                copy,
+                                            );
+                                            assert forall|gg: int| 0 <= gg < self.shared@.len() implies
+                                                #[trigger] self.tail_count@[gg] as nat == Contexts::group_tails_of(self.shared@[gg].map_view()).len()
+                                            by {
+                                                if gg != g2 as int {
+                                                    assert(self.shared@[gg] == before.shared@[gg]);
+                                                    assert(self.tail_count@[gg] == before.tail_count@[gg]);
+                                                }
+                                            };
+                                        };
                                         lemma_group_unheld_insert_unnamed(
                                             unheld_g2,
                                             before.shared@[g2 as int].map_view(),
@@ -1161,6 +1215,7 @@ impl Contexts {
                                 tokens: e.tokens,
                                 val: e.val,
                             };
+                            let f_is_tail = matches!(f.form, KeyForm::Tail);
                             let ghost copy = f;
                             proof {
                                 assert(move_copy(pre.entry(g1 as int, d), copy));
@@ -1168,8 +1223,40 @@ impl Contexts {
                                 assert(!pre.has(g2 as int, d));
                             }
                             self.shared[g2].insert(d, f);
+                            if f_is_tail {
+                                let _shared_len = self.shared[g2].len();
+                                proof {
+                                    reveal(Contexts::tail_count_inv);
+                                    lemma_tail_count_can_inc(
+                                        before.shared@[g2 as int].map_view(),
+                                        self.shared@[g2 as int],
+                                        d,
+                                        copy,
+                                        before.tail_count@[g2 as int],
+                                    );
+                                }
+                                let cur = self.tail_count[g2];
+                                self.tail_count.set(g2, cur + 1);
+                            }
                             copied.push(d);
                             proof {
+                                assert(self.tail_count_inv()) by {
+                                    reveal(Contexts::tail_count_inv);
+                                    lemma_group_tails_insert(
+                                        before.shared@[g2 as int].map_view(),
+                                        self.shared@[g2 as int].map_view(),
+                                        d,
+                                        copy,
+                                    );
+                                    assert forall|gg: int| 0 <= gg < self.shared@.len() implies
+                                        #[trigger] self.tail_count@[gg] as nat == Contexts::group_tails_of(self.shared@[gg].map_view()).len()
+                                    by {
+                                        if gg != g2 as int {
+                                            assert(self.shared@[gg] == before.shared@[gg]);
+                                            assert(self.tail_count@[gg] == before.tail_count@[gg]);
+                                        }
+                                    };
+                                };
                                 lemma_group_unheld_insert_unnamed(
                                     unheld_g2,
                                     before.shared@[g2 as int].map_view(),
@@ -1235,6 +1322,7 @@ impl Contexts {
         self.holders = Ghost(self.holders@.update(g1 as int, holders_g1@).update(g2 as int, holders_g2@));
         proof {
             assert(self.shared@ == after_copy.shared@);
+            lemma_tail_count_same_shared(after_copy, *self);
             assert forall|x: Key| #[trigger] self.has(g2 as int, x) <==> after_copy.has(g2 as int, x) by {};
             assert forall|x: Key| self.has(g2 as int, x) implies #[trigger] self.entry(g2 as int, x) == after_copy.entry(g2 as int, x) by {};
         }

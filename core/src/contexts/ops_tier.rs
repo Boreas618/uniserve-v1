@@ -501,6 +501,18 @@ impl Contexts {
             self.unheld_named.set_and_swap(g, &mut unheld_map);
             dec_unheld_named(&mut unheld_map, at);
             self.unheld_named.set_and_swap(g, &mut unheld_map);
+            if matches!(entry.form, KeyForm::Tail) {
+                proof {
+                    reveal(Contexts::tail_count_inv);
+                    lemma_group_tails_remove(
+                        old(self).shared@[g as int].map_view(),
+                        self.shared@[g as int].map_view(),
+                        digest,
+                    );
+                }
+                let cur = self.tail_count[g];
+                self.tail_count.set(g, cur - 1);
+            }
             proof {
                 let gi = g as int;
                 assert forall|k: (usize, usize)| k != at implies
@@ -519,6 +531,22 @@ impl Contexts {
                     digest,
                     at,
                 );
+                assert(self.tail_count_inv()) by {
+                    reveal(Contexts::tail_count_inv);
+                    lemma_group_tails_remove(
+                        old(self).shared@[gi].map_view(),
+                        self.shared@[gi].map_view(),
+                        digest,
+                    );
+                    assert forall|gg: int| 0 <= gg < self.shared@.len() implies
+                        #[trigger] self.tail_count@[gg] as nat == Contexts::group_tails_of(self.shared@[gg].map_view()).len()
+                    by {
+                        if gg != gi {
+                            assert(self.shared@[gg] == old(self).shared@[gg]);
+                            assert(self.tail_count@[gg] == old(self).tail_count@[gg]);
+                        }
+                    };
+                };
             }
         } else {
             proof {
@@ -599,6 +627,7 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Reclaimed { group: g, block, digest });
@@ -659,6 +688,8 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            lemma_tail_count_same_shared(*old(self), *self);
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Stored { group, block, digest });
@@ -711,10 +742,26 @@ impl Contexts {
         }
 
         let entry_at = (entry.ver, entry.ctx);
+        let entry_is_tail = matches!(entry.form, KeyForm::Tail);
         let mut map = DenseMap::new();
         self.shared.set_and_swap(group, &mut map);
         let _ = map.insert(digest, entry);
         self.shared.set_and_swap(group, &mut map);
+        if entry_is_tail {
+            let _shared_len = self.shared[group].len();
+            proof {
+                reveal(Contexts::tail_count_inv);
+                lemma_tail_count_can_inc(
+                    old(self).shared@[group as int].map_view(),
+                    self.shared@[group as int],
+                    digest,
+                    entry,
+                    self.tail_count@[group as int],
+                );
+            }
+            let cur = self.tail_count[group];
+            self.tail_count.set(group, cur + 1);
+        }
 
         proof {
             reveal(Contexts::id_index_inv);
@@ -874,6 +921,24 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            assert(self.tail_count_inv()) by {
+                reveal(Contexts::tail_count_inv);
+                lemma_group_tails_insert(
+                    old(self).shared@[g].map_view(),
+                    self.shared@[g].map_view(),
+                    digest,
+                    entry,
+                );
+                assert forall|gg: int| 0 <= gg < self.shared@.len() implies
+                    #[trigger] self.tail_count@[gg] as nat == Contexts::group_tails_of(self.shared@[gg].map_view()).len()
+                by {
+                    if gg != g {
+                        assert(self.shared@[gg] == old(self).shared@[gg]);
+                        assert(self.tail_count@[gg] == old(self).tail_count@[gg]);
+                    }
+                };
+            };
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Loaded { group, block, digest });
@@ -934,6 +999,8 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            lemma_tail_count_same_shared(*old(self), *self);
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::TierLearned { digest });
@@ -969,6 +1036,8 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            lemma_tail_count_same_shared(*old(self), *self);
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::TierEvicted { digest });
@@ -1052,6 +1121,18 @@ impl Contexts {
             self.unheld_named.set_and_swap(g, &mut unheld_map);
             dec_unheld_named(&mut unheld_map, at);
             self.unheld_named.set_and_swap(g, &mut unheld_map);
+            if matches!(entry.form, KeyForm::Tail) {
+                proof {
+                    reveal(Contexts::tail_count_inv);
+                    lemma_group_tails_remove(
+                        old(self).shared@[g as int].map_view(),
+                        self.shared@[g as int].map_view(),
+                        digest,
+                    );
+                }
+                let cur = self.tail_count[g];
+                self.tail_count.set(g, cur - 1);
+            }
             proof {
                 let gi = g as int;
                 assert forall|k: (usize, usize)| k != at implies
@@ -1070,6 +1151,22 @@ impl Contexts {
                     digest,
                     at,
                 );
+                assert(self.tail_count_inv()) by {
+                    reveal(Contexts::tail_count_inv);
+                    lemma_group_tails_remove(
+                        old(self).shared@[gi].map_view(),
+                        self.shared@[gi].map_view(),
+                        digest,
+                    );
+                    assert forall|gg: int| 0 <= gg < self.shared@.len() implies
+                        #[trigger] self.tail_count@[gg] as nat == Contexts::group_tails_of(self.shared@[gg].map_view()).len()
+                    by {
+                        if gg != gi {
+                            assert(self.shared@[gg] == old(self).shared@[gg]);
+                            assert(self.tail_count@[gg] == old(self).tail_count@[gg]);
+                        }
+                    };
+                };
             }
         } else {
             proof {
@@ -1150,6 +1247,7 @@ impl Contexts {
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
             lemma_digests_same_reqs(*old(self), *self);
+            lemma_free_hint_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Demoted { group: g, block, digest });

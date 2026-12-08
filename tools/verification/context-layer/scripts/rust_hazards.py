@@ -551,7 +551,17 @@ HAZARDS: tuple[Hazard, ...] = (
                 rel_path=f"{CONTEXTS}/ops_admit.rs",
                 old="        let known = self.shared[req.group].contains_key(&x);",
                 new="        let known = self.shared[req.group].contains_key(&x) || self.tier.contains_key(&x);",
-                count=2,
+            ),
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_admit.rs",
+                old="""            let known = match self.shared[req.group].get(&x) {
+                Some(entry) => matches!(entry.form, KeyForm::Tail),
+                None => false,
+            };""",
+                new="""            let known = match self.shared[req.group].get(&x) {
+                Some(entry) => matches!(entry.form, KeyForm::Tail),
+                None => self.tier.contains_key(&x),
+            };""",
             ),
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_admit.rs",

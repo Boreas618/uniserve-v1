@@ -392,6 +392,25 @@ proof fn lemma_found_key(s: Contexts, g: int, x: Key)
     }
 }
 
+/// A tail digest is found in group `g` exactly when the group's catalogue holds `x` as a `Tail`.
+proof fn lemma_found_tail_key(s: Contexts, g: int, x: Key)
+    requires
+        0 <= g < s.shared@.len(),
+    ensures
+        s.found_tail(g, x.0@) == (s.shared@[g].dom_spec().contains(x) && s.shared@[g].map_view()[x].form == KeyForm::Tail),
+{
+    lemma_found_key(s, g, x);
+    if s.found_tail(g, x.0@) {
+        let y = choose|y: Key| y.0@ == x.0@ && #[trigger] s.has(g, y) && s.entry(g, y).form == KeyForm::Tail;
+        assert(y.0@ =~= x.0@);
+        assert(y.0 == x.0);
+        assert(y == x);
+    }
+    if s.shared@[g].dom_spec().contains(x) && s.shared@[g].map_view()[x].form == KeyForm::Tail {
+        assert(s.has(g, x) && s.entry(g, x).form == KeyForm::Tail);
+    }
+}
+
 /// Every context reaches depth `0`.
 proof fn lemma_reaches_zero(s: Contexts, r: int, g: int, c: int)
     requires
@@ -1007,6 +1026,16 @@ proof fn lemma_admit_same_except_digests(orig: Contexts, pre: Contexts, post: Co
             assert(orig.has(gg, d));
         }
     };
+    assert forall|gg: int, bytes: Seq<u8>| #[trigger] orig.found_tail(gg, bytes) == pre.found_tail(gg, bytes) by {
+        if orig.found_tail(gg, bytes) {
+            let d = choose|d: Key| d.0@ == bytes && #[trigger] orig.has(gg, d) && orig.entry(gg, d).form == KeyForm::Tail;
+            assert(pre.has(gg, d) && pre.entry(gg, d).form == KeyForm::Tail);
+        }
+        if pre.found_tail(gg, bytes) {
+            let d = choose|d: Key| d.0@ == bytes && #[trigger] pre.has(gg, d) && pre.entry(gg, d).form == KeyForm::Tail;
+            assert(orig.has(gg, d) && orig.entry(gg, d).form == KeyForm::Tail);
+        }
+    };
     assert forall|depth: int| #[trigger] spec_all_reach(orig, ri, g, depth) == spec_all_reach(pre, ri, g, depth) by {
         assert forall|c: int| 0 <= c < orig.decls@.len() implies
             #[trigger] spec_reaches(orig, ri, g, c, depth) == spec_reaches(pre, ri, g, c, depth)
@@ -1053,6 +1082,63 @@ proof fn lemma_admit_stutter(pre: Contexts, mid: Contexts, post: Contexts, r: us
         assert(spec_group_same(pre, mid, gg));
         assert(spec_group_same(mid, post, gg));
     };
+}
+
+/// For an unbounded appended context `c`, once block `m_idx` is missing, no depth `jj * b`
+/// with `jj > m_idx` is reached.
+proof fn lemma_unbounded_none_past(s: Contexts, r: int, g: int, c: int, m_idx: int, from: int, depths: int)
+    requires
+        0 <= r < s.reqs@.len(),
+        0 <= c < s.decls@.len(),
+        s.decls@[c].kind == Kind::Append,
+        s.decls@[c].window == 0,
+        s.block_size >= 1,
+        0 <= m_idx < from,
+        !block_found(s, r, g, c, m_idx),
+    ensures
+        forall|jj: int| from <= jj < depths ==> !#[trigger] spec_reaches(s, r, g, c, jj * (s.block_size as int)),
+{
+    let b = s.block_size as int;
+    assert forall|jj: int| from <= jj < depths implies !#[trigger] spec_reaches(s, r, g, c, jj * b) by {
+        lemma_scale(m_idx + 1, jj, b);
+        if spec_reaches(s, r, g, c, jj * b) {
+            assert(s.found(g, spec_block_digest(
+                s.ver as nat, c as nat, s.decls@[c].by_content,
+                s.decls@[c].after as nat, s.reqs@[r].salt@,
+                s.reqs@[r].rec@, s.reqs@[r].inputs@, m_idx, b as nat,
+            )));
+        }
+    };
+}
+
+/// Sets `ok[from..]` to `false` without scanning any further blocks when an unbounded context
+/// hits its first missing block.
+fn clear_ok_from(ok: &mut Vec<bool>, from: usize)
+    ensures
+        final(ok)@.len() == old(ok)@.len(),
+        forall|j: int| 0 <= j < old(ok)@.len() ==> #[trigger] final(ok)@[j] == if j >= from as int {
+            false
+        } else {
+            old(ok)@[j]
+        },
+{
+    let len = ok.len();
+    let mut j: usize = from;
+    while j < len
+        invariant
+            ok@.len() == len,
+            len == old(ok)@.len(),
+            j >= from,
+            forall|jj: int| 0 <= jj < len ==> #[trigger] ok@[jj] == if from as int <= jj < j as int {
+                false
+            } else {
+                old(ok)@[jj]
+            },
+        decreases if j < len { len - j } else { 0 },
+    {
+        ok.set(j, false);
+        j = j + 1;
+    }
 }
 
 impl Contexts {
@@ -1271,6 +1357,15 @@ impl Contexts {
                 assert(self.reqs@[rr] == pre.reqs@[rr]);
             };
             lemma_digests_frame(pre, *self);
+            lemma_tail_count_same_shared(pre, *self);
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != r as int {
+                    assert(self.reqs@[i] == pre.reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let found = match digests {
             Some(d) => {
@@ -1344,8 +1439,8 @@ impl Contexts {
         // one of them without a window does. An appended context reaches a depth only when its
         // group knows every block below it (within its window), so each is scanned upward once
         // over all the depths.
-        let mut ok: Vec<bool> = Vec::new();
-        let mut full: Vec<bool> = Vec::new();
+        let mut ok: Vec<bool> = Vec::with_capacity(depths);
+        let mut full: Vec<bool> = Vec::with_capacity(depths);
         while ok.len() < depths
             invariant
                 ok@.len() <= depths,
@@ -1671,6 +1766,10 @@ impl Contexts {
             block_memo(self.ver as nat, c as nat, self.decls@[c as int], self.reqs@[r as int].salt@,
                 self.reqs@[r as int].rec@, self.reqs@[r as int].inputs@, self.block_size as nat, final(memo)@),
     {
+        hide(spec_block_digest);
+        hide(spec_snap_digest);
+        hide(spec_tail_digest);
+        hide(crate::collections::seqs_to_map);
         let ghost s = *self;
         let ghost g = self.reqs@[r as int].group as int;
         let len = self.reqs[r].rec.len();
@@ -1710,6 +1809,7 @@ impl Contexts {
                     Some(m) => m < k,
                     None => true,
                 },
+                spec_reaches(s, r as int, g, c as int, 0),
                 forall|j: int| 0 <= j < depths ==> #[trigger] ok@[j] == if 1 <= j <= k {
                     old(ok)@[j] && spec_reaches(s, r as int, g, c as int, j * (b as int))
                 } else {
@@ -1740,6 +1840,29 @@ impl Contexts {
             }
             if !reach {
                 ok.set(k + 1, false);
+                if w == 0 {
+                    // Unbounded context: no deeper depth can reach past the missing block.
+                    let ghost m_idx = missing.unwrap() as int;
+                    clear_ok_from(ok, k + 2);
+                    proof {
+                        lemma_unbounded_none_past(s, r as int, g, c as int, m_idx, k as int + 2, depths as int);
+                        assert(0 * (b as int) == 0);
+                        assert forall|j: int| 0 <= j < depths implies
+                            #[trigger] ok@[j] == (old(ok)@[j] && spec_reaches(s, r as int, g, c as int, j * (b as int)))
+                        by {
+                            if j == 0 {
+                                assert(ok@[0] == old(ok)@[0]);
+                            } else if j <= k as int {
+                                assert(ok@[j] == (old(ok)@[j] && spec_reaches(s, r as int, g, c as int, j * (b as int))));
+                            } else if j == k as int + 1 {
+                                assert(!spec_reaches(s, r as int, g, c as int, (k as int + 1) * (b as int)));
+                            } else {
+                                assert(!spec_reaches(s, r as int, g, c as int, j * (b as int)));
+                            }
+                        };
+                    }
+                    return;
+                }
             }
             k = k + 1;
         }
@@ -1912,7 +2035,7 @@ impl Contexts {
             self.reqs@[r as int].state != RequestState::Free,
             (e as int) <= self.reqs@[r as int].rec@.len(),
         ensures
-            res == forall|c: int| 0 <= c < self.decls@.len() ==> self.found(
+            res == forall|c: int| 0 <= c < self.decls@.len() ==> self.found_tail(
                 self.reqs@[r as int].group as int,
                 #[trigger] spec_tail_digest(
                     self.ver as nat,
@@ -1939,22 +2062,25 @@ impl Contexts {
                 (e as int) <= req.rec@.len(),
                 c <= nc,
                 nc == self.decls@.len(),
-                forall|cc: int| 0 <= cc < c ==> self.found(
+                forall|cc: int| 0 <= cc < c ==> self.found_tail(
                     g,
                     #[trigger] spec_tail_digest(self.ver as nat, cc as nat, req.salt@, req.rec@, req.inputs@, e as int, self.block_size as nat),
                 ),
             decreases nc - c,
         {
             let x = tail_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, e, self.block_size);
-            let known = self.shared[req.group].contains_key(&x);
+            let known = match self.shared[req.group].get(&x) {
+                Some(entry) => matches!(entry.form, KeyForm::Tail),
+                None => false,
+            };
             proof {
-                lemma_found_key(*self, g, x);
+                lemma_found_tail_key(*self, g, x);
             }
             if !known {
                 proof {
                     let ci = c as int;
                     let q = self.reqs@[r as int];
-                    assert(!self.found(q.group as int, spec_tail_digest(self.ver as nat, ci as nat, q.salt@, q.rec@, q.inputs@, e as int, self.block_size as nat)));
+                    assert(!self.found_tail(q.group as int, spec_tail_digest(self.ver as nat, ci as nat, q.salt@, q.rec@, q.inputs@, e as int, self.block_size as nat)));
                 }
                 return false;
             }
@@ -1984,7 +2110,43 @@ impl Contexts {
                 ==> !#[trigger] spec_tail_hit(*self, r as int, self.reqs@[r as int].group as int, f),
     {
         let ghost g = self.reqs@[r as int].group as int;
-        if self.reqs[r].skip_reading_prefix_cache || !self.tail_capable() {
+        let group = self.reqs[r].group;
+        proof {
+            reveal(Contexts::tail_count_inv);
+        }
+        if self.reqs[r].skip_reading_prefix_cache || !self.tail_capable()
+            || (self.decls.len() > 0 && self.tail_count[group] == 0)
+        {
+            proof {
+                if self.decls@.len() > 0 && self.tail_count@[g] == 0 {
+                    assert(Contexts::group_tails_of(self.shared@[g].map_view()).len() == 0);
+                    assert forall|f: int| d < f < (d as int) + (self.block_size as int)
+                        && f < self.reqs@[r as int].rec@.len()
+                        implies !#[trigger] spec_tail_hit(*self, r as int, g, f)
+                    by {
+                        if spec_tail_hit(*self, r as int, g, f) {
+                            let c0: int = 0;
+                            let bytes = spec_tail_digest(
+                                self.ver as nat,
+                                c0 as nat,
+                                self.reqs@[r as int].salt@,
+                                self.reqs@[r as int].rec@,
+                                self.reqs@[r as int].inputs@,
+                                f,
+                                self.block_size as nat,
+                            );
+                            assert(0 <= c0 < self.decls@.len());
+                            assert(self.found_tail(g, bytes));
+                            let dk = choose|dk: Key|
+                                dk.0@ == bytes && #[trigger] self.has(g, dk)
+                                && self.entry(g, dk).form == KeyForm::Tail;
+                            let tails = Contexts::group_tails_of(self.shared@[g].map_view());
+                            assert(tails.contains(dk));
+                            vstd::set::lemma_set_remove_len(tails, dk);
+                        }
+                    };
+                }
+            }
             return d;
         }
         let len = self.reqs[r].rec.len();
@@ -2041,6 +2203,8 @@ impl Contexts {
             final(self).held_inv(),
             final(self).snap_slot_inv(),
             final(self).digests_inv(),
+            final(self).tail_count_inv(),
+            final(self).free_hint_inv(),
             final(self).outputs == old(self).outputs,
     {
         let ghost pre = *self;
@@ -2238,6 +2402,15 @@ impl Contexts {
                 assert(self.reqs@[rr] == pre.reqs@[rr]);
             };
             lemma_digests_frame(pre, *self);
+            lemma_tail_count_same_shared(pre, *self);
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != r as int {
+                    assert(self.reqs@[i] == pre.reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         res
     }
@@ -3154,6 +3327,7 @@ impl Contexts {
         proof {
             reveal(tails_kept);
             assert(tails_kept(pre, *self, p, g, 0));
+            lemma_tail_count_same_shared(pre, *self);
         }
 
         let mut published: Vec<(usize, usize, BlockKey)> = Vec::new();
@@ -3168,6 +3342,8 @@ impl Contexts {
                 self.held@ == pre.held@,
                 self.holders@ == pre.holders@,
                 self.unheld_named@ == pre.unheld_named@,
+                self.free_hint == pre.free_hint,
+                self.tail_count_inv(),
                 self.outputs == pre.outputs,
                 self.ever@ == pre.ever@.insert(p.rec@.subrange(0, p.n as int)),
                 self.pubs@ == keep_tail_pubs(pre, p),
@@ -3212,8 +3388,38 @@ impl Contexts {
                 self.shared.set_and_swap(group, &mut map);
                 let _ = map.insert(x, entry);
                 self.shared.set_and_swap(group, &mut map);
+                let _shared_len = self.shared[group].len();
+                proof {
+                    reveal(Contexts::tail_count_inv);
+                    lemma_tail_count_can_inc(
+                        before.shared@[g].map_view(),
+                        self.shared@[g],
+                        x,
+                        kept,
+                        before.tail_count@[g],
+                    );
+                }
+                let cur = self.tail_count[group];
+                self.tail_count.set(group, cur + 1);
                 published.push((c, index, BlockKey { ver: self.ver, ctx: c, form: KeyForm::Tail, digest: x, tokens }));
                 proof {
+                    assert(self.tail_count_inv()) by {
+                        reveal(Contexts::tail_count_inv);
+                        lemma_group_tails_insert(
+                            before.shared@[g].map_view(),
+                            self.shared@[g].map_view(),
+                            x,
+                            kept,
+                        );
+                        assert forall|gg: int| 0 <= gg < self.shared@.len() implies
+                            #[trigger] self.tail_count@[gg] as nat == Contexts::group_tails_of(self.shared@[gg].map_view()).len()
+                        by {
+                            if gg != g {
+                                assert(self.shared@[gg] == before.shared@[gg]);
+                                assert(self.tail_count@[gg] == before.tail_count@[gg]);
+                            }
+                        };
+                    };
                     assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.shared@[gg]).wf() by {
                         if gg != g {
                             assert(self.shared@[gg] == before.shared@[gg]);
@@ -3299,6 +3505,7 @@ impl Contexts {
             lemma_held_inv_same_reqs(pre, *self);
             lemma_snap_slot_same_reqs(pre, *self);
             lemma_digests_same_reqs(pre, *self);
+            lemma_free_hint_same_reqs(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::TailKept { request, tokens: n - d, published });

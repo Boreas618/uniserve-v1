@@ -708,11 +708,11 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
 }
 
 // ---------------------------------------------------------------------------
-// The invariant implies C1–C6, C9, C10, C12, C13 and C15
+// The invariant implies C1–C6, C9, C10, C12–C16
 // ---------------------------------------------------------------------------
 
 impl Contexts {
-    /// C1–C6, C9, C10, C12, C13 and C15 follow from the invariant.
+    /// C1–C6, C9, C10, C12–C16 follow from the invariant.
     pub(crate) proof fn lemma_wf_implies_safety(&self)
         requires
             self.state_wf(),
@@ -728,6 +728,8 @@ impl Contexts {
             self.released(),
             self.salt_isolated(),
             self.filled(),
+            self.windowed(),
+            tier_inv(self.tier.map_view(), self.ever@, self.block_size as nat),
     {
         self.lemma_wf_implies_filled();
         self.lemma_wf_implies_coherent();
@@ -735,6 +737,21 @@ impl Contexts {
         self.lemma_wf_implies_isolated();
         self.lemma_wf_implies_released();
         self.lemma_wf_implies_salt_isolated();
+        assert(self.windowed()) by {
+            assert forall|r: int, c: int, k: int|
+                0 <= r < self.reqs@.len()
+                && (#[trigger] self.reqs@[r]).state == RequestState::Running
+                && 0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && self.decls@[c].window > 0
+                && 0 <= k < self.num_indices as int
+            implies match #[trigger] self.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(_) => (k + 1) * (self.block_size as int) + (self.decls@[c].window as int) > self.reqs@[r].n as int,
+                _ => true,
+            } by {
+                assert(self.reqs@[r] == self.reqs@[r]);
+            };
+        };
     }
 
     /// C15: an appended block a running request holds is named by its own block key
@@ -1303,6 +1320,137 @@ pub(crate) proof fn lemma_digests_frame(pre: Contexts, post: Contexts)
         if post.reqs@[r].digests.is_some() {
             assert(pre.reqs@[r].digests == post.reqs@[r].digests);
         }
+    };
+}
+
+/// `tail_count_inv` holds across any step that leaves `shared` and `tail_count` unchanged.
+pub(crate) proof fn lemma_tail_count_same_shared(pre: Contexts, post: Contexts)
+    requires
+        pre.tail_count_inv(),
+        post.shared@ == pre.shared@,
+        post.tail_count@ == pre.tail_count@,
+    ensures
+        post.tail_count_inv(),
+{
+    reveal(Contexts::tail_count_inv);
+}
+
+/// `group_tails_of` has the same cardinality whenever two maps agree on which keys carry `Tail`.
+pub(crate) proof fn lemma_group_tails_same(old_map: Map<Key, Shared>, new_map: Map<Key, Shared>)
+    requires
+        forall|d: Key| #[trigger] old_map.contains_key(d) && old_map[d].form == KeyForm::Tail
+            <==> new_map.contains_key(d) && new_map[d].form == KeyForm::Tail,
+    ensures
+        Contexts::group_tails_of(new_map) =~= Contexts::group_tails_of(old_map),
+{
+}
+
+/// Inserting a fresh key `(d, e)` into `old_map` adds 1 to `group_tails_of` iff `e.form == Tail`.
+pub(crate) proof fn lemma_group_tails_insert(
+    old_map: Map<Key, Shared>,
+    new_map: Map<Key, Shared>,
+    d: Key,
+    e: Shared,
+)
+    requires
+        !old_map.contains_key(d),
+        new_map == old_map.insert(d, e),
+    ensures
+        Contexts::group_tails_of(new_map).len()
+            == Contexts::group_tails_of(old_map).len() + if e.form == KeyForm::Tail { 1nat } else { 0nat },
+{
+    let s0 = Contexts::group_tails_of(old_map);
+    let s1 = Contexts::group_tails_of(new_map);
+    if e.form == KeyForm::Tail {
+        assert(!s0.contains(d));
+        assert(s1 =~= s0.insert(d));
+        vstd::set::lemma_set_insert_len(s0, d);
+    } else {
+        assert(s1 =~= s0);
+    }
+}
+
+/// After inserting a fresh `Tail` key into `new_shared`, `old_count` is strictly below `usize::MAX`.
+pub(crate) proof fn lemma_tail_count_can_inc(
+    old_map: Map<Key, Shared>,
+    new_shared: DenseMap<Key, Shared>,
+    d: Key,
+    e: Shared,
+    old_count: usize,
+)
+    requires
+        new_shared.wf(),
+        !old_map.contains_key(d),
+        new_shared.map_view() == old_map.insert(d, e),
+        e.form == KeyForm::Tail,
+        old_count as nat == Contexts::group_tails_of(old_map).len(),
+        new_shared.keys_spec().len() <= usize::MAX,
+    ensures
+        old_count < usize::MAX,
+{
+    lemma_group_tails_insert(old_map, new_shared.map_view(), d, e);
+    let s1 = Contexts::group_tails_of(new_shared.map_view());
+    assert(new_shared.map_view().dom() =~= new_shared.keys_spec().to_set());
+    new_shared.keys_spec().lemma_cardinality_of_set();
+    new_shared.map_view().dom().lemma_len_filter(|k: Key| new_shared.map_view()[k].form == KeyForm::Tail);
+    assert(s1.len() <= new_shared.map_view().dom().len());
+    assert(old_count as nat + 1 == s1.len());
+}
+
+/// Removing an existing key `d` from `old_map` subtracts 1 from `group_tails_of` iff `old_map[d].form == Tail`.
+pub(crate) proof fn lemma_group_tails_remove(
+    old_map: Map<Key, Shared>,
+    new_map: Map<Key, Shared>,
+    d: Key,
+)
+    requires
+        old_map.contains_key(d),
+        new_map == old_map.remove(d),
+    ensures
+        old_map[d].form == KeyForm::Tail ==> Contexts::group_tails_of(old_map).len() >= 1,
+        Contexts::group_tails_of(new_map).len()
+            == Contexts::group_tails_of(old_map).len() - if old_map[d].form == KeyForm::Tail { 1nat } else { 0nat },
+{
+    let s0 = Contexts::group_tails_of(old_map);
+    let s1 = Contexts::group_tails_of(new_map);
+    if old_map[d].form == KeyForm::Tail {
+        assert(s0.contains(d));
+        assert(s1 =~= s0.remove(d));
+        vstd::set::lemma_set_remove_len(s0, d);
+    } else {
+        assert(s1 =~= s0);
+    }
+}
+
+/// `free_hint_inv` holds across any step that leaves `reqs` and `free_hint` unchanged.
+pub(crate) proof fn lemma_free_hint_same_reqs(pre: Contexts, post: Contexts)
+    requires
+        pre.free_hint_inv(),
+        post.free_hint == pre.free_hint,
+        post.reqs@ == pre.reqs@,
+    ensures
+        post.free_hint_inv(),
+{
+    reveal(Contexts::free_hint_inv);
+}
+
+/// `free_hint_inv` holds across any step that keeps `free_hint`, keeps `reqs.len()`, and turns no
+/// non-`Free` slot into `Free`.
+pub(crate) proof fn lemma_free_hint_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.free_hint_inv(),
+        post.free_hint == pre.free_hint,
+        post.reqs@.len() == pre.reqs@.len(),
+        forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free ==>
+            post.reqs@[i].state != RequestState::Free,
+    ensures
+        post.free_hint_inv(),
+{
+    reveal(Contexts::free_hint_inv);
+    assert forall|i: int| 0 <= i < post.free_hint as int implies
+        (#[trigger] post.reqs@[i]).state != RequestState::Free
+    by {
+        assert(pre.reqs@[i].state != RequestState::Free);
     };
 }
 

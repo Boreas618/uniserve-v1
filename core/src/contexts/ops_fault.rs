@@ -18,8 +18,9 @@ use super::ops_basic::lemma_wf_active_bounds;
 use super::ops_reserve::upper_through;
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_digests_frame, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
-    lemma_snap_slot_frame, spec_snaps_kept,
+    has_holder, lemma_digests_frame, lemma_free_hint_frame, lemma_held_inv_frame,
+    lemma_id_index_frame, lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_same_shared,
+    spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -418,6 +419,8 @@ spec fn fault_frame(pre: Contexts, cur: Contexts) -> bool {
     &&& cur.decls@ == pre.decls@
     &&& cur.shared@ == pre.shared@
     &&& cur.by_id == pre.by_id
+    &&& cur.tail_count@ == pre.tail_count@
+    &&& cur.free_hint == pre.free_hint
     &&& cur.held_inv()
     &&& cur.snap_slot_inv()
     &&& cur.tier == pre.tier
@@ -965,6 +968,13 @@ impl Contexts {
                 }
             };
             lemma_digests_frame(pre, *self);
+            lemma_tail_count_same_shared(pre, *self);
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                assert(fault_req(pre, pre.reqs@[i], self.reqs@[i], group));
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::FaultRecovered { reset, kept, released });

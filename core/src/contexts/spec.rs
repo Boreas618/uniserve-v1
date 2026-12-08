@@ -738,6 +738,11 @@ impl Contexts {
         exists|d: Key| d.0@ == bytes && #[trigger] self.has(g, d)
     }
 
+    /// Whether group `g` knows a tail shared block (`KeyForm::Tail`) under the digest `bytes`.
+    pub open(crate) spec fn found_tail(&self, g: int, bytes: Seq<u8>) -> bool {
+        exists|d: Key| d.0@ == bytes && #[trigger] self.has(g, d) && self.entry(g, d).form == KeyForm::Tail
+    }
+
     /// Whether request `r` holds the shared block under digest `d` (`Holds`).
     pub open(crate) spec fn holds(&self, r: int, d: Key) -> bool {
         exists|c: int, k: int|
@@ -1211,12 +1216,34 @@ impl Contexts {
         }
     }
 
+    /// Exact set of `KeyForm::Tail` digests in one group's shared catalogue.
+    pub open(crate) spec fn group_tails_of(shared: Map<Key, Shared>) -> Set<Key> {
+        shared.dom().filter(|d: Key| shared[d].form == KeyForm::Tail)
+    }
+
+    /// O(1) per-group tail count invariant (`tail_count[g] == |group_tails_of(shared[g])|`).
+    #[verifier::opaque]
+    pub open(crate) spec fn tail_count_inv(&self) -> bool {
+        &&& self.tail_count@.len() == self.shared@.len()
+        &&& forall|g: int| 0 <= g < self.shared@.len() ==>
+            #[trigger] self.tail_count@[g] as nat == Self::group_tails_of(self.shared@[g].map_view()).len()
+    }
+
+    /// O(1) free-slot lower-bound invariant: no slot below `free_hint` is `Free`.
+    #[verifier::opaque]
+    pub open(crate) spec fn free_hint_inv(&self) -> bool {
+        &&& self.free_hint <= self.reqs@.len()
+        &&& forall|i: int| 0 <= i < self.free_hint as int ==> (#[trigger] self.reqs@[i]).state != RequestState::Free
+    }
+
     /// Combined O(1) index invariants kept alongside `state_wf`.
     pub open(crate) spec fn index_wf(&self) -> bool {
         &&& self.id_index_inv()
         &&& self.held_inv()
         &&& self.snap_slot_inv()
         &&& self.digests_inv()
+        &&& self.tail_count_inv()
+        &&& self.free_hint_inv()
     }
 
     pub open(crate) spec fn wf(&self) -> bool {
@@ -1362,6 +1389,23 @@ impl Contexts {
             #[trigger] self.has(g, d)
             && self.entry(g, d).form != KeyForm::Content ==>
             self.ever@.contains(self.entry(g, d).tokens@)
+    }
+
+    /// C14 (`Windowed`): a running request holds no shared block of a windowed appended context
+    /// whose positions have all left its window.
+    pub open(crate) spec fn windowed(&self) -> bool {
+        let b = self.block_size as int;
+        forall|r: int, c: int, k: int|
+            0 <= r < self.reqs@.len()
+            && (#[trigger] self.reqs@[r]).state == RequestState::Running
+            && 0 <= c < self.decls@.len()
+            && self.decls@[c].kind == Kind::Append
+            && self.decls@[c].window > 0
+            && 0 <= k < self.num_indices as int
+            ==> match #[trigger] self.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(_) => (k + 1) * b + (self.decls@[c].window as int) > self.reqs@[r].n as int,
+                _ => true,
+            }
     }
 
     /// C15 (`SaltIsolated`): every shared block a running request holds is named by the digest
@@ -1601,7 +1645,7 @@ pub open(crate) spec fn spec_tail_hit(s: Contexts, r: int, g: int, e: int) -> bo
     &&& spec_tail_capable(s)
     &&& !p.skip_reading_prefix_cache
     &&& forall|c: int| 0 <= c < s.decls@.len() ==>
-        s.found(g, #[trigger] spec_tail_digest(s.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
+        s.found_tail(g, #[trigger] spec_tail_digest(s.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
 }
 
 /// `Contexts.tla` `Admit(r)`: maps the deepest block-aligned prefix `d` every context reaches,
@@ -1885,6 +1929,7 @@ pub open(crate) spec fn spec_placed(pre: Contexts, post: Contexts, r: usize, thr
             &&& t.placed
             &&& t.bound == s.bound
             &&& t.asked == s.asked
+            &&& t.pipelined == s.pipelined
             &&& t.forwarded == s.forwarded
             &&& t.base == s.base
             &&& t.top == s.top
@@ -2029,6 +2074,7 @@ pub open(crate) spec fn spec_forward(pre: Contexts, post: Contexts, r: usize, to
             &&& forall|j: int| 0 <= j < p.steps@.len() && j != i ==> #[trigger] q.steps@[j] == p.steps@[j]
             &&& t.bound == s.bound
             &&& t.asked == s.asked
+            &&& t.pipelined == s.pipelined
             &&& t.placed
             &&& t.forwarded
             &&& t.base as int == base
@@ -2416,6 +2462,7 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
         &&& q.rec@ == r2
         &&& q.inputs@ == p.inputs@
         &&& q.salt@ == p.salt@
+        &&& q.skip_reading_prefix_cache == p.skip_reading_prefix_cache
         &&& q.no_write == p.no_write
         &&& q.group == p.group
         &&& spec_chain_ok(q, pre.block_size as nat)
@@ -2844,6 +2891,7 @@ pub open(crate) spec fn spec_move(pre: Contexts, post: Contexts, r: usize, group
         &&& q.rec@ == p.rec@
         &&& q.inputs@ == p.inputs@
         &&& q.salt@ == p.salt@
+        &&& q.skip_reading_prefix_cache == p.skip_reading_prefix_cache
         &&& q.no_write == p.no_write
         &&& q.chain@ == p.chain@
         &&& q.steps@.len() == 0

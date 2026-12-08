@@ -41,7 +41,8 @@ use super::ops_reserve::{split_emptied, unplaced_marks};
 use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_digests_frame, lemma_digests_same_reqs, lemma_group_unheld_insert_unnamed,
+    has_holder, lemma_digests_frame, lemma_digests_same_reqs, lemma_free_hint_frame,
+    lemma_free_hint_same_reqs, lemma_group_tails_same, lemma_group_unheld_insert_unnamed,
     lemma_group_unheld_same_named, lemma_held_inv_frame, lemma_held_inv_same_reqs,
     lemma_id_index_frame, lemma_snap_digest_extend, lemma_snap_slot_frame,
     lemma_snap_slot_same_reqs, lemma_tier_ever,
@@ -193,6 +194,7 @@ pub open(crate) spec fn commit_landed(pre: Contexts, post: Contexts, r: int, sna
     &&& q.rec@ == r2
     &&& q.inputs@ == p.inputs@
     &&& q.salt@ == p.salt@
+    &&& q.skip_reading_prefix_cache == p.skip_reading_prefix_cache
     &&& q.no_write == p.no_write
     &&& q.group == p.group
     &&& spec_chain_ok(q, b)
@@ -1085,6 +1087,7 @@ impl Contexts {
                 forall|cc: int| c <= cc < nc ==> (#[trigger] req.tab@[cc])@ == p.tab@[cc]@,
                 req.state == p.state,
                 req.n == p.n,
+                req.skip_reading_prefix_cache == p.skip_reading_prefix_cache,
                 req.no_write == p.no_write,
                 req.group == p.group,
                 req.steps@ == commit_rest(p),
@@ -1342,6 +1345,15 @@ impl Contexts {
                     }
                 };
                 lemma_digests_frame(pre, *self);
+                assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                    self.reqs@[i].state != RequestState::Free
+                by {
+                    if i != r as int {
+                        assert(self.reqs@[i] == after_rel.reqs@[i]);
+                        assert(after_rel.reqs@[i] == pre.reqs@[i]);
+                    }
+                };
+                lemma_free_hint_frame(pre, *self);
             }
         } else {
             req.n = kept;
@@ -1398,6 +1410,14 @@ impl Contexts {
                     }
                 };
                 lemma_digests_frame(pre, *self);
+                assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                    self.reqs@[i].state != RequestState::Free
+                by {
+                    if i != r as int {
+                        assert(self.reqs@[i] == pre.reqs@[i]);
+                    }
+                };
+                lemma_free_hint_frame(pre, *self);
             }
         }
 
@@ -1466,10 +1486,47 @@ impl Contexts {
             lemma_held_inv_same_reqs(before_emit, post);
             lemma_snap_slot_same_reqs(before_emit, post);
             lemma_digests_same_reqs(before_emit, post);
+            lemma_free_hint_same_reqs(before_emit, post);
+            Self::lemma_commit_tail_count(pre, post, r, snaps@);
         }
     }
 
-    /// The sum of the bounds of `steps` (`spec_sum_bounds`), at most `cap`.
+    /// `Commit` never inserts a `KeyForm::Tail` block, so `tail_count_inv` is preserved.
+proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps: Seq<usize>)
+    requires
+        pre.tail_count_inv(),
+        spec_commit(pre, post, r, snaps),
+        post.tail_count@ == pre.tail_count@,
+    ensures
+        post.tail_count_inv(),
+{
+    reveal(spec_commit);
+    reveal(Contexts::tail_count_inv);
+    let g = pre.reqs@[r as int].group as int;
+    assert forall|gg: int| 0 <= gg < post.shared@.len() implies
+        #[trigger] post.tail_count@[gg] as nat == Contexts::group_tails_of(post.shared@[gg].map_view()).len()
+    by {
+        if gg != g {
+            assert(spec_group_same(pre, post, gg));
+            assert(post.shared@[gg].map_view() == pre.shared@[gg].map_view());
+            assert(post.tail_count@[gg] == pre.tail_count@[gg]);
+        } else {
+            assert forall|d: Key|
+                (#[trigger] pre.shared@[g].map_view().contains_key(d) && pre.shared@[g].map_view()[d].form == KeyForm::Tail)
+                    <==> (post.shared@[g].map_view().contains_key(d) && post.shared@[g].map_view()[d].form == KeyForm::Tail)
+            by {
+                if pre.has(g, d) {
+                    assert(post.has(g, d) && post.entry(g, d) == pre.entry(g, d));
+                } else if post.has(g, d) {
+                    assert(post.entry(g, d).form != KeyForm::Tail);
+                }
+            };
+            lemma_group_tails_same(pre.shared@[g].map_view(), post.shared@[g].map_view());
+        }
+    };
+}
+
+/// The sum of the bounds of `steps` (`spec_sum_bounds`), at most `cap`.
     fn sum_bounds(steps: &Vec<Step>, Ghost(cap): Ghost<nat>) -> (res: usize)
         requires
             spec_sum_bounds(steps@) <= cap,
