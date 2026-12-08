@@ -15,6 +15,7 @@ const SHARED_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("shared_overlap_build.py", "shared_overlap_build.py"),
         hlse::kernel_file!("shared_overlap_sm100.cu", "shared_overlap_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
     ],
     module: "shared_overlap_build",
 };
@@ -124,19 +125,18 @@ impl Kernel<SharedOverlapCombine> for SharedOverlapCombineKernel {
 }
 
 /// Whether the non-TMEM SM100 auxiliary-stream shared-expert overlap path serves this MoE step.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn shared_is_overlapped(
     tokens: usize,
     hidden: usize,
     inter: usize,
     top: usize,
-    x_codes: &Tensor,
-    x_scales: &Tensor,
-    up_weight: &Tensor,
-    up_scale: &Tensor,
-    down_weight: &Tensor,
-    down_scale: &Tensor,
+    x: (&Tensor, &Tensor),
+    up: (&Tensor, &Tensor),
+    down: (&Tensor, &Tensor),
 ) -> Result<bool> {
+    let (x_codes, x_scales) = x;
+    let (up_weight, up_scale) = up;
+    let (down_weight, down_scale) = down;
     if tokens == 0 || tokens > 128 {
         return Ok(false);
     }

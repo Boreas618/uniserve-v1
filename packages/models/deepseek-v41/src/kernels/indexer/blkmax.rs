@@ -103,22 +103,22 @@ impl Op for IndexScoreFullBlkmax {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn launch_index_score_full_blkmax(
-    q_codes: &Tensor,
-    q_scales: &Tensor,
-    weights: &Tensor,
-    src_plane: &Tensor,
-    place: Place<'_>,
-    source: SourceRows,
-    q_offset: usize,
-    q_count: usize,
-    q_in_base: usize,
-    topk: usize,
-    scale: f32,
-    scores: &mut Tensor,
-    blk_max: &mut Tensor,
-) -> Result<()> {
+fn launch_index_score_full_blkmax(a: IndexScoreFullBlkmaxShardedArgs<'_>) -> Result<()> {
+    let IndexScoreFullBlkmaxShardedArgs {
+        q_codes,
+        q_scales,
+        weights,
+        src_plane,
+        place,
+        source,
+        q_offset,
+        q_count,
+        q_in_base,
+        topk,
+        scale,
+        scores,
+        blk_max,
+    } = a;
     if q_count == 0 {
         return Ok(());
     }
@@ -213,21 +213,21 @@ struct IndexScoreFullBlkmaxKernel;
 
 impl Kernel<IndexScoreFullBlkmax> for IndexScoreFullBlkmaxKernel {
     fn launch(&self, a: IndexScoreFullBlkmaxArgs<'_>) -> Result<()> {
-        launch_index_score_full_blkmax(
-            a.q_codes,
-            a.q_scales,
-            a.weights,
-            a.src_plane,
-            a.place,
-            a.source,
-            a.q_offset,
-            a.q_count,
-            0,
-            a.topk,
-            a.scale,
-            a.scores,
-            a.blk_max,
-        )
+        launch_index_score_full_blkmax(IndexScoreFullBlkmaxShardedArgs {
+            q_codes: a.q_codes,
+            q_scales: a.q_scales,
+            weights: a.weights,
+            src_plane: a.src_plane,
+            place: a.place,
+            source: a.source,
+            q_offset: a.q_offset,
+            q_count: a.q_count,
+            q_in_base: 0,
+            topk: a.topk,
+            scale: a.scale,
+            scores: a.scores,
+            blk_max: a.blk_max,
+        })
     }
 }
 
@@ -301,17 +301,17 @@ impl Op for SelectTopkFullBlkmax {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn launch_select_topk_full_blkmax(
-    scores: &Tensor,
-    blk_max: &Tensor,
-    place: Place<'_>,
-    source: SourceRows,
-    q_offset: usize,
-    out_offset: usize,
-    q_count: usize,
-    out: &mut Tensor,
-) -> Result<()> {
+fn launch_select_topk_full_blkmax(a: SelectTopkFullBlkmaxShardedArgs<'_>) -> Result<()> {
+    let SelectTopkFullBlkmaxShardedArgs {
+        scores,
+        blk_max,
+        place,
+        source,
+        q_offset,
+        out_offset,
+        q_count,
+        out,
+    } = a;
     if q_count == 0 {
         return Ok(());
     }
@@ -343,9 +343,16 @@ struct SelectTopkFullBlkmaxKernel;
 
 impl Kernel<SelectTopkFullBlkmax> for SelectTopkFullBlkmaxKernel {
     fn launch(&self, a: SelectTopkFullBlkmaxArgs<'_>) -> Result<()> {
-        launch_select_topk_full_blkmax(
-            a.scores, a.blk_max, a.place, a.source, a.q_offset, a.q_offset, a.q_count, a.out,
-        )
+        launch_select_topk_full_blkmax(SelectTopkFullBlkmaxShardedArgs {
+            scores: a.scores,
+            blk_max: a.blk_max,
+            place: a.place,
+            source: a.source,
+            q_offset: a.q_offset,
+            out_offset: a.q_offset,
+            q_count: a.q_count,
+            out: a.out,
+        })
     }
 }
 
@@ -420,17 +427,19 @@ impl Op for SelectCandidateBlocksBlkmax {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn launch_select_candidate_blocks_blkmax(
-    blk_max: &Tensor,
-    place: Place<'_>,
-    source: SourceRows,
-    q_offset: usize,
-    out_offset: usize,
-    q_count: usize,
-    block_size: usize,
-    out: &mut Tensor,
+    a: SelectCandidateBlocksBlkmaxShardedArgs<'_>,
 ) -> Result<()> {
+    let SelectCandidateBlocksBlkmaxShardedArgs {
+        blk_max,
+        place,
+        source,
+        q_offset,
+        out_offset,
+        q_count,
+        block_size,
+        out,
+    } = a;
     if q_count == 0 {
         return Ok(());
     }
@@ -465,16 +474,16 @@ struct SelectCandidateBlocksBlkmaxKernel;
 
 impl Kernel<SelectCandidateBlocksBlkmax> for SelectCandidateBlocksBlkmaxKernel {
     fn launch(&self, a: SelectCandidateBlocksBlkmaxArgs<'_>) -> Result<()> {
-        launch_select_candidate_blocks_blkmax(
-            a.blk_max,
-            a.place,
-            a.source,
-            a.q_offset,
-            a.q_offset,
-            a.q_count,
-            a.block_size,
-            a.out,
-        )
+        launch_select_candidate_blocks_blkmax(SelectCandidateBlocksBlkmaxShardedArgs {
+            blk_max: a.blk_max,
+            place: a.place,
+            source: a.source,
+            q_offset: a.q_offset,
+            out_offset: a.q_offset,
+            q_count: a.q_count,
+            block_size: a.block_size,
+            out: a.out,
+        })
     }
 }
 
@@ -579,21 +588,7 @@ struct IndexScoreFullBlkmaxShardedKernel;
 
 impl Kernel<IndexScoreFullBlkmaxSharded> for IndexScoreFullBlkmaxShardedKernel {
     fn launch(&self, a: IndexScoreFullBlkmaxShardedArgs<'_>) -> Result<()> {
-        launch_index_score_full_blkmax(
-            a.q_codes,
-            a.q_scales,
-            a.weights,
-            a.src_plane,
-            a.place,
-            a.source,
-            a.q_offset,
-            a.q_count,
-            a.q_in_base,
-            a.topk,
-            a.scale,
-            a.scores,
-            a.blk_max,
-        )
+        launch_index_score_full_blkmax(a)
     }
 }
 
@@ -674,16 +669,7 @@ struct SelectTopkFullBlkmaxShardedKernel;
 
 impl Kernel<SelectTopkFullBlkmaxSharded> for SelectTopkFullBlkmaxShardedKernel {
     fn launch(&self, a: SelectTopkFullBlkmaxShardedArgs<'_>) -> Result<()> {
-        launch_select_topk_full_blkmax(
-            a.scores,
-            a.blk_max,
-            a.place,
-            a.source,
-            a.q_offset,
-            a.out_offset,
-            a.q_count,
-            a.out,
-        )
+        launch_select_topk_full_blkmax(a)
     }
 }
 
@@ -767,16 +753,7 @@ struct SelectCandidateBlocksBlkmaxShardedKernel;
 
 impl Kernel<SelectCandidateBlocksBlkmaxSharded> for SelectCandidateBlocksBlkmaxShardedKernel {
     fn launch(&self, a: SelectCandidateBlocksBlkmaxShardedArgs<'_>) -> Result<()> {
-        launch_select_candidate_blocks_blkmax(
-            a.blk_max,
-            a.place,
-            a.source,
-            a.q_offset,
-            a.out_offset,
-            a.q_count,
-            a.block_size,
-            a.out,
-        )
+        launch_select_candidate_blocks_blkmax(a)
     }
 }
 

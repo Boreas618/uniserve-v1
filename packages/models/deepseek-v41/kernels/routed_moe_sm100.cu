@@ -33,6 +33,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "device_state.cuh"
 #include "hlse_plan.h"
 
 typedef struct hlse_routed_experts_call {
@@ -94,7 +95,6 @@ constexpr int kMaxExperts = 384;
 constexpr int kThreads = 512;
 constexpr size_t kGemm1Smem = 216832;
 constexpr size_t kGemm2Smem = 182912;
-constexpr int kMaxDevices = 16;
 
 int32_t fail(hlse_routed_experts_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "routed_experts: %s", message);
@@ -109,42 +109,25 @@ int max_ctas(int rows, int top, int experts) {
 
 int cta_words(int ctas) { return (ctas + 3) / 4 * 4; }
 
-// Each device's multiprocessor count, read once by ensure_smem.
-int device_sms[kMaxDevices];
-
 // The two GEMMs' dynamic shared memory opt-in and the device's multiprocessor count, once per
 // device. The plan entry sets them before any capture of a launch; a launch no plan preceded sets
 // them itself, possibly while a capture is open, so the thread's capture mode is relaxed meanwhile.
 cudaError_t ensure_smem(int device) {
-  static std::atomic<bool> ready[kMaxDevices];
-  static std::mutex lock;
-  if (ready[device].load(std::memory_order_acquire)) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> guard(lock);
-  if (ready[device].load(std::memory_order_relaxed)) {
-    return cudaSuccess;
-  }
-  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
-  cudaError_t err = cudaFuncSetAttribute(
-      reinterpret_cast<const void*>(dsv41_routed_expert_gemm1),
-      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kGemm1Smem));
-  if (err == cudaSuccess) {
-    err = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(dsv41_routed_expert_gemm2),
-        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kGemm2Smem));
-  }
-  if (err == cudaSuccess) {
-    err = cudaDeviceGetAttribute(&device_sms[device], cudaDevAttrMultiProcessorCount, device);
-  }
-  if (swapped) {
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
-  }
-  if (err == cudaSuccess) {
-    ready[device].store(true, std::memory_order_release);
-  }
-  return err;
+  static hlse_device::DeviceOnce once;
+  return once.run_on(device, [device]() -> cudaError_t {
+    cudaError_t err = cudaFuncSetAttribute(
+        reinterpret_cast<const void*>(dsv41_routed_expert_gemm1),
+        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kGemm1Smem));
+    if (err == cudaSuccess) {
+      err = cudaFuncSetAttribute(
+          reinterpret_cast<const void*>(dsv41_routed_expert_gemm2),
+          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kGemm2Smem));
+    }
+    if (err == cudaSuccess && hlse_device::sm_count(device) <= 0) {
+      err = cudaErrorInvalidDevice;
+    }
+    return err;
+  });
 }
 
 template <typename... Params, typename... Args>
@@ -210,12 +193,16 @@ extern "C" int32_t hlse_launch(hlse_routed_experts_call* call, void* raw_stream)
   }
 
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(call, "invalid CUDA device");
   }
   cudaError_t err = ensure_smem(device);
   if (err != cudaSuccess) {
     return fail(call, cudaGetErrorString(err));
+  }
+  const int sms = hlse_device::sm_count(device);
+  if (sms <= 0) {
+    return fail(call, "cannot read the device's multiprocessor count");
   }
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   const int ctas = max_ctas(rows, top, held);
@@ -225,7 +212,7 @@ extern "C" int32_t hlse_launch(hlse_routed_experts_call* call, void* raw_stream)
   // wave leaves SMs idle while the rest stream their tiles; 32-column (narrow) tiles stream the
   // same bytes per output over twice the tiles, keeping more SMs reading. Wider batches already
   // fill every wave, where narrow tiles would only add per-tile pipeline fill.
-  const int narrow = kGemm1Units * ctas <= 2 * device_sms[device] ? 1 : 0;
+  const int narrow = kGemm1Units * ctas <= 2 * sms ? 1 : 0;
 
   // GEMM1's weights: w13 rows as TMEM lanes 32 w + 16 p + 8 h + j, columns 16 w + 2 j + p of w1
   // (h = 0) or w3 (h = 1, 576 rows on): {K, row pairs, h, p, w}.
@@ -343,7 +330,7 @@ extern "C" int32_t hlse_plan(
   auto* reported = const_cast<hlse_routed_experts_call*>(call);
   reported->error[0] = '\0';
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(reported, "invalid CUDA device");
   }
   const cudaError_t err = ensure_smem(device);

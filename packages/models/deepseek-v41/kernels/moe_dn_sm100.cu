@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
+#include "device_state.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
 
@@ -72,81 +73,17 @@ static_assert(offsetof(hlse_expert_dn_accum_call, error) == 144,
 
 namespace {
 
-static constexpr int kMaxDevices = 16;
 static constexpr int kNumKernelSlots = 16;
 
-struct DeviceState {
-  std::mutex init_mu;
-  std::atomic<bool> smem_ready[kNumKernelSlots];
-
-  DeviceState() {
-    for (int i = 0; i < kNumKernelSlots; ++i) {
-      smem_ready[i].store(false, std::memory_order_relaxed);
-    }
-  }
-};
-
-DeviceState& device_state(int device) {
-  static DeviceState states[kMaxDevices];
-  return states[device];
-}
-
-// The multiprocessors of `device`, read once; `0` when they cannot be read, which the launch
-// refuses: the grids are sized from the device's own count.
-int dn_device_sms(int device) {
-  static std::atomic<int> cached_sms[kMaxDevices];
-  int count = cached_sms[device].load(std::memory_order_acquire);
-  if (count > 0) {
-    return count;
-  }
-  int attr = 0;
-  if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
-      attr > 0) {
-    cached_sms[device].store(attr, std::memory_order_release);
-    return attr;
-  }
-  return 0;
+hlse_device::KernelSmemCache<kNumKernelSlots>& smem_cache() {
+  static hlse_device::KernelSmemCache<kNumKernelSlots> cache;
+  return cache;
 }
 
 template <typename KernelFn>
 cudaError_t ensure_smem(
-    DeviceState& state, int kid, KernelFn kernel, size_t smem, bool max_shared = false) {
-  if (smem <= 40u * 1024u && !max_shared) {
-    return cudaSuccess;
-  }
-  if (state.smem_ready[kid].load(std::memory_order_acquire)) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> lock(state.init_mu);
-  if (state.smem_ready[kid].load(std::memory_order_relaxed)) {
-    return cudaSuccess;
-  }
-  // The plan entry raises the attributes before any capture of a launch. A launch no plan
-  // preceded raises them itself, possibly while a capture is open: exchange the thread's capture
-  // mode to `Relaxed` and unconditionally restore it before returning.
-  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  cudaError_t err = cudaSuccess;
-  if (smem > 40u * 1024u) {
-    err = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel),
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(smem));
-  }
-  if (err == cudaSuccess && max_shared) {
-    err = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel),
-        cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared);
-  }
-  if (swapped) {
-    cudaStreamCaptureMode restore_mode = prev_mode;
-    (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
-  }
-  if (err == cudaSuccess) {
-    state.smem_ready[kid].store(true, std::memory_order_release);
-  }
-  return err;
+    int device, int kid, KernelFn kernel, size_t smem, bool max_shared = false) {
+  return smem_cache().ensure(device, kid, kernel, smem, max_shared);
 }
 
 template <typename... Args>
@@ -2855,7 +2792,7 @@ cudaError_t launch_dn_combine(
 
 template <Use U, int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_s3c3(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
@@ -2864,7 +2801,7 @@ cudaError_t launch_dn_accum_s3c3(
     cudaStream_t stream) {
   constexpr size_t kSmem = dn_accum_s3c3_smem_bytes<3, TMA_WS>();
   auto kernel = expert_dn_accum_s3c3_kernel<TOP, 3, 3, TMA_WS>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
@@ -2890,7 +2827,7 @@ cudaError_t launch_dn_accum_s3c3(
 
 template <Use U, int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_s3c3_nb2(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
@@ -2899,7 +2836,7 @@ cudaError_t launch_dn_accum_s3c3_nb2(
     cudaStream_t stream) {
   constexpr size_t kSmem = dn_accum_s3c3_nb2_smem_bytes<3, TMA_WS>();
   auto kernel = expert_dn_accum_s3c3_nb2_kernel<TOP, 3, 3, TMA_WS>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
@@ -2925,7 +2862,7 @@ cudaError_t launch_dn_accum_s3c3_nb2(
 
 template <Use U, int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_2sm_lpt(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
@@ -2935,7 +2872,7 @@ cudaError_t launch_dn_accum_2sm_lpt(
     cudaStream_t stream) {
   constexpr size_t kSmem = dn_accum_2sm_lpt_smem_bytes<9, TMA_WS>();
   auto kernel = expert_dn_accum_2sm_lpt_kernel<TOP, 9, TMA_WS>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
@@ -2971,7 +2908,7 @@ int32_t use_dn_accum(hlse_expert_dn_accum_call* call, void* raw_stream) {
   }
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail_dn_accum(call, "expert_dn_accum_native: invalid CUDA device");
   }
 
@@ -2991,7 +2928,7 @@ int32_t use_dn_accum(hlse_expert_dn_accum_call* call, void* raw_stream) {
     if (call->width <= 0 || (call->width & 3) != 0 || call->top < 1) {
       return fail_dn_accum(call, "expert_dn_accum_native: combine requires width%4==0, top>=1");
     }
-    const int sms = dn_device_sms(device);
+    const int sms = hlse_device::sm_count(device);
     if (sms <= 0) {
       return fail_dn_accum(
           call, "expert_dn_accum_native: cannot read the device's multiprocessor count");
@@ -3009,7 +2946,6 @@ int32_t use_dn_accum(hlse_expert_dn_accum_call* call, void* raw_stream) {
   if (call->num_tiles <= 0 || call->capacity <= 0) {
     return 0;
   }
-  DeviceState& state = device_state(device);
 
   if (call->h_codes_ptr == nullptr || call->h_scales_ptr == nullptr ||
       call->aligned_ptr == nullptr || call->w_ptr == nullptr || call->ws_raw_ptr == nullptr ||
@@ -3050,7 +2986,7 @@ int32_t use_dn_accum(hlse_expert_dn_accum_call* call, void* raw_stream) {
     }
   }
   const bool use_tma_ws = ((reinterpret_cast<uintptr_t>(call->ws_raw_ptr) & 15u) == 0u);
-  const int sms = dn_device_sms(device);
+  const int sms = hlse_device::sm_count(device);
   if (sms <= 0) {
     return fail_dn_accum(
         call, "expert_dn_accum_native: cannot read the device's multiprocessor count");
@@ -3097,42 +3033,42 @@ int32_t use_dn_accum(hlse_expert_dn_accum_call* call, void* raw_stream) {
     if (call->top == 6) {
       err = use_tma_ws
                 ? launch_dn_accum_2sm_lpt<U, 6, true>(
-                      state, 8, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
+                      device, 8, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
                 : launch_dn_accum_2sm_lpt<U, 6, false>(
-                      state, 9, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
+                      device, 9, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
     } else {
       err = use_tma_ws
                 ? launch_dn_accum_2sm_lpt<U, 3, true>(
-                      state, 10, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
+                      device, 10, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream)
                 : launch_dn_accum_2sm_lpt<U, 3, false>(
-                      state, 11, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
+                      device, 11, call, w_tmap, w_tail_tmap, a_tmap, grid_2sm, stream);
     }
   } else if (use_super) {
     if (call->top == 6) {
       err = use_tma_ws
                 ? launch_dn_accum_s3c3_nb2<U, 6, true>(
-                      state, 4, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                      device, 4, call, w_tmap, w_tail_tmap, a_tmap, stream)
                 : launch_dn_accum_s3c3_nb2<U, 6, false>(
-                      state, 5, call, w_tmap, w_tail_tmap, a_tmap, stream);
+                      device, 5, call, w_tmap, w_tail_tmap, a_tmap, stream);
     } else {
       err = use_tma_ws
                 ? launch_dn_accum_s3c3_nb2<U, 3, true>(
-                      state, 6, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                      device, 6, call, w_tmap, w_tail_tmap, a_tmap, stream)
                 : launch_dn_accum_s3c3_nb2<U, 3, false>(
-                      state, 7, call, w_tmap, w_tail_tmap, a_tmap, stream);
+                      device, 7, call, w_tmap, w_tail_tmap, a_tmap, stream);
     }
   } else if (call->top == 6) {
     err = use_tma_ws
               ? launch_dn_accum_s3c3<U, 6, true>(
-                    state, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                    device, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
               : launch_dn_accum_s3c3<U, 6, false>(
-                    state, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
+                    device, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
   } else {
     err = use_tma_ws
               ? launch_dn_accum_s3c3<U, 3, true>(
-                    state, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
+                    device, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
               : launch_dn_accum_s3c3<U, 3, false>(
-                    state, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
+                    device, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
   }
   if (err != cudaSuccess) {
     return fail_dn_accum(call, cudaGetErrorString(err));

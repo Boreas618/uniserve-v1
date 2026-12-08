@@ -108,6 +108,119 @@ impl Op for IndexScoreFull {
 
 struct IndexScoreFullKernel;
 
+fn launch_sm100_index_score_full(
+    a: IndexScoreFullArgs<'_>,
+    heads: usize,
+    index: usize,
+    wave: usize,
+) -> Result<()> {
+    let requests = a.place.offsets.len() - 1;
+    let tokens = a.place.positions.len();
+    let width = a.src_plane.width();
+    let page_size = a.src_plane.shape()[1];
+    let pitch = a.place.tables.width();
+
+    let chunked_groups = tokens > 4 * requests || a.q_count < tokens;
+    let num_groups = if chunked_groups {
+        a.q_count.div_ceil(4)
+    } else if requests == tokens {
+        requests.div_ceil(4)
+    } else {
+        requests
+    }
+    .max(1);
+    let splits = (wave / num_groups).clamp(1, wave);
+    let grid_blocks = (num_groups * splits).clamp(1, wave);
+    let total_pages = a.src_plane.len();
+    let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
+    let module = compute::module(
+        INDEX_SCORE_SM100,
+        &[
+            ("kernel", Value::Text("index_score_full_sm100")),
+            ("RATIO", Value::from(a.source.ratio)),
+            ("HEADS", Value::from(heads)),
+            ("INDEX", Value::from(index)),
+            ("TOPK", Value::from(a.topk)),
+            ("PAGE", Value::from(page_size)),
+        ],
+    )?;
+    let mut args = vec![
+        Arg::Read(a.q_codes),
+        Arg::Read(a.q_scales),
+        Arg::Read(a.weights),
+        Arg::Read(a.src_plane),
+        Arg::Read(a.place.tables),
+        Arg::Read(a.place.slots),
+        Arg::Read(a.place.positions),
+        Arg::Read(a.place.offsets),
+        Arg::Write(a.scores),
+        Arg::Write(&mut tmap_ws),
+        Arg::from(total_pages),
+        Arg::from(a.q_offset),
+        Arg::from(a.q_count),
+        Arg::from(requests),
+        Arg::from(tokens),
+        Arg::from(width),
+        Arg::from(pitch),
+        Arg::from(page_stride(a.src_plane)?),
+        Arg::from(a.source.key_off),
+        Arg::from(a.source.capacity),
+        Arg::from(a.scale),
+        Arg::from(splits),
+    ];
+    compute::launch(
+        &module,
+        Grid {
+            blocks: [grid_blocks, 1, 1],
+        },
+        &mut args,
+    )
+}
+
+fn launch_triton_index_score_full(
+    a: IndexScoreFullArgs<'_>,
+    heads: usize,
+    index: usize,
+    wave: usize,
+) -> Result<()> {
+    let [page, lanes] = a.place.constants(a.src_plane);
+    let sizes = a.place.sizes(a.src_plane)?;
+    let splits = (wave / a.q_count.max(1)).clamp(1, 32);
+
+    let mut params = vec![
+        Param::Read("q_codes_ptr", a.q_codes),
+        Param::Read("q_scales_ptr", a.q_scales),
+        Param::Read("w_ptr", a.weights),
+        Param::Read("src_plane_ptr", a.src_plane),
+    ];
+    params.extend(a.place.params());
+    params.push(Param::Write("scores_ptr", a.scores));
+    params.push(Param::Int("q_offset", a.q_offset));
+    params.extend(sizes);
+    params.extend([
+        Param::Int("key", a.source.key_off),
+        Param::Int("capacity", a.source.capacity),
+        Param::Float("scale", a.scale),
+        Param::Int("splits", splits),
+    ]);
+    launch(
+        "index_score_full",
+        params,
+        &[
+            ("RATIO", Value::from(a.source.ratio)),
+            ("HEADS", Value::from(heads)),
+            ("INDEX", Value::from(index)),
+            ("TOPK", Value::from(a.topk)),
+            ("BLOCK", Value::Integer(128)),
+            page,
+            lanes,
+            warps(4),
+            ("num_stages", Value::Integer(2)),
+        ],
+        [a.q_count, splits, 1],
+    )
+}
+
 impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
     fn launch(&self, a: IndexScoreFullArgs<'_>) -> Result<()> {
         if a.q_count == 0 {
@@ -115,19 +228,10 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
         }
         let shape = a.q_codes.shape();
         let (heads, index) = (shape[1], shape[2]);
-        let requests = a.place.offsets.len() - 1;
-        let tokens = a.place.positions.len();
         let width = a.src_plane.width();
         let page_size = a.src_plane.shape()[1];
-        let pitch = a.place.tables.width();
+        let wave = 2 * device_sms()?;
 
-        let sms = device_sms()?;
-        let wave = 2 * sms;
-
-        // Dispatch Blackwell `sm_100a` persistent 7-warp STAGES=4 hardware 2D-TMA
-        // (`16U4_ALIGN16B`, `SWIZZLE_128B`, `L2_EVICT_LAST`) `tcgen05` Level-1 indexer across
-        // decode, verify, mixed, and prefill chunks (packing up to 4 same-request tokens =
-        // `4 x 32 = 128` heads per CTA).
         if is_sm100()?
             && heads == 32
             && index == 128
@@ -136,99 +240,10 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
             && (a.source.key_off * 2).is_multiple_of(16)
             && (width * 2).is_multiple_of(16)
         {
-            let chunked_groups = tokens > 4 * requests || a.q_count < tokens;
-            let num_groups = if chunked_groups {
-                a.q_count.div_ceil(4)
-            } else if requests == tokens {
-                requests.div_ceil(4)
-            } else {
-                requests
-            }
-            .max(1);
-            let splits = (wave / num_groups).clamp(1, wave);
-            let grid_blocks = (num_groups * splits).clamp(1, wave);
-            let total_pages = a.src_plane.len();
-            let mut tmap_ws = Tensor::temporary(&[(grid_blocks + 1) * 128], DType::U8);
-            let module = compute::module(
-                INDEX_SCORE_SM100,
-                &[
-                    ("kernel", Value::Text("index_score_full_sm100")),
-                    ("RATIO", Value::from(a.source.ratio)),
-                    ("HEADS", Value::from(heads)),
-                    ("INDEX", Value::from(index)),
-                    ("TOPK", Value::from(a.topk)),
-                    ("PAGE", Value::from(page_size)),
-                ],
-            )?;
-            let mut args = vec![
-                Arg::Read(a.q_codes),
-                Arg::Read(a.q_scales),
-                Arg::Read(a.weights),
-                Arg::Read(a.src_plane),
-                Arg::Read(a.place.tables),
-                Arg::Read(a.place.slots),
-                Arg::Read(a.place.positions),
-                Arg::Read(a.place.offsets),
-                Arg::Write(a.scores),
-                Arg::Write(&mut tmap_ws),
-                Arg::from(total_pages),
-                Arg::from(a.q_offset),
-                Arg::from(a.q_count),
-                Arg::from(requests),
-                Arg::from(tokens),
-                Arg::from(width),
-                Arg::from(pitch),
-                Arg::from(page_stride(a.src_plane)?),
-                Arg::from(a.source.key_off),
-                Arg::from(a.source.capacity),
-                Arg::from(a.scale),
-                Arg::from(splits),
-            ];
-            return compute::launch(
-                &module,
-                Grid {
-                    blocks: [grid_blocks, 1, 1],
-                },
-                &mut args,
-            );
+            return launch_sm100_index_score_full(a, heads, index, wave);
         }
 
-        let [page, lanes] = a.place.constants(a.src_plane);
-        let sizes = a.place.sizes(a.src_plane)?;
-        let splits = (wave / a.q_count.max(1)).clamp(1, 32);
-
-        let mut params = vec![
-            Param::Read("q_codes_ptr", a.q_codes),
-            Param::Read("q_scales_ptr", a.q_scales),
-            Param::Read("w_ptr", a.weights),
-            Param::Read("src_plane_ptr", a.src_plane),
-        ];
-        params.extend(a.place.params());
-        params.push(Param::Write("scores_ptr", a.scores));
-        params.push(Param::Int("q_offset", a.q_offset));
-        params.extend(sizes);
-        params.extend([
-            Param::Int("key", a.source.key_off),
-            Param::Int("capacity", a.source.capacity),
-            Param::Float("scale", a.scale),
-            Param::Int("splits", splits),
-        ]);
-        launch(
-            "index_score_full",
-            params,
-            &[
-                ("RATIO", Value::from(a.source.ratio)),
-                ("HEADS", Value::from(heads)),
-                ("INDEX", Value::from(index)),
-                ("TOPK", Value::from(a.topk)),
-                ("BLOCK", Value::Integer(128)),
-                page,
-                lanes,
-                warps(4),
-                ("num_stages", Value::Integer(2)),
-            ],
-            [a.q_count, splits, 1],
-        )
+        launch_triton_index_score_full(a, heads, index, wave)
     }
 }
 

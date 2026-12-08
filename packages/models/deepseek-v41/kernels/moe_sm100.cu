@@ -37,6 +37,7 @@
 #endif
 #include "hlse_pdl.h"
 #ifdef HLSE_MOE_NATIVE
+#include "device_state.cuh"
 #include "hlse_plan.h"
 #endif
 
@@ -44,63 +45,17 @@ namespace {
 
 #ifdef HLSE_MOE_NATIVE
 
-static constexpr int kMaxDevices = 16;
 static constexpr int kNumKernelSlots = 24;
 
-struct DeviceState {
-  std::mutex init_mu;
-  std::atomic<bool> smem_ready[kNumKernelSlots];
-
-  DeviceState() {
-    for (int i = 0; i < kNumKernelSlots; ++i) {
-      smem_ready[i].store(false, std::memory_order_relaxed);
-    }
-  }
-};
-
-DeviceState& device_state(int device) {
-  static DeviceState states[kMaxDevices];
-  return states[device];
+hlse_device::KernelSmemCache<kNumKernelSlots>& smem_cache() {
+  static hlse_device::KernelSmemCache<kNumKernelSlots> cache;
+  return cache;
 }
 
 template <typename KernelFn>
 cudaError_t ensure_smem(
-    DeviceState& state, int kid, KernelFn kernel, size_t smem, bool max_shared = false) {
-  if (smem <= 40u * 1024u && !max_shared) {
-    return cudaSuccess;
-  }
-  if (state.smem_ready[kid].load(std::memory_order_acquire)) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> lock(state.init_mu);
-  if (state.smem_ready[kid].load(std::memory_order_relaxed)) {
-    return cudaSuccess;
-  }
-  // The plan entry raises the attributes before any capture of a launch. A launch no plan
-  // preceded raises them itself, possibly while a capture is open: exchange the thread's capture
-  // mode to `Relaxed` and unconditionally restore it before returning.
-  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  cudaError_t err = cudaFuncSetAttribute(
-      reinterpret_cast<const void*>(kernel),
-      cudaFuncAttributeMaxDynamicSharedMemorySize,
-      static_cast<int>(smem));
-  // A kernel that needs every CTA's shared memory resident (the N64 ExpertUp kernels: 3 CTAs/SM
-  // at about 61 KiB each) asks for the largest carveout; the default leaves room for 2.
-  if (err == cudaSuccess && max_shared) {
-    err = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel),
-        cudaFuncAttributePreferredSharedMemoryCarveout,
-        static_cast<int>(cudaSharedmemCarveoutMaxShared));
-  }
-  if (swapped) {
-    cudaStreamCaptureMode restore_mode = prev_mode;
-    (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
-  }
-  if (err == cudaSuccess) {
-    state.smem_ready[kid].store(true, std::memory_order_release);
-  }
-  return err;
+    int device, int kid, KernelFn kernel, size_t smem, bool max_shared = false) {
+  return smem_cache().ensure(device, kid, kernel, smem, max_shared);
 }
 
 // What a module's dispatch over the call's kernel instances does with the instances it selects:
@@ -781,23 +736,6 @@ static_assert(offsetof(hlse_expert_up_call, error) == 160,
               "hlse_expert_up_call::error offset must match metadata.json");
 
 namespace {
-
-// The multiprocessors of `device`, read once; `0` when they cannot be read, which the launch
-// refuses: the grids are sized from the device's own count.
-int up_device_sms(int device) {
-  static std::atomic<int> cached_sms[kMaxDevices];
-  int count = cached_sms[device].load(std::memory_order_acquire);
-  if (count > 0) {
-    return count;
-  }
-  int attr = 0;
-  if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
-      attr > 0) {
-    cached_sms[device].store(attr, std::memory_order_release);
-    return attr;
-  }
-  return 0;
-}
 
 template <int TOP, int BLOCK_M>
 __global__ void __launch_bounds__(256) gather_a_kernel(
@@ -2441,7 +2379,7 @@ constexpr size_t expert_up_smem_bytes() {
 
 template <Use U, int STAGES, int MIN_CTAS, int SPLIT_K, bool PACKED>
 cudaError_t launch_direct_sk_pair(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_expert_up_call* call,
     const CUtensorMap& w128_tmap,
@@ -2453,7 +2391,7 @@ cudaError_t launch_direct_sk_pair(
     cudaStream_t stream) {
   constexpr size_t kSmem = expert_up_smem_bytes<STAGES, 16>();
   auto k_gemm = expert_up_direct_kernel<HLSE_TOP, 16, STAGES, MIN_CTAS, SPLIT_K, PACKED>;
-  const cudaError_t attr_err = ensure_smem(state, kid, k_gemm, kSmem);
+  const cudaError_t attr_err = ensure_smem(device, kid, k_gemm, kSmem);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
@@ -2501,7 +2439,7 @@ cudaError_t launch_direct_sk_pair(
 
 template <Use U, int BLOCK_M, int STAGES, int MIN_CTAS, bool PACKED>
 cudaError_t launch_gather_up_pair(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_expert_up_call* call,
     const CUtensorMap& w128_tmap,
@@ -2514,7 +2452,7 @@ cudaError_t launch_gather_up_pair(
   constexpr size_t kSmem = expert_up_smem_bytes<STAGES, BLOCK_M>();
   auto k_up = expert_up_kernel<HLSE_TOP, BLOCK_M, STAGES, MIN_CTAS, PACKED>;
   if constexpr (U == Use::kPlan) {
-    return ensure_smem(state, kid, k_up, kSmem);
+    return ensure_smem(device, kid, k_up, kSmem);
   }
   const cudaError_t err = launch_pdl(
       gather_a_kernel<HLSE_TOP, BLOCK_M>,
@@ -2533,7 +2471,7 @@ cudaError_t launch_gather_up_pair(
   if (err != cudaSuccess) {
     return err;
   }
-  const cudaError_t attr_err = ensure_smem(state, kid, k_up, kSmem);
+  const cudaError_t attr_err = ensure_smem(device, kid, k_up, kSmem);
   if (attr_err != cudaSuccess) {
     return attr_err;
   }
@@ -3111,7 +3049,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_up_n64_dyn_kernel(
 // `counters` temporary (`[64] U32`), runs with `DYN = true` over `counters[32]` (slot `kid + 4`).
 template <Use U>
 cudaError_t launch_n64_direct(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_expert_up_call* call,
     const CUtensorMap& w64_tmap_256,
@@ -3122,7 +3060,7 @@ cudaError_t launch_n64_direct(
   if (call->scratch1_ptr != nullptr) {
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, 1, true>();
     auto k_n64 = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, 1, true>;
-    const cudaError_t err = ensure_smem(state, kid + 4, k_n64, kSmem, /*max_shared=*/true);
+    const cudaError_t err = ensure_smem(device, kid + 4, k_n64, kSmem, /*max_shared=*/true);
     if (err != cudaSuccess || U == Use::kPlan) {
       return err;
     }
@@ -3151,7 +3089,7 @@ cudaError_t launch_n64_direct(
   }
   constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, 1, false>();
   auto k_n64 = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, 1, false>;
-  const cudaError_t err = ensure_smem(state, kid, k_n64, kSmem, /*max_shared=*/true);
+  const cudaError_t err = ensure_smem(device, kid, k_n64, kSmem, /*max_shared=*/true);
   if (err != cudaSuccess || U == Use::kPlan) {
     return err;
   }
@@ -3181,7 +3119,7 @@ cudaError_t launch_n64_direct(
 
 template <Use U, int SPLIT_K>
 cudaError_t launch_n64_sk_pair(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_expert_up_call* call,
     const CUtensorMap& w64_tmap_256,
@@ -3194,7 +3132,7 @@ cudaError_t launch_n64_sk_pair(
   if (call->scratch1_ptr != nullptr) {
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, SPLIT_K, true>();
     auto k_sk = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, SPLIT_K, true>;
-    err = ensure_smem(state, kid + 4, k_sk, kSmem, /*max_shared=*/true);
+    err = ensure_smem(device, kid + 4, k_sk, kSmem, /*max_shared=*/true);
     if (err != cudaSuccess || U == Use::kPlan) {
       return err;
     }
@@ -3223,7 +3161,7 @@ cudaError_t launch_n64_sk_pair(
   } else {
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, SPLIT_K, false>();
     auto k_sk = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, SPLIT_K, false>;
-    err = ensure_smem(state, kid, k_sk, kSmem, /*max_shared=*/true);
+    err = ensure_smem(device, kid, k_sk, kSmem, /*max_shared=*/true);
     if (err != cudaSuccess || U == Use::kPlan) {
       return err;
     }
@@ -3282,10 +3220,9 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
   }
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail_up(call, "expert_up_native: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
 
   if (call->codes_ptr == nullptr || call->scales_ptr == nullptr || call->aligned_ptr == nullptr ||
       call->routes_ptr == nullptr || call->w_ptr == nullptr || call->ws_raw_ptr == nullptr ||
@@ -3343,7 +3280,7 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
   // registers on the gathers, are capped at 2 CTAs/SM.
   constexpr bool packed = HLSE_UP_PACKED_SCALES != 0;
   const uint8_t* ws_ptr = static_cast<const uint8_t*>(call->ws_raw_ptr);
-  const int sms = up_device_sms(device);
+  const int sms = hlse_device::sm_count(device);
   if (sms <= 0) {
     return fail_up(call, "expert_up_native: cannot read the device's multiprocessor count");
   }
@@ -3375,7 +3312,7 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
       }
       const unsigned grid = static_cast<unsigned>(call->grid_blocks);
       if (call->mode == 0) {
-        err = launch_n64_direct<U>(state, 12, call, w64_tmap_256, ws_ptr, grid, limit, stream);
+        err = launch_n64_direct<U>(device, 12, call, w64_tmap_256, ws_ptr, grid, limit, stream);
       } else {
         if (call->scratch0_ptr == nullptr) {
           return fail_up(call, "expert_up_native: split-K mode requires a part buffer");
@@ -3389,15 +3326,15 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
         switch (call->split_k) {
           case 2:
             err = launch_n64_sk_pair<U, 2>(
-                state, 13, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
+                device, 13, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
             break;
           case 4:
             err = launch_n64_sk_pair<U, 4>(
-                state, 14, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
+                device, 14, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
             break;
           case 8:
             err = launch_n64_sk_pair<U, 8>(
-                state, 15, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
+                device, 15, call, w64_tmap_256, ws_ptr, grid, red_grid, limit, stream);
             break;
           default:
             return fail_up(call, "expert_up_native: unsupported split_k (expected 2, 4 or 8)");
@@ -3419,7 +3356,7 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
     constexpr int kMinCtas = 2;
     constexpr size_t kSmem = expert_up_smem_bytes<kStages, 16>();
     auto k_dir = expert_up_direct_kernel<HLSE_TOP, 16, kStages, kMinCtas, 1, false>;
-    err = ensure_smem(state, 0, k_dir, kSmem);
+    err = ensure_smem(device, 0, k_dir, kSmem);
     if (err == cudaSuccess && U == Use::kLaunch) {
       err = launch_pdl(
           k_dir,
@@ -3459,17 +3396,17 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
     switch (call->split_k) {
       case 2:
         err = launch_direct_sk_pair<U, kStages, kMinCtas, 2, false>(
-            state, 1, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
+            device, 1, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
             limit, stream);
         break;
       case 4:
         err = launch_direct_sk_pair<U, kStages, kMinCtas, 4, false>(
-            state, 2, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
+            device, 2, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
             limit, stream);
         break;
       case 8:
         err = launch_direct_sk_pair<U, kStages, kMinCtas, 8, false>(
-            state, 3, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
+            device, 3, call, w128_tmap, w64_tmap, ws_ptr, gemm_grid_16, red_grid,
             limit, stream);
         break;
       default:
@@ -3502,12 +3439,12 @@ int32_t use_expert_up(hlse_expert_up_call* call, void* raw_stream) {
       constexpr int kStages = packed ? 2 : 3;
       constexpr int kMinCtas = packed ? 3 : 2;
       err = launch_gather_up_pair<U, 16, kStages, kMinCtas, packed>(
-          state, packed ? 10 : 4, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit,
+          device, packed ? 10 : 4, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, gemm_grid_16, limit,
           stream);
     } else {
       const unsigned up_grid_32 = static_cast<unsigned>(call->grid_blocks);
       err = launch_gather_up_pair<U, 32, 4, 1, packed>(
-          state, packed ? 11 : 5, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit,
+          device, packed ? 11 : 5, call, w128_tmap, w64_tmap, a_tmap, ws_ptr, up_grid_32, limit,
           stream);
     }
   } else {
@@ -3637,23 +3574,6 @@ __device__ __forceinline__ int pick_dn_v3_n_chunk(int live_blocks, int n_tiles_1
   return best_nc;
 }
 #endif
-
-// The multiprocessors of `device`, read once; `0` when they cannot be read, which the launch
-// refuses: the grids are sized from the device's own count.
-int dn_device_sms(int device) {
-  static std::atomic<int> cached_sms[kMaxDevices];
-  int count = cached_sms[device].load(std::memory_order_acquire);
-  if (count > 0) {
-    return count;
-  }
-  int attr = 0;
-  if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
-      attr > 0) {
-    cached_sms[device].store(attr, std::memory_order_release);
-    return attr;
-  }
-  return 0;
-}
 
 template <int BLOCK_M, int STAGES, int MIN_CTAS>
 __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
@@ -4621,7 +4541,7 @@ constexpr size_t expert_dn_accum_v3_smem_bytes() {
 
 template <Use U, int BLOCK_M, int STAGES, int MIN_CTAS>
 cudaError_t launch_dn_variant(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_expert_dn_call* call,
     const CUtensorMap& w_tmap,
@@ -4630,7 +4550,7 @@ cudaError_t launch_dn_variant(
     cudaStream_t stream) {
   constexpr size_t kSmem = expert_dn_smem_bytes<STAGES, BLOCK_M>();
   auto kernel = expert_dn_kernel<BLOCK_M, STAGES, MIN_CTAS>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
@@ -4657,7 +4577,7 @@ cudaError_t launch_dn_variant(
 
 template <Use U, int TOP>
 cudaError_t launch_dn_accum_v3(
-    DeviceState& state,
+    int device,
     int sms,
     int kid,
     const hlse_expert_dn_call* call,
@@ -4667,7 +4587,7 @@ cudaError_t launch_dn_accum_v3(
     cudaStream_t stream) {
   constexpr size_t kSmem = expert_dn_accum_v3_smem_bytes<5>();
   auto kernel = expert_dn_accum_v3_kernel<TOP, 5, 2>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
@@ -4718,10 +4638,9 @@ int32_t use_expert_dn(hlse_expert_dn_call* call, void* raw_stream) {
   }
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail_dn(call, "expert_dn_native: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
 
   if (call->h_codes_ptr == nullptr || call->h_scales_ptr == nullptr ||
       call->aligned_ptr == nullptr || call->w_ptr == nullptr || call->ws_raw_ptr == nullptr) {
@@ -4805,17 +4724,17 @@ int32_t use_expert_dn(hlse_expert_dn_call* call, void* raw_stream) {
   cudaError_t err = cudaSuccess;
   if (call->mode == 0) {
     err = (call->block_m == 16)
-              ? launch_dn_variant<U, 16, 3, 2>(state, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_variant<U, 32, 4, 1>(state, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
+              ? launch_dn_variant<U, 16, 3, 2>(device, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
+              : launch_dn_variant<U, 32, 4, 1>(device, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
   } else {
     // The accumulating modes cast the FP32 sums back on a grid of 8 CTAs per multiprocessor.
-    const int sms = dn_device_sms(device);
+    const int sms = hlse_device::sm_count(device);
     if (sms <= 0) {
       return fail_dn(call, "expert_dn_native: cannot read the device's multiprocessor count");
     }
     err = (call->top == 6)
-              ? launch_dn_accum_v3<U, 6>(state, sms, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
-              : launch_dn_accum_v3<U, 3>(state, sms, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
+              ? launch_dn_accum_v3<U, 6>(device, sms, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
+              : launch_dn_accum_v3<U, 3>(device, sms, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
   }
   if (err != cudaSuccess) {
     return fail_dn(call, cudaGetErrorString(err));
@@ -5339,7 +5258,7 @@ int32_t fail_sh_up(hlse_shared_up_call* call, const char* msg) {
 
 template <Use U, int BM, bool SPLIT_K>
 cudaError_t launch_shared_up_variant(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
@@ -5352,7 +5271,7 @@ cudaError_t launch_shared_up_variant(
                            (SPLIT_K ? 0u : 2048u) + static_cast<size_t>(2 * STAGES + 2) * 8u + 64u;
   if constexpr (BM <= 16) {
     auto kernel = shared_up_small_kernel<BM, STAGES, SPLIT_K>;
-    const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+    const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
@@ -5377,7 +5296,7 @@ cudaError_t launch_shared_up_variant(
         call->chunk_k);
   } else {
     auto kernel = shared_up_tma_kernel<BM, STAGES, SPLIT_K>;
-    const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+    const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
@@ -5405,7 +5324,7 @@ cudaError_t launch_shared_up_variant(
 
 template <Use U, bool SPLIT_K>
 cudaError_t dispatch_shared_up_bm(
-    DeviceState& state,
+    int device,
     int base_kid,
     const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
@@ -5415,16 +5334,16 @@ cudaError_t dispatch_shared_up_bm(
   switch (call->bm) {
     case 8:
       return launch_shared_up_variant<U, 8, SPLIT_K>(
-          state, base_kid + 0, call, w_tmap, a_tmap, limit, stream);
+          device, base_kid + 0, call, w_tmap, a_tmap, limit, stream);
     case 16:
       return launch_shared_up_variant<U, 16, SPLIT_K>(
-          state, base_kid + 1, call, w_tmap, a_tmap, limit, stream);
+          device, base_kid + 1, call, w_tmap, a_tmap, limit, stream);
     case 32:
       return launch_shared_up_variant<U, 32, SPLIT_K>(
-          state, base_kid + 2, call, w_tmap, a_tmap, limit, stream);
+          device, base_kid + 2, call, w_tmap, a_tmap, limit, stream);
     case 64:
       return launch_shared_up_variant<U, 64, SPLIT_K>(
-          state, base_kid + 3, call, w_tmap, a_tmap, limit, stream);
+          device, base_kid + 3, call, w_tmap, a_tmap, limit, stream);
     default:
       return cudaErrorInvalidValue;
   }
@@ -5440,10 +5359,9 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   }
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail_sh_up(call, "shared_up_native: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
 
   if (call->a_ptr == nullptr || call->a_sc_ptr == nullptr || call->w_ptr == nullptr ||
       call->w_sc_ptr == nullptr || call->h_codes_ptr == nullptr || call->h_scales_ptr == nullptr) {
@@ -5494,8 +5412,8 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   const float limit = bits_to_f32(call->limit_bits);
   const bool is_split = call->splits > 1;
   cudaError_t err =
-      is_split ? dispatch_shared_up_bm<U, true>(state, 4, call, w_tmap, a_tmap_ptr, limit, stream)
-               : dispatch_shared_up_bm<U, false>(state, 0, call, w_tmap, a_tmap_ptr, limit, stream);
+      is_split ? dispatch_shared_up_bm<U, true>(device, 4, call, w_tmap, a_tmap_ptr, limit, stream)
+               : dispatch_shared_up_bm<U, false>(device, 0, call, w_tmap, a_tmap_ptr, limit, stream);
   if (err != cudaSuccess) {
     return fail_sh_up(call, cudaGetErrorString(err));
   }
@@ -5949,7 +5867,7 @@ int32_t fail_sh_dn(hlse_shared_dn_call* call, const char* msg) {
 
 template <Use U, int BM>
 cudaError_t launch_shared_dn_variant(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_shared_dn_call* call,
     const CUtensorMap& w_tmap,
@@ -5961,7 +5879,7 @@ cudaError_t launch_shared_dn_variant(
                            4096u + static_cast<size_t>(2 * STAGES + 4) * 8u + 64u;
   if constexpr (BM <= 16) {
     auto kernel = shared_dn_small_kernel<BM, STAGES, HLSE_TOP>;
-    const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+    const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
@@ -5982,7 +5900,7 @@ cudaError_t launch_shared_dn_variant(
         call->depth);
   } else {
     auto kernel = shared_dn_tma_kernel<BM, STAGES, HLSE_TOP>;
-    const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+    const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
@@ -6014,10 +5932,9 @@ int32_t use_shared_dn(hlse_shared_dn_call* call, void* raw_stream) {
   }
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail_sh_dn(call, "shared_dn_native: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
 
   if (call->a_ptr == nullptr || call->a_sc_ptr == nullptr || call->w_ptr == nullptr ||
       call->w_sc_ptr == nullptr || call->prod_ptr == nullptr || call->out_ptr == nullptr) {
@@ -6064,16 +5981,16 @@ int32_t use_shared_dn(hlse_shared_dn_call* call, void* raw_stream) {
   cudaError_t err = cudaSuccess;
   switch (call->bm) {
     case 8:
-      err = launch_shared_dn_variant<U, 8>(state, 0, call, w_tmap, a_tmap_ptr, stream);
+      err = launch_shared_dn_variant<U, 8>(device, 0, call, w_tmap, a_tmap_ptr, stream);
       break;
     case 16:
-      err = launch_shared_dn_variant<U, 16>(state, 1, call, w_tmap, a_tmap_ptr, stream);
+      err = launch_shared_dn_variant<U, 16>(device, 1, call, w_tmap, a_tmap_ptr, stream);
       break;
     case 32:
-      err = launch_shared_dn_variant<U, 32>(state, 2, call, w_tmap, a_tmap_ptr, stream);
+      err = launch_shared_dn_variant<U, 32>(device, 2, call, w_tmap, a_tmap_ptr, stream);
       break;
     case 64:
-      err = launch_shared_dn_variant<U, 64>(state, 3, call, w_tmap, a_tmap_ptr, stream);
+      err = launch_shared_dn_variant<U, 64>(device, 3, call, w_tmap, a_tmap_ptr, stream);
       break;
     default:
       return fail_sh_dn(call, "shared_dn_native: bm must be 8, 16, 32, or 64");

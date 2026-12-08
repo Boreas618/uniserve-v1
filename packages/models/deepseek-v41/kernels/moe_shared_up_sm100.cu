@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include "device_state.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
 
@@ -56,61 +57,18 @@ static_assert(offsetof(hlse_shared_up_call, error) == 128,
 
 namespace {
 
-static constexpr int kMaxDevices = 16;
 static constexpr int kNumKernelSlots = 20;
 
-struct DeviceState {
-  std::mutex init_mu;
-  std::atomic<bool> smem_ready[kNumKernelSlots];
-
-  DeviceState() {
-    for (int i = 0; i < kNumKernelSlots; ++i) {
-      smem_ready[i].store(false, std::memory_order_relaxed);
-    }
-  }
-};
-
-DeviceState& device_state(int device) {
-  static DeviceState states[kMaxDevices];
-  return states[device];
+hlse_device::KernelSmemCache<kNumKernelSlots>& smem_cache() {
+  static hlse_device::KernelSmemCache<kNumKernelSlots> cache;
+  return cache;
 }
 
 template <typename KernelFn>
-cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t smem) {
-  if (smem <= 40u * 1024u) {
-    return cudaSuccess;
-  }
-  if (state.smem_ready[kid].load(std::memory_order_acquire)) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> lock(state.init_mu);
-  if (state.smem_ready[kid].load(std::memory_order_relaxed)) {
-    return cudaSuccess;
-  }
-  // The plan entry raises the attributes before any capture of a launch; a launch no plan
-  // preceded raises them itself, possibly while a capture is open: swap to `Relaxed` and restore.
+cudaError_t ensure_smem(int device, int kid, KernelFn kernel, size_t smem) {
   // Align `MaxShared` (`228 KiB` SMEM) with `router_gate_tcgen05`, concurrent `route_align_sk_16w`,
   // `SharedDown`, and `ExpertUp` to eliminate per-layer SMEM/L1 carveout drains (`84`/step at BS=64).
-  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  cudaError_t err = cudaFuncSetAttribute(
-      reinterpret_cast<const void*>(kernel),
-      cudaFuncAttributeMaxDynamicSharedMemorySize,
-      static_cast<int>(smem));
-  if (err == cudaSuccess) {
-    err = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel),
-        cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared);
-  }
-  if (swapped) {
-    cudaStreamCaptureMode restore_mode = prev_mode;
-    (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
-  }
-  if (err == cudaSuccess) {
-    state.smem_ready[kid].store(true, std::memory_order_release);
-  }
-  return err;
+  return smem_cache().ensure(device, kid, kernel, smem, /*max_shared=*/smem > 40u * 1024u);
 }
 
 template <typename... Args>
@@ -1964,7 +1922,7 @@ enum class Use { kPlan, kLaunch };
 
 template <Use U, int BM, bool SWIZZLE>
 cudaError_t launch_shared_up_c4_dsmem(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
@@ -1975,7 +1933,7 @@ cudaError_t launch_shared_up_c4_dsmem(
     cudaStream_t stream) {
   constexpr size_t kSmem = shared_up_c4_dsmem_smem_bytes<BM>();
   auto kernel = shared_up_c4_dsmem_kernel<BM, SWIZZLE>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
@@ -1999,7 +1957,7 @@ cudaError_t launch_shared_up_c4_dsmem(
 
 template <Use U, bool SWIZZLE>
 cudaError_t launch_shared_up_c2_dsmem(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
@@ -2010,7 +1968,7 @@ cudaError_t launch_shared_up_c2_dsmem(
     cudaStream_t stream) {
   constexpr size_t kSmem = shared_up_c2_dsmem_smem_bytes();
   auto kernel = shared_up_bm64_c2_dsmem_kernel<SWIZZLE>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
   if (attr_err != cudaSuccess || U == Use::kPlan) {
     return attr_err;
   }
@@ -2034,7 +1992,7 @@ cudaError_t launch_shared_up_c2_dsmem(
 
 template <Use U, int BM, bool SPLIT_K, bool SWIZZLE>
 cudaError_t launch_shared_up_variant(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
@@ -2045,7 +2003,7 @@ cudaError_t launch_shared_up_variant(
   constexpr size_t kSmem = shared_up_smem_bytes<BM, SPLIT_K>();
   if constexpr (BM <= 16) {
     auto kernel = shared_up_small_kernel<BM, STAGES, SPLIT_K, SWIZZLE>;
-    const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+    const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
@@ -2070,7 +2028,7 @@ cudaError_t launch_shared_up_variant(
         call->chunk_k);
   } else {
     auto kernel = shared_up_tma_kernel<BM, STAGES, SPLIT_K, SWIZZLE>;
-    const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+    const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) {
       return attr_err;
     }
@@ -2098,7 +2056,7 @@ cudaError_t launch_shared_up_variant(
 
 template <Use U, bool SPLIT_K, bool SWIZZLE>
 cudaError_t dispatch_shared_up_bm(
-    DeviceState& state,
+    int device,
     int base_kid,
     const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
@@ -2108,16 +2066,16 @@ cudaError_t dispatch_shared_up_bm(
   switch (call->bm) {
     case 8:
       return launch_shared_up_variant<U, 8, SPLIT_K, SWIZZLE>(
-          state, base_kid + 0, call, w_tmap, a_tmap, limit, stream);
+          device, base_kid + 0, call, w_tmap, a_tmap, limit, stream);
     case 16:
       return launch_shared_up_variant<U, 16, SPLIT_K, SWIZZLE>(
-          state, base_kid + 1, call, w_tmap, a_tmap, limit, stream);
+          device, base_kid + 1, call, w_tmap, a_tmap, limit, stream);
     case 32:
       return launch_shared_up_variant<U, 32, SPLIT_K, SWIZZLE>(
-          state, base_kid + 2, call, w_tmap, a_tmap, limit, stream);
+          device, base_kid + 2, call, w_tmap, a_tmap, limit, stream);
     case 64:
       return launch_shared_up_variant<U, 64, SPLIT_K, SWIZZLE>(
-          state, base_kid + 3, call, w_tmap, a_tmap, limit, stream);
+          device, base_kid + 3, call, w_tmap, a_tmap, limit, stream);
     default:
       return cudaErrorInvalidValue;
   }
@@ -2134,10 +2092,9 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   }
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail_sh_up(call, "shared_up_native: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
 
   if (call->a_ptr == nullptr || call->a_sc_ptr == nullptr || call->w_ptr == nullptr ||
       call->w_sc_ptr == nullptr || call->h_codes_ptr == nullptr || call->h_scales_ptr == nullptr) {
@@ -2216,7 +2173,7 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   if (use_c4_dsmem) {
     if (call->bm == 32) {
       err = swizzle ? launch_shared_up_c4_dsmem<U, 32, true>(
-                          state,
+                          device,
                           15,
                           call,
                           w_tmap,
@@ -2226,7 +2183,7 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
                           limit,
                           stream)
                     : launch_shared_up_c4_dsmem<U, 32, false>(
-                          state,
+                          device,
                           14,
                           call,
                           w_tmap,
@@ -2237,7 +2194,7 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
                           stream);
     } else if (call->bm == 64) {
       err = swizzle ? launch_shared_up_c4_dsmem<U, 64, true>(
-                          state,
+                          device,
                           17,
                           call,
                           w_tmap,
@@ -2247,7 +2204,7 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
                           limit,
                           stream)
                     : launch_shared_up_c4_dsmem<U, 64, false>(
-                          state,
+                          device,
                           16,
                           call,
                           w_tmap,
@@ -2258,7 +2215,7 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
                           stream);
     } else {
       err = swizzle ? launch_shared_up_c4_dsmem<U, 128, true>(
-                          state,
+                          device,
                           19,
                           call,
                           w_tmap,
@@ -2268,7 +2225,7 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
                           limit,
                           stream)
                     : launch_shared_up_c4_dsmem<U, 128, false>(
-                          state,
+                          device,
                           18,
                           call,
                           w_tmap,
@@ -2285,7 +2242,7 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   }
   if (use_c2_dsmem) {
     err = swizzle ? launch_shared_up_c2_dsmem<U, true>(
-                        state,
+                        device,
                         13,
                         call,
                         w_tmap,
@@ -2295,7 +2252,7 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
                         limit,
                         stream)
                   : launch_shared_up_c2_dsmem<U, false>(
-                        state,
+                        device,
                         12,
                         call,
                         w_tmap,
@@ -2311,11 +2268,11 @@ int32_t use_shared_up(hlse_shared_up_call* call, void* raw_stream) {
   }
 
   if (is_split) {
-    err = dispatch_shared_up_bm<U, true, false>(state, 0, call, w_tmap, a_tmap_ptr, limit, stream);
+    err = dispatch_shared_up_bm<U, true, false>(device, 0, call, w_tmap, a_tmap_ptr, limit, stream);
   } else if (swizzle) {
-    err = dispatch_shared_up_bm<U, false, true>(state, 8, call, w_tmap, a_tmap_ptr, limit, stream);
+    err = dispatch_shared_up_bm<U, false, true>(device, 8, call, w_tmap, a_tmap_ptr, limit, stream);
   } else {
-    err = dispatch_shared_up_bm<U, false, false>(state, 4, call, w_tmap, a_tmap_ptr, limit, stream);
+    err = dispatch_shared_up_bm<U, false, false>(device, 4, call, w_tmap, a_tmap_ptr, limit, stream);
   }
   if (err != cudaSuccess) {
     return fail_sh_up(call, cudaGetErrorString(err));

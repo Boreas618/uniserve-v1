@@ -46,6 +46,7 @@
 #include <mutex>
 #include <type_traits>
 
+#include "device_state.cuh"
 #include "lamport_rings.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
@@ -84,7 +85,6 @@ static_assert(offsetof(hlse_block_linear_call, error) == 160,
 
 namespace {
 
-static constexpr int kMaxDevices = 16;
 static constexpr int kNumKernelSlots = 96;
 
 template <int BM>
@@ -3206,20 +3206,9 @@ mxfp8_warp_splitk_sm100(
 // 4. Host tensor map encoding, cached dynamic SMEM, and PDL launcher
 // ---------------------------------------------------------------------------
 
-struct DeviceState {
-  std::mutex init_mu;
-  std::atomic<bool> smem_ready[kNumKernelSlots];
-
-  DeviceState() {
-    for (int i = 0; i < kNumKernelSlots; ++i) {
-      smem_ready[i].store(false, std::memory_order_relaxed);
-    }
-  }
-};
-
-DeviceState& device_state(int device) {
-  static DeviceState states[kMaxDevices];
-  return states[device];
+hlse_device::KernelSmemCache<kNumKernelSlots>& smem_cache() {
+  static hlse_device::KernelSmemCache<kNumKernelSlots> cache;
+  return cache;
 }
 
 int32_t fail(hlse_block_linear_call* call, const char* msg) {
@@ -3227,45 +3216,10 @@ int32_t fail(hlse_block_linear_call* call, const char* msg) {
   return 1;
 }
 
-// Raises the dynamic shared memory (past 40 KiB) and, where asked, the shared-memory carveout of
-// the kernel instance in slot `kid` on the state's device, once per device and slot. The plan
-// entry reaches it for the slot the call selects before any capture of a launch, so a launch
-// finds the slot raised; a launch without a plan before it raises it here with the thread's
-// capture mode relaxed, so a capture open elsewhere in the process does not refuse the call.
 template <typename KernelFn>
 cudaError_t ensure_smem(
-    DeviceState& state, int kid, KernelFn kernel, size_t smem, bool max_shared = false) {
-  if (smem <= 40u * 1024u && !max_shared) {
-    return cudaSuccess;
-  }
-  if (state.smem_ready[kid].load(std::memory_order_acquire)) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> lock(state.init_mu);
-  if (state.smem_ready[kid].load(std::memory_order_relaxed)) {
-    return cudaSuccess;
-  }
-  cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-  const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  cudaError_t err = cudaSuccess;
-  if (smem > 40u * 1024u) {
-    err = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(smem));
-  }
-  if (err == cudaSuccess && max_shared) {
-    err = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel), cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared);
-  }
-  if (swapped) {
-    cudaStreamCaptureMode restore_mode = prev_mode;
-    (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
-  }
-  if (err == cudaSuccess) {
-    state.smem_ready[kid].store(true, std::memory_order_release);
-  }
-  return err;
+    int device, int kid, KernelFn kernel, size_t smem, bool max_shared = false) {
+  return smem_cache().ensure(device, kid, kernel, smem, max_shared);
 }
 
 template <typename... Args>
@@ -3320,7 +3274,7 @@ enum class Use { kPlan, kLaunch };
 
 template <Use U, int BM, bool SWIZZLED_A_SC>
 cudaError_t launch_c4_dsmem_variant(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
@@ -3332,7 +3286,7 @@ cudaError_t launch_c4_dsmem_variant(
   auto kernel = block_linear_c4_dsmem_kernel<BM, SWIZZLED_A_SC>;
   // Every tile height takes the maximum shared-memory carveout, so the kernel does not force a
   // carveout change (and the drain it costs) against the MaxShared kernels around it.
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
   return launch_pdl_cluster_z<4>(
       kernel, dim3(n_tiles, tiles_m, 4u), 224, kSmem, stream, w_tmap, a_tmap,
@@ -3343,7 +3297,7 @@ cudaError_t launch_c4_dsmem_variant(
 
 template <Use U, int BM>
 cudaError_t launch_c8_dsmem_bf16_variant(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
@@ -3353,7 +3307,7 @@ cudaError_t launch_c8_dsmem_bf16_variant(
     cudaStream_t stream) {
   constexpr size_t kSmem = bl_c4_dsmem_smem_bytes<BM, bl_dsmem_stages<8, BM, false>()>();
   auto kernel = block_linear_c8_dsmem_bf16_kernel<BM>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
+  const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
   return launch_pdl_cluster_z<8>(
       kernel, dim3(n_tiles, tiles_m, 8u), 224, kSmem, stream, w_tmap, a_tmap,
@@ -3383,7 +3337,7 @@ bool encode_tmap_u8_2d(
 
 template <Use U, int BM, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES, bool SWIZZLED_A_SC = false>
 cudaError_t launch_mxfp8_variant(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
@@ -3394,7 +3348,7 @@ cudaError_t launch_mxfp8_variant(
   if constexpr (BM <= 16) {
     static_assert(!SWIZZLED_A_SC, "SWIZZLED_A_SC requires BM >= 32");
     auto kernel = block_linear_mxfp8_small_kernel<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES>;
-    const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+    const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
     return launch_pdl(
         kernel, dim3(grid_blocks, 1, 1), 224, kSmem, stream, w_tmap,
@@ -3410,7 +3364,7 @@ cudaError_t launch_mxfp8_variant(
   } else {
     auto kernel =
         block_linear_mxfp8_tma_kernel<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, SWIZZLED_A_SC>;
-    const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+    const cudaError_t attr_err = ensure_smem(device, kid, kernel, kSmem);
     if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
     return launch_pdl(
         kernel, dim3(grid_blocks, 1, 1), 224, kSmem, stream, w_tmap, *a_tmap,
@@ -3427,7 +3381,7 @@ cudaError_t launch_mxfp8_variant(
 
 template <Use U, bool SPLIT_K, bool QUANT_OUT, bool SWIZZLE_SCALES>
 cudaError_t dispatch_mxfp8_bm(
-    DeviceState& state,
+    int device,
     int base_kid,
     const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
@@ -3437,19 +3391,19 @@ cudaError_t dispatch_mxfp8_bm(
   switch (call->bm) {
     case 8:
       return launch_mxfp8_variant<U, 8, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
-          state, base_kid + 0, call, w_tmap, a_tmap, grid_blocks, stream);
+          device, base_kid + 0, call, w_tmap, a_tmap, grid_blocks, stream);
     case 16:
       return launch_mxfp8_variant<U, 16, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
-          state, base_kid + 1, call, w_tmap, a_tmap, grid_blocks, stream);
+          device, base_kid + 1, call, w_tmap, a_tmap, grid_blocks, stream);
     case 32:
       return launch_mxfp8_variant<U, 32, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
-          state, base_kid + 2, call, w_tmap, a_tmap, grid_blocks, stream);
+          device, base_kid + 2, call, w_tmap, a_tmap, grid_blocks, stream);
     case 64:
       return launch_mxfp8_variant<U, 64, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
-          state, base_kid + 3, call, w_tmap, a_tmap, grid_blocks, stream);
+          device, base_kid + 3, call, w_tmap, a_tmap, grid_blocks, stream);
     case 128:
       return launch_mxfp8_variant<U, 128, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, false>(
-          state, base_kid + 4, call, w_tmap, a_tmap, grid_blocks, stream);
+          device, base_kid + 4, call, w_tmap, a_tmap, grid_blocks, stream);
     default:
       return cudaErrorInvalidValue;
   }
@@ -3457,7 +3411,7 @@ cudaError_t dispatch_mxfp8_bm(
 
 template <Use U, bool SPLIT_K>
 cudaError_t dispatch_mxfp8_swizzled_bm(
-    DeviceState& state,
+    int device,
     int base_kid,
     const hlse_block_linear_call* call,
     const CUtensorMap& w_tmap,
@@ -3467,13 +3421,13 @@ cudaError_t dispatch_mxfp8_swizzled_bm(
   switch (call->bm) {
     case 32:
       return launch_mxfp8_variant<U, 32, SPLIT_K, false, false, true>(
-          state, base_kid + 0, call, w_tmap, a_tmap, grid_blocks, stream);
+          device, base_kid + 0, call, w_tmap, a_tmap, grid_blocks, stream);
     case 64:
       return launch_mxfp8_variant<U, 64, SPLIT_K, false, false, true>(
-          state, base_kid + 1, call, w_tmap, a_tmap, grid_blocks, stream);
+          device, base_kid + 1, call, w_tmap, a_tmap, grid_blocks, stream);
     case 128:
       return launch_mxfp8_variant<U, 128, SPLIT_K, false, false, true>(
-          state, base_kid + 2, call, w_tmap, a_tmap, grid_blocks, stream);
+          device, base_kid + 2, call, w_tmap, a_tmap, grid_blocks, stream);
     default:
       return cudaErrorInvalidValue;
   }
@@ -3492,7 +3446,7 @@ template <
     bool PUBLISH_MC = false,
     bool FUSE_QNORM = false>
 cudaError_t launch_wsk_variant(
-    DeviceState& state,
+    int device,
     int kid,
     const hlse_block_linear_call* call,
     cudaStream_t stream) {
@@ -3505,7 +3459,7 @@ cudaError_t launch_wsk_variant(
   // CTAs for wo_b, 256 for wq_b) fits in one wave beside the MaxShared kernels around it without a
   // carveout drain. The launch's values are unchanged.
   const cudaError_t attr_err =
-      ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/kSmem > 40u * 1024u);
+      ensure_smem(device, kid, kernel, kSmem, /*max_shared=*/kSmem > 40u * 1024u);
   if (attr_err != cudaSuccess || U == Use::kPlan) return attr_err;
   const unsigned gx = static_cast<unsigned>(call->groups * (call->width / OUTPUT_TILE));
   const unsigned gy = static_cast<unsigned>((call->rows + TOKEN_TILE - 1) / TOKEN_TILE);
@@ -3525,7 +3479,7 @@ cudaError_t launch_wsk_variant(
 
 template <Use U, int TOKEN_TILE>
 cudaError_t dispatch_wsk_dense(
-    DeviceState& state,
+    int device,
     int base_kid,
     const hlse_block_linear_call* call,
     cudaStream_t stream) {
@@ -3543,45 +3497,45 @@ cudaError_t dispatch_wsk_dense(
   if (k == 512) {
     if ((n & 31) == 0 && n >= 4096) {
       return launch_wsk_variant<U, 32, TOKEN_TILE, 512, 1, B_WARPS_SHALLOW, false, false, false>(
-          state, base_kid + 0, call, stream);
+          device, base_kid + 0, call, stream);
     }
     return launch_wsk_variant<U, 16, TOKEN_TILE, 512, 1, B_WARPS_SHALLOW, false, false, false>(
-        state, base_kid + 1, call, stream);
+        device, base_kid + 1, call, stream);
   }
   if (k == 2048) {
     if ((n & 31) == 0 && n >= 3072) {
       return launch_wsk_variant<U, 32, TOKEN_TILE, 512, 4, B_WARPS_SHALLOW, false, false, false>(
-          state, base_kid + 2, call, stream);
+          device, base_kid + 2, call, stream);
     }
     return launch_wsk_variant<U, 16, TOKEN_TILE, 512, 4, B_WARPS_SHALLOW, false, false, false>(
-        state, base_kid + 3, call, stream);
+        device, base_kid + 3, call, stream);
   }
   if (k == 1280) {
     if ((n & 31) == 0 && n >= 4096) {
       return launch_wsk_variant<U, 32, TOKEN_TILE, 256, 5, B_WARPS_SHALLOW, false, false, false>(
-          state, base_kid + 4, call, stream);
+          device, base_kid + 4, call, stream);
     }
     return launch_wsk_variant<U, 16, TOKEN_TILE, 256, 5, B_WARPS_SHALLOW, false, false, false>(
-        state, base_kid + 5, call, stream);
+        device, base_kid + 5, call, stream);
   }
   if ((k & 511) == 0 && k >= 2560) {
     if ((n & 31) == 0 && n >= 4096) {
       return launch_wsk_variant<U, 32, TOKEN_TILE, 512, 4, B_WARPS_DEEP, true, false, false>(
-          state, base_kid + 6, call, stream);
+          device, base_kid + 6, call, stream);
     }
     return launch_wsk_variant<U, 16, TOKEN_TILE, 512, 4, B_WARPS_DEEP, true, false, false>(
-        state, base_kid + 7, call, stream);
+        device, base_kid + 7, call, stream);
   }
   if (k == 256) {
     return launch_wsk_variant<U, 16, TOKEN_TILE, 256, 1, B_WARPS_SHALLOW, false, false, false>(
-        state, base_kid + 8, call, stream);
+        device, base_kid + 8, call, stream);
   }
   if (k == 1024) {
     return launch_wsk_variant<U, 16, TOKEN_TILE, 256, 4, B_WARPS_SHALLOW, false, false, false>(
-        state, base_kid + 9, call, stream);
+        device, base_kid + 9, call, stream);
   }
   return launch_wsk_variant<U, 16, TOKEN_TILE, 256, 4, B_WARPS_DEEP, true, false, false>(
-      state, base_kid + 10, call, stream);
+      device, base_kid + 10, call, stream);
 }
 
 // Checks the call and dispatches it to the kernel instance and slot its op and shape select,
@@ -3596,10 +3550,9 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
 
   const cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(call, "block_linear_sm100: invalid CUDA device");
   }
-  DeviceState& state = device_state(device);
 
   if (call->op == 7) {
     // Single-kernel `cluster=(1,1,4)` DSMEM split-K=4 MXFP8 `tcgen05` (`BM in {32, 64, 128}`,
@@ -3642,21 +3595,21 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
     if (call->bm == 32) {
       err = swizzled_a_sc
                 ? launch_c4_dsmem_variant<U, 32, true>(
-                      state, 61, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
+                      device, 61, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
                 : launch_c4_dsmem_variant<U, 32, false>(
-                      state, 60, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
+                      device, 60, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     } else if (call->bm == 64) {
       err = swizzled_a_sc
                 ? launch_c4_dsmem_variant<U, 64, true>(
-                      state, 57, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
+                      device, 57, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
                 : launch_c4_dsmem_variant<U, 64, false>(
-                      state, 56, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
+                      device, 56, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     } else {
       err = swizzled_a_sc
                 ? launch_c4_dsmem_variant<U, 128, true>(
-                      state, 59, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
+                      device, 59, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
                 : launch_c4_dsmem_variant<U, 128, false>(
-                      state, 58, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
+                      device, 58, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     }
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
@@ -3681,7 +3634,7 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
     }
     const cudaError_t err =
         launch_wsk_variant<U, 32, 8, 256, 5, 1, false, false, false, false, true>(
-            state, 66, call, stream);
+            device, 66, call, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
@@ -3717,9 +3670,9 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
     const unsigned tiles_m = static_cast<unsigned>((call->rows + call->bm - 1) / call->bm);
     const cudaError_t err = (call->bm == 8)
                                 ? launch_c8_dsmem_bf16_variant<U, 8>(
-                                      state, 64, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
+                                      device, 64, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
                                 : launch_c8_dsmem_bf16_variant<U, 16>(
-                                      state, 65, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
+                                      device, 65, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
@@ -3770,7 +3723,7 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
     if (tile_bm == 32) {
       constexpr size_t kSmem = bl_smem_bytes<32>();
       auto kernel = block_linear_mxfp8_tma_publish_kernel<32>;
-      err = ensure_smem(state, 62, kernel, kSmem);
+      err = ensure_smem(device, 62, kernel, kSmem);
       if (err == cudaSuccess && U == Use::kLaunch) {
         err = launch_pdl(
             kernel, dim3(grid_blocks, 1, 1), 224, kSmem, stream, w_tmap, a_tmap,
@@ -3783,7 +3736,7 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
     } else {
       constexpr size_t kSmem = bl_smem_bytes<64>();
       auto kernel = block_linear_mxfp8_tma_publish_kernel<64>;
-      err = ensure_smem(state, 63, kernel, kSmem);
+      err = ensure_smem(device, 63, kernel, kSmem);
       if (err == cudaSuccess && U == Use::kLaunch) {
         err = launch_pdl(
             kernel, dim3(grid_blocks, 1, 1), 224, kSmem, stream, w_tmap, a_tmap,
@@ -3861,9 +3814,9 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
     const cudaError_t err =
         (call->rows <= 8)
             ? launch_wsk_variant<U, 32, 8, 512, 4, 1, false, false, false, true>(
-                  state, 54, call, stream)
+                  device, 54, call, stream)
             : launch_wsk_variant<U, 32, 16, 512, 4, 2, false, false, false, true>(
-                  state, 55, call, stream);
+                  device, 55, call, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
@@ -3892,17 +3845,17 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
       cudaError_t err = cudaSuccess;
       if (call->depth == 512) {
         if (call->rows <= 8) {
-          err = launch_wsk_variant<U, 32, 8, 512, 1, 1, false, true, true>(state, 50, call, stream);
+          err = launch_wsk_variant<U, 32, 8, 512, 1, 1, false, true, true>(device, 50, call, stream);
         } else {
-          err = launch_wsk_variant<U, 32, 16, 512, 1, 2, false, true, true>(state, 51, call, stream);
+          err = launch_wsk_variant<U, 32, 16, 512, 1, 2, false, true, true>(device, 51, call, stream);
         }
       } else {
         // Grouped `wo_a` (`groups=2, width=1024, depth=4096`): 4-stage K_TILE=512 (8 tiles,
         // 64 CTAs, 0 partials, 0 `linear_sum_quant_sm100`).
         if (call->rows <= 8) {
-          err = launch_wsk_variant<U, 32, 8, 512, 4, 2, true, true, true>(state, 52, call, stream);
+          err = launch_wsk_variant<U, 32, 8, 512, 4, 2, true, true, true>(device, 52, call, stream);
         } else {
-          err = launch_wsk_variant<U, 32, 16, 512, 4, 2, true, true, true>(state, 53, call, stream);
+          err = launch_wsk_variant<U, 32, 16, 512, 4, 2, true, true, true>(device, 53, call, stream);
         }
       }
       return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
@@ -3911,8 +3864,8 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
       return fail(call, "block_linear_sm100: op=3 requires groups==1 and width%16==0");
     }
     const cudaError_t err = (call->rows <= 8)
-                                ? dispatch_wsk_dense<U, 8>(state, 26, call, stream)
-                                : dispatch_wsk_dense<U, 16>(state, 38, call, stream);
+                                ? dispatch_wsk_dense<U, 8>(device, 26, call, stream)
+                                : dispatch_wsk_dense<U, 16>(device, 38, call, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
@@ -3989,23 +3942,23 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
   if (swizzled_a_sc) {
     if (is_split) {
       err = dispatch_mxfp8_swizzled_bm<U, true>(
-          state, 23, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
+          device, 23, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
     } else {
       err = dispatch_mxfp8_swizzled_bm<U, false>(
-          state, 20, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
+          device, 20, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
     }
   } else if (is_split) {
     err = dispatch_mxfp8_bm<U, true, false, false>(
-        state, 5, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
+        device, 5, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   } else if (swizzle_scales) {
     err = dispatch_mxfp8_bm<U, false, true, true>(
-        state, 15, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
+        device, 15, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   } else if (quant_out) {
     err = dispatch_mxfp8_bm<U, false, true, false>(
-        state, 10, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
+        device, 10, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   } else {
     err = dispatch_mxfp8_bm<U, false, false, false>(
-        state, 0, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
+        device, 0, call, w_tmap, a_tmap_ptr, grid_blocks, stream);
   }
   if (err != cudaSuccess) {
     return fail(call, cudaGetErrorString(err));
