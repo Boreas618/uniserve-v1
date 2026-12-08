@@ -421,28 +421,31 @@ def dependence(
     roots = [root.resolve() for root in owned]
     refused = []
     ordering = Ordering()
-    for name, types in kernels.items():
-        if types is None and device is not None and roots:
-            file = pdl.defined_in(text, name, device)
-            if file is not None:
-                path = (source.parent / file).resolve()
-                if not any(path.is_relative_to(root) for root in roots):
-                    continue
-        violations = pdl.check(text, name, types, device)
-        predecessors, triggers = pdl.ordering(text, name)
-        if predecessors:
-            ordering.required[name] = predecessors
-        if triggers:
-            unreleased = pdl.released(text, name)
-            violations.extend(unreleased)
-            if not unreleased:
-                ordering.verified |= {name, pdl.unqualified(name) or name}
-        if violations:
-            refused.append(
-                f"{name} breaks the dependency-wait contract of programmatic "
-                f"dependent launch in {source} ({ptx}):\n"
-                + "\n".join(f"  {violation}" for violation in violations)
-            )
+    try:
+        for name, types in kernels.items():
+            if types is None and device is not None and roots:
+                file = pdl.defined_in(text, name, device)
+                if file is not None:
+                    path = (source.parent / file).resolve()
+                    if not any(path.is_relative_to(root) for root in roots):
+                        continue
+            violations = pdl.check(text, name, types, device)
+            predecessors, triggers = pdl.ordering(text, name)
+            if predecessors:
+                ordering.required[name] = predecessors
+            if triggers:
+                unreleased = pdl.released(text, name)
+                violations.extend(unreleased)
+                if not unreleased:
+                    ordering.verified |= {name, pdl.unqualified(name) or name}
+            if violations:
+                refused.append(
+                    f"{name} breaks the dependency-wait contract of "
+                    f"programmatic dependent launch in {source} ({ptx}):\n"
+                    + "\n".join(f"  {violation}" for violation in violations)
+                )
+    finally:
+        pdl.clear_caches()
     if refused:
         raise SystemExit("\n".join(refused))
     return ordering
@@ -462,21 +465,26 @@ def released_by(predecessors: Sequence[pathlib.Path]) -> Ordering:
     defined: dict[str, int] = {}
     stated: dict[str, int] = {}
     refused = []
-    for ptx in predecessors:
-        text = ptx.read_text()
-        for name in pdl.entries(text):
-            defined[name] = defined.get(name, 0) + 1
-            _, triggers = pdl.ordering(text, name)
-            if not triggers:
-                continue
-            unreleased = pdl.released(text, name)
-            if unreleased:
-                refused.append(
-                    f"{name} breaks its release after its wait in {ptx}:\n"
-                    + "\n".join(f"  {violation}" for violation in unreleased)
-                )
-                continue
-            stated[name] = stated.get(name, 0) + 1
+    try:
+        for ptx in predecessors:
+            text = ptx.read_text()
+            for name in pdl.entries(text):
+                defined[name] = defined.get(name, 0) + 1
+                _, triggers = pdl.ordering(text, name)
+                if not triggers:
+                    continue
+                unreleased = pdl.released(text, name)
+                if unreleased:
+                    refused.append(
+                        f"{name} breaks its release after its wait in {ptx}:\n"
+                        + "\n".join(
+                            f"  {violation}" for violation in unreleased
+                        )
+                    )
+                    continue
+                stated[name] = stated.get(name, 0) + 1
+    finally:
+        pdl.clear_caches()
     if refused:
         raise SystemExit(
             "the dependency-wait contract of programmatic dependent launch "

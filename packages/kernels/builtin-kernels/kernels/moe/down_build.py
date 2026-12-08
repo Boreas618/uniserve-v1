@@ -5,12 +5,12 @@ One set of constants -> one module.
 Compiles trtllm-gen's routed BF16 second matrix (`Gemm2::Runner` with
 `MatrixLayout::BlockMajorK`, `useShuffledMatrix = true`, linear output, and
 dynamic `tile_tokens` in `{8, 16, 32, 64, 128}`) against the pinned
-`trtllm-gen-bmm` artifact via `hlse_compile.trtllm.build_routed_gemm`.
+`trtllm-gen-bmm` artifact via `routed_gemm_build.build_routed_gemm`.
 """
 
 import json
 
-from hlse_compile import trtllm
+import routed_gemm_build
 
 SELECTED = {
     "mDtypeA": "Dtype::Bfloat16",
@@ -68,5 +68,5 @@ def write_metadata(request):
 
 def compile(request):
     """Compile the BF16 FC2 module with its selected cubins."""
-    trtllm.build_routed_gemm(request, "down.cu", SELECTED)
+    routed_gemm_build.build_routed_gemm(request, "down.cu", SELECTED)
     write_metadata(request)

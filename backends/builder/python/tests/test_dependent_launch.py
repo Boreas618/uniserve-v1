@@ -498,3 +498,18 @@ def test_a_read_another_modules_predecessor_does_not_order_is_refused(
     assert rule in message, message
     assert not (tmp_path / "module" / cuda.METADATA).exists()
     assert not (tmp_path / "module" / cuda.MODULE_SO).exists()
+
+
+def test_pdl_clear_caches_releases_indexed_text():
+    """``pdl.clear_caches`` drops cached PTX and preprocessed indices."""
+    from hlse_compile import pdl
+
+    ptx = ".visible .entry sample(.param .u64 sample_param_0) { ret; }\n"
+    source = "__global__ void sample(int* x) {}\n"
+    pdl.entry(ptx, "sample")
+    pdl.definition(source, "sample", 1)
+    assert pdl._openings.cache_info().currsize > 0
+    assert pdl._declared.cache_info().currsize > 0
+    pdl.clear_caches()
+    assert pdl._openings.cache_info().currsize == 0
+    assert pdl._declared.cache_info().currsize == 0
