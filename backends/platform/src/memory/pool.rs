@@ -666,6 +666,7 @@ impl VirtualPool {
             .map(|&id| sys::CUmemAccessDesc::device(id, protection.flags()))
             .collect();
         in_context(self.context.raw(), |driver| {
+            let _gate = crate::driver_gate::enter_driver_op();
             // SAFETY: the range is mapped by this pool; the descriptors are live
             // for the call.
             driver.check(

@@ -2079,46 +2079,13 @@ fn plan_load(
     let mut used = crate::runner::graphs::FirstUses::new();
     let mut reached = std::collections::HashMap::new();
     let mut planned = ops::plan::Planned::default();
-    // Serialize co-resident `plan_load` walks per bucket across local ranks (no cross-rank
-    // collectives run during `Graphs::plan`) and enforce a process-wide closed-loop `<= 14%`
-    // duty cycle (`6 * dt`, capped at `200 ms`) outside all locks so multiple local ranks cannot
-    // pipeline back-to-back onto the NVIDIA RM driver lock beside live predecessor decode.
-    static CO_RESIDENT_PLAN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static CO_RESIDENT_PLAN_NEXT: std::sync::Mutex<Option<std::time::Instant>> =
-        std::sync::Mutex::new(None);
+    // Route native planning walks through the process-wide serving-priority background lane so
+    // multiple local ranks share cached plans without RM-lock pile-ups and defer immediately to
+    // live serving collective submissions via condvar notification (zero blind sleep).
     for bucket in &buckets {
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
-        let cost = if co_resident {
-            loop {
-                if let Some(remaining) = service::lock(&CO_RESIDENT_PLAN_NEXT)
-                    .and_then(|next| next.checked_duration_since(std::time::Instant::now()))
-                {
-                    std::thread::sleep(remaining);
-                    continue;
-                }
-                let gate = service::lock(&CO_RESIDENT_PLAN_GATE);
-                if let Some(remaining) = service::lock(&CO_RESIDENT_PLAN_NEXT)
-                    .and_then(|next| next.checked_duration_since(std::time::Instant::now()))
-                {
-                    drop(gate);
-                    std::thread::sleep(remaining);
-                    continue;
-                }
-                let walk_began = std::time::Instant::now();
-                let res = graphs
-                    .plan(&runner, bucket, kernels)
-                    .with_context(|| format!("planning bucket {bucket} at the rank's load"));
-                let pace = walk_began
-                    .elapsed()
-                    .saturating_mul(6)
-                    .min(std::time::Duration::from_millis(200));
-                if !pace.is_zero() {
-                    *service::lock(&CO_RESIDENT_PLAN_NEXT) = Some(std::time::Instant::now() + pace);
-                }
-                drop(gate);
-                break res?;
-            }
-        } else {
+        let cost = {
+            let _background = platform::driver_gate::enter_background();
             graphs
                 .plan(&runner, bucket, kernels)
                 .with_context(|| format!("planning bucket {bucket} at the rank's load"))?
@@ -2698,15 +2665,25 @@ fn communicator_over(
         let mut outcome: Result<Option<platform::Communicator>, platform::Error> = Ok(None);
         if let (Some((index, rank)), Some(id)) = (mine, own) {
             let group = &collective.groups[index];
-            let all_local = group
+            let local_count = group
                 .iter()
-                .all(|&m| &processes[m * token.len()..(m + 1) * token.len()] == token.as_slice());
+                .filter(|&&m| {
+                    &processes[m * token.len()..(m + 1) * token.len()] == token.as_slice()
+                })
+                .count();
+            let all_local = local_count == group.len();
             let size = i32::try_from(group.len()).context("a group wider than NCCL addresses")?;
             let member = i32::try_from(rank).context("a rank past what NCCL addresses")?;
             let initialized = if all_local {
                 platform::Communicator::init_local(device, size, member, &id)
             } else {
-                platform::Communicator::init(device, size, member, &id)
+                platform::Communicator::init_with_local_count(
+                    device,
+                    size,
+                    member,
+                    Some(local_count),
+                    &id,
+                )
             };
             outcome = initialized.map(Some);
         }
