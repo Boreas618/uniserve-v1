@@ -269,6 +269,15 @@ const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
 /// breaking a tight-memory catch-22 automatically if the successor genuinely stalls for space.
 const LENT_GIVE_BACK_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Maximum time a same-layout dual-arena lending drain defers submitting `Request::Lend` while
+/// in-flight `kv_rw -> kv_ro` publish promotions finish (`Scheduler::lend` /
+/// `Scheduler::flush_deferred_lends`): one carrier round-trip on NVLink/HBM takes ~1–3 ms and
+/// ensures newly published GDN checkpoints land in shared `kv_ro` before Epoch 2 runs
+/// `Request::Take` (eliminating duplicate 64 MiB/req copies), while this cap guarantees cutover
+/// never stalls if a promotion move is delayed.
+pub(super) const DRAIN_PROMOTION_FLUSH_CAP: std::time::Duration =
+    std::time::Duration::from_millis(20);
+
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
 /// the deadline, or lends what still runs then; the reply is owed once it holds no request and
 /// every lend it made ended, and with `shrink` once every arena of the scheduler's groups
@@ -319,6 +328,12 @@ struct Drain {
     /// Last instant a lending drain entered the all-lent state or saw a `Completion::Returned`
     /// reduce `lent`: gates premature mid-cutover `give_back()` (`LENT_GIVE_BACK_GRACE`).
     lent_progress_at: Option<Instant>,
+    /// `Output::Lend` tokens deferred briefly on a same-layout dual-arena drain while pending
+    /// `kv_rw -> kv_ro` publish promotions finish so newly committed blocks are readable in place.
+    deferred_lends: Vec<hlse_core::serving::Lend>,
+    /// First instant `deferred_lends` started waiting for pending dual-arena promotions, bounded
+    /// by [`DRAIN_PROMOTION_FLUSH_CAP`].
+    deferred_lends_since: Option<Instant>,
 }
 
 /// Wire payload, arena byte needs, and latency timestamps of an active handoff import whose
@@ -1412,6 +1427,8 @@ impl Scheduler {
                     lent_evicted: HashSet::new(),
                     lent_shrunk: false,
                     lent_progress_at: None,
+                    deferred_lends: Vec::new(),
+                    deferred_lends_since: None,
                 });
                 self.expand_take(ExpandInput::SetDraining { draining: true });
                 self.end_waiting(cause);
@@ -1714,6 +1731,7 @@ impl Scheduler {
             now: registry::clock::now(),
         });
         self.perform();
+        self.flush_deferred_lends();
         self.give_back();
         self.retry_drain_shrink(false);
         self.retry_mapped_shrink();
@@ -1927,7 +1945,11 @@ impl Scheduler {
             self.holders_until = Some(self.clock.now() + self.config.lease);
         }
         self.paused = false;
-        self.draining = None;
+        if let Some(drain) = self.draining.take() {
+            for lend in drain.deferred_lends {
+                self.take(lend.refused());
+            }
+        }
         self.expand_take(ExpandInput::SetDraining { draining: false });
         self.take(Input::Uncordon);
         for grow in std::mem::take(&mut self.deferred_places) {
@@ -1950,7 +1972,7 @@ impl Scheduler {
         let shrink = drain.shrink;
         let flushed_published = drain.flushed_published;
         let flushed_aside = drain.flushed_aside;
-        let lent_empty = drain.lent.is_empty();
+        let lent_empty = drain.lent.is_empty() && drain.deferred_lends.is_empty();
         // Every terminal is sent before the reply: a migration that waits for its commits too.
         // The host tier's stores still copying are given their time: the next epoch loads what
         // they store. So are the blocks the pool kept for a release still retiring, and every
@@ -2379,6 +2401,7 @@ impl Scheduler {
 
     /// Records that request `id` holds `key` at `(context, index)` on `group` via in-place
     /// `Request::Take` while `core::contexts` kept the cell as a duplicate `Cell::Own`.
+    #[cfg(test)]
     pub(in crate::scheduler) fn track_adopted_holder(
         &mut self,
         id: RequestId,
@@ -6009,6 +6032,8 @@ mod drain_tests {
             lent_evicted: HashSet::new(),
             lent_shrunk: false,
             lent_progress_at: None,
+            deferred_lends: Vec::new(),
+            deferred_lends_since: None,
         });
 
         // Immediately after lending completes, `step()` -> `give_back()` MUST defer `Resize(0)` so
@@ -6150,6 +6175,161 @@ mod drain_tests {
                 .iter()
                 .any(|(_, r)| matches!(r, Request::Take { .. })),
             "shared same-layout kv_ro must keep in-place Request::Take: {reqs_same:?}"
+        );
+    }
+
+    /// Regression for P0-4 (same-layout pre-drain `kv_rw -> kv_ro` promotion flush): on a
+    /// dual-arena same-layout lending drain (`shrink = false, lend = true`), `Scheduler::lend`
+    /// must briefly defer `Request::Lend` while in-flight `kv_rw -> kv_ro` promotions finish so
+    /// committed checkpoints land in shared `kv_ro` before Epoch 2 runs `Request::Take`, flush
+    /// all deferred lends as soon as promotions settle, and still respect
+    /// `DRAIN_PROMOTION_FLUSH_CAP` so cutover never stalls.
+    #[test]
+    fn same_layout_lending_drain_flushes_pending_dual_promotions_before_lend() {
+        // (a) Defer until active promotion carrier finishes, then immediately submit `Request::Lend`.
+        let (mut sched, mut pool, _outputs, stamped) = make_dual_scheduler_stamped(8, 8);
+        sched.transports.push(storage::runtime::TransportCode(1));
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        let owner = land_in_place_continuation(&mut sched, &mut pool, 201, &[1; 3 * 16], 40, 2);
+        stamped.lock().unwrap().clear();
+
+        // Queue a `kv_rw -> kv_ro` promotion move and let `step()` launch its carrier batch.
+        push_completion(
+            &mut pool,
+            RequestId(0),
+            Completion::Move {
+                id: 99,
+                page: Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                },
+                to: Location::Page(Page {
+                    arena: 1,
+                    offset: 0,
+                    bytes: PAGE,
+                }),
+                after: Vec::new(),
+            },
+        );
+        sched.paused = true;
+        sched.step();
+        sched.paused = false;
+        assert_eq!(
+            sched.groups[0].in_flight, 1,
+            "promotion move should launch one carrier batch"
+        );
+        let carrier_id = BatchId(sched.next_batch - 1);
+
+        // Start a same-layout lending drain (`shrink = false, lend = true`) with immediate deadline.
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(Instant::now()),
+            false,
+            true,
+            reply_tx,
+        ));
+        sched.step();
+
+        assert!(
+            stamped
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|req| !matches!(req, Request::Lend { .. })),
+            "same-layout drain must defer Request::Lend while dual-arena promotion carrier runs"
+        );
+        assert_eq!(
+            sched.draining.as_ref().map(|d| d.deferred_lends.len()),
+            Some(1),
+            "expected 1 deferred lend waiting on dual-arena promotion"
+        );
+
+        // Finish the carrier batch -> `has_pending_dual_promotions()` clears and `Request::Lend`
+        // flushes immediately.
+        let carrier_batch = ScheduleOutput {
+            id: carrier_id,
+            group: GroupId(0),
+            function: Cow::Borrowed("prefill"),
+            kernels: 1,
+            schedule: 1,
+            revision: 0,
+            copy_budget: 0,
+            shape: Shape {
+                function: Cow::Borrowed("prefill"),
+                mode: StepMode::default(),
+                rows: 0,
+                tokens: 0,
+                extent: BatchExtent::None,
+            },
+            requests: Vec::new(),
+            columns: crate::batch::Columns::default(),
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        };
+        sched.apply(Message::Output(
+            carrier_batch,
+            Ok(BatchOutput {
+                calls: Vec::new(),
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+        sched.step();
+
+        assert!(
+            sched
+                .draining
+                .as_ref()
+                .is_some_and(|d| d.deferred_lends.is_empty()),
+            "deferred lends must flush once promotion carrier completes"
+        );
+        assert!(
+            stamped
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner)),
+            "flushed Request::Lend must target the drained owner"
+        );
+
+        // (b) Bounded wait (`DRAIN_PROMOTION_FLUSH_CAP`): if a promotion stays pending past the
+        //     cap, `step()` flushes `Request::Lend` anyway so cutover never stalls.
+        let (mut sched2, mut pool2, _outputs2, stamped2) = make_dual_scheduler_stamped(8, 8);
+        sched2.transports.push(storage::runtime::TransportCode(1));
+        sched2.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched2.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        finish_initial_listing(&mut sched2, &mut pool2, Vec::new());
+        let owner2 = land_in_place_continuation(&mut sched2, &mut pool2, 202, &[2; 3 * 16], 40, 2);
+        stamped2.lock().unwrap().clear();
+        sched2.groups[0].in_flight = 1;
+        let (reply_tx2, _reply_rx2) = crossbeam_channel::bounded(1);
+        sched2.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(Instant::now()),
+            false,
+            true,
+            reply_tx2,
+        ));
+        sched2.step();
+        assert_eq!(
+            sched2.draining.as_ref().map(|d| d.deferred_lends.len()),
+            Some(1)
+        );
+        sched2.draining.as_mut().unwrap().deferred_lends_since =
+            Some(Instant::now() - DRAIN_PROMOTION_FLUSH_CAP - Duration::from_millis(5));
+        sched2.step();
+        assert!(
+            stamped2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner2)),
+            "deferred lend must flush once DRAIN_PROMOTION_FLUSH_CAP elapses"
         );
     }
 }
