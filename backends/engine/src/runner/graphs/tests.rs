@@ -144,29 +144,27 @@ impl Tiny {
         _exchange: Option<&ExpertExchange>,
         hidden: &Tensor,
     ) -> ops::Result<Tensor> {
-        ops::profiler::range("Decoder", "model.decoder", || {
-            // A host value whose shape follows from the bucket and whose value is the step's:
-            // one FP32 per token, moved to the device of the rows it meets.
-            let bound = vec![batch.max_kv_len as f32; batch.tokens()];
-            let bound = Tensor::from_vec(bound, (batch.tokens(), 1), &Device::Cpu)?
-                .to_device(hidden.device())?
-                .to_dtype(hidden.dtype())?;
+        // A host value whose shape follows from the bucket and whose value is the step's:
+        // one FP32 per token, moved to the device of the rows it meets.
+        let bound = vec![batch.max_kv_len as f32; batch.tokens()];
+        let bound = Tensor::from_vec(bound, (batch.tokens(), 1), &Device::Cpu)?
+            .to_device(hidden.device())?
+            .to_dtype(hidden.dtype())?;
 
-            let shifted = hidden.broadcast_add(&bound)?;
-            let gain = match self.regain.load(Ordering::Relaxed) {
-                true => &self.regained,
-                false => &self.gain,
-            };
-            let normed = scaled(&shifted, gain)?;
-            // A routed layer adds its routes into the counters its context lends, or into none:
-            // the same launches, of which the counters are an operand.
-            let counters = ops::moe::layer_load(ROUTED).unwrap_or_else(|| self.uncounted.clone());
-            let normed = normed.broadcast_add(&counters.to_dtype(normed.dtype())?)?;
-            if self.deep.load(Ordering::Relaxed) {
-                return scaled(&normed, &self.gain);
-            }
-            Ok(normed)
-        })
+        let shifted = hidden.broadcast_add(&bound)?;
+        let gain = match self.regain.load(Ordering::Relaxed) {
+            true => &self.regained,
+            false => &self.gain,
+        };
+        let normed = scaled(&shifted, gain)?;
+        // A routed layer adds its routes into the counters its context lends, or into none:
+        // the same launches, of which the counters are an operand.
+        let counters = ops::moe::layer_load(ROUTED).unwrap_or_else(|| self.uncounted.clone());
+        let normed = normed.broadcast_add(&counters.to_dtype(normed.dtype())?)?;
+        if self.deep.load(Ordering::Relaxed) {
+            return scaled(&normed, &self.gain);
+        }
+        Ok(normed)
     }
 
     fn compute_logits(&self, hidden: &Tensor) -> ops::Result<Tensor> {
@@ -511,11 +509,6 @@ fn a_profile_run_states_keys_the_region_and_the_input_copy_bytes() {
             "gemm"
         ]
     );
-
-    // A launch states the profiler range it was issued in.
-    let (_, _, path) = &table[4];
-    assert_eq!(path, "model.decoder");
-    assert_eq!(table[0].2, "");
 
     // Two buckets of one model launch the same operators under keys of their own or shared.
     let keys = runner.graphs.keys();

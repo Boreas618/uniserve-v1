@@ -222,10 +222,6 @@ pub(crate) fn kernels_of(
     let mut seen: HashSet<usize> = HashSet::new();
 
     for (operator, key, _) in table {
-        if operator.as_ref() == ops::breaks::BREAK {
-            continue;
-        }
-
         if !generation.contains(key) {
             return Err(ops::Error::MissingKernel {
                 operator: operator.clone(),

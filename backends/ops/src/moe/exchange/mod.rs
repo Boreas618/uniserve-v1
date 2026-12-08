@@ -807,47 +807,56 @@ impl Kind {
     }
 }
 
-/// The `alltoall` and DeepEP kernel sources live in `packages/kernels/builtin-kernels/kernels/exchange/`.
-fn named_source(args: &ExchangeArgs) -> (crate::dispatch::Named, Vec<(String, compute::Value)>) {
-    match Kind::of(args.attention) {
+/// Finds the unique kernel package in `sources` that provides every file in `files`.
+///
+/// Discovering the package from the generation's `Sources` avoids hardcoding a specific package
+/// name such as `"builtin-kernels"` inside `ops`.
+fn exchange_package(sources: &compute::Sources, files: [&str; 2]) -> Result<String> {
+    let mut seen: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new();
+    for (package, file, _) in sources.files() {
+        let entry = seen.entry(package).or_insert(0);
+        if file == files[0] {
+            *entry |= 1;
+        } else if file == files[1] {
+            *entry |= 2;
+        }
+    }
+    let matched: Vec<&str> = seen
+        .iter()
+        .filter_map(|(&package, &mask)| (mask == 3).then_some(package))
+        .collect();
+    match matched.as_slice() {
+        [package] => Ok((*package).to_owned()),
+        [] => {
+            let held: Vec<&str> = seen.keys().copied().collect();
+            Err(Error::Compile(format!(
+                "{NAME}: no kernel package in sources provides {:?} (available packages: {held:?})",
+                files
+            )))
+        }
+        many => Err(Error::Compile(format!(
+            "{NAME}: multiple kernel packages provide {:?}: {many:?}",
+            files
+        ))),
+    }
+}
+
+/// Resolves the `alltoall` or DeepEP kernel source files from `sources` and builds the
+/// compilation constants for `args`.
+fn resolve_source(
+    sources: &compute::Sources,
+    args: &ExchangeArgs,
+) -> Result<(crate::dispatch::Named, Vec<(String, compute::Value)>)> {
+    let (files, constants) = match Kind::of(args.attention) {
         Kind::Alltoall => (
-            crate::dispatch::Named {
-                kind: builder::Kind::Nvcc,
-                module: "build".to_owned(),
-                kernel: None,
-                files: vec![
-                    crate::dispatch::NamedFile {
-                        path: "build.py".to_owned(),
-                        package: "builtin-kernels".to_owned(),
-                        file: "exchange/alltoall/build.py".to_owned(),
-                    },
-                    crate::dispatch::NamedFile {
-                        path: "exchange.cu".to_owned(),
-                        package: "builtin-kernels".to_owned(),
-                        file: "exchange/alltoall/exchange.cu".to_owned(),
-                    },
-                ],
-            },
+            [
+                "exchange/alltoall/build.py",
+                "exchange/alltoall/exchange.cu",
+            ],
             Vec::new(),
         ),
         Kind::DeepEp => (
-            crate::dispatch::Named {
-                kind: builder::Kind::Nvcc,
-                module: "build".to_owned(),
-                kernel: None,
-                files: vec![
-                    crate::dispatch::NamedFile {
-                        path: "build.py".to_owned(),
-                        package: "builtin-kernels".to_owned(),
-                        file: "exchange/deepep/build.py".to_owned(),
-                    },
-                    crate::dispatch::NamedFile {
-                        path: "exchange.cu".to_owned(),
-                        package: "builtin-kernels".to_owned(),
-                        file: "exchange/deepep/exchange.cu".to_owned(),
-                    },
-                ],
-            },
+            ["exchange/deepep/build.py", "exchange/deepep/exchange.cu"],
             vec![
                 ("hidden".to_owned(), args.hidden.into()),
                 ("top".to_owned(), args.top.into()),
@@ -863,7 +872,28 @@ fn named_source(args: &ExchangeArgs) -> (crate::dispatch::Named, Vec<(String, co
                 ("queue_pairs".to_owned(), QUEUE_PAIRS.into()),
             ],
         ),
-    }
+    };
+    let package = exchange_package(sources, files)?;
+    Ok((
+        crate::dispatch::Named {
+            kind: builder::Kind::Nvcc,
+            module: "build".to_owned(),
+            kernel: None,
+            files: vec![
+                crate::dispatch::NamedFile {
+                    path: "build.py".to_owned(),
+                    package: package.clone(),
+                    file: files[0].to_owned(),
+                },
+                crate::dispatch::NamedFile {
+                    path: "exchange.cu".to_owned(),
+                    package,
+                    file: files[1].to_owned(),
+                },
+            ],
+        },
+        constants,
+    ))
 }
 
 /// The multiprocessors DeepEP's dispatch and combine run on (its `num_sms`), of the device's: the
@@ -1002,7 +1032,16 @@ pub(crate) fn launch(args: &ExchangeArgs) -> Result<()> {
         dtype: abi::code(args.dtype)?,
         error: [0; MESSAGE],
     };
-    let (source, constants) = named_source(args);
+    let generation = crate::context::current(NAME)?
+        .state()
+        .kernels
+        .clone()
+        .ok_or_else(|| {
+            Error::Compile(format!(
+                "{NAME}: the context carries no kernel generation to resolve sources"
+            ))
+        })?;
+    let (source, constants) = resolve_source(generation.sources(), args)?;
     compute::launch(
         &compute::module_named(&source, &constants)?,
         LaunchGrid::linear(1)?,
@@ -1017,9 +1056,11 @@ impl Transport {
     ///
     /// # Errors
     ///
-    /// A generation that states no build to key the module with, or did not load it.
+    /// A generation that states no build to key the module with, holds no exchange kernel sources,
+    /// or did not load the module.
     pub fn module(generation: &Generation, shape: &TransportShape) -> Result<Arc<Image>> {
-        let (source, constants) = named_source(&shape.args(Mode::Dispatch));
+        let (source, constants) =
+            resolve_source(generation.sources(), &shape.args(Mode::Dispatch))?;
         let key = generation.named_key(&source, &constants)?;
         generation.module(&key).ok_or_else(|| Error::MissingModule {
             name: NAME.to_owned(),
@@ -1109,5 +1150,43 @@ mod tests {
 
         drop(wrapped);
         assert_eq!(Arc::strong_count(&backing), 1);
+    }
+
+    #[test]
+    fn resolve_source_discovers_package_from_sources_and_rejects_missing_or_ambiguous() {
+        let custom = compute::Sources::of([
+            ("custom-exchange", "exchange/alltoall/build.py", "pass"),
+            ("custom-exchange", "exchange/alltoall/exchange.cu", ""),
+            ("custom-exchange", "exchange/deepep/build.py", "pass"),
+            ("custom-exchange", "exchange/deepep/exchange.cu", ""),
+        ]);
+
+        let (alltoall, constants) =
+            resolve_source(&custom, &shape(0).args(Mode::Dispatch)).unwrap();
+        assert!(constants.is_empty());
+        assert_eq!(alltoall.files.len(), 2);
+        assert!(
+            alltoall
+                .files
+                .iter()
+                .all(|f| f.package == "custom-exchange")
+        );
+
+        let (deepep, constants) = resolve_source(&custom, &shape(1).args(Mode::Dispatch)).unwrap();
+        assert!(!constants.is_empty());
+        assert!(deepep.files.iter().all(|f| f.package == "custom-exchange"));
+
+        let missing = resolve_source(&compute::Sources::default(), &shape(0).args(Mode::Dispatch))
+            .unwrap_err();
+        assert!(matches!(missing, Error::Compile(_)), "{missing:?}");
+
+        let ambiguous = compute::Sources::of([
+            ("pkg-a", "exchange/alltoall/build.py", "pass"),
+            ("pkg-a", "exchange/alltoall/exchange.cu", ""),
+            ("pkg-b", "exchange/alltoall/build.py", "pass"),
+            ("pkg-b", "exchange/alltoall/exchange.cu", ""),
+        ]);
+        let err = resolve_source(&ambiguous, &shape(0).args(Mode::Dispatch)).unwrap_err();
+        assert!(matches!(err, Error::Compile(_)), "{err:?}");
     }
 }

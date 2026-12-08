@@ -50,7 +50,7 @@ pub mod packages {
 
 pub mod profiler {
     pub use crate::base::Profiler;
-    pub use crate::dispatch::{Range, enter, range};
+    pub use crate::dispatch::{Range, enter};
 }
 
 pub use element::{cast, difference, fill, reduce};
