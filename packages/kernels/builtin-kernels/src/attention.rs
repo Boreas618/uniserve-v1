@@ -25,7 +25,9 @@
 //! **Tactics.** On a data-center Blackwell GPU (compute capability 10), the architecture
 //! trtllm-gen's library compiles its kernels for, a cache of the queries' own 16-bit type at the
 //! head widths and pages the library holds kernels for runs trtllm-gen's FMHA kernels: the
-//! context kernels for a packed step, the generation kernels for a step of one stride. Every other cache (an E4M3
+//! context kernels for bulk packed steps, the VarSeq generation kernels with multi-CTA KV split
+//! for small-Q long-KV causal/windowed prefills, and the generation kernels for a step of one
+//! stride. Every other cache (an E4M3
 //! page with one scale per block, a dense page of another type than the queries) runs this
 //! package's Triton programs, which widen each element to FP32 as they read it.
 //!
