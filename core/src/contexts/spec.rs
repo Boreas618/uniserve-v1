@@ -1024,22 +1024,73 @@ impl Contexts {
     }
 
     /// Per-group holder refcount invariant tying `held` (exec counts) to `holders` (ghost sets).
+    /// Every recorded cell lies inside `0..reqs × 0..decls × 0..indices`, whose product stays
+    /// below `usize::MAX` (`cells_fit`), so a holder count never saturates.
+    #[verifier::opaque]
     pub open(crate) spec fn group_held_ok(
         held: DenseMap<Key, usize>,
         holders: Map<Key, Set<(int, int, int)>>,
+        reqs: int,
+        decls: int,
+        indices: int,
     ) -> bool {
         &&& held.wf()
+        &&& Self::cells_fit(reqs, decls, indices)
         &&& forall|d: Key| #[trigger] holders.dom().contains(d) ==> {
             let s = holders[d];
             &&& s.finite()
             &&& held.map_view().contains_key(d)
-            &&& {
-                let cnt = held.map_view()[d];
-                &&& cnt >= 1
-                &&& (cnt < usize::MAX ==> s.len() > 0 && cnt as nat == s.len())
-            }
+            &&& held.map_view()[d] >= 1
+            &&& held.map_view()[d] as nat == s.len()
+            &&& forall|cell: (int, int, int)| #[trigger] s.contains(cell) ==>
+                0 <= cell.0 < reqs && 0 <= cell.1 < decls && 0 <= cell.2 < indices
         }
         &&& forall|d: Key| #[trigger] held.map_view().contains_key(d) ==> holders.dom().contains(d)
+    }
+
+    /// The `(version, context)` the named shared block under `d` counts under in `unheld_named`;
+    /// `None` for a digest the group does not know or knows without a pool identity.
+    pub open(crate) spec fn named_at(shared: Map<Key, Shared>, d: Key) -> Option<(usize, usize)> {
+        if shared.contains_key(d) && shared[d].id.is_some() {
+            Some((shared[d].ver, shared[d].ctx))
+        } else {
+            None
+        }
+    }
+
+    /// The named shared blocks of a group under `(version, context)` `at` that no running
+    /// request's cell holds (`held` counts no holder of them).
+    pub open(crate) spec fn unheld_of(
+        shared: Map<Key, Shared>,
+        held: Map<Key, usize>,
+        at: (usize, usize),
+    ) -> Set<Key> {
+        shared.dom().filter(|d: Key| Self::named_at(shared, d) == Some(at) && !held.contains_key(d))
+    }
+
+    /// The count `unheld` keeps for `at`, zero when it keeps none.
+    pub open(crate) spec fn count_at(unheld: Map<(usize, usize), usize>, at: (usize, usize)) -> nat {
+        if unheld.contains_key(at) { unheld[at] as nat } else { 0 }
+    }
+
+    /// Per-group invariant of `unheld_named`: it counts, per `(version, context)`, exactly the
+    /// named shared blocks no running request holds (`unheld_of`), and keeps no zero count.
+    #[verifier::opaque]
+    pub open(crate) spec fn group_unheld_ok(
+        unheld: DenseMap<(usize, usize), usize>,
+        shared: Map<Key, Shared>,
+        held: Map<Key, usize>,
+    ) -> bool {
+        &&& unheld.wf()
+        &&& forall|at: (usize, usize)|
+            #[trigger] Self::unheld_of(shared, held, at).len() == Self::count_at(unheld.map_view(), at)
+        &&& forall|at: (usize, usize)| #[trigger] unheld.map_view().contains_key(at) ==> unheld.map_view()[at] >= 1
+    }
+
+    /// Every cell of every request's table fits a count below `usize::MAX`: the holders of one
+    /// digest, a subset of those cells, never saturate their `held` count.
+    pub open(crate) spec fn cells_fit(requests: int, contexts: int, indices: int) -> bool {
+        requests * contexts * indices < usize::MAX as int
     }
 
     /// Per-group agreement between the ghost holder sets and running requests' tables.
@@ -1066,10 +1117,21 @@ impl Contexts {
         &&& self.holders@.len() == self.shared@.len()
         &&& self.unheld_named@.len() == self.shared@.len()
         &&& forall|g: int| 0 <= g < self.shared@.len() ==> {
-            &&& Self::group_held_ok(#[trigger] self.held@[g], self.holders@[g])
+            &&& Self::group_held_ok(
+                #[trigger] self.held@[g],
+                self.holders@[g],
+                self.reqs@.len() as int,
+                self.decls@.len() as int,
+                self.num_indices as int,
+            )
             &&& self.group_holders_match(g, self.holders@[g])
         }
-        &&& forall|g: int| 0 <= g < self.shared@.len() ==> (#[trigger] self.unheld_named@[g]).wf()
+        &&& forall|g: int| 0 <= g < self.shared@.len() ==> Self::group_unheld_ok(
+            #[trigger] self.unheld_named@[g],
+            self.shared@[g].map_view(),
+            self.held@[g].map_view(),
+        )
+        &&& Self::cells_fit(self.reqs@.len() as int, self.decls@.len() as int, self.num_indices as int)
     }
 
     /// O(1) active-snapshot index invariant: for every running request and overwritten context
@@ -1417,7 +1479,9 @@ pub open(crate) spec fn spec_add_request(
     &&& if r < pre.reqs@.len() {
         post.reqs@.len() == pre.reqs@.len()
     } else {
-        pre.reqs@.len() < usize::MAX as int && post.reqs@.len() == pre.reqs@.len() + 1
+        &&& pre.reqs@.len() < usize::MAX as int
+        &&& Contexts::cells_fit((pre.reqs@.len() + 1) as int, pre.decls@.len() as int, pre.num_indices as int)
+        &&& post.reqs@.len() == pre.reqs@.len() + 1
     }
     &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==> (#[trigger] post.reqs@[rr]) == pre.reqs@[rr]
     &&& ({
@@ -2648,6 +2712,7 @@ pub open(crate) spec fn spec_replace(pre: Contexts, post: Contexts, decls: Optio
     &&& forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.shared@[g]).wf()
     &&& post.decls@ == nd
     &&& forall|c: int| 0 <= c < post.decls@.len() ==> pre.decl_ok(#[trigger] post.decls@[c])
+    &&& Contexts::cells_fit(pre.reqs@.len() as int, nd.len() as int, pre.num_indices as int)
     &&& (pre.ver as int) < usize::MAX as int
     &&& post.ver == pre.ver + 1
     &&& post.ever@ == pre.ever@
@@ -2681,7 +2746,8 @@ pub open(crate) spec fn spec_replace_enabled(pre: Contexts, decls: Option<Seq<Co
     &&& (pre.ver as int) < usize::MAX as int
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> (#[trigger] pre.reqs@[r]).steps@.len() == 0
     &&& match decls {
-        Some(ds) => spec_decls_ok(pre, ds),
+        Some(ds) => spec_decls_ok(pre, ds)
+            && Contexts::cells_fit(pre.reqs@.len() as int, ds.len() as int, pre.num_indices as int),
         None => true,
     }
 }

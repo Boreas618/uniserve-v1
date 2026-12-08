@@ -2035,3 +2035,44 @@ fn shared_blocks_and_tier_blocks_iterators_report_exact_len_and_slice() {
     assert_eq!(tier_iter.len(), 4);
     assert_eq!(tier_iter.skip(1).take(2).count(), 2);
 }
+
+#[test]
+fn unheld_named_count_is_version_isolated_across_replace() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    for id in 1..=3usize {
+        let k = BlockKey::stated(1, 0, KeyForm::Prefix, Key([id as u8; 32]));
+        let _ = take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: id,
+                key: k,
+            },
+        );
+    }
+    assert_eq!(m.unheld_named_count(0, 0), 3);
+    m.check().unwrap();
+
+    // Advance declaration version via Replace: old-version blocks stay in the group catalogue until
+    // reclaimed, but must not inflate the new version's unheld_named_count.
+    let _ = take(&mut m, Input::Replace { decls: None });
+    assert_eq!(m.ver, 2);
+    assert_eq!(m.unheld_named_count(0, 0), 0);
+    m.check().unwrap();
+
+    // New-version named blocks count cleanly and reclaiming old-version blocks keeps accounting
+    // consistent without touching the new version's count.
+    let k_v2 = BlockKey::stated(2, 0, KeyForm::Prefix, Key([42u8; 32]));
+    let _ = take(
+        &mut m,
+        Input::Learned {
+            group: 0,
+            block: 100,
+            key: k_v2,
+        },
+    );
+    assert_eq!(m.unheld_named_count(0, 0), 1);
+    let _ = take(&mut m, Input::Reclaim { block: 1 });
+    assert_eq!(m.unheld_named_count(0, 0), 1);
+    m.check().unwrap();
+}

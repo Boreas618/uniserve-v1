@@ -393,139 +393,55 @@ pub(crate) proof fn lemma_reclaim_preserves(pre: Contexts, post: Contexts, block
 
 
 impl Contexts {
-    /// Fallback linear scan for `group_holds`, only reachable if a holder refcount saturates
-    /// `usize::MAX`.
-    fn group_holds_scan(&self, g: usize, digest: &Key) -> (res: bool)
-        requires
-            self.state_wf(),
-        ensures
-            !res ==> forall|rr: int| 0 <= rr < self.reqs@.len() && self.reqs@[rr].group as int == g as int
-                ==> !#[trigger] self.holds(rr, *digest),
-    {
-        let target = Cell::Shared(*digest);
-        let contexts = self.decls.len();
-        let indices = self.num_indices;
-        let b = self.block_size;
-        let count = self.reqs.len();
-        let mut r: usize = 0;
-        while r < count
-            invariant
-                self.state_wf(),
-                r <= count,
-                count == self.reqs@.len(),
-                contexts == self.decls@.len(),
-                indices == self.num_indices,
-                b == self.block_size,
-                target == Cell::Shared(*digest),
-                forall|rr: int| 0 <= rr < r && self.reqs@[rr].group as int == g as int
-                    ==> !#[trigger] self.holds(rr, *digest),
-            decreases count - r,
-        {
-            let req = &self.reqs[r];
-            proof {
-                assert(self.reqs@[r as int] == *req);
-            }
-            if req.group == g && matches!(req.state, RequestState::Running) {
-                let mut c: usize = 0;
-                while c < contexts
-                    invariant
-                        self.state_wf(),
-                        (r as int) < self.reqs@.len(),
-                        *req == self.reqs@[r as int],
-                        req.state == RequestState::Running,
-                        c <= contexts,
-                        contexts == self.decls@.len(),
-                        indices == self.num_indices,
-                        b == self.block_size,
-                        target == Cell::Shared(*digest),
-                        forall|cc: int, k: int| 0 <= cc < c && 0 <= k < indices
-                            ==> (#[trigger] req.tab@[cc]@[k]) != target,
-                    decreases contexts - c,
-                {
-                    // An appended context holds shared blocks only in its first `n / b` blocks.
-                    let mut end = if matches!(self.decls[c].kind, Kind::Append) { req.n / b } else { indices };
-                    if end > indices {
-                        end = indices;
-                    }
-                    let row = &req.tab[c];
-                    let mut k: usize = 0;
-                    while k < end
-                        invariant
-                            k <= end,
-                            end <= indices,
-                            row@.len() == indices,
-                            forall|kk: int| 0 <= kk < k ==> (#[trigger] row@[kk]) != target,
-                        decreases end - k,
-                    {
-                        if cell_eq(&row[k], &target) {
-                            return true;
-                        }
-                        k = k + 1;
-                    }
-                    proof {
-                        assert forall|kk: int| end <= kk < indices implies (#[trigger] row@[kk]) != target by {
-                            if self.decls@[c as int].kind == Kind::Append && row@[kk] == target {
-                                assert(req.tab@[c as int]@[kk] == target);
-                                lemma_block_past(kk, req.n as int, b as int);
-                            }
-                        };
-                    }
-                    c = c + 1;
-                }
-            }
-            r = r + 1;
-        }
-        false
-    }
-
     /// Whether some running request of group `g` holds the shared block under `digest` (O(1) via
-    /// the verified holder refcount index, falling back to a scan only if saturated).
+    /// the verified exact holder index).
     pub(crate) fn group_holds(&self, g: usize, digest: &Key) -> (res: bool)
         requires
             self.state_wf(),
             self.held_inv(),
             (g as int) < self.shared@.len(),
         ensures
+            res <==> self.held@[g as int].dom_spec().contains(*digest),
             !res ==> forall|rr: int| 0 <= rr < self.reqs@.len() && self.reqs@[rr].group as int == g as int
                 ==> !#[trigger] self.holds(rr, *digest),
     {
         proof {
             reveal(Contexts::held_inv);
-            assert(Contexts::group_held_ok(self.held@[g as int], self.holders@[g as int]));
+            reveal(Contexts::group_held_ok);
+            assert(Contexts::group_held_ok(
+                self.held@[g as int],
+                self.holders@[g as int],
+                self.reqs@.len() as int,
+                self.decls@.len() as int,
+                self.num_indices as int,
+            ));
             assert(self.group_holders_match(g as int, self.holders@[g as int]));
         }
-        match self.held[g].get(digest) {
-            None => {
-                proof {
-                    assert(!self.holders@[g as int].dom().contains(*digest));
-                    assert forall|rr: int| 0 <= rr < self.reqs@.len() && self.reqs@[rr].group as int == g as int
-                        implies !#[trigger] self.holds(rr, *digest)
-                    by {
-                        let req = self.reqs@[rr];
-                        assert(self.reqs@[rr] == req);
-                        if self.holds(rr, *digest) {
-                            let (c, k) = choose|c: int, k: int|
-                                0 <= c < self.decls@.len()
-                                && 0 <= k < self.num_indices as int
-                                && #[trigger] self.reqs@[rr].tab@[c]@[k] == Cell::Shared(*digest);
-                            if req.state == RequestState::Running {
-                                assert(self.reqs@[rr].tab@[c]@[k] == Cell::Shared(*digest));
-                                assert(self.holders@[g as int].dom().contains(*digest));
-                            } else {
-                                assert(req.tab@[c]@[k] == Cell::Empty);
-                            }
+        if self.held[g].contains_key(digest) {
+            true
+        } else {
+            proof {
+                assert(!self.holders@[g as int].dom().contains(*digest));
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() && self.reqs@[rr].group as int == g as int
+                    implies !#[trigger] self.holds(rr, *digest)
+                by {
+                    let req = self.reqs@[rr];
+                    assert(self.reqs@[rr] == req);
+                    if self.holds(rr, *digest) {
+                        let (c, k) = choose|c: int, k: int|
+                            0 <= c < self.decls@.len()
+                            && 0 <= k < self.num_indices as int
+                            && #[trigger] self.reqs@[rr].tab@[c]@[k] == Cell::Shared(*digest);
+                        if req.state == RequestState::Running {
+                            assert(self.reqs@[rr].tab@[c]@[k] == Cell::Shared(*digest));
+                            assert(self.holders@[g as int].dom().contains(*digest));
+                        } else {
+                            assert(req.tab@[c]@[k] == Cell::Empty);
                         }
-                    };
-                }
-                false
-            },
-            Some(&cnt) => {
-                if cnt < usize::MAX {
-                    true
-                } else {
-                    self.group_holds_scan(g, digest)
-                }
-            },
+                    }
+                };
+            }
+            false
         }
     }
 
@@ -560,10 +476,52 @@ impl Contexts {
         }
         let _ = self.by_id.remove(&block);
         if let Some(entry) = removed {
+            let at = (entry.ver, entry.ctx);
+            proof {
+                let gi = g as int;
+                assert(old(self).has(gi, digest) && old(self).entry(gi, digest) == entry);
+                assert(entry.id == Some(block));
+                assert(Contexts::group_unheld_ok(
+                    old(self).unheld_named@[gi],
+                    old(self).shared@[gi].map_view(),
+                    old(self).held@[gi].map_view(),
+                ));
+                assert(Contexts::unheld_of(old(self).shared@[gi].map_view(), old(self).held@[gi].map_view(), at).contains(digest));
+                lemma_group_unheld_can_dec(
+                    old(self).unheld_named@[gi],
+                    old(self).shared@[gi].map_view(),
+                    old(self).held@[gi].map_view(),
+                    digest,
+                    at,
+                );
+            }
             let mut unheld_map = DenseMap::new();
             self.unheld_named.set_and_swap(g, &mut unheld_map);
-            dec_unheld_named(&mut unheld_map, entry.ctx);
+            dec_unheld_named(&mut unheld_map, at);
             self.unheld_named.set_and_swap(g, &mut unheld_map);
+            proof {
+                let gi = g as int;
+                assert forall|k: (usize, usize)| k != at implies
+                    #[trigger] Contexts::unheld_of(self.shared@[gi].map_view(), self.held@[gi].map_view(), k)
+                        =~= Contexts::unheld_of(old(self).shared@[gi].map_view(), old(self).held@[gi].map_view(), k)
+                by {};
+                assert(Contexts::unheld_of(self.shared@[gi].map_view(), self.held@[gi].map_view(), at)
+                    =~= Contexts::unheld_of(old(self).shared@[gi].map_view(), old(self).held@[gi].map_view(), at).remove(digest));
+                lemma_group_unheld_remove_key(
+                    old(self).unheld_named@[gi],
+                    self.unheld_named@[gi],
+                    old(self).shared@[gi].map_view(),
+                    self.shared@[gi].map_view(),
+                    old(self).held@[gi].map_view(),
+                    self.held@[gi].map_view(),
+                    digest,
+                    at,
+                );
+            }
+        } else {
+            proof {
+                assert(false);
+            }
         }
 
         proof {
@@ -620,9 +578,20 @@ impl Contexts {
                 };
             };
             assert(self.id_index_inv());
-            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies Contexts::group_unheld_ok(
+                #[trigger] self.unheld_named@[gg],
+                self.shared@[gg].map_view(),
+                self.held@[gg].map_view(),
+            ) by {
                 if gg != gi {
                     assert(self.unheld_named@[gg] == old(self).unheld_named@[gg]);
+                    assert(self.shared@[gg] == old(self).shared@[gg]);
+                    assert(self.held@[gg] == old(self).held@[gg]);
+                    assert(Contexts::group_unheld_ok(
+                        old(self).unheld_named@[gg],
+                        old(self).shared@[gg].map_view(),
+                        old(self).held@[gg].map_view(),
+                    ));
                 }
             };
             lemma_held_inv_same_reqs(*old(self), *self);
@@ -737,7 +706,7 @@ impl Contexts {
             assert(entry == loaded_copy(old(self).tier.map_view()[digest], block));
         }
 
-        let entry_ctx = entry.ctx;
+        let entry_at = (entry.ver, entry.ctx);
         let mut map = DenseMap::new();
         self.shared.set_and_swap(group, &mut map);
         let _ = map.insert(digest, entry);
@@ -746,13 +715,81 @@ impl Contexts {
         proof {
             reveal(Contexts::id_index_inv);
             reveal(Contexts::held_inv);
+            assert(self.held@[group as int].wf()) by {
+                reveal(Contexts::group_held_ok);
+                assert(Contexts::group_held_ok(
+                    old(self).held@[group as int],
+                    old(self).holders@[group as int],
+                    old(self).reqs@.len() as int,
+                    old(self).decls@.len() as int,
+                    old(self).num_indices as int,
+                ));
+            };
         }
         let _ = self.by_id.insert(block, (group, digest));
         if !self.held[group].contains_key(&digest) {
+            let _shared_len = self.shared[group].len();
+            proof {
+                let g = group as int;
+                assert(Contexts::group_unheld_ok(
+                    old(self).unheld_named@[g],
+                    old(self).shared@[g].map_view(),
+                    old(self).held@[g].map_view(),
+                ));
+                assert(!Contexts::unheld_of(old(self).shared@[g].map_view(), old(self).held@[g].map_view(), entry_at).contains(digest));
+                assert(Contexts::unheld_of(self.shared@[g].map_view(), self.held@[g].map_view(), entry_at)
+                    =~= Contexts::unheld_of(old(self).shared@[g].map_view(), old(self).held@[g].map_view(), entry_at).insert(digest));
+                lemma_group_unheld_can_inc(
+                    old(self).unheld_named@[g],
+                    old(self).shared@[g].map_view(),
+                    self.shared@[g],
+                    old(self).held@[g].map_view(),
+                    self.held@[g].map_view(),
+                    digest,
+                    entry_at,
+                );
+            }
             let mut unheld_map = DenseMap::new();
             self.unheld_named.set_and_swap(group, &mut unheld_map);
-            inc_unheld_named(&mut unheld_map, entry_ctx);
+            inc_unheld_named(&mut unheld_map, entry_at);
             self.unheld_named.set_and_swap(group, &mut unheld_map);
+            proof {
+                let g = group as int;
+                assert forall|k: (usize, usize)| k != entry_at implies
+                    #[trigger] Contexts::unheld_of(self.shared@[g].map_view(), self.held@[g].map_view(), k)
+                        =~= Contexts::unheld_of(old(self).shared@[g].map_view(), old(self).held@[g].map_view(), k)
+                by {};
+                lemma_group_unheld_add_key(
+                    old(self).unheld_named@[g],
+                    self.unheld_named@[g],
+                    old(self).shared@[g].map_view(),
+                    self.shared@[g].map_view(),
+                    old(self).held@[g].map_view(),
+                    self.held@[g].map_view(),
+                    digest,
+                    entry_at,
+                );
+            }
+        } else {
+            proof {
+                let g = group as int;
+                assert(Contexts::group_unheld_ok(
+                    old(self).unheld_named@[g],
+                    old(self).shared@[g].map_view(),
+                    old(self).held@[g].map_view(),
+                ));
+                assert forall|k: (usize, usize)|
+                    #[trigger] Contexts::unheld_of(self.shared@[g].map_view(), self.held@[g].map_view(), k)
+                        =~= Contexts::unheld_of(old(self).shared@[g].map_view(), old(self).held@[g].map_view(), k)
+                by {};
+                lemma_group_unheld_unchanged(
+                    self.unheld_named@[g],
+                    old(self).shared@[g].map_view(),
+                    self.shared@[g].map_view(),
+                    old(self).held@[g].map_view(),
+                    self.held@[g].map_view(),
+                );
+            }
         }
 
         proof {
@@ -814,9 +851,20 @@ impl Contexts {
                 }
             };
             assert(self.id_index_inv());
-            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies Contexts::group_unheld_ok(
+                #[trigger] self.unheld_named@[gg],
+                self.shared@[gg].map_view(),
+                self.held@[gg].map_view(),
+            ) by {
                 if gg != g {
                     assert(self.unheld_named@[gg] == old(self).unheld_named@[gg]);
+                    assert(self.shared@[gg] == old(self).shared@[gg]);
+                    assert(self.held@[gg] == old(self).held@[gg]);
+                    assert(Contexts::group_unheld_ok(
+                        old(self).unheld_named@[gg],
+                        old(self).shared@[gg].map_view(),
+                        old(self).held@[gg].map_view(),
+                    ));
                 }
             };
             lemma_held_inv_same_reqs(*old(self), *self);
@@ -974,10 +1022,52 @@ impl Contexts {
         }
         let _ = self.by_id.remove(&block);
         if let Some(entry) = removed {
+            let at = (entry.ver, entry.ctx);
+            proof {
+                let gi = g as int;
+                assert(old(self).has(gi, digest) && old(self).entry(gi, digest) == entry);
+                assert(entry.id == Some(block));
+                assert(Contexts::group_unheld_ok(
+                    old(self).unheld_named@[gi],
+                    old(self).shared@[gi].map_view(),
+                    old(self).held@[gi].map_view(),
+                ));
+                assert(Contexts::unheld_of(old(self).shared@[gi].map_view(), old(self).held@[gi].map_view(), at).contains(digest));
+                lemma_group_unheld_can_dec(
+                    old(self).unheld_named@[gi],
+                    old(self).shared@[gi].map_view(),
+                    old(self).held@[gi].map_view(),
+                    digest,
+                    at,
+                );
+            }
             let mut unheld_map = DenseMap::new();
             self.unheld_named.set_and_swap(g, &mut unheld_map);
-            dec_unheld_named(&mut unheld_map, entry.ctx);
+            dec_unheld_named(&mut unheld_map, at);
             self.unheld_named.set_and_swap(g, &mut unheld_map);
+            proof {
+                let gi = g as int;
+                assert forall|k: (usize, usize)| k != at implies
+                    #[trigger] Contexts::unheld_of(self.shared@[gi].map_view(), self.held@[gi].map_view(), k)
+                        =~= Contexts::unheld_of(old(self).shared@[gi].map_view(), old(self).held@[gi].map_view(), k)
+                by {};
+                assert(Contexts::unheld_of(self.shared@[gi].map_view(), self.held@[gi].map_view(), at)
+                    =~= Contexts::unheld_of(old(self).shared@[gi].map_view(), old(self).held@[gi].map_view(), at).remove(digest));
+                lemma_group_unheld_remove_key(
+                    old(self).unheld_named@[gi],
+                    self.unheld_named@[gi],
+                    old(self).shared@[gi].map_view(),
+                    self.shared@[gi].map_view(),
+                    old(self).held@[gi].map_view(),
+                    self.held@[gi].map_view(),
+                    digest,
+                    at,
+                );
+            }
+        } else {
+            proof {
+                assert(false);
+            }
         }
 
         proof {
@@ -1034,9 +1124,20 @@ impl Contexts {
                 };
             };
             assert(self.id_index_inv());
-            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies Contexts::group_unheld_ok(
+                #[trigger] self.unheld_named@[gg],
+                self.shared@[gg].map_view(),
+                self.held@[gg].map_view(),
+            ) by {
                 if gg != gi {
                     assert(self.unheld_named@[gg] == old(self).unheld_named@[gg]);
+                    assert(self.shared@[gg] == old(self).shared@[gg]);
+                    assert(self.held@[gg] == old(self).held@[gg]);
+                    assert(Contexts::group_unheld_ok(
+                        old(self).unheld_named@[gg],
+                        old(self).shared@[gg].map_view(),
+                        old(self).held@[gg].map_view(),
+                    ));
                 }
             };
             lemma_held_inv_same_reqs(*old(self), *self);
