@@ -2407,6 +2407,24 @@ impl Job for DrainStartJob {
     }
 
     fn run(self) -> Self::Output {
+        if self.lend {
+            // Same-layout successors share `kv_ro` (`sessions > 1`) and do not pre-copy private
+            // `kv_rw` suffix blocks, so bound drain waves to 4 concurrent requests to keep 75% of
+            // requests decoding during TransferServer warmup and suffix copies. Cross-layout
+            // successors pre-copied KV ahead of drain and take a single full-concurrency wave.
+            let wave_limit = if self
+                .head
+                .as_ref()
+                .is_some_and(|head| epoch::has_shared_dual_ro(head))
+            {
+                Some(4)
+            } else {
+                Some(usize::MAX)
+            };
+            for inbox in &self.schedulers {
+                let _ = inbox.send(crate::scheduler::Message::LendConcurrency(wave_limit));
+            }
+        }
         let replies = epoch::drain(&self.schedulers, self.deadline, self.shrink, self.lend);
         let parked_freed = if self.shrink
             && let Some(head) = self.head.as_ref()

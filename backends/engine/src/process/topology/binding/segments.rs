@@ -387,13 +387,16 @@ impl WeightBinding {
             ));
         }
 
-        let mut tables = Vec::with_capacity(selected.len());
+        let mut staged = Vec::with_capacity(selected.len());
         let mut failure = None;
+        // Phase 1: run Storage Server allocation and CUDA VMM mapping across all ranks without
+        // committing `DualPool` state yet, so a mid-round `Quota` deferral on any rank can
+        // atomically roll back every peer rank without introducing cross-rank ownership skew.
         std::thread::scope(|scope| {
             let handles: Vec<_> = selected
                 .into_iter()
                 .map(|(cache, client, stream, gauge)| {
-                    scope.spawn(move || -> Result<Option<CacheTable>> {
+                    scope.spawn(move || -> Result<_> {
                         let Some(cache) = cache else {
                             return Ok(None);
                         };
@@ -402,10 +405,64 @@ impl WeightBinding {
                             cache.prepare_wake(region, to)?
                         };
                         if let Some(restore) = restore {
+                            platform::reclaim::relaxed(|| restore.run(&*client, &stream))?;
+                            return Ok(Some((cache, client, gauge, Some(restore))));
+                        }
+                        Ok(Some((cache, client, gauge, None)))
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant("a segment create thread panicked".into()))
+                });
+                match ended {
+                    Ok(entry) => staged.push(entry),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+
+        if let Some(error) = failure {
+            std::thread::scope(|scope| {
+                for entry in staged {
+                    if let Some((_, client, _, Some(restore))) = entry {
+                        scope.spawn(move || {
+                            if let Err(undo) =
+                                platform::reclaim::relaxed(|| restore.rollback(&*client))
+                            {
+                                tracing::warn!(
+                                    region,
+                                    error = %format!("{undo:#}"),
+                                    "rolling back uncommitted segments after sibling rank failure failed"
+                                );
+                            }
+                        });
+                    }
+                }
+            });
+            return Err(error);
+        }
+
+        // Phase 2: every rank succeeded, so commit `DualPool` ownership and publish unit placement
+        // symmetrically across all ranks.
+        let mut tables = Vec::with_capacity(staged.len());
+        let mut commit_failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = staged
+                .into_iter()
+                .map(|entry| {
+                    scope.spawn(move || -> Result<Option<CacheTable>> {
+                        let Some((cache, client, gauge, restore)) = entry else {
+                            return Ok(None);
+                        };
+                        if let Some(restore) = restore {
                             let held = restore.count();
                             let parked = restore.parked();
                             let part_indices = restore.part_indices().to_vec();
-                            platform::reclaim::relaxed(|| restore.run(&*client, &stream))?;
                             let table = {
                                 let mut cache = lock(&cache);
                                 cache.commit_wake(region, held, parked, Some(&part_indices));
@@ -429,18 +486,18 @@ impl WeightBinding {
 
             for handle in handles {
                 let ended = handle.join().unwrap_or_else(|_| {
-                    Err(Error::Invariant("a segment create thread panicked".into()))
+                    Err(Error::Invariant("a segment commit thread panicked".into()))
                 });
                 match ended {
                     Ok(table) => tables.push(table),
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        commit_failure.get_or_insert(error);
                     }
                 }
             }
         });
 
-        match failure {
+        match commit_failure {
             Some(error) => Err(error),
             None => Ok(tables),
         }

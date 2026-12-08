@@ -66,6 +66,30 @@ pub(crate) fn drain(
     drain_for(MigrationCause::Drain, schedulers, deadline, shrink, lend)
 }
 
+/// Returns whether any dual-arena read-only KV region (`kv_ro`) of this epoch is currently
+/// shared with another live session (`sessions > 1`), indicating a same-layout successor whose
+/// private `kv_rw` suffix blocks were not pre-copied ahead of drain.
+pub(crate) fn has_shared_dual_ro(head: &Mutex<StorageClient>) -> bool {
+    let head = lock(head);
+    let Ok((open, opened)) = session(&head) else {
+        return false;
+    };
+    dual_pairs(open, opened)
+        .into_iter()
+        .any(|(_, _, ro_num, _)| {
+            let Ok(ro_idx) = index_of(opened, ro_num) else {
+                return false;
+            };
+            let Some(ro_name) = open.regions.get(ro_idx).map(|r| r.name.as_str()) else {
+                return false;
+            };
+            head.server_region_state(ro_name)
+                .ok()
+                .and_then(|(_, _, sessions)| sessions)
+                .is_some_and(|sessions| sessions > 1)
+        })
+}
+
 /// [`drain`] for `cause`: the requests that leave by the deadline are migratable for it. With
 /// `lend`, a request still running at the deadline leaves with a lend of its positions, for the
 /// KV cache's lease (`Message::Drain`).

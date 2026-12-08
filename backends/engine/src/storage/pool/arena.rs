@@ -2728,6 +2728,26 @@ impl SplitRestore {
         Ok(())
     }
 
+    /// Atomically rolls back every segment created (and parked, if applicable) by a completed
+    /// [`Self::run`] before [`Cache::commit_wake`] is applied, used by [`WeightBinding::create_of`]
+    /// when a sibling rank fails mid-round (e.g. `Quota` deferral) so all ranks remain strictly
+    /// lockstep in `DualPool` ownership.
+    pub(crate) fn rollback(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
+        let config = SegmentedConfig {
+            name: ARENA,
+            device: self.device,
+            parts: &self.parts,
+            access: &self.peers,
+            spares: &[],
+            dual: self.dual_storage,
+        };
+        if let Some(park_front) = self.park_into_free {
+            self.storage
+                .release_parked(self.indices.len(), park_front)?;
+        }
+        owner.release_segments(&config, &self.storage, &self.indices)
+    }
+
     /// Zero-copy imports existing retained predecessor segments in `[from, count)` without
     /// allocating new physical memory or zeroing live prefix-cache contents, returning the new
     /// contiguous held segment count (`from + imported`).
