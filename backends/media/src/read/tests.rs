@@ -12,10 +12,7 @@ use std::io::Write as _;
 
 use crate::Error;
 
-use super::{
-    AudioTransform, ConditionProducts, ConditionRead, ConditionSource, ImageTransform, VideoClip,
-    read_audio, read_conditions, read_image, read_video,
-};
+use super::{AudioTransform, ImageTransform, VideoClip, read_audio, read_image, read_video};
 
 /// A `width` x `height` RGB gradient, encoded here as a PNG.
 fn synthetic_png(width: u32, height: u32) -> Vec<u8> {
@@ -37,18 +34,6 @@ const IMAGE: ImageTransform = ImageTransform {
 
 /// The pixel rows [`IMAGE`] fills.
 const IMAGE_ROWS: usize = 16 * 12;
-
-/// A condition that reads `media` with [`IMAGE`] into the pixel rows `pixels`.
-fn image_condition(media: &[u8], pixels: std::ops::Range<usize>) -> ConditionRead<'_> {
-    ConditionRead {
-        source: ConditionSource::Bytes(media),
-        image: Some(IMAGE),
-        video: None,
-        audio: None,
-        pixels,
-        samples: 0..0,
-    }
-}
 
 /// The transform that keeps 800 samples of [`crate::stereo_wav`]`(44_100, 1_000)` from
 /// sample 100 and brings them to 16 kHz: `ceil(16000 * 800 / 44100)` samples.
@@ -221,32 +206,6 @@ fn reference_videos_refuse_a_clip_the_video_does_not_hold() {
 }
 
 #[test]
-fn conditions_refuse_an_encoded_prefix_longer_than_the_decoded_clip() {
-    let file = tempfile::tempfile().expect("a scratch file");
-    let mut clip = VIDEO;
-    clip.vae_frames = clip.frames + 1;
-    let rows = clip.vae_frames as usize * clip.resolution.0 as usize * clip.resolution.1 as usize;
-    let mut pixels = vec![0u8; rows * 3];
-    assert!(matches!(
-        read_conditions(
-            &[ConditionRead {
-                source: ConditionSource::File(&file),
-                image: None,
-                video: Some(clip),
-                audio: None,
-                pixels: 0..rows,
-                samples: 0..0,
-            }],
-            &mut ConditionProducts {
-                pixels: Some(&mut pixels),
-                samples: None,
-            },
-        ),
-        Err(Error::Invalid(_))
-    ));
-}
-
-#[test]
 fn readers_refuse_a_transform_the_host_cannot_address() {
     // A transform comes from a peer: an extent whose byte count overflows must fail
     // the request instead of panicking in the arithmetic that sizes buffers.
@@ -280,78 +239,6 @@ fn readers_refuse_a_transform_the_host_cannot_address() {
     let mut no_frames = Vec::new();
     assert!(matches!(
         read_video(&file, &clip, &mut no_frames),
-        Err(Error::Invalid(_))
-    ));
-
-    // The same clip is refused before any buffer is sized for it, even when
-    // the request holds no products.
-    let rows = clip.vae_frames as usize;
-    assert!(matches!(
-        read_conditions(
-            &[ConditionRead {
-                source: ConditionSource::File(&file),
-                image: None,
-                video: Some(clip),
-                audio: None,
-                pixels: 0..rows,
-                samples: 0..0,
-            }],
-            &mut ConditionProducts {
-                pixels: None,
-                samples: None,
-            },
-        ),
-        Err(Error::Invalid(_))
-    ));
-}
-
-#[test]
-fn conditions_refuse_rows_that_do_not_fill_their_products() {
-    let media = synthetic_png(16, 12);
-    let rows = IMAGE_ROWS;
-    let read = |conditions: &[ConditionRead<'_>], pixels: Option<&mut [u8]>| {
-        read_conditions(
-            conditions,
-            &mut ConditionProducts {
-                pixels,
-                samples: None,
-            },
-        )
-    };
-    let conditions = [image_condition(&media, 0..rows)];
-
-    // The product the transform fills exactly is filled.
-    let mut exact = vec![0u8; rows * 3];
-    read(&conditions, Some(&mut exact)).expect("the exactly sized product fills");
-
-    // A product with one row too many is left unfilled.
-    let mut wide = vec![0u8; (rows + 1) * 3];
-    assert!(matches!(
-        read(&conditions, Some(&mut wide)),
-        Err(Error::Invalid(_))
-    ));
-    // A product without room for every row is exceeded.
-    let mut narrow = vec![0u8; (rows - 1) * 3];
-    assert!(matches!(
-        read(&conditions, Some(&mut narrow)),
-        Err(Error::Invalid(_))
-    ));
-    // A condition that needs a product the request does not hold.
-    assert!(matches!(read(&conditions, None), Err(Error::Invalid(_))));
-    // Declared rows that disagree with the transform are refused before decoding.
-    let mut roomy = vec![0u8; (rows + 1) * 3];
-    assert!(matches!(
-        read(&[image_condition(&media, 0..rows + 1)], Some(&mut roomy)),
-        Err(Error::Invalid(_))
-    ));
-    // Two conditions that claim the same rows cannot both own them.
-    let overlapping = [
-        image_condition(&media, 0..rows),
-        image_condition(&media, 0..rows),
-    ];
-    let mut product = vec![0u8; 2 * rows * 3];
-    assert!(matches!(
-        read(&overlapping, Some(&mut product)),
         Err(Error::Invalid(_))
     ));
 }

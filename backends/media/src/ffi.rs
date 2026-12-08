@@ -8,9 +8,10 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::AsRawFd as _;
 use std::ptr;
+use std::time::Duration;
 
 use crate::limits::CALL_DEADLINE;
-use crate::types::readable;
+use crate::types::{AudioStream, ContainerFormat, DecodedTrack, VideoStream, readable};
 use crate::{Error, Result};
 
 /// The deadline, in milliseconds, of every shim call that reads media but states none of its
@@ -99,40 +100,6 @@ struct RawProbe {
     audio_duration: i64,
 }
 
-/// One media file's container and streams, as libavformat reads them.
-pub(crate) struct Format {
-    /// The demuxer that read it, as FFmpeg names it (`mov,mp4,m4a,3gp,3g2,mj2`).
-    pub(crate) format_name: String,
-    /// The first video stream that is not cover art.
-    pub(crate) video: Option<ProbedVideo>,
-    /// The first audio stream.
-    pub(crate) audio: Option<ProbedAudio>,
-}
-
-/// A probed audio stream.
-pub(crate) struct ProbedAudio {
-    pub(crate) codec: String,
-    pub(crate) rate: u32,
-    pub(crate) channels: u32,
-    /// Bits per second; `None` when unknown.
-    pub(crate) bit_rate: Option<u64>,
-    /// Microseconds; `None` when unknown.
-    pub(crate) duration_us: Option<u64>,
-}
-
-/// A probed video stream.
-pub(crate) struct ProbedVideo {
-    pub(crate) codec: String,
-    pub(crate) pixel_format: String,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) sample_aspect: (i32, i32),
-    pub(crate) average_rate: (i32, i32),
-    pub(crate) base_rate: (i32, i32),
-    pub(crate) rotation: Option<f64>,
-    pub(crate) frames: u64,
-}
-
 unsafe extern "C" {
     fn usv_probe_media(
         data: *const u8,
@@ -151,6 +118,7 @@ unsafe extern "C" {
         width: c_int,
         height: c_int,
         frame_rate: c_int,
+        timeout_ms: i64,
         data: *mut *mut u8,
         size: *mut usize,
     ) -> c_int;
@@ -159,6 +127,7 @@ unsafe extern "C" {
         pcm: *const i16,
         samples: c_int,
         rate: c_int,
+        timeout_ms: i64,
         data: *mut *mut u8,
         size: *mut usize,
     ) -> c_int;
@@ -199,6 +168,16 @@ unsafe extern "C" {
         rate: *mut c_int,
         channels: *mut c_int,
         planar: *mut *mut f32,
+        samples: *mut i64,
+    ) -> c_int;
+    fn usv_count_audio_samples(
+        data: *const u8,
+        size: usize,
+        formats: *const c_char,
+        max_samples: i64,
+        timeout_ms: i64,
+        rate: *mut c_int,
+        channels: *mut c_int,
         samples: *mut i64,
     ) -> c_int;
     fn usv_decode_video(
@@ -320,7 +299,8 @@ pub(crate) fn encode_video_unit(
     let mut size: usize = 0;
     // SAFETY: `rgb24` holds `frames` frames of `width * height * 3` bytes,
     // checked by the caller, and the encoder's strings are static; the shim
-    // writes its own allocation into `data`/`size` on success.
+    // writes its own allocation into `data`/`size` on success and leaves
+    // `data == NULL` on failure.
     let code = unsafe {
         usv_encode_video_unit(
             &settings,
@@ -329,6 +309,7 @@ pub(crate) fn encode_video_unit(
             width as c_int,
             height as c_int,
             frame_rate as c_int,
+            CALL_TIMEOUT_MS,
             &mut data,
             &mut size,
         )
@@ -351,13 +332,14 @@ pub(crate) fn encode_audio_track(
     let mut size: usize = 0;
     // SAFETY: `pcm` holds `samples` interleaved stereo pairs and the
     // encoder's strings are static; the shim writes its own allocation into
-    // `data`/`size` on success.
+    // `data`/`size` on success and leaves `data == NULL` on failure.
     let code = unsafe {
         usv_encode_audio_track(
             &settings,
             pcm.as_ptr(),
             samples as c_int,
             rate as c_int,
+            CALL_TIMEOUT_MS,
             &mut data,
             &mut size,
         )
@@ -381,12 +363,7 @@ unsafe impl Send for OpenMuxer {}
 impl OpenMuxer {
     /// Opens an assembly whose streams match `first_unit`'s video stream and
     /// `audio_template`'s audio stream.
-    pub(crate) fn open(
-        first_unit: &[u8],
-        audio_template: &[u8],
-        _frame_rate: u32,
-        _audio_rate: u32,
-    ) -> Result<Self> {
+    pub(crate) fn open(first_unit: &[u8], audio_template: &[u8]) -> Result<Self> {
         let mut pointer: *mut Muxer = ptr::null_mut();
         // SAFETY: both slices outlive the call; the shim copies the stream
         // parameters it needs and writes its own handle into `pointer`.
@@ -511,6 +488,11 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
         .ok_or_else(|| {
             Error::Codec("the audio decoder reported an overflowing track extent".to_owned())
         })?;
+    if samples > 0 && planar.is_null() {
+        return Err(Error::Codec(
+            "the audio decoder returned a null buffer for non-empty samples".to_owned(),
+        ));
+    }
     let values = if planar.is_null() {
         Vec::new()
     } else {
@@ -522,6 +504,40 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
         channels: channels as usize,
         samples: samples as usize,
         planar: values,
+    })
+}
+
+/// Counts the decoded samples of the first audio stream of `data` without retaining PCM planes.
+pub(crate) fn count_audio_samples(data: &[u8]) -> Result<DecodedTrack> {
+    let formats =
+        demuxers(&[&readable::AUDIO_DEMUXERS[..], &readable::VIDEO_DEMUXERS[..]].concat())?;
+    let max_samples = i64::try_from(readable::AUDIO_SAMPLES).unwrap_or(i64::MAX);
+    let mut rate: c_int = 0;
+    let mut channels: c_int = 0;
+    let mut samples: i64 = 0;
+    // SAFETY: `data` and `formats` outlive the call; the shim writes scalar counts only.
+    let code = unsafe {
+        usv_count_audio_samples(
+            data.as_ptr(),
+            data.len(),
+            formats.as_ptr(),
+            max_samples,
+            CALL_TIMEOUT_MS,
+            &mut rate,
+            &mut channels,
+            &mut samples,
+        )
+    };
+    check(code)?;
+    if rate <= 0 || channels <= 0 || samples < 0 {
+        return Err(Error::Codec(
+            "the audio decoder reported an invalid track extent".to_owned(),
+        ));
+    }
+    Ok(DecodedTrack {
+        rate: rate as u32,
+        channels: channels as usize,
+        samples: samples as usize,
     })
 }
 
@@ -537,7 +553,11 @@ fn field(text: &[c_char]) -> String {
 }
 
 /// Probes `data` through the demuxers `formats` names, within `timeout_ms`; nothing is decoded.
-pub(crate) fn probe_media(data: &[u8], formats: &[&str], timeout_ms: i64) -> Result<Format> {
+pub(crate) fn probe_media(
+    data: &[u8],
+    formats: &[&str],
+    timeout_ms: i64,
+) -> Result<ContainerFormat> {
     let formats = demuxers(formats)?;
     // SAFETY: all-zero is a valid value of the plain C struct.
     let mut raw: RawProbe = unsafe { std::mem::zeroed() };
@@ -554,27 +574,34 @@ pub(crate) fn probe_media(data: &[u8], formats: &[&str], timeout_ms: i64) -> Res
     };
     check(code)?;
     let unsigned = |value: c_int| u32::try_from(value).unwrap_or(0);
-    Ok(Format {
+    let ratio = |numerator: c_int, denominator: c_int| {
+        let numerator = u32::try_from(numerator).ok().filter(|&value| value > 0)?;
+        let denominator = u32::try_from(denominator).ok().filter(|&value| value > 0)?;
+        Some((numerator, denominator))
+    };
+    Ok(ContainerFormat {
         format_name: field(&raw.format_name),
-        video: (raw.has_video != 0).then(|| ProbedVideo {
+        video: (raw.has_video != 0).then(|| VideoStream {
             codec: field(&raw.video_codec),
             pixel_format: field(&raw.pixel_format),
             width: unsigned(raw.width),
             height: unsigned(raw.height),
-            sample_aspect: (raw.sample_aspect_num, raw.sample_aspect_den),
-            average_rate: (raw.average_rate_num, raw.average_rate_den),
-            base_rate: (raw.base_rate_num, raw.base_rate_den),
+            sample_aspect: ratio(raw.sample_aspect_num, raw.sample_aspect_den),
+            frame_rate: ratio(raw.average_rate_num, raw.average_rate_den)
+                .or_else(|| ratio(raw.base_rate_num, raw.base_rate_den)),
             rotation: (raw.has_rotation != 0).then_some(raw.rotation),
             frames: u64::try_from(raw.frames).unwrap_or(0),
         }),
-        audio: (raw.has_audio != 0).then(|| ProbedAudio {
+        audio: (raw.has_audio != 0).then(|| AudioStream {
             codec: field(&raw.audio_codec),
             rate: unsigned(raw.audio_rate),
             channels: unsigned(raw.audio_channels),
             bit_rate: u64::try_from(raw.audio_bit_rate)
                 .ok()
                 .filter(|&rate| rate > 0),
-            duration_us: u64::try_from(raw.audio_duration).ok(),
+            duration: u64::try_from(raw.audio_duration)
+                .ok()
+                .map(Duration::from_micros),
         }),
     })
 }

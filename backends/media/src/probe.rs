@@ -88,9 +88,8 @@ pub(crate) fn image_decoder(
 
 /// Reads an image's format and displayed size from its header, without decoding its pixels.
 ///
-/// The header is read in this process by the decoder [`crate::read::read_image`] decodes the
-/// image with ([`image_decoder`]), so an image this accepts is one the reader decodes, at this
-/// size.
+/// The header is read in this process by the same decoder [`crate::read::read_image`] decodes the
+/// image with, so an image this accepts is one the reader decodes, at this size.
 ///
 /// # Errors
 ///
@@ -145,32 +144,7 @@ pub fn probe_container(
     #[cfg(feature = "ffmpeg")]
     {
         let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
-        let probed = ffi::probe_media(encoded, formats, timeout_ms)?;
-        let ratio = |(numerator, denominator): (i32, i32)| {
-            let numerator = u32::try_from(numerator).ok().filter(|&value| value > 0)?;
-            let denominator = u32::try_from(denominator).ok().filter(|&value| value > 0)?;
-            Some((numerator, denominator))
-        };
-        Ok(ContainerFormat {
-            format_name: probed.format_name,
-            video: probed.video.map(|video| VideoStream {
-                codec: video.codec,
-                pixel_format: video.pixel_format,
-                width: video.width,
-                height: video.height,
-                sample_aspect: ratio(video.sample_aspect),
-                frame_rate: ratio(video.average_rate).or_else(|| ratio(video.base_rate)),
-                rotation: video.rotation,
-                frames: video.frames,
-            }),
-            audio: probed.audio.map(|audio| AudioStream {
-                codec: audio.codec,
-                rate: audio.rate,
-                channels: audio.channels,
-                bit_rate: audio.bit_rate,
-                duration: audio.duration_us.map(Duration::from_micros),
-            }),
-        })
+        ffi::probe_media(encoded, formats, timeout_ms)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
@@ -192,12 +166,7 @@ pub fn probe_container(
 pub fn decoded_track(encoded: &[u8]) -> Result<DecodedTrack> {
     #[cfg(feature = "ffmpeg")]
     {
-        let decoded = ffi::decode_audio(encoded)?;
-        Ok(DecodedTrack {
-            rate: decoded.rate,
-            channels: decoded.channels,
-            samples: decoded.samples,
-        })
+        ffi::count_audio_samples(encoded)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
@@ -280,11 +249,32 @@ mod tests {
         );
     }
 
-    /// A stream without a size, or turned by other than quarter turns, has no displayed size.
+    /// A stream without a size, with zero sample aspect, non-finite rotation, or turned by other
+    /// than quarter turns, has no displayed size.
     #[test]
     fn a_stream_without_a_size_or_a_quarter_turn_is_refused() {
         let sizeless = VideoStream { width: 0, ..h264() };
         assert!(sizeless.displayed().is_err());
+        let zero_aspect = VideoStream {
+            sample_aspect: Some((1, 0)),
+            ..h264()
+        };
+        assert!(zero_aspect.displayed().is_err());
+        let zero_aspect_num = VideoStream {
+            sample_aspect: Some((0, 1)),
+            ..h264()
+        };
+        assert!(zero_aspect_num.displayed().is_err());
+        let nan_rotation = VideoStream {
+            rotation: Some(f64::NAN),
+            ..h264()
+        };
+        assert!(nan_rotation.displayed().is_err());
+        let inf_rotation = VideoStream {
+            rotation: Some(f64::INFINITY),
+            ..h264()
+        };
+        assert!(inf_rotation.displayed().is_err());
         let slanted = VideoStream {
             rotation: Some(45.0),
             ..h264()

@@ -3,11 +3,9 @@
 //!
 //! The formats read are those OpenAI's image inputs accept: PNG, JPEG, WebP
 //! and GIF, of which an animated GIF's first frame is read. Pillow's reading
-//! defines the expected rows of the fixture cases (`common`, and the
-//! containers among the Qwen3-VL encode's fixtures,
-//! `packages/models/qwen3-vl/tests/fixtures/pixels`, written by its
-//! `generate.py` with transformers' image processor at the versions it pins);
-//! a lossless format's expected rows are the pixels it was encoded from.
+//! defines the expected rows of the fixture cases (`common`, and the PNG
+//! container fixtures under `fixtures/read/images/png`); a lossless format's
+//! expected rows are the pixels it was encoded from.
 
 // Always true in an integration test crate; it makes clippy treat the helpers
 // below as test code, where a failed unwrap is the test's failure report.
@@ -19,25 +17,14 @@ use common::{Embedded, difference, image_cases};
 use media::probe::{ImageFacts, probe_image, readable};
 use media::{Error, ImageTransform, read_image};
 
-/// The container case `$name` of the Qwen3-VL encode's fixtures: its PNG file
-/// and the RGB rows, `[height, width, 3]`, transformers' image processor
-/// converts the image Pillow opens from it to (`$name.in`).
+/// The PNG container case `$name` under `fixtures/read/images/png/`: its PNG
+/// file and the expected RGB24 rows, `[height, width, 3]` (`$name.in`).
 macro_rules! converted {
     ($name:literal) => {
         (
             $name,
-            include_bytes!(concat!(
-                "../../../packages/models/qwen3-vl/tests/fixtures/pixels/",
-                $name,
-                ".png"
-            ))
-            .as_slice(),
-            include_bytes!(concat!(
-                "../../../packages/models/qwen3-vl/tests/fixtures/pixels/",
-                $name,
-                ".in"
-            ))
-            .as_slice(),
+            include_bytes!(concat!("fixtures/read/images/png/", $name, ".png")).as_slice(),
+            include_bytes!(concat!("fixtures/read/images/png/", $name, ".in")).as_slice(),
         )
     };
 }

@@ -2,12 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use proto::MappedMedia;
 use proto::media::ArtifactMedia as _;
 use service::Connection;
 
@@ -16,9 +15,9 @@ use crate::limits::{CALL_DEADLINE, elements};
 use crate::mux::Mp4Muxer;
 use crate::probe;
 use crate::read;
-use crate::runner::MediaRunner;
 use crate::subprocess::{
-    Request, Response, ensure_no_descriptors, error_response, map_optional_payload, seal_to_memfd,
+    Request, Response, ensure_no_descriptors, error_response, extract_optional_fd,
+    map_optional_payload, seal_from_writer, seal_to_memfd,
 };
 use crate::types::{AudioTransform, Rgb24Frames, VideoClip};
 use crate::{Error, Result};
@@ -26,14 +25,13 @@ use crate::{Error, Result};
 /// Stateful dispatcher executing [`Request`]s inside the long-lived `hlse-media` process.
 #[derive(Default)]
 pub struct Service {
-    runner: MediaRunner,
     containers: Mutex<BTreeMap<u64, Mp4Muxer>>,
     /// The CPU time each request may use, armed before it runs; `None` arms nothing.
     cpu_per_call: Option<Duration>,
 }
 
 impl Service {
-    /// Creates a new media subprocess service with no open mux sessions.
+    /// Creates a new media subprocess service with no open containers.
     pub fn new() -> Self {
         Self::default()
     }
@@ -41,15 +39,15 @@ impl Service {
     /// Before each request, limits this process's CPU time (`RLIMIT_CPU`) to what earlier
     /// requests used plus `limit`, so one request that runs away is killed by the kernel
     /// (`SIGXCPU`) however its deadline fares. For the process the service owns: the
-    /// `hlse-media` binary arms [`CALL_CPU`].
+    /// `hlse-media` binary arms [`crate::limits::CALL_CPU`].
     #[must_use]
     pub fn cpu_per_call(mut self, limit: Duration) -> Self {
         self.cpu_per_call = Some(limit);
         self
     }
 
-    /// Dispatches one request and its attached `SCM_RIGHTS` `memfd` descriptors against the
-    /// embedded [`MediaRunner`], returning the response envelope and any output `memfd` descriptors.
+    /// Dispatches one request and its attached `SCM_RIGHTS` `memfd` descriptors, returning the
+    /// response envelope and any output `memfd` descriptors.
     pub fn dispatch(
         &self,
         request: Request,
@@ -104,7 +102,7 @@ impl Service {
             }
             Request::RequireCodecs => {
                 ensure_no_descriptors(&descriptors)?;
-                self.runner.require_codecs()?;
+                codec::require_codecs()?;
                 Ok((Response::Ok, Vec::new()))
             }
             Request::ProbeContainer {
@@ -127,7 +125,6 @@ impl Service {
             }
             Request::EncodeVideoUnit {
                 bytes,
-                frames: _,
                 width,
                 height,
                 frame_rate,
@@ -151,83 +148,28 @@ impl Service {
             } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let raw = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                if !raw.len().is_multiple_of(2) {
-                    return Err(Error::invalid("PCM byte length must be even"));
-                }
-                let pcm: Vec<i16> = raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&pair| i16::from_le_bytes(pair))
-                    .collect();
-                let track = self.runner.encode_audio(&pcm, samples, rate)?;
-                media_reply(&track)
-            }
-            Request::OpenMux {
-                request,
-                width,
-                height,
-                frame_rate,
-                audio_rate,
-                unit_frames,
-            } => {
-                ensure_no_descriptors(&descriptors)?;
-                self.runner.open_mux(
-                    request,
-                    width,
-                    height,
-                    frame_rate,
-                    audio_rate,
-                    &unit_frames,
-                )?;
-                Ok((Response::Ok, Vec::new()))
-            }
-            Request::AppendUnits {
-                request,
-                unit_bytes,
-            } => {
-                let mut fds = descriptors.into_iter();
-                let mut units = Vec::with_capacity(unit_bytes.len());
-                for len in unit_bytes {
-                    if len == 0 {
-                        units.push(Vec::new());
-                    } else {
-                        let fd = fds.next().ok_or_else(|| {
-                            Error::invalid(format!(
-                                "missing memfd descriptor for {len}-byte encoded unit"
-                            ))
-                        })?;
-                        let mapped = MappedMedia::map(fd, len).map_err(|error| {
-                            Error::invalid(format!("mapping unit memfd: {error}"))
-                        })?;
-                        units.push(mapped.bytes().to_vec());
-                    }
-                }
-                if fds.next().is_some() {
+                let channels = codec::PCM_CHANNELS as usize;
+                let frame_bytes = channels * size_of::<i16>();
+                if !raw.len().is_multiple_of(frame_bytes) {
                     return Err(Error::invalid(
-                        "extra descriptors attached to append_units request",
+                        "audio capture has invalid stereo dimensions",
                     ));
                 }
-                self.runner.append_units(request, &units)?;
-                Ok((Response::Ok, Vec::new()))
-            }
-            Request::SetAudio { request, bytes } => {
-                let mapped = map_optional_payload(bytes, descriptors)?;
-                let audio = mapped
-                    .as_ref()
-                    .map_or_else(Vec::new, |media| media.bytes().to_vec());
-                self.runner.set_audio(request, audio)?;
-                Ok((Response::Ok, Vec::new()))
-            }
-            Request::FinishMux { request } => {
-                ensure_no_descriptors(&descriptors)?;
-                let mp4 = self.runner.finish_mux(request)?;
-                media_reply(&mp4)
-            }
-            Request::CloseMux { request } => {
-                ensure_no_descriptors(&descriptors)?;
-                self.runner.close_mux(request);
-                Ok((Response::Ok, Vec::new()))
+                if samples < 1 || rate < 1 || samples > i32::MAX as usize || rate > i32::MAX as u32
+                {
+                    return Err(Error::invalid(
+                        "audio track length and rate must be positive",
+                    ));
+                }
+                // Decode directly into the exact target sample count (truncating or zero-padding
+                // in one allocation) so `codec::encode_audio_track` never makes a second padded copy.
+                let total_elements = elements::<i16>("an audio track", &[samples, channels])?;
+                let mut pcm = vec![0_i16; total_elements];
+                for (slot, chunk) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    *slot = i16::from_le_bytes(*chunk);
+                }
+                let track = codec::encode_audio_track(&pcm, samples, rate)?;
+                media_reply(&track)
             }
             Request::OpenContainer {
                 id,
@@ -237,6 +179,16 @@ impl Service {
             } => {
                 let mapped = map_optional_payload(first_unit_bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
+                // Check duplicate ID before opening FFmpeg / encoding the silence audio template.
+                {
+                    let containers = self
+                        .containers
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if containers.contains_key(&id) {
+                        return Err(Error::invalid(format!("container {id} is already open")));
+                    }
+                }
                 let container = Mp4Muxer::open(slice, frame_rate, audio_rate)?;
                 let mut containers = self
                     .containers
@@ -302,14 +254,13 @@ impl Service {
                     samples,
                     rate,
                 };
-                let out_samples = elements::<f32>("a stereo audio track", &[samples, 2])?;
+                let out_samples = elements::<f32>(
+                    "a stereo audio track",
+                    &[samples, codec::PCM_CHANNELS as usize],
+                )?;
                 let mut pcm = vec![0.0_f32; out_samples];
                 read::read_audio(slice, &transform, &mut pcm)?;
-                let mut raw = Vec::with_capacity(pcm.len() * size_of::<f32>());
-                for sample in pcm {
-                    raw.extend_from_slice(&sample.to_le_bytes());
-                }
-                media_reply(&raw)
+                f32_media_reply(&pcm)
             }
             Request::ReadVideo {
                 bytes,
@@ -319,13 +270,10 @@ impl Service {
                 vae_frames,
                 start_frame,
             } => {
-                let mapped = map_optional_payload(bytes, descriptors)?;
-                let mapped = mapped.ok_or_else(|| Error::invalid("reference video is empty"))?;
-                let file_fd = mapped
-                    .descriptor()
-                    .ok_or_else(|| Error::invalid("mapped video missing descriptor"))?
-                    .try_clone_to_owned()
-                    .map_err(|error| Error::io("cloning video memfd", error))?;
+                // Take the raw descriptor directly without `mmap`ping the entire container into
+                // the child's bounded `RLIMIT_AS` address space: `decode_video` reads via `pread`.
+                let file_fd = extract_optional_fd(bytes, descriptors)?
+                    .ok_or_else(|| Error::invalid("reference video is empty"))?;
                 let file = File::from(file_fd);
                 let clip = VideoClip {
                     frame_rate,
@@ -359,6 +307,40 @@ fn media_reply(bytes: &[u8]) -> Result<(Response, Vec<OwnedFd>)> {
     Ok((
         Response::Media {
             bytes: bytes.len() as u64,
+        },
+        vec![fd],
+    ))
+}
+
+/// Streams little-endian `f32` samples directly into a sealed `memfd` in fixed-size stack chunks
+/// to avoid allocating a full intermediate `Vec<u8>`.
+fn f32_media_reply(samples: &[f32]) -> Result<(Response, Vec<OwnedFd>)> {
+    if samples.is_empty() {
+        return Ok((Response::Media { bytes: 0 }, Vec::new()));
+    }
+    let byte_len = samples
+        .len()
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| Error::invalid("audio reply byte count exceeds address space"))?;
+    let fd = seal_from_writer(byte_len, |file| {
+        const CHUNK_FLOATS: usize = 16_384;
+        let mut scratch = [0_u8; CHUNK_FLOATS * size_of::<f32>()];
+        for chunk in samples.chunks(CHUNK_FLOATS) {
+            for (slot, &sample) in scratch
+                .as_chunks_mut::<{ size_of::<f32>() }>()
+                .0
+                .iter_mut()
+                .zip(chunk.iter())
+            {
+                *slot = sample.to_le_bytes();
+            }
+            file.write_all(&scratch[..std::mem::size_of_val(chunk)])?;
+        }
+        Ok(())
+    })?;
+    Ok((
+        Response::Media {
+            bytes: byte_len as u64,
         },
         vec![fd],
     ))
@@ -447,7 +429,13 @@ mod tests {
             })
         );
 
-        let (bad, _) = service.dispatch(Request::FinishMux { request: 999 }, Vec::new());
+        let (bad, _) = service.dispatch(
+            Request::FinishContainer {
+                id: 999,
+                audio_bytes: 0,
+            },
+            Vec::new(),
+        );
         assert!(matches!(
             bad,
             Response::Error {

@@ -13,7 +13,8 @@
 //! for the next call once a child exited.
 //!
 //! The parent bounds every call and the child's resources ([`crate::limits`]): a call that is not
-//! answered by its deadline ([`CALL_DEADLINE`], or a probe's own timeout, plus [`CALL_GRACE`])
+//! answered by its deadline ([`crate::limits::CALL_DEADLINE`], or a probe's own timeout, plus
+//! [`crate::limits::CALL_GRACE`])
 //! ends the child, killed and reaped, before the call reports its failure; the child runs within
 //! an address-space limit and a per-call CPU-time limit; and a request whose call failed in
 //! transport (the child crashed, or was ended) is reported failed and never sent again.
@@ -29,5 +30,6 @@ pub use self::client::{Client, SupervisedClient};
 pub use self::protocol::{CHANNEL_OPTION, ErrorKind, LIFELINE_OPTION, Request, Response};
 #[cfg(feature = "ffmpeg")]
 pub(crate) use self::protocol::{
-    ensure_no_descriptors, error_response, map_optional_payload, seal_to_memfd,
+    ensure_no_descriptors, error_response, extract_optional_fd, map_optional_payload,
+    seal_from_writer, seal_to_memfd,
 };

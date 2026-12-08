@@ -1,14 +1,12 @@
-//! The audio and video condition readers, and the reading of a request's
-//! conditions together, against the outputs of the libraries whose behaviour
-//! they implement.
+//! The audio and video condition readers against the outputs of the libraries
+//! whose behaviour they implement.
 //!
 //! The fixtures under `fixtures/read/` were written by its `generate.py` with
 //! the library versions its metadata pins: PyAV's decode and torchaudio's
-//! resample for the tracks, FFmpeg 8.1's command-line tool for the reference
-//! videos' frames, and Pillow's for the images the conditions read beside them
-//! (`common`; the image reader's own cases are `tests/image.rs`). Each kind's
-//! `cases.txt` names its cases and their transforms; the media and each case's
-//! expected bytes are embedded here from the files beside it.
+//! resample for the tracks, and FFmpeg 8.1's command-line tool for the
+//! reference videos' frames. Each kind's `cases.txt` names its cases and their
+//! transforms; the media and each case's expected bytes are embedded here from
+//! the files beside it.
 
 // Always true in an integration test crate; it makes clippy treat the helpers
 // below as test code, where a failed unwrap is the test's failure report.
@@ -18,12 +16,8 @@ mod common;
 
 use std::io::Write as _;
 
-use common::{Embedded, cases, difference, image_cases};
-use media::read::ConditionSource;
-use media::{
-    AudioTransform, ConditionProducts, ConditionRead, VideoClip, read_audio, read_conditions,
-    read_video,
-};
+use common::{Embedded, cases, difference};
+use media::{AudioTransform, VideoClip, read_audio, read_video};
 
 /// The case `$name` of the fixture kind `$kind`: its media file `$media` and
 /// its expected output `$name.out`.
@@ -130,15 +124,6 @@ fn video_file(media: &[u8]) -> std::fs::File {
     file
 }
 
-/// The clip of `case` as [`read_video`] decodes it on its own: what a
-/// condition reading the same clip places in its rows.
-fn decoded_frames(case: &VideoCase, clip: &VideoClip) -> Vec<u8> {
-    let area = clip.resolution.0 as usize * clip.resolution.1 as usize;
-    let mut frames = vec![0u8; clip.frames as usize * area * 3];
-    read_video(&video_file(case.media), clip, &mut frames).expect("the clip decodes");
-    frames
-}
-
 /// The largest difference between two float sequences of one length.
 fn largest_error(actual: &[f32], expected: &[f32]) -> f32 {
     assert_eq!(actual.len(), expected.len());
@@ -194,131 +179,7 @@ fn reference_videos_decode_to_the_frames_of_ffmpegs_filter_chain() {
 }
 
 #[test]
-fn conditions_fill_both_products_from_an_image_and_a_track() {
-    let image = &image_cases()[0];
-    let audio = &audio_cases()[0];
-    let image_rows = image.transform.window.2 as usize * image.transform.window.3 as usize;
-    let audio_rows = audio.transform.samples;
-    let mut pixels = vec![0u8; image_rows * 3];
-    let mut samples = vec![0.0f32; audio_rows * 2];
-    let conditions = [
-        ConditionRead {
-            source: ConditionSource::Bytes(image.media),
-            image: Some(image.transform),
-            video: None,
-            audio: None,
-            pixels: 0..image_rows,
-            samples: 0..0,
-        },
-        ConditionRead {
-            source: ConditionSource::Bytes(audio.media),
-            image: None,
-            video: None,
-            audio: Some(audio.transform),
-            pixels: 0..0,
-            samples: 0..audio_rows,
-        },
-    ];
-    read_conditions(
-        &conditions,
-        &mut ConditionProducts {
-            pixels: Some(&mut pixels),
-            samples: Some(&mut samples),
-        },
-    )
-    .unwrap();
-    assert_eq!(pixels, image.expected);
-    let error = largest_error(&samples, &audio.expected);
-    assert!(
-        error <= SAMPLE_TOLERANCE,
-        "the condition's soundtrack differs from torchaudio by {error}"
-    );
-}
-
-#[test]
-fn conditions_take_a_reference_video_and_an_image_into_one_product() {
-    let video = &video_cases()[0];
-    let image = &image_cases()[1];
-    let video_rows = video.clip.frames as usize
-        * video.clip.resolution.0 as usize
-        * video.clip.resolution.1 as usize;
-    let image_rows = image.transform.window.2 as usize * image.transform.window.3 as usize;
-    let file = video_file(video.media);
-    let mut pixels = vec![0u8; (video_rows + image_rows) * 3];
-    let conditions = [
-        ConditionRead {
-            source: ConditionSource::File(&file),
-            image: None,
-            video: Some(video.clip),
-            audio: None,
-            pixels: 0..video_rows,
-            samples: 0..0,
-        },
-        ConditionRead {
-            source: ConditionSource::Bytes(image.media),
-            image: Some(image.transform),
-            video: None,
-            audio: None,
-            pixels: video_rows..video_rows + image_rows,
-            samples: 0..0,
-        },
-    ];
-    let decoded = read_conditions(
-        &conditions,
-        &mut ConditionProducts {
-            pixels: Some(&mut pixels),
-            samples: None,
-        },
-    )
-    .unwrap();
-    let frames = decoded_frames(video, &video.clip);
-    assert_eq!(pixels[..video_rows * 3], frames[..]);
-    assert_eq!(pixels[video_rows * 3..], image.expected[..]);
-    let video_decoded = decoded[0].as_ref().unwrap();
-    assert_eq!(video_decoded.clip, video.clip);
-    assert_eq!(video_decoded.pixels, frames);
-    assert!(decoded[1].is_none());
-}
-
-#[test]
-fn conditions_take_a_reference_videos_encoded_prefix_and_return_every_frame() {
-    // The `native` case decodes five frames; a model may consume fewer of
-    // them and still pack patches from the rest.
-    let case = &video_cases()[1];
-    assert_eq!(case.clip.frames, 5);
-    let mut clip = case.clip;
-    clip.vae_frames = 3;
-    let area = clip.resolution.0 as usize * clip.resolution.1 as usize;
-    let rows = clip.vae_frames as usize * area;
-    let file = video_file(case.media);
-    let mut pixels = vec![0u8; rows * 3];
-    let decoded = read_conditions(
-        &[ConditionRead {
-            source: ConditionSource::File(&file),
-            image: None,
-            video: Some(clip),
-            audio: None,
-            pixels: 0..rows,
-            samples: 0..0,
-        }],
-        &mut ConditionProducts {
-            pixels: Some(&mut pixels),
-            samples: None,
-        },
-    )
-    .unwrap();
-    let frames = decoded_frames(case, &clip);
-    assert_eq!(pixels[..], frames[..rows * 3]);
-    let decoded = decoded[0].as_ref().unwrap();
-    assert_eq!(decoded.clip, clip);
-    assert_eq!(decoded.pixels, frames);
-    assert_eq!(decoded.pixels.len(), case.clip.frames as usize * area * 3);
-}
-
-#[test]
-fn conditions_read_a_reference_videos_soundtrack_from_its_file() {
-    // The video and its soundtrack come from one file: the frames decode on a
-    // thread while the track decodes on another.
+fn reference_video_soundtrack_decodes_like_torchaudio() {
     let case = &video_cases()[2];
     let values: Vec<usize> = SOUNDTRACK_TRANSFORM
         .split_whitespace()
@@ -326,34 +187,11 @@ fn conditions_read_a_reference_videos_soundtrack_from_its_file() {
         .collect();
     let transform = audio_transform(&values);
     let expected = floats(SOUNDTRACK);
-    let area = case.clip.resolution.0 as usize * case.clip.resolution.1 as usize;
-    let rows = case.clip.vae_frames as usize * area;
-    let file = video_file(case.media);
-    let mut pixels = vec![0u8; rows * 3];
     let mut samples = vec![0.0f32; transform.samples * 2];
-    let decoded = read_conditions(
-        &[ConditionRead {
-            source: ConditionSource::File(&file),
-            image: None,
-            video: Some(case.clip),
-            audio: Some(transform),
-            pixels: 0..rows,
-            samples: 0..transform.samples,
-        }],
-        &mut ConditionProducts {
-            pixels: Some(&mut pixels),
-            samples: Some(&mut samples),
-        },
-    )
-    .unwrap();
-    let frames = decoded_frames(case, &case.clip);
-    assert_eq!(pixels, frames);
+    read_audio(case.media, &transform, &mut samples).expect("soundtrack decodes");
     let error = largest_error(&samples, &expected);
     assert!(
         error <= SAMPLE_TOLERANCE,
         "the soundtrack differs from torchaudio by {error}"
     );
-    let video = decoded[0].as_ref().unwrap();
-    assert_eq!(video.clip, case.clip);
-    assert_eq!(video.pixels, frames);
 }

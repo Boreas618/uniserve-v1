@@ -118,14 +118,7 @@ pub(super) fn sinc_resample(
 /// The reduced frequencies torchaudio convolves with: both divided by their
 /// greatest common divisor.
 fn reduce(orig: u32, new: u32) -> (usize, usize) {
-    let mut a = orig;
-    let mut b = new;
-    while b != 0 {
-        let remainder = a % b;
-        a = b;
-        b = remainder;
-    }
-    let divisor = a.max(1);
+    let divisor = num_integer::gcd(orig, new).max(1);
     ((orig / divisor) as usize, (new / divisor) as usize)
 }
 

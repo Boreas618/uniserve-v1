@@ -1,11 +1,13 @@
 //! Wire protocol envelopes (`Request`/`Response`) and `memfd` descriptor helpers for
 //! `hlse-media` subprocess IPC.
 
+use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::time::Duration;
 
 use proto::MappedMedia;
+use proto::media::ArtifactMedia as _;
 use serde::{Deserialize, Serialize};
 use service::Message;
 
@@ -48,7 +50,6 @@ pub enum Request {
     },
     EncodeVideoUnit {
         bytes: u64,
-        frames: usize,
         width: u32,
         height: u32,
         frame_rate: u32,
@@ -57,28 +58,6 @@ pub enum Request {
         bytes: u64,
         samples: usize,
         rate: u32,
-    },
-    OpenMux {
-        request: u64,
-        width: u32,
-        height: u32,
-        frame_rate: u32,
-        audio_rate: u32,
-        unit_frames: Vec<u32>,
-    },
-    AppendUnits {
-        request: u64,
-        unit_bytes: Vec<u64>,
-    },
-    SetAudio {
-        request: u64,
-        bytes: u64,
-    },
-    FinishMux {
-        request: u64,
-    },
-    CloseMux {
-        request: u64,
     },
     OpenContainer {
         id: u64,
@@ -167,20 +146,41 @@ impl Message for Response {
     }
 }
 
-/// Writes `bytes` into a physically backed anonymous `memfd` and seals it against mutation.
-pub(crate) fn seal_to_memfd(bytes: &[u8]) -> Result<OwnedFd> {
-    let mut file = service::shm::anonymous(bytes.len())
-        .map_err(|error| Error::io("allocating media memfd", error))?;
-    file.write_all(bytes)
-        .map_err(|error| Error::io("writing media memfd", error))?;
+/// Allocates a `len`-byte anonymous `memfd`, fills it with `write`, and seals it against mutation.
+pub(crate) fn seal_from_writer(
+    len: usize,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<OwnedFd> {
+    let mut file =
+        service::shm::anonymous(len).map_err(|error| Error::io("allocating media memfd", error))?;
+    write(&mut file).map_err(|error| Error::io("writing media memfd", error))?;
     service::shm::seal(&file).map_err(|error| Error::io("sealing media memfd", error))?;
     Ok(file.into())
 }
 
-pub(crate) fn map_optional_payload(
+/// Writes `bytes` into a physically backed anonymous `memfd` and seals it against mutation.
+pub(crate) fn seal_to_memfd(bytes: &[u8]) -> Result<OwnedFd> {
+    seal_from_writer(bytes.len(), |file| file.write_all(bytes))
+}
+
+/// Returns the `memfd` descriptor of `media` when non-empty, or `None` when zero-length so
+/// senders match the wire invariant that zero-byte payloads carry zero descriptors.
+pub(crate) fn optional_fd(media: &MappedMedia) -> Result<Option<BorrowedFd<'_>>> {
+    if media.bytes().is_empty() {
+        return Ok(None);
+    }
+    let fd = media
+        .descriptor()
+        .ok_or_else(|| Error::invalid("mapped media missing descriptor"))?;
+    Ok(Some(fd))
+}
+
+/// Validates descriptor cardinality for a single optional payload and returns the raw `OwnedFd`
+/// without mapping it into the receiver's virtual address space.
+pub(crate) fn extract_optional_fd(
     bytes: u64,
     descriptors: Vec<OwnedFd>,
-) -> Result<Option<MappedMedia>> {
+) -> Result<Option<OwnedFd>> {
     if bytes == 0 {
         if !descriptors.is_empty() {
             return Err(Error::invalid(
@@ -200,6 +200,16 @@ pub(crate) fn map_optional_payload(
             "expected exactly one memfd descriptor for single media payload",
         ));
     }
+    Ok(Some(fd))
+}
+
+pub(crate) fn map_optional_payload(
+    bytes: u64,
+    descriptors: Vec<OwnedFd>,
+) -> Result<Option<MappedMedia>> {
+    let Some(fd) = extract_optional_fd(bytes, descriptors)? else {
+        return Ok(None);
+    };
     let mapped = MappedMedia::map(fd, bytes)
         .map_err(|error| Error::invalid(format!("mapping media memfd: {error}")))?;
     Ok(Some(mapped))
