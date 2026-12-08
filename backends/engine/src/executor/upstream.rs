@@ -188,6 +188,22 @@ impl Upstream {
         liveness: Arc<Liveness>,
         mut operate: Operate,
     ) -> Result<Self> {
+        // Keep already-spawned threads in an RAII rollback guard so if any later thread fails to
+        // spawn, the channels close first and earlier threads are joined instead of leaked.
+        struct Spawned {
+            threads: Vec<JoinHandle<()>>,
+        }
+        impl Drop for Spawned {
+            fn drop(&mut self) {
+                for thread in self.threads.drain(..) {
+                    let _ = thread.join();
+                }
+            }
+        }
+        let mut spawned = Spawned {
+            threads: Vec::with_capacity(4),
+        };
+
         let (responses, responded) = crossbeam_channel::unbounded::<FromPeer>();
         let (waiting, awaited) = crossbeam_channel::unbounded::<Awaited>();
         let (tables, tabled) = crossbeam_channel::unbounded::<Awaited>();
@@ -196,24 +212,24 @@ impl Upstream {
         let closing = Arc::new(AtomicBool::new(false));
         let wake = channel.wake();
 
-        let responder = respond(
+        spawned.threads.push(respond(
             "peer-responder",
             awaited,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
-        )?;
-        let table_responder = respond(
+        )?);
+        spawned.threads.push(respond(
             "peer-tables",
             tabled,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
-        )?;
-        let readiness = respond(
+        )?);
+        spawned.threads.push(respond(
             "peer-readiness",
             readiness,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
-        )?;
+        )?);
 
         let operator = {
             let responses = responses.clone();
@@ -239,6 +255,7 @@ impl Upstream {
                     Error::transport_source("starting the peer's operations thread", error)
                 })?
         };
+        spawned.threads.push(operator);
 
         let link = {
             let closing = Arc::clone(&closing);
@@ -258,12 +275,13 @@ impl Upstream {
                 .map_err(|error| Error::transport_source("starting the peer link", error))?
         };
 
+        let threads = std::mem::take(&mut spawned.threads);
         Ok(Self {
             closing,
             responses,
             wake,
             link: Mutex::new(Some(link)),
-            threads: Mutex::new(vec![responder, table_responder, readiness, operator]),
+            threads: Mutex::new(threads),
             held: Mutex::new(None),
         })
     }

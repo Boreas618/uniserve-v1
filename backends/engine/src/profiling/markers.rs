@@ -62,7 +62,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use hlse::probe::Function;
 use ops::{Arguments, Image, LaunchGrid, Operand};
 use platform::private::{self, PrivateAllocation};
-use platform::{DeviceId, DeviceRange, Lender, PinnedBuffer, Stream};
+use platform::{CudaEvent, DeviceId, DeviceRange, EventFlags, Lender, PinnedBuffer, Stream};
 use registry::Closed;
 use tensor::DType;
 
@@ -89,6 +89,13 @@ const CELLS: usize = 64;
 /// How often a device's reader calibrates its clock against the host's for the spans it hands
 /// on.
 const CALIBRATION: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Maximum in-flight steps tracked per device before the oldest unclosed entries are evicted
+/// (guards against unbounded growth when end stamps are repeatedly lost).
+const MAX_LAUNCHED: usize = 4096;
+
+/// Bounded capacity of the background clock-recalibration request queue.
+const CALIBRATION_QUEUE: usize = 16;
 
 /// What one stamp wrote, as a reader takes it from a device's buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +207,9 @@ struct DeviceMarkers {
     launched: Mutex<VecDeque<Launched>>,
     /// The calibration the spans' times are converted through, and when it was taken.
     clock: Mutex<Option<(Clock, std::time::Instant)>>,
+    /// Serializes calibration sampling so at most one background recalibration writes `clock_out`
+    /// at a time and worker threads never block waiting on the device.
+    calibrating: AtomicBool,
 }
 
 /// The markers' memory as the kernels are lent it: one view of each buffer, which a graph that
@@ -251,7 +261,10 @@ pub(crate) struct Markers {
     instances: Mutex<Instances>,
     /// Whether some generation places points: only then does a step carry its step markers.
     recording: AtomicBool,
-    sink: Sink,
+    sink: RwLock<Sink>,
+    /// Lazy background recalibration worker channel; worker threads submit non-blocking
+    /// `try_send` requests here when a device's clock sample reaches [`CALIBRATION`] age.
+    calibrator: OnceLock<crossbeam_channel::Sender<Arc<DeviceMarkers>>>,
 }
 
 static MARKERS: OnceLock<Arc<Markers>> = OnceLock::new();
@@ -284,17 +297,6 @@ pub(crate) fn profiler(
     }))
 }
 
-/// The function a module instance of the model library's class `class` is entered as: its
-/// `forward`, the class's path joined by `::` (`models.qwen3.transformer.TransformerLayer` is
-/// `models::qwen3::transformer::TransformerLayer::forward`). A probed module's function reports
-/// its own name, which is kept.
-fn function_of(class: &str) -> String {
-    match class.contains("::") {
-        true => class.to_owned(),
-        false => format!("{}::forward", class.replace('.', "::")),
-    }
-}
-
 /// The profiler of one capture: the process's markers, with the capture's generation's points.
 struct Capture {
     markers: Arc<Markers>,
@@ -308,15 +310,14 @@ struct Capture {
 impl ops::Profiler for Capture {
     fn enter(
         &self,
-        class: &str,
+        function: &str,
         path: &str,
         stream: &Stream,
     ) -> std::result::Result<Option<u32>, Box<dyn StdError + Send + Sync>> {
-        let function = function_of(class);
-        if !self.points.contains(&function) {
+        if !self.points.contains(function) {
             return Ok(None);
         }
-        let instance = self.markers.register(&function, path)?;
+        let instance = self.markers.register(function, path)?;
         self.markers.launch(stream, self.replay, 2 * instance)?;
         Ok(Some(instance))
     }
@@ -404,9 +405,11 @@ impl Markers {
                 points: Mutex::new(BTreeMap::new()),
                 instances: Mutex::default(),
                 recording: AtomicBool::new(false),
-                sink,
+                sink: RwLock::new(sink),
+                calibrator: OnceLock::new(),
             })
         }));
+        *markers.sink.write().unwrap_or_else(PoisonError::into_inner) = sink;
         install_missing(
             &markers.devices,
             &markers.install_gate,
@@ -428,6 +431,34 @@ impl Markers {
         placed.insert(generation, points);
         let recording = placed.values().any(|points| !points.is_empty());
         self.recording.store(recording, Ordering::Release);
+    }
+
+    /// Retires all placed point entries strictly superseded by `active_floor` (keeping the
+    /// effective entry for `active_floor` itself) and recomputes `recording` so step-marker
+    /// launches stop once no active generation attaches to device functions.
+    #[allow(dead_code)] // Wired from process/updates epoch retirement in Wave 2.
+    pub(crate) fn retire_before(&self, active_floor: u64) {
+        let mut placed = lock(&self.points);
+        let keep_floor = placed
+            .range(..=active_floor)
+            .next_back()
+            .map(|(&generation, _)| generation);
+        if let Some(floor) = keep_floor {
+            placed.retain(|&generation, _| generation >= floor);
+        } else {
+            placed.clear();
+        }
+        let recording = placed.values().any(|points| !points.is_empty());
+        self.recording.store(recording, Ordering::Release);
+    }
+
+    /// Releases the step cell assigned to a destroyed stream on `device` so subsequent streams
+    /// can reuse the slot instead of exhausting [`CELLS`].
+    #[allow(dead_code)] // Wired from runner/worker stream teardown in Wave 2.
+    pub(crate) fn unregister_stream(&self, device: DeviceId, stream: usize) {
+        if let Ok(markers) = self.device(device) {
+            markers.unregister_stream(stream);
+        }
     }
 
     /// The device functions generation `generation`'s graphs carry stamps for; the latest
@@ -518,19 +549,62 @@ impl Markers {
         if read.is_empty() {
             return;
         }
+        let sink = *self.sink.read().unwrap_or_else(PoisonError::into_inner);
         for closed in self.spans(&markers, &read) {
-            (self.sink)(closed);
+            sink(closed);
+        }
+    }
+
+    /// Returns `device`'s latest calibration without blocking the caller; if the calibration is
+    /// absent or at least [`CALIBRATION`] old, schedules an asynchronous recalibration on the
+    /// background `marker-clock` thread.
+    fn clock_for(&self, device: &Arc<DeviceMarkers>) -> Option<Clock> {
+        let held = *lock(&device.clock);
+        let stale = match held {
+            Some((_, taken)) => taken.elapsed() >= CALIBRATION,
+            None => true,
+        };
+        if stale
+            && device
+                .calibrating
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.schedule_calibration(Arc::clone(device));
+        }
+        held.map(|(clock, _)| clock)
+    }
+
+    /// Queues `device` for non-blocking background clock recalibration, clearing `calibrating`
+    /// immediately if the background queue is full or the thread could not be spawned.
+    fn schedule_calibration(&self, device: Arc<DeviceMarkers>) {
+        let sender = self.calibrator.get_or_init(|| {
+            let (tx, rx) = crossbeam_channel::bounded::<Arc<DeviceMarkers>>(CALIBRATION_QUEUE);
+            if let Err(error) = std::thread::Builder::new()
+                .name("marker-clock".to_owned())
+                .spawn(move || {
+                    for target in rx {
+                        target.recalibrate();
+                    }
+                })
+            {
+                tracing::warn!(%error, "failed to spawn marker-clock calibration thread");
+            }
+            tx
+        });
+        if sender.try_send(Arc::clone(&device)).is_err() {
+            device.calibrating.store(false, Ordering::Release);
         }
     }
 
     /// The spans of the steps whose end stamp `read` holds, by the rules of the module
     /// documentation's **Reading** and **Spans**.
-    fn spans(&self, device: &DeviceMarkers, read: &[Read]) -> Vec<Closed> {
+    fn spans(&self, device: &Arc<DeviceMarkers>, read: &[Read]) -> Vec<Closed> {
         let measured = device.drain_ended(read);
         if measured.is_empty() {
             return Vec::new();
         }
-        let Some(clock) = device.clock() else {
+        let Some(clock) = self.clock_for(device) else {
             return Vec::new();
         };
         let instances = lock(&self.instances);
@@ -553,11 +627,16 @@ impl Markers {
     }
 }
 
-/// The next free step cell of a device whose streams hold `cells`, or the shared cell 0 once
-/// every other is taken.
+/// The lowest free dedicated step cell (`1..CELLS`) of a device whose live streams hold `cells`,
+/// or the shared cell 0 once every dedicated cell is currently occupied.
 fn next_cell(cells: &HashMap<usize, usize>) -> usize {
-    let next = cells.values().copied().max().unwrap_or(0) + 1;
-    if next < CELLS { next } else { 0 }
+    let mut occupied = [false; CELLS];
+    for &cell in cells.values() {
+        if cell < CELLS {
+            occupied[cell] = true;
+        }
+    }
+    (1..CELLS).find(|&cell| !occupied[cell]).unwrap_or(0)
 }
 
 /// Takes `read`, a device's stamps in sequence order, into `steps`, the stamps of each step whose
@@ -708,7 +787,7 @@ impl DeviceMarkers {
             clock_out: view(DeviceRange::from(&clock_out))?,
         };
 
-        Ok(Self {
+        let device_markers = Self {
             kernels,
             _switches: switches,
             _counters: counters,
@@ -723,10 +802,15 @@ impl DeviceMarkers {
             reader: Mutex::new(Reader::default()),
             launched: Mutex::new(VecDeque::new()),
             clock: Mutex::new(None),
-        })
+            calibrating: AtomicBool::new(false),
+        };
+        // Take one initial calibration during startup so the serving hot path (`read_device`)
+        // always has an accurate host/device offset without ever synchronizing on a worker thread.
+        device_markers.recalibrate();
+        Ok(device_markers)
     }
 
-    /// The step cell of the stream of handle `stream`: the one it was first given, or the next
+    /// The step cell of the stream of handle `stream`: the one it was first given, or the lowest
     /// free one, or the shared cell once every cell is taken. A step marker and an instance's
     /// stamp on the same stream resolve the same cell whichever comes first, so a stamp a
     /// capture records before the stream's first step reads the steps its step markers write.
@@ -740,20 +824,70 @@ impl DeviceMarkers {
         cell
     }
 
+    /// Releases a stream's step cell assignment when the stream is destroyed.
+    fn unregister_stream(&self, stream: usize) {
+        lock(&self.stream_cells).remove(&stream);
+    }
+
     /// Runs `run` between step `step`'s begin and end markers on `stream`, recording the launched
-    /// step so its stamps pair with its batch id.
+    /// step so its stamps pair with its batch id. Uses an RAII guard so `STEP_END` is still
+    /// emitted if `run` unwinds.
     fn bracket<T>(&self, stream: &Stream, step: u64, run: impl FnOnce() -> T) -> Result<T> {
+        struct StepEndGuard<'a> {
+            markers: &'a DeviceMarkers,
+            stream: &'a Stream,
+            cell: usize,
+            step: u32,
+            armed: bool,
+        }
+
+        impl Drop for StepEndGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self
+                        .markers
+                        .launch(self.stream, STEP_END, self.cell, Some(self.step));
+                }
+            }
+        }
+
         let cell = self.cell(stream.raw());
+        let step_low = step as u32;
 
         // A stamp carries the low 32 bits of the batch id.
-        self.launch(stream, STEP_BEGIN, cell, Some(step as u32))?;
-        lock(&self.launched).push_back(Launched {
-            stream: stream.raw(),
-            step: step as u32,
-            batch: step,
-        });
+        self.launch(stream, STEP_BEGIN, cell, Some(step_low))?;
+        let evicted = {
+            let mut launched = lock(&self.launched);
+            let mut evicted = Vec::new();
+            while launched.len() >= MAX_LAUNCHED {
+                if let Some(old) = launched.pop_front() {
+                    evicted.push(old.step);
+                }
+            }
+            launched.push_back(Launched {
+                stream: stream.raw(),
+                step: step_low,
+                batch: step,
+            });
+            evicted
+        };
+        if !evicted.is_empty() {
+            let mut reader = lock(&self.reader);
+            for old_step in evicted {
+                reader.steps.remove(&old_step);
+            }
+        }
+
+        let mut guard = StepEndGuard {
+            markers: self,
+            stream,
+            cell,
+            step: step_low,
+            armed: true,
+        };
         let ran = run();
-        self.launch(stream, STEP_END, cell, Some(step as u32))?;
+        guard.armed = false;
+        self.launch(stream, STEP_END, cell, Some(step_low))?;
         Ok(ran)
     }
 
@@ -791,25 +925,35 @@ impl DeviceMarkers {
         measured
     }
 
-    /// The calibration this device's spans are converted through: its latest, taken again once it
-    /// is [`CALIBRATION`] old; `None` while the device has none.
+    /// Returns the currently stored calibration without triggering any device work.
+    #[cfg(test)]
     fn clock(&self) -> Option<Clock> {
-        let held = *lock(&self.clock);
-        if let Some((clock, taken)) = held
-            && taken.elapsed() < CALIBRATION
-        {
-            return Some(clock);
+        lock(&self.clock).map(|(clock, _)| clock)
+    }
+
+    /// Runs up to 3 calibration samples on `self.control` (using a blocking-sync CUDA event,
+    /// never a stream host callback) and stores the tightest sample. Runs only during device
+    /// initialization or on the dedicated background `marker-clock` thread.
+    fn recalibrate(&self) {
+        struct ClearFlag<'a>(&'a AtomicBool);
+        impl Drop for ClearFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
         }
+        let _clear = ClearFlag(&self.calibrating);
+
+        let event = CudaEvent::new(EventFlags {
+            timing: false,
+            blocking: true,
+            external: false,
+        });
         // The least uncertain of a few samples: one queued behind other work is wide.
         let sample = (0..3)
-            .filter_map(|_| self.sample().ok())
+            .filter_map(|_| self.sample(&event).ok())
             .min_by_key(|sample| sample.uncertainty);
-        match sample {
-            Some(sample) => {
-                *lock(&self.clock) = Some((sample, std::time::Instant::now()));
-                Some(sample)
-            }
-            None => held.map(|(clock, _)| clock),
+        if let Some(sample) = sample {
+            *lock(&self.clock) = Some((sample, std::time::Instant::now()));
         }
     }
 
@@ -858,13 +1002,18 @@ impl DeviceMarkers {
         Self::word(&self.filled, half as usize).load(Ordering::Acquire)
     }
 
-    /// The two words of sequence number `sequence`'s slot, `(time, packed)`: the tagged word is
-    /// acquired first, so a tag of the epoch read comes with that stamp's time.
-    fn slot(&self, sequence: u64) -> (u64, u64) {
+    /// The two words of sequence number `sequence`'s slot, `(time, packed)`, read with seqlock
+    /// validation: `packed` is acquired before `time` and re-checked after an Acquire fence so a
+    /// concurrent device overwrite two epochs later cannot tear `time` against an older `packed`.
+    fn slot(&self, sequence: u64) -> Option<(u64, u64)> {
         let index = (((sequence >> SHIFT) & 1) * HALF + (sequence & (HALF - 1))) as usize;
-        let packed = Self::word(&self.stamps, 2 * index + 1).load(Ordering::Acquire);
-        let time = Self::word(&self.stamps, 2 * index).load(Ordering::Relaxed);
-        (time, packed)
+        let packed_word = Self::word(&self.stamps, 2 * index + 1);
+        let time_word = Self::word(&self.stamps, 2 * index);
+        let packed_before = packed_word.load(Ordering::Acquire);
+        let time = time_word.load(Ordering::Acquire);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let packed_after = packed_word.load(Ordering::Relaxed);
+        (packed_before == packed_after).then_some((time, packed_before))
     }
 
     /// Takes what the device wrote since the last read, in sequence order: every stamp of the
@@ -887,14 +1036,14 @@ impl DeviceMarkers {
         }
 
         // A complete half: its acquired `filled` word makes every stamp of it visible, so a slot
-        // without the epoch's tag was overwritten by a later epoch.
+        // without the epoch's tag (or torn by a later epoch's overwrite) was lost.
         loop {
             let epoch = reader.next >> SHIFT;
             if self.filled(epoch & 1) != epoch + 1 {
                 break;
             }
             while reader.next >> SHIFT == epoch {
-                match stamp(self.slot(reader.next), epoch) {
+                match self.slot(reader.next).and_then(|words| stamp(words, epoch)) {
                     Some(stamp) => taken.push(Read::Stamp(stamp)),
                     None => lose(&mut taken, 1),
                 }
@@ -903,9 +1052,11 @@ impl DeviceMarkers {
         }
 
         // The half being filled: its stamps up to the first the device has not written yet.
+        // Retry once if a slot transitioned from empty to written mid-read.
         let epoch = reader.next >> SHIFT;
         while reader.next >> SHIFT == epoch {
-            match stamp(self.slot(reader.next), epoch) {
+            let words = self.slot(reader.next).or_else(|| self.slot(reader.next));
+            match words.and_then(|words| stamp(words, epoch)) {
                 Some(stamp) => taken.push(Read::Stamp(stamp)),
                 None => break,
             }
@@ -914,43 +1065,28 @@ impl DeviceMarkers {
         taken
     }
 
-    /// One calibration sample: the clock kernel's `%globaltimer` against the host's clock before
-    /// its launch and in a host function the stream runs once the kernel completed.
-    ///
-    /// The sample's uncertainty is half the host's window from before the launch to the host
-    /// function: a kernel that queued behind the device's work gives a wide sample, which
-    /// [`DeviceMarkers::clock`] passes over for a narrower one.
-    fn sample(&self) -> Result<Clock> {
+    /// One calibration sample: launches the clock kernel (`hlse_clock`) on `self.control`,
+    /// brackets it with host `CLOCK_REALTIME` before the launch and right after a blocking-sync
+    /// CUDA event signals completion, and reads `%globaltimer` from pinned host memory. Never
+    /// installs a stream host callback (`cuLaunchHostFunc`).
+    fn sample(&self, done: &CudaEvent) -> Result<Clock> {
         let mut arguments = Arguments::new("range_marker");
         arguments.pointer("out", &self.views.clock_out);
-        let before = (realtime(), 0);
+        let before = realtime();
         self.kernels
             .clock
             .launch(LaunchGrid::linear(1)?, &mut arguments, &self.control)?;
+        done.record(&self.control)?;
+        done.synchronize()?;
+        let after = realtime();
+        let gpu = Self::word(&self.clock_out, 0).load(Ordering::Acquire);
 
-        let (sender, completed) = crossbeam_channel::bounded(1);
-        let word = self.clock_out.as_ptr().cast::<u64>().expose_provenance();
-        self.control.launch_host_fn(move || {
-            let after = (realtime(), 0);
-            // SAFETY: the word is aligned pinned host storage of the markers, which outlive the
-            // calibration, and the calibration waits for this function; the kernel before it
-            // stored the word.
-            let gpu = unsafe { AtomicU64::from_ptr(std::ptr::with_exposed_provenance_mut(word)) }
-                .load(Ordering::Acquire);
-            let _ = sender.send((gpu, after));
-        })?;
-        // The stream completes with the host function, which holds the sample.
-        self.control.synchronize()?;
-        let (gpu, after) = completed
-            .try_recv()
-            .map_err(|_| Error::State("the calibration's host function did not run"))?;
-
-        let sample = Clock {
+        let span = after.saturating_sub(before);
+        Ok(Clock {
             gpu,
-            realtime: before.0 / 2 + after.0 / 2,
-            uncertainty: after.0.saturating_sub(before.0) / 2,
-        };
-        Ok(sample)
+            realtime: before + span / 2,
+            uncertainty: span / 2,
+        })
     }
 }
 

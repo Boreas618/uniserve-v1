@@ -1057,9 +1057,8 @@ impl ScheduleOutput {
     /// - a token batch carries no media row, one call row per request on distinct slots, and its
     ///   columns follow the three counts of [`Columns`] and fit its shape;
     /// - its state copies run on slots of its calls, one restore per slot;
-    /// - a media batch carries one row per request, no more rows than its shape, an extent unless
-    ///   it is an encode or a host call, a read count within each row's results, and one rank for
-    ///   all its rows or none;
+    /// - a media batch carries one row per request, no more rows than its shape, a read count
+    ///   within each row's results, and one rank for all its rows or none;
     /// - the new slots are strictly increasing, and each bias row is canonical.
     ///
     /// # Errors
@@ -1111,8 +1110,8 @@ impl ScheduleOutput {
         self.columns.check_state_copies(&slots)
     }
 
-    /// The rules of a media batch: one row per request within the shape, the extent its graph is
-    /// captured for, each row's read count within its results, and one rank or none.
+    /// The rules of a media batch: one row per request within the shape, each row's read count
+    /// within its results, and one rank or none.
     fn check_media(&self) -> ValidationResult<()> {
         let label = self.shape.label();
         ensure_valid!(
@@ -1127,13 +1126,6 @@ impl ScheduleOutput {
             self.media.len(),
             self.shape.rows
         );
-
-        ensure_valid!(
-            self.shape.extent != BatchExtent::None || self.shape.mode.host,
-            "a {label} batch states no extent: its kernels are captured for one resolution, \
-             and a batch cannot say which"
-        );
-
         ensure_valid!(
             self.media
                 .iter()
@@ -1158,9 +1150,9 @@ impl ScheduleOutput {
             "the batch's new slots are not strictly increasing"
         );
         for slot in &self.new_slots {
-            let biased: Vec<u32> = slot.bias.iter().map(|(token, _)| *token).collect();
+            let biased_increasing = slot.bias.windows(2).all(|pair| pair[0].0 < pair[1].0);
             ensure_valid!(
-                increasing(&biased)
+                biased_increasing
                     && slot.allowed.as_deref().is_none_or(increasing)
                     && slot.bias.iter().all(|(_, bias)| bias.is_finite()),
                 "slot {}'s bias row is not canonical: its tokens must be strictly increasing and \
@@ -1232,6 +1224,59 @@ impl Columns {
             shape.tokens
         );
         ensure_valid!(self.page_size != 0, "the batch's page size is zero");
+
+        // Packed query offsets: empty or `[0]` for an empty batch; otherwise `rows + 1`
+        // non-negative monotonic offsets starting at 0 and bounded by `tokens`.
+        if rows == 0 {
+            ensure_valid!(
+                self.rows.query_offsets.is_empty() || self.rows.query_offsets == [0],
+                "query_offsets has {} entries for an empty batch",
+                self.rows.query_offsets.len()
+            );
+        } else {
+            ensure_valid!(
+                self.rows.query_offsets.len() == rows + 1,
+                "query_offsets has {} entries for {rows} rows",
+                self.rows.query_offsets.len()
+            );
+            ensure_valid!(
+                self.rows.query_offsets[0] == 0,
+                "query_offsets starts at {} rather than 0",
+                self.rows.query_offsets[0]
+            );
+            for (row, span) in self.rows.query_offsets.windows(2).enumerate() {
+                let (first, end) = (usize::try_from(span[0]), usize::try_from(span[1]));
+                ensure_valid!(
+                    matches!((first, end), (Ok(first), Ok(end)) if first <= end && end <= tokens),
+                    "query_offsets row {row} spans {}..{} outside 0..={tokens}",
+                    span[0],
+                    span[1]
+                );
+            }
+        }
+
+        // Vision blocks: each image slice must stay within both its encoder output and the
+        // batch's token span without overflowing.
+        for (index, block) in self.vision.iter().enumerate() {
+            ensure_valid!(
+                block
+                    .skip
+                    .checked_add(block.rows)
+                    .is_some_and(|end| end <= block.encoded),
+                "vision block {index} reads rows {}..+{} of {} encoded rows",
+                block.skip,
+                block.rows,
+                block.encoded
+            );
+            ensure_valid!(
+                (block.token as usize)
+                    .checked_add(block.rows as usize)
+                    .is_some_and(|end| end <= tokens),
+                "vision block {index} writes tokens {}..+{} of {tokens} batch tokens",
+                block.token,
+                block.rows
+            );
+        }
         Ok(())
     }
 
@@ -1399,7 +1444,10 @@ impl Placement {
     pub(crate) fn computing(&self, unit: Option<u32>) -> Vec<usize> {
         match (self, unit) {
             (Self::Every(ranks), _) => ranks.clone(),
-            (Self::Dealt { .. }, Some(unit)) => vec![self.dealt(unit)],
+            (Self::Dealt { ranks, .. }, Some(unit)) => (!ranks.is_empty())
+                .then(|| self.dealt(unit))
+                .into_iter()
+                .collect(),
             (Self::Dealt { ranks, .. }, None) => ranks.first().copied().into_iter().collect(),
         }
     }
@@ -1424,6 +1472,9 @@ impl Placement {
             Self::Dealt {
                 ranks, per_rank, ..
             } => {
+                if ranks.is_empty() {
+                    return 0;
+                }
                 let within = unit as usize % self.round();
                 ranks[within / (*per_rank).max(1)]
             }
@@ -1650,5 +1701,51 @@ mod tests {
 
         output.calls.pop();
         assert!(output.check(&batch).is_err());
+    }
+
+    #[test]
+    fn query_offsets_and_vision_bounds_are_validated() {
+        let mut bad_len = verification();
+        bad_len.columns.rows.query_offsets.pop();
+        assert!(refusal(&bad_len).contains("query_offsets"));
+
+        let mut decreasing = verification();
+        decreasing.columns.rows.query_offsets = vec![0, 4, 2, 5];
+        assert!(refusal(&decreasing).contains("query_offsets"));
+
+        let mut past_tokens = verification();
+        past_tokens.columns.rows.query_offsets = vec![0, 2, 4, 6];
+        assert!(refusal(&past_tokens).contains("query_offsets"));
+
+        let mut bad_vision_encoded = verification();
+        bad_vision_encoded.columns.vision.push(VisionRows {
+            token: 0,
+            rows: 3,
+            skip: 2,
+            encoded: 4,
+            start: 0,
+            image: Arc::from([]),
+        });
+        assert!(refusal(&bad_vision_encoded).contains("vision block"));
+
+        let mut bad_vision_tokens = verification();
+        bad_vision_tokens.columns.vision.push(VisionRows {
+            token: 4,
+            rows: 2,
+            skip: 0,
+            encoded: 2,
+            start: 0,
+            image: Arc::from([]),
+        });
+        assert!(refusal(&bad_vision_tokens).contains("vision block"));
+
+        // Empty dealt placement degrades safely without panicking.
+        let empty = Placement::Dealt {
+            block: "decode".to_owned(),
+            ranks: Vec::new(),
+            per_rank: 1,
+        };
+        assert_eq!(empty.dealt(0), 0);
+        assert!(empty.computing(Some(0)).is_empty());
     }
 }

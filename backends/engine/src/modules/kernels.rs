@@ -126,15 +126,29 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
     }
 
     /// Number of entries currently stored (both ready and in-flight).
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         service::lock(&self.entries).len()
     }
 
-    /// Drops all completed (`Ready`) entries to bound cache size without disturbing in-flight
-    /// computations.
-    pub(crate) fn clear_ready(&self) {
+    /// Drops excess completed (`Ready`) entries so the cache stays below `limit`, without
+    /// wiping every cached entry on a single overflow or disturbing in-flight computations.
+    pub(crate) fn evict_ready_to(&self, limit: usize) {
         let mut map = service::lock(&self.entries);
-        map.retain(|_, entry| matches!(entry, CacheEntry::InFlight(_)));
+        if map.len() < limit {
+            return;
+        }
+        let target = limit.saturating_sub(1);
+        let drop_count = map.len().saturating_sub(target);
+        let ready_keys: Vec<K> = map
+            .iter()
+            .filter(|(_, entry)| matches!(entry, CacheEntry::Ready(_)))
+            .map(|(key, _)| key.clone())
+            .take(drop_count)
+            .collect();
+        for key in ready_keys {
+            map.remove(&key);
+        }
     }
 
     /// Resolves every key in `keys`, invoking `build` once for the subset neither cached nor
@@ -269,6 +283,29 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
                 map.remove(key);
             }
         }
+    }
+
+    /// Removes completed entries for `keys` only when no caller holds an `Arc` handle to the
+    /// staged value (`Arc::strong_count == 1`), leaving both `InFlight` slots and actively held
+    /// `Ready` values intact. Returns the subset of `keys` safe to forget (absent or removed).
+    pub(crate) fn evict_unused(&self, keys: &[K]) -> Vec<K> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut map = service::lock(&self.entries);
+        let mut evicted = Vec::with_capacity(keys.len());
+        for key in keys {
+            match map.get(key) {
+                Some(CacheEntry::InFlight(_)) => {}
+                Some(CacheEntry::Ready(value)) if Arc::strong_count(value) > 1 => {}
+                Some(CacheEntry::Ready(_)) => {
+                    map.remove(key);
+                    evicted.push(key.clone());
+                }
+                None => evicted.push(key.clone()),
+            }
+        }
+        evicted
     }
 }
 
@@ -763,6 +800,11 @@ pub(crate) fn missing_module(error: &dyn std::fmt::Display) -> bool {
 /// How `ops::Error::MissingModule`'s message begins.
 const MISSING_MODULE: &str = "the generation loaded no module ";
 
+/// Extracts the module-key tokens from a launch table entry (`"<path> <kernel_id> <key>..."`).
+pub(crate) fn launch_entry_keys(entry: &str) -> impl Iterator<Item = &str> {
+    entry.split(' ').skip(2)
+}
+
 /// The keys of the modules the calls of `keys` reached: each entry of a launch table is the path
 /// the call resolved to, its kernel's identity and the key of every module its launch reached
 /// (`ops::call`).
@@ -776,7 +818,7 @@ pub(crate) fn module_keys(keys: &Keys) -> Result<BTreeSet<Key>> {
         if !entry.contains(' ') {
             bail!("a launch of `{operator}` at `{entry}` names no registered kernel");
         }
-        for word in entry.split(' ').skip(2) {
+        for word in launch_entry_keys(entry) {
             modules.insert(Key::parse(word)?);
         }
     }
@@ -886,6 +928,8 @@ impl Compiler {
                 entries.insert((device_id, key.clone()), (Arc::clone(image), *tick));
             }
         }
+        // Record keys as loaded only once every staged module has actually loaded onto the device.
+        service::lock(&self.loaded).extend(loaded_now.iter().map(|(key, _)| key.clone()));
         cached.extend(loaded_now);
         Ok(cached)
     }
@@ -918,15 +962,15 @@ impl Compiler {
             .any(|(image, _)| Arc::strong_count(image) == 1)
     }
 
-    /// Unloads every image no generation references any more: what the shadow sandbox does once
-    /// a candidate committed or was dropped, between its own requests, where no forward runs and
-    /// no image is kept for a re-attach. Returns the number of images unloaded.
+    /// Unloads every image no generation references any more, between requests where no forward
+    /// runs and no image is kept for a re-attach. Returns the number of images unloaded.
     pub(crate) fn release_unused_images(&self) -> usize {
         self.unload_unused_images(0)
     }
 
     /// Unloads the oldest unreferenced images above `kept`, outside the cache lock, and forgets
-    /// their remembered compile requests.
+    /// their remembered compile requests unless another thread concurrently re-staged or reloaded
+    /// the same key.
     fn unload_unused_images(&self, kept: usize) -> usize {
         let (evicted_images, evicted_keys) = {
             let mut guard = service::lock(&self.images);
@@ -934,8 +978,20 @@ impl Compiler {
         };
         let unloaded = evicted_images.len();
         drop(evicted_images);
-        self.staged.evict(&evicted_keys);
-        ops::compute::Module::forget_requests(&evicted_keys);
+        if evicted_keys.is_empty() {
+            return unloaded;
+        }
+        // Re-check `self.images` after dropping handles outside the lock, and skip any key that
+        // is concurrently in-flight or held by a `PreparedModules` in `self.staged`.
+        let still_absent: Vec<Key> = {
+            let guard = service::lock(&self.images);
+            evicted_keys
+                .into_iter()
+                .filter(|key| !guard.1.keys().any(|(_, cached)| cached == key))
+                .collect()
+        };
+        let safe_to_forget = self.staged.evict_unused(&still_absent);
+        ops::compute::Module::forget_requests(&safe_to_forget);
         unloaded
     }
 
@@ -971,7 +1027,7 @@ impl Compiler {
         })?;
 
         let device = platform::Device::new(device)?;
-        staged
+        let loaded = staged
             .iter()
             .map(|entry| {
                 let (directory, module) = entry.as_ref();
@@ -979,7 +1035,9 @@ impl Compiler {
                     .with_context(|| format!("loading the module in {}", directory.display()))?;
                 Ok(Arc::new(image))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        service::lock(&self.loaded).extend(keys);
+        Ok(loaded)
     }
 
     /// Resolves, compiles, verifies, and stages each key of `keys` once per process via
@@ -991,7 +1049,7 @@ impl Compiler {
         keys: &[Key],
         request: impl Fn(&Key) -> Result<builder::Request> + Sync,
     ) -> Result<Vec<Arc<StagedEntry>>> {
-        let entries = self.staged.resolve_batch(keys, |owned| {
+        self.staged.resolve_batch(keys, |owned| {
             let directories = self.directories(device, owned, &request)?;
             let pairs: Vec<(&Key, PathBuf)> = owned.iter().zip(directories).collect();
             service::fork_join(&pairs, |(key, directory)| {
@@ -1002,9 +1060,7 @@ impl Compiler {
             })
             .into_iter()
             .collect::<Result<Vec<_>>>()
-        })?;
-        service::lock(&self.loaded).extend(keys.iter().cloned());
-        Ok(entries)
+        })
     }
 
     /// The directory of each module of `keys`, in their order, for `device`, and every key
@@ -1093,7 +1149,6 @@ impl Compiler {
             "found the modules in the compile cache"
         );
 
-        service::lock(&self.loaded).extend(keys.iter().cloned());
         directories
             .into_iter()
             .zip(keys)
@@ -1382,5 +1437,37 @@ mod tests {
         drop(syncing);
 
         assert!(ended.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stage_cache_evict_unused_preserves_held_entries_and_bounds_cache() {
+        let cache: StageCache<Key, usize> = StageCache::new();
+        let k1 = key('1');
+        let k2 = key('2');
+        let k3 = key('3');
+
+        let held = cache
+            .resolve_batch(&[k1.clone(), k2.clone()], |owned| {
+                Ok((0..owned.len()).collect())
+            })
+            .unwrap();
+        // Hold an external Arc to k1 (strong_count == 2), drop k2 (strong_count == 1).
+        let keep_k1 = Arc::clone(&held[0]);
+        drop(held);
+
+        let evicted = cache.evict_unused(&[k1.clone(), k2.clone(), k3.clone()]);
+        assert_eq!(evicted, vec![k2.clone(), k3.clone()]);
+        assert_eq!(cache.len(), 1);
+        drop(keep_k1);
+
+        // `evict_ready_to` drops only excess ready entries instead of flushing the entire cache.
+        let _ = cache
+            .resolve_batch(&[k1.clone(), k2.clone(), k3.clone()], |owned| {
+                Ok((0..owned.len()).collect())
+            })
+            .unwrap();
+        assert_eq!(cache.len(), 3);
+        cache.evict_ready_to(3);
+        assert_eq!(cache.len(), 2);
     }
 }

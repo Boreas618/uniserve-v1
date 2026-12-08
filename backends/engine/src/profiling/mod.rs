@@ -181,7 +181,8 @@ pub(crate) fn forward_stats(
 
     let observed = !stats.mode_counts.is_empty()
         || !stats.blocking_calls.is_empty()
-        || !stats.stream_us.is_empty();
+        || !stats.stream_us.is_empty()
+        || stats.module_crossings > 0;
     observed.then_some(stats)
 }
 

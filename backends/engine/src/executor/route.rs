@@ -68,6 +68,37 @@ pub struct Route {
     groups: Vec<Group>,
 }
 
+/// Serialized sequencing state of one worker group.
+struct GroupOrder {
+    sequencer: Sequencer,
+    /// Set once a fan-out fails after already dispatching to at least one rank; subsequent
+    /// operations fail fast instead of deadlocking collectives on diverged rank sequence numbers.
+    faulted: Option<String>,
+}
+
+impl GroupOrder {
+    fn new() -> Self {
+        Self {
+            sequencer: Sequencer::new(),
+            faulted: None,
+        }
+    }
+
+    fn ensure_healthy(&self, group: GroupId) -> Result<()> {
+        if let Some(reason) = &self.faulted {
+            return Err(Error::transport(format!(
+                "worker group {} is faulted after partial dispatch: {reason}",
+                group.0
+            )));
+        }
+        Ok(())
+    }
+
+    fn mark_faulted(&mut self, reason: &Error) {
+        self.faulted.get_or_insert_with(|| reason.to_string());
+    }
+}
+
 /// One worker group's ranks, as [`Route`] hands them the group's jobs.
 struct Group {
     watermark: Arc<Watermark>,
@@ -76,9 +107,9 @@ struct Group {
     /// The links of the processes that hold the group's other ranks: link `j` reports as rank
     /// `workers.len() + j`.
     remotes: Vec<Arc<Remote>>,
-    /// The group's numbers (the executor's verified [`Sequencer`]), held while any job is passed to
-    /// the ranks: every rank takes the group's jobs in the order they were passed.
-    next: Mutex<Sequencer>,
+    /// The group's numbers (the executor's verified [`Sequencer`]) and partial-dispatch fault
+    /// fence, held while any job is passed to the ranks so every rank sees jobs in one order.
+    next: Mutex<GroupOrder>,
 }
 
 impl Route {
@@ -144,7 +175,7 @@ impl Route {
                 watermark,
                 workers: ranks,
                 remotes: links,
-                next: Mutex::new(Sequencer::new()),
+                next: Mutex::new(GroupOrder::new()),
             });
         }
 
@@ -198,17 +229,19 @@ impl Route {
     /// Numbers `batch` for its group and hands it to the group's ranks.
     fn numbered(&self, batch: Arc<ScheduleOutput>) -> Result<Submission> {
         let group = self.group(batch.group)?;
-        let mut next = lock(&group.next);
+        let named = alone(&batch)?;
+        let mut order = lock(&group.next);
+        order.ensure_healthy(group.watermark.group())?;
 
         // A batch refused before any rank took it takes no number.
-        group.check(&batch, false)?;
-        let Some(sequence) = next.hand() else {
+        group.check(&batch, named, false)?;
+        let Some(sequence) = order.sequencer.hand() else {
             return Err(Error::Invalid(format!(
                 "group {} has numbered every batch it can",
                 group.watermark.group().0
             )));
         };
-        group.hand(sequence, batch, false)
+        group.hand(sequence, batch, named, false, &mut order)
     }
 
     /// Hands `batch`, which the scheduler node numbered `sequence`, to this process's ranks of
@@ -227,19 +260,22 @@ impl Route {
         pass: bool,
     ) -> Result<Submission> {
         let group = self.group(batch.group)?;
+        let named = if pass { None } else { alone(&batch)? };
         let once = group
-            .host_work(&batch, pass)?
+            .host_work(&batch, named, pass)?
             .is_some_and(|(dealt, _)| !dealt);
         let serving = group
             .workers
             .iter()
             .any(|worker| worker.serves(&batch.function));
         let pass = pass || (!serving && !once);
-        let mut next = lock(&group.next);
+        let named = if pass { None } else { named };
+        let mut order = lock(&group.next);
+        order.ensure_healthy(group.watermark.group())?;
 
-        group.check(&batch, pass)?;
-        next.follow(sequence);
-        group.hand(sequence, Arc::new(batch), pass)
+        group.check(&batch, named, pass)?;
+        order.sequencer.follow(sequence);
+        group.hand(sequence, Arc::new(batch), named, pass, &mut order)
     }
 
     /// Maps `completion`, the buffer pool's response to `request` numbered `id`, into the device
@@ -260,16 +296,33 @@ impl Route {
         completion: Completion,
     ) -> Result<Submission> {
         let route = self.group(group)?;
-        let _order = lock(&route.next);
+        let mut order = lock(&route.next);
+        order.ensure_healthy(group)?;
 
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
             let frame = MainProcessRequest::map(group, slot, id, request.as_ref(), &completion);
             let reporting = (&route.watermark, route.workers.len() + index);
-            parts.push(remote.send(frame, Some(reporting))?);
+            match remote.send(frame, Some(reporting)) {
+                Ok(part) => parts.push(part),
+                Err(error) => {
+                    if !parts.is_empty() {
+                        order.mark_faulted(&error);
+                    }
+                    return Err(error);
+                }
+            }
         }
         for worker in &route.workers {
-            parts.push(worker.map(slot, id, request.clone(), completion.clone())?);
+            match worker.map(slot, id, request.clone(), completion.clone()) {
+                Ok(part) => parts.push(part),
+                Err(error) => {
+                    if !parts.is_empty() {
+                        order.mark_faulted(&error);
+                    }
+                    return Err(error);
+                }
+            }
         }
 
         joined(parts)
@@ -293,16 +346,33 @@ impl Route {
         }
 
         let route = self.group(group)?;
-        let _order = lock(&route.next);
+        let mut order = lock(&route.next);
+        order.ensure_healthy(group)?;
 
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
             let frame = MainProcessRequest::stamp(group, &requests);
             let reporting = (&route.watermark, route.workers.len() + index);
-            parts.push(remote.send(frame, Some(reporting))?);
+            match remote.send(frame, Some(reporting)) {
+                Ok(part) => parts.push(part),
+                Err(error) => {
+                    if !parts.is_empty() {
+                        order.mark_faulted(&error);
+                    }
+                    return Err(error);
+                }
+            }
         }
         for worker in &route.workers {
-            parts.push(worker.stamp(requests.clone())?);
+            match worker.stamp(requests.clone()) {
+                Ok(part) => parts.push(part),
+                Err(error) => {
+                    if !parts.is_empty() {
+                        order.mark_faulted(&error);
+                    }
+                    return Err(error);
+                }
+            }
         }
 
         joined(parts)
@@ -411,7 +481,10 @@ impl Route {
     ) -> Result<Submission> {
         // Every group's order holds the job at one place: no job of any group is passed while
         // it is passed.
-        let _order: Vec<_> = self.groups.iter().map(|group| lock(&group.next)).collect();
+        let mut orders: Vec<_> = self.groups.iter().map(|group| lock(&group.next)).collect();
+        for (group, order) in self.groups.iter().zip(&orders) {
+            order.ensure_healthy(group.watermark.group())?;
+        }
 
         let mut links: Vec<&Arc<Remote>> = Vec::new();
         for group in &self.groups {
@@ -424,11 +497,31 @@ impl Route {
 
         let mut parts = Vec::new();
         for link in links {
-            parts.push(link.send(frame(), None)?);
+            match link.send(frame(), None) {
+                Ok(part) => parts.push(part),
+                Err(error) => {
+                    if !parts.is_empty() {
+                        for order in &mut orders {
+                            order.mark_faulted(&error);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
         }
         for group in &self.groups {
             for worker in &group.workers {
-                parts.push(local(worker)?);
+                match local(worker) {
+                    Ok(part) => parts.push(part),
+                    Err(error) => {
+                        if !parts.is_empty() {
+                            for order in &mut orders {
+                                order.mark_faulted(&error);
+                            }
+                        }
+                        return Err(error);
+                    }
+                }
             }
         }
         joined(parts)
@@ -450,9 +543,14 @@ impl Group {
     /// (module documentation): `None` for any other job; otherwise whether every process runs
     /// it ([`crate::batch::StepMode::dealt`]) and the rank of this node that runs it, the first
     /// of this node's workers of the group that serves its phase, `None` when none here does.
-    fn host_work(&self, batch: &ScheduleOutput, pass: bool) -> Result<Option<(bool, Option<u32>)>> {
+    fn host_work(
+        &self,
+        batch: &ScheduleOutput,
+        named: Option<u32>,
+        pass: bool,
+    ) -> Result<Option<(bool, Option<u32>)>> {
         let mode = batch.shape.mode;
-        if pass || !mode.host || batch.media.is_empty() || alone(batch)?.is_some() {
+        if pass || !mode.host || batch.media.is_empty() || named.is_some() {
             return Ok(None);
         }
         // A call of a media request is device work of the block that computes its function:
@@ -478,7 +576,7 @@ impl Group {
 
     /// Whether the group's ranks can take `batch`: a rank it names is one of this node's
     /// workers and serves its function, and a batch that is not passed has a rank to run it.
-    fn check(&self, batch: &ScheduleOutput, pass: bool) -> Result<()> {
+    fn check(&self, batch: &ScheduleOutput, named: Option<u32>, pass: bool) -> Result<()> {
         if pass {
             return Ok(());
         }
@@ -488,7 +586,7 @@ impl Group {
                 .any(|worker| worker.serves(&batch.function))
         };
 
-        match alone(batch)? {
+        match named {
             Some(rank) => {
                 let named = self.workers.get(rank as usize);
                 if named.is_some_and(|worker| worker.serves(&batch.function)) {
@@ -511,9 +609,15 @@ impl Group {
     /// the ranks that run it run it, and the others pass its number. The peers take it first: it
     /// travels while this node's workers prepare their inputs, and the ranks' collectives meet
     /// in the batch's forward.
-    fn hand(&self, sequence: u64, batch: Arc<ScheduleOutput>, pass: bool) -> Result<Submission> {
-        let named = if pass { None } else { alone(&batch)? };
-        let host = self.host_work(&batch, pass)?;
+    fn hand(
+        &self,
+        sequence: u64,
+        batch: Arc<ScheduleOutput>,
+        named: Option<u32>,
+        pass: bool,
+        order: &mut GroupOrder,
+    ) -> Result<Submission> {
+        let host = self.host_work(&batch, named, pass)?;
 
         // Which peer links run the batch: none for a batch one rank here runs alone; for host
         // work, every link when each process runs its own part, otherwise the first link and
@@ -536,12 +640,22 @@ impl Group {
         let mut running = Vec::new();
         let mut remote = Vec::new();
         let mut passing = Vec::new();
+        let mut dispatched = 0usize;
 
         for (index, link) in self.remotes.iter().enumerate() {
             let link_pass = !link_runs(index);
             let frame = MainProcessRequest::submit(sequence, link_pass, (*batch).clone());
             let reporting = (&self.watermark, self.workers.len() + index);
-            let part = link.send(frame, Some(reporting))?;
+            let part = match link.send(frame, Some(reporting)) {
+                Ok(part) => part,
+                Err(error) => {
+                    if dispatched > 0 {
+                        order.mark_faulted(&error);
+                    }
+                    return Err(error);
+                }
+            };
+            dispatched += 1;
 
             if link_pass {
                 passing.push(part);
@@ -584,11 +698,26 @@ impl Group {
         };
 
         for (worker, runs) in self.workers.iter().zip(worker_runs) {
-            if runs {
+            let sent = if runs {
                 let guard = pass_guards.pop();
-                running.push(worker.submit_guarded(sequence, Arc::clone(&own), guard)?);
+                worker.submit_guarded(sequence, Arc::clone(&own), guard)
             } else {
-                passing.push(worker.pass_guarded(sequence, pass_gate.clone())?);
+                worker.pass_guarded(sequence, pass_gate.clone())
+            };
+            let part = match sent {
+                Ok(part) => part,
+                Err(error) => {
+                    if dispatched > 0 {
+                        order.mark_faulted(&error);
+                    }
+                    return Err(error);
+                }
+            };
+            dispatched += 1;
+            if runs {
+                running.push(part);
+            } else {
+                passing.push(part);
             }
         }
 

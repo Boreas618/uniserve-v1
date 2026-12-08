@@ -100,18 +100,53 @@ fn a_step_s_end_releases_the_earlier_steps_of_its_stream() {
     assert!(release(&mut launched, 99).is_none());
 }
 
-/// A model library class's instance is its class's `forward`; a probed module's function is its
-/// own name.
+/// Freeing an earlier stream's cell makes that cell available for reuse instead of leaking up to
+/// [`CELLS`] and collapsing later streams onto shared cell 0.
 #[test]
-fn a_class_is_entered_as_its_forward() {
-    assert_eq!(
-        function_of("models.qwen3.transformer.TransformerLayer"),
-        "models::qwen3::transformer::TransformerLayer::forward"
+fn next_cell_reuses_released_slots_before_falling_back_to_shared_cell() {
+    let mut cells = HashMap::new();
+    for stream in 1..CELLS {
+        let assigned = next_cell(&cells);
+        assert_eq!(assigned, stream);
+        cells.insert(stream * 10, assigned);
+    }
+    assert_eq!(next_cell(&cells), 0);
+
+    // Releasing stream 7 frees cell 7 for the next stream.
+    cells.remove(&70);
+    assert_eq!(next_cell(&cells), 7);
+}
+
+/// Retiring superseded generations drops obsolete probe points and turns `recording` back off
+/// when no active generation attaches to device functions.
+#[test]
+fn retiring_superseded_generations_disables_recording_when_active_has_no_points() {
+    let markers = Markers {
+        devices: RwLock::new(BTreeMap::new()),
+        install_gate: Mutex::new(()),
+        points: Mutex::new(BTreeMap::new()),
+        instances: Mutex::default(),
+        recording: AtomicBool::new(false),
+        sink: RwLock::new(collect),
+        calibrator: OnceLock::new(),
+    };
+
+    markers.place(
+        1,
+        Arc::new(BTreeSet::from(["toy::Layer::forward".to_owned()])),
     );
-    assert_eq!(
-        function_of("qwen3::model::DecoderLayer::forward"),
-        "qwen3::model::DecoderLayer::forward"
+    assert!(markers.recording.load(Ordering::Acquire));
+
+    markers.place(2, Arc::default());
+    // Generation 1 may still be draining, so recording stays on until gen 1 is retired.
+    assert!(markers.recording.load(Ordering::Acquire));
+
+    markers.retire_before(2);
+    assert!(
+        !markers.recording.load(Ordering::Acquire),
+        "recording must drop back to false once active generations place no points"
     );
+    assert!(markers.points(2).is_empty());
 }
 
 /// Repeated `Markers::install` calls in co-resident epoch slots return the same process-wide
@@ -325,14 +360,8 @@ fn installed(
     let jobs = jobs(device);
     let keys: std::collections::BTreeSet<builder::Key> = table
         .iter()
-        .flat_map(|(_, entry, _)| {
-            entry
-                .split(' ')
-                .skip(2)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .map(|word| builder::Key::parse(&word).unwrap())
+        .flat_map(|(_, entry, _)| crate::modules::kernels::launch_entry_keys(entry))
+        .map(|word| builder::Key::parse(word).unwrap())
         .collect();
     let requests: Vec<builder::Request> = keys
         .iter()
