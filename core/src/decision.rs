@@ -248,30 +248,27 @@ impl<'s> Brand<'s> {
             },
     {
         let ghost lent = views@;
-        let mut lent_views: Vec<(usize, T)> = Vec::with_capacity(views.len());
+        let total = views.len();
+        let mut lent_views: Vec<(usize, T)> = Vec::with_capacity(total);
         let mut iter = views.into_iter();
         proof {
             assert(lent.subrange(0, lent.len() as int) =~= lent);
         }
-        loop
+        while lent_views.len() < total
             invariant
                 iter.obeys_prophetic_iter_laws(),
+                total == lent.len(),
                 lent_views@.len() <= lent.len(),
                 iter.remaining() =~= lent.subrange(lent_views@.len() as int, lent.len() as int),
                 forall|i: int| 0 <= i < lent_views@.len() ==> {
                     &&& (#[trigger] lent_views@[i]).0 as int == i
                     &&& lent_views@[i].1 == lent[i]
                 },
-            ensures
-                lent_views@.len() == lent.len(),
-            decreases lent.len() - lent_views@.len(),
+            decreases total - lent_views@.len(),
         {
-            match iter.next() {
-                Some(view) => {
-                    let index = lent_views.len();
-                    lent_views.push((index, view));
-                }
-                None => break,
+            if let Some(view) = iter.next() {
+                let index = lent_views.len();
+                lent_views.push((index, view));
             }
         }
 
@@ -322,29 +319,26 @@ impl<'s, T> Candidates<'s, T> {
     {
         let ghost lent = self@;
         let brand = self.brand;
-        let mut picks: Vec<(Pick<'s, T>, T)> = Vec::with_capacity(self.views.len());
+        let total = self.views.len();
+        let mut picks: Vec<(Pick<'s, T>, T)> = Vec::with_capacity(total);
         let mut iter = self.views.into_iter();
         proof {
             assert(lent.subrange(0, lent.len() as int) =~= lent);
         }
-        loop
+        while picks.len() < total
             invariant
                 iter.obeys_prophetic_iter_laws(),
+                total == lent.len(),
                 picks@.len() <= lent.len(),
                 iter.remaining() =~= lent.subrange(picks@.len() as int, lent.len() as int),
                 forall|i: int| 0 <= i < picks@.len() ==> {
                     &&& (#[trigger] picks@[i]).0.spec_index() == lent[i].0
                     &&& picks@[i].1 == lent[i].1
                 },
-            ensures
-                picks@.len() == lent.len(),
-            decreases lent.len() - picks@.len(),
+            decreases total - picks@.len(),
         {
-            match iter.next() {
-                Some((index, view)) => {
-                    picks.push((Pick { index, brand: brand.copy(), of: PhantomData }, view));
-                }
-                None => break,
+            if let Some((index, view)) = iter.next() {
+                picks.push((Pick { index, brand: brand.copy(), of: PhantomData }, view));
             }
         }
 

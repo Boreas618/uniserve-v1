@@ -17991,49 +17991,43 @@ impl BufferPool {
         None
     }
 
-    #[verifier::spinoff_prover]
-    fn pin(&mut self, queue: QueueId, owner: OwnerId, class: u8, at: u32, keys: &[Key]) -> Taken
+    fn pin_collect_blocks(
+        &self,
+        queue: QueueId,
+        client: ClientId,
+        group: GroupId,
+        class: u8,
+        keys: &[Key],
+    ) -> (blocks: Vec<BlockId>)
         requires
-            old(self).inv(),
+            self.inv(),
         ensures
-            final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            blocks@.len() <= keys@.len(),
+            forall|j: int| 0 <= j < blocks@.len() ==> block_seen_map(
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                #[trigger] blocks@[j],
+                client,
+            ),
+            forall|j: int| 0 <= j < blocks@.len() ==> {
+                &&& (blocks@[j] as int) < self.blocks@.len()
+                &&& self.blocks@[blocks@[j] as int].is_some()
+                &&& seq_sum(self.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+            },
     {
-        let client = queue.0;
-        let group = match self.settled(client, owner) {
-            Ok(idx) => self.owners.val_at(idx).group,
-            Err(c) => return Err(c),
-        };
-        if let Err(c) = self.class(client, class) {
-            return Err(c);
-        }
         let mut blocks: Vec<BlockId> = Vec::new();
         let mut ki: usize = 0;
         while ki < keys.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                self.blocks@ == old(self).blocks@,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.imported_sources == old(self).imported_sources,
-                keeps_outputs(*old(self), *self),
                 0 <= ki <= keys@.len(),
-                self.sessions == old(self).sessions,
+                blocks@.len() == ki,
                 forall|j: int| 0 <= j < blocks@.len() ==> block_seen_map(
-                    old(self).cache.map_view(),
-                    old(self).sessions.map_view(),
+                    self.cache.map_view(),
+                    self.sessions.map_view(),
                     #[trigger] blocks@[j],
                     client,
                 ),
-                blocks@.len() == ki,
                 forall|j: int| 0 <= j < blocks@.len() ==> {
                     &&& (blocks@[j] as int) < self.blocks@.len()
                     &&& self.blocks@[blocks@[j] as int].is_some()
@@ -18058,25 +18052,26 @@ impl BufferPool {
                 None => break,
             }
         }
-        if blocks.len() > (u32::MAX as usize)
-            || !self.free_positions(client, owner, class, at, blocks.len() as u32)
-        {
-            return Err(Cause::Position);
-        }
+        blocks
+    }
 
+    fn pin_count_host(
+        &self,
+        client: ClientId,
+        group: GroupId,
+        class: u8,
+        keys: &[Key],
+        start: usize,
+    ) -> u32
+        requires
+            self.inv(),
+            start <= keys@.len(),
+    {
         let mut host: u32 = 0;
-        let mut hi: usize = blocks.len();
+        let mut hi: usize = start;
         while hi < keys.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                self.blocks@ == old(self).blocks@,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.imported_sources == old(self).imported_sources,
-                keeps_outputs(*old(self), *self),
                 0 <= hi <= keys@.len(),
             decreases keys@.len() - hi,
         {
@@ -18095,7 +18090,38 @@ impl BufferPool {
             host = sat_add_u32(host, 1);
             hi = hi + 1;
         }
+        host
+    }
 
+    fn pin_retain_blocks(&mut self, blocks: &Vec<BlockId>) -> (stated: Vec<Vec<Page>>)
+        requires
+            old(self).inv(),
+            forall|j: int| 0 <= j < blocks@.len() ==> {
+                &&& (blocks@[j] as int) < old(self).blocks@.len()
+                &&& old(self).blocks@[blocks@[j] as int].is_some()
+                &&& seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+            },
+        ensures
+            final(self).inv(),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).sessions == old(self).sessions,
+            final(self).imported_sources == old(self).imported_sources,
+            final(self).blocks@.len() == old(self).blocks@.len(),
+            forall|j: int| 0 <= j < blocks@.len() ==> {
+                &&& (blocks@[j] as int) < final(self).blocks@.len()
+                &&& final(self).blocks@[blocks@[j] as int].is_some()
+                &&& seq_sum(final(self).cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+            },
+            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
+                == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
+    {
         let ghost start_gh = self.ghost_held@;
         let mut stated: Vec<Vec<Page>> = Vec::with_capacity(blocks.len());
         let mut bi: usize = 0;
@@ -18110,6 +18136,8 @@ impl BufferPool {
                 self.groups == old(self).groups,
                 self.owners == old(self).owners,
                 self.cache == old(self).cache,
+                self.sessions == old(self).sessions,
+                self.imported_sources == old(self).imported_sources,
                 self.blocks@.len() == old(self).blocks@.len(),
                 forall|j: int| 0 <= j < blocks@.len() ==> {
                     &&& (blocks@[j] as int) < self.blocks@.len()
@@ -18117,13 +18145,6 @@ impl BufferPool {
                     &&& seq_sum(self.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
                 },
                 0 <= bi <= blocks@.len(),
-                self.sessions == old(self).sessions,
-                forall|j: int| 0 <= j < blocks@.len() ==> block_seen_map(
-                    old(self).cache.map_view(),
-                    old(self).sessions.map_view(),
-                    #[trigger] blocks@[j],
-                    client,
-                ),
                 forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                     == held_at(start_gh, b) + bid_seq_count(blocks@.subrange(0, bi as int), b),
             decreases blocks@.len() - bi,
@@ -18145,6 +18166,365 @@ impl BufferPool {
         proof {
             assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
         }
+        stated
+    }
+
+    fn pin_insert_table_entries(
+        table: &mut Vec<(u32, Held)>,
+        blocks: &Vec<BlockId>,
+        at: u32,
+        _pool_blocks: Ghost<Seq<Option<Block>>>,
+    )
+        requires
+            table_sorted(old(table)@),
+            blocks@.len() <= u32::MAX as int - at as int,
+            forall|k: int|
+                0 <= k < old(table)@.len()
+                ==> !(at <= (#[trigger] old(table)@[k]).0
+                    && old(table)@[k].0 < at + blocks@.len()),
+            forall|k: int|
+                0 <= k < old(table)@.len() ==> match (#[trigger] old(table)@[k]).1 {
+                    Held::Private(bid) => (bid as int) < _pool_blocks@.len()
+                        && _pool_blocks@[bid as int].is_some()
+                        && _pool_blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                    Held::Shared(_) => true,
+                },
+        ensures
+            table_sorted(final(table)@),
+            forall|b: BlockId|
+                owner_table_refs(final(table)@, b)
+                    == owner_table_refs(old(table)@, b) + bid_seq_count(blocks@, b),
+            forall|b: BlockId|
+                owner_table_priv_refs(final(table)@, b)
+                    == owner_table_priv_refs(old(table)@, b),
+            forall|b: BlockId|
+                owner_table_shared_refs(final(table)@, b)
+                    == owner_table_shared_refs(old(table)@, b) + bid_seq_count(blocks@, b),
+            forall|p: u32, bid: BlockId|
+                table_lookup_spec(old(table)@, p) == Some(Held::Private(bid))
+                    ==> table_lookup_spec(final(table)@, p) == Some(Held::Private(bid)),
+            forall|k: int|
+                0 <= k < final(table)@.len() ==> match (#[trigger] final(table)@[k]).1 {
+                    Held::Private(bid) => (bid as int) < _pool_blocks@.len()
+                        && _pool_blocks@[bid as int].is_some()
+                        && _pool_blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                    Held::Shared(_) => true,
+                },
+    {
+        let ghost pre_tbl = table@;
+        let mut pos_off: usize = 0;
+        while pos_off < blocks.len()
+            invariant
+                0 <= pos_off <= blocks@.len(),
+                blocks@.len() <= u32::MAX as int - at as int,
+                table_sorted(table@),
+                forall|k: int|
+                    0 <= k < table@.len()
+                    ==> !(at + pos_off <= (#[trigger] table@[k]).0
+                        && table@[k].0 < at + blocks@.len()),
+                forall|b: BlockId|
+                    owner_table_refs(table@, b)
+                        == owner_table_refs(pre_tbl, b) + bid_seq_count(blocks@.subrange(0, pos_off as int), b),
+                forall|b: BlockId|
+                    owner_table_priv_refs(table@, b)
+                        == owner_table_priv_refs(pre_tbl, b),
+                forall|b: BlockId|
+                    owner_table_shared_refs(table@, b)
+                        == owner_table_shared_refs(pre_tbl, b)
+                            + bid_seq_count(blocks@.subrange(0, pos_off as int), b),
+                forall|p: u32, bid: BlockId|
+                    table_lookup_spec(pre_tbl, p) == Some(Held::Private(bid))
+                        ==> table_lookup_spec(table@, p) == Some(Held::Private(bid)),
+                forall|k: int|
+                    0 <= k < table@.len() ==> match (#[trigger] table@[k]).1 {
+                        Held::Private(bid) => (bid as int) < _pool_blocks@.len()
+                            && _pool_blocks@[bid as int].is_some()
+                            && _pool_blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                        Held::Shared(_) => true,
+                    },
+            decreases blocks@.len() - pos_off,
+        {
+            if (pos_off as u64) <= (u32::MAX as u64) - (at as u64) {
+                let pos = at + (pos_off as u32);
+                let ghost before_t = table@;
+                let bid_i = blocks[pos_off];
+                let _prev_h = table_insert(table, pos, Held::Shared(bid_i));
+                proof {
+                    assert(!table_has_pos(before_t, pos));
+                    assert(_prev_h.is_none());
+                    let lo = choose|lo: int|
+                        0 <= lo <= before_t.len()
+                        && table@ =~= before_t.insert(lo, (pos, Held::Shared(bid_i)));
+                    assert forall|k: int|
+                        0 <= k < table@.len()
+                        implies !(at + pos_off + 1 <= (#[trigger] table@[k]).0
+                            && table@[k].0 < at + blocks@.len())
+                    by {
+                        if k == lo {
+                            assert(table@[k].0 == pos);
+                        } else if k < lo {
+                            assert(table@[k] == before_t[k]);
+                        } else {
+                            assert(table@[k] == before_t[k - 1]);
+                        }
+                    };
+                    assert forall|k: int|
+                        0 <= k < table@.len()
+                    implies match (#[trigger] table@[k]).1 {
+                        Held::Private(bid) => (bid as int) < _pool_blocks@.len()
+                            && _pool_blocks@[bid as int].is_some()
+                            && _pool_blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                        Held::Shared(_) => true,
+                    } by {
+                        if k == lo {
+                            assert(table@[k].1 == Held::Shared(bid_i));
+                        } else if k < lo {
+                            assert(table@[k] == before_t[k]);
+                        } else {
+                            assert(table@[k] == before_t[k - 1]);
+                        }
+                    };
+                    assert forall|p: u32, bid: BlockId|
+                        table_lookup_spec(pre_tbl, p) == Some(Held::Private(bid))
+                    implies table_lookup_spec(table@, p) == Some(Held::Private(bid)) by {
+                        assert(table_lookup_spec(before_t, p) == Some(Held::Private(bid)));
+                        assert(p != pos);
+                    };
+                    assert(blocks@.subrange(0, pos_off + 1).drop_last() =~= blocks@.subrange(0, pos_off as int));
+                    assert(blocks@.subrange(0, pos_off + 1).last() == bid_i);
+                    assert forall|b: BlockId|
+                        owner_table_refs(table@, b)
+                            == owner_table_refs(pre_tbl, b) + bid_seq_count(blocks@.subrange(0, pos_off + 1), b)
+                        && owner_table_shared_refs(table@, b)
+                            == owner_table_shared_refs(pre_tbl, b) + bid_seq_count(blocks@.subrange(0, pos_off + 1), b)
+                    by {
+                        lemma_seq_sum_push(blocks@.subrange(0, pos_off as int), bid_i, f_bid_count(b));
+                    };
+                }
+            }
+            pos_off = pos_off + 1;
+        }
+        proof {
+            assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+        }
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lemma_pin_attach_refs(
+        blocks_pool: Seq<Option<Block>>,
+        cache_vals: Seq<Entry>,
+        pre_owners: Seq<Owner>,
+        new_owners: Seq<Owner>,
+        groups_vals: Seq<Group>,
+        holds_vals: Seq<Vec<BlockId>>,
+        borrows_vals: Seq<Vec<BlockId>>,
+        placing_vals: Seq<Placing>,
+        copies_vals: Seq<Vec<Copy>>,
+        imported_vals: Seq<BlockId>,
+        pre_gh: spec_fn(BlockId) -> nat,
+        new_gh: spec_fn(BlockId) -> nat,
+        ghost_priv: spec_fn(BlockId) -> nat,
+        ghost_commit: spec_fn(BlockId) -> nat,
+        oidx: int,
+        class: int,
+        pre_owner: Owner,
+        new_owner: Owner,
+        blocks: Seq<BlockId>,
+    )
+        requires
+            0 <= oidx < pre_owners.len(),
+            pre_owners[oidx] == pre_owner,
+            new_owners =~= pre_owners.update(oidx, new_owner),
+            0 <= class < pre_owner.tables@.len(),
+            new_owner.slot == pre_owner.slot,
+            new_owner.tables@ =~= pre_owner.tables@.update(class, new_owner.tables@[class]),
+            new_gh == held_map_sub(pre_gh, |b: BlockId| bid_seq_count(blocks, b)),
+            forall|b: BlockId| #[trigger] held_at(pre_gh, b) >= bid_seq_count(blocks, b),
+            forall|j: int| 0 <= j < blocks.len() ==>
+                seq_sum(cache_vals, f_entry_device_refs(blocks[j])) == 1,
+            forall|b: BlockId|
+                owner_table_refs(new_owner.tables@[class]@, b)
+                    == owner_table_refs(pre_owner.tables@[class]@, b) + bid_seq_count(blocks, b),
+            forall|b: BlockId|
+                owner_table_priv_refs(new_owner.tables@[class]@, b)
+                    == owner_table_priv_refs(pre_owner.tables@[class]@, b),
+            forall|b: BlockId|
+                owner_table_shared_refs(new_owner.tables@[class]@, b)
+                    == owner_table_shared_refs(pre_owner.tables@[class]@, b) + bid_seq_count(blocks, b),
+            forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                blocks_pool, pre_gh, cache_vals, pre_owners, groups_vals,
+                holds_vals, borrows_vals, placing_vals, copies_vals, imported_vals, b,
+            ),
+            roles_ok_fields(
+                cache_vals, pre_owners, groups_vals, holds_vals, copies_vals,
+                imported_vals, pre_gh, ghost_priv, ghost_commit,
+            ),
+        ensures
+            forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                blocks_pool, new_gh, cache_vals, new_owners, groups_vals,
+                holds_vals, borrows_vals, placing_vals, copies_vals, imported_vals, b,
+            ),
+            roles_ok_fields(
+                cache_vals, new_owners, groups_vals, holds_vals, copies_vals,
+                imported_vals, new_gh, ghost_priv, ghost_commit,
+            ),
+            forall|b: BlockId|
+                seq_sum(new_owners, f_owner_priv_refs(b)) == seq_sum(pre_owners, f_owner_priv_refs(b)),
+    {
+        assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+            blocks_pool, new_gh, cache_vals, new_owners, groups_vals,
+            holds_vals, borrows_vals, placing_vals, copies_vals, imported_vals, b,
+        ) by {
+            assert(block_refs_ok_fields(
+                blocks_pool, pre_gh, cache_vals, pre_owners, groups_vals,
+                holds_vals, borrows_vals, placing_vals, copies_vals, imported_vals, b,
+            ));
+            lemma_seq_sum_update(pre_owner.tables@, class, new_owner.tables@[class], f_owner_table_refs(b));
+            lemma_seq_sum_update(pre_owners, oidx, new_owner, f_owner_refs(b));
+        };
+        assert forall|b: BlockId|
+            seq_sum(new_owners, f_owner_slot_refs(b)) == seq_sum(pre_owners, f_owner_slot_refs(b))
+            && seq_sum(new_owners, f_owner_priv_refs(b)) == seq_sum(pre_owners, f_owner_priv_refs(b))
+            && seq_sum(new_owners, f_owner_shared_refs(b)) == seq_sum(pre_owners, f_owner_shared_refs(b)) + bid_seq_count(blocks, b)
+        by {
+            lemma_seq_sum_update(pre_owners, oidx, new_owner, f_owner_slot_refs(b));
+            lemma_seq_sum_update(pre_owner.tables@, class, new_owner.tables@[class], f_owner_table_priv_refs(b));
+            lemma_seq_sum_update(pre_owners, oidx, new_owner, f_owner_priv_refs(b));
+            lemma_seq_sum_update(pre_owner.tables@, class, new_owner.tables@[class], f_owner_table_shared_refs(b));
+            lemma_seq_sum_update(pre_owners, oidx, new_owner, f_owner_shared_refs(b));
+        };
+        assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+            cache_vals, new_owners, groups_vals, holds_vals, copies_vals,
+            imported_vals, new_gh, ghost_priv, ghost_commit, b,
+        ) by {
+            assert(block_roles_ok_fields(
+                cache_vals, pre_owners, groups_vals, holds_vals, copies_vals,
+                imported_vals, pre_gh, ghost_priv, ghost_commit, b,
+            ));
+            if seq_sum(cache_vals, f_entry_device_refs(b)) != 1 {
+                assert forall|j: int| 0 <= j < blocks.len() implies
+                    f_bid_count(b)(#[trigger] blocks[j]) == 0
+                by {};
+                lemma_seq_sum_zero(blocks, f_bid_count(b));
+            }
+        };
+    }
+
+    #[verifier::spinoff_prover]
+    proof fn lemma_pin_attach_visibility(
+        pre_owners_map: Map<(ClientId, OwnerId), Owner>,
+        new_owners_map: Map<(ClientId, OwnerId), Owner>,
+        cache_map: Map<Key, Entry>,
+        sessions_map: Map<ClientId, u64>,
+        imported_keys: Seq<ImportSourceKey>,
+        imported_vals: Seq<BlockId>,
+        blocks_pool: Seq<Option<Block>>,
+        cache_vals: Seq<Entry>,
+        pre_owners: Seq<Owner>,
+        groups_vals: Seq<Group>,
+        holds_vals: Seq<Vec<BlockId>>,
+        copies_vals: Seq<Vec<Copy>>,
+        pre_gh: spec_fn(BlockId) -> nat,
+        ghost_priv: spec_fn(BlockId) -> nat,
+        ghost_commit: spec_fn(BlockId) -> nat,
+        client: ClientId,
+        owner: OwnerId,
+        class: int,
+        pre_owner: Owner,
+        new_owner: Owner,
+        blocks: Seq<BlockId>,
+    )
+        requires
+            pre_owners_map.dom().contains((client, owner)),
+            pre_owners_map[(client, owner)] == pre_owner,
+            new_owners_map =~= pre_owners_map.insert((client, owner), new_owner),
+            0 <= class < pre_owner.tables@.len(),
+            new_owner.tables@ =~= pre_owner.tables@.update(class, new_owner.tables@[class]),
+            forall|b: BlockId|
+                owner_table_shared_refs(new_owner.tables@[class]@, b)
+                    == owner_table_shared_refs(pre_owner.tables@[class]@, b) + bid_seq_count(blocks, b),
+            forall|j: int| 0 <= j < blocks.len() ==> block_seen_map(
+                cache_map, sessions_map, #[trigger] blocks[j], client,
+            ),
+            pins_visible_wf(pre_owners_map, cache_map, sessions_map),
+            imported_sources_wf(imported_keys, imported_vals, blocks_pool, pre_owners_map, sessions_map),
+            roles_ok_fields(
+                cache_vals, pre_owners, groups_vals, holds_vals, copies_vals,
+                imported_vals, pre_gh, ghost_priv, ghost_commit,
+            ),
+            forall|j: int| 0 <= j < blocks.len() ==>
+                seq_sum(cache_vals, f_entry_device_refs(blocks[j])) == 1,
+            forall|b: BlockId| #[trigger] held_at(pre_gh, b) >= bid_seq_count(blocks, b),
+        ensures
+            pins_visible_wf(new_owners_map, cache_map, sessions_map),
+            imported_sources_wf(imported_keys, imported_vals, blocks_pool, new_owners_map, sessions_map),
+    {
+        let added = |b: BlockId| blocks.contains(b);
+        assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(new_owners_map, o, b)
+            implies owner_pins(pre_owners_map, o, b) || (o.0 == client && added(b))
+        by {
+            if o == (client, owner) {
+                lemma_seq_sum_update(
+                    pre_owner.tables@,
+                    class,
+                    new_owner.tables@[class],
+                    f_owner_table_shared_refs(b),
+                );
+                if !blocks.contains(b) {
+                    assert forall|j: int| 0 <= j < blocks.len() implies
+                        f_bid_count(b)(#[trigger] blocks[j]) == 0
+                    by {};
+                    lemma_seq_sum_zero(blocks, f_bid_count(b));
+                }
+            } else {
+                assert(new_owners_map[o] == pre_owners_map[o]);
+            }
+        };
+        assert forall|k: Key, d: int|
+            cache_map.dom().contains(k) && 0 <= d < cache_map[k].device@.len()
+                && added((#[trigger] cache_map[k].device@[d]).0)
+        implies spec_visible_client(sessions_map, cache_map[k].device@[d].1, client)
+        by {
+            let j = choose|j: int| 0 <= j < blocks.len() && blocks[j] == cache_map[k].device@[d].0;
+            assert(block_seen_map(cache_map, sessions_map, blocks[j], client));
+        };
+        lemma_pins_visible_owners(pre_owners_map, new_owners_map, cache_map, sessions_map, client, added);
+        lemma_pin_imported_sources(
+            imported_keys, imported_vals, blocks_pool, pre_owners_map, new_owners_map, sessions_map,
+            cache_vals, pre_owners, groups_vals, holds_vals, copies_vals,
+            pre_gh, ghost_priv, ghost_commit, blocks, client,
+        );
+    }
+
+    #[verifier::spinoff_prover]
+    fn pin(&mut self, queue: QueueId, owner: OwnerId, class: u8, at: u32, keys: &[Key]) -> Taken
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let client = queue.0;
+        let group = match self.settled(client, owner) {
+            Ok(idx) => self.owners.val_at(idx).group,
+            Err(c) => return Err(c),
+        };
+        if let Err(c) = self.class(client, class) {
+            return Err(c);
+        }
+        let blocks = self.pin_collect_blocks(queue, client, group, class, keys);
+        if blocks.len() > (u32::MAX as usize)
+            || !self.free_positions(client, owner, class, at, blocks.len() as u32)
+        {
+            return Err(Cause::Position);
+        }
+        let host = self.pin_count_host(client, group, class, keys, blocks.len());
+        let stated = self.pin_retain_blocks(&blocks);
 
         if let Some(oidx) = self.owners_find(client, owner) {
             proof {
@@ -18163,107 +18543,12 @@ impl BufferPool {
             };
             self.owners.swap_val(oidx, &mut found);
             if (class as usize) < found.tables.len() {
-                let mut pos_off: usize = 0;
-                while pos_off < blocks.len()
-                    invariant
-                        (class as usize) < found.tables@.len(),
-                        found.slot == pre_owner.slot,
-                        found.tables@.len() == pre_owner.tables@.len(),
-                        forall|c: int| 0 <= c < found.tables@.len() && c != class as int ==>
-                            found.tables@[c] == pre_owner.tables@[c],
-                        0 <= pos_off <= blocks@.len(),
-                        blocks@.len() <= u32::MAX as int - at as int,
-                        forall|c: int| 0 <= c < found.tables@.len() ==> table_sorted((#[trigger] found.tables@[c])@),
-                        forall|k: int|
-                            0 <= k < found.tables@[class as int]@.len()
-                            ==> !(at + pos_off <= (#[trigger] found.tables@[class as int]@[k]).0
-                                && found.tables@[class as int]@[k].0 < at + blocks@.len()),
-                        forall|b: BlockId|
-                            owner_table_refs(found.tables@[class as int]@, b)
-                                == owner_table_refs(pre_tbl, b) + bid_seq_count(blocks@.subrange(0, pos_off as int), b),
-                        forall|b: BlockId|
-                            owner_table_priv_refs(found.tables@[class as int]@, b)
-                                == owner_table_priv_refs(pre_tbl, b),
-                        forall|b: BlockId|
-                            owner_table_shared_refs(found.tables@[class as int]@, b)
-                                == owner_table_shared_refs(pre_tbl, b)
-                                    + bid_seq_count(blocks@.subrange(0, pos_off as int), b),
-                        forall|p: u32, bid: BlockId|
-                            table_lookup_spec(pre_tbl, p) == Some(Held::Private(bid))
-                                ==> table_lookup_spec(found.tables@[class as int]@, p) == Some(Held::Private(bid)),
-                        forall|k: int|
-                            0 <= k < found.tables@[class as int]@.len() ==> match (#[trigger] found.tables@[class as int]@[k]).1 {
-                                Held::Private(bid) => (bid as int) < self.blocks@.len()
-                                    && self.blocks@[bid as int].is_some()
-                                    && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
-                                Held::Shared(_) => true,
-                            },
-                    decreases blocks@.len() - pos_off,
-                {
-                    if (pos_off as u64) <= (u32::MAX as u64) - (at as u64) {
-                        let pos = at + (pos_off as u32);
-                        let ghost before_t = found.tables@[class as int]@;
-                        let bid_i = blocks[pos_off];
-                        let _prev_h = table_insert(
-                            &mut found.tables[class as usize],
-                            pos,
-                            Held::Shared(bid_i),
-                        );
-                        proof {
-                            assert(!table_has_pos(before_t, pos));
-                            assert(_prev_h.is_none());
-                            let lo = choose|lo: int|
-                                0 <= lo <= before_t.len()
-                                && found.tables@[class as int]@ =~= before_t.insert(lo, (pos, Held::Shared(bid_i)));
-                            assert forall|k: int|
-                                0 <= k < found.tables@[class as int]@.len()
-                                implies !(at + pos_off + 1 <= (#[trigger] found.tables@[class as int]@[k]).0
-                                    && found.tables@[class as int]@[k].0 < at + blocks@.len())
-                            by {
-                                if k == lo {
-                                    assert(found.tables@[class as int]@[k].0 == pos);
-                                } else if k < lo {
-                                    assert(found.tables@[class as int]@[k] == before_t[k]);
-                                } else {
-                                    assert(found.tables@[class as int]@[k] == before_t[k - 1]);
-                                }
-                            };
-                            assert forall|k: int|
-                                0 <= k < found.tables@[class as int]@.len()
-                            implies match (#[trigger] found.tables@[class as int]@[k]).1 {
-                                Held::Private(bid) => (bid as int) < self.blocks@.len()
-                                    && self.blocks@[bid as int].is_some()
-                                    && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
-                                Held::Shared(_) => true,
-                            } by {
-                                if k == lo {
-                                    assert(found.tables@[class as int]@[k].1 == Held::Shared(bid_i));
-                                } else if k < lo {
-                                    assert(found.tables@[class as int]@[k] == before_t[k]);
-                                } else {
-                                    assert(found.tables@[class as int]@[k] == before_t[k - 1]);
-                                }
-                            };
-                            assert forall|p: u32, bid: BlockId|
-                                table_lookup_spec(pre_tbl, p) == Some(Held::Private(bid))
-                            implies table_lookup_spec(found.tables@[class as int]@, p) == Some(Held::Private(bid)) by {
-                                assert(table_lookup_spec(before_t, p) == Some(Held::Private(bid)));
-                                assert(p != pos);
-                            };
-                            assert(blocks@.subrange(0, pos_off + 1).drop_last() =~= blocks@.subrange(0, pos_off as int));
-                            assert(blocks@.subrange(0, pos_off + 1).last() == bid_i);
-                            assert forall|b: BlockId|
-                                owner_table_refs(found.tables@[class as int]@, b)
-                                    == owner_table_refs(pre_tbl, b) + bid_seq_count(blocks@.subrange(0, pos_off + 1), b)
-                                && owner_table_shared_refs(found.tables@[class as int]@, b)
-                                    == owner_table_shared_refs(pre_tbl, b) + bid_seq_count(blocks@.subrange(0, pos_off + 1), b)
-                            by {
-                                lemma_seq_sum_push(blocks@.subrange(0, pos_off as int), bid_i, f_bid_count(b));
-                            };
-                        }
-                    }
-                    pos_off = pos_off + 1;
-                }
+                Self::pin_insert_table_entries(
+                    &mut found.tables[class as usize],
+                    &blocks,
+                    at,
+                    Ghost(self.blocks@),
+                );
             }
             let ghost new_owner = found;
             self.owners.swap_val(oidx, &mut found);
@@ -18271,6 +18556,8 @@ impl BufferPool {
                 self.owners.lemma_map_view_at(oidx as int);
                 assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
                 assert(pre_owners_map[(client, owner)] == pre_owner);
+                assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
+                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
                 assert(owner_tables_wf(self.owners.map_view())) by {
                     assert forall|ok: (ClientId, OwnerId), c: int|
                         self.owners.map_view().dom().contains(ok)
@@ -18282,10 +18569,10 @@ impl BufferPool {
                     };
                 };
                 self.ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| bid_seq_count(blocks@, b)));
-                assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                Self::lemma_pin_attach_refs(
                     self.blocks@,
-                    self.ghost_held@,
                     self.cache.vals_spec(),
+                    pre_owners,
                     self.owners.vals_spec(),
                     self.groups.vals_spec(),
                     self.holds.vals_spec(),
@@ -18293,108 +18580,22 @@ impl BufferPool {
                     self.placing.vals_spec(),
                     self.copies.vals_spec(),
                     self.imported_sources.vals_spec(),
-                    b,
-                ) by {
-                    assert(block_refs_ok_fields(
-                        self.blocks@,
-                        pre_gh,
-                        self.cache.vals_spec(),
-                        pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        b,
-                    ));
-                    assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-                    lemma_seq_sum_update(
-                        pre_owner.tables@,
-                        class as int,
-                        new_owner.tables@[class as int],
-                        f_owner_table_refs(b),
-                    );
-                    assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
-                    lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_refs(b));
-                };
-                assert forall|b: BlockId|
-                    seq_sum(self.owners.vals_spec(), f_owner_slot_refs(b))
-                        == seq_sum(pre_owners, f_owner_slot_refs(b))
-                    && seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b))
-                        == seq_sum(pre_owners, f_owner_priv_refs(b))
-                    && seq_sum(self.owners.vals_spec(), f_owner_shared_refs(b))
-                        == seq_sum(pre_owners, f_owner_shared_refs(b)) + bid_seq_count(blocks@, b)
-                by {
-                    assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-                    assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
-                    lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_slot_refs(b));
-                    lemma_seq_sum_update(
-                        pre_owner.tables@,
-                        class as int,
-                        new_owner.tables@[class as int],
-                        f_owner_table_priv_refs(b),
-                    );
-                    lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_priv_refs(b));
-                    lemma_seq_sum_update(
-                        pre_owner.tables@,
-                        class as int,
-                        new_owner.tables@[class as int],
-                        f_owner_table_shared_refs(b),
-                    );
-                    lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_shared_refs(b));
-                };
-                assert(roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    pre_gh,
                     self.ghost_held@,
                     self.ghost_priv@,
                     self.ghost_commit@,
-                )) by {
-                    assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
-                        b,
-                    ) by {
-                        assert(block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            pre_owners,
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
-                            pre_gh,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
-                            b,
-                        ));
-                        if seq_sum(self.cache.vals_spec(), f_entry_device_refs(b)) != 1 {
-                            assert forall|j: int| 0 <= j < blocks@.len() implies
-                                f_bid_count(b)(#[trigger] blocks@[j]) == 0
-                            by {};
-                            lemma_seq_sum_zero(blocks@, f_bid_count(b));
-                        }
-                    };
-                };
+                    oidx as int,
+                    class as int,
+                    pre_owner,
+                    new_owner,
+                    blocks@,
+                );
                 assert(deferred_commits_wf(
                     self.groups.vals_spec(),
                     self.owners.vals_spec(),
                     self.owners.map_view(),
                     self.blocks@,
                 )) by {
-                    assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
-                    assert(pre_owners_map[(client, owner)] == pre_owner);
                     assert forall|gi: int, di: int|
                         0 <= gi < self.groups.vals_spec().len()
                             && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
@@ -18409,7 +18610,6 @@ impl BufferPool {
                     };
                 };
                 assert(slot_copies_wf(self.copies.map_view(), self.owners.map_view())) by {
-                    assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
                     assert forall|task: (QueueId, RequestId), ci: int|
                         self.copies.dom_spec().contains(task)
                             && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
@@ -18460,78 +18660,29 @@ impl BufferPool {
                         }
                     };
                 };
-                // Every new pin is of a block whose one device copy the pinning session sees.
-                assert(pins_visible_wf(self.owners.map_view(), self.cache.map_view(), self.sessions.map_view())
-                    && imported_sources_wf(
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.blocks@,
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
-                    )) by {
-                    let added = |b: BlockId| blocks@.contains(b);
-                    assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
-                    assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
-                    assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
-                        implies owner_pins(pre_owners_map, o, b) || (o.0 == client && added(b))
-                    by {
-                        if o == (client, owner) {
-                            if (class as int) < pre_owner.tables@.len() {
-                                assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-                                lemma_seq_sum_update(
-                                    pre_owner.tables@,
-                                    class as int,
-                                    new_owner.tables@[class as int],
-                                    f_owner_table_shared_refs(b),
-                                );
-                                if !blocks@.contains(b) {
-                                    assert forall|j: int| 0 <= j < blocks@.len() implies
-                                        f_bid_count(b)(#[trigger] blocks@[j]) == 0
-                                    by {};
-                                    lemma_seq_sum_zero(blocks@, f_bid_count(b));
-                                }
-                            } else {
-                                assert(new_owner == pre_owner);
-                            }
-                        } else {
-                            assert(self.owners.map_view()[o] == pre_owners_map[o]);
-                        }
-                    };
-                    assert forall|k: Key, d: int|
-                        self.cache.map_view().dom().contains(k) && 0 <= d < self.cache.map_view()[k].device@.len()
-                            && added((#[trigger] self.cache.map_view()[k].device@[d]).0)
-                    implies spec_visible_client(self.sessions.map_view(), self.cache.map_view()[k].device@[d].1, client)
-                    by {
-                        let j = choose|j: int| 0 <= j < blocks@.len() && blocks@[j] == self.cache.map_view()[k].device@[d].0;
-                        assert(block_seen_map(old(self).cache.map_view(), old(self).sessions.map_view(), blocks@[j], client));
-                    };
-                    lemma_pins_visible_owners(
-                        pre_owners_map,
-                        self.owners.map_view(),
-                        self.cache.map_view(),
-                        self.sessions.map_view(),
-                        client,
-                        added,
-                    );
-                    lemma_pin_imported_sources(
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.blocks@,
-                        pre_owners_map,
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
-                        self.cache.vals_spec(),
-                        pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        pre_gh,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
-                        blocks@,
-                        client,
-                    );
-                };
+                Self::lemma_pin_attach_visibility(
+                    pre_owners_map,
+                    self.owners.map_view(),
+                    self.cache.map_view(),
+                    self.sessions.map_view(),
+                    self.imported_sources.keys_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.blocks@,
+                    self.cache.vals_spec(),
+                    pre_owners,
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    pre_gh,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    client,
+                    owner,
+                    class as int,
+                    pre_owner,
+                    new_owner,
+                    blocks@,
+                );
             }
         }
 
