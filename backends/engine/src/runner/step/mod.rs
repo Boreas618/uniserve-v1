@@ -446,6 +446,9 @@ struct Flight {
     /// When the runner took the batch, and when it launched the step.
     started: Instant,
     launched: Instant,
+    /// Recycled GPU timing events recorded around the step's forward launch (`start`, `end`,
+    /// host `launch_done`) for per-batch 3-stage GPU timing on landing.
+    timing: Option<(platform::CudaEvent, platform::CudaEvent, Instant)>,
 }
 
 /// The outputs of a step the runner's lander thread landed, which the batch's settling turn
@@ -511,6 +514,7 @@ fn land(
         vocabulary,
         started,
         launched,
+        timing,
     } = flight;
 
     let observed = readback.read_with(pending, |read| {
@@ -520,6 +524,18 @@ fn land(
     })?;
     let (end, (mut calls, denied)) = observed.split();
     let landed = *end.value();
+    if let Some((start_ev, end_ev, launch_done)) = timing
+        && let Some((queue_delay_s, gpu_exec_s, inter_step_gap_s)) =
+            readback.complete_timing(start_ev, end_ev, launch_done, landed)
+    {
+        crate::profiling::stats::record_gpu_step(
+            queue_delay_s,
+            gpu_exec_s,
+            inter_step_gap_s,
+            batch.shape.mode.progress,
+            batch.id.0,
+        );
+    }
     span::end(Stage::CopyOut, batch.id.0);
     let _postprocess = span::enter(Stage::Postprocess, batch.id.0);
 

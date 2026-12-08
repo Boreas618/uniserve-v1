@@ -1330,12 +1330,49 @@ impl Scheduler {
             };
 
             for message in first.into_iter().chain(inbox.try_iter()) {
+                let wall_start = Instant::now();
+                let cpu_start = service::thread_cpu_us();
                 self.apply(message);
+                let wall_us = u64::try_from(wall_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if wall_us >= service::loop_stall_threshold_us() {
+                    let cpu_us = service::thread_cpu_us().saturating_sub(cpu_start);
+                    service::warn_slow_loop(
+                        "scheduler",
+                        "apply",
+                        wall_us,
+                        cpu_us,
+                        format_args!(
+                            "scheduler={} running={} waiting={}",
+                            self.index,
+                            self.cache.len(),
+                            self.waiting.len()
+                        ),
+                    );
+                }
                 if self.stopped {
                     return;
                 }
             }
+            let step_wall = Instant::now();
+            let step_cpu = service::thread_cpu_us();
             let formed = self.step();
+            let step_wall_us = u64::try_from(step_wall.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if step_wall_us >= service::loop_stall_threshold_us() {
+                let step_cpu_us = service::thread_cpu_us().saturating_sub(step_cpu);
+                service::warn_slow_loop(
+                    "scheduler",
+                    "step",
+                    step_wall_us,
+                    step_cpu_us,
+                    format_args!(
+                        "scheduler={} formed={} running={} waiting={}",
+                        self.index,
+                        formed,
+                        self.cache.len(),
+                        self.waiting.len()
+                    ),
+                );
+            }
             // Moves past this step's copy budget wait for an in-flight batch of their group to
             // return; when a group with queued moves is idle and has no uncarried slice, the next
             // step starts them immediately.

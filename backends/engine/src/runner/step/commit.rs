@@ -241,7 +241,9 @@ pub(crate) mod readback {
     use std::sync::Arc;
 
     use ops::allocator::ALIGNMENT;
-    use platform::{Completed, CopyBatch, DeviceId, Event, PinnedBuffer, Stream, Watch};
+    use platform::{
+        Completed, CopyBatch, CudaEvent, DeviceId, Event, EventFlags, PinnedBuffer, Stream, Watch,
+    };
     use tensor::{DType, Tensor};
 
     use crate::error::{Error, Result};
@@ -256,6 +258,12 @@ pub(crate) mod readback {
         /// inside an NCCL collective (which would AB-BA deadlock with `cuMemHostAlloc` on the CUDA
         /// driver memory lock).
         retired: Vec<Arc<PinnedBuffer>>,
+        /// Recycled timing CUDA events used to measure per-batch `gpu_exec` and `inter_step_gap`
+        /// without `cuEventCreate`/`cuEventDestroy` churn on the hot path.
+        timing_pool: Vec<CudaEvent>,
+        /// Timing event recorded immediately after the previously landed step's forward kernel
+        /// completed on the stream, used to measure `inter_step_gap` to the next step's start.
+        last_step_end: Option<CudaEvent>,
     }
 
     /// One turn: its memory, sized for the largest outputs it has held, and the copy into it behind
@@ -312,7 +320,54 @@ pub(crate) mod readback {
                 device,
                 turns: Vec::new(),
                 retired: Vec::new(),
+                timing_pool: Vec::new(),
+                last_step_end: None,
             }
+        }
+
+        /// Returns a recycled timing [`CudaEvent`], allocating a new lazy one only when the pool
+        /// is empty.
+        pub(crate) fn take_timing_event(&mut self) -> CudaEvent {
+            self.timing_pool.pop().unwrap_or_else(|| {
+                CudaEvent::new(EventFlags {
+                    timing: true,
+                    ..EventFlags::default()
+                })
+            })
+        }
+
+        /// Computes `(queue_delay_s, gpu_exec_s, inter_step_gap_s)` for a step whose `start` and
+        /// `end` events have already completed on the stream (ordered before the landing event),
+        /// and recycles the timing events back into the pool.
+        pub(crate) fn complete_timing(
+            &mut self,
+            start: CudaEvent,
+            end: CudaEvent,
+            launch_done: std::time::Instant,
+            landed: std::time::Instant,
+        ) -> Option<(f64, f64, Option<f64>)> {
+            const MAX_POOL: usize = 16;
+            let gpu_exec_s = start
+                .elapsed_ms(&end)
+                .ok()
+                .map(|ms| (f64::from(ms) * 1e-3).max(0.0));
+            let inter_step_gap_s = self.last_step_end.replace(end).and_then(|prev_end| {
+                let gap = prev_end
+                    .elapsed_ms(&start)
+                    .ok()
+                    .map(|ms| (f64::from(ms) * 1e-3).max(0.0));
+                if self.timing_pool.len() < MAX_POOL {
+                    self.timing_pool.push(prev_end);
+                }
+                gap
+            });
+            if self.timing_pool.len() < MAX_POOL {
+                self.timing_pool.push(start);
+            }
+            let gpu_exec_s = gpu_exec_s?;
+            let since_launch_s = landed.saturating_duration_since(launch_done).as_secs_f64();
+            let queue_delay_s = (since_launch_s - gpu_exec_s).max(0.0);
+            Some((queue_delay_s, gpu_exec_s, inter_step_gap_s))
         }
 
         /// Drops superseded page-locked turn buffers retained from earlier growths, returning the
