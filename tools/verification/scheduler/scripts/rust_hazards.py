@@ -113,15 +113,15 @@ MODEL = shared_hazards.ModelSpec(
         guard(
             "AnyFinish",
             "InOrder",
-            "|| self.group_steps[g_idx][0] != step",
-            "",
+            "Some(front) => *front == step,",
+            "Some(_front) => true,",
             HANDLERS_RS,
         ),
         guard(
             "KeepPending",
             "Stated|FromCandidates",
-            "pending: 0,\n                            group: Some(batch.group),",
-            "pending: self.requests[idx].1.pending,\n                            group: Some(batch.group),",
+            "pending: 0,\n                    group: Some(batch.group),",
+            "pending: r.pending,\n                    group: Some(batch.group),",
             LAUNCH_RS,
         ),
         guard(
@@ -148,8 +148,8 @@ MODEL = shared_hazards.ModelSpec(
         guard(
             "Twice",
             "Incremental",
-            "if !self.is_ready(request) || named {",
-            "if !self.is_ready(request) {",
+            "if !ready || named {",
+            "if !ready {",
             PROPOSAL_RS,
         ),
         # The executor's parties (`KvExecutor.tla`'s hazards, and

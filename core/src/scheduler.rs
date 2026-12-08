@@ -193,7 +193,7 @@ use core::num::NonZeroU32;
 
 use vstd::prelude::*;
 
-use crate::collections::{DenseMap, FifoQueue};
+use crate::collections::{DenseMap, FifoQueue, copy_vec, vec_replace};
 use crate::decision::{Brand, Candidates, Pick};
 use crate::fault::{Fault, GroupId, RequestId};
 use crate::machine::Machine;
@@ -218,19 +218,6 @@ verus! {
 // ---------------------------------------------------------------------------
 // Fast, zero-allocation (for N <= 256) verified index bitset
 // ---------------------------------------------------------------------------
-
-/// O(1) in-place verified element extraction/replacement in a `Vec<T>` without reallocation.
-fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
-    requires
-        idx < old(v)@.len(),
-    ensures
-        old_val == old(v)@[idx as int],
-        final(v)@ =~= old(v)@.update(idx as int, val),
-{
-    let mut slot = val;
-    v.set_and_swap(idx, &mut slot);
-    slot
-}
 
 /// Bit predicate for one `u64` word.
 spec fn bit_is_set(word: u64, bit: int) -> bool {
@@ -591,7 +578,7 @@ impl Launch {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Request {
     /// The positions the model stated for the request's next step: 0 from the launch of a step
     /// until the model states the step after it.
@@ -683,25 +670,29 @@ proof fn lemma_queue_count_pop(q: Seq<Vec<RequestId>>, id: RequestId)
     }
 }
 
-fn vec_contains_req(v: &Vec<RequestId>, id: RequestId) -> (res: bool)
+/// The position of request `id` in batch-member list `v`, if it is a member.
+fn find_member(v: &Vec<RequestId>, id: RequestId) -> (res: Option<usize>)
     ensures
-        res <==> spec_vec_contains(v@, id),
+        match res {
+            Some(k) => k < v@.len() && v@[k as int] == id,
+            None => !spec_vec_contains(v@, id),
+        },
 {
     let n = v.len();
     let mut i: usize = 0;
     while i < n
         invariant
-            0 <= i <= n,
+            i <= n,
             n == v@.len(),
             forall|k: int| 0 <= k < i ==> v@[k] != id,
         decreases n - i,
     {
         if v[i] == id {
-            return true;
+            return Some(i);
         }
         i += 1;
     }
-    false
+    None
 }
 
 fn extract_work_ids(work: &Vec<Work>) -> (res: Vec<RequestId>)
@@ -744,61 +735,47 @@ fn extract_work_ids(work: &Vec<Work>) -> (res: Vec<RequestId>)
     out
 }
 
-fn filter_out_req_id(src: &Vec<RequestId>, drop_id: RequestId) -> (dst: Vec<RequestId>)
+/// Every request of batch-member list `v` appears in it once: a batch's work names each request
+/// once, and dropping a request takes out its one member.
+spec fn spec_members_distinct(v: Seq<RequestId>) -> bool {
+    forall|i: int, j: int| 0 <= i < v.len() && 0 <= j < v.len() && i != j ==> v[i] != v[j]
+}
+
+/// Removing the member at `pos` of a list whose members are distinct removes exactly that
+/// request: every other member stays, once.
+proof fn lemma_remove_member(v: Seq<RequestId>, pos: int)
+    requires
+        spec_members_distinct(v),
+        0 <= pos < v.len(),
     ensures
-        forall|k: int| 0 <= k < dst@.len() ==>
-            dst@[k] != drop_id && spec_vec_contains(src@, dst@[k]),
-        !spec_vec_contains(dst@, drop_id),
-        forall|other: RequestId| other != drop_id ==>
-            (spec_vec_contains(dst@, other) <==> spec_vec_contains(src@, other)),
+        spec_members_distinct(v.remove(pos)),
+        forall|other: RequestId|
+            spec_vec_contains(v.remove(pos), other) <==> (other != v[pos] && spec_vec_contains(v, other)),
 {
-    let n = src.len();
-    let mut dst: Vec<RequestId> = Vec::new();
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            0 <= i <= n,
-            n == src@.len(),
-            forall|k: int| 0 <= k < dst@.len() ==>
-                dst@[k] != drop_id && spec_vec_contains(src@, dst@[k]),
-            forall|j: int| 0 <= j < i && src@[j] != drop_id ==> spec_vec_contains(dst@, src@[j]),
-        decreases n - i,
-    {
-        let x = src[i];
-        if x != drop_id {
-            let ghost prev_dst = dst@;
-            dst.push(x);
-            proof {
-                assert(dst@[prev_dst.len() as int] == x);
-                assert forall|j: int| 0 <= j < (i + 1) && src@[j] != drop_id implies
-                    spec_vec_contains(dst@, src@[j])
-                by {
-                    if j == i as int {
-                        assert(dst@[prev_dst.len() as int] == src@[j]);
-                    } else {
-                        let pk = choose|pk: int| 0 <= pk < prev_dst.len() && prev_dst[pk] == src@[j];
-                        assert(dst@[pk] == src@[j]);
-                    }
-                };
-            }
+    let w = v.remove(pos);
+    // Index `k` of `w` is index `k` of `v` below `pos` and index `k + 1` from it on.
+    assert forall|i: int, j: int| 0 <= i < w.len() && 0 <= j < w.len() && i != j implies w[i] != w[j] by {
+        let oi = if i < pos { i } else { i + 1 };
+        let oj = if j < pos { j } else { j + 1 };
+        assert(w[i] == v[oi]);
+        assert(w[j] == v[oj]);
+    };
+    assert forall|other: RequestId|
+        spec_vec_contains(w, other) <==> (other != v[pos] && spec_vec_contains(v, other))
+    by {
+        if spec_vec_contains(w, other) {
+            let k = choose|k: int| 0 <= k < w.len() && w[k] == other;
+            let ok = if k < pos { k } else { k + 1 };
+            assert(v[ok] == other);
+            assert(ok != pos);
         }
-        i += 1;
-    }
-    proof {
-        assert forall|other: RequestId| other != drop_id implies
-            (spec_vec_contains(dst@, other) <==> spec_vec_contains(src@, other))
-        by {
-            if spec_vec_contains(dst@, other) {
-                let k = choose|k: int| 0 <= k < dst@.len() && dst@[k] == other;
-                assert(spec_vec_contains(src@, dst@[k]));
-            }
-            if spec_vec_contains(src@, other) {
-                let j = choose|j: int| 0 <= j < n && src@[j] == other;
-                assert(spec_vec_contains(dst@, src@[j]));
-            }
-        };
-    }
-    dst
+        if other != v[pos] && spec_vec_contains(v, other) {
+            let k = choose|k: int| 0 <= k < v.len() && v[k] == other;
+            assert(k != pos);
+            let wk = if k < pos { k } else { k - 1 };
+            assert(w[wk] == other);
+        }
+    };
 }
 
 proof fn lemma_queue_count_same_membership(
@@ -829,54 +806,135 @@ proof fn lemma_queue_count_same_membership(
     }
 }
 
-fn strip_req_from_queue(q: &mut Vec<Vec<RequestId>>, drop_id: RequestId)
+/// Takes request `drop_id` out of every batch of FIFO queue `q`, keeping FIFO order: a batch
+/// that does not name it is moved untouched with zero heap allocation, and one that does loses
+/// its single member naming it in place.
+fn strip_req_from_queue(q: &mut FifoQueue<Vec<RequestId>>, drop_id: RequestId)
+    requires
+        old(q).wf(),
+        forall|bi: int| 0 <= bi < old(q).view().len() ==> spec_members_distinct(#[trigger] old(q).view()[bi]@),
     ensures
-        final(q)@.len() == old(q)@.len(),
-        spec_queue_count(final(q)@, drop_id) == 0,
-        forall|bi: int, wi: int|
-            0 <= bi < final(q)@.len() && 0 <= wi < final(q)@[bi]@.len() ==>
-                final(q)@[bi]@[wi] != drop_id && spec_vec_contains(old(q)@[bi]@, final(q)@[bi]@[wi]),
+        final(q).wf(),
+        final(q).view().len() == old(q).view().len(),
+        forall|bi: int| 0 <= bi < final(q).view().len() ==> spec_members_distinct(#[trigger] final(q).view()[bi]@),
+        spec_queue_count(final(q).view(), drop_id) == 0,
         forall|other: RequestId| other != drop_id ==>
-            spec_queue_count(final(q)@, other) == spec_queue_count(old(q)@, other),
-        forall|bi: int, other: RequestId| 0 <= bi < final(q)@.len() ==>
-            (spec_vec_contains(final(q)@[bi]@, other)
-                <==> (other != drop_id && spec_vec_contains(old(q)@[bi]@, other))),
+            spec_queue_count(final(q).view(), other) == spec_queue_count(old(q).view(), other),
+        forall|bi: int, other: RequestId| 0 <= bi < final(q).view().len() ==>
+            (spec_vec_contains(final(q).view()[bi]@, other)
+                <==> (other != drop_id && spec_vec_contains(old(q).view()[bi]@, other))),
 {
     let n = q.len();
+    let ghost orig = old(q).view();
     let mut i: usize = 0;
+    // Rotate the queue once: the first `n - i` entries are the untouched suffix `orig[i..n]`,
+    // followed by the `i` stripped entries corresponding to `orig[0..i]`.
     while i < n
         invariant
-            0 <= i <= n,
-            n == old(q)@.len(),
-            q@.len() == n,
-            forall|bi: int| i <= bi < n ==> q@[bi] == old(q)@[bi],
-            forall|bi: int| 0 <= bi < i ==> {
-                &&& !spec_vec_contains(q@[bi]@, drop_id)
-                &&& (forall|wi: int| 0 <= wi < q@[bi]@.len() ==>
-                    q@[bi]@[wi] != drop_id && spec_vec_contains(old(q)@[bi]@, q@[bi]@[wi]))
-                &&& (forall|other: RequestId| other != drop_id ==>
-                    (spec_vec_contains(q@[bi]@, other) <==> spec_vec_contains(old(q)@[bi]@, other)))
-            },
+            q.wf(),
+            i <= n,
+            n == orig.len(),
+            q.view().len() == n,
+            forall|bi: int| 0 <= bi < n ==> spec_members_distinct(#[trigger] orig[bi]@),
+            forall|k: int| 0 <= k < n - i ==> q.view()[k] == orig[i + k],
+            forall|k: int| 0 <= k < i ==> spec_members_distinct(#[trigger] q.view()[(n - i) + k]@),
+            forall|k: int, other: RequestId| 0 <= k < i ==>
+                (#[trigger] spec_vec_contains(q.view()[(n - i) + k]@, other)
+                    <==> (other != drop_id && spec_vec_contains(orig[k]@, other))),
         decreases n - i,
     {
-        let filtered = filter_out_req_id(&q[i], drop_id);
-        q.set(i, filtered);
+        let ghost pre_v = q.view();
+        let mut batch = match q.pop_front() {
+            Some(b) => b,
+            None => {
+                proof {
+                    assert(false);
+                }
+                Vec::new()
+            },
+        };
+        let ghost mid_v = q.view();
+        proof {
+            assert(batch == orig[i as int]);
+            assert(mid_v =~= pre_v.subrange(1, pre_v.len() as int));
+        }
+        match find_member(&batch, drop_id) {
+            Some(pos) => {
+                proof {
+                    lemma_remove_member(batch@, pos as int);
+                }
+                let _ = batch.remove(pos);
+            },
+            None => {},
+        }
+        proof {
+            assert(spec_members_distinct(batch@));
+            assert forall|other: RequestId|
+                spec_vec_contains(batch@, other)
+                    <==> (other != drop_id && spec_vec_contains(orig[i as int]@, other))
+            by {
+                if other == drop_id {
+                    assert(!spec_vec_contains(batch@, drop_id));
+                }
+            };
+        }
+        q.push_back(batch);
+        proof {
+            let post_v = q.view();
+            assert(post_v =~= mid_v.push(batch));
+            assert forall|k: int| 0 <= k < n - (i + 1) implies post_v[k] == orig[(i + 1) + k] by {
+                assert(post_v[k] == mid_v[k]);
+                assert(mid_v[k] == pre_v[k + 1]);
+            };
+            assert forall|k: int| 0 <= k < i + 1 implies
+                spec_members_distinct(#[trigger] post_v[(n - (i + 1)) + k]@)
+            by {
+                if k < i as int {
+                    assert(post_v[(n - (i + 1)) + k] == mid_v[(n - (i + 1)) + k]);
+                    assert(mid_v[(n - (i + 1)) + k] == pre_v[(n - i) + k]);
+                } else {
+                    assert(post_v[(n - (i + 1)) + k] == batch);
+                }
+            };
+            assert forall|k: int, other: RequestId| 0 <= k < i + 1 implies
+                (#[trigger] spec_vec_contains(post_v[(n - (i + 1)) + k]@, other)
+                    <==> (other != drop_id && spec_vec_contains(orig[k]@, other)))
+            by {
+                if k < i as int {
+                    assert(post_v[(n - (i + 1)) + k] == mid_v[(n - (i + 1)) + k]);
+                    assert(mid_v[(n - (i + 1)) + k] == pre_v[(n - i) + k]);
+                    assert(spec_vec_contains(pre_v[(n - i) + k]@, other)
+                        <==> (other != drop_id && spec_vec_contains(orig[k]@, other)));
+                } else {
+                    assert(k == i as int);
+                    assert(post_v[(n - (i + 1)) + k] == batch);
+                }
+            };
+        }
         i += 1;
     }
     proof {
-        lemma_queue_count_zero_iff(q@, drop_id);
-        assert forall|other: RequestId| other != drop_id implies
-            spec_queue_count(q@, other) == spec_queue_count(old(q)@, other)
-        by {
-            lemma_queue_count_same_membership(q@, old(q)@, other);
+        assert forall|bi: int| 0 <= bi < n implies spec_members_distinct(#[trigger] q.view()[bi]@) by {
+            assert(q.view()[(n - n) + bi] == q.view()[bi]);
         };
-        assert forall|bi: int, other: RequestId| 0 <= bi < q@.len() implies
-            (spec_vec_contains(q@[bi]@, other)
-                <==> (other != drop_id && spec_vec_contains(old(q)@[bi]@, other)))
+        assert forall|bi: int, other: RequestId| 0 <= bi < n implies
+            (#[trigger] spec_vec_contains(q.view()[bi]@, other)
+                <==> (other != drop_id && spec_vec_contains(orig[bi]@, other)))
         by {
-            if other == drop_id {
-                assert(!spec_vec_contains(q@[bi]@, drop_id));
-            }
+            assert(q.view()[(n - n) + bi] == q.view()[bi]);
+            assert(spec_vec_contains(q.view()[(n - n) + bi]@, other)
+                <==> (other != drop_id && spec_vec_contains(orig[bi]@, other)));
+        };
+        assert forall|bi: int| 0 <= bi < n implies !spec_vec_contains(q.view()[bi]@, drop_id) by {
+            assert(q.view()[(n - n) + bi] == q.view()[bi]);
+            assert(spec_vec_contains(q.view()[(n - n) + bi]@, drop_id)
+                <==> (drop_id != drop_id && spec_vec_contains(orig[bi]@, drop_id)));
+        };
+        lemma_queue_count_zero_iff(q.view(), drop_id);
+        assert forall|other: RequestId| other != drop_id implies
+            spec_queue_count(q.view(), other) == spec_queue_count(orig, other)
+        by {
+            lemma_queue_count_same_membership(q.view(), orig, other);
         };
     }
 }
@@ -970,60 +1028,12 @@ pub(crate) open spec fn spec_launch_outputs(step: u64, batches: Seq<Batch>) -> S
     }
 }
 
-/// Strictly ascending key order invariant for a `Vec<(RequestId, Request)>`.
-spec fn reqs_sorted(entries: Seq<(RequestId, Request)>) -> bool {
-    forall|i: int, j: int|
-        0 <= i < j < entries.len() ==> entries[i].0 < entries[j].0
-}
-
-/// Abstract map view of sorted `(RequestId, Request)` entries.
-spec fn reqs_to_map(entries: Seq<(RequestId, Request)>) -> Map<RequestId, Request> {
-    Map::new(
-        entries.map_values(|p: (RequestId, Request)| p.0).to_set(),
-        |id: RequestId| {
-            let i = choose|i: int| 0 <= i < entries.len() && entries[i].0 == id;
-            entries[i].1
-        },
-    )
-}
-
-proof fn lemma_reqs_map_at(entries: Seq<(RequestId, Request)>, idx: int)
-    requires
-        reqs_sorted(entries),
-        0 <= idx < entries.len(),
-    ensures
-        reqs_to_map(entries).dom().contains(entries[idx].0),
-        reqs_to_map(entries)[entries[idx].0] == entries[idx].1,
-{
-    let id = entries[idx].0;
-    assert(entries.map_values(|p: (RequestId, Request)| p.0)[idx] == id);
-    assert(reqs_to_map(entries).dom().contains(id));
-    let chosen = choose|i: int| 0 <= i < entries.len() && entries[i].0 == id;
-    if chosen < idx {
-        assert(entries[chosen].0 < entries[idx].0);
-    } else if chosen > idx {
-        assert(entries[idx].0 < entries[chosen].0);
-    }
-    assert(chosen == idx);
-}
-
-proof fn lemma_reqs_dom_index(entries: Seq<(RequestId, Request)>, id: RequestId)
-    requires
-        reqs_to_map(entries).dom().contains(id),
-    ensures
-        exists|i: int| 0 <= i < entries.len() && entries[i].0 == id,
-{
-    let ks = entries.map_values(|p: (RequestId, Request)| p.0);
-    let i = choose|i: int| 0 <= i < ks.len() && ks[i] == id;
-    assert(entries[i].0 == id);
-}
-
-proof fn lemma_reqs_map_absent(entries: Seq<(RequestId, Request)>, id: RequestId)
-    requires
-        forall|i: int| 0 <= i < entries.len() ==> entries[i].0 != id,
-    ensures
-        !reqs_to_map(entries).dom().contains(id),
-{
+/// Opaque map view of the request table. Depends only on `reqs`, so mutating unrelated fields of
+/// [`Scheduler`] preserves `reqs_map(self.requests)` by congruence while keeping `DenseMap`'s
+/// `choose`-based `seqs_to_map` hidden from SMT matching.
+#[verifier::opaque]
+spec fn reqs_map(reqs: DenseMap<RequestId, Request>) -> Map<RequestId, Request> {
+    reqs.map_view()
 }
 
 /// The scheduler of one data-parallel rank.
@@ -1032,16 +1042,16 @@ pub struct Scheduler {
     budget: Budget,
     /// The steps in a row a ready request may be passed over: the stall bound.
     stall: u32,
-    /// Active requests stored strictly ascending by `RequestId` for O(log N) lookup and
-    /// deterministic ascending iteration matching `BTreeMap<RequestId, Request>`.
-    requests: Vec<(RequestId, Request)>,
+    /// Active requests by id: O(1) lookup, registration and removal. The table's dense order
+    /// carries no meaning; what the scheduler lends or reports in id order it sorts or selects.
+    requests: DenseMap<RequestId, Request>,
     /// Per group, number of batches currently in flight (`0 <= running[g] <= budget.queue_depth`).
     running: Vec<u32>,
     /// Per group, FIFO queue of request IDs in each in-flight batch (`len == running[g]`).
-    group_batches: Vec<Vec<Vec<RequestId>>>,
+    group_batches: Vec<FifoQueue<Vec<RequestId>>>,
     /// Per group, the step of each in-flight batch, oldest first (`len == running[g]`, strictly
     /// ascending): the step a [`Finished`] must name to end the group's oldest batch.
-    group_steps: Vec<Vec<u64>>,
+    group_steps: Vec<FifoQueue<u64>>,
     /// The step the next question names.
     step: u64,
     /// Inputs that answered or reported nothing the scheduler asked for. Each changed nothing.
@@ -1055,16 +1065,18 @@ impl Scheduler {
     /// Abstract map from active `RequestId` to `(pending, group, in_flight, idle)`.
     pub closed spec fn spec_requests_map(&self) -> Map<RequestId, (u32, Option<GroupId>, u32, u32)> {
         Map::new(
-            reqs_to_map(self.requests@).dom(),
+            self.spec_req_map().dom(),
             |id: RequestId| {
-                let r = reqs_to_map(self.requests@)[id];
+                let r = self.spec_req_map()[id];
                 (r.pending, r.group, r.in_flight, r.idle)
             },
         )
     }
 
+    /// The request table as a map. Delegates to opaque [`reqs_map`] on `self.requests` alone, so
+    /// mutating unrelated scheduler fields leaves the map unchanged by congruence.
     closed spec fn spec_req_map(&self) -> Map<RequestId, Request> {
-        reqs_to_map(self.requests@)
+        reqs_map(self.requests)
     }
 
     /// In-flight batch counts per group.
@@ -1073,12 +1085,12 @@ impl Scheduler {
     }
 
     /// FIFO queues of in-flight batch request-ID lists per group.
-    pub closed spec fn spec_group_batches(&self) -> Seq<Vec<Vec<RequestId>>> {
+    pub closed spec fn spec_group_batches(&self) -> Seq<FifoQueue<Vec<RequestId>>> {
         self.group_batches@
     }
 
     /// FIFO queues of the steps of the in-flight batches per group.
-    pub closed spec fn spec_group_steps(&self) -> Seq<Vec<u64>> {
+    pub closed spec fn spec_group_steps(&self) -> Seq<FifoQueue<u64>> {
         self.group_steps@
     }
 
@@ -1206,12 +1218,12 @@ impl Scheduler {
     }
 
     /// Inductive invariant of [`Scheduler`]:
-    /// - sorted unique request table,
+    /// - well-formed request table,
     /// - valid FIFO output queue,
     /// - per-group in-flight counts stay within `budget.queue_depth` and match `group_batches` and
     ///   `group_steps`, whose steps ascend and lie below the next question's step (below the open
     ///   question's step while one is open, which is the step asked last),
-    /// - every queued batch member is an active request,
+    /// - every queued batch member is an active request, named once in its batch,
     /// - C3 isolation: every request's `in_flight` equals its exact count of queued batches in its
     ///   single assigned group (`<= running[g] <= queue_depth`, `<= call_window`), and `0` in
     ///   every other group.
@@ -1222,6 +1234,8 @@ impl Scheduler {
         &&& self.group_steps@.len() == self.running@.len()
         &&& forall|g: int| 0 <= g < self.running@.len() ==> {
             &&& self.running@[g] <= self.budget.queue_depth
+            &&& self.group_batches@[g].wf()
+            &&& self.group_steps@[g].wf()
             &&& self.group_batches@[g]@.len() == self.running@[g] as nat
             &&& self.group_steps@[g]@.len() == self.running@[g] as nat
         }
@@ -1229,15 +1243,17 @@ impl Scheduler {
             0 <= g < self.group_steps@.len() && 0 <= i < j < self.group_steps@[g]@.len() ==>
                 self.group_steps@[g]@[i] < self.group_steps@[g]@[j]
         &&& self.steps_below(self.step)
-        &&& reqs_sorted(self.requests@)
+        &&& self.requests.wf()
         &&& forall|g: int, bi: int, wi: int|
             0 <= g < self.group_batches@.len()
             && 0 <= bi < self.group_batches@[g]@.len()
             && 0 <= wi < self.group_batches@[g]@[bi]@.len() ==>
                 self.spec_req_map().dom().contains(#[trigger] self.group_batches@[g]@[bi]@[wi])
-        &&& forall|i: int| 0 <= i < self.requests@.len() ==> {
-            let id = (#[trigger] self.requests@[i]).0;
-            let r = self.requests@[i].1;
+        &&& forall|g: int, bi: int|
+            0 <= g < self.group_batches@.len() && 0 <= bi < self.group_batches@[g]@.len() ==>
+                spec_members_distinct(#[trigger] self.group_batches@[g]@[bi]@)
+        &&& forall|id: RequestId| #[trigger] self.spec_req_map().dom().contains(id) ==> {
+            let r = self.spec_req_map()[id];
             &&& r.in_flight <= self.budget.call_window
             &&& match r.group {
                 Some(g) => {
@@ -1532,8 +1548,8 @@ impl Scheduler {
     {
         let n = groups as usize;
         let mut running: Vec<u32> = Vec::with_capacity(n);
-        let mut group_batches: Vec<Vec<Vec<RequestId>>> = Vec::with_capacity(n);
-        let mut group_steps: Vec<Vec<u64>> = Vec::with_capacity(n);
+        let mut group_batches: Vec<FifoQueue<Vec<RequestId>>> = Vec::with_capacity(n);
+        let mut group_steps: Vec<FifoQueue<u64>> = Vec::with_capacity(n);
         let mut i: usize = 0;
         while i < n
             invariant
@@ -1544,6 +1560,8 @@ impl Scheduler {
                 group_steps@.len() == i,
                 forall|g: int| 0 <= g < i ==> {
                     &&& running@[g] == 0
+                    &&& group_batches@[g].wf()
+                    &&& group_steps@[g].wf()
                     &&& group_batches@[g]@.len() == 0
                     &&& group_steps@[g]@.len() == 0
                 },
@@ -1551,12 +1569,14 @@ impl Scheduler {
         {
             let ghost (r0, b0, s0) = (running@, group_batches@, group_steps@);
             running.push(0);
-            group_batches.push(Vec::new());
-            group_steps.push(Vec::new());
+            group_batches.push(FifoQueue::new());
+            group_steps.push(FifoQueue::new());
             proof {
                 // Each push keeps the groups before `i` and adds an empty group at `i`.
                 assert forall|g: int| 0 <= g < i + 1 implies {
                     &&& running@[g] == 0
+                    &&& group_batches@[g].wf()
+                    &&& group_steps@[g].wf()
                     &&& group_batches@[g]@.len() == 0
                     &&& group_steps@[g]@.len() == 0
                 } by {
@@ -1572,7 +1592,7 @@ impl Scheduler {
         let res = Self {
             budget,
             stall,
-            requests: Vec::new(),
+            requests: DenseMap::new(),
             running,
             group_batches,
             group_steps,
@@ -1582,9 +1602,13 @@ impl Scheduler {
             outputs: FifoQueue::new(),
         };
         proof {
+            reveal(reqs_map);
+            assert(res.spec_req_map() =~= Map::empty());
             assert(res.spec_requests_map() =~= Map::empty());
             assert forall|g: int| 0 <= g < res.running@.len() implies {
                 &&& res.running@[g] <= res.budget.queue_depth
+                &&& res.group_batches@[g].wf()
+                &&& res.group_steps@[g].wf()
                 &&& res.group_batches@[g]@.len() == res.running@[g] as nat
                 &&& res.group_steps@[g]@.len() == res.running@[g] as nat
             } by {
@@ -1598,6 +1622,12 @@ impl Scheduler {
             by {
                 assert(res.running@[g] == 0);
                 assert(res.group_batches@[g]@.len() == 0);
+            };
+            assert forall|g: int, bi: int|
+                0 <= g < res.group_batches@.len() && 0 <= bi < res.group_batches@[g]@.len()
+                implies spec_members_distinct(#[trigger] res.group_batches@[g]@[bi]@)
+            by {
+                assert(res.running@[g] == 0);
             };
             assert(res.steps_below(0)) by {
                 assert forall|g: int, k: int| 0 <= g < res.group_steps@.len() && 0 <= k < res.group_steps@[g]@.len()
@@ -1665,6 +1695,158 @@ impl Scheduler {
     {
         self.outputs.pop_front()
     }
+
+    /// The dense index of `id` in the request table, if the scheduler holds it, in O(1).
+    fn index_of(&self, id: RequestId) -> (res: Option<usize>)
+        requires
+            self.requests.wf(),
+        ensures
+            match res {
+                Some(idx) => {
+                    &&& idx < self.requests.keys_spec().len()
+                    &&& self.requests.keys_spec()[idx as int] == id
+                    &&& self.spec_req_map().dom().contains(id)
+                    &&& self.spec_req_map()[id] == self.requests.vals_spec()[idx as int]
+                }
+                None => !self.spec_req_map().dom().contains(id),
+            },
+    {
+        proof {
+            reveal(reqs_map);
+        }
+        let res = self.requests.find(&id);
+        proof {
+            match res {
+                Some(idx) => self.requests.lemma_map_view_at(idx as int),
+                None => {},
+            }
+        }
+        res
+    }
+
+    /// The record of `id`, if the scheduler holds it, in O(1).
+    fn record(&self, id: RequestId) -> (res: Option<Request>)
+        requires
+            self.requests.wf(),
+        ensures
+            match res {
+                Some(r) => self.spec_req_map().dom().contains(id) && r == self.spec_req_map()[id],
+                None => !self.spec_req_map().dom().contains(id),
+            },
+    {
+        proof {
+            reveal(reqs_map);
+        }
+        match self.requests.get(&id) {
+            Some(r) => Some(*r),
+            None => None,
+        }
+    }
+
+    /// Replaces the record at dense index `idx` with `r`, changing nothing else.
+    fn set_record(&mut self, idx: usize, r: Request)
+        requires
+            old(self).requests.wf(),
+            idx < old(self).requests.keys_spec().len(),
+        ensures
+            final(self).requests.wf(),
+            final(self).requests.keys_spec() == old(self).requests.keys_spec(),
+            final(self).requests.vals_spec() == old(self).requests.vals_spec().update(idx as int, r),
+            final(self).spec_req_map()
+                == old(self).spec_req_map().insert(old(self).requests.keys_spec()[idx as int], r),
+            final(self).budget == old(self).budget,
+            final(self).stall == old(self).stall,
+            final(self).running == old(self).running,
+            final(self).group_batches == old(self).group_batches,
+            final(self).group_steps == old(self).group_steps,
+            final(self).step == old(self).step,
+            final(self).refused == old(self).refused,
+            final(self).now == old(self).now,
+            final(self).outputs == old(self).outputs,
+    {
+        self.requests.set_val(idx, r);
+        proof {
+            reveal(reqs_map);
+        }
+    }
+
+    /// Inserts or replaces `(id, r)` in the request table in O(1), changing nothing else.
+    fn insert_record(&mut self, id: RequestId, r: Request)
+        requires
+            old(self).requests.wf(),
+        ensures
+            final(self).requests.wf(),
+            final(self).spec_req_map() == old(self).spec_req_map().insert(id, r),
+            final(self).budget == old(self).budget,
+            final(self).stall == old(self).stall,
+            final(self).running == old(self).running,
+            final(self).group_batches == old(self).group_batches,
+            final(self).group_steps == old(self).group_steps,
+            final(self).step == old(self).step,
+            final(self).refused == old(self).refused,
+            final(self).now == old(self).now,
+            final(self).outputs == old(self).outputs,
+    {
+        let _ = self.requests.insert(id, r);
+        proof {
+            reveal(reqs_map);
+        }
+    }
+
+    /// Removes `id` from the request table in O(1), changing nothing else.
+    fn remove_record(&mut self, id: RequestId)
+        requires
+            old(self).requests.wf(),
+        ensures
+            final(self).requests.wf(),
+            final(self).spec_req_map() == old(self).spec_req_map().remove(id),
+            final(self).budget == old(self).budget,
+            final(self).stall == old(self).stall,
+            final(self).running == old(self).running,
+            final(self).group_batches == old(self).group_batches,
+            final(self).group_steps == old(self).group_steps,
+            final(self).step == old(self).step,
+            final(self).refused == old(self).refused,
+            final(self).now == old(self).now,
+            final(self).outputs == old(self).outputs,
+    {
+        let _ = self.requests.remove(&id);
+        proof {
+            reveal(reqs_map);
+        }
+    }
+
+    /// The record at dense index `idx` is the map's record of the key there.
+    proof fn lemma_record_at(&self, idx: int)
+        requires
+            self.requests.wf(),
+            0 <= idx < self.requests.keys_spec().len(),
+        ensures
+            self.requests.vals_spec().len() == self.requests.keys_spec().len(),
+            self.spec_req_map().dom().contains(self.requests.keys_spec()[idx]),
+            self.spec_req_map()[self.requests.keys_spec()[idx]] == self.requests.vals_spec()[idx],
+    {
+        reveal(reqs_map);
+        self.requests.lemma_wf_lens();
+        self.requests.lemma_map_view_at(idx);
+    }
+
+    /// Every request the map holds stands at a dense index of the table, and only there.
+    proof fn lemma_index_exists(&self, id: RequestId) -> (idx: int)
+        requires
+            self.requests.wf(),
+            self.spec_req_map().dom().contains(id),
+        ensures
+            0 <= idx < self.requests.keys_spec().len(),
+            self.requests.keys_spec()[idx] == id,
+            forall|k: int| 0 <= k < self.requests.keys_spec().len() && k != idx ==>
+                self.requests.keys_spec()[k] != id,
+    {
+        reveal(reqs_map);
+        self.requests.lemma_wf_facts();
+        assert(self.requests.keys_spec().contains(id));
+        choose|i: int| 0 <= i < self.requests.keys_spec().len() && self.requests.keys_spec()[i] == id
+    }
 }
 
 } // verus!
@@ -1716,6 +1898,19 @@ impl Scheduler {
         self.check(&batches)
     }
 
+    /// The candidates of the step's decision, each ascending: the ready requests (stated positions
+    /// waiting, a step to spare in their window, room on the group their next step may run on)
+    /// and the groups with room for a batch. Which of them compute, and how much, is the
+    /// schedule's answer ([`Scheduler::dispatch`]).
+    pub fn runnable(&self) -> (Vec<RequestId>, Vec<GroupId>) {
+        // Verified: every request is ready and lent once, every group has room, groups ascend.
+        let (mut requests, groups) = self.candidates();
+        // The request table's dense order carries no meaning; a schedule is lent the ready
+        // requests in id order.
+        requests.sort_unstable();
+        (requests, groups)
+    }
+
     /// The batches `decide` answers the step's decision with, each pick read back as the request
     /// or group it names.
     pub(crate) fn answered<F>(&self, decide: F) -> Vec<Batch>
@@ -1723,20 +1918,42 @@ impl Scheduler {
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
         let (requests, groups) = self.runnable();
+        // When every group has room, group pick index `i` is `i as GroupId` directly; otherwise
+        // map pick indices back through `self.running` without cloning `groups`.
+        let all_groups_free = groups.len() == self.running.len();
 
         Brand::new(|brand| {
-            let answer = decide(brand.lease(requests.clone()), brand.lease(groups.clone()));
+            let answer = decide(brand.lease(requests.clone()), brand.lease(groups));
             answer
                 .into_iter()
-                .map(|(group, work)| Batch {
-                    group: groups[brand.integer(group)],
-                    work: work
-                        .into_iter()
-                        .map(|(request, tokens)| Work {
-                            request: requests[brand.integer(request)],
-                            tokens: tokens.get(),
-                        })
-                        .collect(),
+                .map(|(group, work)| {
+                    let g_idx = brand.integer(group);
+                    let group = if all_groups_free {
+                        g_idx as GroupId
+                    } else {
+                        let mut free_seen = 0usize;
+                        let mut found = 0 as GroupId;
+                        for (g, &cnt) in self.running.iter().enumerate() {
+                            if cnt < self.budget.queue_depth {
+                                if free_seen == g_idx {
+                                    found = g as GroupId;
+                                    break;
+                                }
+                                free_seen += 1;
+                            }
+                        }
+                        found
+                    };
+                    Batch {
+                        group,
+                        work: work
+                            .into_iter()
+                            .map(|(request, tokens)| Work {
+                                request: requests[brand.integer(request)],
+                                tokens: tokens.get(),
+                            })
+                            .collect(),
+                    }
                 })
                 .collect()
         })
@@ -1781,17 +1998,23 @@ impl Scheduler {
                     steps.len()
                 ));
             }
-            if steps.windows(2).any(|pair| pair[0] >= pair[1]) {
-                return Err(format!("group {g} steps {steps:?} do not ascend"));
-            }
-            if steps.iter().any(|&step| step >= self.step) {
-                return Err(format!(
-                    "group {g} steps {steps:?} reach the next decision's step {}",
-                    self.step
-                ));
+            let mut prev_step: Option<u64> = None;
+            for &step in steps.iter() {
+                if let Some(prev) = prev_step
+                    && prev >= step
+                {
+                    return Err(format!("group {g} steps {steps:?} do not ascend"));
+                }
+                if step >= self.step {
+                    return Err(format!(
+                        "group {g} steps {steps:?} reach the next decision's step {}",
+                        self.step
+                    ));
+                }
+                prev_step = Some(step);
             }
         }
-        for (id, req) in &self.requests {
+        for (id, req) in self.requests.iter() {
             if req.in_flight > self.budget.call_window {
                 return Err(format!(
                     "request {id} in_flight {} exceeds call_window {}",

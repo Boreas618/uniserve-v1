@@ -42,9 +42,7 @@ pub proof fn lemma_sched_inv_safety(s: Scheduler)
             None => entry.2 == 0,
         }
     } by {
-        lemma_reqs_dom_index(s.requests@, r);
-        let i = choose|i: int| 0 <= i < s.requests@.len() && s.requests@[i].0 == r;
-        lemma_reqs_map_at(s.requests@, i);
+        assert(s.spec_req_map().dom().contains(r));
     };
 }
 
