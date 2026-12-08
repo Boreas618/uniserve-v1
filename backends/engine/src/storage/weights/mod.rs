@@ -91,7 +91,7 @@ use weights::{RetainedWeights, Shape, Tensor, WeightKey};
 
 use self::convert::Converter;
 pub(crate) use self::layout::refusal;
-use self::layout::{allocation_bytes, byte_length, packed_offset, weight_name};
+use self::layout::{byte_length, packed_offset, rounded_allocation_bytes, weight_name};
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
 use crate::storage::client::{StorageClient, byte_tensor};
@@ -1431,7 +1431,7 @@ impl WeightStore {
         length: usize,
         write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
     ) -> Result<Mapping> {
-        let allocation = allocation_bytes(length, self.granularity).ok_or_else(|| {
+        let allocation = rounded_allocation_bytes(length, self.granularity).ok_or_else(|| {
             Error::Invalid(format!(
                 "a weight of {length} bytes has no allocation of whole multiples of {}",
                 self.granularity
@@ -1626,7 +1626,7 @@ impl WeightStore {
     /// Allocates an unpublished whole-granularity Storage Server allocation for a read-only store
     /// and maps it writable so the caller can populate it before re-mapping read-only.
     fn allocate_ephemeral_own(&self, length: usize) -> Result<(u64, OwnedFd, usize, Arc<Storage>)> {
-        let allocation = allocation_bytes(length, self.granularity).ok_or_else(|| {
+        let allocation = rounded_allocation_bytes(length, self.granularity).ok_or_else(|| {
             Error::Invalid(format!(
                 "a weight of {length} bytes has no allocation of whole multiples of {}",
                 self.granularity
@@ -1919,7 +1919,7 @@ impl WeightStore {
                     length,
                 })
             } else {
-                allocation_bytes(length, self.granularity)
+                rounded_allocation_bytes(length, self.granularity)
                     .ok_or_else(|| {
                         refusal(
                             key,
@@ -2276,8 +2276,13 @@ impl Drop for WeightStore {
         drop(dropped_mappings);
         drop(dropped_packs);
         if !freed_ephemeral.is_empty() {
-            let _ = platform::reclaim::flush();
-            let _ = self.free_storages(freed_ephemeral);
+            let client = Arc::clone(&self.client);
+            crate::reaper::run(move || {
+                let _ = platform::reclaim::flush();
+                let _ = client.call("freeing unpublished candidate weight storages", |client| {
+                    client.put(freed_ephemeral.clone(), Vec::new())
+                });
+            });
         }
     }
 }

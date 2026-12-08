@@ -110,15 +110,15 @@ fn is_resource_refusal(error: &Error) -> bool {
 /// RAII guard ensuring a temporary record retained by this rank's scope (such as a packed
 /// `SmallBlob`) deterministically ends retention on any error path before `WeightStore::with_record`
 /// consumes and releases it.
-struct RetainedRecordGuard<'a> {
-    client: &'a super::client::StorageClient,
+struct RetainedRecordGuard {
+    client: Arc<super::client::StorageClient>,
     key: Option<Key>,
 }
 
-impl<'a> RetainedRecordGuard<'a> {
-    fn new(client: &'a super::client::StorageClient, key: Key) -> Self {
+impl RetainedRecordGuard {
+    fn new(client: &Arc<super::client::StorageClient>, key: Key) -> Self {
         Self {
-            client,
+            client: Arc::clone(client),
             key: Some(key),
         }
     }
@@ -129,13 +129,16 @@ impl<'a> RetainedRecordGuard<'a> {
     }
 }
 
-impl Drop for RetainedRecordGuard<'_> {
+impl Drop for RetainedRecordGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let _ = self.client.end_retention(
-                &BTreeSet::from([key]),
-                "releasing temporary small direct weight blob on error",
-            );
+            let client = Arc::clone(&self.client);
+            crate::reaper::run(move || {
+                let _ = client.end_retention(
+                    &BTreeSet::from([key]),
+                    "releasing temporary small direct weight blob on error",
+                );
+            });
         }
     }
 }
@@ -993,10 +996,6 @@ fn try_derive_local_copy(
                 for mapping in imported_source_storages.into_values() {
                     let _ = mapping.release_mapping();
                 }
-                // Protocol < v53 falls back cleanly to `store.derive_tensor`.
-                if matches!(error, Error::Interface(_)) {
-                    return Ok(None);
-                }
                 return Err(error);
             }
         };
@@ -1249,16 +1248,16 @@ fn retain_sources(
 
 /// RAII guard that frees any unpublished storage IDs allocated by this rank if an error occurs
 /// before `Request::Put` takes ownership of them.
-struct UnpublishedStorages<'a> {
-    store: &'a WeightStore,
+struct UnpublishedStorages {
+    client: Arc<super::client::StorageClient>,
     ids: Vec<Option<u64>>,
     extra: Option<u64>,
 }
 
-impl<'a> UnpublishedStorages<'a> {
-    fn new(store: &'a WeightStore, ids: Vec<u64>, extra: Option<u64>) -> Self {
+impl UnpublishedStorages {
+    fn new(store: &WeightStore, ids: Vec<u64>, extra: Option<u64>) -> Self {
         Self {
-            store,
+            client: Arc::clone(store.client()),
             ids: ids.into_iter().map(Some).collect(),
             extra,
         }
@@ -1273,37 +1272,42 @@ impl<'a> UnpublishedStorages<'a> {
     }
 }
 
-impl Drop for UnpublishedStorages<'_> {
+impl Drop for UnpublishedStorages {
     fn drop(&mut self) {
         let mut remaining: Vec<u64> = self.ids.iter_mut().filter_map(Option::take).collect();
         if let Some(extra) = self.extra.take() {
             remaining.push(extra);
         }
         if !remaining.is_empty() {
-            let _ = self.store.free_storages(remaining);
+            let client = Arc::clone(&self.client);
+            crate::reaper::run(move || {
+                let _ = client.call("freeing unpublished weight storages", |client| {
+                    client.put(remaining.clone(), Vec::new())
+                });
+            });
         }
     }
 }
 
 /// RAII guard for a rank's pre-allocated `Sharing::Private` reusable wave staging tensor.
 /// Releases the device mapping before ending Storage Server retention on normal exit or error.
-struct ReusableStaging<'a> {
-    store: &'a WeightStore,
+struct ReusableStaging {
+    client: Arc<super::client::StorageClient>,
     key: Key,
     capacity: u64,
     mapping: Option<Arc<super::allocation::Storage>>,
     retained: bool,
 }
 
-impl<'a> ReusableStaging<'a> {
+impl ReusableStaging {
     fn new(
-        store: &'a WeightStore,
+        store: &WeightStore,
         key: Key,
         capacity: u64,
         mapping: Arc<super::allocation::Storage>,
     ) -> Self {
         Self {
-            store,
+            client: Arc::clone(store.client()),
             key,
             capacity,
             mapping: Some(mapping),
@@ -1331,7 +1335,7 @@ impl<'a> ReusableStaging<'a> {
         };
         let ended = if self.retained {
             self.retained = false;
-            self.store.client().end_retention(
+            self.client.end_retention(
                 &BTreeSet::from([self.key]),
                 "releasing reusable conversion wave staging",
             )
@@ -1343,15 +1347,19 @@ impl<'a> ReusableStaging<'a> {
     }
 }
 
-impl Drop for ReusableStaging<'_> {
+impl Drop for ReusableStaging {
     fn drop(&mut self) {
         drop(self.mapping.take());
         if self.retained {
             self.retained = false;
-            let _ = self.store.client().end_retention(
-                &BTreeSet::from([self.key]),
-                "releasing reusable conversion wave staging on drop",
-            );
+            let client = Arc::clone(&self.client);
+            let key = self.key;
+            crate::reaper::run(move || {
+                let _ = client.end_retention(
+                    &BTreeSet::from([key]),
+                    "releasing reusable conversion wave staging on drop",
+                );
+            });
         }
     }
 }
@@ -1391,7 +1399,7 @@ fn plan_small_packs(blob: &SmallBlob, gran: u64) -> Vec<Vec<(usize, u64, u64, u6
 fn finish_small_packs(
     store: &WeightStore,
     blob: &SmallBlob,
-    blob_guard: Option<&mut RetainedRecordGuard<'_>>,
+    blob_guard: Option<&mut RetainedRecordGuard>,
     targets: &[(&WeightKey, Key, storage::manifest::Storage)],
     packs: &[Vec<(usize, u64, u64, u64)>],
     allocated: Vec<(u64, StorageRecord, OwnedFd)>,
@@ -1483,7 +1491,7 @@ fn finish_small_packs(
 fn unpack_small_blob(
     store: &WeightStore,
     blob: &SmallBlob,
-    blob_guard: Option<&mut RetainedRecordGuard<'_>>,
+    blob_guard: Option<&mut RetainedRecordGuard>,
     targets: &[(&WeightKey, Key, storage::manifest::Storage)],
     outcome: &mut Derived,
 ) -> Result<()> {
@@ -1611,7 +1619,7 @@ fn convert_host_waves(
     rank: usize,
     shared: &host::Plan,
     small_blob: Option<&SmallBlob>,
-    small_blob_guard: Option<&mut RetainedRecordGuard<'_>>,
+    small_blob_guard: Option<&mut RetainedRecordGuard>,
     targets: &[(&WeightKey, Key, storage::manifest::Storage)],
     wave_guard: host::WaveParticipant,
     outcome: &mut Derived,
@@ -1793,16 +1801,22 @@ fn convert_host_waves(
         )?;
     }
 
-    // Map the reusable index scratch once and upload every unique `weights::Runs` table once.
+    // Map the reusable index scratch once and upload every unique `weights::Runs` table once
+    // with a single batched stream wait.
     let index_mapping = store.map_writable(&index_descriptor, index_record.bytes as usize)?;
     let mut uploaded_runs: HashMap<usize, DeviceRuns> = HashMap::with_capacity(unique_runs.len());
     {
         let base = index_mapping.lease();
+        let mut pending = platform::Event::recording(store.stream());
         for (ptr, runs, offset) in &unique_runs {
             let slice = base.slice(*offset, Converter::index_bytes(runs))?;
-            let device_runs = converter.upload(runs, &slice, store.stream())?;
+            let (device_runs, copy_event) = converter.upload_async(runs, &slice, store.stream())?;
+            if let Some(event) = copy_event {
+                pending.join(event)?;
+            }
             uploaded_runs.insert(*ptr, device_runs);
         }
+        pending.wait()?;
     }
 
     // Negotiate reusable staging across all converting ranks BEFORE Wave 0. If any rank fell back
@@ -1874,7 +1888,6 @@ fn convert_host_waves(
                             target_mappings.push(store.map_writable(fd, record.bytes as usize)?);
                         }
 
-                        let wave_started = std::time::Instant::now();
                         if decision.is_reusable() {
                             let staging = reusable_staging.as_ref().ok_or_else(|| {
                                 Error::Invariant(
@@ -1964,13 +1977,6 @@ fn convert_host_waves(
                             mapping.release_mapping()?;
                         }
                         cursor = range.end;
-                        if cursor < conversions.len() {
-                            let pause = wave_started.elapsed().saturating_mul(4).clamp(
-                                std::time::Duration::from_millis(4),
-                                std::time::Duration::from_millis(120),
-                            );
-                            std::thread::sleep(pause);
-                        }
                     }
                     wave_seq += 1;
                 }
@@ -2532,5 +2538,7 @@ fn read_host(store: &WeightStore, key: Key) -> Result<Option<String>> {
     std::fs::File::from(descriptor)
         .read_exact_at(&mut bytes, tensor.offset)
         .map_err(|error| Error::Invalid(format!("reading a weights manifest: {error}")))?;
-    Ok(String::from_utf8(bytes).ok())
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| Error::Invalid(format!("weights manifest is not valid UTF-8: {error}")))
 }

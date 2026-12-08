@@ -189,16 +189,9 @@ impl Blocks {
         self.viewed(layer, name, true)
     }
 
-    /// The view of [`Blocks::field`], its entries' extents flattened when `flat`.
-    fn viewed(
-        &self,
-        layer: usize,
-        name: &str,
-        flat: bool,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
-        let arena = self.view(layer)?;
-        let index = self
-            .layout
+    /// Resolves field `name`'s part index inside `self.layout.parts`.
+    fn field_index(&self, name: &str) -> Result<usize> {
+        self.layout
             .parts
             .iter()
             .position(|part| part.name == name)
@@ -207,7 +200,18 @@ impl Blocks {
                     "the appended context {} keeps no field `{name}`",
                     self.layout.name
                 ))
-            })?;
+            })
+    }
+
+    /// The view of [`Blocks::field`], its entries' extents flattened when `flat`.
+    fn viewed(
+        &self,
+        layer: usize,
+        name: &str,
+        flat: bool,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let arena = self.view(layer)?;
+        let index = self.field_index(name)?;
         let part = &self.layout.parts[index];
         let element = ops::abi::bytes(part.dtype)
             .filter(|size| *size > 0)
@@ -265,17 +269,7 @@ impl Blocks {
     ///
     /// A field the context does not declare, or a layer it does not keep.
     pub fn step_entries(&self, layer: usize, name: &str) -> Result<Option<Tensor>> {
-        let index = self
-            .layout
-            .parts
-            .iter()
-            .position(|part| part.name == name)
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "the appended context {} keeps no field `{name}`",
-                    self.layout.name
-                ))
-            })?;
+        let index = self.field_index(name)?;
         let Some(Some(entries)) = self.entries.get(index) else {
             return Ok(None);
         };

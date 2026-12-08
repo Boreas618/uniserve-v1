@@ -614,7 +614,18 @@ impl CacheLayout {
                         for layer in 0..appended.layers {
                             for part in &appended.parts {
                                 let tensor = format!("{}/{layer}/{}", appended.name, part.name);
-                                let mut described = part.described(self.positions, &tensor)?;
+                                let Some(mut described) = part.described(self.positions, &tensor)
+                                else {
+                                    tracing::warn!(
+                                        class,
+                                        context = %appended.name,
+                                        field = %part.name,
+                                        dtype = ?part.dtype,
+                                        "skipping appended class from handoff UnitLayout: field \
+                                         cannot be described in copy manifest"
+                                    );
+                                    return None;
+                                };
                                 described.offset += appended.layer_offset(layer);
                                 parts.push(described);
                             }
@@ -633,7 +644,17 @@ impl CacheLayout {
                             for page in fields {
                                 let tensor =
                                     format!("{}/{layer}/{}", overwritten.name, page.field.name);
-                                let mut described = page.described(&tensor)?;
+                                let Some(mut described) = page.described(&tensor) else {
+                                    tracing::warn!(
+                                        class,
+                                        context = %overwritten.name,
+                                        field = %page.field.name,
+                                        dtype = ?page.field.dtype,
+                                        "skipping overwritten class from handoff UnitLayout: \
+                                         field cannot be described in copy manifest"
+                                    );
+                                    return None;
+                                };
                                 described.offset += offsets.next()?;
                                 parts.push(described);
                             }

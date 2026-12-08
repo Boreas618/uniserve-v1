@@ -15,7 +15,10 @@ use crate::error::{Error, Result, report};
 /// A weight's length is its shape's, so it is a whole multiple of the granularity only by
 /// accident: an embedding of 622329856 bytes against a granularity of 2097152 is refused by
 /// the import unless its allocation is rounded.
-pub(super) fn allocation_bytes(length: usize, granularity: usize) -> Option<usize> {
+/// Rounds a weight's byte length `length` up to a whole multiple of `granularity` (mapping `0` to
+/// `Some(0)`, unlike [`crate::storage::capacity::CapacityPlanner::allocation_bytes`] which maps
+/// non-empty pool bytes to at least one granularity). Returns `None` on overflow.
+pub(super) fn rounded_allocation_bytes(length: usize, granularity: usize) -> Option<usize> {
     length.div_ceil(granularity).checked_mul(granularity)
 }
 

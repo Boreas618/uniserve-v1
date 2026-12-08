@@ -17,7 +17,7 @@ use platform::{
 use tensor::{DType, Tensor};
 
 use super::arena::ARENA;
-use super::layout::{Appended, MAX_ALIGN};
+use super::layout::{Appended, CacheLayout, MAX_ALIGN};
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
 use crate::storage::exclusive::{ExclusiveConfig, ExclusiveStorage};
@@ -162,6 +162,7 @@ impl SplitPerPageArray {
         elem_bytes: usize,
         fill_word: u32,
         stream: &Stream,
+        init: &mut Event<Recording>,
     ) -> Result<Self> {
         let g = DualMapping::granularity(device)?;
         let immut_va_bytes = layout
@@ -226,21 +227,20 @@ impl SplitPerPageArray {
         }
         let mapping = Arc::new(mapping);
 
-        // Initialize every mapped entry (immutable prefix via Lease<ReadWrite>, mutable via RW Lease).
-        let mut issued = Event::recording(stream);
+        // Initialize every mapped entry (immutable prefix via Lease<ReadWrite>, mutable via RW
+        // Lease), joining leases into `init` so they stay alive until the caller synchronizes.
         if immut_mapped_bytes > 0 {
             let rw = mapping.segment_write_lease(1)?;
-            issued.join(match elem_bytes {
+            init.join(match elem_bytes {
                 1 => platform::fill_u8(&rw, fill_word as u8, stream)?,
                 _ => platform::fill_u32(&rw, fill_word, stream)?,
             })?;
         }
         let mut_lease = mapping.segment_ro_lease(mut_segment)?;
-        issued.join(match elem_bytes {
+        init.join(match elem_bytes {
             1 => platform::fill_u8(&mut_lease, fill_word as u8, stream)?,
             _ => platform::fill_u32(&mut_lease, fill_word, stream)?,
         })?;
-        drop(issued);
 
         Ok(Self {
             device,
@@ -417,34 +417,15 @@ impl SplitPerPageArray {
         Ok((dst, src_lease))
     }
 
-    fn copy_range(
+    fn copy_range_with(
         &self,
-        batch: &mut CopyBatch,
         target: u64,
         source: u64,
         count: u64,
+        push: &mut impl FnMut(EntryDst, Lease) -> Result<()>,
     ) -> Result<()> {
         let (dst, src) = self.resolve_copy_range(target, source, count)?;
-        match dst {
-            EntryDst::Write(write) => batch.push(write, src)?,
-            EntryDst::Lease(lease) => batch.push(lease, src)?,
-        }
-        Ok(())
-    }
-
-    fn copy_range_sm(
-        &self,
-        batch: &mut SmCopyBatch,
-        target: u64,
-        source: u64,
-        count: u64,
-    ) -> Result<()> {
-        let (dst, src) = self.resolve_copy_range(target, source, count)?;
-        match dst {
-            EntryDst::Write(write) => batch.push(write, src)?,
-            EntryDst::Lease(lease) => batch.push(lease, src)?,
-        }
-        Ok(())
+        push(dst, src)
     }
 }
 
@@ -490,17 +471,15 @@ pub(crate) struct PerPage {
 }
 
 impl PerPage {
-    /// Creates 2 MiB VMM-aligned per-page state for appended class `class` over `immut_pages`
-    /// immutable pages and `mut_pages` mutable pages.
-    pub(crate) fn new(
+    fn open_split(
         class: u8,
         appended: &Appended,
         positions: u32,
         (immut_pages, mut_pages): (usize, usize),
-        device: Option<(DeviceId, &Stream)>,
+        device: Option<(DeviceId, &Stream, &mut Event<Recording>)>,
     ) -> Result<Self> {
-        let granularity = match device {
-            Some((dev, _)) => DualMapping::granularity(dev)?,
+        let granularity = match &device {
+            Some((dev, ..)) => DualMapping::granularity(*dev)?,
             None => MAX_ALIGN as usize,
         };
         let layout = PerPageLayout::new(
@@ -513,13 +492,15 @@ impl PerPage {
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
 
         let backing = match device {
-            Some((dev, stream)) => {
-                let written = SplitPerPageArray::open(dev, layout, 1, 0, stream)?;
+            Some((dev, stream, init)) => {
+                let written = SplitPerPageArray::open(dev, layout, 1, 0, stream, init)?;
                 let scales = scaled_parts
                     .iter()
                     .map(|&scaled| {
                         scaled
-                            .then(|| SplitPerPageArray::open(dev, layout, 4, UNIT_SCALE, stream))
+                            .then(|| {
+                                SplitPerPageArray::open(dev, layout, 4, UNIT_SCALE, stream, init)
+                            })
                             .transpose()
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -538,48 +519,82 @@ impl PerPage {
         })
     }
 
-    /// Creates per-page state for a single mutable arena of `indices` pages backed by `taken`:
+    /// Creates 2 MiB VMM-aligned per-page state for appended class `class` over `immut_pages`
+    /// immutable pages and `mut_pages` mutable pages.
+    pub(crate) fn new(
+        class: u8,
+        appended: &Appended,
+        positions: u32,
+        (immut_pages, mut_pages): (usize, usize),
+        device: Option<(DeviceId, &Stream)>,
+    ) -> Result<Self> {
+        match device {
+            Some((dev, stream)) => {
+                let mut init = Event::recording(stream);
+                let state = Self::open_split(
+                    class,
+                    appended,
+                    positions,
+                    (immut_pages, mut_pages),
+                    Some((dev, stream, &mut init)),
+                )?;
+                init.wait()?;
+                Ok(state)
+            }
+            None => Self::open_split(class, appended, positions, (immut_pages, mut_pages), None),
+        }
+    }
+
+    /// Creates per-page state for an arena of `indices` pages backed by `taken`:
     /// when `taken.owner` retains storage at a Storage Server, E4M3 scale planes are taken from it
     /// (`arena.scale/{class}/{part}`) under the region's identity so every epoch mapping the
-    /// region shares them and handoff copies reach them; a process-local owner uses [`Self::new`].
+    /// region shares them and handoff copies reach them; a process-local owner uses [`Self::open_split`].
+    /// All initialization fills are joined into `init` so their leases stay alive until the caller
+    /// waits on `init`.
     pub(crate) fn open_shared(
         class: u8,
         appended: &Appended,
         positions: u32,
         indices: usize,
         taken: &Taken<'_>,
+        init: &mut Event<Recording>,
     ) -> Result<Self> {
-        let probe_name = format!("{ARENA}.written/{class}");
-        let probe = ExclusiveConfig {
-            name: &probe_name,
+        if taken.owner.is_local() {
+            return Self::open_split(
+                class,
+                appended,
+                positions,
+                (0, indices),
+                Some((taken.device, taken.stream, init)),
+            );
+        }
+
+        let written_name = format!("{ARENA}.written/{class}");
+        let written_config = ExclusiveConfig {
+            name: &written_name,
             device: taken.device,
             bytes: indices.max(1),
             access: taken.peers,
             epoch: taken.epoch,
         };
-        if taken.owner.key(&probe)?.is_none() {
-            return Self::new(
-                class,
-                appended,
-                positions,
-                (0, indices),
-                Some((taken.device, taken.stream)),
-            );
-        }
-
         let granularity = DualMapping::granularity(taken.device)?;
         let layout = PerPageLayout::new(0, indices, appended.align, positions, granularity)?;
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
 
-        // The fills span each storage's `indices` entries; the caller drains the stream before a
-        // reader addresses them, and each fill holds its storage until then. State an earlier
-        // epoch of the region created keeps its pages' flags and scales.
-        let (written, created) = taken.owner.exclusive(&[probe])?.pop().ok_or_else(|| {
-            Error::Invariant("a class's written flags' storage is missing".into())
-        })?;
+        // The fills span each storage's `indices` entries; the caller waits on `init` before a
+        // reader addresses them, keeping every fill's lease alive until completion. State an
+        // earlier epoch of the region created keeps its pages' flags and scales.
+        let (written, created) =
+            taken
+                .owner
+                .exclusive(&[written_config])?
+                .pop()
+                .ok_or_else(|| {
+                    Error::Invariant("a class's written flags' storage is missing".into())
+                })?;
         if created {
             let flags = written.lease().slice(0, indices as u64)?;
-            drop(platform::fill_u8(&flags, 0, taken.stream)?);
+            init.join(platform::fill_u8(&flags, 0, taken.stream)?)?;
         }
 
         let mut scales = Vec::with_capacity(appended.parts.len());
@@ -606,7 +621,7 @@ impl PerPage {
                 .ok_or_else(|| Error::Invariant("a scale plane's storage is missing".into()))?;
             if created {
                 let entries = storage.lease().slice(0, 4 * indices as u64)?;
-                drop(platform::fill_u32(&entries, UNIT_SCALE, taken.stream)?);
+                init.join(platform::fill_u32(&entries, UNIT_SCALE, taken.stream)?)?;
             }
             scales.push(Some(storage));
             scale_keys.push(key);
@@ -785,6 +800,46 @@ impl PerPage {
         }
     }
 
+    fn push_move_range_with(
+        &self,
+        target: u64,
+        source: u64,
+        count: u64,
+        push: &mut impl FnMut(EntryDst, Lease) -> Result<()>,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        match &self.backing {
+            PerPageBacking::Meta => Ok(()),
+            PerPageBacking::Shared {
+                written, scales, ..
+            } => {
+                push(
+                    EntryDst::Lease(written.lease().slice(target, count)?),
+                    written.lease().slice(source, count)?,
+                )?;
+                let scale_bytes = count
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::Invalid("scale range copy bytes overflow u64".into()))?;
+                for scale in scales.iter().flatten() {
+                    push(
+                        EntryDst::Lease(scale.lease().slice(4 * target, scale_bytes)?),
+                        scale.lease().slice(4 * source, scale_bytes)?,
+                    )?;
+                }
+                Ok(())
+            }
+            PerPageBacking::Split { written, scales } => {
+                written.copy_range_with(target, source, count, push)?;
+                for arr in scales.iter().flatten() {
+                    arr.copy_range_with(target, source, count, push)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Pushes coalesced per-page metadata copies for `count` contiguous pages
     /// (`source..source + count` -> `target..target + count`) onto `batch`.
     pub(crate) fn push_move_range(
@@ -794,37 +849,13 @@ impl PerPage {
         source: u64,
         count: u64,
     ) -> Result<()> {
-        if count == 0 {
-            return Ok(());
-        }
-        match &self.backing {
-            PerPageBacking::Meta => Ok(()),
-            PerPageBacking::Shared {
-                written, scales, ..
-            } => {
-                batch.push(
-                    written.lease().slice(target, count)?,
-                    written.lease().slice(source, count)?,
-                )?;
-                let scale_bytes = count
-                    .checked_mul(4)
-                    .ok_or_else(|| Error::Invalid("scale range copy bytes overflow u64".into()))?;
-                for scale in scales.iter().flatten() {
-                    batch.push(
-                        scale.lease().slice(4 * target, scale_bytes)?,
-                        scale.lease().slice(4 * source, scale_bytes)?,
-                    )?;
-                }
-                Ok(())
+        self.push_move_range_with(target, source, count, &mut |dst, src| {
+            match dst {
+                EntryDst::Write(write) => batch.push(write, src)?,
+                EntryDst::Lease(lease) => batch.push(lease, src)?,
             }
-            PerPageBacking::Split { written, scales } => {
-                written.copy_range(batch, target, source, count)?;
-                for arr in scales.iter().flatten() {
-                    arr.copy_range(batch, target, source, count)?;
-                }
-                Ok(())
-            }
-        }
+            Ok(())
+        })
     }
 
     /// Pushes per-page metadata copies for a page move (`source` -> `target`) onto `batch`.
@@ -834,9 +865,7 @@ impl PerPage {
     }
 
     /// Pushes coalesced per-page metadata copies for `count` contiguous pages
-    /// (`source..source + count` -> `target..target + count`) onto a shared [`SmCopyBatch`] so
-    /// `Publisher` and `move_pages` carry `written` flags and FP8 `scales` in one descriptor per
-    /// multi-layer KV block (`pdl = false`).
+    /// (`source..source + count` -> `target..target + count`) onto a shared [`SmCopyBatch`].
     pub(crate) fn push_sm_move_range(
         &self,
         batch: &mut SmCopyBatch,
@@ -844,58 +873,62 @@ impl PerPage {
         source: u64,
         count: u64,
     ) -> Result<()> {
-        if count == 0 {
-            return Ok(());
-        }
-        match &self.backing {
-            PerPageBacking::Meta => Ok(()),
-            PerPageBacking::Shared {
-                written, scales, ..
-            } => {
-                batch.push(
-                    written.lease().slice(target, count)?,
-                    written.lease().slice(source, count)?,
-                )?;
-                let scale_bytes = count
-                    .checked_mul(4)
-                    .ok_or_else(|| Error::Invalid("scale range copy bytes overflow u64".into()))?;
-                for scale in scales.iter().flatten() {
-                    batch.push(
-                        scale.lease().slice(4 * target, scale_bytes)?,
-                        scale.lease().slice(4 * source, scale_bytes)?,
-                    )?;
-                }
-                Ok(())
+        self.push_move_range_with(target, source, count, &mut |dst, src| {
+            match dst {
+                EntryDst::Write(write) => batch.push(write, src)?,
+                EntryDst::Lease(lease) => batch.push(lease, src)?,
             }
-            PerPageBacking::Split { written, scales } => {
-                written.copy_range_sm(batch, target, source, count)?;
-                for arr in scales.iter().flatten() {
-                    arr.copy_range_sm(batch, target, source, count)?;
-                }
-                Ok(())
-            }
-        }
+            Ok(())
+        })
     }
+}
 
-    /// Pushes per-page metadata copies (`source` -> `target`) onto a shared [`SmCopyBatch`] so
-    /// `Publisher` carries `written` flags and FP8 `scales` in the same batched SM copy launch
-    /// (`pdl = false`).
-    pub(crate) fn push_sm_move(
-        &self,
-        batch: &mut SmCopyBatch,
-        target: u64,
-        source: u64,
-    ) -> Result<()> {
-        self.push_sm_move_range(batch, target, source, 1)
+/// Pushes matching appended-class per-page `written`/`scales` copies for an intra-arena block
+/// move (`from_off -> to_off`, `bytes`) via `push_range(meta, target_idx, source_idx, count)`.
+///
+/// When `explicit_class` is `Some(class)`, routes strictly to that class; otherwise falls back to
+/// matching classes whose block byte size and alignment agree with `(from_off, to_off, bytes)`.
+pub(crate) fn push_matching_moves(
+    layout: &CacheLayout,
+    per_page: &[PerPage],
+    explicit_class: Option<u8>,
+    (from_off, to_off, bytes): (u64, u64, u64),
+    mut push_range: impl FnMut(&PerPage, u64, u64, u64) -> Result<()>,
+) -> Result<()> {
+    for meta in per_page {
+        if let Some(target_class) = explicit_class
+            && meta.class != target_class
+        {
+            continue;
+        }
+        let Some((_, appended)) = layout.appended().find(|(class, _)| *class == meta.class) else {
+            continue;
+        };
+        if appended.block_bytes() != bytes
+            || !from_off.is_multiple_of(appended.align)
+            || !to_off.is_multiple_of(appended.align)
+        {
+            continue;
+        }
+        if appended.bytes == appended.align && appended.layers > 0 {
+            let source = from_off / appended.align;
+            let target = to_off / appended.align;
+            push_range(meta, target, source, u64::from(appended.layers))?;
+        } else {
+            for layer in 0..appended.layers {
+                let offset = appended.layer_offset(layer);
+                let source = (from_off + offset) / appended.align;
+                let target = (to_off + offset) / appended.align;
+                push_range(meta, target, source, 1)?;
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::c_void;
-
-    use platform::{Device, LaunchConfig, Library};
-
+    use super::super::fault_probe;
     use super::*;
 
     #[test]
@@ -957,105 +990,6 @@ mod tests {
         assert!(PerPageLayout::new(0, 1 << 30, 1 << 34, 64, g).is_err());
     }
 
-    const WRITE_PTX: &[u8] = b"\
-.version 7.0
-.target sm_80
-.address_size 64
-
-.visible .entry write_u8(.param .u64 p_dst, .param .u32 p_val)
-{
-    .reg .b64 %rd0;
-    .reg .b32 %r0;
-    ld.param.u64 %rd0, [p_dst];
-    ld.param.u32 %r0, [p_val];
-    st.global.u8 [%rd0], %r0;
-    ret;
-}
-
-.visible .entry write_u32(.param .u64 p_dst, .param .u32 p_val)
-{
-    .reg .b64 %rd0;
-    .reg .b32 %r0;
-    ld.param.u64 %rd0, [p_dst];
-    ld.param.u32 %r0, [p_val];
-    st.global.u32 [%rd0], %r0;
-    ret;
-}
-";
-
-    fn launch_write_u8(
-        device: DeviceId,
-        stream: &Stream,
-        mut addr: u64,
-        mut val: u32,
-    ) -> platform::Result<()> {
-        let handle = Device::new(device)?;
-        let lib = Library::load(&handle, WRITE_PTX)?;
-        let kernel = lib.kernel("write_u8")?;
-        let mut params: [*mut c_void; 2] = [
-            std::ptr::from_mut(&mut addr).cast(),
-            std::ptr::from_mut(&mut val).cast(),
-        ];
-        // SAFETY: `params` matches `write_u8(u64, u32)`.
-        unsafe {
-            kernel.launch_ex(
-                stream,
-                &LaunchConfig::new([1, 1, 1], [1, 1, 1]),
-                &mut params,
-            )
-        }?;
-        stream.synchronize()
-    }
-
-    fn launch_write_u32(
-        device: DeviceId,
-        stream: &Stream,
-        mut addr: u64,
-        mut val: u32,
-    ) -> platform::Result<()> {
-        let handle = Device::new(device)?;
-        let lib = Library::load(&handle, WRITE_PTX)?;
-        let kernel = lib.kernel("write_u32")?;
-        let mut params: [*mut c_void; 2] = [
-            std::ptr::from_mut(&mut addr).cast(),
-            std::ptr::from_mut(&mut val).cast(),
-        ];
-        // SAFETY: `params` matches `write_u32(u64, u32)`.
-        unsafe {
-            kernel.launch_ex(
-                stream,
-                &LaunchConfig::new([1, 1, 1], [1, 1, 1]),
-                &mut params,
-            )
-        }?;
-        stream.synchronize()
-    }
-
-    fn assert_illegal_address(err: platform::Error, label: &str) {
-        match err {
-            platform::Error::Driver { code: 700, .. } => {}
-            other => panic!("{label}: expected CUDA_ERROR_ILLEGAL_ADDRESS (700), got {other:?}"),
-        }
-    }
-
-    fn run_child(test_name: &str, mode_env: &str, mode: &str) {
-        let exe = std::env::current_exe().expect("current test binary");
-        let output = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg(test_name)
-            .arg("--ignored")
-            .arg("--nocapture")
-            .env(mode_env, mode)
-            .output()
-            .expect("spawn child test process");
-        assert!(
-            output.status.success(),
-            "child {test_name} ({mode}) failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-
     fn scaled_appended() -> (super::super::layout::CacheLayout, Appended) {
         use crate::storage::context::{ContextLayout, StateField};
         let field = |name: &str| StateField {
@@ -1095,20 +1029,25 @@ mod tests {
             let w_addr = ops::operand(&written).unwrap().address();
             let s_addr = ops::operand(k_scales).unwrap().address();
             let err = match mode.as_str() {
-                "write_immut_written" => launch_write_u8(device, &stream, w_addr + 10, 1)
+                "write_immut_written" => fault_probe::write_u8(device, &stream, w_addr + 10, 1)
                     .expect_err("kernel write to immutable written must fault"),
                 "write_immut_scales" => {
-                    launch_write_u32(device, &stream, s_addr + 10 * 4, 3.0_f32.to_bits())
+                    fault_probe::write_u32(device, &stream, s_addr + 10 * 4, 3.0_f32.to_bits())
                         .expect_err("kernel write to immutable scales must fault")
                 }
                 "write_scales_guard_gap" => {
                     let gap_index = (g / 4 + 16) as u64;
-                    launch_write_u32(device, &stream, s_addr + gap_index * 4, 2.0_f32.to_bits())
-                        .expect_err("kernel write to scales guard gap must fault")
+                    fault_probe::write_u32(
+                        device,
+                        &stream,
+                        s_addr + gap_index * 4,
+                        2.0_f32.to_bits(),
+                    )
+                    .expect_err("kernel write to scales guard gap must fault")
                 }
                 other => panic!("unexpected mode {other}"),
             };
-            assert_illegal_address(err, &mode);
+            fault_probe::assert_illegal_address(err, &mode);
             return;
         }
 
@@ -1151,9 +1090,9 @@ mod tests {
 
         // Kernel writes to mutable index `g + 5` succeed in hardware RW segment.
         let mut_idx = (g + 5) as u64;
-        launch_write_u8(device, &stream, w_op.address() + mut_idx, 1).unwrap();
+        fault_probe::write_u8(device, &stream, w_op.address() + mut_idx, 1).unwrap();
         let want_scale = 2.5_f32;
-        launch_write_u32(
+        fault_probe::write_u32(
             device,
             &stream,
             s_op.address() + mut_idx * 4,
@@ -1210,7 +1149,7 @@ mod tests {
             "write_immut_scales",
             "write_scales_guard_gap",
         ] {
-            run_child(TEST_NAME, MODE_ENV, mode);
+            fault_probe::run_child(TEST_NAME, MODE_ENV, mode);
         }
     }
 }

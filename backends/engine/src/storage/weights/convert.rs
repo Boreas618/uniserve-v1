@@ -85,26 +85,22 @@ impl Converter {
         (runs.index.len() as u64 * 4).max(4)
     }
 
-    /// Writes the runs of `runs` into `index`, device storage of at least
-    /// [`Self::index_bytes`] the caller holds while the conversions it is given to run, for
-    /// [`Self::convert`].
-    ///
-    /// # Errors
-    ///
-    /// When `index` is shorter than the runs' index or the copy fails.
-    pub(crate) fn upload(
+    /// Queues the asynchronous host-to-device copy of `runs` into `index` on `stream` without
+    /// waiting, returning both the [`DeviceRuns`] view and any recording copy event so callers
+    /// uploading multiple run tables can join them into a single wait.
+    pub(crate) fn upload_async(
         &self,
         runs: &weights::Runs,
         index: &Lease,
         stream: &Stream,
-    ) -> Result<DeviceRuns> {
+    ) -> Result<(DeviceRuns, Option<platform::Event<platform::Recording>>)> {
         let byte_len = runs.index.len() as u64 * 4;
         let to = index.slice(0, byte_len)?;
-        if !runs.index.is_empty() {
+        let pending = if !runs.index.is_empty() {
             #[cfg(target_endian = "little")]
             {
                 let bytes: &[u8] = bytemuck::cast_slice(&runs.index);
-                platform::copy_from_host(&to, bytes, stream)?.wait()?;
+                Some(platform::copy_from_host(&to, bytes, stream)?)
             }
             #[cfg(not(target_endian = "little"))]
             {
@@ -113,9 +109,11 @@ impl Converter {
                     .iter()
                     .flat_map(|index| index.to_le_bytes())
                     .collect();
-                platform::copy_from_host(&to, &bytes, stream)?.wait()?;
+                Some(platform::copy_from_host(&to, &bytes, stream)?)
             }
-        }
+        } else {
+            None
+        };
         let max_run_end = runs
             .index
             .iter()
@@ -123,14 +121,38 @@ impl Converter {
             .copied()
             .max()
             .map_or(0, |slot| (u64::from(slot) + 1) * runs.run as u64);
-        Ok(DeviceRuns {
-            runs: runs.index.len() as u64,
-            run: runs.run as u64,
-            input: runs.input as u64,
-            output: runs.output() as u64,
-            max_run_end,
-            index: to,
-        })
+        Ok((
+            DeviceRuns {
+                runs: runs.index.len() as u64,
+                run: runs.run as u64,
+                input: runs.input as u64,
+                output: runs.output() as u64,
+                max_run_end,
+                index: to,
+            },
+            pending,
+        ))
+    }
+
+    /// Writes the runs of `runs` into `index`, device storage of at least
+    /// [`Self::index_bytes`] the caller holds while the conversions it is given to run, for
+    /// [`Self::convert`].
+    ///
+    /// # Errors
+    ///
+    /// When `index` is shorter than the runs' index or the copy fails.
+    #[cfg(test)]
+    pub(crate) fn upload(
+        &self,
+        runs: &weights::Runs,
+        index: &Lease,
+        stream: &Stream,
+    ) -> Result<DeviceRuns> {
+        let (device_runs, pending) = self.upload_async(runs, index, stream)?;
+        if let Some(event) = pending {
+            event.wait()?;
+        }
+        Ok(device_runs)
     }
 
     /// Converts `matrices` matrices of `runs` from `source` into `target` on `stream`: matrix `m`

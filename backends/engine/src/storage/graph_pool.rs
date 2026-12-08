@@ -33,6 +33,7 @@
 //! [`GraphPool::restore`] maps storage at the same addresses again. Each graph's executable is then
 //! instantiated again before its next replay (`Executable::refresh` in `runner::graphs`).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -96,28 +97,35 @@ struct Reservation {
 
 impl Budget for Reservation {
     fn reserve(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> platform::Result<()> {
-        let mut mapped = lock(&self.mapped);
+        let index = pool.index();
+        let (prev, sum) = {
+            let mut mapped = lock(&self.mapped);
+            let prev = mapped[index];
+            mapped[index] = bytes;
+            let sum: u64 = mapped.iter().sum();
+            (prev, sum)
+        };
 
-        let mut stated = *mapped;
-        stated[pool.index()] = bytes;
-
-        // A refused reservation leaves the quota and the kept bytes as they were: the
-        // allocator then maps nothing.
-        let sum = stated.iter().sum();
+        // Perform Storage Server IPC without holding `self.mapped`; roll back on refusal so the
+        // local accounting stays exact and preserve refusal semantics via `Error::Refused`.
         let limit = self.usage.limit.load(Ordering::Acquire);
-        self.client
-            .reserve(
-                device,
-                self.total,
-                limit,
-                vec![(StorageTag::GraphPool, sum)],
-            )
-            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))?;
-
-        for (published, bytes) in self.usage.mapped.iter().zip(stated) {
-            published.store(bytes, Ordering::Relaxed);
+        if let Err(error) = self.client.reserve(
+            device,
+            self.total,
+            limit,
+            vec![(StorageTag::GraphPool, sum)],
+        ) {
+            let mut mapped = lock(&self.mapped);
+            if mapped[index] == bytes {
+                mapped[index] = prev;
+            }
+            return Err(platform::Error::Refused {
+                operation: "reserve",
+                rule: error.to_string(),
+            });
         }
-        *mapped = stated;
+
+        self.usage.mapped[index].store(bytes, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -157,10 +165,10 @@ pub struct GraphPool {
     usage: Arc<Usage>,
     /// Each runner's region, mapped for the life of the pool or until a kernel generation that
     /// replaced it committed.
-    regions: Vec<(RunnerId, Region)>,
+    regions: BTreeMap<RunnerId, Region>,
     /// The regions kernel generations mapped for shapes of their runners beside the runners'
-    /// own ([`GraphPool::open_region`]), each with the generation's number.
-    spare: Vec<(RunnerId, u64, Region)>,
+    /// own ([`GraphPool::open_region`]), keyed by `(runner, generation)`.
+    spare: BTreeMap<(RunnerId, u64), Region>,
     /// The regions given back while a lease of them was still held: a graph captured over the
     /// region, or a tensor over it, still exists. Each stays mapped, at its addresses and out of
     /// the allocator's reach, until its last lease returned ([`GraphPool::reap`]).
@@ -225,9 +233,9 @@ impl GraphPool {
         }
 
         let allocator = Arc::new(Mutex::new(allocator));
-        let mut mapped: Vec<(RunnerId, Region)> = Vec::with_capacity(regions.len());
+        let mut mapped: BTreeMap<RunnerId, Region> = BTreeMap::new();
         for &(runner, bytes) in regions {
-            if mapped.iter().any(|(held, _)| *held == runner) {
+            if mapped.contains_key(&runner) {
                 return Err(Error::Invalid(format!(
                     "runner {} is given two regions of the graph pool",
                     runner.0
@@ -238,14 +246,14 @@ impl GraphPool {
                 Error::Resource("a runner's region is larger than the address space")
             })?;
             let buffer = lock(&allocator).allocate(PoolKind::Graph, bytes)?;
-            mapped.push((runner, Region::new(buffer, &allocator)));
+            mapped.insert(runner, Region::new(buffer, &allocator));
         }
 
         Ok(Self {
             allocator,
             usage,
             regions: mapped,
-            spare: Vec::new(),
+            spare: BTreeMap::new(),
             retiring: Vec::new(),
         })
     }
@@ -280,11 +288,7 @@ impl GraphPool {
     /// carries the quota's refusal.
     pub fn open_region(&mut self, runner: RunnerId, generation: u64, bytes: u64) -> Result<Lease> {
         self.region(runner)?;
-        if self
-            .spare
-            .iter()
-            .any(|(held, number, _)| *held == runner && *number == generation)
-        {
+        if self.spare.contains_key(&(runner, generation)) {
             return Err(Error::Invalid(format!(
                 "runner {} holds a region of generation {generation} already",
                 runner.0
@@ -298,7 +302,7 @@ impl GraphPool {
         let buffer = lock(&self.allocator).allocate(PoolKind::Graph, bytes)?;
         let region = Region::new(buffer, &self.allocator);
         let lease = region.lease();
-        self.spare.push((runner, generation, region));
+        self.spare.insert((runner, generation), region);
         Ok(lease)
     }
 
@@ -311,17 +315,23 @@ impl GraphPool {
     ///
     /// The driver's refusal to unmap a region; the rest are given back all the same.
     pub fn commit_regions(&mut self, generation: u64) -> Result<()> {
-        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spare)
-            .into_iter()
-            .partition(|(_, number, _)| *number == generation);
+        let mut kept = BTreeMap::new();
+        let mut taken = Vec::new();
+        for ((runner, number), region) in std::mem::take(&mut self.spare) {
+            if number == generation {
+                taken.push((runner, region));
+            } else {
+                kept.insert((runner, number), region);
+            }
+        }
         self.spare = kept;
 
         let mut replaced = Vec::with_capacity(taken.len());
-        for (runner, _, region) in taken {
-            let Some(held) = self.regions.iter_mut().find(|(held, _)| *held == runner) else {
+        for (runner, region) in taken {
+            let Some(held) = self.regions.get_mut(&runner) else {
                 continue;
             };
-            replaced.push(std::mem::replace(&mut held.1, region));
+            replaced.push(std::mem::replace(held, region));
         }
         self.give_back(replaced)
     }
@@ -348,11 +358,17 @@ impl GraphPool {
 
     /// Gives back every region of a generation `given` names.
     fn release_where(&mut self, given: impl Fn(u64) -> bool) -> Result<()> {
-        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spare)
-            .into_iter()
-            .partition(|(_, number, _)| given(*number));
+        let mut kept = BTreeMap::new();
+        let mut taken = Vec::new();
+        for ((runner, number), region) in std::mem::take(&mut self.spare) {
+            if given(number) {
+                taken.push(region);
+            } else {
+                kept.insert((runner, number), region);
+            }
+        }
         self.spare = kept;
-        self.give_back(taken.into_iter().map(|(_, _, region)| region).collect())
+        self.give_back(taken)
     }
 
     /// Gives `regions` back to the device: each is retired in the region permission map at once,
@@ -436,16 +452,12 @@ impl GraphPool {
     ///
     /// [`Error::Invalid`] for a runner the pool was not opened with.
     pub fn region(&self, runner: RunnerId) -> Result<Lease> {
-        self.regions
-            .iter()
-            .find(|(held, _)| *held == runner)
-            .map(|(_, region)| region.lease())
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "the graph pool holds no region for runner {}",
-                    runner.0
-                ))
-            })
+        self.regions.get(&runner).map(Region::lease).ok_or_else(|| {
+            Error::Invalid(format!(
+                "the graph pool holds no region for runner {}",
+                runner.0
+            ))
+        })
     }
 
     /// The bytes the pools map now: what the rank's process holds through them, which a
@@ -515,9 +527,8 @@ impl Drop for GraphPool {
     fn drop(&mut self) {
         let regions = self
             .regions
-            .iter()
-            .map(|(_, region)| region)
-            .chain(self.spare.iter().map(|(_, _, region)| region))
+            .values()
+            .chain(self.spare.values())
             .chain(&self.retiring);
         let mut leased = 0;
         for region in regions {
