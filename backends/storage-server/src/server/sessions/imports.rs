@@ -431,7 +431,7 @@ impl Sessions {
     /// A region a side placed no unit of; a class a rank of either side does not describe;
     /// whatever [`arena::plan`] refuses.
     fn import_tasks(
-        &self,
+        &mut self,
         session: &Session,
         work: &ImportWork,
         (source, pages): (&Sources, &[ImportPage]),
@@ -489,12 +489,13 @@ impl Sessions {
             }
             let blocks: Vec<arena::Blocks<'_>> = blocks.into_values().collect();
             // The import brings every position its blocks hold.
-            let plan = arena::plan(
+            let plan = arena::plan_cached(
                 from_ranks,
                 &to_ranks,
                 &blocks,
                 (u32::MAX, transport),
                 calibration,
+                &mut self.import_templates,
             )?;
             cost.moved += plan.moved;
             cost.minimum += plan.minimum;

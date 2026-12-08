@@ -1011,7 +1011,7 @@ fn try_derive_local_copy(
     let mut dst_addrs: Vec<(platform::DeviceId, u64, u64)> =
         vec![(platform::DeviceId(0), 0, 0); tensors.len()];
 
-    let copy_outcome: Result<()> = (|| {
+    let copy_outcome: Result<usize> = (|| {
         for (tensor_idx, device, _, record, descriptor) in &all_allocated {
             let mapped = super::allocation::Storage::map_device(
                 descriptor,
@@ -1065,14 +1065,28 @@ fn try_derive_local_copy(
                         "derive span out of bounds (src {src_end}/{src_len}, dst {dst_end}/{dst_len})"
                     )));
                 }
-                ops.push(platform::runtime::CopyOp {
+                ops.push(platform::runtime::CopyOp::linear(
                     src_device,
-                    src_ptr: src_base + span.source_offset,
+                    src_base + span.source_offset,
                     dst_device,
-                    dst_ptr: dst_base + span.destination_offset,
-                    bytes: row_bytes,
-                });
+                    dst_base + span.destination_offset,
+                    row_bytes,
+                ));
             } else {
+                let rows = usize::try_from(span.rows).map_err(|_| {
+                    Error::Invalid("derive pitched rows exceed address space".into())
+                })?;
+                let src_pitch = usize::try_from(span.source_pitch).map_err(|_| {
+                    Error::Invalid("derive pitched source_pitch exceeds address space".into())
+                })?;
+                let dst_pitch = usize::try_from(span.destination_pitch).map_err(|_| {
+                    Error::Invalid("derive pitched destination_pitch exceeds address space".into())
+                })?;
+                if rows > 1 && (src_pitch < row_bytes || dst_pitch < row_bytes) {
+                    return Err(Error::Invalid(format!(
+                        "derive pitched row_bytes {row_bytes} exceeds pitches (src {src_pitch}, dst {dst_pitch})"
+                    )));
+                }
                 let last_row = span.rows - 1;
                 let src_span = last_row
                     .checked_mul(span.source_pitch)
@@ -1089,18 +1103,22 @@ fn try_derive_local_copy(
                         "derive pitched span out of bounds (src {src_span}/{src_len}, dst {dst_span}/{dst_len})"
                     )));
                 }
-                for row in 0..span.rows {
-                    ops.push(platform::runtime::CopyOp {
-                        src_device,
-                        src_ptr: src_base + span.source_offset + row * span.source_pitch,
-                        dst_device,
-                        dst_ptr: dst_base + span.destination_offset + row * span.destination_pitch,
-                        bytes: row_bytes,
-                    });
-                }
+                // Submit one native 2D strided CopyOp (executed via `cuMemcpy3DBatchAsync_v2` or
+                // `cuMemcpy3DPeerAsync`) instead of unrolling thousands of per-row 1D copies.
+                ops.push(platform::runtime::CopyOp::strided(
+                    src_device,
+                    src_base + span.source_offset,
+                    dst_device,
+                    dst_base + span.destination_offset,
+                    row_bytes,
+                    rows,
+                    src_pitch,
+                    dst_pitch,
+                ));
             }
         }
 
+        let op_count = ops.len();
         // SAFETY: `live_keepalives`, `imported_source_storages`, and `dst_mappings` keep every
         // source and destination mapping alive across `submit_ops` and `ticket.wait()`, and every
         // span offset/length was bounds-checked above.
@@ -1110,7 +1128,7 @@ fn try_derive_local_copy(
                 .submit_ops(&ops, platform::runtime::CopyPriority::Background)
         }?;
         ticket.wait()?;
-        Ok(())
+        Ok(op_count)
     })();
 
     // Synchronously release every writable target mapping and temporary source mapping BEFORE
@@ -1131,7 +1149,7 @@ fn try_derive_local_copy(
         }
     }
     drop(live_keepalives);
-    copy_outcome?;
+    let submitted_ops = copy_outcome?;
     unmap_result?;
 
     let published_tensors: Vec<TensorRecord> = tensors
@@ -1154,6 +1172,7 @@ fn try_derive_local_copy(
     tracing::info!(
         tensors = tensors.len(),
         spans = spans.len(),
+        ops = submitted_ops,
         bytes = total_allocated_bytes,
         "derived local host weights directly via in-process CopyEngine (0 Transfer Server hops)"
     );

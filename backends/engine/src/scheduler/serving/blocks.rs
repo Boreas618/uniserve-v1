@@ -1167,13 +1167,19 @@ impl Scheduler {
         let endpoint = lend
             .endpoint
             .filter(|at| Some(at) != self.config.storage.as_ref());
+        let wire_transport = endpoint
+            .as_ref()
+            .map(|_| runtime::transport_from_code(transport));
         tracing::info!(
             request = id.0,
             lender = ?endpoint,
             session = lend.session,
             owner = lend.owner,
             positions = ?(base, top),
-            transport = ?runtime::transport_from_code(transport),
+            transport = %match wire_transport {
+                None => "local".to_owned(),
+                Some(wire) => format!("{wire:?}"),
+            },
             realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
             "a handoff's import starts"
         );

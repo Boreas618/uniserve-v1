@@ -99,15 +99,296 @@ pub enum CopyPriority {
     Critical,
 }
 
-/// One contiguous device-to-device (same-GPU or cross-GPU P2P) copy descriptor for
+/// Maximum coalesced operations submitted per background copy chunk before yielding back to
+/// [`crate::driver_gate::enter_background`] so live serving collective submissions retain strict
+/// priority without blind sleeping.
+pub const MAX_BACKGROUND_CHUNK_OPS: usize = 64;
+
+/// Maximum bytes submitted per background copy chunk (`64 MiB`), bounding peak background DMA
+/// occupancy on NVLink/HBM during concurrent decode.
+pub const MAX_BACKGROUND_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+/// One device-to-device (same-GPU or cross-GPU P2P) linear or 2D strided copy descriptor for
 /// [`CopyEngine::submit_ops`].
+///
+/// Row `r` (`0..rows`) copies `row_bytes` bytes from `src_ptr + r * src_pitch` on `src_device`
+/// to `dst_ptr + r * dst_pitch` on `dst_device`. Contiguous 1D transfers have `rows == 1` and
+/// `src_pitch == dst_pitch == row_bytes` (constructed via [`CopyOp::linear`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopyOp {
     pub src_device: DeviceId,
     pub src_ptr: u64,
     pub dst_device: DeviceId,
     pub dst_ptr: u64,
-    pub bytes: usize,
+    pub row_bytes: usize,
+    pub rows: usize,
+    pub src_pitch: usize,
+    pub dst_pitch: usize,
+}
+
+impl CopyOp {
+    /// Constructs a contiguous 1D device-to-device copy of `bytes` bytes.
+    #[must_use]
+    pub const fn linear(
+        src_device: DeviceId,
+        src_ptr: u64,
+        dst_device: DeviceId,
+        dst_ptr: u64,
+        bytes: usize,
+    ) -> Self {
+        Self {
+            src_device,
+            src_ptr,
+            dst_device,
+            dst_ptr,
+            row_bytes: bytes,
+            rows: if bytes == 0 { 0 } else { 1 },
+            src_pitch: bytes,
+            dst_pitch: bytes,
+        }
+    }
+
+    /// Constructs a 2D strided device-to-device copy of `rows` rows of `row_bytes` bytes,
+    /// automatically normalizing tightly-packed (`src_pitch == row_bytes && dst_pitch == row_bytes`)
+    /// or single-row descriptors into a contiguous 1D copy.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn strided(
+        src_device: DeviceId,
+        src_ptr: u64,
+        dst_device: DeviceId,
+        dst_ptr: u64,
+        row_bytes: usize,
+        rows: usize,
+        src_pitch: usize,
+        dst_pitch: usize,
+    ) -> Self {
+        if row_bytes == 0 || rows == 0 {
+            return Self::linear(src_device, src_ptr, dst_device, dst_ptr, 0);
+        }
+        if rows == 1 {
+            return Self::linear(src_device, src_ptr, dst_device, dst_ptr, row_bytes);
+        }
+        if src_pitch == row_bytes
+            && dst_pitch == row_bytes
+            && let Some(total) = row_bytes.checked_mul(rows)
+        {
+            return Self::linear(src_device, src_ptr, dst_device, dst_ptr, total);
+        }
+        Self {
+            src_device,
+            src_ptr,
+            dst_device,
+            dst_ptr,
+            row_bytes,
+            rows,
+            src_pitch,
+            dst_pitch,
+        }
+    }
+
+    /// Total bytes transferred by this copy (`row_bytes * rows`).
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.row_bytes.saturating_mul(self.rows)
+    }
+
+    /// Returns `true` when this copy transfers a single contiguous byte range.
+    #[must_use]
+    pub const fn is_linear(&self) -> bool {
+        self.rows <= 1 || (self.src_pitch == self.row_bytes && self.dst_pitch == self.row_bytes)
+    }
+
+    /// Validates row/pitch geometry so strided copies never read or write overlapping rows.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.row_bytes == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        if self.rows > 1 && (self.src_pitch < self.row_bytes || self.dst_pitch < self.row_bytes) {
+            return Err(Error::invalid(format!(
+                "strided CopyOp row_bytes {} exceeds pitches (src={}, dst={})",
+                self.row_bytes, self.src_pitch, self.dst_pitch
+            )));
+        }
+        Ok(())
+    }
+
+    /// Normalizes a valid non-empty op into canonical contiguous-1D or 2D-strided form.
+    const fn normalized(self) -> Self {
+        Self::strided(
+            self.src_device,
+            self.src_ptr,
+            self.dst_device,
+            self.dst_ptr,
+            self.row_bytes,
+            self.rows,
+            self.src_pitch,
+            self.dst_pitch,
+        )
+    }
+}
+
+/// Normalizes and coalesces non-empty [`CopyOp`]s: tightly-packed 2D ops collapse to 1D, adjacent
+/// contiguous 1D ops between the same `(src_device, dst_device)` merge into a single transfer, and
+/// adjacent identical-stride 2D ops merge along `rows`.
+///
+/// Safe because [`CopyEngine::submit_ops`] guarantees all destinations in one submission are
+/// disjoint and non-conflicting with sources.
+pub(crate) fn coalesce_copy_ops(ops: &[CopyOp]) -> Result<Vec<CopyOp>> {
+    let mut active: Vec<CopyOp> = Vec::with_capacity(ops.len());
+    for &op in ops {
+        op.validate()?;
+        let norm = op.normalized();
+        if norm.row_bytes == 0 || norm.rows == 0 {
+            continue;
+        }
+        active.push(norm);
+    }
+    if active.len() <= 1 {
+        return Ok(active);
+    }
+
+    // Group linear ops first (by device pair, dst_ptr, src_ptr) and strided ops by identical
+    // `(row_bytes, src_pitch, dst_pitch)` so adjacent row runs coalesce in one linear pass.
+    active.sort_unstable_by_key(|op| {
+        let linear = op.is_linear();
+        let stride_key = if linear {
+            (0usize, 0usize, 0usize)
+        } else {
+            (op.row_bytes, op.src_pitch, op.dst_pitch)
+        };
+        (
+            op.dst_device,
+            op.src_device,
+            !linear,
+            stride_key,
+            op.dst_ptr,
+            op.src_ptr,
+        )
+    });
+
+    let mut merged: Vec<CopyOp> = Vec::with_capacity(active.len());
+    for next in active {
+        if let Some(prev) = merged.last_mut()
+            && prev.dst_device == next.dst_device
+            && prev.src_device == next.src_device
+        {
+            if prev.is_linear() && next.is_linear() {
+                let prev_bytes = prev.total_bytes();
+                let next_bytes = next.total_bytes();
+                let contiguous = prev
+                    .src_ptr
+                    .checked_add(prev_bytes as u64)
+                    .is_some_and(|end| end == next.src_ptr)
+                    && prev
+                        .dst_ptr
+                        .checked_add(prev_bytes as u64)
+                        .is_some_and(|end| end == next.dst_ptr);
+                if contiguous && let Some(combined) = prev_bytes.checked_add(next_bytes) {
+                    *prev = CopyOp::linear(
+                        prev.src_device,
+                        prev.src_ptr,
+                        prev.dst_device,
+                        prev.dst_ptr,
+                        combined,
+                    );
+                    continue;
+                }
+            } else if !prev.is_linear()
+                && !next.is_linear()
+                && prev.row_bytes == next.row_bytes
+                && prev.src_pitch == next.src_pitch
+                && prev.dst_pitch == next.dst_pitch
+            {
+                let src_step = (prev.rows as u64).checked_mul(prev.src_pitch as u64);
+                let dst_step = (prev.rows as u64).checked_mul(prev.dst_pitch as u64);
+                let adjacent = src_step
+                    .and_then(|s| prev.src_ptr.checked_add(s))
+                    .is_some_and(|end| end == next.src_ptr)
+                    && dst_step
+                        .and_then(|d| prev.dst_ptr.checked_add(d))
+                        .is_some_and(|end| end == next.dst_ptr);
+                if adjacent && let Some(rows) = prev.rows.checked_add(next.rows) {
+                    prev.rows = rows;
+                    continue;
+                }
+            }
+        }
+        merged.push(next);
+    }
+    Ok(merged)
+}
+
+/// Partitions coalesced [`CopyOp`]s into chunks bounded by `(max_ops, max_bytes)` for
+/// [`CopyPriority::Background`] submission, splitting individual oversized 1D or 2D ops along
+/// byte/row boundaries so no single background chunk saturates NVLink/HBM ahead of live decode.
+pub(crate) fn chunk_background_ops(
+    ops: Vec<CopyOp>,
+    max_ops: usize,
+    max_bytes: usize,
+) -> Vec<Vec<CopyOp>> {
+    let max_ops = max_ops.max(1);
+    let max_bytes = max_bytes.max(1);
+    let mut chunks: Vec<Vec<CopyOp>> = Vec::new();
+    let mut cur: Vec<CopyOp> = Vec::new();
+    let mut cur_bytes: usize = 0;
+
+    let flush = |chunks: &mut Vec<Vec<CopyOp>>, cur: &mut Vec<CopyOp>, cur_bytes: &mut usize| {
+        if !cur.is_empty() {
+            chunks.push(std::mem::take(cur));
+            *cur_bytes = 0;
+        }
+    };
+
+    for op in ops {
+        let total = op.total_bytes();
+        if total == 0 {
+            continue;
+        }
+        if total <= max_bytes {
+            if !cur.is_empty()
+                && (cur.len() >= max_ops || cur_bytes.saturating_add(total) > max_bytes)
+            {
+                flush(&mut chunks, &mut cur, &mut cur_bytes);
+            }
+            cur.push(op);
+            cur_bytes = cur_bytes.saturating_add(total);
+        } else if op.is_linear() {
+            flush(&mut chunks, &mut cur, &mut cur_bytes);
+            let mut done = 0usize;
+            while done < total {
+                let take = (total - done).min(max_bytes);
+                chunks.push(vec![CopyOp::linear(
+                    op.src_device,
+                    op.src_ptr + done as u64,
+                    op.dst_device,
+                    op.dst_ptr + done as u64,
+                    take,
+                )]);
+                done += take;
+            }
+        } else {
+            flush(&mut chunks, &mut cur, &mut cur_bytes);
+            let rows_per_slab = (max_bytes / op.row_bytes).max(1);
+            let mut row = 0usize;
+            while row < op.rows {
+                let take = (op.rows - row).min(rows_per_slab);
+                chunks.push(vec![CopyOp::strided(
+                    op.src_device,
+                    op.src_ptr + (row as u64) * (op.src_pitch as u64),
+                    op.dst_device,
+                    op.dst_ptr + (row as u64) * (op.dst_pitch as u64),
+                    op.row_bytes,
+                    take,
+                    op.src_pitch,
+                    op.dst_pitch,
+                )]);
+                row += take;
+            }
+        }
+    }
+    flush(&mut chunks, &mut cur, &mut cur_bytes);
+    chunks
 }
 
 /// Cumulative counters recorded by a [`CopyEngine`].
@@ -115,6 +396,8 @@ pub struct CopyOp {
 pub struct CopyStats {
     pub batches_submitted: u64,
     pub ops_submitted: u64,
+    pub strided_ops_submitted: u64,
+    pub background_chunks: u64,
     pub bytes_submitted: u64,
 }
 
@@ -375,6 +658,8 @@ impl SlabAllocator for MockSlabAllocator {
 struct MockCopyEngine {
     batches_submitted: AtomicU64,
     ops_submitted: AtomicU64,
+    strided_ops_submitted: AtomicU64,
+    background_chunks: AtomicU64,
     bytes_submitted: AtomicU64,
     recorded_ops: Mutex<Vec<(CopyPriority, CopyOp)>>,
 }
@@ -384,6 +669,8 @@ impl MockCopyEngine {
         Self {
             batches_submitted: AtomicU64::new(0),
             ops_submitted: AtomicU64::new(0),
+            strided_ops_submitted: AtomicU64::new(0),
+            background_chunks: AtomicU64::new(0),
             bytes_submitted: AtomicU64::new(0),
             recorded_ops: Mutex::new(Vec::new()),
         }
@@ -396,20 +683,44 @@ impl MockCopyEngine {
 
 impl CopyEngine for MockCopyEngine {
     unsafe fn submit_ops(&self, ops: &[CopyOp], priority: CopyPriority) -> Result<CopyTicket> {
+        let coalesced = coalesce_copy_ops(ops)?;
+        if coalesced.is_empty() {
+            return Ok(CopyTicket::completed());
+        }
+        let chunks = match priority {
+            CopyPriority::Background => chunk_background_ops(
+                coalesced,
+                MAX_BACKGROUND_CHUNK_OPS,
+                MAX_BACKGROUND_CHUNK_BYTES,
+            ),
+            CopyPriority::Critical => vec![coalesced],
+        };
         let mut count = 0u64;
+        let mut strided = 0u64;
         let mut bytes = 0u64;
-        let mut log = lock(&self.recorded_ops);
-        for &op in ops {
-            if op.bytes == 0 {
-                continue;
+        let chunk_count = chunks.len() as u64;
+        for chunk in chunks {
+            let _bg =
+                (priority == CopyPriority::Background).then(crate::driver_gate::enter_background);
+            let mut log = lock(&self.recorded_ops);
+            for op in chunk {
+                log.push((priority, op));
+                count += 1;
+                if !op.is_linear() {
+                    strided += 1;
+                }
+                bytes = bytes.saturating_add(op.total_bytes() as u64);
             }
-            log.push((priority, op));
-            count += 1;
-            bytes = bytes.saturating_add(op.bytes as u64);
         }
         if count > 0 {
             self.batches_submitted.fetch_add(1, Ordering::Relaxed);
             self.ops_submitted.fetch_add(count, Ordering::Relaxed);
+            self.strided_ops_submitted
+                .fetch_add(strided, Ordering::Relaxed);
+            if priority == CopyPriority::Background {
+                self.background_chunks
+                    .fetch_add(chunk_count, Ordering::Relaxed);
+            }
             self.bytes_submitted.fetch_add(bytes, Ordering::Relaxed);
         }
         Ok(CopyTicket::completed())
@@ -419,6 +730,8 @@ impl CopyEngine for MockCopyEngine {
         CopyStats {
             batches_submitted: self.batches_submitted.load(Ordering::Relaxed),
             ops_submitted: self.ops_submitted.load(Ordering::Relaxed),
+            strided_ops_submitted: self.strided_ops_submitted.load(Ordering::Relaxed),
+            background_chunks: self.background_chunks.load(Ordering::Relaxed),
             bytes_submitted: self.bytes_submitted.load(Ordering::Relaxed),
         }
     }
@@ -664,20 +977,8 @@ mod tests {
         let engine = rt.copy_engine();
 
         let ops = [
-            CopyOp {
-                src_device: DeviceId(0),
-                src_ptr: 0x10_0000,
-                dst_device: DeviceId(0),
-                dst_ptr: 0x20_0000,
-                bytes: 4096,
-            },
-            CopyOp {
-                src_device: DeviceId(2),
-                src_ptr: 0x30_0000,
-                dst_device: DeviceId(0),
-                dst_ptr: 0x40_0000,
-                bytes: 8192,
-            },
+            CopyOp::linear(DeviceId(0), 0x10_0000, DeviceId(0), 0x20_0000, 4096),
+            CopyOp::linear(DeviceId(2), 0x30_0000, DeviceId(0), 0x40_0000, 8192),
         ];
         // SAFETY: `MockRuntime` records descriptors without dereferencing device pointers.
         let mut op_ticket = match unsafe { engine.submit_ops(&ops, CopyPriority::Background) } {
@@ -690,8 +991,122 @@ mod tests {
         let stats = engine.stats();
         assert_eq!(stats.batches_submitted, 1);
         assert_eq!(stats.ops_submitted, 2);
+        assert_eq!(stats.strided_ops_submitted, 0);
+        assert_eq!(stats.background_chunks, 1);
         assert_eq!(stats.bytes_submitted, 12_288);
         assert_eq!(rt.recorded_copy_ops().len(), 2);
+    }
+
+    #[test]
+    fn copy_engine_coalesces_linear_and_strided_ops_and_chunks_background_with_driver_gate() {
+        // Verify contiguous 1D merging, tightly-packed 2D collapse, and adjacent identical-stride
+        // 2D merging.
+        let raw = [
+            CopyOp::linear(DeviceId(1), 0x1000, DeviceId(0), 0x2000, 512),
+            CopyOp::linear(DeviceId(1), 0x1200, DeviceId(0), 0x2200, 1024),
+            // Tightly packed 2D collapses to contiguous 1D and merges with the preceding run!
+            CopyOp::strided(DeviceId(1), 0x1600, DeviceId(0), 0x2600, 256, 4, 256, 256),
+            // Two adjacent 2D strided ops with matching pitches merge along `rows`.
+            CopyOp::strided(DeviceId(1), 0x8000, DeviceId(0), 0x9000, 128, 3, 512, 256),
+            CopyOp::strided(
+                DeviceId(1),
+                0x8000 + 3 * 512,
+                DeviceId(0),
+                0x9000 + 3 * 256,
+                128,
+                5,
+                512,
+                256,
+            ),
+        ];
+        let coalesced = coalesce_copy_ops(&raw).expect("valid ops coalesce");
+        assert_eq!(coalesced.len(), 2);
+        assert_eq!(
+            coalesced[0],
+            CopyOp::linear(DeviceId(1), 0x1000, DeviceId(0), 0x2000, 2560)
+        );
+        assert_eq!(
+            coalesced[1],
+            CopyOp::strided(DeviceId(1), 0x8000, DeviceId(0), 0x9000, 128, 8, 512, 256)
+        );
+
+        // Verify invalid overlapping pitch is rejected.
+        let invalid = [CopyOp {
+            src_device: DeviceId(0),
+            src_ptr: 0x1000,
+            dst_device: DeviceId(0),
+            dst_ptr: 0x2000,
+            row_bytes: 256,
+            rows: 2,
+            src_pitch: 128,
+            dst_pitch: 256,
+        }];
+        assert!(coalesce_copy_ops(&invalid).is_err());
+
+        // Verify background chunking splits an oversized 2D op along row boundaries cleanly.
+        let giant_2d = vec![CopyOp::strided(
+            DeviceId(1),
+            0x10_0000,
+            DeviceId(0),
+            0x20_0000,
+            1024,
+            10,
+            4096,
+            2048,
+        )];
+        let chunks = chunk_background_ops(giant_2d, 64, 3072);
+        assert_eq!(chunks.len(), 4, "10 rows at 3 rows/slab => 3+3+3+1");
+        assert_eq!(chunks[0][0].rows, 3);
+        assert_eq!(chunks[1][0].src_ptr, 0x10_0000 + 3 * 4096);
+        assert_eq!(chunks[1][0].dst_ptr, 0x20_0000 + 3 * 2048);
+        assert_eq!(chunks[3][0].rows, 1);
+
+        // Verify serving collective submission preempts `CopyPriority::Background` via
+        // `driver_gate::enter_background()` without busy waiting or sleeping.
+        let rt = MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()).expect("open mock");
+        let rt = Arc::new(rt);
+        crate::driver_gate::enter_collective_submit();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let rt_bg = Arc::clone(&rt);
+        let bg_handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let bg_ops = [CopyOp::strided(
+                DeviceId(1),
+                0x1_0000,
+                DeviceId(0),
+                0x2_0000,
+                1024,
+                4,
+                2048,
+                2048,
+            )];
+            // SAFETY: `MockRuntime` records descriptors without touching device memory.
+            let ticket = unsafe {
+                rt_bg
+                    .copy_engine()
+                    .submit_ops(&bg_ops, CopyPriority::Background)
+            }
+            .expect("background submit");
+            ticket.wait().expect("wait");
+            let _ = done_tx.send(());
+        });
+        started_rx.recv().expect("bg thread started");
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(30))
+                .is_err(),
+            "Background CopyEngine chunk must defer while a serving collective submit is active"
+        );
+        crate::driver_gate::exit_collective_submit();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("background submit completes once serving collective exits");
+        bg_handle.join().expect("join bg thread");
+        let stats = rt.copy_engine().stats();
+        assert_eq!(stats.strided_ops_submitted, 1);
+        assert_eq!(stats.background_chunks, 1);
+        assert_eq!(stats.bytes_submitted, 4096);
     }
 
     #[test]
