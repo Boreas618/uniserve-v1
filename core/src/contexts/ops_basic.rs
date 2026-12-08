@@ -910,6 +910,7 @@ impl Contexts {
             reveal(Contexts::id_index_inv);
             reveal(Contexts::held_inv);
             reveal(Contexts::snap_slot_inv);
+            reveal(Contexts::digests_inv);
             reveal(tier_inv);
             reveal(tier_wf);
             assert forall|c: int| 0 <= c < res.decls@.len() implies res.decl_ok(#[trigger] res.decls@[c]) by {
@@ -1003,6 +1004,7 @@ impl Contexts {
                 &&& q.state == p.state
                 &&& q.n == p.n
                 &&& q.steps@ == p.steps@
+                &&& q.digests == p.digests
                 &&& spec_same_record(q, p)
                 &&& spec_req_shape(q, old(self).decls@.len() as int, old(self).num_indices as int, old(self).block_size as nat)
                 &&& spec_cells_released(q, old(self).block_size as nat)
@@ -1359,6 +1361,25 @@ impl Contexts {
                 assert(self.reqs@[rr] == old(self).reqs@[rr]);
             };
             lemma_snap_slot_frame(*old(self), *self);
+            assert(self.digests_inv()) by {
+                reveal(Contexts::digests_inv);
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() implies match (#[trigger] self.reqs@[rr]).digests {
+                    Some(d) => {
+                        &&& self.reqs@[rr].state == RequestState::Waiting
+                        &&& d.spec_for(
+                            self.reqs@[rr].salt@,
+                            self.reqs@[rr].rec@,
+                            self.reqs@[rr].inputs@,
+                            self.block_size as nat,
+                        )
+                    },
+                    None => true,
+                } by {
+                    if rr != r as int {
+                        assert(self.reqs@[rr] == old(self).reqs@[rr]);
+                    }
+                };
+            };
         }
         let ghost mid = *self;
         self.emit(Output::Added { request: r });
@@ -1437,6 +1458,18 @@ impl Contexts {
                 assert(self.reqs@[rr] == old(self).reqs@[rr]);
             };
             lemma_snap_slot_frame(*old(self), *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < old(self).reqs@.len()
+                &&& self.reqs@[rr].digests == old(self).reqs@[rr].digests
+                &&& self.reqs@[rr].state == old(self).reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == old(self).reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == old(self).reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == old(self).reqs@[rr].inputs@
+            } by {
+                assert(rr != request as int);
+                assert(self.reqs@[rr] == old(self).reqs@[rr]);
+            };
+            lemma_digests_frame(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Forgotten { request });
@@ -1740,6 +1773,7 @@ impl Contexts {
             };
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Learned { group, block, digest });
@@ -1955,7 +1989,8 @@ impl Contexts {
                     && #[trigger] has_holder(self.holders@[gg], d, cell) ==>
                     r <= cell.0 < count && pre.cell_holds_shared(gg, d, cell.0, cell.1, cell.2),
                 forall|rr: int| 0 <= rr < r ==>
-                    spec_replaced(pre.reqs@[rr], #[trigger] self.reqs@[rr], contexts as int, ni as int, b),
+                    spec_replaced(pre.reqs@[rr], #[trigger] self.reqs@[rr], contexts as int, ni as int, b)
+                    && self.reqs@[rr].digests.is_none(),
                 forall|rr: int| r <= rr < count ==> (#[trigger] self.reqs@[rr]) == pre.reqs@[rr],
             decreases count - r,
         {
@@ -2018,6 +2053,8 @@ impl Contexts {
             }
             resize_rows(&mut req.tab, contexts, indices);
             resize_live(&mut req.live, contexts);
+            // Version advances, so any precomputed digests under the prior version are stale.
+            req.digests = None;
             req.pval = Ghost(blank_cells(contexts as nat, ni, b));
             req.lval = Ghost(no_values(contexts as nat));
             self.reqs.set_and_swap(r, &mut req);
@@ -2149,6 +2186,9 @@ impl Contexts {
                     assert(spec_replaced(pre.reqs@[rr], self.reqs@[rr], contexts as int, ni as int, b));
                 };
             };
+            assert(self.digests_inv()) by {
+                reveal(Contexts::digests_inv);
+            };
         }
         let ghost mid = *self;
         let ver = self.ver;
@@ -2263,6 +2303,19 @@ impl Contexts {
                 assert(after_release.reqs@[rr] == old(self).reqs@[rr]);
             };
             lemma_snap_slot_frame(*old(self), *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < old(self).reqs@.len()
+                &&& self.reqs@[rr].digests == old(self).reqs@[rr].digests
+                &&& self.reqs@[rr].state == old(self).reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == old(self).reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == old(self).reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == old(self).reqs@[rr].inputs@
+            } by {
+                assert(rr != request as int);
+                assert(self.reqs@[rr] == after_release.reqs@[rr]);
+                assert(after_release.reqs@[rr] == old(self).reqs@[rr]);
+            };
+            lemma_digests_frame(*old(self), *self);
         }
         let ghost all = emptied@;
         let b = self.block_size;
@@ -2359,6 +2412,26 @@ impl Contexts {
                 assert(after_release.reqs@[rr] == old(self).reqs@[rr]);
             };
             lemma_snap_slot_frame(*old(self), *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < old(self).reqs@.len()
+                &&& self.reqs@[rr].digests == old(self).reqs@[rr].digests
+                &&& self.reqs@[rr].state == old(self).reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == old(self).reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == old(self).reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == old(self).reqs@[rr].inputs@
+            } by {
+                if rr == request as int {
+                    assert(after_release.reqs@[rr].digests == old(self).reqs@[rr].digests);
+                    assert(old(self).reqs@[rr].digests.is_none()) by {
+                        reveal(Contexts::digests_inv);
+                        assert(old(self).reqs@[rr].state == RequestState::Running);
+                    };
+                } else {
+                    assert(self.reqs@[rr] == after_release.reqs@[rr]);
+                    assert(after_release.reqs@[rr] == old(self).reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Preempted { request, released });

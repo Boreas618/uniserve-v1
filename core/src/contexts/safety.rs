@@ -1258,6 +1258,54 @@ pub(crate) proof fn lemma_snap_slot_same_reqs(pre: Contexts, post: Contexts)
     reveal(Contexts::snap_slot_inv);
 }
 
+/// `digests_inv` holds across any step that leaves `block_size` and `reqs` unchanged.
+pub(crate) proof fn lemma_digests_same_reqs(pre: Contexts, post: Contexts)
+    requires
+        pre.digests_inv(),
+        post.block_size == pre.block_size,
+        post.reqs@ == pre.reqs@,
+    ensures
+        post.digests_inv(),
+{
+    reveal(Contexts::digests_inv);
+}
+
+/// `digests_inv` holds across any step that leaves `block_size` unchanged and either keeps a
+/// request's `(state, salt, rec, inputs, digests)` from `pre` or clears `digests` to `None`.
+pub(crate) proof fn lemma_digests_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.digests_inv(),
+        post.block_size == pre.block_size,
+        forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).digests.is_some() ==> {
+            &&& r < pre.reqs@.len()
+            &&& post.reqs@[r].digests == pre.reqs@[r].digests
+            &&& post.reqs@[r].state == pre.reqs@[r].state
+            &&& post.reqs@[r].salt@ == pre.reqs@[r].salt@
+            &&& post.reqs@[r].rec@ == pre.reqs@[r].rec@
+            &&& post.reqs@[r].inputs@ == pre.reqs@[r].inputs@
+        },
+    ensures
+        post.digests_inv(),
+{
+    reveal(Contexts::digests_inv);
+    assert forall|r: int| 0 <= r < post.reqs@.len() implies match (#[trigger] post.reqs@[r]).digests {
+        Some(d) => {
+            &&& post.reqs@[r].state == RequestState::Waiting
+            &&& d.spec_for(
+                post.reqs@[r].salt@,
+                post.reqs@[r].rec@,
+                post.reqs@[r].inputs@,
+                post.block_size as nat,
+            )
+        },
+        None => true,
+    } by {
+        if post.reqs@[r].digests.is_some() {
+            assert(pre.reqs@[r].digests == post.reqs@[r].digests);
+        }
+    };
+}
+
 /// `snap_slot_inv` holds across any step that leaves `decls` and `num_indices` unchanged and
 /// preserves `snap_slot` and every `Kind::Overwrite` cell of every running request in `post`.
 pub(crate) proof fn lemma_snap_slot_frame(pre: Contexts, post: Contexts)

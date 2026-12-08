@@ -1150,11 +1150,73 @@ impl Contexts {
         }
     }
 
+    /// Precomputed-digest invariant: any `Digests` carried by a request belongs to a waiting
+    /// request and matches its isolation key, record, placeholders, and block size.
+    #[verifier::opaque]
+    pub open(crate) spec fn digests_inv(&self) -> bool {
+        forall|r: int| 0 <= r < self.reqs@.len() ==> match (#[trigger] self.reqs@[r]).digests {
+            Some(d) => {
+                &&& self.reqs@[r].state == RequestState::Waiting
+                &&& d.spec_for(
+                    self.reqs@[r].salt@,
+                    self.reqs@[r].rec@,
+                    self.reqs@[r].inputs@,
+                    self.block_size as nat,
+                )
+            },
+            None => true,
+        }
+    }
+
+    /// Postcondition of [`Contexts::tier_hits`]: empty on invalid/non-waiting/skip-cache/empty-tier
+    /// requests, and every returned `(c, idx, x)` is a valid cell missing from the request's group,
+    /// present in `self.tier`, and carrying the exact cryptographic digest of its block or snapshot.
+    pub open(crate) spec fn spec_tier_hits_ok(&self, request: usize, hits: Seq<(usize, usize, Key)>) -> bool {
+        &&& (request >= self.reqs@.len()
+            || self.tier.keys_spec().len() == 0
+            || self.reqs@[request as int].state != RequestState::Waiting
+            || self.reqs@[request as int].skip_reading_prefix_cache)
+            ==> hits.len() == 0
+        &&& forall|i: int| 0 <= i < hits.len() ==> {
+            let (c, idx, x) = #[trigger] hits[i];
+            &&& (request as int) < self.reqs@.len()
+            &&& self.reqs@[request as int].state == RequestState::Waiting
+            &&& !self.reqs@[request as int].skip_reading_prefix_cache
+            &&& 0 <= c < self.decls@.len()
+            &&& (idx as int) < self.num_indices as int
+            &&& !self.has(self.reqs@[request as int].group as int, x)
+            &&& self.tier.map_view().contains_key(x)
+            &&& (self.decls@[c as int].kind == Kind::Append ==>
+                x.0@ == spec_block_digest(
+                    self.ver as nat,
+                    c as nat,
+                    self.decls@[c as int].by_content,
+                    self.decls@[c as int].after as nat,
+                    self.reqs@[request as int].salt@,
+                    self.reqs@[request as int].rec@,
+                    self.reqs@[request as int].inputs@,
+                    idx as int,
+                    self.block_size as nat,
+                ))
+            &&& (self.decls@[c as int].kind == Kind::Overwrite ==>
+                x.0@ == spec_snap_digest(
+                    self.ver as nat,
+                    c as nat,
+                    self.reqs@[request as int].salt@,
+                    self.reqs@[request as int].rec@,
+                    self.reqs@[request as int].inputs@,
+                    (idx as int + 1) * (self.block_size as int),
+                    self.block_size as nat,
+                ))
+        }
+    }
+
     /// Combined O(1) index invariants kept alongside `state_wf`.
     pub open(crate) spec fn index_wf(&self) -> bool {
         &&& self.id_index_inv()
         &&& self.held_inv()
         &&& self.snap_slot_inv()
+        &&& self.digests_inv()
     }
 
     pub open(crate) spec fn wf(&self) -> bool {

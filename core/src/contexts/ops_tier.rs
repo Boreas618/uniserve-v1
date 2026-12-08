@@ -17,6 +17,8 @@ use crate::key::Key;
 
 use super::keys::{block_digest, snap_digest};
 #[cfg(verus_keep_ghost)]
+use super::keys::{spec_block_digest, spec_snap_digest};
+#[cfg(verus_keep_ghost)]
 use super::ops_basic::lemma_learned_preserves;
 #[cfg(verus_keep_ghost)]
 use super::safety::*;
@@ -596,6 +598,7 @@ impl Contexts {
             };
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Reclaimed { group: g, block, digest });
@@ -655,6 +658,7 @@ impl Contexts {
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Stored { group, block, digest });
@@ -869,6 +873,7 @@ impl Contexts {
             };
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Loaded { group, block, digest });
@@ -928,6 +933,7 @@ impl Contexts {
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::TierLearned { digest });
@@ -962,6 +968,7 @@ impl Contexts {
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::TierEvicted { digest });
@@ -1142,6 +1149,7 @@ impl Contexts {
             };
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Demoted { group: g, block, digest });
@@ -1172,6 +1180,37 @@ impl Contexts {
     pub(crate) fn own_digest(&self, r: usize, c: usize, k: usize) -> (res: Option<Key>)
         requires
             self.wf(),
+        ensures
+            match res {
+                Some(x) => {
+                    &&& (r as int) < self.reqs@.len()
+                    &&& (c as int) < self.decls@.len()
+                    &&& self.reqs@[r as int].state != RequestState::Free
+                    &&& (self.decls@[c as int].kind == Kind::Append ==>
+                        x.0@ == spec_block_digest(
+                            self.ver as nat,
+                            c as nat,
+                            self.decls@[c as int].by_content,
+                            self.decls@[c as int].after as nat,
+                            self.reqs@[r as int].salt@,
+                            self.reqs@[r as int].rec@,
+                            self.reqs@[r as int].inputs@,
+                            k as int,
+                            self.block_size as nat,
+                        ))
+                    &&& (self.decls@[c as int].kind == Kind::Overwrite ==>
+                        x.0@ == spec_snap_digest(
+                            self.ver as nat,
+                            c as nat,
+                            self.reqs@[r as int].salt@,
+                            self.reqs@[r as int].rec@,
+                            self.reqs@[r as int].inputs@,
+                            (k as int) * (self.block_size as int),
+                            self.block_size as nat,
+                        ))
+                },
+                None => true,
+            },
     {
         if r >= self.reqs.len() || c >= self.decls.len() {
             return None;
@@ -1231,6 +1270,80 @@ impl Contexts {
     }
 }
 
+/// Whether `x` is the exact digest of cell `j` of context `c` for request `r` (`block_digest`
+/// for `Kind::Append`, `snap_digest` at depth `j * B` for `Kind::Overwrite`).
+spec fn tier_digest_ok(s: Contexts, r: int, c: int, j: int, x: Key) -> bool {
+    &&& (s.decls@[c].kind == Kind::Append ==>
+        x.0@ == spec_block_digest(
+            s.ver as nat,
+            c as nat,
+            s.decls@[c].by_content,
+            s.decls@[c].after as nat,
+            s.reqs@[r].salt@,
+            s.reqs@[r].rec@,
+            s.reqs@[r].inputs@,
+            j,
+            s.block_size as nat,
+        ))
+    &&& (s.decls@[c].kind == Kind::Overwrite ==>
+        x.0@ == spec_snap_digest(
+            s.ver as nat,
+            c as nat,
+            s.reqs@[r].salt@,
+            s.reqs@[r].rec@,
+            s.reqs@[r].inputs@,
+            j * (s.block_size as int),
+            s.block_size as nat,
+        ))
+}
+
+/// Every precomputed appended digest in `pre` matches `spec_block_digest` for `(s, r)`.
+spec fn tier_pre_ok(s: Contexts, r: int, pre: Option<&Vec<Vec<Key>>>) -> bool {
+    match pre {
+        Some(p) => {
+            &&& p@.len() == s.decls@.len()
+            &&& forall|cc: int, kk: int| 0 <= cc < p@.len() && 0 <= kk < p@[cc]@.len()
+                ==> (#[trigger] p@[cc]@[kk]).0@ == spec_block_digest(
+                    s.ver as nat,
+                    cc as nat,
+                    s.decls@[cc].by_content,
+                    s.decls@[cc].after as nat,
+                    s.reqs@[r].salt@,
+                    s.reqs@[r].rec@,
+                    s.reqs@[r].inputs@,
+                    kk,
+                    s.block_size as nat,
+                )
+        },
+        None => true,
+    }
+}
+
+/// Every cached digest in `cached[0..count]` matches `tier_digest_ok` for `(s, r)`.
+spec fn tier_cache_ok(s: Contexts, r: int, cached: Seq<Vec<Option<Key>>>, count: int) -> bool {
+    &&& cached.len() == count
+    &&& forall|cc: int, j: int| 0 <= cc < count && 0 <= j < cached[cc]@.len() ==>
+        match #[trigger] cached[cc]@[j] {
+            Some(x) => tier_digest_ok(s, r, cc, j, x),
+            None => true,
+        }
+}
+
+/// Every entry pushed to `hits` satisfies the element clause of `spec_tier_hits_ok`.
+spec fn tier_hits_elems_ok(s: Contexts, r: int, hits: Seq<(usize, usize, Key)>) -> bool {
+    forall|i: int| 0 <= i < hits.len() ==> {
+        let (cc, idx, x) = #[trigger] hits[i];
+        &&& 0 <= cc < s.decls@.len()
+        &&& (idx as int) < s.num_indices as int
+        &&& !s.has(s.reqs@[r].group as int, x)
+        &&& s.tier.map_view().contains_key(x)
+        &&& (s.decls@[cc as int].kind == Kind::Append ==>
+            tier_digest_ok(s, r, cc as int, idx as int, x))
+        &&& (s.decls@[cc as int].kind == Kind::Overwrite ==>
+            tier_digest_ok(s, r, cc as int, idx as int + 1, x))
+    }
+}
+
 impl Contexts {
     /// Whether depth `depth` reaches past the latest missing block `missing` of an appended
     /// context of window `window`, in blocks of `b` positions: the window no longer reads it.
@@ -1262,33 +1375,79 @@ impl Contexts {
     pub fn tier_hits(&self, request: usize) -> (hits: Vec<(usize, usize, Key)>)
         requires
             self.wf(),
+        ensures
+            self.spec_tier_hits_ok(request, hits@),
     {
+        hide(spec_block_digest);
+        hide(spec_snap_digest);
+        hide(crate::collections::seqs_to_map);
         proof {
             reveal(tier_wf);
             assert(self.tier.wf());
         }
-        let mut hits: Vec<(usize, usize, Key)> = Vec::new();
         if request >= self.reqs.len() || self.tier.len() == 0 {
-            return hits;
+            return Vec::new();
         }
         // A request that skips reading the prefix cache reads none of the tier either.
         if !matches!(self.reqs[request].state, RequestState::Waiting)
             || self.reqs[request].skip_reading_prefix_cache
         {
-            return hits;
+            return Vec::new();
         }
         let b = self.block_size;
         let len = self.reqs[request].rec.len();
         let group = self.reqs[request].group;
         if len == 0 || b == 0 || group >= self.shared.len() {
-            return hits;
+            return Vec::new();
         }
         let depths = (len - 1) / b + 1;
+        proof {
+            assert(self.reqs@[request as int].rec@.len() < self.max_len as int);
+            assert(depths >= 1) by (nonlinear_arith)
+                requires len >= 1, b >= 1, depths as int == (len as int - 1) / (b as int) + 1;
+            assert(((depths - 1) as int) * (b as int) <= len as int - 1) by (nonlinear_arith)
+                requires len >= 1, b >= 1, depths as int == (len as int - 1) / (b as int) + 1;
+            assert((depths - 1) as int <= self.num_indices as int) by (nonlinear_arith)
+                requires
+                    b >= 1,
+                    ((depths - 1) as int) * (b as int) < (self.num_indices as int) * (b as int),
+                    depths >= 1;
+            assert(self.shared@[group as int].map_view().dom() =~= self.shared@[group as int].dom_spec()) by {
+                reveal(crate::collections::seqs_to_map);
+            };
+            assert(self.tier.map_view().dom() =~= self.tier.dom_spec()) by {
+                reveal(crate::collections::seqs_to_map);
+            };
+        }
+        if depths <= 1 {
+            return Vec::new();
+        }
+
+        // Borrow precomputed appended block digests in place (zero clone) when still valid for
+        // the current declaration.
+        let precomputed: Option<&Vec<Vec<Key>>> = match &self.reqs[request].digests {
+            Some(d) => {
+                proof {
+                    reveal(Contexts::digests_inv);
+                    assert(self.reqs@[request as int].digests == Some(*d));
+                }
+                d.blocks_ref(
+                    self.ver,
+                    &self.decls,
+                    Ghost(self.reqs@[request as int].salt@),
+                    Ghost(self.reqs@[request as int].rec@),
+                    Ghost(self.reqs@[request as int].inputs@),
+                    Ghost(self.block_size as nat),
+                )
+            },
+            None => None,
+        };
 
         // `with[j]` / `alone[j]`: every context scanned reaches depth `j * b` with the tier, or
-        // in the group alone.
-        let mut with: Vec<bool> = Vec::new();
-        let mut alone: Vec<bool> = Vec::new();
+        // in the group alone. `cap` upper-bounds reachable depths across all contexts (shrunk
+        // immediately on the first miss of any unbounded context or out-of-range block).
+        let mut with: Vec<bool> = Vec::with_capacity(depths);
+        let mut alone: Vec<bool> = Vec::with_capacity(depths);
         while with.len() < depths
             invariant
                 with@.len() == alone@.len(),
@@ -1300,49 +1459,108 @@ impl Contexts {
         }
 
         let nc = self.decls.len();
+        // Per-context digests computed in pass 1 so pass 2 never re-hashes SHA-256. Empty for an
+        // appended context already covered by `precomputed`.
+        let mut cached: Vec<Vec<Option<Key>>> = Vec::with_capacity(nc);
+        let mut cap: usize = depths;
         let mut c: usize = 0;
         while c < nc
             invariant
                 self.wf(),
                 self.tier.wf(),
+                self.tier.keys_spec().len() > 0,
+                self.shared@[group as int].map_view().dom() == self.shared@[group as int].dom_spec(),
+                self.tier.map_view().dom() == self.tier.dom_spec(),
+                (request as int) < self.reqs@.len(),
+                self.reqs@[request as int].state == RequestState::Waiting,
+                !self.reqs@[request as int].skip_reading_prefix_cache,
+                group == self.reqs@[request as int].group,
+                (group as int) < self.shared@.len(),
                 nc == self.decls@.len(),
-                depths >= 1,
+                depths >= 2,
+                1 <= cap <= depths,
+                (depths - 1) as int <= self.num_indices as int,
+                b == self.block_size,
                 b >= 1,
                 with@.len() == depths,
                 alone@.len() == depths,
-                (group as int) < self.shared@.len(),
+                0 <= c <= nc,
+                tier_pre_ok(*self, request as int, precomputed),
+                tier_cache_ok(*self, request as int, cached@, c as int),
             decreases nc - c,
         {
             let window = self.decls[c].window;
             if matches!(self.decls[c].kind, Kind::Append) {
+                let has_pre = match precomputed {
+                    Some(p) => cap - 1 <= p[c].len(),
+                    None => false,
+                };
+                let mut row: Vec<Option<Key>> = if has_pre { Vec::new() } else { Vec::with_capacity(cap - 1) };
                 // The latest block missing each way: a depth is reached unless its window
                 // still reads it (an earlier one it does not read either).
                 let mut missing_with: Option<usize> = None;
                 let mut missing_alone: Option<usize> = None;
                 let mut k: usize = 0;
-                while k + 1 < depths
+                while k + 1 < cap
                     invariant
                         self.wf(),
                         self.tier.wf(),
-                self.tier.wf(),
-                        k < depths,
+                        (request as int) < self.reqs@.len(),
+                        self.reqs@[request as int].state == RequestState::Waiting,
+                        group == self.reqs@[request as int].group,
+                        (group as int) < self.shared@.len(),
+                        nc == self.decls@.len(),
+                        (c as int) < nc,
+                        self.decls@[c as int].kind == Kind::Append,
+                        1 <= cap <= depths,
+                        k < cap,
+                        b == self.block_size,
                         b >= 1,
                         with@.len() == depths,
                         alone@.len() == depths,
-                        (group as int) < self.shared@.len(),
-                        (c as int) < self.decls@.len(),
-                    decreases depths - k,
+                        tier_pre_ok(*self, request as int, precomputed),
+                        forall|j: int| 0 <= j < row@.len() ==> match #[trigger] row@[j] {
+                            Some(x) => tier_digest_ok(*self, request as int, c as int, j, x),
+                            None => true,
+                        },
+                        !has_pre ==> row@.len() == k,
+                        has_pre ==> row@.len() == 0,
+                    decreases cap - k,
                 {
-                    let x = match self.own_digest(request, c, k) {
+                    let opt = match precomputed {
+                        Some(p) => {
+                            if k < p[c].len() {
+                                Some(p[c][k])
+                            } else {
+                                self.own_digest(request, c, k)
+                            }
+                        },
+                        None => self.own_digest(request, c, k),
+                    };
+                    let x = match opt {
                         Some(x) => x,
-                        None => break,
+                        None => {
+                            // No depth at or past `(k + 1) * b` can be reached; truncate `cap` so
+                            // `with[k + 1 ..]` is never mistaken for reachable.
+                            cap = k + 1;
+                            break;
+                        },
                     };
                     let known = self.shared[group].contains_key(&x);
                     if !known {
                         missing_alone = Some(k);
                         if !self.tier.contains_key(&x) {
+                            if window == 0 {
+                                // Unbounded context: no depth past `k * b` is reachable with or
+                                // without the tier, so stop hashing immediately.
+                                cap = k + 1;
+                                break;
+                            }
                             missing_with = Some(k);
                         }
+                    }
+                    if !has_pre {
+                        row.push(Some(x));
                     }
                     if let Some(depth) = (k + 1).checked_mul(b) {
                         if !Self::passes(missing_with, depth, window, b) {
@@ -1354,19 +1572,37 @@ impl Contexts {
                     }
                     k = k + 1;
                 }
+                cached.push(row);
             } else {
+                let mut row: Vec<Option<Key>> = Vec::with_capacity(cap);
+                row.push(None);
                 let mut j: usize = 1;
-                while j < depths
+                while j < cap
                     invariant
                         self.wf(),
                         self.tier.wf(),
-                self.tier.wf(),
+                        (request as int) < self.reqs@.len(),
+                        self.reqs@[request as int].state == RequestState::Waiting,
+                        group == self.reqs@[request as int].group,
+                        (group as int) < self.shared@.len(),
+                        nc == self.decls@.len(),
+                        (c as int) < nc,
+                        self.decls@[c as int].kind == Kind::Overwrite,
+                        1 <= cap <= depths,
+                        1 <= j <= cap,
+                        b == self.block_size,
                         with@.len() == depths,
                         alone@.len() == depths,
-                        (group as int) < self.shared@.len(),
-                    decreases depths - j,
+                        row@.len() == j,
+                        forall|jj: int| 0 <= jj < row@.len() ==> match #[trigger] row@[jj] {
+                            Some(x) => tier_digest_ok(*self, request as int, c as int, jj, x),
+                            None => true,
+                        },
+                    decreases cap - j,
                 {
-                    match self.own_digest(request, c, j) {
+                    let opt = self.own_digest(request, c, j);
+                    row.push(opt);
+                    match opt {
                         Some(x) => {
                             if !self.shared[group].contains_key(&x) {
                                 alone.set(j, false);
@@ -1382,47 +1618,68 @@ impl Contexts {
                     }
                     j = j + 1;
                 }
+                cached.push(row);
+            }
+            if cap <= 1 {
+                return Vec::new();
             }
             c = c + 1;
         }
 
-        // The deepest depth each way (every context reaches depth 0).
-        let mut target: usize = depths - 1;
+        // The deepest depth each way within `0 .. cap` (every context reaches depth 0).
+        let mut target: usize = cap - 1;
         while target > 0 && !with[target]
             invariant
-                target < depths,
+                target < cap,
+                cap <= depths,
                 with@.len() == depths,
             decreases target,
         {
             target = target - 1;
         }
-        let mut start: usize = depths - 1;
+        let mut start: usize = cap - 1;
         while start > 0 && !alone[start]
             invariant
-                start < depths,
+                start < cap,
+                cap <= depths,
                 alone@.len() == depths,
             decreases start,
         {
             start = start - 1;
         }
         if target <= start {
-            return hits;
+            return Vec::new();
         }
         let depth = match target.checked_mul(b) {
             Some(depth) => depth,
-            None => return hits,
+            None => return Vec::new(),
         };
 
-        // What depth `target * b` reads that the group lacks: each appended context's blocks
-        // through it its window still reads, and each overwritten context's snapshot at it.
+        // What depth `target * b` reads that the group lacks: reuse precomputed or pass-1 cached
+        // digests directly without re-hashing SHA-256.
+        let mut hits: Vec<(usize, usize, Key)> = Vec::new();
         let mut c: usize = 0;
         while c < nc
             invariant
                 self.wf(),
                 self.tier.wf(),
-                nc == self.decls@.len(),
+                self.tier.keys_spec().len() > 0,
+                self.shared@[group as int].map_view().dom() == self.shared@[group as int].dom_spec(),
+                self.tier.map_view().dom() == self.tier.dom_spec(),
+                (request as int) < self.reqs@.len(),
+                self.reqs@[request as int].state == RequestState::Waiting,
+                !self.reqs@[request as int].skip_reading_prefix_cache,
+                group == self.reqs@[request as int].group,
                 (group as int) < self.shared@.len(),
-                target >= 1,
+                nc == self.decls@.len(),
+                0 <= c <= nc,
+                1 <= target < cap,
+                cap <= depths,
+                (depths - 1) as int <= self.num_indices as int,
+                b == self.block_size,
+                tier_pre_ok(*self, request as int, precomputed),
+                tier_cache_ok(*self, request as int, cached@, nc as int),
+                tier_hits_elems_ok(*self, request as int, hits@),
             decreases nc - c,
         {
             let window = self.decls[c].window;
@@ -1432,25 +1689,62 @@ impl Contexts {
                     invariant
                         self.wf(),
                         self.tier.wf(),
-                self.tier.wf(),
+                        self.tier.keys_spec().len() > 0,
+                        self.shared@[group as int].map_view().dom() == self.shared@[group as int].dom_spec(),
+                        self.tier.map_view().dom() == self.tier.dom_spec(),
+                        (request as int) < self.reqs@.len(),
+                        self.reqs@[request as int].state == RequestState::Waiting,
+                        !self.reqs@[request as int].skip_reading_prefix_cache,
+                        group == self.reqs@[request as int].group,
                         (group as int) < self.shared@.len(),
+                        nc == self.decls@.len(),
+                        0 <= c < nc,
+                        self.decls@[c as int].kind == Kind::Append,
+                        0 <= k <= target,
+                        1 <= target < cap,
+                        cap <= depths,
+                        (depths - 1) as int <= self.num_indices as int,
+                        b == self.block_size,
+                        tier_pre_ok(*self, request as int, precomputed),
+                        tier_cache_ok(*self, request as int, cached@, nc as int),
+                        tier_hits_elems_ok(*self, request as int, hits@),
                     decreases target - k,
                 {
                     if Self::passes(Some(k), depth, window, b) {
                         k = k + 1;
                         continue;
                     }
-                    if let Some(x) = self.own_digest(request, c, k) {
+                    let opt = match precomputed {
+                        Some(p) => {
+                            if k < p[c].len() {
+                                Some(p[c][k])
+                            } else if k < cached[c].len() {
+                                cached[c][k]
+                            } else {
+                                None
+                            }
+                        },
+                        None => {
+                            if k < cached[c].len() {
+                                cached[c][k]
+                            } else {
+                                None
+                            }
+                        },
+                    };
+                    if let Some(x) = opt {
                         if !self.shared[group].contains_key(&x) && self.tier.contains_key(&x) {
                             hits.push((c, k, x));
                         }
                     }
                     k = k + 1;
                 }
-            } else if let Some(x) = self.own_digest(request, c, target) {
-                // The snapshot at depth `target * B` is the cell at index `target - 1`.
-                if !self.shared[group].contains_key(&x) && self.tier.contains_key(&x) {
-                    hits.push((c, target - 1, x));
+            } else if target < cached[c].len() {
+                if let Some(x) = cached[c][target] {
+                    // The snapshot at depth `target * B` is the cell at index `target - 1`.
+                    if !self.shared[group].contains_key(&x) && self.tier.contains_key(&x) {
+                        hits.push((c, target - 1, x));
+                    }
                 }
             }
             c = c + 1;

@@ -18,7 +18,7 @@ use super::ops_basic::lemma_wf_active_bounds;
 use super::ops_reserve::upper_through;
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
+    has_holder, lemma_digests_frame, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
     lemma_snap_slot_frame, spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
@@ -436,6 +436,7 @@ spec fn fault_keep_upto(pre: Contexts, p: Request, q: Request, c: int, k: int) -
     &&& q.state == p.state
     &&& q.n == p.n
     &&& q.steps@.len() == 0
+    &&& q.digests == p.digests
     &&& spec_same_record(q, p)
     &&& q.live@ == p.live@
     &&& q.pval@ == p.pval@
@@ -909,6 +910,7 @@ impl Contexts {
                 0 <= r <= nr,
                 overwritten == pre.has_overwritten_spec(),
                 forall|rr: int| 0 <= rr < r ==> fault_req(pre, pre.reqs@[rr], #[trigger] self.reqs@[rr], group),
+                forall|rr: int| 0 <= rr < r ==> (#[trigger] self.reqs@[rr]).digests == pre.reqs@[rr].digests,
                 forall|rr: int| r <= rr < nr ==> #[trigger] self.reqs@[rr] == pre.reqs@[rr],
                 (reset@.len() == 0 && kept@.len() == 0) <==>
                     forall|rr: int| 0 <= rr < r ==> !fault_hit(#[trigger] pre.reqs@[rr], group),
@@ -946,6 +948,23 @@ impl Contexts {
             lemma_fault_spec(pre, *self, group);
             lemma_fault_preserves(pre, *self, group);
             lemma_id_index_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                assert(fault_req(pre, pre.reqs@[rr], self.reqs@[rr], group));
+                if fault_hit(pre.reqs@[rr], group) {
+                    assert(pre.reqs@[rr].digests.is_none()) by {
+                        reveal(Contexts::digests_inv);
+                        assert(pre.reqs@[rr].state == RequestState::Running);
+                    };
+                }
+            };
+            lemma_digests_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::FaultRecovered { reset, kept, released });
@@ -994,6 +1013,7 @@ impl Contexts {
             fault_frame(pre, *final(self)),
             forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r as int ==>
                 #[trigger] final(self).reqs@[rr] == old(self).reqs@[rr],
+            final(self).reqs@[r as int].digests == old(self).reqs@[r as int].digests,
             fault_reset_req(pre, pre.reqs@[r as int], final(self).reqs@[r as int]),
     {
         proof {
@@ -1078,6 +1098,7 @@ impl Contexts {
             fault_frame(pre, *final(self)),
             forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r as int ==>
                 #[trigger] final(self).reqs@[rr] == old(self).reqs@[rr],
+            final(self).reqs@[r as int].digests == old(self).reqs@[r as int].digests,
             fault_kept_req(pre, pre.reqs@[r as int], final(self).reqs@[r as int]),
     {
         let ghost p = pre.reqs@[r as int];

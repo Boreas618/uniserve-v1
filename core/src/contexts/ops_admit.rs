@@ -31,6 +31,7 @@ use crate::key::Key;
 use super::keys::{block_digest, snap_digest, tail_digest};
 #[cfg(verus_keep_ghost)]
 use super::keys::{spec_block_digest, spec_chain, spec_snap_digest, spec_tail_digest};
+use super::ops_basic::vacant_request;
 use super::safety::inc_held_cell;
 #[cfg(verus_keep_ghost)]
 use super::safety::*;
@@ -968,6 +969,75 @@ pub(crate) proof fn lemma_admit_preserves(pre: Contexts, post: Contexts, r: usiz
     lemma_admit_retained_inv(pre, post, r);
 }
 
+/// `Admit` is independent of whether the waiting request carried precomputed `digests` beforehand.
+proof fn lemma_admit_same_except_digests(orig: Contexts, pre: Contexts, post: Contexts, r: usize)
+    requires
+        spec_admit(pre, post, r),
+        spec_same_config(orig, pre),
+        pre.ver == orig.ver,
+        pre.ever@ == orig.ever@,
+        pre.pubs@ == orig.pubs@,
+        pre.shared@ == orig.shared@,
+        pre.reqs@.len() == orig.reqs@.len(),
+        (r as int) < orig.reqs@.len(),
+        spec_others_same(orig, pre, r as int),
+        pre.reqs@[r as int] == (Request { digests: None, ..orig.reqs@[r as int] }),
+    ensures
+        spec_admit(orig, post, r),
+{
+    hide(spec_block_digest);
+    hide(spec_snap_digest);
+    hide(spec_tail_digest);
+    hide(crate::collections::seqs_to_map);
+    reveal(spec_admit);
+    let ri = r as int;
+    let p0 = orig.reqs@[ri];
+    let p1 = pre.reqs@[ri];
+    let g = p0.group as int;
+    assert forall|gg: int| 0 <= gg < orig.shared@.len() implies #[trigger] spec_group_same(orig, post, gg) by {
+        assert(spec_group_same(pre, post, gg));
+    };
+    assert forall|gg: int, bytes: Seq<u8>| #[trigger] orig.found(gg, bytes) == pre.found(gg, bytes) by {
+        if orig.found(gg, bytes) {
+            let d = choose|d: Key| d.0@ == bytes && #[trigger] orig.has(gg, d);
+            assert(pre.has(gg, d));
+        }
+        if pre.found(gg, bytes) {
+            let d = choose|d: Key| d.0@ == bytes && #[trigger] pre.has(gg, d);
+            assert(orig.has(gg, d));
+        }
+    };
+    assert forall|depth: int| #[trigger] spec_all_reach(orig, ri, g, depth) == spec_all_reach(pre, ri, g, depth) by {
+        assert forall|c: int| 0 <= c < orig.decls@.len() implies
+            #[trigger] spec_reaches(orig, ri, g, c, depth) == spec_reaches(pre, ri, g, c, depth)
+        by {
+            let decl = orig.decls@[c];
+            if decl.kind == Kind::Append {
+                assert forall|k: int| 0 <= k && (k + 1) * (orig.block_size as int) <= depth
+                    && (decl.window == 0 || (k + 1) * (orig.block_size as int) + (decl.window as int) > depth)
+                implies orig.found(g, #[trigger] spec_block_digest(
+                    orig.ver as nat, c as nat, decl.by_content, decl.after as nat,
+                    p0.salt@, p0.rec@, p0.inputs@, k, orig.block_size as nat,
+                )) == pre.found(g, spec_block_digest(
+                    pre.ver as nat, c as nat, decl.by_content, decl.after as nat,
+                    p1.salt@, p1.rec@, p1.inputs@, k, pre.block_size as nat,
+                )) by {};
+            }
+        };
+        if spec_all_reach(orig, ri, g, depth) {
+            assert forall|c: int| 0 <= c < pre.decls@.len() implies #[trigger] spec_reaches(pre, ri, g, c, depth) by {
+                assert(spec_reaches(orig, ri, g, c, depth));
+            };
+        }
+        if spec_all_reach(pre, ri, g, depth) {
+            assert forall|c: int| 0 <= c < orig.decls@.len() implies #[trigger] spec_reaches(orig, ri, g, c, depth) by {
+                assert(spec_reaches(pre, ri, g, c, depth));
+            };
+        }
+    };
+    assert forall|f: int| #[trigger] spec_tail_hit(orig, ri, g, f) == spec_tail_hit(pre, ri, g, f) by {};
+}
+
 /// `Admit` followed by a change of the output queue alone is `Admit`.
 proof fn lemma_admit_stutter(pre: Contexts, mid: Contexts, post: Contexts, r: usize)
     requires
@@ -1008,63 +1078,219 @@ impl Contexts {
 
         // A waiting request holds no step and no cell (`req_inv`). It starts at the deepest
         // block-aligned depth every context reaches, and continues from the tails its group
-        // holds inside the next block, if every context holds one.
-        let given = self.given_memos(request);
+        // holds inside the next block, if every context holds one. Moving `req.digests` out here
+        // avoids cloning every block digest vector right before admission drops them.
+        let ghost orig = *self;
+        let given = self.take_given_memos(request);
+        let ghost pre = *self;
         let (d, reach, memos) = self.start_depth(request, given);
         let e = self.tail_end(request, d);
         let group = self.reqs[request].group;
-        let ghost pre = *self;
         let (mapped, live, cloned) = self.map_prefix(request, d, e, &memos);
         proof {
             lemma_admit_preserves(pre, *self, request);
+            lemma_admit_same_except_digests(orig, pre, *self, request);
         }
 
         let ghost mid = *self;
         self.emit(Output::Admitted { request, group, prefix: e, reach, mapped, live, cloned });
         proof {
-            lemma_admit_stutter(pre, mid, *self, request);
+            lemma_admit_stutter(orig, mid, *self, request);
         }
     }
 
-    /// The digests of the blocks of each context of waiting request `r` hashed with its chain
-    /// off the layer's thread (`Request::digests`), when they are still of its record and the
-    /// declaration; else one empty memo per context, and each block is hashed as it is reached.
-    fn given_memos(&self, r: usize) -> (memos: Vec<Vec<Key>>)
+    /// Moves the precomputed digests of waiting request `r` (`Request::digests`) out without
+    /// cloning when they match the current declaration; else returns one empty memo per context.
+    fn take_given_memos(&mut self, r: usize) -> (memos: Vec<Vec<Key>>)
         requires
-            self.wf(),
-            (r as int) < self.reqs@.len(),
-            self.reqs@[r as int].state == RequestState::Waiting,
+            old(self).wf(),
+            (r as int) < old(self).reqs@.len(),
+            old(self).reqs@[r as int].state == RequestState::Waiting,
         ensures
-            block_memos(*self, self.reqs@[r as int].salt@, self.reqs@[r as int].rec@,
-                self.reqs@[r as int].inputs@, memos@),
+            final(self).wf(),
+            spec_same_config(*old(self), *final(self)),
+            final(self).ver == old(self).ver,
+            final(self).ever@ == old(self).ever@,
+            final(self).pubs@ == old(self).pubs@,
+            final(self).shared@ == old(self).shared@,
+            final(self).outputs == old(self).outputs,
+            final(self).reqs@.len() == old(self).reqs@.len(),
+            spec_others_same(*old(self), *final(self), r as int),
+            final(self).reqs@[r as int] == (Request { digests: None, ..old(self).reqs@[r as int] }),
+            block_memos(*final(self), final(self).reqs@[r as int].salt@, final(self).reqs@[r as int].rec@,
+                final(self).reqs@[r as int].inputs@, memos@),
     {
-        let req = &self.reqs[r];
-        proof {
-            assert(self.config_wf());
-            assert(spec_chain_ok(self.reqs@[r as int], self.block_size as nat));
-            assert(req.chain@[0].0@ == spec_chain(req.salt@, req.rec@, req.inputs@, 0, self.block_size as nat));
+        if self.reqs[r].digests.is_none() {
+            return self.empty_memos();
         }
-        let found = match &req.digests {
-            Some(digests) => digests.memos(self.ver, &self.decls, &req.chain[0], Ghost(req.salt@), req.rec.as_slice(),
-                req.inputs.as_slice(), self.block_size),
+        let ghost pre = *self;
+        let ghost p = self.reqs@[r as int];
+        let mut req = vacant_request();
+        self.reqs.set_and_swap(r, &mut req);
+        let digests = req.digests.take();
+        self.reqs.set_and_swap(r, &mut req);
+        proof {
+            assert(self.reqs@[r as int] == (Request { digests: None, ..p }));
+            assert(self.config_wf()) by {
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() implies {
+                    let q = #[trigger] self.reqs@[rr];
+                    &&& (q.group as int) < self.shared@.len()
+                    &&& spec_req_shape(q, self.decls@.len() as int, self.num_indices as int, self.block_size as nat)
+                    &&& q.state != RequestState::Free ==> {
+                        &&& q.rec@.len() >= 1
+                        &&& spec_chain_ok(q, self.block_size as nat)
+                    }
+                } by {
+                    if rr != r as int {
+                        assert(self.reqs@[rr] == pre.reqs@[rr]);
+                    }
+                };
+            };
+            lemma_shared_inv_frame(pre, *self);
+            assert(self.req_inv()) by {
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() implies {
+                    let q = #[trigger] self.reqs@[rr];
+                    &&& (q.state == RequestState::Waiting || q.state == RequestState::Running)
+                        ==> q.rec@.len() < self.max_len as int
+                    &&& q.state != RequestState::Running ==> {
+                        &&& q.n == 0
+                        &&& q.steps@.len() == 0
+                        &&& spec_cells_released(q, self.block_size as nat)
+                    }
+                    &&& q.state == RequestState::Running ==> {
+                        &&& (q.n as int) < q.rec@.len()
+                        &&& (q.n as int) < self.max_len as int
+                        &&& q.steps@.len() <= self.max_in_flight as nat
+                        &&& spec_upper(q) <= self.max_len as int
+                        &&& forall|c: int| 0 <= c < self.decls@.len() ==> {
+                            let d = #[trigger] self.decls@[c];
+                            &&& d.kind == Kind::Append ==> !q.live@[c] && q.lval@[c].is_none()
+                            &&& d.kind == Kind::Overwrite ==> q.live@[c] && q.lval@[c].is_some()
+                        }
+                        &&& forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
+                            match #[trigger] q.tab@[c]@[k] {
+                                Cell::Empty => true,
+                                Cell::Own => self.decls@[c].kind == Kind::Append
+                                    && k * (self.block_size as int) < spec_upper_c(q, self.decls@[c].ahead as nat)
+                                    && spec_filled_cell(*self, q, c, k),
+                                Cell::Shared(d) => self.has(q.group as int, d)
+                                    && (self.decls@[c].kind == Kind::Append ==> {
+                                        &&& (k + 1) * (self.block_size as int) <= q.n as int
+                                        &&& self.decls@[c].window == 0
+                                            || (k + 1) * (self.block_size as int) + (self.decls@[c].window as int) > q.n as int
+                                    }),
+                            }
+                        &&& forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int
+                            && #[trigger] q.tab@[c]@[k] != Cell::Own ==> q.pval@[c][k] =~= blank_val(self.block_size as nat)
+                    }
+                } by {
+                    if rr != r as int {
+                        assert(self.reqs@[rr] == pre.reqs@[rr]);
+                    }
+                };
+            };
+            assert(self.step_inv()) by {
+                reveal(Contexts::step_inv);
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running implies {
+                    self.reqs@[rr] == pre.reqs@[rr]
+                } by {
+                    assert(rr != r as int);
+                };
+            };
+            assert(self.content_inv()) by {
+                reveal(Contexts::content_inv);
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running implies {
+                    self.reqs@[rr] == pre.reqs@[rr]
+                } by {
+                    assert(rr != r as int);
+                };
+            };
+            assert(self.retained_inv()) by {
+                reveal(Contexts::retained_inv);
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running implies {
+                    self.reqs@[rr] == pre.reqs@[rr]
+                } by {
+                    assert(rr != r as int);
+                };
+            };
+            assert(self.snap_inv()) by {
+                reveal(Contexts::snap_inv);
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running implies {
+                    self.reqs@[rr] == pre.reqs@[rr]
+                } by {
+                    assert(rr != r as int);
+                };
+            };
+            lemma_id_index_frame(pre, *self);
+            assert forall|rr: int, c: int, k: int|
+                0 <= rr < self.reqs@.len()
+                && self.reqs@[rr].state == RequestState::Running
+                && 0 <= c < self.decls@.len()
+                && 0 <= k < self.num_indices as int implies
+                match #[trigger] self.reqs@[rr].tab@[c]@[k] {
+                    Cell::Shared(d) => pre.cell_holds_shared(self.reqs@[rr].group as int, d, rr, c, k),
+                    _ => true,
+                }
+            by {
+                assert(rr != r as int);
+                assert(self.reqs@[rr] == pre.reqs@[rr]);
+            };
+            assert forall|gg: int, d: Key, rr: int, c: int, k: int|
+                #[trigger] pre.cell_holds_shared(gg, d, rr, c, k) implies self.cell_holds_shared(gg, d, rr, c, k)
+            by {
+                assert(rr != r as int);
+                assert(self.reqs@[rr] == pre.reqs@[rr]);
+            };
+            lemma_held_inv_frame(pre, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < pre.reqs@.len()
+                &&& pre.reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k]
+            } by {
+                assert(rr != r as int);
+                assert(self.reqs@[rr] == pre.reqs@[rr]);
+            };
+            lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                assert(self.reqs@[r as int].digests.is_none());
+                assert(rr != r as int);
+                assert(self.reqs@[rr] == pre.reqs@[rr]);
+            };
+            lemma_digests_frame(pre, *self);
+        }
+        let found = match digests {
+            Some(d) => {
+                proof {
+                    reveal(Contexts::digests_inv);
+                    assert(pre.reqs@[r as int].digests == Some(d));
+                }
+                d.into_memos(
+                    self.ver,
+                    &self.decls,
+                    Ghost(p.salt@),
+                    Ghost(p.rec@),
+                    Ghost(p.inputs@),
+                    Ghost(self.block_size as nat),
+                )
+            },
             None => None,
         };
         match found {
-            Some(memos) => {
-                proof {
-                    assert forall|c: int| 0 <= c < memos@.len() implies block_memo(self.ver as nat, c as nat,
-                        self.decls@[c], req.salt@, req.rec@, req.inputs@, self.block_size as nat, (#[trigger] memos@[c])@)
-                    by {
-                        assert forall|i: int| 0 <= i < memos@[c]@.len() implies (#[trigger] memos@[c]@[i]).0@
-                            == spec_block_digest(self.ver as nat, c as nat, self.decls@[c].by_content,
-                                self.decls@[c].after as nat, req.salt@, req.rec@, req.inputs@, i, self.block_size as nat)
-                        by {
-                            assert(memos@[c]@[i] == memos@[c]@[i]);
-                        };
-                    };
-                }
-                memos
-            },
+            Some(memos) => memos,
             None => self.empty_memos(),
         }
     }
@@ -1814,30 +2040,14 @@ impl Contexts {
             final(self).id_index_inv(),
             final(self).held_inv(),
             final(self).snap_slot_inv(),
+            final(self).digests_inv(),
             final(self).outputs == old(self).outputs,
     {
         let ghost pre = *self;
         let g = self.reqs[r].group;
 
         // The request leaves its slot while its cells change; a placeholder holds the slot.
-        let mut req = Request {
-            state: RequestState::Free,
-            rec: Vec::new(),
-            inputs: Vec::new(),
-            salt: Ghost(Seq::empty()),
-            skip_reading_prefix_cache: false,
-            no_write: false,
-            n: 0,
-            group: 0,
-            chain: Vec::new(),
-            digests: None,
-            tab: Vec::new(),
-            snap_slot: Vec::new(),
-            live: Vec::new(),
-            steps: Vec::new(),
-            pval: Ghost(Seq::empty()),
-            lval: Ghost(Seq::empty()),
-        };
+        let mut req = vacant_request();
         self.reqs.set_and_swap(r, &mut req);
         proof {
             reveal(Contexts::held_inv);
@@ -1869,8 +2079,6 @@ impl Contexts {
             };
         }
 
-        // The digests hashed beforehand served this admission; a later one is of another record.
-        req.digests = None;
         let res = self.admit_cells(
             &mut req,
             d,
@@ -1883,6 +2091,8 @@ impl Contexts {
             Ghost(r as int),
             Ghost(pre.reqs@.len() as int),
         );
+        // The digests hashed beforehand served this admission; a later one is of another record.
+        req.digests = None;
         req.state = RequestState::Running;
         req.n = e;
         self.held.set_and_swap(g, &mut held_map);
@@ -2015,6 +2225,19 @@ impl Contexts {
                     }
                 };
             };
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                assert(self.reqs@[r as int].digests.is_none());
+                assert(rr != r as int);
+                assert(self.reqs@[rr] == pre.reqs@[rr]);
+            };
+            lemma_digests_frame(pre, *self);
         }
         res
     }
@@ -3075,6 +3298,7 @@ impl Contexts {
             };
             lemma_held_inv_same_reqs(pre, *self);
             lemma_snap_slot_same_reqs(pre, *self);
+            lemma_digests_same_reqs(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::TailKept { request, tokens: n - d, published });

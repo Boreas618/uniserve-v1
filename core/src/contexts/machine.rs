@@ -44,6 +44,7 @@ impl Contexts {
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
     }
 }
@@ -78,6 +79,7 @@ impl Contexts {
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
             lemma_snap_slot_same_reqs(*old(self), *self);
+            lemma_digests_same_reqs(*old(self), *self);
         }
         out
     }
