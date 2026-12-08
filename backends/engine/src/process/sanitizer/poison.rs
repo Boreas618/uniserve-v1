@@ -126,6 +126,13 @@ pub(crate) fn build_poison_layout(
     }
     // Fall back to compact guards (leading + mid-batch + trailing per class) when a large
     // recurrent-state model would exceed `memory_limit` with per-slot overwritten guards.
+    build_compact_poison_layout(layout, pages)
+}
+
+/// Builds the minimum-footprint compact [`PoisonLayout`] (leading + mid-batch + trailing bystander
+/// guards per context class) used to compare candidate replay batches monotonically without a
+/// dense-vs-compact cliff inversion.
+pub(crate) fn build_compact_poison_layout(layout: &CacheLayout, pages: &[u32]) -> PoisonLayout {
     build_with_density(layout, pages, false)
 }
 

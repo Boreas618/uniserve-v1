@@ -1790,7 +1790,9 @@ impl Session {
             let plan = CalibratedPlan::build(&selected_batch, &shape, page)?;
             let selected_slots = plan.full.slots + 1;
             let selected_non_arena = non_arena_for_plan(selected_slots, &plan.all_buckets);
-            let arena_budget = agreed_avail.saturating_sub(selected_non_arena);
+            let unit = crate::storage::pool::layout::MAX_ALIGN;
+            let arena_budget =
+                (agreed_avail.saturating_sub(selected_non_arena) / unit).saturating_mul(unit);
             let poison_layout = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
             let memories = open_sanitizer_ranks(
                 &mut loaded,
@@ -2035,12 +2037,16 @@ impl Session {
                         && next_agreed_avail
                             .checked_sub(selected_non_arena)
                             .is_some_and(|budget| {
-                                let compact =
-                                    build_poison_layout(&layout, &plan.full.pages, Some(budget));
                                 let unit = crate::storage::pool::layout::MAX_ALIGN;
+                                let aligned_budget = (budget / unit).saturating_mul(unit);
+                                let compact = build_poison_layout(
+                                    &layout,
+                                    &plan.full.pages,
+                                    Some(aligned_budget),
+                                );
                                 let aligned =
                                     compact.total_bytes.div_ceil(unit).saturating_mul(unit);
-                                compact.total_bytes < prev_arena && aligned <= budget
+                                compact.total_bytes < prev_arena && aligned <= aligned_budget
                             });
                     let local_shorter_prefix_fits = prev_tokens > 1
                         && select_fitting_batch(

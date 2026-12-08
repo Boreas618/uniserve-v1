@@ -2661,3 +2661,139 @@ fn watch_intra_step_pacing_drains_at_collective_boundaries_and_launch_stride() {
         assert_eq!(waiter.join().unwrap(), Duration::from_millis(2));
     });
 }
+
+#[test]
+fn select_fitting_batch_prefers_lighter_dense_batch_over_heavier_compact_batch() {
+    use crate::runner::buckets::Bucket;
+
+    use super::poison::build_compact_poison_layout;
+
+    // Hybrid KV + overwritten recurrent-state layout where dense per-slot bystander guards add
+    // substantially more arena bytes than compact guards (mirroring Qwen3.6 GDN states).
+    let kv_fields = vec![
+        StateField {
+            name: "keys".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 64],
+        },
+        StateField {
+            name: "values".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 64],
+        },
+    ];
+    let kv = ContextLayout::appended_planes("kv", (0, 0), 10, kv_fields);
+    let gdn_layer = vec![StateField {
+        name: "recurrent".to_owned(),
+        dtype: DType::F32,
+        dims: vec![8, 128, 128],
+    }];
+    let gdn = ContextLayout::overwritten("gdn", 0, vec![gdn_layer; 30]);
+    let layout = CacheLayout::new(&[kv, gdn], 16, DType::BF16).unwrap();
+    let shape = ReplayShape {
+        max_model_len: 1024,
+        prefill: std::borrow::Cow::Borrowed("prefill"),
+        decode: std::borrow::Cow::Borrowed("decode"),
+        decode_rows: 8,
+        drafts: 0,
+        max_prefill_chunk: 512,
+        vocabulary: 32,
+    };
+    let unit = crate::storage::pool::layout::MAX_ALIGN;
+
+    let light_batch = ReplayBatch {
+        seq: 128_815,
+        rows: (0..4)
+            .map(|i| {
+                let toks: Vec<u32> = (0..30).map(|t| ((i + t) % 15 + 1) as u32).collect();
+                sample_row(i as u64 + 1, &[], &toks, &[5, 6, 7, 8], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let heavy_batch = ReplayBatch {
+        seq: 127_674,
+        rows: (0..4)
+            .map(|i| {
+                let prefix: Vec<u32> = (0..128).map(|t| ((i + t) % 15 + 1) as u32).collect();
+                sample_row(
+                    i as u64 + 11,
+                    &prefix,
+                    &[9],
+                    &[1, 2, 3, 4],
+                    ReplayKind::Decode,
+                )
+            })
+            .collect(),
+    };
+
+    let light_plan = CalibratedPlan::build(&light_batch, &shape, layout.positions).unwrap();
+    let heavy_plan = CalibratedPlan::build(&heavy_batch, &shape, layout.positions).unwrap();
+    let light_dense = build_poison_layout(&layout, &light_plan.full.pages, None)
+        .total_bytes
+        .div_ceil(unit)
+        * unit;
+    let light_compact = build_compact_poison_layout(&layout, &light_plan.full.pages)
+        .total_bytes
+        .div_ceil(unit)
+        * unit;
+    let heavy_compact = build_compact_poison_layout(&layout, &heavy_plan.full.pages)
+        .total_bytes
+        .div_ceil(unit)
+        * unit;
+    assert!(
+        light_dense > light_compact,
+        "test layout must separate dense ({light_dense}) from compact ({light_compact}) guards"
+    );
+
+    // Give the heavier 4x128 batch a strictly larger activation region (`+2 MiB`) than the lighter
+    // 4x30 batch, and size `avail_bytes` right at `light_non_arena + light_dense`:
+    // - `light_batch` fits dense guards (`light_non_arena + light_dense == avail_bytes`);
+    // - `heavy_batch` overflows dense guards and degrades to compact (`heavy_non_arena +
+    //   heavy_compact < light_non_arena + light_dense`).
+    // Monotonic compact footprint comparison must still select `light_batch` regardless of input
+    // order.
+    let light_non_arena = 10 * unit;
+    let heavy_non_arena = light_non_arena + unit;
+    let avail_bytes = light_non_arena + light_dense;
+    assert!(
+        heavy_non_arena + heavy_compact < avail_bytes,
+        "heavy compact total must sit below light dense total to reproduce the inversion"
+    );
+
+    let non_arena = |_slots: u32, buckets: &[Bucket]| -> u64 {
+        let max_prefill = buckets
+            .iter()
+            .filter(|b| !b.is_decode())
+            .map(|b| b.tokens)
+            .max()
+            .unwrap_or(0);
+        if max_prefill > 200 {
+            heavy_non_arena
+        } else {
+            light_non_arena
+        }
+    };
+
+    for ordered in [
+        vec![light_batch.clone(), heavy_batch.clone()],
+        vec![heavy_batch.clone(), light_batch.clone()],
+    ] {
+        let picked = select_fitting_batch(
+            &ordered,
+            &layout,
+            &shape,
+            BatchLimits {
+                max_replay_tokens: 8192,
+                max_rows_cap: None,
+                avail_bytes,
+                prefer_verbatim: false,
+            },
+            non_arena,
+        )
+        .expect("a 4-row batch must fit");
+        assert_eq!(
+            picked.seq, light_batch.seq,
+            "lighter dense-capable batch must beat heavier compact-only batch"
+        );
+    }
+}
