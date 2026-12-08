@@ -976,6 +976,7 @@ pub(crate) fn spawn(
         let (tables, runners) = {
             let Loaded::Text(text) = &mut rank.loaded;
             let mapped = text_regions(layout, opened, group);
+            let immutable = immutable_regions(opened, group);
             let runners: Vec<Box<dyn Runner>> = match text.media.take() {
                 Some(mut media) => {
                     for function in media.captured_every_functions() {
@@ -999,7 +1000,9 @@ pub(crate) fn spawn(
                     vec![Box::new(runner)]
                 }
             };
-            let tables = PageTable::new(*id, &mapped, &shapes).with_parts(&parts);
+            let tables = PageTable::new(*id, &mapped, &shapes)
+                .with_parts(&parts)
+                .with_immutable_regions(&immutable);
             (tables, runners)
         };
         let group_watermark = watermarks
@@ -1085,6 +1088,28 @@ fn host_part_bits(
         bits.push((number, bit));
     }
     Ok(bits)
+}
+
+/// The hardware read-only `ImmutableArena` (`kv_ro`) region numbers a text rank's group maps in
+/// dual-arena mode (`group.regions[class][1]`). Empty in single-arena mode.
+fn immutable_regions(opened: &Opened, group: Option<&Group>) -> Vec<u8> {
+    let Some(group) = group else {
+        return Vec::new();
+    };
+    let mut regions: Vec<u8> = group
+        .regions
+        .iter()
+        .filter_map(|class_regions| class_regions.get(1).copied())
+        .filter_map(|index| {
+            opened
+                .regions
+                .get(usize::from(index))
+                .map(|(number, _)| *number)
+        })
+        .collect();
+    regions.sort_unstable();
+    regions.dedup();
+    regions
 }
 
 /// The regions a text rank of the session's group `group` maps, by the response's numbers, each
