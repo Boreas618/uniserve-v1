@@ -249,25 +249,6 @@ impl SmCopier {
         Self::with_host_ring(device, DEFAULT_SM_COPY_RING_BYTES)
     }
 
-    /// Creates a copier on `device` sized to `device_ring`'s byte capacity using a zero-copy
-    /// device-mapped pinned host ring without retaining `device_ring`.
-    ///
-    /// Kept for Wave-1 `engine` callers (scheduled for Wave-2 removal once callers use
-    /// [`Self::new`]).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidArgument`] if `device_ring` is not device memory, is not 8-byte aligned, or
-    /// cannot hold at least one [`SmCopyDesc`]; or any CUDA driver error during kernel load or
-    /// pinned host ring allocation.
-    pub fn with_device_ring(device: DeviceId, device_ring: Lease) -> Result<Self> {
-        validate_device_ring(&device_ring)?;
-        let ring_bytes = usize::try_from(device_ring.bytes())
-            .map_err(|_| Error::invalid("SM copy device ring exceeds usize"))?;
-        drop(device_ring);
-        Self::with_host_ring(device, ring_bytes)
-    }
-
     fn with_host_ring(device: DeviceId, ring_bytes: usize) -> Result<Self> {
         if ring_bytes < std::mem::size_of::<SmCopyDesc>() {
             return Err(Error::invalid(format!(
@@ -495,30 +476,6 @@ impl SmCopier {
     }
 }
 
-/// Validates a caller-supplied device descriptor staging ring for [`SmCopier::with_device_ring`].
-fn validate_device_ring(device_ring: &Lease) -> Result<()> {
-    if device_ring.memory() != Memory::Device {
-        return Err(Error::invalid(
-            "an SM copy device staging ring must reside in device memory",
-        ));
-    }
-    let min_bytes = std::mem::size_of::<SmCopyDesc>() as u64;
-    if device_ring.bytes() < min_bytes {
-        return Err(Error::invalid(format!(
-            "an SM copy staging ring needs at least {min_bytes} bytes, got {}",
-            device_ring.bytes()
-        )));
-    }
-    let align = std::mem::align_of::<SmCopyDesc>() as u64;
-    if !device_ring.address().is_multiple_of(align) {
-        return Err(Error::invalid(format!(
-            "an SM copy staging ring at {:#x} must be {align}-byte aligned",
-            device_ring.address()
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -670,11 +627,5 @@ mod tests {
                 bytes: 128,
             }]
         );
-
-        // Device ring validation checks memory kind, minimum size, and 8-byte alignment.
-        assert!(validate_device_ring(&fake_lease(0x1000, 256, Memory::Device)).is_ok());
-        assert!(validate_device_ring(&fake_lease(0x1000, 256, Memory::PageLocked)).is_err());
-        assert!(validate_device_ring(&fake_lease(0x1000, 16, Memory::Device)).is_err());
-        assert!(validate_device_ring(&fake_lease(0x1004, 256, Memory::Device)).is_err());
     }
 }

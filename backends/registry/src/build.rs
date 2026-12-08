@@ -286,15 +286,6 @@ fn outside(cache: &Path, target: &Path) -> Result<()> {
     }
 }
 
-/// The `kernels` directories of the tree's built-in packages ([`tree_builtins`]): kept only until
-/// callers switch directly to [`Module::kernel_directories`] without any process-global `BUILT`
-/// accumulator.
-pub fn built_kernel_directories() -> Vec<(String, PathBuf)> {
-    tree_builtins()
-        .map(|module| module.kernel_directories().to_vec())
-        .unwrap_or_default()
-}
-
 /// The lowercase hexadecimal SHA-256 of the module `bytes`' sections other than its custom
 /// sections, each as its identifier, length and contents in the module's order. Custom sections
 /// (names, producers, target features) mean nothing to execution in the WebAssembly
