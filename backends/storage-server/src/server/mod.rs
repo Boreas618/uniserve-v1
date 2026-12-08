@@ -429,6 +429,7 @@ impl Server {
     /// Fails when the wait fails, the buffer pools' thread ended, or the successor did not
     /// answer a boundary that left ([`succession`]).
     pub fn run(&mut self, control: &Control, lock: &service::host::SocketLock) -> io::Result<bool> {
+        platform::set_slow_op_sink(service::warn_slow_op);
         while !control.stopping() {
             if control.child_restarts_suppressed() {
                 self.kv_storage.suppress_restarts();
@@ -555,6 +556,10 @@ impl Server {
             .collect();
         drop(fds);
 
+        let ready_count = ready.len();
+        let wall_start = std::time::Instant::now();
+        let cpu_start = service::thread_cpu_us();
+
         if accept {
             self.accept();
         }
@@ -611,6 +616,17 @@ impl Server {
                 continue;
             }
             break;
+        }
+        let wall_us = u64::try_from(wall_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if wall_us >= service::loop_stall_threshold_us() {
+            let cpu_us = service::thread_cpu_us().saturating_sub(cpu_start);
+            service::warn_slow_loop(
+                "storage-server",
+                "turn",
+                wall_us,
+                cpu_us,
+                format_args!("clients={} ready={ready_count}", self.clients.len()),
+            );
         }
         Ok(())
     }

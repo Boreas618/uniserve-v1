@@ -87,6 +87,7 @@ fn default_cuda_module_loading(is_sanitizer: bool) -> &'static str {
 }
 
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
+    platform::set_slow_op_sink(service::warn_slow_op);
     if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
         // SAFETY: `command::run` is the first call in the process, before any threads are spawned.
         unsafe {

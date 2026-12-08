@@ -177,6 +177,23 @@ impl ModelRunner {
         }
         span::end(Stage::CopyIn, id);
 
+        let (Some(readback), Some(stream)) = (self.readback.as_ref(), self.stream.as_ref()) else {
+            if union_agreed {
+                self.graphs.abort_pending_launch(None);
+            }
+            return Err(Error::State(
+                "the runner's graphs hold no device to read a step from",
+            ));
+        };
+
+        let timing_pair = {
+            let mut rb = lock(readback);
+            let start_ev = rb.take_timing_event();
+            let end_ev = rb.take_timing_event();
+            drop(rb);
+            start_ev.record(stream).ok().map(|()| (start_ev, end_ev))
+        };
+
         let launched = Instant::now();
         span::begin(Stage::Launch, id);
         let outputs = self
@@ -192,11 +209,13 @@ impl ModelRunner {
             })?;
         span::end(Stage::Launch, id);
 
-        let (Some(readback), Some(stream)) = (self.readback.as_ref(), self.stream.as_ref()) else {
-            return Err(Error::State(
-                "the runner's graphs hold no device to read a step from",
-            ));
-        };
+        let timing = timing_pair.and_then(|(start_ev, end_ev)| {
+            end_ev
+                .record(stream)
+                .ok()
+                .map(|()| (start_ev, end_ev, Instant::now()))
+        });
+
         // The device-to-host stage lasts until the host holds the outputs (`land`).
         span::begin(Stage::CopyOut, id);
         let pending = lock(readback).issue(&outputs, stream)?;
@@ -209,6 +228,7 @@ impl ModelRunner {
             vocabulary: self.model.vocabulary(),
             started,
             launched,
+            timing,
         })
     }
 

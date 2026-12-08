@@ -254,7 +254,23 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
     loop {
         loop {
             match jobs.try_recv() {
-                Ok(work) => work(&mut pools),
+                Ok(work) => {
+                    let wall_start = std::time::Instant::now();
+                    let cpu_start = ::service::thread_cpu_us();
+                    work(&mut pools);
+                    let wall_us =
+                        u64::try_from(wall_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    if wall_us >= ::service::loop_stall_threshold_us() {
+                        let cpu_us = ::service::thread_cpu_us().saturating_sub(cpu_start);
+                        ::service::warn_slow_loop(
+                            "storage-server",
+                            "buffer_pool.job",
+                            wall_us,
+                            cpu_us,
+                            format_args!("deployments={}", pools.deployments.len()),
+                        );
+                    }
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
@@ -263,8 +279,24 @@ fn serve(jobs: &mpsc::Receiver<Work>, mut waker: Waker, mut pools: Pools) {
             let mut descriptors = [waker.poll_fd()];
             let _ = ::service::wait_ready(&mut descriptors, None);
             waker.drain();
-        } else if !pools.turn() {
-            pools.sleep(&mut waker);
+        } else {
+            let wall_start = std::time::Instant::now();
+            let cpu_start = ::service::thread_cpu_us();
+            let busy = pools.turn();
+            let wall_us = u64::try_from(wall_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if wall_us >= ::service::loop_stall_threshold_us() {
+                let cpu_us = ::service::thread_cpu_us().saturating_sub(cpu_start);
+                ::service::warn_slow_loop(
+                    "storage-server",
+                    "buffer_pool.turn",
+                    wall_us,
+                    cpu_us,
+                    format_args!("deployments={} busy={busy}", pools.deployments.len()),
+                );
+            }
+            if !busy {
+                pools.sleep(&mut waker);
+            }
         }
     }
 }

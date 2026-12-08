@@ -177,6 +177,133 @@ pub(crate) fn write_requests(samples: impl IntoIterator<Item = Sample>) {
     lock(written()).extend(samples);
 }
 
+/// Default thresholds (`us`) for GPU 3-stage slow-step warnings (`HLSE_STALL_GPU_*_US`).
+const DEFAULT_GPU_QUEUE_WARN_US: u64 = 50_000;
+const DEFAULT_GPU_EXEC_WARN_US: u64 = 500_000;
+const DEFAULT_GPU_GAP_WARN_US: u64 = 20_000;
+
+/// Non-progress (prefill) inter-step gaps at or above `5 s` reflect idle time between arrivals
+/// rather than an active GPU bubble.
+const IDLE_INTER_STEP_GAP_S: f64 = 5.0;
+
+fn gpu_threshold_us(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+/// Returns whether `gap_s` represents an active serving inter-step GPU gap rather than server idle.
+#[inline]
+fn is_active_inter_step_gap(gap_s: f64, is_progress: bool) -> bool {
+    gap_s.is_finite() && gap_s >= 0.0 && (is_progress || gap_s < IDLE_INTER_STEP_GAP_S)
+}
+
+/// Records one landed batch's per-step GPU 3-stage timings (`queue_delay`, `gpu_exec`,
+/// `inter_step_gap`) as Prometheus histograms via [`write`] and emits a rate-limited warning if
+/// any stage breaches its stall threshold.
+pub(crate) fn record_gpu_step(
+    queue_delay_s: f64,
+    gpu_exec_s: f64,
+    inter_step_gap_s: Option<f64>,
+    is_progress: bool,
+    batch_id: u64,
+) {
+    static QUEUE_THRESH: OnceLock<u64> = OnceLock::new();
+    static EXEC_THRESH: OnceLock<u64> = OnceLock::new();
+    static GAP_THRESH: OnceLock<u64> = OnceLock::new();
+    static LAST_WARN_NS: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED_WARNS: AtomicU64 = AtomicU64::new(0);
+
+    let samples = gpu_step_samples(queue_delay_s, gpu_exec_s, inter_step_gap_s, is_progress);
+    if !samples.is_empty() {
+        write(samples);
+    }
+
+    let to_us = |secs: f64| -> u64 {
+        if !secs.is_finite() || secs <= 0.0 {
+            0
+        } else {
+            (secs * 1e6).round() as u64
+        }
+    };
+    let queue_us = to_us(queue_delay_s);
+    let exec_us = to_us(gpu_exec_s);
+    let gap_us = inter_step_gap_s
+        .filter(|&gap| is_active_inter_step_gap(gap, is_progress))
+        .map(to_us)
+        .unwrap_or(0);
+
+    let q_thresh = *QUEUE_THRESH
+        .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_QUEUE_US", DEFAULT_GPU_QUEUE_WARN_US));
+    let e_thresh = *EXEC_THRESH
+        .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_EXEC_US", DEFAULT_GPU_EXEC_WARN_US));
+    let g_thresh = *GAP_THRESH
+        .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_GAP_US", DEFAULT_GPU_GAP_WARN_US));
+
+    let worst = if gap_us >= g_thresh {
+        Some(("gpu_inter_step_gap", gap_us))
+    } else if queue_us >= q_thresh {
+        Some(("gpu_queue_delay", queue_us))
+    } else if exec_us >= e_thresh {
+        Some(("gpu_exec", exec_us))
+    } else {
+        None
+    };
+    if let Some((stage, wall_us)) = worst
+        && let Some(suppressed) =
+            service::allow_slow_warn(&LAST_WARN_NS, &SUPPRESSED_WARNS, wall_us)
+    {
+        tracing::warn!(
+            target: "hlse::stall",
+            component = "worker",
+            op = stage,
+            batch = batch_id,
+            progress = is_progress,
+            queue_delay_us = queue_us,
+            gpu_exec_us = exec_us,
+            inter_step_gap_us = gap_us,
+            suppressed,
+            "slow GPU step stage"
+        );
+    }
+}
+
+fn gpu_step_samples(
+    queue_delay_s: f64,
+    gpu_exec_s: f64,
+    inter_step_gap_s: Option<f64>,
+    is_progress: bool,
+) -> Vec<Sample> {
+    let mut samples = Vec::with_capacity(3);
+    if queue_delay_s.is_finite() && queue_delay_s >= 0.0 {
+        samples.push(Sample {
+            kind: registry::Kind::Histogram,
+            name: "hlse_step_gpu_queue_delay_seconds".to_owned(),
+            labels: Vec::new(),
+            value: queue_delay_s,
+        });
+    }
+    if gpu_exec_s.is_finite() && gpu_exec_s >= 0.0 {
+        samples.push(Sample {
+            kind: registry::Kind::Histogram,
+            name: "hlse_step_gpu_exec_seconds".to_owned(),
+            labels: Vec::new(),
+            value: gpu_exec_s,
+        });
+    }
+    if let Some(gap_s) = inter_step_gap_s.filter(|&gap| is_active_inter_step_gap(gap, is_progress))
+    {
+        samples.push(Sample {
+            kind: registry::Kind::Histogram,
+            name: "hlse_step_gpu_inter_step_gap_seconds".to_owned(),
+            labels: Vec::new(),
+            value: gap_s,
+        });
+    }
+    samples
+}
+
 /// The metric values the process's packages wrote since the last take, with what the process
 /// dropped of its observations since then ([`Dropped`]), as counters.
 pub(crate) fn take() -> Vec<Sample> {
@@ -419,5 +546,28 @@ mod tests {
             now,
         );
         assert_eq!(store.sum("tokens", RETENTION * 2), 1.0);
+    }
+
+    #[test]
+    fn gpu_step_samples_filter_idle_prefill_gaps_and_keep_decode_bubbles() {
+        let prefill = gpu_step_samples(0.001, 0.008, Some(12.0), false);
+        assert_eq!(prefill.len(), 2);
+        assert!(
+            !prefill
+                .iter()
+                .any(|s| s.name == "hlse_step_gpu_inter_step_gap_seconds")
+        );
+
+        let decode = gpu_step_samples(0.002, 0.010, Some(0.035), true);
+        assert_eq!(decode.len(), 3);
+        let names: Vec<&str> = decode.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "hlse_step_gpu_queue_delay_seconds",
+                "hlse_step_gpu_exec_seconds",
+                "hlse_step_gpu_inter_step_gap_seconds",
+            ]
+        );
     }
 }

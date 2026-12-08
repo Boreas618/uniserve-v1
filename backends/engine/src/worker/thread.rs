@@ -238,9 +238,20 @@ impl Thread {
             let counted = job.runs_forwards();
             let launched = if counted { self.launches() } else { 0 };
             let started = Instant::now();
+            let cpu_start = service::thread_cpu_us();
             // A batch's first turn ends its wait in the queue (`wait` stage).
             if let Job::Execute { batch, .. } = &job {
                 let waited = started.saturating_duration_since(submitted);
+                let waited_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+                if waited_us >= service::loop_stall_threshold_us() {
+                    service::warn_slow_loop(
+                        "worker",
+                        "queue_wait",
+                        waited_us,
+                        0,
+                        format_args!("rank={} batch={}", self.rank, batch.id.0),
+                    );
+                }
                 let now = service::span::now();
                 let since =
                     now.saturating_sub(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX));
@@ -249,9 +260,21 @@ impl Thread {
 
             // A timeline shows each turn's host work beside the kernels it issues, under the
             // batch it belongs to; the range closes with the turn.
-            let range = profiling::ranges::range(job.range(), job.batch().map(|batch| batch.id.0));
+            let job_range = job.range();
+            let range = profiling::ranges::range(job_range, job.batch().map(|batch| batch.id.0));
             let turn = self.turn(job, started.saturating_duration_since(submitted));
             drop(range);
+            let turn_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if turn_wall_us >= service::loop_stall_threshold_us() {
+                let turn_cpu_us = service::thread_cpu_us().saturating_sub(cpu_start);
+                service::warn_slow_loop(
+                    "worker",
+                    job_range.to_str().unwrap_or("turn"),
+                    turn_wall_us,
+                    turn_cpu_us,
+                    format_args!("rank={}", self.rank),
+                );
+            }
             if counted {
                 let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 self.counters

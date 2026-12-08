@@ -88,10 +88,11 @@ pub use versions::Versions;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
+use std::panic::Location;
 use std::process::Command;
-use std::sync::atomic::Ordering;
-use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 /// What a thread that finds a lock poisoned states as it panics too.
 const POISONED: &str = "a thread panicked while it held the lock";
@@ -144,18 +145,176 @@ pub fn fork_join<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -
         .collect()
 }
 
+/// Default threshold (`1 ms`) for contended [`lock`] wait warnings (`HLSE_STALL_LOCK_WAIT_US`).
+const DEFAULT_LOCK_WAIT_WARN_US: u64 = 1_000;
+
+/// Default threshold (`5 ms`) for top-level slow loop iteration warnings (`HLSE_STALL_LOOP_US`).
+const DEFAULT_LOOP_WARN_US: u64 = 5_000;
+
+/// Minimum interval (`50 ms`) between repeated non-severe slow-operation warnings.
+const WARN_MIN_INTERVAL_NS: u64 = 50_000_000;
+
+/// Stalls at or above `100 ms` always bypass the warning rate limit.
+const SEVERE_WARN_US: u64 = 100_000;
+
+fn env_threshold_us(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn lock_wait_threshold_us() -> u64 {
+    static THRESHOLD: OnceLock<u64> = OnceLock::new();
+    *THRESHOLD
+        .get_or_init(|| env_threshold_us("HLSE_STALL_LOCK_WAIT_US", DEFAULT_LOCK_WAIT_WARN_US))
+}
+
+/// Active threshold (`us`) for top-level slow loop iteration warnings (`HLSE_STALL_LOOP_US`).
+#[inline]
+pub fn loop_stall_threshold_us() -> u64 {
+    static THRESHOLD: OnceLock<u64> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| env_threshold_us("HLSE_STALL_LOOP_US", DEFAULT_LOOP_WARN_US))
+}
+
+/// Rate-limits repeated slow-operation warnings against `(last_ns, suppressed)`: returns
+/// `Some(previously_suppressed)` when a `tracing::warn!` should fire now, or `None` when
+/// suppressed within the `50 ms` window (stalls `>= 100 ms` always fire immediately).
+pub fn allow_slow_warn(last_ns: &AtomicU64, suppressed: &AtomicU64, wall_us: u64) -> Option<u64> {
+    let now = span::now().max(1);
+    if wall_us >= SEVERE_WARN_US {
+        last_ns.store(now, Ordering::Relaxed);
+        return Some(suppressed.swap(0, Ordering::Relaxed));
+    }
+    let prev = last_ns.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < WARN_MIN_INTERVAL_NS {
+        suppressed.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if last_ns
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        Some(suppressed.swap(0, Ordering::Relaxed))
+    } else {
+        suppressed.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+/// Current thread's accumulated CPU time in microseconds (`CLOCK_THREAD_CPUTIME_ID`), used to
+/// separate CPU saturation (`cpu_us ≈ wall_us`) from off-CPU blocking (`blocked_us >> cpu_us`)
+/// on top-level slow loop warnings.
+#[inline]
+pub fn thread_cpu_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid aligned `libc::timespec` pointer written by `clock_gettime`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000)
+}
+
+/// Emits a rate-limited structured `tracing::warn!` for a top-level loop iteration whose wall
+/// duration breached [`loop_stall_threshold_us`].
+#[cold]
+#[inline(never)]
+pub fn warn_slow_loop(
+    component: &'static str,
+    op: &'static str,
+    wall_us: u64,
+    cpu_us: u64,
+    detail: impl std::fmt::Display,
+) {
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    if let Some(suppressed) = allow_slow_warn(&LAST_NS, &SUPPRESSED, wall_us) {
+        tracing::warn!(
+            target: "hlse::stall",
+            component,
+            op,
+            wall_us,
+            cpu_us,
+            blocked_us = wall_us.saturating_sub(cpu_us),
+            %detail,
+            suppressed,
+            "slow loop iteration"
+        );
+    }
+}
+
+/// Rate-limited slow-operation sink compatible with `platform::SlowOpSink` for Layer 1 CUDA
+/// driver FFI calls and `driver_gate` contention attribution.
+pub fn warn_slow_op(op: &'static str, wall_us: u64, holder: &str, caller: &Location<'static>) {
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    if let Some(suppressed) = allow_slow_warn(&LAST_NS, &SUPPRESSED, wall_us) {
+        tracing::warn!(
+            target: "hlse::stall",
+            op,
+            wall_us,
+            holder,
+            caller = %caller,
+            suppressed,
+            "slow driver op"
+        );
+    }
+}
+
 /// Locks `mutex`.
+///
+/// Uncontended acquisitions take a single `try_lock` with zero clock reads and zero atomic writes.
+/// Contended waits exceeding `HLSE_STALL_LOCK_WAIT_US` (default `1 ms`) emit a rate-limited
+/// `tracing::warn!` attributing the waiter's call site (`#[track_caller]`).
 ///
 /// Every build profile sets `panic = "abort"`, so a holder's panic ends the
 /// process and no thread ever observes a poisoned lock. A test build unwinds
 /// instead; a thread that finds the lock poisoned there panics as well, so
 /// the state a panicking holder left is never used.
+#[track_caller]
+#[inline]
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => lock_contended(mutex, Location::caller()),
+        Err(TryLockError::Poisoned(_)) => panic!("{POISONED}"),
+    }
+}
+
+#[cold]
+#[inline(never)]
 #[expect(
     clippy::expect_used,
     reason = "a poisoned lock is unreachable under `panic = \"abort\"`"
 )]
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().expect(POISONED)
+fn lock_contended<'a, T>(
+    mutex: &'a Mutex<T>,
+    caller: &'static Location<'static>,
+) -> MutexGuard<'a, T> {
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+
+    let started = Instant::now();
+    let guard = mutex.lock().expect(POISONED);
+    let wait_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if wait_us >= lock_wait_threshold_us()
+        && let Some(suppressed) = allow_slow_warn(&LAST_NS, &SUPPRESSED, wait_us)
+    {
+        tracing::warn!(
+            target: "hlse::stall",
+            wait_us,
+            caller = %caller,
+            suppressed,
+            "contended mutex wait"
+        );
+    }
+    guard
 }
 
 /// Waits on `condvar`, releasing `guard` until it is notified, as [`lock`]
@@ -445,5 +604,79 @@ mod tests {
         let mut fds = [readable_fd(reader.as_raw_fd())];
         wait_until(&mut fds, Some(Instant::now() + Duration::from_secs(1))).expect("ready ok");
         assert_ne!(fds[0].revents & libc::POLLIN, 0);
+    }
+
+    #[test]
+    fn thread_cpu_us_separates_cpu_spin_from_off_cpu_wait() {
+        let start_wall = Instant::now();
+        let start_cpu = thread_cpu_us();
+        let until = start_wall + Duration::from_millis(12);
+        let mut acc = 0_u64;
+        while Instant::now() < until {
+            acc = acc.wrapping_add(1);
+            std::hint::black_box(acc);
+        }
+        let spin_wall = u64::try_from(start_wall.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let spin_cpu = thread_cpu_us().saturating_sub(start_cpu);
+        assert!(spin_wall >= 10_000, "wall={spin_wall}us");
+        assert!(
+            spin_cpu * 2 >= spin_wall,
+            "CPU spin must track wall time: wall={spin_wall}us cpu={spin_cpu}us"
+        );
+
+        let m = Mutex::new(false);
+        let cv = Condvar::new();
+        let wait_wall_start = Instant::now();
+        let wait_cpu_start = thread_cpu_us();
+        let g = lock(&m);
+        let (_g, timed_out) = wait_timeout(&cv, g, Duration::from_millis(15));
+        assert!(timed_out);
+        let wait_wall = u64::try_from(wait_wall_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let wait_cpu = thread_cpu_us().saturating_sub(wait_cpu_start);
+        assert!(wait_wall >= 10_000, "wall={wait_wall}us");
+        assert!(
+            wait_wall.saturating_sub(wait_cpu) > wait_cpu,
+            "off-CPU wait must report blocked > cpu: wall={wait_wall}us cpu={wait_cpu}us"
+        );
+    }
+
+    #[test]
+    fn allow_slow_warn_rate_limits_and_passes_severe_immediately() {
+        let last = AtomicU64::new(0);
+        let suppressed = AtomicU64::new(0);
+
+        assert_eq!(allow_slow_warn(&last, &suppressed, 5_000), Some(0));
+        assert_eq!(allow_slow_warn(&last, &suppressed, 5_000), None);
+        assert_eq!(allow_slow_warn(&last, &suppressed, 5_000), None);
+        // Severe (>= 100 ms) bypasses rate limit and drains suppressed count.
+        assert_eq!(allow_slow_warn(&last, &suppressed, 120_000), Some(2));
+        assert_eq!(suppressed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn lock_handles_contended_acquisition_cleanly() {
+        use std::sync::{Arc, Barrier};
+
+        let shared = Arc::new(Mutex::new(0_u64));
+        let barrier = Arc::new(Barrier::new(2));
+        let cv_pair = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let s1 = Arc::clone(&shared);
+        let b1 = Arc::clone(&barrier);
+        let c1 = Arc::clone(&cv_pair);
+        let holder = std::thread::spawn(move || {
+            let mut guard = lock(&s1);
+            *guard += 1;
+            b1.wait();
+            let (m, cv) = &*c1;
+            let _ = wait_timeout(cv, lock(m), Duration::from_millis(5));
+        });
+
+        barrier.wait();
+        let mut guard = lock(&shared);
+        *guard += 10;
+        drop(guard);
+        holder.join().expect("holder joined");
+        assert_eq!(*lock(&shared), 11);
     }
 }
