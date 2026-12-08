@@ -6,12 +6,12 @@ use super::*;
 
 verus! {
 
-impl Phases {
-    pub(super) fn handle_events(&mut self, events: Vec<EngineEvent>, now_ns: u64)
+impl Updater {
+    pub(super) fn handle_events(&mut self, mut events: Vec<EngineEvent>, now_ns: u64)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_events(old(self).spec_view(), final(self).spec_view()),
             old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {
@@ -34,88 +34,61 @@ impl Phases {
         while i < events.len()
             invariant
                 0 <= i <= events@.len(),
-                self.wf(),
+                Self::step_wf(*old(self), *self),
                 spec_updater_same_or_settled(pre_view, self.spec_view()),
             decreases events@.len() - i,
         {
             if self.active.is_none() {
                 break;
             }
+            let ev = crate::collections::vec_replace(
+                &mut events,
+                i,
+                EngineEvent::Exit {
+                    host: String::new(),
+                    launch: 0,
+                    status: String::new(),
+                    reason: String::new(),
+                },
+            );
             if self.active_is_ended() {
                 // An update that ended awaits only the proof that the engines it stopped ended.
-                if let EngineEvent::Exit { launch, .. } = &events[i] {
-                    self.prove_exit(*launch);
+                if let EngineEvent::Exit { launch, .. } = ev {
+                    self.prove_exit(launch);
                 }
             } else {
-                match &events[i] {
+                match ev {
                     EngineEvent::Hello {
                         host,
                         launch,
                         build,
-                    } => self.handle_hello(host.as_str(), *launch, clone_string(build), now_ns),
+                    } => self.handle_hello(host.as_str(), launch, build, now_ns),
                     EngineEvent::Report {
                         host,
                         launch,
                         report,
-                    } => {
-                        let rep = Self::clone_engine_report(report);
-                        self.handle_report(host.as_str(), *launch, rep, now_ns);
-                    }
+                    } => self.handle_report(host.as_str(), launch, report, now_ns),
                     EngineEvent::Exit {
                         host,
                         launch,
                         status,
                         reason,
-                    } => self.handle_exit(host.as_str(), *launch, status.as_str(), reason.as_str(), now_ns),
+                    } => self.handle_exit(host.as_str(), launch, status.as_str(), reason.as_str(), now_ns),
                 }
             }
             i = i + 1;
         }
-        self.resolve_stops(None);
+        self.resolve_stops(None, true, now_ns);
         self.progress(now_ns);
         self.finish_if_ended(now_ns);
         proof { self.lemma_wf_implies_spec_inv(); }
-    }
-
-    pub(super) fn clone_engine_report(r: &EngineReport) -> EngineReport {
-        match r {
-            EngineReport::Prepared { generation, uncompared, update } => EngineReport::Prepared {
-                generation: *generation,
-                uncompared: clone_string_vec(uncompared.as_slice()),
-                update: *update,
-            },
-            EngineReport::PrepareFailed { reason, update } => EngineReport::PrepareFailed {
-                reason: clone_string(reason),
-                update: *update,
-            },
-            EngineReport::Switched { generation, update } => EngineReport::Switched {
-                generation: *generation,
-                update: *update,
-            },
-            EngineReport::RolledBack { reason, update } => EngineReport::RolledBack {
-                reason: clone_string(reason),
-                update: *update,
-            },
-            EngineReport::Parked { generation, shares_regions } => EngineReport::Parked {
-                generation: *generation,
-                shares_regions: *shares_regions,
-            },
-            EngineReport::Serving { generation } => EngineReport::Serving {
-                generation: *generation,
-            },
-            EngineReport::Drained { epoch } => EngineReport::Drained { epoch: *epoch },
-            EngineReport::Shrunk { host } => EngineReport::Shrunk {
-                host: clone_string(host),
-            },
-            EngineReport::Fault(f) => EngineReport::Fault(clone_failure(f)),
-        }
     }
 
     pub(super) fn handle_hello(&mut self, host: &str, launch: u64, build: String, now_ns: u64)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let valid_target = match &self.active {
@@ -170,7 +143,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let lookup = match &self.active {
@@ -186,8 +159,10 @@ impl Phases {
         };
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
+                ActiveForm::Generation => true,
                 ActiveForm::Epoch(_) => false,
+                // A recovery has `u.nodes.len() == 0` so `node_of` returned `None` above.
+                ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
             },
             None => false,
         };
@@ -207,7 +182,7 @@ impl Phases {
             match &old(self).active.unwrap().form { ActiveForm::Generation => true, _ => false },
             node < old(self).active.unwrap().nodes@.len(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let (stage, back, swaps, number) = match &self.active {
@@ -256,11 +231,28 @@ impl Phases {
                         u.uncompared.push(clone_string(&uncompared[i]));
                         i = i + 1;
                     }
+                    let ghost old_nodes = u.nodes@;
+                    let ghost old_ack = u.acknowledged@;
                     let mut n = clone_node(&u.nodes[node]);
                     n.generation = Some(generation);
                     u.nodes.set(node, n);
                     let ghost nlen = u.nodes@.len();
                     let _ = idx_set_insert(&mut u.acknowledged, node, Ghost(nlen));
+                    proof {
+                        assert forall|k: int| 0 <= k < u.acknowledged@.len()
+                            implies u.nodes@[u.acknowledged@[k] as int].generation.is_some() by {
+                            let idx = u.acknowledged@[k];
+                            assert(u.acknowledged@.to_set().contains(idx));
+                            if idx == node {
+                                assert(u.nodes@[idx as int].generation.is_some());
+                            } else {
+                                assert(old_ack.to_set().contains(idx));
+                                let j = choose|j: int| 0 <= j < old_ack.len() && old_ack[j] == idx;
+                                assert(old_nodes[old_ack[j] as int].generation.is_some());
+                                assert(u.nodes@[idx as int] == old_nodes[idx as int]);
+                            }
+                        };
+                    }
                     self.active = Some(u);
                 }
             }
@@ -311,7 +303,7 @@ impl Phases {
                 ActiveForm::Recovery(_) => false,
             },
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let (stage, back) = match &self.active {
@@ -476,7 +468,7 @@ impl Phases {
             },
             node < old(self).active.unwrap().nodes@.len(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let (stage, back) = match &self.active {
@@ -571,9 +563,11 @@ impl Phases {
         requires
             old(self).wf(),
             old(self).active.is_some(),
+            old(self).active.unwrap().stage == Stage::Switching,
+            old(self).active.unwrap().back,
             node < old(self).active.unwrap().nodes@.len(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).active.is_some(),
             final(self).active.unwrap().number == old(self).active.unwrap().number,
             final(self).active.unwrap().stage == old(self).active.unwrap().stage,
@@ -631,7 +625,7 @@ impl Phases {
             old(self).active.is_some(),
             node_idx < old(self).active.unwrap().nodes@.len(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
         let cmd = match &self.active {
@@ -664,7 +658,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let lookup = match &self.active {
@@ -687,8 +681,10 @@ impl Phases {
                 u.stage,
                 u.back,
                 match &u.form {
-                    ActiveForm::Generation | ActiveForm::Recovery(_) => true,
+                    ActiveForm::Generation => true,
                     ActiveForm::Epoch(_) => false,
+                    // A recovery has `u.nodes.len() == 0` so `node_of` returned `None` above.
+                    ActiveForm::Recovery(_) => vstd::pervasive::unreached(),
                 },
             ),
             None => {
@@ -727,11 +723,15 @@ impl Phases {
                 Stage::Preparing => self.abandon(failure, now_ns),
                 // A node that exits while a rollback is already underway will never send
                 // `RolledBack`; count it as acknowledged so rollback settles once every
-                // surviving node rolls back instead of hanging indefinitely.
+                // surviving node rolls back, and record it as unserved unless already noted
+                // (e.g. by an undelivered rollback command).
                 Stage::Switching if back => {
                     if let Some(mut u) = self.active.take() {
                         let ghost nlen = u.nodes@.len();
                         let _ = idx_set_insert(&mut u.acknowledged, index, Ghost(nlen));
+                        if !unserved_names(u.unserved.as_slice(), launch) {
+                            u.unserved.push((launch, failure.reason));
+                        }
                         self.active = Some(u);
                     }
                 }
@@ -747,7 +747,7 @@ impl Phases {
                     let ghost tlen = t.targets@.len();
                     let _ = idx_set_insert(&mut t.target_left, index, Ghost(tlen));
                     // Its node reaped it: the target is proven ended.
-                    t.targets_exited.push(launch);
+                    u64_set_insert_sorted(&mut t.targets_exited, launch);
                     u.form = ActiveForm::Epoch(t);
                 }
                 self.active = Some(u);
@@ -830,7 +830,7 @@ impl Phases {
             old(self).wf(),
             old(self).active.is_some(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
         let mut asked: Option<(u64, u64, String, u64)> = None;
@@ -870,7 +870,7 @@ impl Phases {
             old(self).active.unwrap().stage == Stage::Trial
                 || old(self).active.unwrap().stage == Stage::Switching,
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_relaunched(old(self).spec_view(), final(self).spec_view()),
     {
         let mut adopt: Option<(String, String, u32, u64)> = None;
@@ -963,7 +963,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_relaunched(old(self).spec_view(), final(self).spec_view()),
     {
         // The start of a target lost on trial, in flight.
@@ -1179,7 +1179,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
             old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {

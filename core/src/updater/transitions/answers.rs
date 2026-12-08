@@ -6,19 +6,19 @@ use super::*;
 
 verus! {
 
-impl Phases {
+impl Updater {
     /// Applies one input the updater accepted, every response to an effect arriving as
     /// [`Input::Done`].
     pub(super) fn step(&mut self, input: Input)
         requires
             old(self).wf(),
-            old(self).outputs.view().len() == 0,
+            old(self).outputs.view().len() == old(self).ghost_step_prefix@.len(),
             match input {
                 Input::Done { done, .. } => spec_answers(done, old(self).asked@),
                 _ => true,
             },
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_step_for_input(old(self).spec_view(), final(self).spec_view(), input),
     {
         match input {
@@ -63,7 +63,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_recovering(old(self).spec_view()) ==> final(self).spec_view() == old(self).spec_view(),
             !spec_updater_recovering(old(self).spec_view()) ==> spec_updater_begin_trial(old(self).spec_view(), final(self).spec_view()),
     {
@@ -80,7 +80,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_recovering(old(self).spec_view()) ==> final(self).spec_view() == old(self).spec_view(),
             !spec_updater_recovering(old(self).spec_view()) ==> spec_updater_threshold(old(self).spec_view(), final(self).spec_view(), update),
     {
@@ -99,7 +99,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_recovering(old(self).spec_view()) ==> final(self).spec_view() == old(self).spec_view(),
             !spec_updater_recovering(old(self).spec_view()) ==> spec_updater_tick(old(self).spec_view(), final(self).spec_view()),
     {
@@ -122,7 +122,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
         let program_host = clone_string(&host);
@@ -161,10 +161,10 @@ impl Phases {
     pub(super) fn handle_done(&mut self, done: Done, now_ns: u64)
         requires
             old(self).wf(),
-            old(self).outputs.view().len() == 0,
+            old(self).outputs.view().len() == old(self).ghost_step_prefix@.len(),
             spec_answers(done, old(self).asked@),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_done(old(self).spec_view(), final(self).spec_view()),
     {
         let ticket = done.ticket;
@@ -184,12 +184,8 @@ impl Phases {
             proof { self.lemma_wf_implies_spec_inv(); }
             match effect {
                 Effect::Restart { replica } => self.recovery_restart_done(ticket, replica, outcome, now_ns),
-                Effect::Publish { host, .. } => {
-                    if self.publishes(ticket) {
-                        self.recovery_published(ticket, host, outcome, now_ns);
-                    } else {
-                        self.publish_done(host, outcome);
-                    }
+                Effect::Publish { host, .. } if self.publishes(ticket) => {
+                    self.recovery_published(ticket, host, outcome, now_ns);
                 }
                 Effect::KeepWeights { host, .. } if self.retains(ticket) => {
                     self.retention_kept(ticket, host, outcome);
@@ -203,13 +199,13 @@ impl Phases {
         }
         match effect {
             Effect::CopySource { host } => {
-                self.reply(ticket, Effect::CopySource { host }, outcome);
+                self.reply(ticket, Effect::CopySource { host }, outcome, now_ns);
             }
             Effect::Spawn { index, host, launch } => {
-                self.reply(ticket, Effect::Spawn { index, host, launch }, outcome);
+                self.reply(ticket, Effect::Spawn { index, host, launch }, outcome, now_ns);
             }
             Effect::Claim { host, epoch } => {
-                self.reply(ticket, Effect::Claim { host, epoch }, outcome);
+                self.reply(ticket, Effect::Claim { host, epoch }, outcome, now_ns);
             }
             Effect::KeepWeights { host, .. } => {
                 // Only a retention keeps weights: the end of one that is not the retention in
@@ -236,7 +232,7 @@ impl Phases {
                     self.stop_done(launch, outcome, now_ns);
                 }
             }
-            Effect::Publish { host, .. } => self.publish_done(host, outcome),
+            Effect::Publish { host, epoch } => self.publish_done(host, epoch, outcome),
             Effect::Revoke { launch } => self.revocation_done(launch, outcome, now_ns),
             Effect::Relaunch { launch } => match outcome {
                 Outcome::Started(started) => {
@@ -272,12 +268,14 @@ impl Phases {
 
     /// The end of the revocation of the target of launch `launch` (`Updater.tla`
     /// `RevocationDone`): a target revoked can serve nothing more, so it counts as proven ended
-    /// and the claims the rollback awaits go on. A revocation that did not end leaves it awaited.
+    /// and the claims the rollback awaits go on. If revocation itself failed, the target stays
+    /// unproven (so `begin_claims` keeps its target epoch's storage held and never reclaims it)
+    /// while dropping it from `awaiting` so the rollback finishes instead of livelocking.
     pub(super) fn revocation_done(&mut self, launch: u64, outcome: Outcome, now_ns: u64)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let revoked = match &outcome {
@@ -293,7 +291,15 @@ impl Phases {
         };
         // A revoked target is proven unable to serve, as a reaped one is proven ended.
         if revoked && target {
-            self.stop_ended(launch, true, String::new());
+            self.stop_ended(launch, true, String::new(), now_ns);
+        } else if target {
+            let reason = outcome_reason(outcome);
+            if let Some(mut u) = self.active.take() {
+                u.storage_kept.push(fmt_stop_unproven(launch, reason.as_str()));
+                self.active = Some(u);
+            }
+            proof { self.lemma_wf_implies_spec_inv(); }
+            self.resolve_stops(Some(launch), false, now_ns);
         } else {
             proof {
                 self.lemma_wf_implies_spec_inv();
@@ -317,8 +323,9 @@ impl Phases {
     )
         requires
             old(self).wf(),
+            !old(self).spec_recovering(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         self.undelivered(host.as_str(), launch, update, outcome_reason(outcome), now_ns);
@@ -332,25 +339,27 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let proven = match &outcome {
             Outcome::Done => true,
             _ => false,
         };
-        self.stop_ended(launch, proven, outcome_reason(outcome));
+        self.stop_ended(launch, proven, outcome_reason(outcome), now_ns);
         self.progress(now_ns);
         self.finish_if_ended(now_ns);
         proof { self.lemma_wf_implies_spec_inv(); }
     }
 
-    /// The end of the publication of the committed epoch on `host`: one that failed is reported.
-    pub(super) fn publish_done(&mut self, host: String, outcome: Outcome)
+    /// The end of the publication of committed `epoch` on `host`: one that failed is reported
+    /// only on the active epoch update matching `epoch`, preventing stale replies from polluting
+    /// later updates.
+    pub(super) fn publish_done(&mut self, host: String, epoch: u64, outcome: Outcome)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).spec_view() == old(self).spec_view(),
     {
         let failed = match &outcome {
@@ -360,7 +369,13 @@ impl Phases {
         if failed {
             let reason = outcome_reason(outcome);
             if let Some(mut u) = self.active.take() {
-                u.publish_failed.push(fmt_host_msg(host.as_str(), reason.as_str()));
+                let matches_epoch = match &u.form {
+                    ActiveForm::Epoch(t) => t.plan.epoch == epoch,
+                    _ => false,
+                };
+                if matches_epoch {
+                    u.publish_failed.push(fmt_host_msg(host.as_str(), reason.as_str()));
+                }
                 self.active = Some(u);
             }
         }
@@ -369,11 +384,11 @@ impl Phases {
 
     /// The end of the effect in flight of the update's continuation (a copy, a spawn or a
     /// claim): the continuation goes on with it. A response to anything else changes nothing.
-    pub(super) fn reply(&mut self, ticket: Ticket, effect: Effect, outcome: Outcome)
+    pub(super) fn reply(&mut self, ticket: Ticket, effect: Effect, outcome: Outcome, now_ns: u64)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_effect_reply(old(self).spec_view(), final(self).spec_view()),
     {
         let ok = match &outcome {
@@ -391,7 +406,6 @@ impl Phases {
                 Some(Continuation::CopySources {
                     hosts,
                     next_index,
-                    now_ns,
                     ticket: awaited,
                 }),
                 Effect::CopySource { .. },
@@ -402,7 +416,6 @@ impl Phases {
                 Some(Continuation::SpawnTargets {
                     next_index,
                     launches,
-                    now_ns,
                     ticket: awaited,
                 }),
                 Effect::Spawn { .. },
@@ -421,7 +434,7 @@ impl Phases {
                 }),
                 Effect::Claim { .. },
             ) if awaited == ticket => {
-                self.reply_claimed(steps, cursor, first_error, finish, stopped, ok, reason);
+                self.reply_claimed(steps, cursor, first_error, finish, stopped, ok, reason, now_ns);
             }
             (other, _) => {
                 self.continuation = other;
@@ -445,8 +458,9 @@ impl Phases {
     )
         requires
             old(self).wf(),
+            !old(self).spec_recovering(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let lookup = match &self.active {
@@ -472,8 +486,8 @@ impl Phases {
                 u.stage,
                 u.back,
                 match &u.form {
-                    ActiveForm::Generation | ActiveForm::Recovery(_) => true,
-                    ActiveForm::Epoch(_) => false,
+                    ActiveForm::Generation => true,
+                    ActiveForm::Epoch(_) | ActiveForm::Recovery(_) => false,
                 },
                 clone_string(&u.group),
             ),
@@ -573,23 +587,23 @@ impl Phases {
     /// The stop of the engine of `launch` ended, with its node's reaping of it as `proven`, or
     /// for `reason` without it. Only a proven end lets the storage the engine used be
     /// reclaimed; a stop that ended without one leaves that storage held.
-    pub(super) fn stop_ended(&mut self, launch: u64, proven: bool, reason: String)
+    pub(super) fn stop_ended(&mut self, launch: u64, proven: bool, reason: String, now_ns: u64)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         if proven {
             self.prove_exit(launch);
-            self.resolve_stops(None);
+            self.resolve_stops(None, true, now_ns);
         } else {
             if let Some(mut u) = self.active.take() {
                 u.storage_kept.push(fmt_stop_unproven(launch, reason.as_str()));
                 self.active = Some(u);
             }
             proof { self.lemma_wf_implies_spec_inv(); }
-            self.resolve_stops(Some(launch));
+            self.resolve_stops(Some(launch), true, now_ns);
         }
     }
 
@@ -599,7 +613,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         proof {
@@ -614,7 +628,7 @@ impl Phases {
             Some((_, true)) => {
                 if let Some(mut u) = self.active.take() {
                     if let ActiveForm::Epoch(mut t) = u.form {
-                        t.targets_exited.push(launch);
+                        u64_set_insert_sorted(&mut t.targets_exited, launch);
                         u.form = ActiveForm::Epoch(t);
                     }
                     self.active = Some(u);

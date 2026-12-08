@@ -279,18 +279,8 @@ pub(super) fn join_strings(parts: &[String]) -> String {
 pub(super) fn fmt_retention_unproven(unproven: &[String]) -> String {
     let mut out = String::new();
     out.push_str("the weights are not kept, since an engine of the epochs was not proven ended: ");
-    let mut i: usize = 0;
-    while i < unproven.len()
-        invariant
-            0 <= i <= unproven@.len(),
-        decreases unproven@.len() - i,
-    {
-        if i > 0 {
-            out.push_str("; ");
-        }
-        out.push_str(unproven[i].as_str());
-        i = i + 1;
-    }
+    let joined = join_strings(unproven);
+    out.push_str(joined.as_str());
     out
 }
 
@@ -343,14 +333,6 @@ pub(super) fn clone_replicas_of(src: &[(String, u64)]) -> (res: Vec<(String, u64
     out
 }
 
-/// A copy of a recovery's replicas, each by its ordinal and the host of its engine.
-pub(super) fn clone_replicas(src: &[(u64, String)]) -> (res: Vec<(u64, String)>)
-    ensures
-        res@.len() == src@.len(),
-{
-    clone_unserved(src)
-}
-
 pub(super) fn clone_unserved(src: &[(u64, String)]) -> (res: Vec<(u64, String)>)
     ensures
         res@.len() == src@.len(),
@@ -369,6 +351,62 @@ pub(super) fn clone_unserved(src: &[(u64, String)]) -> (res: Vec<(u64, String)>)
     out
 }
 
+/// All `(ticket, id)` pairs in `pending` other than `ticket`, and whether `ticket` was present.
+pub(super) fn filter_ticket_pairs(
+    pending: &[(Ticket, u64)],
+    ticket: Ticket,
+) -> (res: (Vec<(Ticket, u64)>, bool))
+    ensures
+        res.0@.len() <= pending@.len(),
+        !res.1 ==> res.0@.len() == pending@.len(),
+{
+    let mut rest: Vec<(Ticket, u64)> = Vec::new();
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < pending.len()
+        invariant
+            0 <= i <= pending@.len(),
+            rest@.len() <= i,
+            !found ==> rest@.len() == i,
+        decreases pending@.len() - i,
+    {
+        if pending[i].0 == ticket {
+            found = true;
+        } else {
+            rest.push(pending[i]);
+        }
+        i = i + 1;
+    }
+    (rest, found)
+}
+
+/// All `u64` values (tickets or launches) in `items` other than `target`, and whether `target` was present.
+pub(super) fn filter_u64(items: &[u64], target: u64) -> (res: (Vec<u64>, bool))
+    ensures
+        res.0@.len() <= items@.len(),
+        !res.1 ==> res.0@.len() == items@.len(),
+{
+    let mut rest: Vec<u64> = Vec::new();
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < items.len()
+        invariant
+            0 <= i <= items@.len(),
+            rest@.len() <= i,
+            !found ==> rest@.len() == i,
+        decreases items@.len() - i,
+    {
+        if items[i] == target {
+            found = true;
+        } else {
+            rest.push(items[i]);
+        }
+        i = i + 1;
+    }
+    (rest, found)
+}
+
+#[cfg(any(test, feature = "verification", verus_keep_ghost))]
 pub(super) fn fmt_ended_active(number: u64) -> String {
     let mut out = String::new();
     out.push_str("ended update ");
@@ -774,6 +812,49 @@ pub(super) fn u64_set_insert_sorted(v: &mut Vec<u64>, item: u64) {
 pub open spec fn idx_set_wf(v: Seq<usize>, bound: nat) -> bool {
     &&& forall|i: int| 0 <= i < v.len() ==> (#[trigger] v[i]) < bound
     &&& forall|i: int, j: int| 0 <= i < j < v.len() ==> v[i] < v[j]
+}
+
+/// A strictly ascending index set of length `bound` in `0..bound` is the identity `v[i] == i`.
+pub(super) proof fn lemma_idx_set_full(v: Seq<usize>, bound: nat)
+    requires
+        idx_set_wf(v, bound),
+        v.len() == bound,
+    ensures
+        forall|i: int| 0 <= i < bound ==> v[i] == i,
+{
+    assert forall|i: int| 0 <= i < bound implies v[i] >= i by {
+        lemma_idx_set_lower(v, i);
+    };
+    assert forall|i: int| 0 <= i < bound implies v[i] <= i by {
+        lemma_idx_set_upper(v, bound, i);
+    };
+}
+
+proof fn lemma_idx_set_lower(v: Seq<usize>, i: int)
+    requires
+        0 <= i < v.len(),
+        forall|a: int, b: int| 0 <= a < b < v.len() ==> v[a] < v[b],
+    ensures
+        v[i] >= i,
+    decreases i,
+{
+    if i > 0 {
+        lemma_idx_set_lower(v, i - 1);
+    }
+}
+
+proof fn lemma_idx_set_upper(v: Seq<usize>, bound: nat, i: int)
+    requires
+        idx_set_wf(v, bound),
+        v.len() == bound,
+        0 <= i < bound,
+    ensures
+        v[i] <= i,
+    decreases bound - i,
+{
+    if i + 1 < bound {
+        lemma_idx_set_upper(v, bound, i + 1);
+    }
 }
 
 pub(super) fn idx_set_contains(v: &Vec<usize>, x: usize) -> (res: bool)

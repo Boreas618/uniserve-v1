@@ -214,11 +214,11 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                 "{:?}|{:?}|{:?}",
                 s.in_flight(),
                 s.ended_updates(),
-                s.phases.active.as_ref().map(|u| (
-                    &u.acknowledged,
+                s.active_model().map(|u| (
+                    u.acknowledged,
                     u.back,
                     u.commit_asked,
-                    u.rollback_asked.is_some()
+                    u.rollback_asked
                 ))
             )
         },
@@ -1307,4 +1307,463 @@ fn standbys_take_programs_through_the_updater() {
     assert!(drain(&mut u).is_empty());
     assert_eq!(u.refusals(), 0);
     assert!(u.check().is_ok());
+}
+
+/// Builds a single-node epoch update specification targeting `target_epoch` (launch 10 on `host-0`).
+fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> UpdateSpec {
+    UpdateSpec {
+        number,
+        digest: format!("d{number}"),
+        serving_epoch: 1,
+        group: "engine".to_owned(),
+        target_modules: "next".to_owned(),
+        has_package_source: false,
+        nodes: vec![Node::new(
+            "host-0".to_owned(),
+            0,
+            4,
+            4,
+            vec![Scope {
+                group: "model".to_owned(),
+                rank: 0,
+            }],
+            "L0".to_owned(),
+            1,
+        )],
+        trial_ns: 1_000,
+        form: UpdateForm::Epoch(Box::new(EpochPlan {
+            epoch: target_epoch,
+            modules: "next".to_owned(),
+            launches: vec![TargetLaunch {
+                host: "host-0".to_owned(),
+                rank: 0,
+                launch: 10,
+                head: 10,
+                scopes: vec![Scope {
+                    group: "model".to_owned(),
+                    rank: 0,
+                }],
+                layout: "L0".to_owned(),
+                epoch: target_epoch,
+            }],
+            recompute: false,
+            share,
+            complete: false,
+            relaunch,
+            target_layouts: vec!["L0".to_owned()],
+            bystanders: Vec::new(),
+        })),
+    }
+}
+
+/// Drives an epoch update on `u` from `Apply` through `HoldSanitizer`, `Spawn`, `Claim`, `Parked`,
+/// `Serving`, and (when `share == WHOLE`) `Drained` until it enters `Stage::Trial`.
+fn epoch_to_trial(u: &mut Updater, spec: UpdateSpec) {
+    let target_epoch = match &spec.form {
+        UpdateForm::Epoch(plan) => plan.epoch,
+        _ => panic!("expected epoch spec"),
+    };
+    let share = match &spec.form {
+        UpdateForm::Epoch(plan) => plan.share,
+        _ => panic!("expected epoch spec"),
+    };
+    u.take(Input::Apply { spec, now_ns: 10 });
+    let mut outputs = drain(u);
+
+    // Complete HoldSanitizer(held = true), Spawn, Claim(prepare) in order.
+    let mut t = 20u64;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::HoldSanitizer(h) => {
+                    assert!(h.held());
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Spawn(s) => {
+                    u.take(s.started(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(u);
+    }
+
+    // Target parks -> Updater switches (Promote).
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::Parked {
+                generation: 2,
+                shares_regions: Some(true),
+            },
+        }],
+        now_ns: t,
+    });
+    let _ = drain(u);
+    t += 10;
+
+    // Target reports Serving.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::Serving { generation: 2 },
+        }],
+        now_ns: t,
+    });
+    let _ = drain(u);
+    t += 10;
+
+    if share == WHOLE {
+        // Previous engine reports Drained -> Trial.
+        u.take(Input::Events {
+            events: vec![EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::Drained { epoch: 1 },
+            }],
+            now_ns: t,
+        });
+        let _ = drain(u);
+    }
+    assert_eq!(u.in_flight().map(|(_, s)| s), Some(Stage::Trial));
+    assert_eq!(u.epochs()[&target_epoch].status, EpochStatus::Trial);
+}
+
+/// A failed revocation during epoch rollback must not livelock: the updater retains the unproven
+/// target epoch's storage (`storage_kept` non-empty, target epoch not retired), releases the held
+/// sanitizer, settles to `RolledBack`, becomes quiescent once all tickets finish, and accepts a
+/// subsequent update.
+#[test]
+fn failed_revoke_during_epoch_rollback_retains_storage_and_settles_without_livelock() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    assert!(u.is_quiescent());
+
+    epoch_to_trial(&mut u, epoch_spec(1, 2, WHOLE, false));
+    assert!(!u.is_quiescent());
+
+    // Roll back from Trial: previous engine returns to Serving, target drains, Updater stops target.
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 100,
+    });
+    let _ = drain(&mut u);
+
+    u.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::Serving { generation: 1 },
+            },
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 10,
+                report: EngineReport::Drained { epoch: 2 },
+            },
+        ],
+        now_ns: 110,
+    });
+    let outputs = drain(&mut u);
+    let stop = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Stop(s) => Some(s),
+            _ => None,
+        })
+        .expect("rollback stops target engine");
+    assert_eq!(stop.launch(), 10);
+
+    // Stop ends without proof -> Updater asks for Revoke of launch 10.
+    u.take(stop.unknown("node unreachable".to_owned(), 120));
+    let outputs = drain(&mut u);
+    let revoke = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Revoke(r) => Some(r),
+            _ => None,
+        })
+        .expect("unproven stop during rollback requests Revoke");
+    assert_eq!((revoke.launch(), revoke.epoch()), (10, 2));
+
+    // Revoke itself fails -> Updater must NOT stay stuck waiting; it keeps epoch 2 out of retire,
+    // runs the rollback claims, releases the held sanitizer, and settles to RolledBack.
+    u.take(revoke.failed("storage server timeout".to_owned(), 130));
+    let mut outputs = drain(&mut u);
+    let mut release_sanitizers = Vec::new();
+    let mut ended = None;
+    let mut t = 140u64;
+    loop {
+        let mut claims = Vec::new();
+        for out in outputs.drain(..) {
+            match out {
+                Output::Claim(c) => {
+                    assert!(
+                        !c.retire().contains(&2),
+                        "unproven target epoch 2 must not be retired: {:?}",
+                        c.retire()
+                    );
+                    claims.push(c);
+                }
+                Output::HoldSanitizer(h) => {
+                    assert!(!h.held(), "rollback settlement releases held sanitizer");
+                    release_sanitizers.push(h);
+                }
+                Output::UpdateEnded { snapshot, .. } => {
+                    ended = Some(*snapshot);
+                }
+                _ => {}
+            }
+        }
+        if claims.is_empty() {
+            break;
+        }
+        for c in claims {
+            u.take(c.claimed(t));
+            t += 10;
+        }
+        outputs = drain(&mut u);
+    }
+
+    let snap = ended.expect("rollback must settle even when Revoke fails");
+    assert_eq!(snap.stage, Stage::RolledBack);
+    assert!(
+        snap.storage_kept
+            .iter()
+            .any(|msg| msg.contains("storage server timeout")),
+        "revocation failure must be recorded in storage_kept: {:?}",
+        snap.storage_kept
+    );
+    assert!(
+        snap.storage_kept.iter().any(|msg| msg.contains("epoch 2")),
+        "unproven epoch 2 must be recorded in storage_kept: {:?}",
+        snap.storage_kept
+    );
+    assert!(!release_sanitizers.is_empty());
+    // Still not quiescent while the sanitizer-release ticket is awaited.
+    assert!(!u.is_quiescent());
+    for h in release_sanitizers {
+        u.take(h.done(t));
+        t += 10;
+    }
+    let _ = drain(&mut u);
+    assert!(u.is_quiescent());
+    assert!(u.check().is_ok());
+
+    // Subsequent update is accepted cleanly (no livelock).
+    u.take(Input::Apply {
+        spec: gen_spec(),
+        now_ns: t,
+    });
+    assert_eq!(u.in_flight(), Some((1, Stage::Preparing)));
+    assert!(u.check().is_ok());
+}
+
+/// A late `Publish::failed` from an earlier committed epoch update must not pollute a subsequent
+/// active epoch update or recovery with `publish_failed`.
+#[test]
+fn stale_publish_failure_from_earlier_epoch_does_not_pollute_next_update() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+
+    epoch_to_trial(&mut u, epoch_spec(1, 2, WHOLE, false));
+    u.take(Input::Commit { now_ns: 100 });
+    let mut outputs = drain(&mut u);
+
+    let mut delayed_publish: Option<Publish> = None;
+    let mut t = 110u64;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::Publish(p) => {
+                    delayed_publish = Some(p);
+                }
+                Output::Stop(s) => {
+                    u.take(s.exited(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(&mut u);
+    }
+    assert_eq!(u.stage_of(1), Some(Stage::Committed));
+    let delayed_publish = delayed_publish.expect("commit emitted Publish for epoch 2");
+    assert_eq!(delayed_publish.epoch(), 2);
+    // The delayed Publish ticket is still awaited, so the updater is not yet quiescent.
+    assert!(!u.is_quiescent());
+
+    // Start a Recovery for epoch 3 (or a new epoch update) while epoch 2's Publish is still in flight.
+    let mut rec = recovery_spec();
+    rec.number = 2;
+    if let UpdateForm::Recovery { ref mut epoch, .. } = rec.form {
+        *epoch = 3;
+    }
+    u.take(Input::Apply {
+        spec: rec,
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.in_flight(), Some((2, Stage::Preparing)));
+
+    // Now the stale Publish for epoch 2 fails: must not record into Recovery #2 (epoch 3).
+    u.take(delayed_publish.failed("stale node timeout".to_owned(), t + 10));
+    let _ = drain(&mut u);
+    let snap = u.snapshot().expect("recovery is active");
+    assert!(
+        snap.publish_failed.is_empty(),
+        "stale Publish failure from epoch 2 must not pollute recovery for epoch 3: {:?}",
+        snap.publish_failed
+    );
+    assert_eq!(u.refusals(), 0);
+    assert!(u.check().is_ok());
+}
+
+/// When `KeepWeights::kept` reports a non-empty `refused` reason, retention must end with
+/// `kept: false` naming the refusal rather than reporting success.
+#[test]
+fn retention_fails_when_keep_weights_reports_refused_reason() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    assert!(u.is_quiescent());
+
+    let outputs = retain_epoch_one(&mut u, vec![4, 5]);
+    assert!(!u.is_quiescent());
+    let keep = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::KeepWeights(k) => Some(k),
+            _ => None,
+        })
+        .expect("retention emitted KeepWeights");
+
+    u.take(keep.kept(0, "host storage full".to_owned(), 20));
+    let outputs = drain(&mut u);
+    let retained = outputs.into_iter().find_map(|o| match o {
+        Output::Retained { kept, reason, .. } => Some((kept, reason)),
+        _ => None,
+    });
+    let (kept, reason) = retained.expect("retention ended");
+    assert!(!kept, "non-empty refused must fail retention");
+    assert!(reason.contains("host storage full"), "{reason}");
+    assert!(u.is_quiescent());
+    assert!(u.check().is_ok());
+}
+
+/// Exercises part-share epoch `Steer` (500 -> WHOLE), target loss + `Relaunch` on trial, and
+/// verifies that a generation node exiting during rollback is recorded in `unserved`.
+#[test]
+fn epoch_steer_and_target_relaunch_and_generation_rollback_exit_unserved() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+
+    // Part-share (500) epoch update enters Trial with previous epoch still serving.
+    epoch_to_trial(&mut u, epoch_spec(1, 2, 500, true));
+
+    // Target 10 crashes during Trial -> plan.relaunch == true emits Relaunch + TargetLost.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Exit {
+            host: "host-0".to_owned(),
+            launch: 10,
+            status: "signal: 9".to_owned(),
+            reason: "oom".to_owned(),
+        }],
+        now_ns: 100,
+    });
+    let outputs = drain(&mut u);
+    assert!(outputs.contains(&Output::TargetLost {
+        update: 1,
+        launch: 10,
+        epoch: 2,
+    }));
+    let relaunch = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Relaunch(r) => Some(r),
+            _ => None,
+        })
+        .expect("relaunching plan emits Relaunch");
+    u.take(relaunch.started(11, 110));
+    let _ = drain(&mut u);
+
+    // Steer share from 500 to WHOLE -> emits Route(WHOLE) and drains previous epoch 4.
+    u.take(Input::Steer {
+        recompute: true,
+        share: WHOLE,
+        now_ns: 120,
+    });
+    let outputs = drain(&mut u);
+    assert!(outputs.contains(&Output::Route {
+        epoch: 2,
+        share: WHOLE,
+    }));
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c) if c.launch() == 4 && matches!(c.command(), EngineCommand::Drain { .. })
+    )));
+    assert!(u.check().is_ok());
+
+    // Generation rollback where node 5 crashes during rollback records launch 5 as unserved.
+    let mut g = Updater::new();
+    generation_on_trial(&mut g);
+    g.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "op".to_owned()),
+        now_ns: 40,
+    });
+    let _ = drain(&mut g);
+    g.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::RolledBack {
+                    reason: "rollback requested".to_owned(),
+                    update: 1,
+                },
+            },
+            EngineEvent::Exit {
+                host: "host-1".to_owned(),
+                launch: 5,
+                status: "exit status: 1".to_owned(),
+                reason: "crashed".to_owned(),
+            },
+        ],
+        now_ns: 50,
+    });
+    let outputs = drain(&mut g);
+    let snap = ended_snapshot(&outputs).expect("generation rollback settled");
+    assert_eq!(snap.stage, Stage::RolledBack);
+    assert_eq!(snap.unserved.len(), 1);
+    assert_eq!(snap.unserved[0].0, 5);
+    assert!(
+        snap.unserved[0].1.contains("crashed"),
+        "{}",
+        snap.unserved[0].1
+    );
+    assert!(g.check().is_ok());
 }

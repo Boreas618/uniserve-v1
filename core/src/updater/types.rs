@@ -1,6 +1,7 @@
 //! Public vocabulary, internal concrete state types and convergence-model views of [`Updater`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use vstd::prelude::*;
 
@@ -590,7 +591,7 @@ pub struct Done {
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
-    /// Take the epochs, unavailable marks and retirements the deployment carries over: the
+    /// Take the epochs and unavailable marks the deployment carries over: the
     /// epoch its first launch serves, or the records a daemon's previous image held.
     Adopt {
         records: Vec<(u64, EpochRecord)>,
@@ -834,7 +835,6 @@ pub(super) struct Recovery {
     pub(super) failed: Vec<String>,
 }
 
-/// State of the single update currently in flight.
 /// The retention of the weights of epochs no replica serves ([`Input::Retain`]).
 #[derive(Clone, Debug)]
 pub(super) struct Retention {
@@ -867,6 +867,7 @@ pub(super) struct ProgramSwap {
     pub(super) standbys: Vec<(String, u64)>,
 }
 
+/// State of the single update currently in flight.
 #[derive(Clone, Debug)]
 pub(super) struct ActiveUpdate {
     pub(super) number: u64,
@@ -909,7 +910,6 @@ pub(super) struct ClaimStep {
     pub(super) scopes: Vec<Scope>,
     pub(super) retire: Vec<u64>,
     pub(super) release: Vec<Scope>,
-    pub(super) stop_on_error: bool,
     pub(super) batch: usize,
 }
 
@@ -919,12 +919,10 @@ pub(super) enum ClaimFinish {
         retire: Vec<u64>,
         serving: Vec<Node>,
         hosts: Vec<String>,
-        now_ns: u64,
     },
     Abandon {
         epoch: u64,
         hosts: Vec<String>,
-        now_ns: u64,
         /// Whether the target epoch was claimed: an unclaimed one has no claim to retire it now,
         /// and its storage is retired by the next epoch update's first claim instead.
         claimed: bool,
@@ -932,11 +930,9 @@ pub(super) enum ClaimFinish {
     Commit {
         released_hosts: Vec<String>,
         targets: Vec<Node>,
-        now_ns: u64,
     },
     Rollback {
         released_hosts: Vec<String>,
-        now_ns: u64,
     },
 }
 
@@ -946,7 +942,6 @@ pub(super) enum Continuation {
     CopySources {
         hosts: Vec<String>,
         next_index: usize,
-        now_ns: u64,
         /// The copy in flight.
         ticket: Ticket,
     },
@@ -954,12 +949,10 @@ pub(super) enum Continuation {
     /// targets, each by its ticket and the head's index into `nodes`.
     HoldSanitizers {
         pending: Vec<(Ticket, usize)>,
-        now_ns: u64,
     },
     SpawnTargets {
         next_index: usize,
         launches: Vec<TargetLaunch>,
-        now_ns: u64,
         /// The spawn in flight.
         ticket: Ticket,
     },
@@ -991,11 +984,10 @@ pub(super) enum Continuation {
     },
 }
 
-/// The updater's phase machine: every state of the update in flight and the deployment's
-/// epochs, and the outputs one input gives, which [`Updater::take`] hands on.
+/// Pure, deterministic updater state machine: the deployment's recorded epochs, the single update
+/// and retention in flight, awaited effect tickets, and pending outputs oldest first.
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
-#[derive(Debug)]
-pub struct Phases {
+pub struct Updater {
     pub(super) records: Vec<(u64, EpochRecord)>,
     pub(super) active: Option<ActiveUpdate>,
     pub(super) continuation: Option<Continuation>,
@@ -1003,7 +995,7 @@ pub struct Phases {
     pub(super) unavailable: Vec<(String, UnavailableMark)>,
     pub(super) retire: Vec<u64>,
     pub(super) ended: Vec<(u64, Stage)>,
-    /// The outputs the input being taken gave, which `take` moves to the updater's queue.
+    /// The outputs the updater gave that the backend has not taken yet, oldest first.
     pub(super) outputs: FifoQueue<Output>,
     /// The identities of the effects asked for whose end has not been taken.
     pub(super) asked: Vec<Ticket>,
@@ -1011,17 +1003,11 @@ pub struct Phases {
     pub(super) next_ticket: Ticket,
     /// The retention of the weights of epochs no replica serves, while one is in flight.
     pub(super) retention: Option<Retention>,
-}
-
-/// Pure, deterministic updater state machine: its phase machine, and the outputs it gave that
-/// the backend has not taken yet.
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
-#[derive(Debug)]
-pub struct Updater {
-    pub(super) phases: Phases,
-    pub(super) outputs: FifoQueue<Output>,
     /// The responses taken that answered nothing the updater asked for.
     pub(super) refused: u64,
+    /// Ghost prefix of `outputs` present before the current `take` step began; every output
+    /// appended after this prefix was emitted in the current step and is recorded in `asked`.
+    pub(super) ghost_step_prefix: Ghost<Seq<Output>>,
 }
 
 impl Default for Updater {
@@ -1255,20 +1241,39 @@ fn finish_model(finish: &ClaimFinish) -> FinishModel {
     }
 }
 
+impl fmt::Debug for Updater {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Updater")
+            .field("records", &self.records)
+            .field("active", &self.active)
+            .field("continuation", &self.continuation)
+            .field("trial_observing", &self.trial_observing)
+            .field("unavailable", &self.unavailable)
+            .field("retire", &self.retire)
+            .field("ended", &self.ended)
+            .field("outputs", &self.outputs)
+            .field("asked", &self.asked)
+            .field("next_ticket", &self.next_ticket)
+            .field("retention", &self.retention)
+            .field("refused", &self.refused)
+            .finish()
+    }
+}
+
 impl Updater {
     /// Returns all recorded epochs by number.
     pub fn epochs(&self) -> BTreeMap<u64, EpochRecord> {
-        self.phases.records.iter().cloned().collect()
+        self.records.iter().cloned().collect()
     }
 
     /// Every unavailable target mark.
     pub fn unavailable_marks(&self) -> BTreeMap<String, UnavailableMark> {
-        self.phases.unavailable.iter().cloned().collect()
+        self.unavailable.iter().cloned().collect()
     }
 
     /// Complete convergence-model view of the active update (`Updater.tla` `u`).
     pub fn active_model(&self) -> Option<ActiveModel> {
-        let u = self.phases.active.as_ref()?;
+        let u = self.active.as_ref()?;
         let recovery = match &u.form {
             ActiveForm::Recovery(r) => Some(ActiveRecoveryModel {
                 epoch: r.epoch,
@@ -1344,14 +1349,14 @@ impl Updater {
 
     /// The identities of the effects whose end the updater awaits, ascending (`asked`).
     pub fn asked(&self) -> Vec<Ticket> {
-        let mut asked = self.phases.asked.clone();
+        let mut asked = self.asked.clone();
         asked.sort_unstable();
         asked
     }
 
     /// The identity the next effect asked for takes (`ticket`).
     pub fn next_ticket(&self) -> Ticket {
-        self.phases.next_ticket
+        self.next_ticket
     }
 
     /// The continuation of the update in flight (`cont`), with the model's 1-based indices.
@@ -1382,7 +1387,7 @@ impl Updater {
             restore,
             replica,
         };
-        let model = match self.phases.continuation.as_ref()? {
+        let model = match self.continuation.as_ref()? {
             Continuation::CopySources {
                 hosts,
                 next_index,
@@ -1474,7 +1479,7 @@ impl Updater {
 
     /// The retention in flight (`retention`).
     pub fn retention_model(&self) -> Option<RetentionModel> {
-        let retention = self.phases.retention.as_ref()?;
+        let retention = self.retention.as_ref()?;
         Some(RetentionModel {
             epochs: retention.epochs.clone(),
             hosts: retention.hosts.clone(),

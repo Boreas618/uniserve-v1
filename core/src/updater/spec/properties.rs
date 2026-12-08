@@ -190,7 +190,6 @@ pub open spec fn spec_world_stream_inv(s: SpecState, w: nat) -> bool {
                 ==> s.installed[r].contains((b, kept)),
         StreamJob::Batch { bucket } => s.buckets.contains(bucket),
         StreamJob::Release { .. } => spec_commit_decided(s),
-        _ => true,
     })
     &&& (forall|r: nat, b: nat| #[trigger] s.launches.contains(r) && s.head_of[r] == w && #[trigger] s.buckets.contains(b)
         ==> s.installed[r].contains((b, s.eng_gen[w])))

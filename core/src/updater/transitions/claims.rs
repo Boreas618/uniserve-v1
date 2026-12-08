@@ -7,7 +7,7 @@ use super::*;
 
 verus! {
 
-impl Phases {
+impl Updater {
     pub(super) fn build_claim_steps(
         hosts: &[String],
         epoch: u64,
@@ -44,7 +44,6 @@ impl Phases {
                 scopes,
                 retire: clone_u64_vec(retire),
                 release,
-                stop_on_error: true,
                 batch,
             });
             i = i + 1;
@@ -65,7 +64,6 @@ impl Phases {
                 scopes: clone_scopes(src[i].scopes.as_slice()),
                 retire: clone_u64_vec(src[i].retire.as_slice()),
                 release: clone_scopes(src[i].release.as_slice()),
-                stop_on_error: src[i].stop_on_error,
                 batch: src[i].batch,
             });
             i = i + 1;
@@ -124,93 +122,133 @@ impl Phases {
         all
     }
 
-    /// Spec precondition for `start_claim_seq` / `complete_claim_seq`: `self` is well-formed
-    /// except possibly `u.stage.spec_ended()` while `continuation` is temporarily `None` before
-    /// installing the `ClaimSeq` or settling.
+    /// Spec precondition for `start_claim_seq` / `begin_claims` / `complete_claim_seq`: `self` is
+    /// well-formed except possibly `u.stage.spec_ended()` while `continuation` is temporarily
+    /// `None` before installing the `ClaimSeq` or settling.
     pub(super) open spec fn claim_ready_wf(&self, finish: &ClaimFinish) -> bool {
-        &&& self.queue_wf()
-        &&& records_wf(self.records@)
-        &&& unavail_wf(self.unavailable@)
-        &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
-        &&& self.trial_observing ==> self.active.is_some()
+        &&& self.wf_core()
         &&& self.continuation.is_none()
         &&& match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(_) => match finish {
+                    ClaimFinish::Prepare { .. } =>
+                        !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
+                    ClaimFinish::Abandon { .. } => !u.back && u.stage == Stage::Abandoned,
+                    ClaimFinish::Commit { .. } => !u.back && u.stage == Stage::Committed,
+                    ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
+                },
+                ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+            },
             None => false,
-            Some(u) => {
-                &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
-                &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
-                &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
-                &&& (self.trial_observing ==> (
-                    u.stage == Stage::Trial
-                    || (u.stage == Stage::Switching && u.back)
-                    || u.stage.spec_ended()
-                ))
-                &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
-                &&& match &u.form {
-                    ActiveForm::Generation => false,
-                    ActiveForm::Recovery(_) => false,
-                    ActiveForm::Epoch(t) => {
-                        &&& t.targets@.len() <= t.plan.launches@.len()
-                        &&& idx_set_wf(t.parked@, t.targets@.len())
-                        &&& idx_set_wf(t.serving@, t.targets@.len())
-                        &&& idx_set_wf(t.target_left@, t.targets@.len())
-                        &&& idx_set_wf(t.drained@, u.nodes@.len())
-                        &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
-                        &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
-                        &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
-                        &&& records_dom(self.records@).contains(t.plan.epoch)
-                        &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
-                        &&& match finish {
-                            ClaimFinish::Prepare { .. } =>
-                                !u.back && (u.stage == Stage::Preparing || u.stage == Stage::Abandoned),
-                            ClaimFinish::Abandon { .. } => !u.back && u.stage == Stage::Abandoned,
-                            ClaimFinish::Commit { .. } => !u.back && u.stage == Stage::Committed,
-                            ClaimFinish::Rollback { .. } => u.back && u.stage == Stage::Switching,
-                        }
-                    }
-                }
-            }
         }
     }
 
     /// Precondition of [`Self::abandon_claims`]: `claim_ready_wf` of an abandon's claims.
     pub(super) open spec fn abandon_ready(&self) -> bool {
-        &&& self.queue_wf()
-        &&& records_wf(self.records@)
-        &&& unavail_wf(self.unavailable@)
-        &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
-        &&& self.trial_observing ==> self.active.is_some()
+        &&& self.wf_core()
         &&& self.continuation.is_none()
         &&& match &self.active {
+            Some(u) => match &u.form {
+                ActiveForm::Epoch(_) => !u.back && u.stage == Stage::Abandoned,
+                ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+            },
             None => false,
-            Some(u) => {
-                &&& (u.back ==> (u.stage == Stage::Switching || u.stage == Stage::RolledBack))
-                &&& (u.stage == Stage::Trial ==> (!u.back && u.switch_began_ns.is_some() && u.trial_began_ns.is_some()))
-                &&& ((u.stage == Stage::Switching && !u.back) ==> u.switch_began_ns.is_some())
-                &&& (self.trial_observing ==> (
-                    u.stage == Stage::Trial
-                    || (u.stage == Stage::Switching && u.back)
-                    || u.stage.spec_ended()
-                ))
-                &&& idx_set_wf(u.acknowledged@, u.nodes@.len())
-                &&& match &u.form {
-                    ActiveForm::Generation => false,
-                    ActiveForm::Recovery(_) => false,
-                    ActiveForm::Epoch(t) => {
-                        &&& t.targets@.len() <= t.plan.launches@.len()
-                        &&& idx_set_wf(t.parked@, t.targets@.len())
-                        &&& idx_set_wf(t.serving@, t.targets@.len())
-                        &&& idx_set_wf(t.target_left@, t.targets@.len())
-                        &&& idx_set_wf(t.drained@, u.nodes@.len())
-                        &&& idx_set_wf(t.previous_exited@, u.nodes@.len())
-                        &&& idx_set_wf(t.relaunch_due@, u.nodes@.len())
-                        &&& idx_set_wf(t.held_sanitizers@, u.nodes@.len())
-                        &&& records_dom(self.records@).contains(t.plan.epoch)
-                        &&& ((!u.stage.spec_ended() && u.stage != Stage::Preparing) ==> t.targets@.len() > 0)
-                        &&& !u.back && u.stage == Stage::Abandoned
+        }
+    }
+
+    /// Shared postcondition of `start_claim_seq`, `begin_claims`, and `complete_claim_seq`.
+    pub(super) open spec fn claim_seq_post(
+        pre: Self,
+        post: Self,
+        finish: ClaimFinish,
+        may_continue: bool,
+        has_error: bool,
+    ) -> bool {
+        &&& (!has_error ==> post.records == pre.records)
+        &&& match (&pre.active, &finish) {
+            (Some(u), ClaimFinish::Prepare { .. }) => {
+                ||| (post.active.is_some()
+                    && post.active.unwrap().number == u.number
+                    && match (&u.form, &post.active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) =>
+                            t2.plan.epoch == t1.plan.epoch && t2.targets@.len() == t1.targets@.len(),
+                        _ => false,
                     }
-                }
+                    && post.active.unwrap().stage == u.stage
+                    && !post.active.unwrap().back
+                    && (post.continuation.is_none()
+                        || (may_continue && post.spec_view().continuation == SpecContinuation::ClaimPrepare))
+                    && post.trial_observing == pre.trial_observing
+                    && post.ended == pre.ended)
+                ||| ((u.stage == Stage::Abandoned || has_error)
+                    && post.active.is_some()
+                    && post.active.unwrap().number == u.number
+                    && match (&u.form, &post.active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    }
+                    && post.active.unwrap().stage == Stage::Abandoned
+                    && !post.active.unwrap().back
+                    && post.spec_view().continuation == SpecContinuation::ClaimAbandon
+                    && post.ended@ == pre.ended@)
+                ||| ((u.stage == Stage::Abandoned || has_error)
+                    && post.active.is_none()
+                    && !post.trial_observing
+                    && post.continuation.is_none()
+                    && post.ended@ == spec_ended_append(pre.ended@, (u.number, Stage::Abandoned)))
             }
+            (Some(u), ClaimFinish::Abandon { .. }) => {
+                ||| (may_continue
+                    && post.active.is_some()
+                    && post.active.unwrap().number == u.number
+                    && match (&u.form, &post.active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    }
+                    && post.active.unwrap().stage == Stage::Abandoned
+                    && !post.active.unwrap().back
+                    && post.spec_view().continuation == SpecContinuation::ClaimAbandon
+                    && post.ended@ == pre.ended@)
+                ||| (post.active.is_none()
+                    && !post.trial_observing
+                    && post.continuation.is_none()
+                    && post.ended@ == spec_ended_append(pre.ended@, (u.number, Stage::Abandoned)))
+            }
+            (Some(u), ClaimFinish::Commit { .. }) => {
+                ||| (may_continue
+                    && post.active.is_some()
+                    && post.active.unwrap().number == u.number
+                    && match (&u.form, &post.active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    }
+                    && post.active.unwrap().stage == Stage::Committed
+                    && !post.active.unwrap().back
+                    && post.spec_view().continuation == SpecContinuation::ClaimCommit
+                    && post.ended@ == pre.ended@)
+                ||| (post.active.is_none()
+                    && !post.trial_observing
+                    && post.continuation.is_none()
+                    && post.ended@ == spec_ended_append(pre.ended@, (u.number, Stage::Committed)))
+            }
+            (Some(u), ClaimFinish::Rollback { .. }) => {
+                ||| (may_continue
+                    && post.active.is_some()
+                    && post.active.unwrap().number == u.number
+                    && match (&u.form, &post.active.unwrap().form) {
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
+                        _ => false,
+                    }
+                    && post.active.unwrap().stage == Stage::Switching
+                    && post.active.unwrap().back
+                    && post.spec_view().continuation == SpecContinuation::ClaimRollback
+                    && post.ended@ == pre.ended@)
+                ||| (post.active.is_none()
+                    && !post.trial_observing
+                    && post.continuation.is_none()
+                    && post.ended@ == spec_ended_append(pre.ended@, (u.number, Stage::RolledBack)))
+            }
+            _ => true,
         }
     }
 
@@ -306,97 +344,18 @@ impl Phases {
     /// Starts the claim sequence `steps`, which reclaims the storage of the engines of
     /// `stopped`, once each of them was proven ended or its stop ended without proof: until then
     /// it awaits them as the update's continuation.
-    pub(super) fn start_claim_seq(&mut self, steps: Vec<ClaimStep>, finish: ClaimFinish, stopped: Vec<u64>)
+    pub(super) fn start_claim_seq(
+        &mut self,
+        steps: Vec<ClaimStep>,
+        finish: ClaimFinish,
+        stopped: Vec<u64>,
+        now_ns: u64,
+    )
         requires
             old(self).claim_ready_wf(&finish),
         ensures
-            final(self).wf(),
-            final(self).records == old(self).records,
-            match (&old(self).active, &finish) {
-                (Some(u), ClaimFinish::Prepare { .. }) => {
-                    &&& final(self).records == old(self).records
-                    &&& {
-                        ||| (final(self).active.is_some()
-                            && final(self).active.unwrap().number == u.number
-                            && match (&u.form, &final(self).active.unwrap().form) {
-                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) =>
-                                    t2.plan.epoch == t1.plan.epoch && t2.targets@.len() == t1.targets@.len(),
-                                _ => false,
-                            }
-                            && final(self).active.unwrap().stage == u.stage
-                            && !final(self).active.unwrap().back
-                            && (final(self).continuation.is_none()
-                                || final(self).spec_view().continuation == SpecContinuation::ClaimPrepare)
-                            && final(self).trial_observing == old(self).trial_observing
-                            && final(self).ended == old(self).ended)
-                        ||| (u.stage == Stage::Abandoned
-                            && final(self).active.is_some()
-                            && final(self).active.unwrap().number == u.number
-                            && match (&u.form, &final(self).active.unwrap().form) {
-                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                                _ => false,
-                            }
-                            && final(self).active.unwrap().stage == Stage::Abandoned
-                            && !final(self).active.unwrap().back
-                            && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
-                            && final(self).ended@ == old(self).ended@)
-                        ||| (u.stage == Stage::Abandoned
-                            && final(self).active.is_none()
-                            && !final(self).trial_observing
-                            && final(self).continuation.is_none()
-                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
-                    }
-                }
-                (Some(u), ClaimFinish::Abandon { .. }) => {
-                    ||| (final(self).active.is_some()
-                        && final(self).active.unwrap().number == u.number
-                        && match (&u.form, &final(self).active.unwrap().form) {
-                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                            _ => false,
-                        }
-                        && final(self).active.unwrap().stage == Stage::Abandoned
-                        && !final(self).active.unwrap().back
-                        && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
-                        && final(self).ended@ == old(self).ended@)
-                    ||| (final(self).active.is_none()
-                        && !final(self).trial_observing
-                        && final(self).continuation.is_none()
-                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
-                }
-                (Some(u), ClaimFinish::Commit { .. }) => {
-                    ||| (final(self).active.is_some()
-                        && final(self).active.unwrap().number == u.number
-                        && match (&u.form, &final(self).active.unwrap().form) {
-                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                            _ => false,
-                        }
-                        && final(self).active.unwrap().stage == Stage::Committed
-                        && !final(self).active.unwrap().back
-                        && final(self).spec_view().continuation == SpecContinuation::ClaimCommit
-                        && final(self).ended@ == old(self).ended@)
-                    ||| (final(self).active.is_none()
-                        && !final(self).trial_observing
-                        && final(self).continuation.is_none()
-                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed)))
-                }
-                (Some(u), ClaimFinish::Rollback { .. }) => {
-                    ||| (final(self).active.is_some()
-                        && final(self).active.unwrap().number == u.number
-                        && match (&u.form, &final(self).active.unwrap().form) {
-                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                            _ => false,
-                        }
-                        && final(self).active.unwrap().stage == Stage::Switching
-                        && final(self).active.unwrap().back
-                        && final(self).spec_view().continuation == SpecContinuation::ClaimRollback
-                        && final(self).ended@ == old(self).ended@)
-                    ||| (final(self).active.is_none()
-                        && !final(self).trial_observing
-                        && final(self).continuation.is_none()
-                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack)))
-                }
-                _ => true,
-            },
+            Self::step_wf(*old(self), *final(self)),
+            Self::claim_seq_post(*old(self), *final(self), finish, true, false),
         decreases spec_finish_rank(finish), 3nat,
     {
         let awaiting = match &self.active {
@@ -418,103 +377,24 @@ impl Phases {
             proof { self.lemma_wf_implies_spec_inv(); }
             return;
         }
-        self.begin_claims(steps, finish, stopped);
+        self.begin_claims(steps, finish, stopped, now_ns);
     }
 
     /// Sends the first claim of `steps` once nothing of `stopped` is awaited: an epoch whose
     /// engines among `stopped` were not proven ended is retired by none of the claims, and none
     /// releases its scopes; the update reports its storage as kept.
-    pub(super) fn begin_claims(&mut self, steps: Vec<ClaimStep>, finish: ClaimFinish, stopped: Vec<u64>)
+    pub(super) fn begin_claims(
+        &mut self,
+        steps: Vec<ClaimStep>,
+        finish: ClaimFinish,
+        stopped: Vec<u64>,
+        now_ns: u64,
+    )
         requires
             old(self).claim_ready_wf(&finish),
         ensures
-            final(self).wf(),
-            final(self).records == old(self).records,
-            match (&old(self).active, &finish) {
-                (Some(u), ClaimFinish::Prepare { .. }) => {
-                    &&& final(self).records == old(self).records
-                    &&& {
-                        ||| (final(self).active.is_some()
-                            && final(self).active.unwrap().number == u.number
-                            && match (&u.form, &final(self).active.unwrap().form) {
-                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) =>
-                                    t2.plan.epoch == t1.plan.epoch && t2.targets@.len() == t1.targets@.len(),
-                                _ => false,
-                            }
-                            && final(self).active.unwrap().stage == u.stage
-                            && !final(self).active.unwrap().back
-                            && (final(self).continuation.is_none()
-                                || final(self).spec_view().continuation == SpecContinuation::ClaimPrepare)
-                            && final(self).trial_observing == old(self).trial_observing
-                            && final(self).ended == old(self).ended)
-                        ||| (u.stage == Stage::Abandoned
-                            && final(self).active.is_some()
-                            && final(self).active.unwrap().number == u.number
-                            && match (&u.form, &final(self).active.unwrap().form) {
-                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                                _ => false,
-                            }
-                            && final(self).active.unwrap().stage == Stage::Abandoned
-                            && !final(self).active.unwrap().back
-                            && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
-                            && final(self).ended@ == old(self).ended@)
-                        ||| (u.stage == Stage::Abandoned
-                            && final(self).active.is_none()
-                            && !final(self).trial_observing
-                            && final(self).continuation.is_none()
-                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
-                    }
-                }
-                (Some(u), ClaimFinish::Abandon { .. }) => {
-                    ||| (final(self).active.is_some()
-                        && final(self).active.unwrap().number == u.number
-                        && match (&u.form, &final(self).active.unwrap().form) {
-                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                            _ => false,
-                        }
-                        && final(self).active.unwrap().stage == Stage::Abandoned
-                        && !final(self).active.unwrap().back
-                        && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
-                        && final(self).ended@ == old(self).ended@)
-                    ||| (final(self).active.is_none()
-                        && !final(self).trial_observing
-                        && final(self).continuation.is_none()
-                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
-                }
-                (Some(u), ClaimFinish::Commit { .. }) => {
-                    ||| (final(self).active.is_some()
-                        && final(self).active.unwrap().number == u.number
-                        && match (&u.form, &final(self).active.unwrap().form) {
-                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                            _ => false,
-                        }
-                        && final(self).active.unwrap().stage == Stage::Committed
-                        && !final(self).active.unwrap().back
-                        && final(self).spec_view().continuation == SpecContinuation::ClaimCommit
-                        && final(self).ended@ == old(self).ended@)
-                    ||| (final(self).active.is_none()
-                        && !final(self).trial_observing
-                        && final(self).continuation.is_none()
-                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed)))
-                }
-                (Some(u), ClaimFinish::Rollback { .. }) => {
-                    ||| (final(self).active.is_some()
-                        && final(self).active.unwrap().number == u.number
-                        && match (&u.form, &final(self).active.unwrap().form) {
-                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                            _ => false,
-                        }
-                        && final(self).active.unwrap().stage == Stage::Switching
-                        && final(self).active.unwrap().back
-                        && final(self).spec_view().continuation == SpecContinuation::ClaimRollback
-                        && final(self).ended@ == old(self).ended@)
-                    ||| (final(self).active.is_none()
-                        && !final(self).trial_observing
-                        && final(self).continuation.is_none()
-                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack)))
-                }
-                _ => true,
-            },
+            Self::step_wf(*old(self), *final(self)),
+            Self::claim_seq_post(*old(self), *final(self), finish, true, false),
         decreases spec_finish_rank(finish), 2nat,
     {
         let unproven = match &self.active {
@@ -569,7 +449,6 @@ impl Phases {
                 scopes,
                 retire,
                 release,
-                stop_on_error: step.stop_on_error,
                 batch: step.batch,
             });
             i = i + 1;
@@ -610,18 +489,21 @@ impl Phases {
             self.emit(output);
             proof { self.lemma_wf_implies_spec_inv(); }
         } else {
-            self.complete_claim_seq_ok(finish, stopped);
+            self.complete_claim_seq(None, finish, stopped, now_ns);
         }
     }
 
     /// Takes the ends the claim sequence in waiting awaits that are now resolved (`launch`'s
-    /// stop ended without proof, when named, and every engine proven ended), and starts its
-    /// claims once it awaits none.
-    pub(super) fn resolve_stops(&mut self, dropped: Option<u64>)
+    /// stop or revocation ended without proof, when named, and every engine proven ended), and
+    /// starts its claims once it awaits none. When `may_revoke` is true on a rollback, an
+    /// unproven target stop emits [`Output::Revoke`] and stays awaited; when `may_revoke` is
+    /// false (the revocation itself failed), the launch is dropped from `awaiting` while staying
+    /// unproven so `begin_claims` retains its storage instead of livelocking.
+    pub(super) fn resolve_stops(&mut self, dropped: Option<u64>, may_revoke: bool, now_ns: u64)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
         let waiting = match &self.continuation {
@@ -635,8 +517,9 @@ impl Phases {
         // A rollback keeps awaiting a target whose stop ended without proof, which may serve on,
         // and asks its revocation (`Updater.tla` `ResolveStops`): the rollback ends only once
         // every target is proven unable to serve, by its exit observed or its revocation
-        // completed.
-        let revoke = match (dropped, &self.continuation) {
+        // completed (or revocation itself failed, in which case `may_revoke` is false and
+        // `begin_claims` retains its epoch's storage).
+        let revoke = may_revoke && match (dropped, &self.continuation) {
             (Some(launch), Some(Continuation::ClaimSeq { awaiting, finish: ClaimFinish::Rollback { .. }, .. })) =>
                 u64_vec_contains(awaiting.as_slice(), launch),
             _ => false,
@@ -671,18 +554,7 @@ impl Phases {
                     None => Vec::new(),
                 };
                 if let Some(launch) = dropped {
-                    let mut kept: Vec<u64> = Vec::new();
-                    let mut i: usize = 0;
-                    while i < left.len()
-                        invariant
-                            0 <= i <= left@.len(),
-                        decreases left@.len() - i,
-                    {
-                        if left[i] != launch {
-                            kept.push(left[i]);
-                        }
-                        i = i + 1;
-                    }
+                    let (kept, _) = filter_u64(left.as_slice(), launch);
                     left = kept;
                 }
                 if left.len() > 0 {
@@ -698,7 +570,7 @@ impl Phases {
                     proof { self.lemma_wf_implies_spec_inv(); }
                     return;
                 }
-                self.begin_claims(steps, finish, stopped);
+                self.begin_claims(steps, finish, stopped, now_ns);
                 proof { self.lemma_wf_implies_spec_inv(); }
             }
             other => {
@@ -715,7 +587,7 @@ impl Phases {
         requires
             old(self).abandon_ready(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             final(self).records == old(self).records,
             ({
                 let u = old(self).active.unwrap();
@@ -773,73 +645,28 @@ impl Phases {
             ClaimFinish::Abandon {
                 epoch,
                 hosts,
-                now_ns,
                 claimed,
             },
             launches,
+            now_ns,
         );
     }
 
-    pub(super) fn complete_claim_seq_ok(&mut self, finish: ClaimFinish, stopped: Vec<u64>)
+    /// Finishes a completed claim sequence (either zero-step from `begin_claims` with
+    /// `first_error == None`, or after the last claim reply from `reply_claimed`).
+    pub(super) fn complete_claim_seq(
+        &mut self,
+        first_error: Option<String>,
+        finish: ClaimFinish,
+        stopped: Vec<u64>,
+        now_ns: u64,
+    )
         requires
             old(self).claim_ready_wf(&finish),
         ensures
-            final(self).wf(),
-            final(self).records == old(self).records,
-            match (&old(self).active, &finish) {
-                (Some(u), ClaimFinish::Prepare { .. }) => {
-                    &&& final(self).records == old(self).records
-                    &&& {
-                        ||| (final(self).active.is_some()
-                            && final(self).active.unwrap().number == u.number
-                            && match (&u.form, &final(self).active.unwrap().form) {
-                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) =>
-                                    t2.plan.epoch == t1.plan.epoch && t2.targets@.len() == t1.targets@.len(),
-                                _ => false,
-                            }
-                            && final(self).active.unwrap().stage == u.stage
-                            && !final(self).active.unwrap().back
-                            && final(self).continuation.is_none()
-                            && final(self).trial_observing == old(self).trial_observing
-                            && final(self).ended == old(self).ended)
-                        ||| (u.stage == Stage::Abandoned
-                            && final(self).active.is_some()
-                            && final(self).active.unwrap().number == u.number
-                            && match (&u.form, &final(self).active.unwrap().form) {
-                                (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                                _ => false,
-                            }
-                            && final(self).active.unwrap().stage == Stage::Abandoned
-                            && !final(self).active.unwrap().back
-                            && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon
-                            && final(self).ended@ == old(self).ended@)
-                        ||| (u.stage == Stage::Abandoned
-                            && final(self).active.is_none()
-                            && !final(self).trial_observing
-                            && final(self).continuation.is_none()
-                            && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
-                    }
-                }
-                (Some(u), ClaimFinish::Abandon { .. }) => {
-                    &&& final(self).active.is_none()
-                    &&& !final(self).trial_observing
-                    &&& final(self).continuation.is_none()
-                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned))
-                }
-                (Some(u), ClaimFinish::Commit { .. }) => {
-                    &&& final(self).active.is_none()
-                    &&& !final(self).trial_observing
-                    &&& final(self).continuation.is_none()
-                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed))
-                }
-                (Some(u), ClaimFinish::Rollback { .. }) => {
-                    &&& final(self).active.is_none()
-                    &&& !final(self).trial_observing
-                    &&& final(self).continuation.is_none()
-                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack))
-                }
-                _ => true,
-            },
+            Self::step_wf(*old(self), *final(self)),
+            spec_updater_inv(final(self).spec_view()),
+            Self::claim_seq_post(*old(self), *final(self), finish, false, first_error.is_some()),
         decreases spec_finish_rank(finish), 1nat,
     {
         match finish {
@@ -847,137 +674,6 @@ impl Phases {
                 retire,
                 serving,
                 hosts,
-                now_ns,
-            } => {
-                if self.active_is_ended() {
-                    // The update was abandoned while its target epoch was being claimed.
-                    self.abandon_claims(now_ns);
-                    return;
-                }
-                if let Some(mut u) = self.active.take() {
-                    if let ActiveForm::Epoch(mut t) = u.form {
-                        t.claimed = true;
-                        t.retire.clear();
-                        u.form = ActiveForm::Epoch(t);
-                    }
-                    self.active = Some(u);
-                }
-                if !retire.is_empty() {
-                    self.emit_grow_on(hosts.as_slice(), serving.as_slice());
-                }
-            }
-            ClaimFinish::Abandon {
-                epoch,
-                hosts,
-                now_ns,
-                claimed,
-            } => {
-                if claimed {
-                    let nodes = match &self.active {
-                        Some(u) => clone_nodes(u.nodes.as_slice()),
-                        None => Vec::new(),
-                    };
-                    self.emit_grow_on(hosts.as_slice(), nodes.as_slice());
-                } else {
-                    // An unclaimed target epoch is retired by the next epoch update's first
-                    // claim, once its targets are proven ended; unproven, its storage stays held.
-                    let proven = match &self.active {
-                        Some(u) => Self::unproven(u, stopped.as_slice()).len() == 0,
-                        None => false,
-                    };
-                    if let Some(mut u) = self.active.take() {
-                        if let ActiveForm::Epoch(mut t) = u.form {
-                            if proven {
-                                t.retire.push(epoch);
-                            } else {
-                                u.storage_kept.push(fmt_storage_kept(epoch));
-                            }
-                            u.form = ActiveForm::Epoch(t);
-                        }
-                        self.active = Some(u);
-                    }
-                }
-                self.release_held_sanitizers();
-                self.finish_if_ended(now_ns);
-            }
-            ClaimFinish::Commit {
-                released_hosts,
-                targets,
-                now_ns,
-            } => {
-                self.emit_grow_on(released_hosts.as_slice(), targets.as_slice());
-                self.finish_if_ended(now_ns);
-            }
-            ClaimFinish::Rollback {
-                released_hosts,
-                now_ns,
-            } => {
-                let nodes = match &self.active {
-                    Some(u) => clone_nodes(u.nodes.as_slice()),
-                    None => Vec::new(),
-                };
-                self.emit_grow_on(released_hosts.as_slice(), nodes.as_slice());
-                self.release_held_sanitizers();
-                self.set_stage_and_emit(Stage::RolledBack);
-                self.finish_if_ended(now_ns);
-            }
-        }
-    }
-
-    pub(super) fn complete_claim_seq(&mut self, first_error: Option<String>, finish: ClaimFinish, stopped: Vec<u64>)
-        requires
-            old(self).claim_ready_wf(&finish),
-        ensures
-            final(self).wf(),
-            spec_updater_inv(final(self).spec_view()),
-            match (&old(self).active, &finish) {
-                (Some(u), ClaimFinish::Prepare { .. }) => {
-                    ||| (final(self).active.is_some()
-                        && final(self).active.unwrap().number == u.number
-                        && match (&u.form, &final(self).active.unwrap().form) {
-                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => t2.plan.epoch == t1.plan.epoch,
-                            _ => false,
-                        }
-                        && !final(self).active.unwrap().back
-                        && final(self).ended@ == old(self).ended@
-                        && (
-                            (final(self).active.unwrap().stage == Stage::Preparing
-                                && final(self).continuation.is_none())
-                            || (final(self).active.unwrap().stage == Stage::Abandoned
-                                && final(self).spec_view().continuation == SpecContinuation::ClaimAbandon)
-                        ))
-                    ||| (final(self).active.is_none()
-                        && !final(self).trial_observing
-                        && final(self).continuation.is_none()
-                        && final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned)))
-                }
-                (Some(u), ClaimFinish::Abandon { .. }) => {
-                    &&& final(self).active.is_none()
-                    &&& !final(self).trial_observing
-                    &&& final(self).continuation.is_none()
-                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Abandoned))
-                }
-                (Some(u), ClaimFinish::Commit { .. }) => {
-                    &&& final(self).active.is_none()
-                    &&& !final(self).trial_observing
-                    &&& final(self).continuation.is_none()
-                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::Committed))
-                }
-                (Some(u), ClaimFinish::Rollback { .. }) => {
-                    &&& final(self).active.is_none()
-                    &&& !final(self).trial_observing
-                    &&& final(self).continuation.is_none()
-                    &&& final(self).ended@ == spec_ended_append(old(self).ended@, (u.number, Stage::RolledBack))
-                }
-                _ => true,
-            },
-    {
-        match finish {
-            ClaimFinish::Prepare {
-                retire,
-                serving,
-                hosts,
-                now_ns,
             } => {
                 if self.active_is_ended() {
                     // The update was abandoned while its target epoch was being claimed.
@@ -1006,22 +702,24 @@ impl Phases {
             ClaimFinish::Abandon {
                 epoch,
                 hosts,
-                now_ns,
-                ..
+                claimed,
             } => {
-                if first_error.is_none() {
+                if claimed && first_error.is_none() {
                     let nodes = match &self.active {
                         Some(u) => clone_nodes(u.nodes.as_slice()),
                         None => Vec::new(),
                     };
                     self.emit_grow_on(hosts.as_slice(), nodes.as_slice());
                 } else {
-                    if let Some(mut u) = self.active.take() {
-                        u.claim_failed = first_error;
-                        self.active = Some(u);
+                    if first_error.is_some() {
+                        if let Some(mut u) = self.active.take() {
+                            u.claim_failed = first_error;
+                            self.active = Some(u);
+                        }
                     }
-                    // The retirement a node refused is the next epoch update's first claim's,
-                    // as long as the targets are proven ended.
+                    // An unclaimed or refused retirement is deferred to the next epoch update's
+                    // first claim, as long as the targets are proven ended; unproven, its storage
+                    // stays held.
                     let proven = match &self.active {
                         Some(u) => Self::unproven(u, stopped.as_slice()).len() == 0,
                         None => false,
@@ -1045,11 +743,12 @@ impl Phases {
             ClaimFinish::Commit {
                 released_hosts,
                 targets,
-                now_ns,
             } => {
-                if let Some(mut u) = self.active.take() {
-                    u.claim_failed = first_error;
-                    self.active = Some(u);
+                if first_error.is_some() {
+                    if let Some(mut u) = self.active.take() {
+                        u.claim_failed = first_error;
+                        self.active = Some(u);
+                    }
                 }
                 self.emit_grow_on(released_hosts.as_slice(), targets.as_slice());
                 self.finish_if_ended(now_ns);
@@ -1057,15 +756,16 @@ impl Phases {
             }
             ClaimFinish::Rollback {
                 released_hosts,
-                now_ns,
             } => {
                 let nodes = match &self.active {
                     Some(u) => clone_nodes(u.nodes.as_slice()),
                     None => Vec::new(),
                 };
-                if let Some(mut u) = self.active.take() {
-                    u.claim_failed = first_error;
-                    self.active = Some(u);
+                if first_error.is_some() {
+                    if let Some(mut u) = self.active.take() {
+                        u.claim_failed = first_error;
+                        self.active = Some(u);
+                    }
                 }
                 self.emit_grow_on(released_hosts.as_slice(), nodes.as_slice());
                 self.release_held_sanitizers();
@@ -1088,6 +788,8 @@ impl Phases {
             },
         ensures
             final(self).queue_wf(),
+            final(self).ghost_step_prefix == old(self).ghost_step_prefix,
+            final(self).refused == old(self).refused,
             final(self).records == old(self).records,
             final(self).continuation == old(self).continuation,
             final(self).trial_observing == old(self).trial_observing,
@@ -1169,6 +871,8 @@ impl Phases {
             invariant
                 0 <= ri <= to_release@.len(),
                 self.queue_wf(),
+                self.ghost_step_prefix == old(self).ghost_step_prefix,
+                self.refused == old(self).refused,
                 self.records == old(self).records,
                 self.continuation == old(self).continuation,
                 self.trial_observing == old(self).trial_observing,
@@ -1243,6 +947,8 @@ impl Phases {
             old(self).active.is_some(),
         ensures
             final(self).queue_wf(),
+            final(self).ghost_step_prefix == old(self).ghost_step_prefix,
+            final(self).refused == old(self).refused,
             final(self).records == old(self).records,
             final(self).continuation == old(self).continuation,
             final(self).trial_observing == old(self).trial_observing,
