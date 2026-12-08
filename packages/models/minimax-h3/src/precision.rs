@@ -8,31 +8,11 @@
 use std::collections::BTreeMap;
 
 use hlse::prelude::*;
-use layers::quantization::{Fields, Quantization as LayerQuantization};
-use serde_json::{Map, Value};
+use layers::quantization::{Fields, Quantization as LayerQuantization, modelopt_manifest};
+use serde_json::Value;
 
 /// A packed export's manifest, at the root of the export.
 pub(crate) const MANIFEST: &str = "modelopt_manifest.json";
-
-/// Schema version read from `modelopt_manifest.json`.
-const SCHEMA_VERSION: u32 = 1;
-
-/// NVFP4 block size in elements.
-const NVFP4_BLOCK: u32 = 16;
-
-/// Largest magnitude represented by E2M1 and E4M3 codes.
-const E2M1_MAX: f64 = 6.0;
-const E4M3_MAX: f64 = 448.0;
-
-/// Expected `numerical_format` entries for static ModelOpt NVFP4 packed exports.
-const NUMERICAL_FORMAT: [(&str, &str); 6] = [
-    ("activation", "a4"),
-    ("block_scale", "fp8_e4m3"),
-    ("output", "bf16"),
-    ("tensor_scale", "fp32"),
-    ("values", "e2m1"),
-    ("weight", "w4"),
-];
 
 /// Where a network's blocks and their feed-forward projections lie in its component, and the
 /// video decoder's blocks in the VAE: the names a calibrated projection is stored under.
@@ -135,159 +115,27 @@ fn stored_module(listed: &str) -> Option<(&'static str, String)> {
     }
 }
 
-fn object<'a>(owner: &str, value: &'a Value) -> Result<&'a Map<String, Value>> {
-    value
-        .as_object()
-        .ok_or_else(|| Error::new(format!("{owner} must be a JSON object")))
-}
-
-fn member<'a>(owner: &str, map: &'a Map<String, Value>, key: &str) -> Result<&'a Value> {
-    map.get(key)
-        .filter(|value| !value.is_null())
-        .ok_or_else(|| Error::new(format!("{owner}.{key} is missing")))
-}
-
-fn text<'a>(owner: &str, map: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
-    member(owner, map, key)?
-        .as_str()
-        .ok_or_else(|| Error::new(format!("{owner}.{key} must be a string")))
-}
-
-fn index_u32(owner: &str, map: &Map<String, Value>, key: &str) -> Result<u32> {
-    member(owner, map, key)?
-        .as_u64()
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| Error::new(format!("{owner}.{key} must be a non-negative integer")))
-}
-
-fn flag(owner: &str, map: &Map<String, Value>, key: &str) -> Result<bool> {
-    member(owner, map, key)?
-        .as_bool()
-        .ok_or_else(|| Error::new(format!("{owner}.{key} must be a boolean")))
-}
-
-fn positive_f64(owner: &str, map: &Map<String, Value>, key: &str) -> Result<f64> {
-    let value = member(owner, map, key)?
-        .as_f64()
-        .filter(|value| value.is_finite())
-        .ok_or_else(|| Error::new(format!("{owner}.{key} must be a finite number")))?;
-    if value <= 0.0 {
-        return Err(Error::new(format!(
-            "{owner}.{key} must be finite and positive, got {value}"
-        )));
-    }
-    Ok(value)
-}
-
-fn check_numerical_format(format: &Map<String, Value>) -> Result<()> {
-    let owner = format!("{MANIFEST}.numerical_format");
-    for (key, expected) in NUMERICAL_FORMAT {
-        let stated = text(&owner, format, key)?;
-        if stated != expected {
-            return Err(Error::new(format!(
-                "{owner}.{key} is `{stated}`, and a packed NVFP4 export states `{expected}`"
-            )));
-        }
-    }
-    let block = index_u32(&owner, format, "block_size")?;
-    if block != NVFP4_BLOCK {
-        return Err(Error::new(format!(
-            "{owner}.block_size is {block}, and an NVFP4 block scale covers {NVFP4_BLOCK} elements"
-        )));
-    }
-    if let Some(unknown) = format.keys().find(|key| {
-        key.as_str() != "block_size" && !NUMERICAL_FORMAT.iter().any(|(known, _)| known == key)
-    }) {
-        return Err(Error::new(format!(
-            "{owner}.{unknown} is not a field of the static NVFP4 format this reader reads"
-        )));
-    }
-    Ok(())
-}
-
 /// Parses and validates a ModelOpt packed export's `modelopt_manifest.json` and builds one
 /// [`LayerQuantization::calibrated`] entry per component, keyed by component-prefixed module path.
 pub(crate) fn calibrated(manifest: &Value) -> Result<BTreeMap<&'static str, LayerQuantization>> {
-    let root = object(MANIFEST, manifest)?;
-    let version = index_u32(MANIFEST, root, "schema_version")?;
-    if version != SCHEMA_VERSION {
-        return Err(Error::new(format!(
-            "{MANIFEST}.schema_version is {version}, and the manifest read here is version \
-             {SCHEMA_VERSION}"
-        )));
-    }
-    check_numerical_format(object(
-        &format!("{MANIFEST}.numerical_format"),
-        member(MANIFEST, root, "numerical_format")?,
-    )?)?;
-
-    let stages = object(
-        &format!("{MANIFEST}.components"),
-        member(MANIFEST, root, "components")?,
-    )?;
-    let mut seen: BTreeMap<String, f32> = BTreeMap::new();
     let mut by_component: BTreeMap<&'static str, BTreeMap<String, f32>> = BTreeMap::new();
-
-    for (stage_name, stage_val) in stages {
-        let stage_owner = format!("{MANIFEST}.components.{stage_name}");
-        let stage = object(&stage_owner, stage_val)?;
-        let enabled = flag(&stage_owner, stage, "enabled")?;
-        let modules_owner = format!("{stage_owner}.modules");
-        let modules = object(&modules_owner, member(&stage_owner, stage, "modules")?)?;
-
-        if enabled && modules.is_empty() {
+    for (path, scale) in modelopt_manifest(MANIFEST, manifest)? {
+        let (component, module) = stored_module(&path).ok_or_else(|| {
+            Error::new(format!(
+                "{MANIFEST} calibrates `{path}`, which names no projection a MiniMax-H3 \
+                 component stores packed"
+            ))
+        })?;
+        let full = format!("{component}.{module}");
+        let table = by_component.entry(component).or_default();
+        if let Some(previous) = table.insert(full.clone(), scale)
+            && previous != scale
+        {
             return Err(Error::new(format!(
-                "{modules_owner} lists no module, and the stage is enabled"
+                "{MANIFEST} `{path}` calibrates `{full}` at {scale}, and another path of \
+                 the same stored projection at {previous}"
             )));
         }
-        if !enabled && !modules.is_empty() {
-            return Err(Error::new(format!(
-                "{modules_owner} lists {} calibrated modules, and the stage is not enabled",
-                modules.len()
-            )));
-        }
-
-        for (path, entry_val) in modules {
-            let entry_owner = format!("{modules_owner}.{path}");
-            let entry = object(&entry_owner, entry_val)?;
-            let amax = positive_f64(&entry_owner, entry, "activation_amax")?;
-            let scale = (amax / (E2M1_MAX * E4M3_MAX)) as f32;
-            if !(scale.is_finite() && scale > 0.0) {
-                return Err(Error::new(format!(
-                    "{entry_owner}.activation_amax is {amax}, whose tensor scale is not a \
-                     positive FP32 number"
-                )));
-            }
-            if seen.insert(path.clone(), scale).is_some() {
-                return Err(Error::new(format!(
-                    "{modules_owner}.{path} is listed under two stages, and a module is \
-                     calibrated once"
-                )));
-            }
-
-            let (component, module) = stored_module(path).ok_or_else(|| {
-                Error::new(format!(
-                    "{MANIFEST} calibrates `{path}`, which names no projection a MiniMax-H3 \
-                     component stores packed"
-                ))
-            })?;
-            let full = format!("{component}.{module}");
-            let table = by_component.entry(component).or_default();
-            if let Some(previous) = table.insert(full.clone(), scale)
-                && previous != scale
-            {
-                return Err(Error::new(format!(
-                    "{MANIFEST} `{path}` calibrates `{full}` at {scale}, and another path of \
-                     the same stored projection at {previous}"
-                )));
-            }
-        }
-    }
-
-    if seen.is_empty() {
-        return Err(Error::new(format!(
-            "{MANIFEST}.components calibrates no module"
-        )));
     }
 
     Ok(by_component
