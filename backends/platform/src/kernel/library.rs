@@ -145,6 +145,7 @@ impl Library {
         )?;
         Ok(Function::new(
             function,
+            kernel,
             self.loaded.device.clone(),
             Arc::clone(&self.loaded),
         ))
@@ -159,7 +160,13 @@ impl Library {
 /// only the context it was resolved in matters.
 #[derive(Clone)]
 pub struct Function {
+    /// Primary-context `CUfunction` handle (`cuKernelGetFunction`), used for primary-context
+    /// launches, parameter/attribute queries, and CUDA graph kernel node rebinding.
     raw: Handle,
+    /// Context-less `CUkernel` handle (`cuLibraryGetKernel`), passed to `cuLaunchKernelEx` when
+    /// launching onto a CUDA Green Context stream so the driver resolves execution from the
+    /// stream's Green Context partition without pushing it current on any host thread.
+    kernel: Handle,
     device: Device,
     // Keeps the owning `CUlibrary` loaded for the lifetime of this handle.
     _library: Arc<LoadedLibrary>,
@@ -173,9 +180,10 @@ unsafe impl Send for Function {}
 unsafe impl Sync for Function {}
 
 impl Function {
-    fn new(raw: Handle, device: Device, library: Arc<LoadedLibrary>) -> Self {
+    fn new(raw: Handle, kernel: Handle, device: Device, library: Arc<LoadedLibrary>) -> Self {
         Self {
             raw,
+            kernel,
             device,
             _library: library,
         }
@@ -231,14 +239,19 @@ impl Function {
             attrs: attributes.as_mut_ptr(),
             numAttrs: count as u32,
         };
+        let entry = if stream.is_green_context() {
+            self.kernel
+        } else {
+            self.raw
+        };
         driver.check(
             // SAFETY: forwarded from the caller; the attribute array and the
             // parameter array outlive the call, the retained library keeps
-            // `self.raw` alive, and the stream is live.
+            // `entry` (`CUfunction` or context-less `CUkernel`) alive, and the stream is live.
             unsafe {
                 (driver.launch_kernel_ex)(
                     &config,
-                    self.raw,
+                    entry,
                     parameters.as_mut_ptr(),
                     std::ptr::null_mut(),
                 )

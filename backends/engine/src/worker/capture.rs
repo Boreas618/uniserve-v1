@@ -123,6 +123,11 @@ pub(crate) struct Work {
     /// actively idle (`Lifecycle::Serving && serving_idle()`) before running so neither `ops::plan`
     /// nor CUDA graph recording contends with live serving batches.
     pub(crate) idle_only: bool,
+    /// When `true` (co-resident epoch replacement warm-up or live generation capture), each bucket
+    /// capture acquires the process-wide serving-priority background lane (`try_enter_background`)
+    /// so concurrent capture threads across local GPUs serialize and yield to live serving
+    /// collectives between buckets. `false` for cold starts with exclusive GPU ownership.
+    pub(crate) co_resident: bool,
 }
 
 /// Lock-free serving-idle notification shared between [`crate::worker::Worker`] and its capture
@@ -719,8 +724,41 @@ fn capture(
             let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
                 break;
             };
-            let built = plan.build();
+            let templated = plan.build_template();
             drop(_bg);
+            // Release the background lane and drain priority work between `cuGraphClone`/retarget
+            // and `cuGraphInstantiateWithFlags` so live serving collectives can interleave cleanly.
+            let built = match templated {
+                Ok((mut graph, nodes, Some(inst_device))) => {
+                    while let Ok(pjob) = priority_rx.try_recv() {
+                        handle_priority(
+                            pjob,
+                            device,
+                            (instances, trial_instances),
+                            Some(&work),
+                            (work_rx, deferred_work),
+                            readiness,
+                            (used, planned),
+                            pending_drains,
+                        );
+                    }
+                    if work.cancelled.load(Ordering::Acquire)
+                        || readiness.is_bg_cancelled(generation)
+                    {
+                        break;
+                    }
+                    let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled)
+                    else {
+                        break;
+                    };
+                    let bytes = graph.costs().bytes;
+                    let inst = graph.instantiate(inst_device, bytes);
+                    drop(_bg);
+                    inst.map(|()| (graph, nodes))
+                }
+                Ok((graph, nodes, None)) => Ok((graph, nodes)),
+                Err(error) => Err(error),
+            };
             let result = match built {
                 Ok((graph, nodes)) => {
                     total_nodes = total_nodes.saturating_add(nodes);
@@ -1120,9 +1158,22 @@ fn capture_bucket(
     let plan_time = began.elapsed();
 
     // The capture runs the forward once, on this thread: the crossings of the module boundary it
-    // makes are its forward's (none for a model of the base's built-in packages).
-    registry::take_crossings();
-    let mut graph = capture.graphs().capture(capture, bucket, &work.kernels)?;
+    // makes are its forward's (none for a model of the base's built-in packages). When running
+    // beside a live serving epoch or generation, gate recording behind the serving-priority
+    // background lane (`try_enter_background`) so concurrent local-GPU capture threads serialize
+    // and yield to active serving collectives between buckets without blind sleeps.
+    let mut graph = if work.co_resident || work.serving.is_some() {
+        let Some(_bg) = platform::driver_gate::try_enter_background(&work.cancelled) else {
+            return Ok(None);
+        };
+        registry::take_crossings();
+        let captured = capture.graphs().capture(capture, bucket, &work.kernels)?;
+        drop(_bg);
+        captured
+    } else {
+        registry::take_crossings();
+        capture.graphs().capture(capture, bucket, &work.kernels)?
+    };
     let crossings = registry::take_crossings();
     // A graph of a bucket whose serving graph is instantiated is instantiated here, beside
     // serving, so the switch replays it with its launch alone: neither `cuGraphInstantiate` nor

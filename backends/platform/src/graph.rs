@@ -450,6 +450,12 @@ impl CaptureMode {
 impl Capture {
     /// Begins capturing `stream` in `mode`.
     pub fn begin(stream: &Stream, mode: CaptureMode) -> Result<Self> {
+        if stream.is_green_context() {
+            return Err(Error::invalid(
+                "CUDA graph capture is prohibited on background Green Context streams \
+                 (serving graphs must capture on primary-context streams)",
+            ));
+        }
         let context = PrimaryContext::retain(stream.device())?;
         let guard = context.enter()?;
         let capture_gate = crate::driver_gate::enter_capture();

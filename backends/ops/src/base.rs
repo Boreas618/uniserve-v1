@@ -1569,10 +1569,6 @@ impl Group {
 // Started launches
 // ---------------------------------------------------------------------------
 
-/// The priority of a context's branch streams: the forward's own, so a started launch shares the
-/// device with the forward's kernels as any of them does.
-pub(crate) const BRANCH_PRIORITY: i32 = 0;
-
 /// How many streams a branch spreads its started launches over: as many as a forward has
 /// outstanding at once (a layer's hyper-connection spread beside its router or its attention's
 /// projections, a shared expert beside the routing), so started launches that are outstanding
@@ -1613,12 +1609,15 @@ struct Held {
 }
 
 impl Branch {
-    /// A branch of [`BRANCH_STREAMS`] streams on `device`, taken from the idle streams the worker
-    /// reserved ([`Context::reserve_branch_streams`]) while any are left.
-    pub(crate) fn new(device: platform::DeviceId) -> Result<Self> {
+    /// A branch of [`BRANCH_STREAMS`] streams on `device` at `priority` (matching the owning
+    /// context's main compute stream priority so live serving branches run at serving priority
+    /// while background capture/planning/sanitizer branches stay at least priority), taken from
+    /// the idle streams the worker reserved ([`Context::reserve_branch_streams`]) while any are
+    /// left.
+    pub(crate) fn with_priority(device: platform::DeviceId, priority: i32) -> Result<Self> {
         Ok(Self {
             sides: (0..BRANCH_STREAMS)
-                .map(|_| Stream::with_priority(device, BRANCH_PRIORITY))
+                .map(|_| Stream::with_priority(device, priority))
                 .collect::<std::result::Result<_, _>>()?,
             fork: CudaEvent::new(EventFlags::default()),
             ends: (0..ENDS)

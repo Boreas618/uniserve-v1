@@ -395,8 +395,11 @@ fn open_rank(
     )?;
 
     // Step 18: the cache, whose segments the rank maps or creates at the Storage Server.
-    let stream =
-        Stream::new(device).with_context(|| format!("creating device {}'s stream", device.0))?;
+    // Serving compute runs on a dedicated high-priority stream (`serving_priority`, e.g. `-4` on
+    // GB200) strictly above background `least`-priority (`0`) capture, weight derivation, KV
+    // offload, and sanitizer work while leaving `greatest` (`-5`) for collective side streams.
+    let stream = Stream::with_serving_priority(device)
+        .with_context(|| format!("creating device {}'s serving stream", device.0))?;
     // The arena's step pages lie after its region's memory in the same view.
     let cache = KvStorage::open_with_rw(
         cache_config,

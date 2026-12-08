@@ -335,31 +335,29 @@ pub(crate) struct RetargetPlan {
 }
 
 impl RetargetPlan {
-    /// Clones and retargets the CUDA graph templates, and instantiates the copy inside `device`'s
-    /// exclusive measurement window (with OOM retry) when the serving graph it replaces is
-    /// instantiated ([`Graphs::plan_retarget`]).
+    /// Clones and retargets the graph template without instantiating it, returning the
+    /// uninstantiated [`Graph`], the number of replaced kernel nodes, and the optional target
+    /// [`platform::DeviceId`] to instantiate on so the caller can release and re-acquire the
+    /// serving-priority background lane between `cuGraphClone`/`cuGraphKernelNodeSetParams` and
+    /// `cuGraphInstantiateWithFlags`.
     ///
     /// # Errors
     ///
-    /// Returns any CUDA driver error from cloning, retargeting, or instantiating the graph.
-    pub(crate) fn build(mut self) -> Result<(Graph, usize)> {
+    /// Returns any CUDA driver error from cloning or retargeting the template graph.
+    pub(crate) fn build_template(self) -> Result<(Graph, usize, Option<platform::DeviceId>)> {
         let (executable, nodes) = match self.templates {
             Some((recording, kernels, pairs)) => {
                 let (retargeted, nodes) = ops::retarget(&*recording, &pairs)?;
-                let mut executable = Executable::new(retargeted, kernels);
-                if self.pre_instantiate {
-                    match self.device {
-                        Some(device) => executable.refresh_costs(device, &mut self.costs)?,
-                        None => {
-                            executable.refresh()?;
-                        }
-                    }
-                }
-                (Some(executable), nodes)
+                (Some(Executable::new(retargeted, kernels)), nodes)
             }
             None => (None, 0),
         };
-        let graph = Graph {
+        let instantiate_on = if self.pre_instantiate && executable.is_some() {
+            self.device
+        } else {
+            None
+        };
+        let mut graph = Graph {
             table: self.table,
             prints: self.prints,
             copies: self.copies,
@@ -369,7 +367,13 @@ impl RetargetPlan {
             costs: self.costs,
             at_first_replay: false,
         };
-        Ok((graph, nodes))
+        if self.pre_instantiate
+            && instantiate_on.is_none()
+            && let Some(executable) = graph.executable.as_mut()
+        {
+            executable.refresh()?;
+        }
+        Ok((graph, nodes, instantiate_on))
     }
 }
 

@@ -76,13 +76,25 @@ pub struct Args {
 /// # Errors
 ///
 /// When the launch cannot be read or the epoch fails ([`crate::run`]).
+/// Default `CUDA_MODULE_LOADING` policy for `hlse engine` processes.
+///
+/// Serving engines force `EAGER` so CUDA graph capture never triggers lazy cubin loads inside
+/// `cuStreamBeginCapture` and module footprints settle at load time. Pure-eager `--sanitizer`
+/// workers use `LAZY` so `cublasLtCreate` does not upload hundreds of megabytes of unused
+/// Blackwell GEMM fatbins across colocated live serving GPUs.
+fn default_cuda_module_loading(is_sanitizer: bool) -> &'static str {
+    if is_sanitizer { "LAZY" } else { "EAGER" }
+}
+
 pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
-    // Force eager CUDA module loading before any thread or CUDA context starts so loaded cubin
-    // footprints are measured cleanly when modules load rather than drifting silently at first
-    // kernel launch.
     if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
         // SAFETY: `command::run` is the first call in the process, before any threads are spawned.
-        unsafe { std::env::set_var("CUDA_MODULE_LOADING", "EAGER") };
+        unsafe {
+            std::env::set_var(
+                "CUDA_MODULE_LOADING",
+                default_cuda_module_loading(args.sanitizer.is_some()),
+            );
+        }
     }
     // A sanitizer is the engine's child, not its daemon's: the exit reason is the engine's to
     // state, and the sanitizer states its NCCL files in the section of the engine's shared memory
@@ -209,5 +221,16 @@ fn follow_lifeline(lifeline: Option<std::os::fd::OwnedFd>) {
     };
     if let Err(error) = service::follow_lifeline(lifeline) {
         eprintln!("the lifeline's watch did not start: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_cuda_module_loading;
+
+    #[test]
+    fn default_cuda_module_loading_uses_lazy_for_sanitizer_and_eager_for_engine() {
+        assert_eq!(default_cuda_module_loading(true), "LAZY");
+        assert_eq!(default_cuda_module_loading(false), "EAGER");
     }
 }

@@ -2165,7 +2165,7 @@ pub(crate) fn load_model_weights(
     experts: &ExpertOrder,
     (device, kernels): (DeviceId, &Arc<Generation>),
 ) -> Result<(Arc<crate::package::PackageModel>, Keys)> {
-    let stream = Stream::new(device).context("creating weight-load stream")?;
+    let stream = Stream::with_least_priority(device).context("creating weight-load stream")?;
     let context = ops::Context::new(
         device.0 as usize,
         stream.clone(),

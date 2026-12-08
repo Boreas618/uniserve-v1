@@ -543,7 +543,9 @@ impl Graphs {
             return Ok(graphs);
         };
 
-        let stream = Stream::new(cuda.stream.device())?;
+        // Capture beside serving runs at least priority so live serving compute (`serving_priority`)
+        // always wins GPU scheduling slots; graphs captured here still replay on `cuda.replays_on`.
+        let stream = Stream::with_least_priority(cuda.stream.device())?;
         let (block, allocator) = split_region(&cuda.region, self.inputs)?;
         let graphs = Self {
             device: Some(Self::build_cuda(
@@ -596,7 +598,9 @@ impl Graphs {
         let state = self.state.borrow();
         let kernels = Arc::clone(&state.serving);
         let values = self.input_peak();
-        let stream = Stream::new(cuda.stream.device())?;
+        // Planning walks run at least priority so native shape-tuning kernels yield to live
+        // serving compute (`serving_priority`).
+        let stream = Stream::with_least_priority(cuda.stream.device())?;
         let buffer = InputBuffer::pinned(cuda.stream.device(), self.inputs, values, 1)?;
 
         let memory = self.planning_region(captured)?;

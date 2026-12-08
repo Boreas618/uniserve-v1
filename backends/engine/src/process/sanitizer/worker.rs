@@ -54,7 +54,7 @@ use crate::runner::step;
 use crate::runner::{Forward, Runner as _};
 use crate::storage::allocation::Storage;
 use crate::storage::client::StorageClient;
-use crate::storage::pool::{KvStorage, PageTable};
+use crate::storage::pool::{CacheLayout, KvStorage, PageTable};
 use crate::storage::weights::WeightStore;
 
 use super::group::{Leader, Lost, Member, Peers};
@@ -549,6 +549,49 @@ pub(crate) fn settle_nvml_outside(
     };
     reserve_outside(client, device, measured, limit)?;
     Ok(Some(measured))
+}
+
+/// Headroom reserved on the first `PoisonPool` sizing attempt when `CUDA_MODULE_LOADING=LAZY` is
+/// active so step 1's lazy cuBLASLt/NCCL cubin loads (`~16–48 MiB`) fit without triggering a
+/// reclaim-and-retry pass. Never shrinks the selected row count below what fits in the full
+/// post-warmup budget, and drops to zero after first-forward NVML is measured.
+pub(super) const LAZY_CUBIN_FIRST_FORWARD_HEADROOM: u64 = 64 << 20;
+
+/// Returns whether this process is running with `CUDA_MODULE_LOADING=LAZY`.
+fn cuda_module_loading_is_lazy() -> bool {
+    std::env::var("CUDA_MODULE_LOADING").is_ok_and(|value| value.eq_ignore_ascii_case("LAZY"))
+}
+
+/// Applies `lazy_headroom` to `agreed_avail` when selecting a batch without needlessly shrinking
+/// the row count below what fits in `agreed_avail` alone.
+pub(super) fn select_batch_with_lazy_headroom<F>(
+    batches: &[ReplayBatch],
+    layout: &CacheLayout,
+    shape: &ReplayShape,
+    limits: BatchLimits,
+    lazy_headroom: u64,
+    non_arena_for_plan: F,
+) -> Option<(ReplayBatch, u64)>
+where
+    F: Fn(u32, &[Bucket]) -> u64,
+{
+    if lazy_headroom == 0 {
+        let batch = select_fitting_batch(batches, layout, shape, limits, &non_arena_for_plan)?;
+        return Some((batch, limits.avail_bytes));
+    }
+
+    let padded_avail = limits.avail_bytes.saturating_sub(lazy_headroom);
+    let padded_limits = BatchLimits {
+        avail_bytes: padded_avail,
+        ..limits
+    };
+    let padded = select_fitting_batch(batches, layout, shape, padded_limits, &non_arena_for_plan);
+    let unpadded = select_fitting_batch(batches, layout, shape, limits, &non_arena_for_plan)?;
+
+    match padded {
+        Some(batch) if batch.rows.len() >= unpadded.rows.len() => Some((batch, padded_avail)),
+        _ => Some((unpadded, limits.avail_bytes)),
+    }
 }
 
 /// Keeps per-device cuBLASLt handles initialized before `PoisonPool` sizing so
@@ -1766,7 +1809,12 @@ impl Session {
             };
             let effective_replay_tokens =
                 max_tokens_cap.map_or(spec.replay_tokens, |cap| spec.replay_tokens.min(cap));
-            let selected_batch = select_fitting_batch(
+            let lazy_headroom = if prev_attempt.is_none() && cuda_module_loading_is_lazy() {
+                LAZY_CUBIN_FIRST_FORWARD_HEADROOM
+            } else {
+                0
+            };
+            let (selected_batch, sizing_avail) = select_batch_with_lazy_headroom(
                 &spec.batches,
                 &layout,
                 &shape,
@@ -1776,6 +1824,7 @@ impl Session {
                     avail_bytes: agreed_avail,
                     prefer_verbatim,
                 },
+                lazy_headroom,
                 non_arena_for_plan,
             )
             .ok_or_else(|| {
@@ -1792,7 +1841,7 @@ impl Session {
             let selected_non_arena = non_arena_for_plan(selected_slots, &plan.all_buckets);
             let unit = crate::storage::pool::layout::MAX_ALIGN;
             let arena_budget =
-                (agreed_avail.saturating_sub(selected_non_arena) / unit).saturating_mul(unit);
+                (sizing_avail.saturating_sub(selected_non_arena) / unit).saturating_mul(unit);
             let poison_layout = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
             let memories = open_sanitizer_ranks(
                 &mut loaded,
