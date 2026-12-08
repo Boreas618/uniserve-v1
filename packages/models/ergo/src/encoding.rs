@@ -19,7 +19,11 @@
 //! definitions join the first system turn's text into one, and the generation prompt's newline
 //! and label are one text.
 
-use chat::{ToolCallFormat, output::CONTROL};
+use chat::{
+    ToolCallFormat,
+    conversation::{thinking_enabled, truthy},
+    output::CONTROL,
+};
 use hlse::processor::{Messages, Piece, Prompt, Refusal};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -166,27 +170,12 @@ pub(crate) fn encode(messages: &Messages) -> Result<Prompt, Refusal> {
 /// a reasoning effort other than `none` (which the reference's request schema turns into that
 /// argument), else not.
 fn thinking(conversation: &Conversation) -> bool {
-    let stated = conversation
-        .chat_template_kwargs
-        .as_ref()
-        .and_then(|kwargs| kwargs.get("thinking"));
-    match (stated, conversation.reasoning_effort.as_deref()) {
-        (Some(thinking), _) => truthy(thinking),
-        (None, Some(effort)) => effort != "none",
-        (None, None) => false,
-    }
-}
-
-/// Python's truth of a JSON value.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(fields) => !fields.is_empty(),
-    }
+    thinking_enabled(
+        conversation.chat_template_kwargs.as_ref(),
+        &["thinking"],
+        conversation.reasoning_effort.as_deref(),
+        false,
+    )
 }
 
 /// Maps a message's role to its Ergo speaker label in one pass (`user` case-sensitively, other
