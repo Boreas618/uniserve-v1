@@ -42,6 +42,10 @@ pub fn kernel_function(operator: &str) -> Function {
 pub struct Probes {
     /// Every attached function's name, with the probes attached to it in key order.
     attached: BTreeMap<String, Vec<String>>,
+    /// The full function catalog passed to [`Self::attach`] as `(name, is_kernel)` pairs,
+    /// retained so a fallback probe revealed after unregistering a faulted probe can re-declare
+    /// its own subscriptions.
+    functions: Vec<(String, bool)>,
 }
 
 impl Probes {
@@ -62,7 +66,13 @@ impl Probes {
                 attached.entry(function).or_default().push(key.clone());
             }
         }
-        Self { attached }
+        Self {
+            attached,
+            functions: functions
+                .iter()
+                .map(|function| (function.name().to_owned(), function.is_kernel()))
+                .collect(),
+        }
     }
 
     /// The names of the `functions` the probe at `key` attaches to, as the first implementation
@@ -131,23 +141,48 @@ impl Probes {
             return Ok(());
         };
         let mut first = Ok(());
-        let mut faulted = Vec::new();
+        let mut detached = Vec::new();
+        let mut revealed = Vec::new();
 
         for key in &probes {
             let closed = registry.call::<_, ()>(PROBE, key, ON_CLOSE, &(span,));
             if let Err(error) = closed {
-                if !registry.unregister(PROBE, key) {
-                    faulted.push(key.clone());
+                if registry.unregister(PROBE, key) {
+                    revealed.push(key.clone());
                 }
+                detached.push(key.clone());
                 if first.is_ok() {
                     first = Err(error);
                 }
             }
         }
-        if !faulted.is_empty()
-            && let Some(list) = self.attached.get_mut(function)
-        {
-            list.retain(|key| !faulted.contains(key));
+        if !detached.is_empty() {
+            // Remove every faulted/unregistered probe across ALL tracked functions so no stale
+            // entry remains on any other function.
+            self.attached.retain(|_, list| {
+                list.retain(|key| !detached.contains(key));
+                !list.is_empty()
+            });
+            // Re-query revealed fallback probes against the tracked function catalog so they
+            // subscribe only to the functions they actually declare.
+            if !revealed.is_empty() {
+                let catalog: Vec<Function> = self
+                    .functions
+                    .iter()
+                    .map(|(name, kernel)| Function::new(name.clone(), *kernel))
+                    .collect();
+                for key in revealed {
+                    if let Some(enabled) = Self::enabled(registry, &key, &catalog) {
+                        for name in enabled {
+                            let list = self.attached.entry(name).or_default();
+                            if !list.contains(&key) {
+                                list.push(key.clone());
+                                list.sort();
+                            }
+                        }
+                    }
+                }
+            }
         }
         first
     }
@@ -234,7 +269,6 @@ fn span_of(closed: &Closed, id: u64) -> Span {
 /// Drives a single `Probe` implementation directly in a host-side unit test over `closed`,
 /// serving `SpanStore`, `RequestStore`, `Stats`, and `Series` through `Objects` without native
 /// package execution.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn close_probe(probe: &mut dyn hlse::probe::Probe, closed: Closed) -> Vec<Sample> {
     struct ObjectsDispatcher(Objects);
 

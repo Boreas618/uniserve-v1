@@ -31,10 +31,21 @@ thread_local! {
     static REMAINING: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
-/// States what the running call's deadline leaves, before the base dispatches a call of the
-/// instance (`instance.rs`'s `hlse_call` import).
-pub(crate) fn set_remaining(remaining: Option<Duration>) {
-    REMAINING.set(remaining);
+/// RAII guard restoring the thread-local remaining deadline on scope exit (including unwinds).
+pub(crate) struct RemainingGuard {
+    previous: Option<Duration>,
+}
+
+impl Drop for RemainingGuard {
+    fn drop(&mut self) {
+        REMAINING.set(self.previous);
+    }
+}
+
+/// Sets what the running call's deadline leaves for the duration of the returned guard.
+pub(crate) fn with_remaining(remaining: Option<Duration>) -> RemainingGuard {
+    let previous = REMAINING.replace(remaining);
+    RemainingGuard { previous }
 }
 
 /// How long a call of the running instance may wait: what its deadline leaves, or
@@ -196,6 +207,15 @@ impl HostObject for IoBackend {
     ) -> hlse::Result<Vec<u8>> {
         // connect(&mut self, address: &str) -> Result<u32>, on the service's handle.
         if method == 0 {
+            let is_service = matches!(
+                handles.check(handle, self.interface(), Access::Write),
+                Ok(ObjectEntry::Service(_))
+            );
+            if !is_service {
+                return Err(hlse::Error::new(format!(
+                    "handle {handle} names no Io service for connect"
+                )));
+            }
             let (address,): (&str,) = decode_borrowed(input)?;
             let connection = self.0.dial(address, remaining()).map_err(refused)?;
             let dialed = Dialed {
@@ -207,6 +227,15 @@ impl HostObject for IoBackend {
         }
         // listen(&mut self, address: &str) -> Result<u32>, on the service's handle.
         if method == 4 {
+            let is_service = matches!(
+                handles.check(handle, self.interface(), Access::Write),
+                Ok(ObjectEntry::Service(_))
+            );
+            if !is_service {
+                return Err(hlse::Error::new(format!(
+                    "handle {handle} names no Io service for listen"
+                )));
+            }
             let (address,): (&str,) = decode_borrowed(input)?;
             let listener = self.0.listen(address, remaining()).map_err(refused)?;
             let listening = Listening {
@@ -218,7 +247,7 @@ impl HostObject for IoBackend {
         }
 
         // A listener's handle: `accept` lends each connection it takes as a dialed one, and
-        // `close` releases the listener.
+        // `close` releases the listener and frees its handle slot.
         if let Some(listening) = handles
             .check_mut(handle, self.interface(), Access::Write)
             .ok()
@@ -250,8 +279,12 @@ impl HostObject for IoBackend {
                 }
                 // close(&mut self) -> Result<()>
                 3 => {
-                    listening.open = false;
-                    reply(self.0.unlisten(listener, remaining()))
+                    let result = self.0.unlisten(listener, remaining());
+                    if result.is_ok() {
+                        listening.open = false;
+                        let _ = handles.take(handle, self.interface());
+                    }
+                    reply(result)
                 }
                 other => Err(hlse::Error::new(format!(
                     "handle {handle} names a listener, which method {other} does not take"
@@ -279,8 +312,12 @@ impl HostObject for IoBackend {
             }
             // close(&mut self) -> Result<()>
             3 => {
-                dialed.open = false;
-                reply(self.0.hangup(connection, remaining()))
+                let result = self.0.hangup(connection, remaining());
+                if result.is_ok() {
+                    dialed.open = false;
+                    let _ = handles.take(handle, self.interface());
+                }
+                reply(result)
             }
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }

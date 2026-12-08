@@ -216,6 +216,15 @@ pub(crate) struct StoreState {
     /// The registrations whose calls are in progress, the outermost first: a call into one of
     /// them is refused, since its implementation is borrowed by the call in progress.
     pub(crate) calls: Vec<Entry>,
+    /// Why the deployment instance ended, if it trapped (single source of truth shared by
+    /// `Registry` and host imports so `Builtin -> Deployment` calls cannot re-enter a dead
+    /// deployment instance).
+    pub(crate) deployment_ended: Option<Error>,
+    /// The `(interface, path)` of every registration taken down after its fault, in order.
+    pub(crate) taken_down: Vec<(String, String)>,
+    /// Fuel consumed before in-call budget replenishments (`replenish_budget`) during the active
+    /// invocation, added to the final remaining-fuel delta when the call returns.
+    pub(crate) fuel_accumulated: u64,
 }
 
 impl StoreState {
@@ -239,6 +248,23 @@ impl StoreState {
     /// The number in `objects` of `origin`'s module instance.
     pub(crate) fn instance(&self, origin: Origin) -> usize {
         self.instances[origin as usize]
+    }
+
+    /// Sets `origin`'s module instance slot without exiting the previous slot (used during
+    /// transactional store rebuilds where old slots are exited only on commit).
+    pub(crate) fn set_instance(&mut self, origin: Origin, instance: usize) {
+        self.instances[origin as usize] = instance;
+    }
+
+    /// Allocates a fresh handle table for `origin` without exiting its previous slot yet.
+    pub(crate) fn allocate_instance(&mut self, origin: Origin) -> Result<usize> {
+        let instance = self.objects.instantiate().map_err(|fault| {
+            Error::Load(format!(
+                "the store's services do not fit a new instance: {fault}"
+            ))
+        })?;
+        self.instances[origin as usize] = instance;
+        Ok(instance)
     }
 
     /// Makes `origin`'s module instance the one whose code runs: its exports serve the
@@ -327,6 +353,9 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
         mount_table: MountTable::new(),
         implementations: Vec::new(),
         calls: Vec::new(),
+        deployment_ended: None,
+        taken_down: Vec::new(),
+        fuel_accumulated: 0,
     };
     let mut store = Store::new(engine, state);
     store.limiter(|state| &mut state.limits);
@@ -359,7 +388,7 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
                         state.fault = Some(Fault::EpochTimeout);
                         return Err(wasmtime::Error::msg(Fault::EpochTimeout.to_string()));
                     }
-                    state.wasm_entered_epoch = Some(crate::current_epoch());
+                    state.wasm_entered_epoch = Some(crate::current_epoch_acquire());
                 }
             }
             CallHook::CallingHost | CallHook::ReturningFromWasm => {
@@ -370,7 +399,7 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
                 if let Some(entered) = state.wasm_entered_epoch.take()
                     && let Some(remaining_ticks) = state.wasm_remaining_ticks.as_mut()
                 {
-                    let elapsed = crate::current_epoch().saturating_sub(entered);
+                    let elapsed = crate::current_epoch_acquire().saturating_sub(entered);
                     *remaining_ticks = remaining_ticks.saturating_sub(elapsed);
                 }
             }
@@ -414,57 +443,9 @@ pub(super) fn memory_slice(data: &[u8], pointer: u32, len: u32) -> wasmtime::Res
 }
 
 /// Writes `input` into `exports`'s linear memory (skipping `alloc` for empty inputs), invokes
-/// `entry::method`, and reads the raw reply bytes (skipping `free` when `hlse_invoke_fast`
-/// collapses an `Ok(())` reply inside wasm).
-pub(crate) fn exchange(
-    mut ctx: impl AsContextMut<Data = StoreState>,
-    exports: &ModuleExports,
-    entry: Entry,
-    method: u32,
-    input: &[u8],
-) -> wasmtime::Result<Vec<u8>> {
-    let (pointer, len) = if input.is_empty() {
-        (0, 0)
-    } else {
-        let len = u32::try_from(input.len())?;
-        let pointer = exports.alloc.call(&mut ctx, len)?;
-        exports.memory.write(&mut ctx, pointer as usize, input)?;
-        (pointer, len)
-    };
-
-    let packed = if let Some(invoke_fast) = &exports.invoke_fast {
-        let packed = invoke_fast.call(
-            &mut ctx,
-            (entry.dispatch, entry.entry, method, pointer, len),
-        )?;
-        if packed == 0 {
-            return Ok(vec![0]);
-        }
-        packed
-    } else {
-        exports.invoke.call(
-            &mut ctx,
-            (entry.dispatch, entry.entry, method, pointer, len),
-        )?
-    };
-
-    let (reply_ptr, reply_len) = abi::unpack(packed);
-    let reply = if reply_len == 0 {
-        Vec::new()
-    } else {
-        memory_slice(exports.memory.data(&ctx), reply_ptr, reply_len)?.to_vec()
-    };
-    if reply_ptr != 0 || reply_len != 0 {
-        exports.free.call(&mut ctx, (reply_ptr, reply_len))?;
-    }
-
-    Ok(reply)
-}
-
-/// Variant of [`exchange`] that decodes the `Result<T, String>` envelope directly from linear
-/// memory before freeing, avoiding the second copy in [`respond`] and allocating/crossing nothing
-/// for `()`-returning calls.
-pub(super) fn exchange_respond(
+/// `entry::method`, and decodes the `Result<T, String>` envelope directly from linear memory
+/// before freeing, avoiding an extra copy and allocating/crossing nothing for `()`-returning calls.
+pub(crate) fn exchange_respond(
     mut ctx: impl AsContextMut<Data = StoreState>,
     exports: &ModuleExports,
     entry: Entry,
@@ -524,12 +505,13 @@ pub(crate) fn respond(message: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Classifies a wasmtime trap into a typed [`Error::Fault`] or [`Error::Ended`].
-pub(crate) fn classify_trap(state: &mut StoreState, error: &wasmtime::Error) -> Error {
-    if let Some(fault) = state.fault.take() {
-        return Error::Fault(fault);
+/// Non-consuming classification of a wasmtime trap (used inside host imports so the outer
+/// `Registry::invoke` still observes the original `fault`/`panic` state while unwinding).
+pub(crate) fn peek_trap(state: &StoreState, error: &wasmtime::Error) -> Error {
+    if let Some(fault) = &state.fault {
+        return Error::Fault(fault.clone());
     }
-    if let Some(panic) = state.panic.take() {
+    if let Some(panic) = &state.panic {
         return Error::Ended(format!("the package panicked: {panic}"));
     }
     match error.downcast_ref::<wasmtime::Trap>() {
@@ -538,6 +520,14 @@ pub(crate) fn classify_trap(state: &mut StoreState, error: &wasmtime::Error) -> 
         Some(trap) => Error::Ended(format!("it trapped: {trap}")),
         None => Error::Ended(format!("{error:#}")),
     }
+}
+
+/// Classifies a wasmtime trap into a typed [`Error::Fault`] or [`Error::Ended`].
+pub(crate) fn classify_trap(state: &mut StoreState, error: &wasmtime::Error) -> Error {
+    let classified = peek_trap(state, error);
+    state.fault = None;
+    state.panic = None;
+    classified
 }
 
 /// Hands `span` to the store's observer.
