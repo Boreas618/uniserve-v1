@@ -99,6 +99,9 @@ pub struct Liveness {
     reason: Mutex<Option<String>>,
     /// The scheduler node closed this peer's link in order.
     closed: AtomicBool,
+    /// This engine slot entered orderly shutdown (`Input::Terminate`), so peer disconnects are
+    /// expected retirement rather than a mid-serving peer crash.
+    shutting_down: AtomicBool,
     /// Called once, on the link thread that lost or closed its link, after the reason is
     /// recorded: it only signals the control thread.
     callback: Waker,
@@ -111,8 +114,16 @@ impl Liveness {
             lost: AtomicBool::new(false),
             reason: Mutex::new(None),
             closed: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             callback,
         })
+    }
+
+    /// Marks that this engine slot began orderly shutdown so simultaneous peer socket closes
+    /// during multi-host epoch retirement are logged as orderly teardown rather than a peer loss
+    /// error.
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
     }
 
     /// The first reason a link was lost, once one was.
@@ -145,6 +156,13 @@ impl Liveness {
     /// the control thread that waits on a device whose collective waits for the lost process's
     /// ranks) leaves the process to its daemon, which ends the failure domain it replaces.
     pub(super) fn lose(&self, reason: String) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            tracing::info!(
+                %reason,
+                "a peer link closed while this engine was already shutting down in order"
+            );
+            return;
+        }
         let first = {
             let mut slot = lock(&self.reason);
             let first = slot.is_none();
@@ -790,4 +808,40 @@ fn fail_open(pending: &Pending, asked: &Asked, reason: &str) {
 /// `error`, as a failed submission carries it.
 fn fault(error: Error) -> Arc<Fault> {
     Arc::new(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::Liveness;
+
+    #[test]
+    fn begin_shutdown_suppresses_peer_loss_during_orderly_retirement() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let liveness = Liveness::new(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        liveness.begin_shutdown();
+        liveness.lose("rank 4's engine process: the peer closed the connection".to_owned());
+        assert_eq!(liveness.lost(), None);
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn active_peer_loss_still_records_reason_and_wakes_once() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let liveness = Liveness::new(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        liveness.lose("peer dropped".to_owned());
+        liveness.lose("second drop".to_owned());
+        assert_eq!(liveness.lost().as_deref(), Some("peer dropped"));
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+    }
 }
