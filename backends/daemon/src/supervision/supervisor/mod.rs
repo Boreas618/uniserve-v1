@@ -2103,7 +2103,6 @@ impl Supervisor {
         Ok(SupervisorSnapshot {
             gpus,
             hosts,
-            processes: Vec::new(),
             reservations,
             next_reservation: self.next_reservation,
             stopping,
@@ -2219,77 +2218,6 @@ impl ::service::Checkpointable for Supervisor {
                 },
             );
         }
-        // Adopt standalone processes from an earlier pre-`EPOCH_SLOTS` daemon snapshot.
-        for process in snap.processes {
-            let pidfd = fds.take(process.pidfd)?;
-            let reason = process.reason_fd.map(|slot| fds.take(slot)).transpose()?;
-            let shared = process.shared_fd.map(|slot| fds.take(slot)).transpose()?;
-            let child = Child::adopt(process.pid, pidfd, Records { reason, shared });
-            let gpus = process
-                .gpus
-                .unwrap_or_else(|| supervisor.gpus.held().clone());
-            tracing::info!(
-                group = %process.group,
-                rank = process.rank,
-                generation = process.generation,
-                pid = process.pid,
-                ending = process.ending.is_some(),
-                "adopted a process"
-            );
-            let key = Key {
-                owner: process.owner,
-                asker: process.asker,
-                group: process.group,
-                rank: process.rank,
-                generation: process.generation,
-            };
-            let host_id = supervisor.next_host;
-            supervisor.next_host += 1;
-            let (phase, slots, ending_slots) = match process.ending {
-                None => {
-                    let mut slots = HashMap::new();
-                    slots.insert(key, HostedSlot { gpus });
-                    (HostPhase::Standalone, slots, Vec::new())
-                }
-                Some(ending) => {
-                    let signal = if ending.killed {
-                        libc::SIGKILL
-                    } else {
-                        libc::SIGTERM
-                    };
-                    signal_session(child.id(), signal);
-                    (
-                        HostPhase::Draining {
-                            terminated: Some(now),
-                            killed: ending.killed,
-                            exited: false,
-                            sticky_fault: false,
-                        },
-                        HashMap::new(),
-                        vec![EndingSlot {
-                            key,
-                            gpus,
-                            report: ending.report,
-                            reason: ending.reason,
-                            reported_exit: None,
-                        }],
-                    )
-                }
-            };
-            supervisor.hosts.insert(
-                host_id,
-                HostProcess {
-                    id: host_id,
-                    build: String::new(),
-                    child,
-                    channel: None,
-                    phase,
-                    slots,
-                    ending_slots,
-                    spawning_slots: HashMap::new(),
-                },
-            );
-        }
         supervisor.stopping = snap
             .stopping
             .into_iter()
@@ -2334,9 +2262,6 @@ pub(crate) struct SupervisorSnapshot {
     pub(crate) gpus: super::gpus::GpusSnapshot,
     #[serde(default)]
     pub(crate) hosts: Vec<HostSnapshot>,
-    /// Legacy standalone process records from a pre-`EPOCH_SLOTS` daemon snapshot.
-    #[serde(default)]
-    pub(crate) processes: Vec<ProcessSnapshot>,
     pub(crate) reservations: Vec<ReservationSnapshot>,
     pub(crate) next_reservation: u64,
     /// The stops not replied to yet, which the next image replies to once their processes are
@@ -2346,8 +2271,7 @@ pub(crate) struct SupervisorSnapshot {
 }
 
 impl SupervisorSnapshot {
-    /// Returns the OS process id hosting `(group, rank, generation)` in this snapshot, checking
-    /// current `hosts` first and falling back to legacy `processes` for pre-`EPOCH_SLOTS` execs.
+    /// Returns the OS process id hosting `(group, rank, generation)` in this snapshot.
     pub(crate) fn pid(&self, group: &str, rank: u32, generation: u64) -> Option<u32> {
         for host in &self.hosts {
             let matched = host
@@ -2360,45 +2284,8 @@ impl SupervisorSnapshot {
                 return Some(host.pid);
             }
         }
-        self.processes
-            .iter()
-            .find(|process| {
-                process.group == group && process.rank == rank && process.generation == generation
-            })
-            .map(|process| process.pid)
+        None
     }
-}
-
-/// One checkpointed supervised process, referencing its pidfd and optional record descriptors by
-/// slot index in [`::service::FdTable`].
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ProcessSnapshot {
-    pub(crate) owner: Owner,
-    /// Who asked for its launch, which its exit report goes to.
-    pub(crate) asker: Asker,
-    pub(crate) group: String,
-    pub(crate) rank: u32,
-    pub(crate) generation: u64,
-    pub(crate) pid: u32,
-    pub(crate) pidfd: usize,
-    #[serde(default)]
-    pub(crate) reason_fd: Option<usize>,
-    #[serde(default)]
-    pub(crate) shared_fd: Option<usize>,
-    /// How the daemon was ending it, when it was.
-    #[serde(default)]
-    pub(crate) ending: Option<EndingSnapshot>,
-    /// The GPUs it runs on, by node ordinal.
-    #[serde(default)]
-    pub(crate) gpus: Option<BTreeSet<u32>>,
-}
-
-/// How a daemon was ending a process it checkpointed ([`Ending`]).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct EndingSnapshot {
-    report: Asker,
-    reason: Option<String>,
-    killed: bool,
 }
 
 /// A stop not replied to yet, captured in [`SupervisorSnapshot`] ([`Stopping`]).

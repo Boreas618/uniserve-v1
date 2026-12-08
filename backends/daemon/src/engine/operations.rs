@@ -196,12 +196,6 @@ impl EngineClient {
         media: Option<wire::JobMedia>,
         failure: Option<wire::JobFailure>,
     ) -> Result<EngineReply, String> {
-        if self
-            .interface()
-            .is_some_and(|version| version < proto::JOBS)
-        {
-            return Err("the engine's interface formats no job records".to_owned());
-        }
         match self
             .ask(move |id| {
                 wire::engine_command::Kind::FormatJob(wire::FormatJob {
@@ -381,14 +375,6 @@ impl EngineClient {
         now_ns: u64,
         events: Vec<wire::ControllerEvent>,
     ) -> Result<EngineReply, String> {
-        let events = if self
-            .interface()
-            .is_some_and(|version| version < proto::CONTROLLER_EVENTS)
-        {
-            Vec::new()
-        } else {
-            events
-        };
         match self
             .ask(move |id| {
                 wire::engine_command::Kind::TuneControllers(wire::TuneControllers {
@@ -402,21 +388,6 @@ impl EngineClient {
             .await?
         {
             Some(wire::operated::Reports::ControllerDecision(decision)) => {
-                // An engine of a version before `CONTROLLER_ANSWERS` names the first controller
-                // that returned options, and no other answer.
-                if self
-                    .interface()
-                    .is_some_and(|version| version < proto::CONTROLLER_ANSWERS)
-                {
-                    let answers = (!decision.controller.is_empty())
-                        .then_some((decision.controller, decision.proposed))
-                        .into_iter()
-                        .collect();
-                    return Ok(EngineReply::ControllerDecision {
-                        answers,
-                        next_ns: None,
-                    });
-                }
                 Ok(EngineReply::ControllerDecision {
                     answers: decision
                         .answers
@@ -430,15 +401,8 @@ impl EngineClient {
         }
     }
 
-    /// What the engine's controllers state of a target lost once an epoch update's switch began:
-    /// `Rollback` from an engine of a version before `TARGET_LOST`, which is not asked.
+    /// What the engine's controllers state of a target lost once an epoch update's switch began.
     async fn read_target_lost(&self) -> Result<EngineReply, String> {
-        if self
-            .interface()
-            .is_some_and(|version| version < proto::TARGET_LOST)
-        {
-            return Ok(EngineReply::TargetLostStated(wire::TargetLost::Rollback));
-        }
         match self
             .ask(|id| wire::engine_command::Kind::ReadTargetLost(wire::ReadTargetLost { id }))
             .await?

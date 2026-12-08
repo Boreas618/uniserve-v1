@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, EPOCH_SLOTS);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(LEADER_EXEC, EPOCH_SLOTS);
 
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
@@ -166,8 +166,9 @@ pub const MEDIA_REQUESTS: u32 = 28;
 /// every listener). On a connection that agreed on an earlier version the daemon hands a request
 /// whose target is `/metrics` the exported series (`HandleBytes::stats_json`).
 ///
-/// The window's oldest version is [`FETCH`]: no release serves an engine of an earlier one, so
-/// the store's rows never cross whole within a request (`HandleBytes::events_json`, reserved).
+/// The window's oldest version is now [`LEADER_EXEC`] (`41..=44`): every admitted engine speaks
+/// [`METRICS`] and reads observation tables through cursors, so `HandleBytes::events_json` and
+/// `HandleBytes::stats_json` remain unused legacy wire fields.
 pub const METRICS: u32 = 29;
 
 /// The version of the engine interface in which a member daemon runs the deployment's processes
