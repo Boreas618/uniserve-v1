@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use hlse_core::graph_lease::{BucketId, GraphLifecycle, InstallOutcome, LifecycleError, Phase};
 use ops::allocator::ALIGNMENT;
-use ops::breaks::BREAK;
 use ops::collective::Meet;
 use ops::moe::{ExchangeTransport, ExpertLoad};
 use ops::{Context, Generation, Group};
@@ -292,7 +291,7 @@ pub struct Launches {
 
 /// One bucket's captured forward, as a capture made it.
 pub struct Graph {
-    /// The launches of the forward, with a [`BREAK`] entry at each graph break.
+    /// The launches of the forward.
     pub(super) table: Table,
     /// The fingerprint of each entry of `table`, as the capture recorded it over the runner's
     /// region ([`Graphs::capture`]): what a later generation's forward of the bucket, a meta
@@ -480,10 +479,7 @@ fn retargeted_pairs(
     replaced: &BTreeMap<builder::Key, builder::Key>,
 ) -> Result<Option<ImagePairs>> {
     let mut pairs: ImagePairs = Vec::new();
-    for (operator, entry, _) in &graph.table {
-        if operator.as_ref() == BREAK {
-            continue;
-        }
+    for (_, entry, _) in &graph.table {
         for word in entry.split(' ').skip(2) {
             let Some((key, next_key)) = builder::Key::parse(word)
                 .ok()
@@ -1047,10 +1043,7 @@ impl Graphs {
             if committed_buckets.contains(bucket) {
                 return true;
             }
-            table.iter().all(|(op, key, _)| {
-                if op.as_ref() == BREAK {
-                    return true;
-                }
+            table.iter().all(|(_, key, _)| {
                 let launched = has_device || kept_kernels.iter().any(|kept| kept.contains(key));
                 !launched || committed_gen.contains(key)
             })
@@ -1283,7 +1276,6 @@ impl Graphs {
             .profiles
             .values()
             .flatten()
-            .filter(|(operator, _, _)| operator.as_ref() != BREAK)
             .map(|(operator, key, _)| (operator.clone(), key.clone()))
             .collect()
     }
@@ -1598,11 +1590,10 @@ fn kernel_changed(key: &str, serving: &Generation, next: &Generation) -> bool {
 }
 
 /// The launches of `table` whose kernel is another in `next` than in `serving`, as indices
-/// into the table's launches in launch order, breaks not counted.
+/// into the table's launches in launch order.
 fn changed_launches(table: &Table, serving: &Generation, next: &Generation) -> Vec<usize> {
     table
         .iter()
-        .filter(|(operator, _, _)| operator.as_ref() != BREAK)
         .enumerate()
         .filter(|(_, (_, key, _))| kernel_changed(key, serving, next))
         .map(|(index, _)| index)
@@ -1768,10 +1759,6 @@ impl State {
                 None => self.profiles.get(&bucket),
             };
             for (operator, key, _) in table.into_iter().flatten() {
-                // A graph break is an entry of the table, not a launch.
-                if operator.as_ref() == BREAK {
-                    continue;
-                }
                 let launch = KernelLaunch {
                     operator: operator.as_ref().to_owned(),
                     kernel: key.clone(),

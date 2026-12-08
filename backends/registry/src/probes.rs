@@ -267,9 +267,15 @@ fn span_of(closed: &Closed, id: u64) -> Span {
 }
 
 /// Drives a single `Probe` implementation directly in a host-side unit test over `closed`,
-/// serving `SpanStore`, `RequestStore`, `Stats`, and `Series` through `Objects` without native
-/// package execution.
-pub fn close_probe(probe: &mut dyn hlse::probe::Probe, closed: Closed) -> Vec<Sample> {
+/// serving `SpanStore`, `RequestStore`, `Stats`, and `Series` through `Objects`.
+///
+/// # Errors
+///
+/// [`crate::Error::Fault`] when the test object table cannot instantiate its probe instance.
+pub fn close_probe(
+    probe: &mut dyn hlse::probe::Probe,
+    closed: Closed,
+) -> crate::Result<Vec<Sample>> {
     struct ObjectsDispatcher(Objects);
 
     impl hlse::base::test_objects::Dispatcher for ObjectsDispatcher {
@@ -295,9 +301,8 @@ pub fn close_probe(probe: &mut dyn hlse::probe::Probe, closed: Closed) -> Vec<Sa
     let observer = Observer::new();
     let mut objects = observer.objects(Arc::new(Unread), Arc::new(crate::Unreachable));
     // The probe runs as an instance of its own, lent the observer's services.
-    if let Ok(instance) = objects.instantiate() {
-        objects.enter(instance);
-    }
+    let instance = objects.instantiate().map_err(crate::Error::Fault)?;
+    objects.enter(instance);
     let span = span_of(&closed, 1);
     observer.begin_close(Arc::new(closed));
     let _ = hlse::base::test_objects::scope(Box::new(ObjectsDispatcher(objects)), || {
@@ -306,7 +311,7 @@ pub fn close_probe(probe: &mut dyn hlse::probe::Probe, closed: Closed) -> Vec<Sa
     observer.end_close();
     let mut samples = Vec::new();
     observer.drain_samples(&mut samples);
-    samples
+    Ok(samples)
 }
 
 struct ObserverState {

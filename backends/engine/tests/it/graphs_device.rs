@@ -682,10 +682,6 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Te
 
         assert!(close(&replayed, &host_logits(&ids, bound)?));
         for (operator, key, _) in bench.runner.graphs.launch_table(&bucket).unwrap() {
-            // A graph break is an entry of the table, not a launch.
-            if operator == ops::breaks::BREAK {
-                continue;
-            }
             let launch = proto::report::KernelLaunch {
                 operator: operator.into_owned(),
                 kernel: key,
