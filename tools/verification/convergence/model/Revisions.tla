@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* The deployment's revisions on disk under a leader that may crash at any *)
 (* step: the state directory (`backends/daemon/src/package/revision.rs`,   *)
-(* as `backends/daemon/src/node/serve.rs` drives it).                      *)
+(* as `backends/daemon/src/supervision/service/mod.rs` drives it).                      *)
 (*                                                                         *)
 (* A change writes its revision (its package in `source/`), and its update *)
 (* (`Updater.tla`, abstracted here to the phase it is in and how it ended) *)

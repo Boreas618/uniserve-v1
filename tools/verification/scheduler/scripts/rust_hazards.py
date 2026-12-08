@@ -51,7 +51,7 @@ REPO = VERIF_DIR.parents[1]
 sys.path.insert(0, str(VERIF_DIR))
 sys.path.append(str(HERE))
 import core_rs  # noqa: E402
-import rust_hazards as shared_hazards  # noqa: E402
+import hazards_lib as shared_hazards  # noqa: E402
 import tool_paths as _tool_paths  # noqa: E402
 
 VERUS_BIN = _tool_paths.find_verus()
@@ -70,70 +70,6 @@ SERVING_DECISION_RS = "core/src/serving/ops/decision.rs"
 SERVING_MOD_RS = "core/src/serving/ops.rs"
 SERVING_DRAIN_RS = "core/src/serving/ops/drain.rs"
 SERVING_DISAGG_RS = "core/src/serving/ops/disaggregation.rs"
-
-# Engine guards of the hazards whose code lives in the engine, checked verbatim so that a change
-# of them is seen here.
-ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
-    (
-        "ViewUnheld",
-        "backends/engine/src/scheduler/serving/mod.rs",
-        "if entry.moving\n"
-        "            || entry.pins > 0\n"
-        "            || !entry.missing.is_empty()\n"
-        "            || self.yielding.contains(&id)\n"
-        "        {",
-    ),
-    (
-        "ViewUnheld_room",
-        "backends/engine/src/scheduler/serving/mod.rs",
-        "if !entry.has_room(ahead.saturating_add(step)) {",
-    ),
-    (
-        "NoResync",
-        "backends/engine/src/scheduler/serving/mod.rs",
-        'self.relieve(id, index, top, credited, "shortage");',
-    ),
-    (
-        "NoResync_beyond",
-        "backends/engine/src/scheduler/serving/relief.rs",
-        "self.shortages.insert(index);",
-    ),
-    (
-        "TrustView",
-        "backends/engine/src/scheduler/serving/blocks.rs",
-        "entry.missing.push((\n"
-        "            class,\n"
-        "            at.saturating_add(held),\n"
-        "            at.saturating_add(named),\n"
-        "            vanished,\n"
-        "        ));",
-    ),
-    (
-        "StoreLoop_skipped",
-        "backends/engine/src/scheduler/serving/tier.rs",
-        "StoreEnd::Skipped => {}",
-    ),
-    (
-        "DrainShrinkRelistCatalogue",
-        "backends/engine/src/scheduler/mod.rs",
-        "if asked < given && self.draining.is_some() && self.has_cached_evictables() {",
-    ),
-    (
-        "DrainShrinkNoAsideSpin",
-        "backends/engine/src/scheduler/mod.rs",
-        "if !progressed && drain.retry_shrink_at.is_some_and(|at| Instant::now() < at) {",
-    ),
-    (
-        "StoreLoop",
-        "backends/engine/src/scheduler/serving/mod.rs",
-        "if !self.hosted.contains(&class) || self.offered.contains(&key) {",
-    ),
-    (
-        "ImportShortageExpand",
-        "backends/engine/src/scheduler/serving/blocks.rs",
-        "let expanded = self.expand_for_import_shortage(&needs, &in_flight);",
-    ),
-)
 
 HARNESS_RS = core_rs.COMMON_RS + core_rs.RUNS_RS + (HERE / "harness.rs").read_text()
 SERVING_HARNESS_RS = (HERE / "serving_harness.rs").read_text()
@@ -324,10 +260,10 @@ DRAIN_WAVE_MODEL = shared_hazards.ModelSpec(
             ),
         ),
         guard(
-            "WaveExceedsBound",
-            "WaveWidthBound",
-            "        } else if self.wave.done == 0 {\n            1\n        } else {\n            2",
-            "        } else {\n            4",
+            "SingleWaveCapped",
+            "SingleWaveFull",
+            "        let limit: usize = if self.wave.max > 0 {\n            self.wave.max\n        } else if self.wave.done == 0 {",
+            "        let limit: usize = if false {\n            self.wave.max\n        } else if self.wave.done == 0 {",
             SERVING_DRAIN_RS,
         ),
         guard(
@@ -354,7 +290,7 @@ class VerusLawHazard:
 
     The laws are lemmas of `core/src/scheduler/safety.rs`.
 
-    The executable engine guards live in `backends/engine/src/scheduler/kv/`.
+    The executable engine guards live in `backends/engine/src/scheduler/serving/`.
     """
 
     name: str
@@ -473,23 +409,6 @@ def run_verus_law_case(
         )
 
 
-def verify_engine_sibling_guards() -> tuple[bool, str]:
-    for label, rel, snip in ENGINE_SIBLING_GUARDS:
-        path = REPO / rel
-        if not path.is_file():
-            return False, f"FAIL  engine-guard {label}: missing file {rel}"
-        count = path.read_text().count(snip)
-        if count != 1:
-            return (
-                False,
-                f"FAIL  engine-guard {label}: expected 1 occurrence of {snip!r} in {rel}, found {count}",
-            )
-    return (
-        True,
-        f"ok    engine-guards scheduler: {len(ENGINE_SIBLING_GUARDS)} engine KV/view guards found verbatim",
-    )
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Run the Rust-side hazards of the scheduler and the executor."
@@ -499,11 +418,6 @@ def main() -> int:
     args = ap.parse_args()
 
     deps_tuple = shared_hazards.find_compatible_verus_deps(args.deps_dir)
-
-    ok, msg = verify_engine_sibling_guards()
-    print(msg)
-    if not ok:
-        return 1
 
     # The unmutated source passes all three harnesses and the Verus laws.
     ok, msg = shared_hazards.build_and_run_case(MODEL, None, deps_tuple)

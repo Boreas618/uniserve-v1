@@ -208,8 +208,7 @@ fn is_settled(st: &JsonValue) -> bool {
         return false;
     }
     let wave_active = parse_u64_set(st.get("waveActive"));
-    let wave_done = st.get("waveDone").as_u64();
-    let limit = if wave_done == 0 { 1 } else { 2 };
+    let limit = reqs.len() as u64;
     if (wave_active.len() as u64) < limit {
         let any_unpicked = reqs
             .iter()
@@ -261,7 +260,7 @@ impl TraceReplay for Driver {
                     deadline: Some(dl),
                     lend: true,
                     fallback: Some(fb),
-                    wave_limit: None,
+                    wave_limit: Some(usize::MAX),
                 });
                 let out = drain(&mut rig.serving);
                 let _ = rig.handle_lends(out);
@@ -375,7 +374,7 @@ impl TraceReplay for Driver {
             );
             assert_eq!(
                 rig.serving.wave_limit(),
-                if wave_done == 0 { 1 } else { 2 },
+                if cordoned { usize::MAX } else { 1 },
                 "{ctx}: wave_limit mismatch"
             );
             if !fb_triggered {

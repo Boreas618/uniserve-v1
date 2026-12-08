@@ -1,5 +1,5 @@
 // The revisions of `MC_Revisions` replayed on a state directory on disk that follows the rules of
-// `backends/daemon/src/package/revision.rs` and `backends/daemon/src/node/serve.rs`: each step's
+// `backends/daemon/src/package/revision.rs` and `backends/daemon/src/supervision/service/mod.rs`: each step's
 // `cur`, `revs`, `ended`, `serves` and `leader` are checked against the behaviour's state, and the
 // C1 invariants on it. `tlc_drive.py` appends it after `replay.rs`.
 

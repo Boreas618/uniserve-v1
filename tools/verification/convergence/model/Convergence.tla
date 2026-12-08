@@ -11,7 +11,7 @@
 (*   background; the scheduler node switches a bucket once every rank of   *)
 (*   its world installed it, by a job every rank takes between the same    *)
 (*   two batches of the world's stream; a rollback and a commit are jobs   *)
-(*   of the same stream (backends/engine/src/process/generation.rs).       *)
+(*   of the same stream (backends/engine/src/process/updates/mod.rs).       *)
 (* - Effects: every effect the updater asks for queues at the node that    *)
 (*   carries it out (copies, spawns, stops, claims, publications,          *)
 (*   retentions of weights, and the relaunches and restarts that start an  *)

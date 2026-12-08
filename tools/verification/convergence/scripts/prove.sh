@@ -29,7 +29,7 @@ for module in $modules; do
     fi
     tlapm -I ../model -I ../properties --threads "${TLAPS_THREADS:-8}" --stretch "${TLAPS_STRETCH:-2}" \
         --smt-logic ALL ${TLAPS_METHOD:+--method "$TLAPS_METHOD"} \
-        --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1
+        --solver "$VERIFICATION_SCRIPTS/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1
     rc=$?
     reap_provers "$module" "$here"
     [ $rc -ne 0 ] && status=1

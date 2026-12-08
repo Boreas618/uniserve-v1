@@ -23,8 +23,9 @@ for module in $modules; do
         status=1
         continue
     fi
+    Z3_MEMORY_MB="${Z3_MEMORY_MB:-8192}" Z3_SECONDS="${Z3_SECONDS:-180}" \
     tlapm -I ../model -I ../properties --threads "${TLAPS_THREADS:-16}" --stretch 6 --smt-logic ALL \
-        --solver "$here/scripts/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1 || status=1
+        --solver "$VERIFICATION_SCRIPTS/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1 || status=1
     reap_provers "$module" "$here"
     echo "$module: $(grep -E 'obligations (proved|failed)' "$module.log" | tail -1)"
 done

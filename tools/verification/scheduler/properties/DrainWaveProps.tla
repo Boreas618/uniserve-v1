@@ -14,15 +14,15 @@ TypeOK ==
     /\ expandedWhileCordoned \in BOOLEAN
     /\ fallbackTriggered \in BOOLEAN
     /\ uncordoned \in BOOLEAN
-    /\ wave2Reached \in BOOLEAN
+    /\ fullWaveReached \in BOOLEAN
     /\ peerDecoded \in BOOLEAN
 
 \* No request is lent more than once in a drain episode.
 LendAtMostOnce ==
     \A r \in Reqs : lentInDrain[r] <= 1
 
-\* Before the hard fallback deadline, active rolling-wave concurrency never
-\* exceeds `WaveLimit` (`W = 1` for Wave 1 seed, `W = 2` for Waves 2+).
+\* Before the hard fallback deadline, active single-wave concurrency stays
+\* within `WaveLimit` (`Cardinality(Reqs)`).
 WaveWidthBound ==
     (cordoned /\ lend /\ fallback # NONE /\ now < fallback) =>
         Cardinality(waveActive) <= WaveLimit
@@ -61,7 +61,7 @@ DrainFinality ==
 Progress == DrainFinality
 
 \* Reachability witnesses (each must be violated under the design).
-NoWave2 == ~wave2Reached
+NoFullWave == ~fullWaveReached
 NoPeerDecode == ~peerDecoded
 NoFallback == ~fallbackTriggered
 NoUncordon == ~uncordoned

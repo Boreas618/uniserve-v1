@@ -7,7 +7,7 @@
 (* serving one, a recovery of closed replicas), the retention of closed   *)
 (* epochs' weights, the epoch records it keeps, and the deployment's      *)
 (* revisions in its state directory (backends/daemon/src/package/         *)
-(* revision.rs, as backends/daemon/src/http/node.rs drives them).         *)
+(* revision.rs, as backends/daemon/src/node/bridge.rs drives them).         *)
 (*                                                                         *)
 (* `Act(d, input)` is the daemon state after `input` with what it sent    *)
 (* doing so (`out`): commands to engines, which are ordered messages whose *)
