@@ -124,6 +124,14 @@ enum Token {
     Semicolon,
 }
 
+/// Hard limit on SQL tokens accepted in a single statement, preventing unbounded allocations in
+/// `wasm32` linear memory.
+pub const MAX_TOKENS: usize = 4_096;
+
+/// Hard limit on recursive expression and subquery nesting depth, preventing stack overflow traps
+/// on the fixed `wasm32` call stack.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
 fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -296,6 +304,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 return Err(format!("unexpected character {:?}", other as char));
             }
         }
+        if tokens.len() > MAX_TOKENS {
+            return Err(format!(
+                "SQL query exceeds maximum token limit ({MAX_TOKENS})"
+            ));
+        }
     }
     Ok(tokens)
 }
@@ -303,9 +316,22 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            self.depth -= 1;
+            return Err(format!(
+                "SQL expression nesting exceeds maximum depth ({MAX_EXPR_DEPTH})"
+            ));
+        }
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -382,6 +408,10 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt, String> {
+        self.enter(Self::parse_select_inner)
+    }
+
+    fn parse_select_inner(&mut self) -> Result<SelectStmt, String> {
         self.expect_kw("SELECT")?;
         let mut projection = Vec::new();
         loop {
@@ -475,7 +505,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_or()
+        self.enter(Self::parse_or)
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
@@ -506,7 +536,7 @@ impl Parser {
 
     fn parse_not(&mut self) -> Result<Expr, String> {
         if self.eat_kw("NOT") {
-            let expr = self.parse_not()?;
+            let expr = self.enter(Self::parse_not)?;
             Ok(Expr::Unary {
                 op: UnaryOp::Not,
                 expr: Box::new(expr),
@@ -648,7 +678,7 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if matches!(self.peek(), Some(Token::Minus)) {
             self.next();
-            let expr = self.parse_unary()?;
+            let expr = self.enter(Self::parse_unary)?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: Box::new(expr),
@@ -759,6 +789,37 @@ pub fn parse(sql: &str) -> Result<Statement, String> {
     if tokens.is_empty() {
         return Err("empty SQL query".to_owned());
     }
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     parser.parse_statement()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_excessive_parenthesis_and_unary_nesting_without_stack_overflow() {
+        let parens = format!("SELECT {}1{}", "(".repeat(200), ")".repeat(200));
+        let err = parse(&parens).unwrap_err();
+        assert!(err.contains("maximum depth"), "unexpected error: {err}");
+
+        let nots = format!("SELECT {}TRUE", "NOT ".repeat(200));
+        let err = parse(&nots).unwrap_err();
+        assert!(err.contains("maximum depth"), "unexpected error: {err}");
+
+        let negs = format!("SELECT {}1", "- ".repeat(200));
+        let err = parse(&negs).unwrap_err();
+        assert!(err.contains("maximum depth"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_excessive_token_count() {
+        let many = format!("SELECT {}", vec!["1"; MAX_TOKENS + 10].join(" + "));
+        let err = parse(&many).unwrap_err();
+        assert!(err.contains("token limit"), "unexpected error: {err}");
+    }
 }

@@ -15,7 +15,8 @@ use hlse::mesh::Parallel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
 
-use super::layers::{Linear, RmsNorm};
+use super::linear::Linear;
+use super::norm::RmsNorm;
 use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
 use crate::quantization::Quantization;
 

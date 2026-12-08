@@ -13,11 +13,14 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
 
 use super::experts::Nvfp4Stacks;
-use super::fused::serves_placement;
+use super::fused::{
+    check_expert_placement, check_nvfp4_columns, load_hyper_projections, load_router_and_shared,
+    serves_eps, serves_experts, serves_placement, serves_streams,
+};
 use super::gated_delta::GatedDeltaConfig;
 use crate::ops::{
     DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
-    NVFP4_BLOCK, TensorExt,
+    TensorExt,
 };
 
 /// The routed block's shape: its experts, those a token routes to, the width of each, and the
@@ -73,17 +76,16 @@ impl GatedDeltaMoeLayer {
                     shape.key_heads * shape.ranks,
                     shape.value_heads * shape.ranks,
                 )
-                && (experts.width, experts.shared) == (width, width)
+                && serves_experts(experts, width)
         });
         serves_placement(mesh)
             && shape
-            && (streams.streams, streams.hidden, streams.rank) == (4, 2560, 320)
-            && (experts.experts, experts.top) == (512, 10)
+            && serves_streams(streams)
             && (config.key_dim, config.value_dim) == (128, 128)
             && config.width == 4
             && config.sigmoid_gate
             && config.axes == crate::ops::axes::VALUE_KEY
-            && config.eps.to_bits() == 1e-6_f32.to_bits()
+            && serves_eps(config.eps)
     }
 
     /// The layer at `weights` (`<stack>.layers.<index>`: its `attn_hyper_connection`,
@@ -109,16 +111,7 @@ impl GatedDeltaMoeLayer {
         mesh: &DeviceMesh,
     ) -> Result<Self> {
         let tensor = mesh.tensor;
-        let expert_tensor = mesh.expert_tensor();
-        if mesh.experts.parts != 1
-            || (expert_tensor.parts, expert_tensor.index) != (tensor.parts, tensor.index)
-        {
-            return Err(Error::new(format!(
-                "a gated delta + routed experts layer holds a block of every expert's columns on \
-                 each rank of its tensor axis, not {} expert ranks of {} column blocks",
-                mesh.experts.parts, expert_tensor.parts
-            )));
-        }
+        check_expert_placement(mesh, "a gated delta + routed experts layer")?;
         let ranks = tensor.parts as usize;
         if DeltaShape::of_ranks(ranks).is_none() {
             return Err(Error::new(format!(
@@ -131,22 +124,13 @@ impl GatedDeltaMoeLayer {
 
         // The hyper-connections: down with the combine-logit rows under it, up, and the gain.
         let hyper = |at: Weights<'_>| -> Result<[Tensor; 3]> {
-            Ok([
-                Weights::concat(
-                    &[streams.rank + streams.streams, width],
-                    &[
-                        (at.at("input_mix_weight_down").at("weight"), &[]),
-                        (at.at("block_inject_weight").at("weight"), &[]),
-                    ],
-                )?,
-                at.at("input_mix_weight_up")
-                    .at("weight")
-                    .tensor(&[width, streams.rank], Parallel::None)?,
-                at.at("hc_norm")
-                    .at("weight")
-                    .with_dtype(DType::F32)
-                    .tensor(&[width], Parallel::None)?,
-            ])
+            let (down, up) = load_hyper_projections(at.clone(), streams)?;
+            let norm = at
+                .at("hc_norm")
+                .at("weight")
+                .with_dtype(DType::F32)
+                .tensor(&[width], Parallel::None)?;
+            Ok([down, up, norm])
         };
         let [attn_down, attn_up, attn_norm] = hyper(weights.at("attn_hyper_connection"))?;
         let [mlp_down, mlp_up, mlp_norm] = hyper(weights.at("mlp_hyper_connection"))?;
@@ -207,33 +191,12 @@ impl GatedDeltaMoeLayer {
 
         // The router, the shared expert's gate and up rows of the rank and its gate row; its down
         // projection's columns of the rank.
-        let mlp = weights.at("mlp");
-        let shared = mlp.at("shared_expert");
-        let shared_columns = tensor.range(experts.shared);
-        let shared_rows = [(0, std::slice::from_ref(&shared_columns))];
-        let router = Weights::concat(
-            &[experts.experts + 2 * shared_columns.len() + 1, hidden],
-            &[
-                (mlp.at("gate").at("weight"), &[]),
-                (shared.at("gate_proj").at("weight"), &shared_rows),
-                (shared.at("up_proj").at("weight"), &shared_rows),
-                (mlp.at("shared_expert_gate").at("weight"), &[]),
-            ],
-        )?;
-        let shared_down = shared.at("down_proj").at("weight").select(
-            &[hidden, shared_columns.len()],
-            &[(1, std::slice::from_ref(&shared_columns))],
-        )?;
+        let (router, shared_down) =
+            load_router_and_shared(weights.at("mlp"), experts, hidden, tensor)?;
 
         // The routed experts' NVFP4 shares of the rank's columns, borrowed from the block's
         // already-loaded `Nvfp4FusedMoe` stacks so the checkpoint is read once.
-        let columns = tensor.range(experts.width);
-        if !columns.start.is_multiple_of(NVFP4_BLOCK) || !columns.len().is_multiple_of(NVFP4_BLOCK)
-        {
-            return Err(Error::new(format!(
-                "the experts' columns {columns:?} of the rank are no whole NVFP4 blocks"
-            )));
-        }
+        check_nvfp4_columns(tensor, experts.width)?;
 
         let mut packed = Tensor::unbound();
         call::<GatedDeltaMoePack>(GatedDeltaMoePackArgs {

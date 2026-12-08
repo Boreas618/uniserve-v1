@@ -5,14 +5,14 @@ use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
-use super::router::ROUTER_RECORD_TOKENS;
-use super::{Param, device_sms, is_sm100, launch, warps};
+use super::{Param, ROUTED_MAX_TOKENS, ROUTER_RECORD_TOKENS, device_sms, is_sm100, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
 const MOE_SM100: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("moe_sm100_build.py", "moe_sm100_build.py"),
         hlse::kernel_file!("moe_sm100.cu", "moe_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
     ],
     module: "moe_sm100_build",
 };
@@ -24,6 +24,7 @@ const MOE_DN_SM100: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("moe_dn_sm100_build.py", "moe_dn_sm100_build.py"),
         hlse::kernel_file!("moe_dn_sm100.cu", "moe_dn_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
     ],
     module: "moe_dn_sm100_build",
 };
@@ -39,6 +40,7 @@ const MOE_SHARED_UP_SM100: Source = Source::Cuda {
             "moe_shared_up_sm100_build.py"
         ),
         hlse::kernel_file!("moe_shared_up_sm100.cu", "moe_shared_up_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
     ],
     module: "moe_shared_up_sm100_build",
 };
@@ -49,6 +51,7 @@ const ROUTED_MOE: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("routed_moe_build.py", "routed_moe_build.py"),
         hlse::kernel_file!("routed_moe_sm100.cu", "routed_moe_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
         hlse::kernel_file!("routed_route.cuh", "routed_route.cuh"),
         hlse::kernel_file!("routed_route.cu", "routed_route.cu"),
         hlse::kernel_file!("routed_route_wide.cu", "routed_route_wide.cu"),
@@ -57,9 +60,6 @@ const ROUTED_MOE: Source = Source::Cuda {
     ],
     module: "routed_moe_build",
 };
-
-/// The most tokens [`RoutedExperts`] serves: the 8-row-tile GEMMs' bound upstream serves them at.
-pub const ROUTED_MAX_TOKENS: usize = 48;
 
 /// Compiles and launches one cubin from [`MOE_SM100`] over `grid`.
 fn launch_moe_cuda(
@@ -346,21 +346,19 @@ fn expert_gemm(a: ExpertGemm<'_>) -> Result<()> {
 ///
 /// With checkpoint-order scales, mode 1 (`tokens <= 32`) splits the depth by 8, 4 or 2 over
 /// 128-column tiles, and modes 0 and 2 run the 128-column kernels at 2 CTAs/SM.
-#[allow(clippy::too_many_arguments)]
-fn launch_sm100_expert_up(
-    codes: &Tensor,
-    scales: &Tensor,
-    aligned: &Tensor,
-    routes: &Tensor,
-    up_gate: &Tensor,
-    ws_raw: &Tensor,
-    limit: f32,
-    h_codes: &mut Tensor,
-    h_scales: &mut Tensor,
-    work_ctr: &mut Tensor,
-    grouping: Grouping,
-    top: usize,
-) -> Result<()> {
+fn launch_sm100_expert_up(a: ExpertUpArgs<'_>, grouping: Grouping, top: usize) -> Result<()> {
+    let ExpertUpArgs {
+        codes,
+        scales,
+        aligned,
+        routes,
+        up_gate,
+        scale: ws_raw,
+        limit,
+        h_codes,
+        h_scales,
+        work_ctr,
+    } = a;
     let tokens = codes.len();
     let width = h_codes.width();
     let depth = codes.width();
@@ -708,10 +706,7 @@ impl Kernel<ExpertUp> for ExpertUpKernel {
             return Ok(());
         }
         if supports_sm100_moe(held, depth, width, grouping.tile) {
-            return launch_sm100_expert_up(
-                a.codes, a.scales, a.aligned, a.routes, a.up_gate, a.scale, a.limit, a.h_codes,
-                a.h_scales, a.work_ctr, grouping, top,
-            );
+            return launch_sm100_expert_up(a, grouping, top);
         }
 
         if a.scale.shape().len() != 3 {

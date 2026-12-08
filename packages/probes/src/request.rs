@@ -41,11 +41,17 @@ impl Probe for Latency {
         let request = span.request();
 
         // The write whose tokens are the request's first is measured from its arrival; every
-        // later one from the write before it.
+        // later one from the write before it. Guard against an unset timestamp (`0`) when the
+        // request carries a non-zero arrival instant so histograms are never polluted with epoch
+        // uptime.
+        let arrived = request.arrived_at();
         let (name, since) = match request.generated() == tokens {
-            true => ("time_to_first_token_seconds", request.arrived_at()),
+            true => ("time_to_first_token_seconds", arrived),
             false => ("inter_token_latency_seconds", request.emitted_at()),
         };
+        if since.as_nanos() == 0 && arrived.as_nanos() > 0 {
+            return;
+        }
         histogram!(name).record(span.end() - since);
     }
 }
@@ -66,11 +72,20 @@ impl Probe for Requests {
         let (arrived, admitted, ended) = (request.arrived_at(), request.admitted_at(), span.end());
 
         histogram!("e2e_request_latency_seconds").record(ended - arrived);
-        histogram!("request_queue_time_seconds").record(admitted - arrived);
-        histogram!("request_inference_time_seconds").record(ended - admitted);
         histogram!("request_prompt_tokens").record(request.prompt() as usize);
         histogram!("request_generation_tokens").record(request.generated() as usize);
-        counter!("request_success_total").increment(1);
+
+        // An unadmitted request (failed, rejected, or cancelled while queued) reports
+        // `admitted_at == 0` while `arrived_at > 0`. Skip queue/inference latency and
+        // `request_success_total` so unadmitted failures neither skew histograms with epoch uptime
+        // nor inflate success counts.
+        let was_admitted =
+            admitted >= arrived && (admitted.as_nanos() > 0 || arrived.as_nanos() == 0);
+        if was_admitted {
+            histogram!("request_queue_time_seconds").record(admitted - arrived);
+            histogram!("request_inference_time_seconds").record(ended - admitted);
+            counter!("request_success_total").increment(1);
+        }
     }
 }
 

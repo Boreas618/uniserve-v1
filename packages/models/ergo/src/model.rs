@@ -281,62 +281,6 @@ fn boundary(
     Ok(input)
 }
 
-/// One sublayer boundary consuming a `Partial` `[rows, hidden]` (or `[2 * rows, hidden]`
-/// `[branch; shared]` when `shared_weight` is `Some`), fusing the TP all-reduce into
-/// [`AllReduceGatedResidualNorm`] whenever `partial` spans a distributed axis. When `captured`
-/// is `Some`, writes `bf16_rn(residual)` into that strided slice in the same kernel.
-#[allow(clippy::too_many_arguments)]
-fn boundary_partial(
-    mut partial: Partial,
-    shared_weight: Option<&Tensor>,
-    weights: &Boundary,
-    residual: &mut Tensor,
-    next: &Tensor,
-    eps: f32,
-    captured: Option<&mut Tensor>,
-    skip_publish: usize,
-) -> Result<Tensor> {
-    let unbound = Tensor::unbound();
-    if let Some(axis) = partial.over() {
-        let mut input = Tensor::temporary(&[residual.len(), residual.width()], DType::Bf16);
-        call::<AllReduceGatedResidualNorm>(AllReduceGatedResidualNormArgs {
-            axis: axis.code() as usize,
-            partial: partial.addend(),
-            shared_weight: shared_weight.unwrap_or(&unbound),
-            post_weight: &weights.post,
-            gate: &weights.gate,
-            residual,
-            next_weight: next,
-            eps,
-            next: &mut input,
-            captured,
-            skip_publish,
-        })?;
-        return Ok(input);
-    }
-    let reduced = partial.reduce()?;
-    let input = match shared_weight {
-        Some(sw) => {
-            let rows = residual.len();
-            let branch = reduced.narrow(0, 0, rows)?;
-            let shared = reduced.narrow(0, rows, rows)?;
-            boundary(
-                (Some(&branch), Some((&shared, sw))),
-                Some(weights),
-                residual,
-                next,
-                eps,
-            )?
-        }
-        None => boundary((Some(&reduced), None), Some(weights), residual, next, eps)?,
-    };
-    if let Some(cap) = captured {
-        let cast = residual.to_dtype(DType::Bf16)?;
-        cap.slice_set(&cast, 0, 0)?;
-    }
-    Ok(input)
-}
-
 /// The DSpark drafter of a deployment that drafts, and how its verifications judge the drafts.
 struct Speculation {
     drafter: Drafter,
@@ -491,7 +435,7 @@ impl Model for Ergo {
 
         // The residual stream after each of the drafter's target layers, written directly in BF16
         // into its `[tokens, hidden]` column slice of the pre-allocated `[tokens, targets · hidden]`
-        // buffer inside the target layer's FFN `boundary_partial` kernel (eliminating 5 casts and
+        // buffer inside the target layer's FFN `step_boundary` kernel (eliminating 5 casts and
         // 5 `concat` copies per step).
         let targets = self
             .speculation
@@ -501,28 +445,7 @@ impl Model for Ergo {
         let mut captured_buf = (!targets.is_empty())
             .then(|| Tensor::temporary(&[residual.len(), targets.len() * hidden], DType::Bf16));
 
-        for (index, layer) in self.layers.iter().enumerate() {
-            let next_norm = match self.layers.get(index + 1) {
-                Some(next) => &next.attention_norm,
-                None => &self.norm,
-            };
-            let (rope, context) = match layer.local {
-                true => (Some((&cos, &sin)), &mut batch.contexts.local),
-                false => (None, &mut batch.contexts.global),
-            };
-
-            let attended = layer.attention.forward(&input, rope, context, layer.slot)?;
-            input = boundary_partial(
-                attended,
-                None,
-                &layer.attended,
-                &mut residual,
-                &layer.ffn_norm,
-                self.eps,
-                None,
-                0,
-            )?;
-
+        for index in 0..self.layers.len() {
             let mut capture_slot = match (
                 targets.iter().position(|&t| t == index),
                 captured_buf.as_mut(),
@@ -530,92 +453,14 @@ impl Model for Ergo {
                 (Some(slot), Some(buf)) => Some(buf.narrow(1, slot * hidden, hidden)?),
                 _ => None,
             };
-
-            input = match &layer.feed_forward {
-                FeedForward::Dense(mlp) => {
-                    let fed = mlp.forward(&input)?;
-                    boundary_partial(
-                        fed,
-                        None,
-                        &layer.fed,
-                        &mut residual,
-                        next_norm,
-                        self.eps,
-                        capture_slot.as_mut(),
-                        0,
-                    )?
-                }
-                FeedForward::Routed(routed) => {
-                    let combined = routed.router_and_shared_up.forward_as(&input, DType::F32)?;
-                    let scores = combined.narrow(1, 0, routed.num_experts)?;
-                    let shared_mid = combined.narrow(1, routed.num_experts, routed.shared_local)?;
-                    match (routed.experts.over(), routed.shared_down.over()) {
-                        (Some(axis), Some(shared_axis)) if axis == shared_axis => {
-                            // Publish `shared_slot` and `fed_slot` directly from `combine_normed`
-                            // into `AllReduceGatedResidualNorm`'s symmetric buffer when eligible
-                            // (eliminating local HBM round-trips and overlapping 2-tray NVSwitch
-                            // flight with `combine_normed` compute).
-                            let tokens = input.len();
-                            let both = Tensor::temporary(&[2 * tokens, hidden], input.dtype());
-                            let publish_mode = {
-                                let mut fed_slot = both.narrow(0, 0, tokens)?;
-                                let mut shared_slot = both.narrow(0, tokens, tokens)?;
-                                let (_, mode) = routed.experts.forward_with_shared_for_grn(
-                                    &input,
-                                    &scores,
-                                    &shared_mid,
-                                    &routed.shared_down,
-                                    activation::RELU2,
-                                    &mut fed_slot,
-                                    &mut shared_slot,
-                                    Some(axis),
-                                )?;
-                                mode
-                            };
-                            drop((scores, shared_mid, combined));
-                            boundary_partial(
-                                Partial::new(both, Some(axis)),
-                                Some(&routed.shared_norm),
-                                &layer.fed,
-                                &mut residual,
-                                next_norm,
-                                self.eps,
-                                capture_slot.as_mut(),
-                                publish_mode,
-                            )?
-                        }
-                        _ => {
-                            let mut fed_buf = input.like();
-                            let mut shared_buf = input.like();
-                            let fed_axis = routed.experts.forward_with_shared_into(
-                                &input,
-                                &scores,
-                                &shared_mid,
-                                &routed.shared_down,
-                                activation::RELU2,
-                                &mut fed_buf,
-                                &mut shared_buf,
-                            )?;
-                            drop((scores, shared_mid, combined));
-                            let fed = Partial::new(fed_buf, fed_axis).reduce()?;
-                            let shared =
-                                Partial::new(shared_buf, routed.shared_down.over()).reduce()?;
-                            let next_in = boundary(
-                                (Some(&fed), Some((&shared, &routed.shared_norm))),
-                                Some(&layer.fed),
-                                &mut residual,
-                                next_norm,
-                                self.eps,
-                            )?;
-                            if let Some(cap) = capture_slot.as_mut() {
-                                let cast = residual.to_dtype(DType::Bf16)?;
-                                cap.slice_set(&cast, 0, 0)?;
-                            }
-                            next_in
-                        }
-                    }
-                }
-            };
+            input = self.forward_layer(
+                index,
+                input,
+                &mut residual,
+                (&cos, &sin),
+                capture_slot.as_mut(),
+                batch.contexts,
+            )?;
         }
         drop((cos, sin, residual));
 
@@ -634,8 +479,209 @@ impl Model for Ergo {
             return Ok(Outputs::tokens(chosen).hidden(input));
         };
 
-        // A verification judges the drafts that stand and commits the token after them; its
-        // drafter, like a prompt chunk's, then drafts after the token the step committed last.
+        self.draft(speculation, batch, input, (chosen, logits), captured_buf)
+    }
+
+    /// The head's FP32 logits of normalized hidden rows, as the forward projects its chosen
+    /// rows.
+    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.lm_head.project(hidden)
+    }
+}
+
+impl Ergo {
+    /// One sublayer boundary consuming a `Partial` `[rows, hidden]` (or `[2 * rows, hidden]`
+    /// `[branch; shared]` when `shared` is `Some((shared_weight, skip_publish))`), fusing the TP
+    /// all-reduce into [`AllReduceGatedResidualNorm`] whenever `partial` spans a distributed
+    /// axis. When `captured` is `Some`, writes `bf16_rn(residual)` into that strided slice in the
+    /// same kernel.
+    fn step_boundary(
+        &self,
+        mut partial: Partial,
+        shared: Option<(&Tensor, usize)>,
+        weights: &Boundary,
+        residual: &mut Tensor,
+        next: &Tensor,
+        captured: Option<&mut Tensor>,
+    ) -> Result<Tensor> {
+        let unbound = Tensor::unbound();
+        let (shared_weight, skip_publish) = match shared {
+            Some((weight, mode)) => (Some(weight), mode),
+            None => (None, 0),
+        };
+        if let Some(axis) = partial.over() {
+            let mut input = Tensor::temporary(&[residual.len(), residual.width()], DType::Bf16);
+            call::<AllReduceGatedResidualNorm>(AllReduceGatedResidualNormArgs {
+                axis: axis.code() as usize,
+                partial: partial.addend(),
+                shared_weight: shared_weight.unwrap_or(&unbound),
+                post_weight: &weights.post,
+                gate: &weights.gate,
+                residual,
+                next_weight: next,
+                eps: self.eps,
+                next: &mut input,
+                captured,
+                skip_publish,
+            })?;
+            return Ok(input);
+        }
+        let reduced = partial.reduce()?;
+        let input = match shared_weight {
+            Some(sw) => {
+                let rows = residual.len();
+                let branch = reduced.narrow(0, 0, rows)?;
+                let shared_branch = reduced.narrow(0, rows, rows)?;
+                boundary(
+                    (Some(&branch), Some((&shared_branch, sw))),
+                    Some(weights),
+                    residual,
+                    next,
+                    self.eps,
+                )?
+            }
+            None => boundary(
+                (Some(&reduced), None),
+                Some(weights),
+                residual,
+                next,
+                self.eps,
+            )?,
+        };
+        if let Some(cap) = captured {
+            let cast = residual.to_dtype(DType::Bf16)?;
+            cap.slice_set(&cast, 0, 0)?;
+        }
+        Ok(input)
+    }
+
+    /// Runs one decoder layer (attention + feed-forward) over `input` and updates `residual` in
+    /// place, returning the normalized input for the next layer (or final norm).
+    fn forward_layer(
+        &self,
+        index: usize,
+        input: Tensor,
+        residual: &mut Tensor,
+        rope: (&Tensor, &Tensor),
+        capture: Option<&mut Tensor>,
+        contexts: &mut ErgoState,
+    ) -> Result<Tensor> {
+        let layer = &self.layers[index];
+        let next_norm = self
+            .layers
+            .get(index + 1)
+            .map_or(&self.norm, |next| &next.attention_norm);
+        let (layer_rope, context) = match layer.local {
+            true => (Some(rope), &mut contexts.local),
+            false => (None, &mut contexts.global),
+        };
+
+        let attended = layer
+            .attention
+            .forward(&input, layer_rope, context, layer.slot)?;
+        let input = self.step_boundary(
+            attended,
+            None,
+            &layer.attended,
+            residual,
+            &layer.ffn_norm,
+            None,
+        )?;
+
+        match &layer.feed_forward {
+            FeedForward::Dense(mlp) => {
+                let fed = mlp.forward(&input)?;
+                self.step_boundary(fed, None, &layer.fed, residual, next_norm, capture)
+            }
+            FeedForward::Routed(routed) => {
+                self.forward_routed(routed, &input, &layer.fed, residual, next_norm, capture)
+            }
+        }
+    }
+
+    /// Runs a routed layer's fused router/shared projection, routed MXFP4 experts + shared expert,
+    /// and gated residual boundary.
+    fn forward_routed(
+        &self,
+        routed: &Routed,
+        input: &Tensor,
+        fed: &Boundary,
+        residual: &mut Tensor,
+        next_norm: &Tensor,
+        capture: Option<&mut Tensor>,
+    ) -> Result<Tensor> {
+        let hidden = residual.width();
+        let combined = routed.router_and_shared_up.forward_as(input, DType::F32)?;
+        let scores = combined.narrow(1, 0, routed.num_experts)?;
+        let shared_mid = combined.narrow(1, routed.num_experts, routed.shared_local)?;
+
+        match (routed.experts.over(), routed.shared_down.over()) {
+            (Some(axis), Some(shared_axis)) if axis == shared_axis => {
+                // Publish `shared_slot` and `fed_slot` directly from `combine_normed` into
+                // `AllReduceGatedResidualNorm`'s symmetric buffer when eligible (eliminating local
+                // HBM round-trips and overlapping 2-tray NVSwitch flight with compute).
+                let tokens = input.len();
+                let both = Tensor::temporary(&[2 * tokens, hidden], input.dtype());
+                let publish_mode = {
+                    let mut fed_slot = both.narrow(0, 0, tokens)?;
+                    let mut shared_slot = both.narrow(0, tokens, tokens)?;
+                    let (_, mode) = routed.experts.forward_with_shared(
+                        (input, &scores),
+                        (&shared_mid, &routed.shared_down, activation::RELU2),
+                        (&mut fed_slot, &mut shared_slot),
+                        Some(axis),
+                    )?;
+                    mode
+                };
+                drop((scores, shared_mid, combined));
+                self.step_boundary(
+                    Partial::new(both, Some(axis)),
+                    Some((&routed.shared_norm, publish_mode)),
+                    fed,
+                    residual,
+                    next_norm,
+                    capture,
+                )
+            }
+            _ => {
+                let mut fed_buf = input.like();
+                let mut shared_buf = input.like();
+                let (fed_axis, _) = routed.experts.forward_with_shared(
+                    (input, &scores),
+                    (&shared_mid, &routed.shared_down, activation::RELU2),
+                    (&mut fed_buf, &mut shared_buf),
+                    None,
+                )?;
+                drop((scores, shared_mid, combined));
+                let fed_out = Partial::new(fed_buf, fed_axis).reduce()?;
+                let shared_out = Partial::new(shared_buf, routed.shared_down.over()).reduce()?;
+                let next_in = boundary(
+                    (Some(&fed_out), Some((&shared_out, &routed.shared_norm))),
+                    Some(fed),
+                    residual,
+                    next_norm,
+                    self.eps,
+                )?;
+                if let Some(cap) = capture {
+                    let cast = residual.to_dtype(DType::Bf16)?;
+                    cap.slice_set(&cast, 0, 0)?;
+                }
+                Ok(next_in)
+            }
+        }
+    }
+
+    /// Runs speculative verification acceptance (when verifying) and proposes the next draft block
+    /// via the DSpark drafter.
+    fn draft(
+        &self,
+        speculation: &Speculation,
+        batch: &mut Batch<ErgoState>,
+        input: Tensor,
+        (chosen, logits): (Tensor, Option<Tensor>),
+        captured_buf: Option<Tensor>,
+    ) -> Result<Outputs> {
+        let verify = batch.function() == layers::step::VERIFY;
         let (tokens, commit) = match verify {
             true => {
                 let (committed, commit) = self.accept(speculation, batch, chosen, logits)?;
@@ -675,15 +721,6 @@ impl Model for Ergo {
             None => outputs,
         })
     }
-
-    /// The head's FP32 logits of normalized hidden rows, as the forward projects its chosen
-    /// rows.
-    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
-        self.lm_head.project(hidden)
-    }
-}
-
-impl Ergo {
     /// Which drafts of a verification stand, by `speculation`'s rule over the target's `chosen`
     /// tokens, or over its distributions (its `logits`, `[tokens, vocabulary]` F32, overwritten
     /// with the distribution its sampler draws each position's token from) and the drafts'

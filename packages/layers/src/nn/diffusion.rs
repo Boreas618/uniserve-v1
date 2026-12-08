@@ -9,7 +9,8 @@ use hlse::mesh::{Axis, Parallel, Split};
 use hlse::primitives::Unary;
 use hlse::tensor::{DType, Tensor};
 
-use super::layers::{Linear, Partial, RmsNorm, RowLinear};
+use super::linear::{Linear, Partial, RowLinear};
+use super::norm::RmsNorm;
 use crate::ops::{
     ActAndMul, ActAndMulArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs, GatedResidual,
     GatedResidualArgs, ModulatedRmsNorm, ModulatedRmsNormArgs, ModulatedRmsNormResidual,

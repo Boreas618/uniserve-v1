@@ -56,6 +56,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "device_state.cuh"
 #include "hlse_plan.h"
 #include "overlap_launch.cuh"
 
@@ -742,17 +743,17 @@ PFN_cuTensorMapEncodeTiled_v12000 encode_tiled() {
 // per device: both are constants of the kernel, so a later launch on the device finds them set and changes nothing
 // (the plan entry sets them before any capture).
 cudaError_t raise_attributes() {
-  static std::atomic<bool> raised[64]{};
-  int device = 0;
-  if (!hlse_overlap::device_of(&device)) return cudaErrorInvalidDevice;
-  if (device < 0 || device >= 64) return cudaErrorInvalidDevice;
-  if (raised[device].load(std::memory_order_acquire)) return cudaSuccess;
-  cudaError_t status = cudaFuncSetAttribute(dsv41_reindex_select, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(kSmemBytes));
-  if (status == cudaSuccess)
-    status = cudaFuncSetAttribute(dsv41_reindex_select, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
-  if (status == cudaSuccess) raised[device].store(true, std::memory_order_release);
-  return status;
+  static hlse_device::DeviceOnce once;
+  return once.run_current([]() -> cudaError_t {
+    cudaError_t status = cudaFuncSetAttribute(
+        dsv41_reindex_select, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kSmemBytes));
+    if (status == cudaSuccess) {
+      status = cudaFuncSetAttribute(
+          dsv41_reindex_select, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    }
+    return status;
+  });
 }
 
 // What a call of the module does: the plan entry's host work alone, or that work and the launch.

@@ -28,6 +28,7 @@ pub use chat::ChatCompletions;
 pub use completions::Completions;
 pub use error::failure;
 pub use models::Models;
+pub use response::reply_only;
 pub use videos::{Capabilities, Videos};
 
 /// Registers every endpoint at its path.

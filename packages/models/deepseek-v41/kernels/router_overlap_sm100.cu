@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
+#include "device_state.cuh"
 #include "hlse_pdl.h"
 #include "hlse_plan.h"
 
@@ -4863,7 +4864,6 @@ DEFINE_GATE_ROUTE_CLUSTER(router_gate_route_cluster_e128_t3, 128, 3)
 // extra SMEM) and emit coalesced 16B `st.relaxed.gpu.global.v4.f32` into L2-resident
 // `partials[splits, M, n_pad]`.
 
-constexpr int kRouterMaxDevices = 16;
 constexpr int kTcgen05Stages = 4;
 constexpr size_t kTcgen05WBytes = 128u * 128u;  // 128 expert rows x 64 BF16 (128 B SW128) = 16 KiB
 constexpr size_t kTcgen05XBytes = 32u * 128u;   // 32 token rows x 64 BF16 (128 B SW128) = 4 KiB
@@ -4872,118 +4872,63 @@ constexpr size_t kTcgen05SmemBytes =
       (3u * kTcgen05Stages + 2u) * 8u + 16u + 255u) &
      ~size_t(255u));  // 82,176 B dynamic SMEM (`2 * 83,200 = 166.4 KiB <= 227 KiB`)
 
-struct RouterTcgen05DeviceState {
-  std::mutex mu;
-  std::atomic<bool> smem_ready{false};
-};
-
-RouterTcgen05DeviceState& router_tcgen05_state(int device) {
-  static RouterTcgen05DeviceState states[kRouterMaxDevices];
-  return states[device];
-}
-
-// Raises the `tcgen05` gate's dynamic shared memory and carveout on `device` once. The plan entry
-// raises them before any capture of a launch; a launch no plan preceded raises them itself,
-// possibly while a capture is open, under a relaxed capture mode.
+// Raises the `tcgen05` gate's dynamic shared memory and carveout on `device` once.
 template <typename KernelFn>
 cudaError_t ensure_tcgen05_smem(int device, KernelFn kernel, size_t smem) {
-  RouterTcgen05DeviceState& st = router_tcgen05_state(device);
-  if (st.smem_ready.load(std::memory_order_acquire)) {
-    return cudaSuccess;
-  }
-  std::lock_guard<std::mutex> lock(st.mu);
-  if (st.smem_ready.load(std::memory_order_relaxed)) {
-    return cudaSuccess;
-  }
-  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-  const bool exchanged = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
-  cudaError_t err = cudaFuncSetAttribute(
-      reinterpret_cast<const void*>(kernel),
-      cudaFuncAttributeMaxDynamicSharedMemorySize,
-      static_cast<int>(smem));
-  if (err == cudaSuccess) {
-    // Match `MaxShared` (`228 KiB` SMEM partition) across `hc_spread_lite -> router_gate_tcgen05
-    // -> route_align_sk_16w -> SharedOverlap + ExpertUp` to eliminate per-SM carveout drains.
-    err = cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel),
-        cudaFuncAttributePreferredSharedMemoryCarveout,
-        cudaSharedmemCarveoutMaxShared);
-  }
-  if (exchanged) {
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
-  }
-  if (err == cudaSuccess) {
-    st.smem_ready.store(true, std::memory_order_release);
-  }
-  return err;
+  static hlse_device::KernelSmemCache<1> cache;
+  // Match `MaxShared` (`228 KiB` SMEM partition) across `hc_spread_lite -> router_gate_tcgen05
+  // -> route_align_sk_16w -> SharedOverlap + ExpertUp` to eliminate per-SM carveout drains.
+  return cache.ensure(device, 0, kernel, smem, /*max_shared=*/true);
 }
 
 // Per-device once-init setting `cudaSharedmemCarveoutMaxShared` on the split-K route-align kernels
 // so they stay on the same `228 KiB` SMEM partition as `router_gate_tcgen05`, `SharedOverlapFork`,
-// and `ExpertUp`. The plan entry runs it before any capture of a launch; a launch no plan preceded
-// runs it itself, possibly while a capture is open, under a relaxed capture mode.
+// and `ExpertUp`.
 void ensure_route_align_max_shared(int device) {
-  if (device < 0 || device >= kRouterMaxDevices) {
-    return;
-  }
-  static std::atomic<uint32_t> ready_mask{0u};
-  const uint32_t bit = 1u << static_cast<unsigned>(device);
-  if ((ready_mask.load(std::memory_order_acquire) & bit) != 0u) {
-    return;
-  }
-  static std::mutex mu;
-  std::lock_guard<std::mutex> lock(mu);
-  if ((ready_mask.load(std::memory_order_relaxed) & bit) != 0u) {
-    return;
-  }
-  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-  const bool exchanged = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
-  const void* kFns[] = {
-      reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e384_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e512_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e384_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e512_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e128_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e128_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t6_e384),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t6_e512),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t3_e384),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t3_e512),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e384_mw2),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw2),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw2),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw2),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e384_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e384_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e512_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e384_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e512_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw2),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw2),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t6_mw8),
-      reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t3_mw8),
-  };
-  bool all_ok = true;
-  for (const void* fn : kFns) {
-    if (cudaFuncSetAttribute(
-            fn,
-            cudaFuncAttributePreferredSharedMemoryCarveout,
-            cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
-      all_ok = false;
-      (void)cudaGetLastError();
+  static hlse_device::DeviceOnce once;
+  (void)once.run_on(device, []() -> cudaError_t {
+    const void* kFns[] = {
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e384_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e512_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e384_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e512_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t6_e128_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_16w_t3_e128_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t6_e384),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t6_e512),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t3_e384),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1cta_t3_e512),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e384_mw2),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw2),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw2),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw2),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e384_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t6_e512_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e384_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_1t_t3_e512_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e384_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t6_e512_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e384_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_4w_4t_t3_e512_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw2),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw2),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t6_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_4t_t3_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t6_mw8),
+        reinterpret_cast<const void*>(router_route_align_sk_redux_1w_e128_16t_t3_mw8),
+    };
+    bool all_ok = true;
+    for (const void* fn : kFns) {
+      if (cudaFuncSetAttribute(
+              fn,
+              cudaFuncAttributePreferredSharedMemoryCarveout,
+              cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+        all_ok = false;
+        (void)cudaGetLastError();
+      }
     }
-  }
-  if (exchanged) {
-    (void)cudaThreadExchangeStreamCaptureMode(&mode);
-  }
-  if (all_ok) {
-    ready_mask.fetch_or(bit, std::memory_order_release);
-  }
+    return all_ok ? cudaSuccess : cudaErrorUnknown;
+  });
 }
 
 bool encode_router_tmap_u8_2d(CUtensorMap* map,
@@ -5393,7 +5338,7 @@ bool launch_gate_tcgen05_sk(const hlse_router_overlap_call* call,
                             int32_t* out_splits,
                             int32_t* out_n_pad,
                             cudaError_t* out_err) {
-  if (device < 0 || device >= kRouterMaxDevices || scratch == nullptr ||
+  if (!hlse_device::valid_device(device) || scratch == nullptr ||
       scratch->partials == nullptr) {
     return false;
   }
@@ -6012,7 +5957,7 @@ extern "C" int32_t hlse_launch(hlse_router_overlap_call* call, void* raw_stream)
   // 0, 3 or 5.
   cudaStream_t stream = static_cast<cudaStream_t>(raw_stream);
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(call->error, sizeof(call->error), "router_overlap_sm100 cannot read CUDA device");
   }
   if (call->partials == nullptr || call->counters == nullptr) {
@@ -6122,13 +6067,12 @@ extern "C" int32_t hlse_plan(
     return 0;
   }
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess) {
+  if (hlse_device::current_device(&device) != cudaSuccess) {
     return fail(reported->error, sizeof(reported->error),
                 "router_overlap_sm100 cannot read CUDA device");
   }
-  if (device >= 0 && device < kRouterMaxDevices &&
-      ensure_tcgen05_smem(device, router_gate_tcgen05_w128x32_sk_f32, kTcgen05SmemBytes) !=
-          cudaSuccess) {
+  if (ensure_tcgen05_smem(device, router_gate_tcgen05_w128x32_sk_f32, kTcgen05SmemBytes) !=
+      cudaSuccess) {
     (void)cudaGetLastError();
   }
   ensure_route_align_max_shared(device);

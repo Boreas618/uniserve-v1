@@ -7,25 +7,18 @@ use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Result, register};
 
-use super::{Grouping, is_sm100};
+use super::{Grouping, ROUTER_COUNTERS, ROUTER_PARTIALS, ROUTER_RECORD_TOKENS, is_sm100};
 
 /// Native Blackwell `sm_100a` non-TMEM PDL MoE router module.
 const ROUTER_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("router_overlap_build.py", "router_overlap_build.py"),
         hlse::kernel_file!("router_overlap_sm100.cu", "router_overlap_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
         hlse::kernel_file!("routed_route.cuh", "routed_route.cuh"),
     ],
     module: "router_overlap_build",
 };
-
-/// The FP32 elements of the router's split-K partials (`kMaxPartialFloats` of
-/// `router_overlap_sm100.cu`): a step whose `tokens · experts` (experts padded to 128) exceed it
-/// takes no split-K gate (`phase = 4`).
-pub const ROUTER_PARTIALS: usize = 1_048_576;
-
-/// The U32 arrival counters of the router's split-K kernels (`kCounters`).
-pub const ROUTER_COUNTERS: usize = 64;
 
 /// The split-K scratch of one router call, or of a `phase = 4` gate and the `phase = 5` reduce
 /// started after it, which read the same partials: `(partials, counters)`, temporaries of the
@@ -132,10 +125,6 @@ pub fn start_router(a: RouterOverlapArgs<'_>) -> Result<Option<Started<'_>>> {
     compute::start(&module, Grid::linear(1), args).map(Some)
 }
 
-/// The most tokens whose route record the router's one-cluster gate_route writes (phase 7): one
-/// CTA per token in a single cluster, and the routed chain's 8-row record.
-pub const ROUTER_RECORD_TOKENS: usize = 8;
-
 /// Whether router phase 7 can write the routed chain's route record for this routing: the shapes
 /// `router_overlap_sm100.cu` instantiates its one-cluster record path for, and the bound its
 /// launch checks (`record_fits`).
@@ -162,22 +151,21 @@ pub fn router_records(
 }
 
 /// Whether the non-TMEM SM100 PDL router overlap path serves this physical MoE geometry.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn router_is_overlapped(
     tokens: usize,
     hidden: usize,
     experts: usize,
     top: usize,
-    first: usize,
-    held: usize,
+    held: std::ops::Range<usize>,
     x: &Tensor,
-    weight: &Tensor,
-    bias: &Tensor,
+    weights: (&Tensor, &Tensor),
 ) -> Result<bool> {
-    if tokens == 0 || tokens > 64 || held == 0 || held > 512 {
+    let (weight, bias) = weights;
+    let (first, count) = (held.start, held.len());
+    if tokens == 0 || tokens > 64 || count == 0 || count > 512 {
         return Ok(false);
     }
-    let grouping = Grouping::new(tokens * top, held);
+    let grouping = Grouping::new(tokens * top, count);
     Ok(is_sm100()?
         && hidden > 0
         && hidden.is_multiple_of(32)
@@ -185,7 +173,7 @@ pub(crate) fn router_is_overlapped(
         && experts <= 512
         && experts.is_multiple_of(8)
         && experts >= top
-        && first + held <= experts
+        && first + count <= experts
         && matches!(top, 3 | 6)
         && grouping.tile == 16
         && x.dtype() == DType::Bf16
@@ -195,7 +183,6 @@ pub(crate) fn router_is_overlapped(
 
 /// Whether non-TMEM SM100 PDL `route + align` (`RouterOverlap` `phase = 3`) can overlap
 /// `SharedUpSwigluQuant` after cuBLASLt `gate` `Gemm` (`tokens <= 256`, covering BS=32/64).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn router_route_align_is_overlapped(
     tokens: usize,
     hidden: usize,

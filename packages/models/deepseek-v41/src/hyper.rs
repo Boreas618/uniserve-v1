@@ -107,6 +107,10 @@ impl RoutedSum {
 pub enum Partial {
     /// `[tokens, hidden]` BF16 or FP32 rows.
     Rows(Tensor),
+    /// `[tokens, hidden]` BF16 rows that the producer (`wo_b`,
+    /// [`crate::linear::BlockScaled::local_quantized_publish`]) already stored into the Lamport
+    /// data ring; only the fused HC all-reduce consumes it.
+    Published(Tensor),
     /// An MoE block's shared-expert accumulator and its routed rows: the fused HC collective adds
     /// them in route order at its FP32 input load, every other consumer sums them first
     /// ([`Partial::into_rows`]), and both give the same bits.
@@ -115,19 +119,29 @@ pub enum Partial {
 
 impl Partial {
     /// The summed `[tokens, hidden]` rows: the rows themselves, or a routed sum's BF16 rows
-    /// ([`RoutedSum::sum`]).
+    /// ([`RoutedSum::sum`]). Fails for [`Partial::Published`] because only the fused Lamport HC
+    /// all-reduce consumes rows already stored into the Lamport data ring.
     pub fn into_rows(self) -> Result<Tensor> {
         match self {
             Self::Rows(rows) => Ok(rows),
+            Self::Published(_) => Err(Error::new(
+                "the producer stored its output into the Lamport data ring, and only the fused \
+                 HC all-reduce consumes it, which this batch cannot take",
+            )),
             Self::Routed(sum) => sum.sum(),
         }
     }
 
+    /// Whether the producer already published the rows into the Lamport data ring.
+    fn is_published(&self) -> bool {
+        matches!(self, Self::Published(_))
+    }
+
     /// The fused HC collective's operands: its input `f`, then the routed rows it adds to `f` and
-    /// their count per row, or `none` (an unbound tensor) and 0 for plain rows.
+    /// their count per row, or `none` (an unbound tensor) and 0 for plain or published rows.
     fn operands<'a>(&'a self, none: &'a Tensor) -> (&'a Tensor, &'a Tensor, usize) {
         match self {
-            Self::Rows(rows) => (rows, none, 0),
+            Self::Rows(rows) | Self::Published(rows) => (rows, none, 0),
             Self::Routed(sum) => (&sum.accum, &sum.routes, sum.top),
         }
     }
@@ -368,9 +382,12 @@ impl Streams {
     }
 
     /// Fused `AllReduce + hc_post + hc_reduce + rms_norm + quantize` over a rank-local sublayer
-    /// output `f` `[tokens, hidden]`: BF16 or FP32 rows, or an MoE's [`RoutedSum`]:
-    /// - When `reduces` is true, the tensor axis has the Lamport module's symmetric buffers and the
-    ///   batch fits them (`hc == 4`, `hidden == 5120`, BF16 payload `<= 24 MiB`), launches
+    /// output `f` `[tokens, hidden]`: BF16 or FP32 rows, Lamport-ring [`Partial::Published`] rows,
+    /// or an MoE's [`RoutedSum`]. Callers without tensor-parallel reduction call
+    /// [`Self::write_and_read_norm_quant_opts`] instead.
+    ///
+    /// - When the tensor axis has the Lamport module's symmetric buffers and the batch fits them
+    ///   (`hc == 4`, `hidden == 5120`, BF16 payload `<= 24 MiB`), launches
     ///   [`AllReduceHcPostReduceNormQuant`] (zero-barrier Lamport rings for decode batches,
     ///   single-launch fused two-shot for prefill), which adds a routed sum's rows at its input
     ///   load.
@@ -379,32 +396,17 @@ impl Streams {
     ///
     /// `skip_x_out` is for callers that do not consume BF16 `x_out`; `swizzle_scales` for callers
     /// that feed `codes`/`scales` straight into single-group `Mxfp8Gemm` (1D NVIDIA `128x4`
-    /// `VEC32_UE8M0` scales with `127u` padding rows). `published` states that the producer of
-    /// `f` (`wo_b`, [`crate::linear::BlockScaled::local_quantized_publish`]) already stored it
-    /// into the Lamport data ring, which only the fused collective consumes: the launch fails
-    /// rather than reduce `f` another way.
-    #[allow(clippy::too_many_arguments)]
+    /// `VEC32_UE8M0` scales with `127u` padding rows).
     pub fn all_reduce_write_and_read_norm_quant(
         &self,
         f: Partial,
         h: &Tensor,
         spread: &Spread,
         norm: &RmsNorm,
-        reduces: bool,
         skip_x_out: bool,
         swizzle_scales: bool,
-        published: bool,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        if !reduces {
-            return self.write_and_read_norm_quant_opts(
-                &f.into_rows()?,
-                h,
-                spread,
-                norm,
-                skip_x_out,
-                swizzle_scales,
-            );
-        }
+        let published = f.is_published();
         let (tokens, width) = (h.len(), h.width());
         let none = Tensor::unbound();
         let (rows, routes, top) = f.operands(&none);
@@ -445,12 +447,6 @@ impl Streams {
                 scales: &mut scales,
             })?;
             return Ok((h_out, x_out, codes, scales));
-        }
-        if published {
-            return Err(Error::new(
-                "the producer stored its output into the Lamport data ring, and only the fused \
-                 HC all-reduce consumes it, which this batch cannot take",
-            ));
         }
 
         let mut f = f.into_rows()?;

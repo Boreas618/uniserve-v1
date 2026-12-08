@@ -4,8 +4,9 @@ use std::ops::Range;
 
 use hlse::context::Slice;
 use hlse::mesh::{DeviceMesh, Split};
-use hlse::prelude::{DType, Error, Result};
+use hlse::prelude::{DType, Result};
 use layers::nn::{GatedDeltaConfig, kv_split};
+pub use layers::nn::{LayerType, RopeParameters};
 use layers::ops::axes;
 use layers::quantization::Quantization;
 use serde::Deserialize;
@@ -18,33 +19,6 @@ pub struct Config {
     /// How the checkpoint stores its projections (`quantization_config`), normalized as read.
     #[serde(default, rename = "quantization_config")]
     pub quantization: Quantization,
-}
-
-/// What a layer mixes its tokens with (`layer_types`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerType {
-    /// A gated delta network over the request's overwritten state.
-    LinearAttention,
-    /// Gated attention over the request's appended keys and values.
-    FullAttention,
-}
-
-/// The rotary embedding's parameters (`rope_parameters`).
-#[derive(Clone, Debug, Deserialize)]
-pub struct RopeParameters {
-    pub rope_theta: f32,
-    /// The share of a head's channels the embedding rotates.
-    #[serde(default = "whole")]
-    pub partial_rotary_factor: f32,
-    /// The frequencies of the rotated channels each M-RoPE axis (time, row, column) turns by,
-    /// dealt to the axes in turn (`mrope_interleaved`): the rotation of an image's rows.
-    #[serde(default)]
-    pub mrope_section: Vec<usize>,
-}
-
-fn whole() -> f32 {
-    1.0
 }
 
 /// The language model's configuration, Hugging Face's `Qwen3_5MoeTextConfig`.
@@ -103,14 +77,7 @@ fn gated() -> bool {
 impl TextConfig {
     /// Checks that the declared layer types match `num_hidden_layers`.
     pub fn validate(&self) -> Result<()> {
-        if self.layer_types.len() != self.num_hidden_layers {
-            return Err(Error::new(format!(
-                "{} layer types for {} layers",
-                self.layer_types.len(),
-                self.num_hidden_layers
-            )));
-        }
-        Ok(())
+        LayerType::validate(&self.layer_types, self.num_hidden_layers)
     }
 
     /// Whether decoder layer `layer` uses full attention.
@@ -121,29 +88,17 @@ impl TextConfig {
     /// Each held decoder layer's `(index, kind, ordinal)`, where `ordinal` counts earlier layers
     /// of the same kind within `held`.
     pub fn layer_kinds(&self, held: Range<usize>) -> Vec<(usize, LayerType, usize)> {
-        let mut ordinals = [0usize; 2];
-        self.layer_types[held.clone()]
-            .iter()
-            .zip(held)
-            .map(|(&kind, index)| {
-                let ordinal = ordinals[kind as usize];
-                ordinals[kind as usize] += 1;
-                (index, kind, ordinal)
-            })
-            .collect()
+        LayerType::indexed(&self.layer_types, held)
     }
 
     /// The channels of a head the rotary embedding turns.
     pub fn rotary_dim(&self) -> usize {
-        (self.head_dim as f32 * self.rope_parameters.partial_rotary_factor) as usize
+        self.rope_parameters.rotary_dim(self.head_dim)
     }
 
     /// The decoder layers of `kind` among `layers`.
     pub fn layers_of(&self, layers: Range<usize>, kind: LayerType) -> usize {
-        self.layer_types[layers]
-            .iter()
-            .filter(|layer| **layer == kind)
-            .count()
+        kind.count(&self.layer_types[layers])
     }
 
     /// The gated delta networks' shape and numerics over activations of `activations`: SiLU-gated

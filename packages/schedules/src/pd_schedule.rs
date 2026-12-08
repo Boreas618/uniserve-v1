@@ -82,8 +82,8 @@ pub struct Targets {
     pub keep: f32,
 }
 
-/// Prompts on the first groups, decodes on the others.
-pub struct Disaggregated {
+/// Prompts on the first groups, decodes on the others, tuned by TTFT/TPOT latencies.
+pub struct LatencySplit {
     targets: Targets,
     /// The count of prefill groups the deployment pinned, if any.
     pinned: Option<usize>,
@@ -94,7 +94,7 @@ pub struct Disaggregated {
     tuned: Option<Instant>,
 }
 
-impl Disaggregated {
+impl LatencySplit {
     /// The schedule of `targets`, with `pinned` prefill groups when stated and as many as the
     /// latencies ask otherwise.
     pub fn new(targets: Targets, pinned: Option<usize>) -> Self {
@@ -190,9 +190,82 @@ fn prefill_group(step: &Packing<'_>, range: Range<usize>, request: &Request) -> 
     range.min_by_key(|&group| (Reverse(groups[group].hit(request)), step.load(group), group))
 }
 
-impl hlse::Checkpointable for Disaggregated {}
+/// Magic header and version tag for [`LatencySplit`] checkpoint snapshots.
+const CHECKPOINT_MAGIC: [u8; 4] = *b"PDSP";
+const CHECKPOINT_VERSION: u8 = 1;
 
-impl Schedule for Disaggregated {
+impl hlse::Checkpointable for LatencySplit {
+    fn save(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 1 + 1 + 8 + 1 + 8);
+        out.extend_from_slice(&CHECKPOINT_MAGIC);
+        out.push(CHECKPOINT_VERSION);
+        match self.prefill {
+            Some(count) => {
+                out.push(1);
+                out.extend_from_slice(&(count as u64).to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        match self.tuned {
+            Some(at) => {
+                out.push(1);
+                out.extend_from_slice(&at.as_nanos().to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out
+    }
+
+    fn restore(&mut self, state: Vec<u8>) {
+        if state.len() < 7 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+            return;
+        }
+        fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = buf.split_at_checked(n)?;
+            *buf = rest;
+            Some(head)
+        }
+        let mut cursor = &state[5..];
+        let Some(&[has_prefill]) = take(&mut cursor, 1) else {
+            return;
+        };
+        let prefill = if has_prefill == 1 {
+            let Some(bytes) = take(&mut cursor, 8) else {
+                return;
+            };
+            let Ok(raw) = bytes.try_into().map(u64::from_le_bytes) else {
+                return;
+            };
+            let Ok(count) = usize::try_from(raw) else {
+                return;
+            };
+            Some(count)
+        } else {
+            None
+        };
+        let Some(&[has_tuned]) = take(&mut cursor, 1) else {
+            return;
+        };
+        let tuned = if has_tuned == 1 {
+            let Some(bytes) = take(&mut cursor, 8) else {
+                return;
+            };
+            let Ok(nanos) = bytes.try_into().map(u64::from_le_bytes) else {
+                return;
+            };
+            Some(Instant::from_nanos(nanos))
+        } else {
+            None
+        };
+        if !cursor.is_empty() {
+            return;
+        }
+        self.prefill = prefill;
+        self.tuned = tuned;
+    }
+}
+
+impl Schedule for LatencySplit {
     fn pick<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
@@ -303,7 +376,7 @@ impl Schedule for Disaggregated {
 /// Registers the schedule with the deployment's targets: `pinned` prefill groups when stated
 /// (a static split), as many as the latencies ask otherwise.
 pub fn register(targets: Targets, pinned: Option<usize>) {
-    register::policy::schedule(Disaggregated::new(targets, pinned));
+    register::policy::schedule(LatencySplit::new(targets, pinned));
 }
 
 #[cfg(test)]
@@ -339,7 +412,7 @@ mod tests {
 
     /// The prefill groups the schedule holds after a reading at `at` seconds with p99 latencies
     /// `ttft` and `tpot`, in seconds, over six groups.
-    fn read(base: &mut Base, schedule: &mut Disaggregated, at: u64, ttft: f64, tpot: f64) -> usize {
+    fn read(base: &mut Base, schedule: &mut LatencySplit, at: u64, ttft: f64, tpot: f64) -> usize {
         base.series(TTFT, ttft);
         base.series(TPOT, tpot);
         base.at(at * 1_000_000_000);
@@ -353,7 +426,7 @@ mod tests {
         base.record(1, decoding(1, 0));
         base.record(2, decoding(2, 1));
         base.record(3, waiting(3, 200));
-        let mut schedule = Disaggregated::new(TARGETS, None);
+        let mut schedule = LatencySplit::new(TARGETS, None);
 
         let work = base.pick(&mut schedule, &[4096, 4096], budget(8192, 256));
 
@@ -365,7 +438,7 @@ mod tests {
     #[test]
     fn a_new_request_is_routed_to_a_prefill_group_then_handed_to_the_least_loaded_decode_group() {
         let mut base = Base::default();
-        let mut schedule = Disaggregated::new(TARGETS, None);
+        let mut schedule = LatencySplit::new(TARGETS, None);
         base.record(1, decoding(1, 2));
         base.record(2, waiting(2, 64));
 
@@ -385,7 +458,7 @@ mod tests {
         let mut base = Base::default();
         base.record(1, decoding(1, 0));
         base.record(2, waiting(2, 300));
-        let mut schedule = Disaggregated::new(TARGETS, None);
+        let mut schedule = LatencySplit::new(TARGETS, None);
 
         let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
 
@@ -395,7 +468,7 @@ mod tests {
     #[test]
     fn the_prefill_groups_follow_the_latencies_once_a_period() {
         let mut base = Base::default();
-        let mut schedule = Disaggregated::new(TARGETS, None);
+        let mut schedule = LatencySplit::new(TARGETS, None);
 
         // The first queue starts at half the groups.
         assert_eq!(read(&mut base, &mut schedule, 0, f64::NAN, f64::NAN), 3);
@@ -427,7 +500,7 @@ mod tests {
     #[test]
     fn a_pinned_split_keeps_its_prefill_groups_whatever_the_latencies() {
         let mut base = Base::default();
-        let mut schedule = Disaggregated::new(TARGETS, Some(4));
+        let mut schedule = LatencySplit::new(TARGETS, Some(4));
 
         assert_eq!(read(&mut base, &mut schedule, 0, 3.0, 0.02), 4);
         assert_eq!(read(&mut base, &mut schedule, 5, 3.0, 0.02), 4);
@@ -442,7 +515,7 @@ mod tests {
         let mut base = Base::default();
         base.record(1, waiting(1, 8192));
         base.hit(1, 1, 8000);
-        let schedule = || Disaggregated::new(TARGETS, Some(3));
+        let schedule = || LatencySplit::new(TARGETS, Some(3));
 
         // Group 1 holds the prompt: it computes there.
         let work = base.pick(&mut schedule(), &[1 << 20; 6], budget(16384, 512));
@@ -473,7 +546,7 @@ mod tests {
                 },
             );
         }
-        let mut schedule = Disaggregated::new(TARGETS, None);
+        let mut schedule = LatencySplit::new(TARGETS, None);
 
         let work = base.pick(&mut schedule, &[1 << 20], budget(8192, 256));
 
@@ -508,7 +581,7 @@ mod tests {
                 ..Record::default()
             },
         );
-        let mut schedule = Disaggregated::new(TARGETS, None);
+        let mut schedule = LatencySplit::new(TARGETS, None);
 
         let work = base.pick(&mut schedule, &[4096], budget(8192, 2));
 
@@ -534,7 +607,7 @@ mod tests {
                 ..decoding(2, 0)
             },
         );
-        let mut schedule = Disaggregated::new(TARGETS, None);
+        let mut schedule = LatencySplit::new(TARGETS, None);
 
         let work = base.pick(&mut schedule, &[4096], budget(8192, 256));
 
@@ -553,7 +626,7 @@ mod tests {
             Block::new(BlockId(2), 1, Instant::from_nanos(1), 16),
             Block::new(BlockId(3), 0, Instant::from_nanos(3), 16),
         ];
-        let mut schedule = Disaggregated::new(TARGETS, None);
+        let mut schedule = LatencySplit::new(TARGETS, None);
 
         let given = base.preempt(&mut schedule, Shortage::new(1, 16), blocks);
 
@@ -561,5 +634,20 @@ mod tests {
             given,
             ["block 3", "block 1", "block 2", "request 2", "request 1"]
         );
+    }
+
+    #[test]
+    fn latency_split_checkpoint_roundtrip_preserves_split_and_clock() {
+        use hlse::Checkpointable;
+
+        let mut sched = LatencySplit::new(TARGETS, None);
+        sched.prefill = Some(3);
+        sched.tuned = Some(Instant::from_nanos(9_876_543));
+        let snap = sched.save();
+
+        let mut restored = LatencySplit::new(TARGETS, None);
+        restored.restore(snap);
+        assert_eq!(restored.prefill, Some(3));
+        assert_eq!(restored.tuned, Some(Instant::from_nanos(9_876_543)));
     }
 }

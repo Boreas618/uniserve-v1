@@ -22,21 +22,23 @@ pub fn unstated() -> DType {
     DType::Bf16
 }
 
-/// Reads a checkpoint's compute type: `float16` (or `f16`) is F16, `float32` (or `f32`) is F32,
-/// and `bfloat16`, `null` or any other name is BF16 ([`unstated`]). The model loads its floating
-/// weights in this type (`Checkpoint::weights`), and its activations follow them.
+/// Reads a checkpoint's compute type: `bfloat16` (`bf16`) or `null` is BF16 ([`unstated`]),
+/// `float16` (`f16`) is F16, and `float32` (`f32`) is F32. The model loads its floating weights
+/// in this type (`Checkpoint::weights`), and its activations follow them.
 ///
 /// # Errors
 ///
-/// A value that is neither a string nor `null`.
+/// A value that is neither `null` nor one of the recognized dtype strings.
 pub fn dtype<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DType, D::Error> {
-    let name = Option::<String>::deserialize(deserializer)?;
-
-    Ok(match name.as_deref() {
-        Some("float16" | "f16") => DType::F16,
-        Some("float32" | "f32") => DType::F32,
-        _ => unstated(),
-    })
+    match Option::<String>::deserialize(deserializer)?.as_deref() {
+        None | Some("bfloat16" | "bf16") => Ok(unstated()),
+        Some("float16" | "f16") => Ok(DType::F16),
+        Some("float32" | "f32") => Ok(DType::F32),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "unsupported compute dtype `{other}`; expected bfloat16/bf16, float16/f16, or \
+             float32/f32"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -65,8 +67,11 @@ mod tests {
     #[test]
     fn the_stated_pytorch_name_selects_the_type() {
         assert_eq!(read(r#"{"torch_dtype": "float16"}"#), DType::F16);
+        assert_eq!(read(r#"{"torch_dtype": "f16"}"#), DType::F16);
         assert_eq!(read(r#"{"torch_dtype": "float32"}"#), DType::F32);
+        assert_eq!(read(r#"{"torch_dtype": "f32"}"#), DType::F32);
         assert_eq!(read(r#"{"torch_dtype": "bfloat16"}"#), DType::Bf16);
+        assert_eq!(read(r#"{"torch_dtype": "bf16"}"#), DType::Bf16);
         assert_eq!(read(r#"{"dtype": "float16"}"#), DType::F16);
     }
 
@@ -74,5 +79,22 @@ mod tests {
     fn an_absent_or_null_type_is_bf16() {
         assert_eq!(read("{}"), DType::Bf16);
         assert_eq!(read(r#"{"torch_dtype": null}"#), DType::Bf16);
+    }
+
+    #[test]
+    fn unknown_dtype_names_are_rejected() {
+        for json in [
+            r#"{"torch_dtype": "float8"}"#,
+            r#"{"torch_dtype": "bflaot16"}"#,
+            r#"{"dtype": ""}"#,
+        ] {
+            let err = serde_json::from_str::<Stated>(json)
+                .err()
+                .expect("unknown dtype must fail");
+            assert!(
+                err.to_string().contains("unsupported compute dtype"),
+                "{err}"
+            );
+        }
     }
 }

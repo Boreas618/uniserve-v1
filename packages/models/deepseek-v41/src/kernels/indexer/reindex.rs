@@ -12,6 +12,7 @@ use hlse::compute::{self, Arg, Grid, Source, Started};
 use hlse::tensor::Tensor;
 use hlse::{Error, Result};
 
+use super::super::REINDEX_MAX_ROWS;
 use super::super::kv::{Place, page_stride};
 
 /// The fused candidate consumer's native module.
@@ -22,14 +23,11 @@ const REINDEX_SELECT_SM100: Source = Source::Cuda {
             "reindex_select_sm100_build.py"
         ),
         hlse::kernel_file!("reindex_select_sm100.cu", "reindex_select_sm100.cu"),
+        hlse::kernel_file!("device_state.cuh", "device_state.cuh"),
         hlse::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "reindex_select_sm100_build",
 };
-
-/// The most query rows one launch takes: each row is a 16-CTA cluster of one CTA per SM, so 8
-/// rows fill 128 of the 148 SMs in one wave.
-pub const REINDEX_MAX_ROWS: usize = 8;
 
 /// The arguments of [`start_reindex_select`]. Row tensors (`q_codes [rows, 32, 128]`,
 /// `q_scales [rows, 32, 4]`, `weights [rows, 32]`, `candidates [rows, 2048]`, `out [rows, topk]`)

@@ -12,7 +12,7 @@ use crate::attention::{Attention, Layout, Lent, MARK, PLANE_FIELDS, PLANES, Rope
 use crate::config::Config;
 use crate::dspark::{Captures, Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, EngramPlan, Hashing};
-use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams};
+use crate::hyper::{Connection, NormQuant, Spread, Streams};
 use crate::kernels::ENGRAM_LATE_LEAD;
 use crate::linear::{BlockScaled, Head};
 use crate::moe::Experts;
@@ -50,12 +50,63 @@ struct Block {
     ffn: Experts,
 }
 
-struct Step<'a> {
-    lent: Lent<'a>,
-    rope: &'a Rope,
-    selection: Option<Tensor>,
-    candidates: Option<Tensor>,
-    dedup: Option<(usize, usize, Tensor, Tensor)>,
+/// Mutable stream state carried between backbone blocks during one forward pass.
+struct StreamCarry {
+    h: Option<Tensor>,
+    pre: Option<Spread>,
+    pre_input: Option<NormQuant>,
+    final_normalized: Option<Tensor>,
+}
+
+impl StreamCarry {
+    fn new(h: Tensor) -> Self {
+        Self {
+            h: Some(h),
+            pre: None,
+            pre_input: None,
+            final_normalized: None,
+        }
+    }
+
+    fn take_h(&mut self) -> Result<Tensor> {
+        self.h
+            .take()
+            .ok_or_else(|| Error::new("missing block input streams"))
+    }
+
+    fn h_ref(&self) -> Result<&Tensor> {
+        self.h
+            .as_ref()
+            .ok_or_else(|| Error::new("missing block input streams"))
+    }
+
+    fn apply(&mut self, out: BlockOut) {
+        match out {
+            BlockOut::Streams(streams) => {
+                let (next, spread, next_input) = *streams;
+                self.h = Some(next);
+                self.pre = Some(spread);
+                self.pre_input = next_input;
+            }
+            BlockOut::Normalized(normed) => {
+                self.pre = None;
+                self.pre_input = None;
+                self.final_normalized = Some(normed);
+            }
+        }
+    }
+
+    fn finish(self, streams: &Streams, norm: &RmsNorm) -> Result<Tensor> {
+        match self.final_normalized {
+            Some(normed) => Ok(normed),
+            None => {
+                let cur_h = self.h.ok_or_else(|| Error::new("missing final streams"))?;
+                let x = streams.read(&cur_h, self.pre.as_ref())?;
+                drop((cur_h, self.pre));
+                norm.forward(&x)
+            }
+        }
+    }
 }
 
 /// Output of [`Block::forward_attn`] handed to [`Block::forward_ffn`]: the post-attention residual
@@ -103,12 +154,12 @@ impl Block {
     fn forward_attn(
         &self,
         h: &Tensor,
-        pre: Option<Spread>,
-        pre_input: Option<NormQuant>,
+        pre: (Option<Spread>, Option<NormQuant>),
         engram: EngramInput<'_>,
         streams: &Streams,
-        step: &mut Step<'_>,
+        lent: &mut Lent<'_>,
     ) -> Result<AttnOut> {
+        let (pre_spread, pre_input) = pre;
         let sm100 = compute::properties().is_ok_and(|p| p.capability >= (10, 0));
         let engram_h = match (engram, &self.engram) {
             (EngramInput::Ready(out), _) => Some(out),
@@ -119,44 +170,47 @@ impl Block {
 
         let mut attn_spread = streams.spread(&self.attn_connection, h_in)?;
         let attn_started = streams.start_spread(&self.attn_connection, h_in, &mut attn_spread)?;
-        let (x, x_codes, x_scales) = match (engram_h.is_none(), pre_input) {
+        let inp: NormQuant = match (engram_h.is_none(), pre_input) {
             (true, Some(inp)) => inp,
             _ => {
                 let swizzle = preswizzle_wq_kv(h_in.len(), h_in.width(), sm100);
                 let skip_x_out = sm100 && !self.attn.needs_bf16_x();
                 streams.read_norm_quant_opts(
                     h_in,
-                    pre.as_ref(),
+                    pre_spread.as_ref(),
                     &self.attn_norm,
                     skip_x_out,
                     swizzle,
                 )?
             }
         };
-        drop(pre);
-        let (f, published) = self.attn.forward_quantized_local(
-            &x,
-            &x_codes,
-            &x_scales,
-            &step.lent,
-            step.rope,
-            &mut step.selection,
-            &mut step.candidates,
-            &mut step.dedup,
+        drop(pre_spread);
+        let f = self.attn.forward_quantized_local(
+            &inp,
+            lent,
             move || attn_started.map_or(Ok(()), Started::wait),
             true,
         )?;
-        drop((x, x_codes, x_scales));
-        let (h_mid, x, x_codes, x_scales) = streams.all_reduce_write_and_read_norm_quant(
-            Partial::Rows(f),
-            h_in,
-            &attn_spread,
-            &self.ffn_norm,
-            self.attn.reduces(),
-            false,
-            false,
-            published,
-        )?;
+        drop(inp);
+        let (h_mid, x, x_codes, x_scales) = if self.attn.reduces() {
+            streams.all_reduce_write_and_read_norm_quant(
+                f,
+                h_in,
+                &attn_spread,
+                &self.ffn_norm,
+                false,
+                false,
+            )?
+        } else {
+            streams.write_and_read_norm_quant_opts(
+                &f.into_rows()?,
+                h_in,
+                &attn_spread,
+                &self.ffn_norm,
+                false,
+                false,
+            )?
+        };
         drop((engram_h, attn_spread));
         Ok(AttnOut {
             h_mid,
@@ -194,16 +248,25 @@ impl Block {
             } => {
                 let swizzle = preswizzle_wq_kv(h_mid.len(), h_mid.width(), sm100);
                 let skip_x_out = sm100 && !needs_bf16_x;
-                let (h_next, nx, nc, ns) = streams.all_reduce_write_and_read_norm_quant(
-                    f,
-                    &h_mid,
-                    &ffn_spread,
-                    next_norm,
-                    self.ffn.reduces(),
-                    skip_x_out,
-                    swizzle,
-                    false,
-                )?;
+                let (h_next, nx, nc, ns) = if self.ffn.reduces() {
+                    streams.all_reduce_write_and_read_norm_quant(
+                        f,
+                        &h_mid,
+                        &ffn_spread,
+                        next_norm,
+                        skip_x_out,
+                        swizzle,
+                    )?
+                } else {
+                    streams.write_and_read_norm_quant_opts(
+                        &f.into_rows()?,
+                        &h_mid,
+                        &ffn_spread,
+                        next_norm,
+                        skip_x_out,
+                        swizzle,
+                    )?
+                };
                 Ok(BlockOut::Streams(Box::new((
                     h_next,
                     ffn_spread,
@@ -228,18 +291,16 @@ impl Block {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         h: &Tensor,
-        pre: Option<Spread>,
-        pre_input: Option<NormQuant>,
+        pre: (Option<Spread>, Option<NormQuant>),
         engram: EngramInput<'_>,
         tail: BlockTail<'_>,
         streams: &Streams,
-        step: &mut Step<'_>,
+        lent: &mut Lent<'_>,
     ) -> Result<BlockOut> {
-        let attn = self.forward_attn(h, pre, pre_input, engram, streams, step)?;
+        let attn = self.forward_attn(h, pre, engram, streams, lent)?;
         self.forward_ffn(attn, tail, streams)
     }
 }
@@ -410,198 +471,14 @@ impl Model for DeepseekV41 {
             None => None,
         };
         let mut captured = Captures::new(&held, main_input.as_mut());
-        let mut pre = None;
-        let mut pre_input = None;
-        let mut final_normalized = None;
-        let mut h;
-        let mut step;
-        let hashes;
 
-        if let (Some(mut plan), Some(hashing)) = (engram_plan, &self.hashing) {
-            // The step's hashes and every Engram layer's lookup read only the step's inputs, so
-            // they start beside the forward before anything else is issued (`prologue_fork`):
-            // the embedding and layer 0 do not wait behind the hash on the main stream.
-            let reduce_at = plan.reduce_at();
-            let first_engram_id = engram_layers[0].0;
-            let uses_side = plan.uses_side_stream();
-
-            let lookup_started =
-                plan.start_hash_lookup(&engram_layers, hashing, ids, positions, offsets)?;
-            let (streams, begun) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
-            h = Some(streams);
-            step = begun;
-            hashes = None;
-
-            // Phase 0: the started hash + lookup runs beside layers `0..reduce_at` and
-            // `reduce_at`'s Attention on the main stream.
-            let reduce_attn = {
-                for layer_id in 0..reduce_at {
-                    self.run_block(
-                        layer_id,
-                        EngramInput::None,
-                        &mut h,
-                        &mut pre,
-                        &mut pre_input,
-                        &mut final_normalized,
-                        &mut captured,
-                        &mut step,
-                    )?;
-                }
-                let cur_h = h
-                    .take()
-                    .ok_or_else(|| Error::new("missing block input streams"))?;
-                let attn = self.blocks[reduce_at].forward_attn(
-                    &cur_h,
-                    pre.take(),
-                    pre_input.take(),
-                    EngramInput::None,
-                    &self.streams,
-                    &mut step,
-                )?;
-                self.maybe_capture(reduce_at, cur_h, &mut captured)?;
-                lookup_started.wait()?;
-                attn
-            };
-            // Deterministic combined all-reduce of all Engram layers on the main stream.
-            plan.reduce_lookups()?;
-
-            // Phase 1: Overlap the first Engram layer's zero-TMEM WKV quarter + NVSwitch publish
-            // with `reduce_at`'s FFN (when `tokens <= ENGRAM_PREFETCH_MAX_ROWS`).
-            {
-                let first_started = if uses_side {
-                    Some(plan.start_wkv_publish(0, engram_layers[0].1)?)
-                } else {
-                    None
-                };
-                let tail = self.block_tail(reduce_at);
-                let out = self.blocks[reduce_at].forward_ffn(reduce_attn, tail, &self.streams)?;
-                Self::apply_block_out(out, &mut h, &mut pre, &mut pre_input, &mut final_normalized);
-                if let Some(started) = first_started {
-                    started.wait()?;
-                }
-            }
-
-            // Phase 2: Consume each Engram layer (overlapping late layers `ENGRAM_LATE_LEAD`
-            // blocks ahead on a branch stream when `uses_side`, or publishing inline without
-            // side-stream MoE contention at larger batch sizes).
-            let mut next_layer = reduce_at + 1;
-            for (order, &(target_id, engram)) in engram_layers.iter().enumerate() {
-                if order > 0 {
-                    let lead_start = target_id.saturating_sub(ENGRAM_LATE_LEAD).max(next_layer);
-                    for layer_id in next_layer..lead_start {
-                        self.run_block(
-                            layer_id,
-                            EngramInput::None,
-                            &mut h,
-                            &mut pre,
-                            &mut pre_input,
-                            &mut final_normalized,
-                            &mut captured,
-                            &mut step,
-                        )?;
-                    }
-                    if uses_side && lead_start < target_id {
-                        let late_started = plan.start_wkv_publish(order, engram)?;
-                        for layer_id in lead_start..target_id {
-                            self.run_block(
-                                layer_id,
-                                EngramInput::None,
-                                &mut h,
-                                &mut pre,
-                                &mut pre_input,
-                                &mut final_normalized,
-                                &mut captured,
-                                &mut step,
-                            )?;
-                        }
-                        late_started.wait()?;
-                    } else {
-                        for layer_id in lead_start..target_id {
-                            self.run_block(
-                                layer_id,
-                                EngramInput::None,
-                                &mut h,
-                                &mut pre,
-                                &mut pre_input,
-                                &mut final_normalized,
-                                &mut captured,
-                                &mut step,
-                            )?;
-                        }
-                    }
-                } else {
-                    debug_assert_eq!(next_layer, first_engram_id);
-                }
-
-                plan.publish_inline(order, engram)?;
-                let cur_h = h
-                    .as_ref()
-                    .ok_or_else(|| Error::new("missing block input streams"))?;
-                let engram_out = plan.collect_gate(order, cur_h, engram)?;
-                self.run_block(
-                    target_id,
-                    EngramInput::Ready(engram_out),
-                    &mut h,
-                    &mut pre,
-                    &mut pre_input,
-                    &mut final_normalized,
-                    &mut captured,
-                    &mut step,
-                )?;
-                next_layer = target_id + 1;
-            }
-
-            // Phase 3: Remaining backbone layers after the last Engram layer.
-            drop(plan);
-            for layer_id in next_layer..self.blocks.len() {
-                self.run_block(
-                    layer_id,
-                    EngramInput::None,
-                    &mut h,
-                    &mut pre,
-                    &mut pre_input,
-                    &mut final_normalized,
-                    &mut captured,
-                    &mut step,
-                )?;
-            }
+        let carry = if let (Some(plan), Some(hashing)) = (engram_plan, &self.hashing) {
+            self.forward_engram_planned(plan, &engram_layers, hashing, batch, &mut captured)?
         } else {
-            let (streams, begun) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
-            h = Some(streams);
-            step = begun;
-            hashes = match &self.hashing {
-                Some(hashing) => Some(hashing.hash(ids, positions, offsets)?),
-                None => None,
-            };
-            for layer_id in 0..self.blocks.len() {
-                let engram_in = hashes
-                    .as_ref()
-                    .map_or(EngramInput::None, EngramInput::Hashes);
-                self.run_block(
-                    layer_id,
-                    engram_in,
-                    &mut h,
-                    &mut pre,
-                    &mut pre_input,
-                    &mut final_normalized,
-                    &mut captured,
-                    &mut step,
-                )?;
-            }
-        }
-        drop(hashes);
-        drop(pre_input);
-        drop(step);
-
-        let normalized = match final_normalized {
-            Some(normed) => normed,
-            None => {
-                let cur_h = h.ok_or_else(|| Error::new("missing final streams"))?;
-                let x = self.streams.read(&cur_h, pre.as_ref())?;
-                drop((cur_h, pre));
-                self.norm.forward(&x)?
-            }
+            self.forward_plain(batch, &mut captured)?
         };
+        let normalized = carry.finish(&self.streams, &self.norm)?;
+
         let chosen = if greedy(sampling) {
             self.head.greedy_argmax(&normalized, logits_rows)?
         } else {
@@ -614,6 +491,158 @@ impl Model for DeepseekV41 {
         let Some(dspark) = &self.dspark else {
             return Ok(Outputs::tokens(chosen).hidden(normalized));
         };
+        captured.finish()?;
+        let main_x = dspark.combine_hidden(&held, main_input.as_ref())?;
+        drop((held, main_input));
+        self.finish_dspark(dspark, batch, chosen, normalized, main_x)
+    }
+
+    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.head.project(hidden)
+    }
+}
+
+impl DeepseekV41 {
+    /// Runs the overlapped Engram backbone schedule: forks hashes/lookups beside early layers,
+    /// overlaps WKV publishes across `ENGRAM_LATE_LEAD` layers, and executes trailing blocks.
+    fn forward_engram_planned(
+        &self,
+        mut plan: EngramPlan,
+        engram_layers: &[(usize, &Engram)],
+        hashing: &Hashing,
+        batch: &mut Batch<DeepseekV41State>,
+        captured: &mut Captures<'_>,
+    ) -> Result<StreamCarry> {
+        let (ids, positions, offsets) = (batch.ids, batch.positions, batch.offsets);
+        let reduce_at = plan.reduce_at();
+        let first_engram_id = engram_layers[0].0;
+        let uses_side = plan.uses_side_stream();
+
+        let lookup_started =
+            plan.start_hash_lookup(engram_layers, hashing, ids, positions, offsets)?;
+        let (streams, mut lent) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+        let mut carry = StreamCarry::new(streams);
+
+        // Phase 0: started hash + lookup runs beside layers `0..reduce_at` and `reduce_at` Attn.
+        let reduce_attn = {
+            for layer_id in 0..reduce_at {
+                self.run_block(layer_id, EngramInput::None, &mut carry, captured, &mut lent)?;
+            }
+            let cur_h = carry.take_h()?;
+            let attn = self.blocks[reduce_at].forward_attn(
+                &cur_h,
+                (carry.pre.take(), carry.pre_input.take()),
+                EngramInput::None,
+                &self.streams,
+                &mut lent,
+            )?;
+            self.maybe_capture(reduce_at, cur_h, captured)?;
+            lookup_started.wait()?;
+            attn
+        };
+        plan.reduce_lookups()?;
+
+        // Phase 1: overlap the first Engram layer's WKV quarter + publish with `reduce_at`'s FFN.
+        {
+            let first_started = uses_side
+                .then(|| plan.start_wkv_publish(0, engram_layers[0].1))
+                .transpose()?;
+            let tail = self.block_tail(reduce_at);
+            let out = self.blocks[reduce_at].forward_ffn(reduce_attn, tail, &self.streams)?;
+            carry.apply(out);
+            if let Some(started) = first_started {
+                started.wait()?;
+            }
+        }
+
+        // Phase 2: consume each Engram layer, overlapping late publishes `ENGRAM_LATE_LEAD` ahead.
+        let mut next_layer = reduce_at + 1;
+        for (order, &(target_id, engram)) in engram_layers.iter().enumerate() {
+            if order > 0 {
+                let lead_start = target_id.saturating_sub(ENGRAM_LATE_LEAD).max(next_layer);
+                for layer_id in next_layer..lead_start {
+                    self.run_block(layer_id, EngramInput::None, &mut carry, captured, &mut lent)?;
+                }
+                if uses_side && lead_start < target_id {
+                    let late_started = plan.start_wkv_publish(order, engram)?;
+                    for layer_id in lead_start..target_id {
+                        self.run_block(
+                            layer_id,
+                            EngramInput::None,
+                            &mut carry,
+                            captured,
+                            &mut lent,
+                        )?;
+                    }
+                    late_started.wait()?;
+                } else {
+                    for layer_id in lead_start..target_id {
+                        self.run_block(
+                            layer_id,
+                            EngramInput::None,
+                            &mut carry,
+                            captured,
+                            &mut lent,
+                        )?;
+                    }
+                }
+            } else {
+                debug_assert_eq!(next_layer, first_engram_id);
+            }
+
+            plan.publish_inline(order, engram)?;
+            let engram_out = plan.collect_gate(order, carry.h_ref()?, engram)?;
+            self.run_block(
+                target_id,
+                EngramInput::Ready(engram_out),
+                &mut carry,
+                captured,
+                &mut lent,
+            )?;
+            next_layer = target_id + 1;
+        }
+
+        // Phase 3: remaining backbone layers after the last Engram layer.
+        drop(plan);
+        for layer_id in next_layer..self.blocks.len() {
+            self.run_block(layer_id, EngramInput::None, &mut carry, captured, &mut lent)?;
+        }
+        Ok(carry)
+    }
+
+    /// Runs the non-overlapped backbone schedule (inline Engram hashing when configured).
+    fn forward_plain(
+        &self,
+        batch: &mut Batch<DeepseekV41State>,
+        captured: &mut Captures<'_>,
+    ) -> Result<StreamCarry> {
+        let (ids, positions, offsets) = (batch.ids, batch.positions, batch.offsets);
+        let (streams, mut lent) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+        let mut carry = StreamCarry::new(streams);
+        let hashes = self
+            .hashing
+            .as_ref()
+            .map(|hashing| hashing.hash(ids, positions, offsets))
+            .transpose()?;
+        for layer_id in 0..self.blocks.len() {
+            let engram_in = hashes
+                .as_ref()
+                .map_or(EngramInput::None, EngramInput::Hashes);
+            self.run_block(layer_id, engram_in, &mut carry, captured, &mut lent)?;
+        }
+        Ok(carry)
+    }
+
+    /// Runs optional speculative verification acceptance and DSpark proposal generation.
+    fn finish_dspark(
+        &self,
+        dspark: &Dspark,
+        batch: &mut Batch<DeepseekV41State>,
+        chosen: Tensor,
+        normalized: Tensor,
+        main_x: Tensor,
+    ) -> Result<Outputs> {
+        let (ids, positions, offsets) = (batch.ids, batch.positions, batch.offsets);
         let is_verify = batch.function() == VERIFY;
         let parents = batch.parents;
         let draws = batch.draws;
@@ -621,9 +650,6 @@ impl Model for DeepseekV41 {
             batch.contexts.drafter.as_mut().ok_or_else(|| {
                 Error::new("DSpark drafter enabled without lent `drafter` context")
             })?;
-        captured.finish()?;
-        let main_x = dspark.combine_hidden(&held, main_input.as_ref())?;
-        drop((held, main_input));
 
         if is_verify {
             let tokens = ids.len();
@@ -646,17 +672,12 @@ impl Model for DeepseekV41 {
             drop(chosen);
 
             let proposal = dspark.propose(
-                ids,
-                positions,
-                offsets,
-                &committed,
-                Some(&commit),
+                (ids, positions, offsets),
+                (&committed, Some(&commit)),
                 &main_x,
                 drafter_ctx,
-                &self.embed,
-                &self.head,
-                &self.streams,
-                &self.rope,
+                (&self.embed, &self.head),
+                (&self.streams, &self.rope),
             )?;
             drop(main_x);
             return Ok(Outputs::tokens(committed)
@@ -666,28 +687,17 @@ impl Model for DeepseekV41 {
         }
 
         let proposal = dspark.propose(
-            ids,
-            positions,
-            offsets,
-            &chosen,
-            None,
+            (ids, positions, offsets),
+            (&chosen, None),
             &main_x,
             drafter_ctx,
-            &self.embed,
-            &self.head,
-            &self.streams,
-            &self.rope,
+            (&self.embed, &self.head),
+            (&self.streams, &self.rope),
         )?;
         drop(main_x);
         Ok(Outputs::tokens(chosen).propose(proposal).hidden(normalized))
     }
 
-    fn compute_logits(&self, hidden: &Tensor) -> Result<Tensor> {
-        self.head.project(hidden)
-    }
-}
-
-impl DeepseekV41 {
     /// The step's first work on the main stream: the hyper-connection streams of `ids`, each a
     /// copy of the token's embedding, and the embedding's keys placed in the target context
     /// (`rows`) from the first stream, with the step's lent placement.
@@ -697,24 +707,22 @@ impl DeepseekV41 {
         positions: &'s Tensor,
         offsets: &'s Tensor,
         rows: &mut Context,
-    ) -> Result<(Tensor, Step<'s>)> {
+    ) -> Result<(Tensor, Lent<'s>)> {
         let streams = self.streams.embed(&self.embed, ids)?;
         let (tables, slots, planes) = self.place(&streams, rows)?;
 
-        let step = Step {
-            lent: Lent {
-                positions,
-                offsets,
-                tables,
-                slots,
-                planes: RefCell::new(planes),
-            },
+        let lent = Lent {
+            positions,
+            offsets,
+            tables,
+            slots,
+            planes: RefCell::new(planes),
             rope: &self.rope,
             selection: None,
             candidates: None,
             dedup: None,
         };
-        Ok((streams, step))
+        Ok((streams, lent))
     }
 
     fn block_tail(&self, layer_id: usize) -> BlockTail<'_> {
@@ -747,55 +755,26 @@ impl DeepseekV41 {
         Ok(())
     }
 
-    fn apply_block_out(
-        out: BlockOut,
-        h: &mut Option<Tensor>,
-        pre: &mut Option<Spread>,
-        pre_input: &mut Option<NormQuant>,
-        final_normalized: &mut Option<Tensor>,
-    ) {
-        match out {
-            BlockOut::Streams(streams) => {
-                let (next, spread, next_input) = *streams;
-                *h = Some(next);
-                *pre = Some(spread);
-                *pre_input = next_input;
-            }
-            BlockOut::Normalized(normed) => {
-                *pre = None;
-                *pre_input = None;
-                *final_normalized = Some(normed);
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn run_block(
         &self,
         layer_id: usize,
         engram: EngramInput<'_>,
-        h: &mut Option<Tensor>,
-        pre: &mut Option<Spread>,
-        pre_input: &mut Option<NormQuant>,
-        final_normalized: &mut Option<Tensor>,
+        carry: &mut StreamCarry,
         captured: &mut Captures<'_>,
-        step: &mut Step<'_>,
+        lent: &mut Lent<'_>,
     ) -> Result<()> {
         let tail = self.block_tail(layer_id);
-        let cur_h = h
-            .take()
-            .ok_or_else(|| Error::new("missing block input streams"))?;
+        let cur_h = carry.take_h()?;
         let out = self.blocks[layer_id].forward(
             &cur_h,
-            pre.take(),
-            pre_input.take(),
+            (carry.pre.take(), carry.pre_input.take()),
             engram,
             tail,
             &self.streams,
-            step,
+            lent,
         )?;
         self.maybe_capture(layer_id, cur_h, captured)?;
-        Self::apply_block_out(out, h, pre, pre_input, final_normalized);
+        carry.apply(out);
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 //! The fields of `config.json` the model reads.
 
 use hlse::tensor::DType;
+use layers::nn::RopeParameters;
 use layers::quantization::Quantization;
 use serde::Deserialize;
 
@@ -55,12 +56,6 @@ pub struct Config {
 
 fn every_layer() -> usize {
     1
-}
-
-/// The rotary embedding's parameters as Transformers 5 states them (`rope_parameters`).
-#[derive(Clone, Debug, Deserialize)]
-struct RopeParameters {
-    rope_theta: f32,
 }
 
 impl Config {

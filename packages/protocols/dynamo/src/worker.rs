@@ -498,7 +498,127 @@ fn stated(count: u32) -> Option<u64> {
     (count > 0).then_some(u64::from(count))
 }
 
-impl hlse::Checkpointable for Worker {}
+/// Magic header and version tag for [`Worker`] checkpoint snapshots.
+const CHECKPOINT_MAGIC: [u8; 4] = *b"DYNW";
+const CHECKPOINT_VERSION: u8 = 1;
+
+impl hlse::Checkpointable for Worker {
+    fn save(&mut self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 1 + 1 + 21 + 26);
+        out.extend_from_slice(&CHECKPOINT_MAGIC);
+        out.push(CHECKPOINT_VERSION);
+        out.push(u8::from(self.retired));
+        match self.lease {
+            Some(lease) => {
+                out.push(1);
+                out.extend_from_slice(&lease.id.to_le_bytes());
+                out.extend_from_slice(&lease.instance.to_le_bytes());
+                out.extend_from_slice(&lease.ranks.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        match self.applying {
+            Some(applying) => {
+                out.push(1);
+                out.extend_from_slice(&applying.decision.to_le_bytes());
+                match applying.proposed {
+                    Some(at) => {
+                        out.push(1);
+                        out.extend_from_slice(&at.as_nanos().to_le_bytes());
+                    }
+                    None => out.push(0),
+                }
+                out.push(u8::from(applying.refused));
+            }
+            None => out.push(0),
+        }
+        out
+    }
+
+    fn restore(&mut self, state: Vec<u8>) {
+        if state.len() < 7 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+            return;
+        }
+        fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = buf.split_at_checked(n)?;
+            *buf = rest;
+            Some(head)
+        }
+        let mut cursor = &state[5..];
+        let Some(&[retired]) = take(&mut cursor, 1) else {
+            return;
+        };
+        let Some(&[has_lease]) = take(&mut cursor, 1) else {
+            return;
+        };
+        let lease = if has_lease == 1 {
+            let Some(id_bytes) = take(&mut cursor, 8) else {
+                return;
+            };
+            let Some(inst_bytes) = take(&mut cursor, 8) else {
+                return;
+            };
+            let Some(ranks_bytes) = take(&mut cursor, 4) else {
+                return;
+            };
+            let (Ok(id), Ok(inst), Ok(ranks)) = (
+                id_bytes.try_into().map(i64::from_le_bytes),
+                inst_bytes.try_into().map(u64::from_le_bytes),
+                ranks_bytes.try_into().map(u32::from_le_bytes),
+            ) else {
+                return;
+            };
+            Some(Lease {
+                id,
+                instance: inst,
+                ranks,
+            })
+        } else {
+            None
+        };
+        let Some(&[has_applying]) = take(&mut cursor, 1) else {
+            return;
+        };
+        let applying = if has_applying == 1 {
+            let Some(dec_bytes) = take(&mut cursor, 8) else {
+                return;
+            };
+            let Some(&[has_proposed]) = take(&mut cursor, 1) else {
+                return;
+            };
+            let proposed = if has_proposed == 1 {
+                let Some(at_bytes) = take(&mut cursor, 8) else {
+                    return;
+                };
+                let Ok(at) = at_bytes.try_into().map(u64::from_le_bytes) else {
+                    return;
+                };
+                Some(Instant::from_nanos(at))
+            } else {
+                None
+            };
+            let Some(&[refused]) = take(&mut cursor, 1) else {
+                return;
+            };
+            let Ok(decision) = dec_bytes.try_into().map(i64::from_le_bytes) else {
+                return;
+            };
+            Some(Applying {
+                decision,
+                proposed,
+                refused: refused != 0,
+            })
+        } else {
+            None
+        };
+        if !cursor.is_empty() {
+            return;
+        }
+        self.retired = retired != 0;
+        self.lease = lease;
+        self.applying = applying;
+    }
+}
 
 impl Controller for Worker {
     fn period(&self) -> Duration {
@@ -561,5 +681,36 @@ impl Controller for Worker {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hlse::Checkpointable;
+
+    use super::*;
+
+    #[test]
+    fn worker_checkpoint_preserves_lease_retired_and_refused_decision() {
+        let settings = Settings::new("127.0.0.1:2379", "127.0.0.1:8000", 64);
+        let mut worker = Worker::new(settings.clone());
+        worker.retired = true;
+        worker.lease = Some(Lease {
+            id: 42,
+            instance: 0x2a,
+            ranks: 4,
+        });
+        worker.applying = Some(Applying {
+            decision: 99,
+            proposed: Some(Instant::from_nanos(123_456)),
+            refused: true,
+        });
+
+        let snap = worker.save();
+        let mut restored = Worker::new(settings);
+        restored.restore(snap);
+        assert!(restored.retired);
+        assert_eq!(restored.lease, worker.lease);
+        assert_eq!(restored.applying, worker.applying);
     }
 }

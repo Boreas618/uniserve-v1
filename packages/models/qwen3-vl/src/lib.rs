@@ -138,9 +138,23 @@ impl VisionConfig {
     ///
     /// A file the checkpoint does not hold, or one that states no tower.
     pub fn read(checkpoint: &Checkpoint, file: &str) -> Result<Self> {
-        let stated: ConfigFile = serde_json::from_slice(&checkpoint.file(file)?)
+        Self::from_json(&checkpoint.file(file)?, file)
+    }
+
+    fn from_json(bytes: &[u8], file: &str) -> Result<Self> {
+        let stated: ConfigFile = serde_json::from_slice(bytes)
             .map_err(|error| Error::new(format!("{file}: {error}")))?;
         let vision = stated.vision_config;
+
+        // `num_position_embeddings` is the row count of a square `side × side` position table.
+        let side = vision.num_position_embeddings.isqrt();
+        if side == 0 || side.checked_mul(side) != Some(vision.num_position_embeddings) {
+            return Err(Error::new(format!(
+                "{file}: vision_config.num_position_embeddings ({}) must be a positive perfect \
+                 square",
+                vision.num_position_embeddings
+            )));
+        }
 
         Ok(Self {
             depth: vision.depth,
@@ -148,7 +162,7 @@ impl VisionConfig {
             intermediate: vision.intermediate_size.unwrap_or(4 * vision.hidden_size),
             heads: vision.num_heads,
             merge: vision.spatial_merge_size,
-            side: (vision.num_position_embeddings as f64).sqrt().round() as usize,
+            side,
             in_channels: vision.in_channels,
             temporal_patch_size: vision.temporal_patch_size,
             patch_size: vision.patch_size,
@@ -972,5 +986,36 @@ mod tests {
         assert_eq!(temporal_steps(4, 3, 2), None);
         assert_eq!(temporal_steps(7, 3, 2), None);
         assert_eq!(temporal_steps(0, 0, 2), None);
+    }
+
+    #[test]
+    fn vision_config_requires_positive_perfect_square_position_embeddings() {
+        let make = |positions: usize| {
+            serde_json::json!({
+                "vision_config": {
+                    "depth": 27,
+                    "hidden_size": 1152,
+                    "num_heads": 16,
+                    "spatial_merge_size": 2,
+                    "num_position_embeddings": positions,
+                    "out_hidden_size": 2048
+                },
+                "image_token_id": 151655,
+                "video_token_id": 151656
+            })
+            .to_string()
+            .into_bytes()
+        };
+
+        let valid = VisionConfig::from_json(&make(2304), "config.json").unwrap();
+        assert_eq!(valid.side, 48);
+
+        for invalid in [0, 15, 17, 2305] {
+            let err = VisionConfig::from_json(&make(invalid), "config.json").unwrap_err();
+            assert!(
+                err.to_string().contains("num_position_embeddings"),
+                "positions={invalid}: {err}"
+            );
+        }
     }
 }

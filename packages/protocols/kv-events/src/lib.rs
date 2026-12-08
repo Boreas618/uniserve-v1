@@ -122,14 +122,26 @@ pub struct Batch {
 
 impl Batch {
     /// Encodes this batch as SGLang MessagePack `[timestamp, events, dp_rank]`.
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any array length overflows `u32` or if MessagePack serialization fails.
+    pub fn encode(&self) -> hlse::Result<Vec<u8>> {
         use rmp::encode::{
             write_array_len, write_f64, write_i64, write_map_len, write_nil, write_str, write_uint,
         };
+        let len_u32 = |len: usize, what: &str| -> hlse::Result<u32> {
+            u32::try_from(len)
+                .map_err(|_| hlse::Error::new(format!("kv-events {what} length {len} exceeds u32")))
+        };
+        fn encode_err(err: impl std::fmt::Display) -> hlse::Error {
+            hlse::Error::new(format!("kv-events msgpack encode failed: {err}"))
+        }
+
         let mut out = Vec::new();
-        let _ = write_array_len(&mut out, 3);
-        let _ = write_f64(&mut out, self.time);
-        let _ = write_array_len(&mut out, self.events.len() as u32);
+        write_array_len(&mut out, 3).map_err(encode_err)?;
+        write_f64(&mut out, self.time).map_err(encode_err)?;
+        write_array_len(&mut out, len_u32(self.events.len(), "events")?).map_err(encode_err)?;
         for event in &self.events {
             match event {
                 KvEvent::Stored {
@@ -139,61 +151,60 @@ impl Batch {
                     block_size,
                     medium,
                 } => {
-                    let _ = write_map_len(&mut out, 6);
-                    let _ = write_str(&mut out, "type");
-                    let _ = write_str(&mut out, "BlockStored");
-                    let _ = write_str(&mut out, "block_hashes");
-                    let _ = write_array_len(&mut out, hashes.len() as u32);
+                    write_map_len(&mut out, 6).map_err(encode_err)?;
+                    write_str(&mut out, "type").map_err(encode_err)?;
+                    write_str(&mut out, "BlockStored").map_err(encode_err)?;
+                    write_str(&mut out, "block_hashes").map_err(encode_err)?;
+                    write_array_len(&mut out, len_u32(hashes.len(), "block_hashes")?)
+                        .map_err(encode_err)?;
                     for &h in hashes {
-                        let _ = write_i64(&mut out, h);
+                        write_i64(&mut out, h).map_err(encode_err)?;
                     }
-                    let _ = write_str(&mut out, "parent_block_hash");
+                    write_str(&mut out, "parent_block_hash").map_err(encode_err)?;
                     match parent {
-                        Some(p) => {
-                            let _ = write_i64(&mut out, *p);
-                        }
-                        None => {
-                            let _ = write_nil(&mut out);
-                        }
+                        Some(p) => write_i64(&mut out, *p).map_err(encode_err)?,
+                        None => write_nil(&mut out).map_err(encode_err)?,
                     }
-                    let _ = write_str(&mut out, "token_ids");
-                    let _ = write_array_len(&mut out, tokens.len() as u32);
+                    write_str(&mut out, "token_ids").map_err(encode_err)?;
+                    write_array_len(&mut out, len_u32(tokens.len(), "token_ids")?)
+                        .map_err(encode_err)?;
                     for &t in tokens {
-                        let _ = write_uint(&mut out, u64::from(t));
+                        write_uint(&mut out, u64::from(t)).map_err(encode_err)?;
                     }
-                    let _ = write_str(&mut out, "block_size");
-                    let _ = write_uint(&mut out, u64::from(*block_size));
-                    let _ = write_str(&mut out, "medium");
-                    let _ = write_str(&mut out, medium_name(*medium));
+                    write_str(&mut out, "block_size").map_err(encode_err)?;
+                    write_uint(&mut out, u64::from(*block_size)).map_err(encode_err)?;
+                    write_str(&mut out, "medium").map_err(encode_err)?;
+                    write_str(&mut out, medium_name(*medium)).map_err(encode_err)?;
                 }
                 KvEvent::Removed { hashes, medium } => {
-                    let _ = write_map_len(&mut out, 3);
-                    let _ = write_str(&mut out, "type");
-                    let _ = write_str(&mut out, "BlockRemoved");
-                    let _ = write_str(&mut out, "block_hashes");
-                    let _ = write_array_len(&mut out, hashes.len() as u32);
+                    write_map_len(&mut out, 3).map_err(encode_err)?;
+                    write_str(&mut out, "type").map_err(encode_err)?;
+                    write_str(&mut out, "BlockRemoved").map_err(encode_err)?;
+                    write_str(&mut out, "block_hashes").map_err(encode_err)?;
+                    write_array_len(&mut out, len_u32(hashes.len(), "block_hashes")?)
+                        .map_err(encode_err)?;
                     for &h in hashes {
-                        let _ = write_i64(&mut out, h);
+                        write_i64(&mut out, h).map_err(encode_err)?;
                     }
-                    let _ = write_str(&mut out, "medium");
-                    let _ = write_str(&mut out, medium_name(*medium));
+                    write_str(&mut out, "medium").map_err(encode_err)?;
+                    write_str(&mut out, medium_name(*medium)).map_err(encode_err)?;
                 }
                 KvEvent::Cleared => {
-                    let _ = write_map_len(&mut out, 1);
-                    let _ = write_str(&mut out, "type");
-                    let _ = write_str(&mut out, "AllBlocksCleared");
+                    write_map_len(&mut out, 1).map_err(encode_err)?;
+                    write_str(&mut out, "type").map_err(encode_err)?;
+                    write_str(&mut out, "AllBlocksCleared").map_err(encode_err)?;
                 }
             }
         }
         match self.rank {
             Some(rank) => {
-                let _ = write_uint(&mut out, u64::from(rank));
+                write_uint(&mut out, u64::from(rank)).map_err(encode_err)?;
             }
             None => {
-                let _ = write_nil(&mut out);
+                write_nil(&mut out).map_err(encode_err)?;
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -470,15 +481,26 @@ impl KvEventsProbe {
         };
         state.publisher.bind(publication);
         let events = state.tracker.take();
-        let parts = (!events.is_empty()).then(|| {
-            let payload = Batch {
+        let parts = if events.is_empty() {
+            None
+        } else {
+            match (Batch {
                 time: timestamp_secs,
                 events,
                 rank: Some(scheduler),
+            })
+            .encode()
+            {
+                Ok(payload) => Some(state.publisher.sequence(publication, payload)),
+                Err(error) => {
+                    hlse::base::log(
+                        hlse::abi::Level::Warn,
+                        &format!("kv-events: dropping unencodable batch: {error}"),
+                    );
+                    None
+                }
             }
-            .encode();
-            state.publisher.sequence(publication, payload)
-        });
+        };
         // Every flush admits the subscribers that dialed since the last, so one that dials while
         // the scheduler states no event receives the next batch whole.
         if let Some(publish) = &mut state.publisher.publish {
@@ -765,7 +787,8 @@ mod tests {
             events: tracker.take(),
             rank: Some(0),
         }
-        .encode();
+        .encode()
+        .expect("encode batch");
         let frames = [Vec::new(), Vec::new(), payload];
         let expected = prefix_hashes(&pages);
         assert_eq!(

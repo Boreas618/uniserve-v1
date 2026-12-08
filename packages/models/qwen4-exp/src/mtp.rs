@@ -16,7 +16,8 @@
 use hlse::context;
 use layers::nn::{
     Columns, Embedding, FUSED_STEP_TOKENS, Head, HyperConnection, HyperStreams,
-    IndexedAttentionBlock, IndexedShape, Linear, MtpChain, MtpStep, Pass, RmsNorm, StreamShape,
+    IndexedAttentionBlock, IndexedShape, Linear, MtpChain, MtpStep, Pass, RmsNorm, Rotary,
+    StreamShape,
 };
 use layers::ops::KEYS;
 use layers::prelude::*;
@@ -25,7 +26,6 @@ use layers::quantization::Quantization;
 use crate::attention::Placement;
 use crate::config::{LayerType, TextConfig};
 use crate::layer::{DecoderLayer, LayerContexts};
-use crate::rope::Rope;
 
 /// The rows of the drafter's indexer ring. A chained pass writes the raw keys of its `drafts − 1`
 /// drafts past the last token that stands, and the next step's first token reads the
@@ -188,7 +188,7 @@ impl Mtp {
     /// output folded into its streams, `[tokens, C · H]`.
     fn step_layer(
         &self,
-        (embedding, rope): (&Embedding, &Rope),
+        (embedding, rope): (&Embedding, &Rotary),
         fused: bool,
         ids: &Tensor,
         hidden: &Tensor,
@@ -215,10 +215,8 @@ impl Mtp {
                 &streams,
                 None,
                 &columns,
-                (rope.rotary().inv_freq(), rope.axes()),
-                contexts.cache,
-                contexts.ring,
-                0,
+                (rope.inv_freq(), rope.axes()),
+                (contexts.cache, contexts.ring, 0),
                 (
                     pass.lengths,
                     pass.offsets,
@@ -246,11 +244,8 @@ impl Mtp {
             recurrent: None,
         };
         let (streams, output, logits) = self.layer.forward(
-            streams,
-            None,
-            pass.rope,
-            rope.rotary(),
-            &coordinates,
+            (streams, None),
+            (pass.rope, rope, &coordinates),
             &columns,
             None,
             contexts,
@@ -294,7 +289,7 @@ pub struct Drafting<'a> {
     pub mtp: &'a Mtp,
     pub embedding: &'a Embedding,
     pub head: &'a Head,
-    pub rope: &'a Rope,
+    pub rope: &'a Rotary,
     /// Whether the target's entry step meets the fused operators' bounds (at most four tokens per
     /// request and at most [`FUSED_STEP_TOKENS`] tokens on a tensor axis with symmetric buffers).
     pub entry_fused: bool,

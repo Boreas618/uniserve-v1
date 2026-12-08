@@ -13,7 +13,8 @@ use hlse::mesh::{Axis, DeviceMesh};
 use hlse::tensor::{DType, Tensor};
 
 use super::experts::{Held, Nvfp4Stacks, Routes, Stacks};
-use super::layers::{Linear, Mlp, Partial, RowLinear};
+use super::linear::{Linear, Partial, RowLinear};
+use super::mlp::Mlp;
 use crate::ops::{
     ActLinear, ActLinearArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, RoutedExperts,
     RoutedExpertsArgs, SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs,
@@ -260,45 +261,16 @@ impl Moe {
     /// addend (`shared_down(act(shared_mid))`) into `shared_out`, overlapping the shared expert
     /// with `topk_sigmoid + sort_mxfp8` via [`Mxfp4SparseExperts`] (zero TMEM / 2-CTA cluster
     /// overlap) when the stacks are MXFP4 with sigmoid routing and transposed `shared_down`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_shared_into(
+    ///
+    /// When `publish_axis` is `Some(axis)` and the CUDA `combine_normed` fast path is eligible for
+    /// direct epilogue publish into [`crate::ops::AllReduceGatedResidualNorm`]'s symmetric buffer
+    /// along `axis`, publishes directly from `combine_normed` and returns `(over, publish_mode)`
+    /// (`1` = Lamport 1-shot, `2` = BT 2-shot, `0` = not pre-published) to pass as `skip_publish`.
+    pub fn forward_with_shared(
         &self,
-        x: &Tensor,
-        scores: &Tensor,
-        shared_mid: &Tensor,
-        shared_down: &RowLinear,
-        shared_activation: usize,
-        out: &mut Tensor,
-        shared_out: &mut Tensor,
-    ) -> Result<Option<Axis>> {
-        let (over, _) = self.forward_with_shared_for_grn(
-            x,
-            scores,
-            shared_mid,
-            shared_down,
-            shared_activation,
-            out,
-            shared_out,
-            None,
-        )?;
-        Ok(over)
-    }
-
-    /// Like [`Self::forward_with_shared_into`], and when `publish_axis` is `Some(axis)` and the
-    /// CUDA `combine_normed` fast path is eligible for direct epilogue publish into
-    /// [`crate::ops::AllReduceGatedResidualNorm`]'s symmetric buffer along `axis`, publishes
-    /// directly from `combine_normed` and returns `(over, publish_mode)` (`1` = Lamport 1-shot,
-    /// `2` = BT 2-shot, `0` = not pre-published) to pass as `skip_publish`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_shared_for_grn(
-        &self,
-        x: &Tensor,
-        scores: &Tensor,
-        shared_mid: &Tensor,
-        shared_down: &RowLinear,
-        shared_activation: usize,
-        out: &mut Tensor,
-        shared_out: &mut Tensor,
+        (x, scores): (&Tensor, &Tensor),
+        (shared_mid, shared_down, shared_activation): (&Tensor, &RowLinear, usize),
+        (out, shared_out): (&mut Tensor, &mut Tensor),
         publish_axis: Option<Axis>,
     ) -> Result<(Option<Axis>, usize)> {
         if !self.exchanges

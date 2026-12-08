@@ -13,10 +13,13 @@ use hlse::{Error, Result};
 
 use super::columns::Columns;
 use super::experts::Nvfp4Stacks;
-use super::fused::serves_placement;
+use super::fused::{
+    check_expert_placement, check_nvfp4_columns, load_hyper_projections, load_router_and_shared,
+    serves_eps, serves_experts, serves_placement, serves_streams, supports_sm10x,
+};
 use super::gated_delta_moe::{ExpertShape, StreamShape};
 use crate::ops::{
-    NVFP4_BLOCK, PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
+    PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
     PackStreamGatesArgs, SPARSE_DOWN_ROWS, SparseLayer, SparseLayerArgs, SparseLayerAttention,
     SparseLayerAttentionArgs, SparseShape,
 };
@@ -66,7 +69,7 @@ pub struct IndexedAttentionBlock {
 
 impl IndexedAttentionBlock {
     /// Whether the fused attention and hyper-connection kernels serve this block on this device
-    /// and rank: SM 10.0, a tensor axis and query heads of a [`SparseShape`] (each rank the
+    /// and rank: SM10x, a tensor axis and query heads of a [`SparseShape`] (each rank the
     /// shape's heads), four streams of 2560 with gate rank 320, query heads of 256 over 2
     /// key/value heads, an indexer of 4 heads of 128 keeping one key per 4 positions and
     /// selecting 2048 positions, a ring of at most 8 rows, norms of ε 10⁻⁶.
@@ -76,20 +79,18 @@ impl IndexedAttentionBlock {
         eps: f32,
         mesh: &DeviceMesh,
     ) -> Result<bool> {
-        let sm100 =
-            hlse::compute::properties().is_ok_and(|properties| properties.capability == (10, 0));
         let ranks = mesh.tensor.parts as usize;
         let heads = SparseShape::of_ranks(ranks)
             .is_some_and(|shape| shape.heads * shape.ranks == attention.heads);
         let index = (attention.index_heads, attention.index_dim, attention.ratio);
-        Ok(sm100
+        Ok(supports_sm10x()
             && heads
-            && (streams.streams, streams.hidden, streams.rank) == (4, 2560, 320)
+            && serves_streams(streams)
             && (attention.kv_heads, attention.head_dim) == (2, 256)
             && index == (4, 128, 4)
             && attention.budget == 2048
             && (1..=8).contains(&attention.capacity)
-            && eps.to_bits() == 1e-6_f32.to_bits())
+            && serves_eps(eps))
     }
 
     /// Loads and packs the attention, indexer, and both hyper-connection weights at `weights`
@@ -119,17 +120,7 @@ impl IndexedAttentionBlock {
         // The hyper-connections: the down projection with the combine-logit rows and zero rows
         // under it, the up projection and its four-row tiles, the norm's gains.
         let hyper = |at: Weights<'_>| -> Result<Hyper> {
-            let down = Weights::concat(
-                &[streams.rank + streams.streams, width],
-                &[
-                    (at.at("input_mix_weight_down").at("weight"), &[]),
-                    (at.at("block_inject_weight").at("weight"), &[]),
-                ],
-            )?;
-            let up = at
-                .at("input_mix_weight_up")
-                .at("weight")
-                .tensor(&[width, streams.rank], Parallel::None)?;
+            let (down, up) = load_hyper_projections(at.clone(), streams)?;
             let mut up_tiles = Tensor::unbound();
             call::<PackStreamGates>(PackStreamGatesArgs {
                 up: &up,
@@ -196,19 +187,13 @@ impl IndexedAttentionBlock {
     /// placement overrides `lengths`, `offsets`, `queries`, `slots`, `ring_override`), output
     /// projection + all-reduce, and the MoE hyper-connection, returning `(streams, moe_input,
     /// logits)`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tensors an attention block reads, its placement overrides, and the contexts"
-    )]
     pub fn forward(
         &self,
         streams: &Tensor,
         pending: Option<(Tensor, Tensor)>,
         columns: &Columns,
         (inv_freq, axes): (&Tensor, usize),
-        kv: &mut Context,
-        ring: &mut Context,
-        layer: usize,
+        (kv, ring, layer): (&mut Context, &mut Context, usize),
         (lengths, offsets, queries, slots, ring_override): (
             &Tensor,
             &Tensor,
@@ -304,13 +289,10 @@ impl IndexedMoeLayer {
         eps: f32,
         mesh: &DeviceMesh,
     ) -> Result<bool> {
-        let columns = SparseShape::of_ranks(mesh.tensor.parts as usize).is_some_and(|shape| {
-            let width = shape.columns * shape.ranks;
-            (experts.width, experts.shared) == (width, width)
-        });
+        let expert_ok = SparseShape::of_ranks(mesh.tensor.parts as usize)
+            .is_some_and(|shape| serves_experts(experts, shape.columns * shape.ranks));
         Ok(serves_placement(mesh)
-            && (experts.experts, experts.top) == (512, 10)
-            && columns
+            && expert_ok
             && IndexedAttentionBlock::serves(streams, attention, eps, mesh)?)
     }
 
@@ -340,16 +322,7 @@ impl IndexedMoeLayer {
         mesh: &DeviceMesh,
     ) -> Result<Self> {
         let tensor = mesh.tensor;
-        let expert_tensor = mesh.expert_tensor();
-        if mesh.experts.parts != 1
-            || (expert_tensor.parts, expert_tensor.index) != (tensor.parts, tensor.index)
-        {
-            return Err(Error::new(format!(
-                "an indexed attention + routed experts layer holds a block of every expert's \
-                 columns on each rank of its tensor axis, not {} expert ranks of {} column blocks",
-                mesh.experts.parts, expert_tensor.parts
-            )));
-        }
+        check_expert_placement(mesh, "an indexed attention + routed experts layer")?;
         let ranks = tensor.parts as usize;
         let shape = SparseShape::of_ranks(ranks).ok_or_else(|| {
             Error::new(format!(
@@ -362,34 +335,13 @@ impl IndexedMoeLayer {
 
         // The router, the shared expert's gate and up rows of the rank and its gate row, with
         // zero rows under them; the shared expert's down projection columns of the rank.
-        let mlp = weights.at("mlp");
-        let shared = mlp.at("shared_expert");
-        let shared_columns = tensor.range(experts.shared);
-        let shared_rows = [(0, std::slice::from_ref(&shared_columns))];
-        let gate = Weights::concat(
-            &[experts.experts + 2 * shared_columns.len() + 1, hidden],
-            &[
-                (mlp.at("gate").at("weight"), &[]),
-                (shared.at("gate_proj").at("weight"), &shared_rows),
-                (shared.at("up_proj").at("weight"), &shared_rows),
-                (mlp.at("shared_expert_gate").at("weight"), &[]),
-            ],
-        )?;
+        let (gate, shared_down) =
+            load_router_and_shared(weights.at("mlp"), experts, hidden, tensor)?;
         let gate = padded(&gate, shape.gate_rows())?;
-        let shared_down = shared.at("down_proj").at("weight").select(
-            &[hidden, shared_columns.len()],
-            &[(1, std::slice::from_ref(&shared_columns))],
-        )?;
 
         // The routed experts' NVFP4 shares of the rank's columns, borrowed from the block's
         // already-loaded `Nvfp4FusedMoe` stacks so the checkpoint is read once.
-        let columns = tensor.range(experts.width);
-        if !columns.start.is_multiple_of(NVFP4_BLOCK) || !columns.len().is_multiple_of(NVFP4_BLOCK)
-        {
-            return Err(Error::new(format!(
-                "the experts' columns {columns:?} of the rank are no whole NVFP4 blocks"
-            )));
-        }
+        check_nvfp4_columns(tensor, experts.width)?;
         let (mut first_tiles, mut first_stream, mut second_tiles) =
             (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
         let (mut first_scales, mut second_scales) = (Tensor::unbound(), Tensor::unbound());
@@ -437,19 +389,13 @@ impl IndexedMoeLayer {
     ///
     /// The operator's refusal of a step it does not serve (more than 256 tokens, a request of
     /// more than four, a cache or ring it does not read, or an axis without symmetric buffers).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tensors a decoder layer reads and the contexts it writes"
-    )]
     pub fn forward(
         &self,
         streams: &Tensor,
         pending: Option<(Tensor, Tensor)>,
         columns: &Columns,
         (inv_freq, axes): (&Tensor, usize),
-        kv: &mut Context,
-        ring: &mut Context,
-        layer: usize,
+        (kv, ring, layer): (&mut Context, &mut Context, usize),
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let unbound = Tensor::unbound();
         let (block_output, logits) = match &pending {

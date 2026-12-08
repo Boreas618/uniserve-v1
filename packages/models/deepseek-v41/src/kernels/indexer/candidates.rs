@@ -97,23 +97,25 @@ impl Op for IndexScoreCandidates {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn launch_index_score_candidates(
-    q_codes: &Tensor,
-    q_scales: &Tensor,
-    weights: &Tensor,
-    candidates: &Tensor,
-    src_plane: &Tensor,
-    place: Place<'_>,
-    source: SourceRows,
-    q_offset: usize,
-    q_count: usize,
-    topk: usize,
-    block_size: usize,
-    scale: f32,
-    scores: &mut Tensor,
+    a: IndexScoreCandidatesShardedArgs<'_>,
     sharded: bool,
 ) -> Result<()> {
+    let IndexScoreCandidatesShardedArgs {
+        q_codes,
+        q_scales,
+        weights,
+        candidates,
+        src_plane,
+        place,
+        source,
+        q_offset,
+        q_count,
+        topk,
+        block_size,
+        scale,
+        scores,
+    } = a;
     let shape = q_codes.shape();
     let (q_rows, heads, index) = (shape[0], shape[1], shape[2]);
     let q_count = q_count.min(q_rows);
@@ -327,19 +329,21 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
     fn launch(&self, a: IndexScoreCandidatesArgs<'_>) -> Result<()> {
         let q_count = a.q_codes.len();
         launch_index_score_candidates(
-            a.q_codes,
-            a.q_scales,
-            a.weights,
-            a.candidates,
-            a.src_plane,
-            a.place,
-            a.source,
-            0,
-            q_count,
-            a.topk,
-            a.block_size,
-            a.scale,
-            a.scores,
+            IndexScoreCandidatesShardedArgs {
+                q_codes: a.q_codes,
+                q_scales: a.q_scales,
+                weights: a.weights,
+                candidates: a.candidates,
+                src_plane: a.src_plane,
+                place: a.place,
+                source: a.source,
+                q_offset: 0,
+                q_count,
+                topk: a.topk,
+                block_size: a.block_size,
+                scale: a.scale,
+                scores: a.scores,
+            },
             false,
         )
     }
@@ -566,22 +570,7 @@ struct IndexScoreCandidatesShardedKernel;
 
 impl Kernel<IndexScoreCandidatesSharded> for IndexScoreCandidatesShardedKernel {
     fn launch(&self, a: IndexScoreCandidatesShardedArgs<'_>) -> Result<()> {
-        launch_index_score_candidates(
-            a.q_codes,
-            a.q_scales,
-            a.weights,
-            a.candidates,
-            a.src_plane,
-            a.place,
-            a.source,
-            a.q_offset,
-            a.q_count,
-            a.topk,
-            a.block_size,
-            a.scale,
-            a.scores,
-            true,
-        )
+        launch_index_score_candidates(a, true)
     }
 }
 
