@@ -14,8 +14,10 @@
 //! A link that agreed on a version before `proto::CONNECTIONS` carries no ask: every dial then
 //! fails, stating so.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
@@ -30,9 +32,123 @@ use service::{Connection, lock};
 /// the lock, so asks and reports never interleave on the socket.
 pub(crate) type ProcessLink = Arc<Mutex<Option<Connection>>>;
 
-/// Makes `relay` the egress of every host this process builds from now on.
-pub(crate) fn install(relay: Arc<Relay>) {
-    crate::stats::install_egress(relay);
+/// Process-wide slot-aware [`registry::Egress`] multiplexer installed once into
+/// [`crate::stats::install_egress`]. Each [`EpochSlot`](crate::process::control) registers its own
+/// [`Relay`] via [`register`] and enters [`enter`] on its slot threads so multiple co-resident
+/// epochs never overwrite each other's outbound egress link and a retiring slot cleanly unregisters
+/// without disrupting surviving slots.
+struct MultiplexRelay {
+    slots: Mutex<Vec<(u64, Arc<Relay>)>>,
+}
+
+static MUX: OnceLock<Arc<MultiplexRelay>> = OnceLock::new();
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static CURRENT_RELAY: RefCell<Option<Arc<Relay>>> = const { RefCell::new(None) };
+}
+
+impl MultiplexRelay {
+    fn global() -> &'static Arc<Self> {
+        MUX.get_or_init(|| {
+            let mux = Arc::new(Self {
+                slots: Mutex::new(Vec::new()),
+            });
+            let egress: Arc<dyn registry::Egress> = Arc::clone(&mux) as Arc<dyn registry::Egress>;
+            crate::stats::install_egress(egress);
+            mux
+        })
+    }
+
+    fn resolve(&self) -> Result<Arc<Relay>, String> {
+        if let Some(local) = CURRENT_RELAY.with(|cell| cell.borrow().clone()) {
+            return Ok(local);
+        }
+        lock(&self.slots)
+            .last()
+            .map(|(_, relay)| Arc::clone(relay))
+            .ok_or_else(|| "no active engine slot registered an outbound egress relay".to_owned())
+    }
+}
+
+impl registry::Egress for MultiplexRelay {
+    fn dial(&self, address: &str, timeout: Duration) -> Result<u64, String> {
+        self.resolve()?.dial(address, timeout)
+    }
+
+    fn send(&self, connection: u64, bytes: &[u8], timeout: Duration) -> Result<(), String> {
+        self.resolve()?.send(connection, bytes, timeout)
+    }
+
+    fn receive(
+        &self,
+        connection: u64,
+        max_bytes: u32,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        self.resolve()?.receive(connection, max_bytes, timeout)
+    }
+
+    fn hangup(&self, connection: u64, timeout: Duration) -> Result<(), String> {
+        self.resolve()?.hangup(connection, timeout)
+    }
+
+    fn listen(&self, address: &str, timeout: Duration) -> Result<u64, String> {
+        self.resolve()?.listen(address, timeout)
+    }
+
+    fn accept(&self, listener: u64, timeout: Duration) -> Result<Option<u64>, String> {
+        self.resolve()?.accept(listener, timeout)
+    }
+
+    fn unlisten(&self, listener: u64, timeout: Duration) -> Result<(), String> {
+        self.resolve()?.unlisten(listener, timeout)
+    }
+}
+
+/// RAII registration keeping one epoch slot's [`Relay`] active in the process egress multiplexer
+/// until the slot shuts down.
+pub(crate) struct EgressRegistration {
+    token: u64,
+}
+
+impl Drop for EgressRegistration {
+    fn drop(&mut self) {
+        if let Some(mux) = MUX.get() {
+            lock(&mux.slots).retain(|(token, _)| *token != self.token);
+        }
+    }
+}
+
+/// Thread-local RAII guard routing outbound egress calls on the current thread to a specific slot's
+/// [`Relay`].
+pub(crate) struct EgressScope {
+    previous: Option<Arc<Relay>>,
+}
+
+impl Drop for EgressScope {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        CURRENT_RELAY.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Registers an epoch slot's `relay` in the process-wide slot-aware egress multiplexer and returns
+/// an RAII guard that unregisters it when the slot exits.
+pub(crate) fn register(relay: Arc<Relay>) -> EgressRegistration {
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mux = MultiplexRelay::global();
+    lock(&mux.slots).push((token, relay));
+    EgressRegistration { token }
+}
+
+/// Scopes outbound egress calls made on the current thread to `relay` until the returned guard
+/// drops.
+pub(crate) fn enter(relay: Arc<Relay>) -> EgressScope {
+    let previous = CURRENT_RELAY.with(|cell| cell.borrow_mut().replace(relay));
+    EgressScope { previous }
 }
 
 /// The asks waiting for their answers, by number, and the number the next ask takes.
@@ -425,5 +541,57 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Co-resident epoch slots isolate their egress relays via `enter()` and unregister cleanly on
+    /// exit without breaking surviving slots.
+    #[test]
+    fn multiplex_relay_isolates_slots_and_survives_first_slot_exit() {
+        let (relay1, _cmd1, mut daemon1) = relay(proto::CONNECTIONS);
+        let (relay2, _cmd2, mut daemon2) = relay(proto::CONNECTIONS);
+
+        let reg1 = register(Arc::clone(&relay1));
+        let reg2 = register(Arc::clone(&relay2));
+        let mux = MultiplexRelay::global();
+
+        // Thread scoped to slot 1 routes strictly to daemon1 even after slot 2 registered.
+        let t1 = std::thread::spawn({
+            let r1 = Arc::clone(&relay1);
+            move || {
+                let _scope = enter(r1);
+                MultiplexRelay::global().dial("10.0.0.1:1001", Duration::from_secs(5))
+            }
+        });
+        let report::Kind::Dial(d1) = asked(&mut daemon1) else {
+            panic!("slot 1 dial must reach daemon1");
+        };
+        assert_eq!(d1.address, "10.0.0.1:1001");
+        answer(
+            &mut daemon1,
+            command::Kind::Dialed(Dialed {
+                id: d1.id,
+                connection: 11,
+                error: String::new(),
+            }),
+        );
+        assert_eq!(t1.join().unwrap(), Ok(11));
+
+        // Retiring slot 1 unregisters only slot 1; unscoped fallback continues reaching slot 2.
+        drop(reg1);
+        let t2 = std::thread::spawn(move || mux.dial("10.0.0.2:2002", Duration::from_secs(5)));
+        let report::Kind::Dial(d2) = asked(&mut daemon2) else {
+            panic!("surviving slot 2 dial must reach daemon2");
+        };
+        assert_eq!(d2.address, "10.0.0.2:2002");
+        answer(
+            &mut daemon2,
+            command::Kind::Dialed(Dialed {
+                id: d2.id,
+                connection: 22,
+                error: String::new(),
+            }),
+        );
+        assert_eq!(t2.join().unwrap(), Ok(22));
+        drop(reg2);
     }
 }

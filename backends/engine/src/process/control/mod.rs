@@ -36,9 +36,12 @@
 //! start loads ranks and opens a session with the node's Storage Server; a test's builds fakes,
 //! and everything above that seam is the same code.
 pub(in crate::process) mod daemon;
+pub(crate) mod host;
 pub(crate) mod jobs;
 pub(in crate::process) mod lifecycle;
 pub(in crate::process) mod reports;
+
+pub use host::run_host;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU32;
@@ -96,8 +99,8 @@ pub(crate) enum Input {
     Terminate,
 }
 
-/// Runs the main process `launch` describes, until its daemon commands
-/// it down or its epoch fails.
+/// Runs the main process `launch` describes inside an `EngineHost` without a `--host-control`
+/// socket, until its daemon commands it down or its epoch fails.
 ///
 /// # Errors
 ///
@@ -105,41 +108,91 @@ pub(crate) enum Input {
 /// claim. A process whose epoch fails or loses a peer exits with status 1 without its orderly
 /// close: a device or a collective may hold every rank.
 pub fn run(launch: EngineArgs) -> Result<()> {
-    // A deployment that checks its device interface checks every device operation of the
-    // process, so the ledger starts before the first one.
-    if launch.engine_config.worker.device_check {
-        platform::trace::check_device_interface()
-            .context("checking the device interface (`worker_config.device_check`)")?;
-    }
-    // Every media probe of the process holds to the deployment's bound, whichever request asks.
-    crate::package::media::configure_probes(&launch.engine_config.media);
+    host::run_host(launch, None)
+}
 
-    let mut requests = launch
-        .requests
-        .parse()
-        .map_err(std::io::Error::from)
-        .and_then(|endpoint| Connection::connect(&endpoint))
-        .with_context(|| format!("connecting to the daemon's requests at {}", launch.requests))?;
-    let (window, agreed) = connect(&mut requests, &launch)?;
+/// Runs one logical `EpochSlot` inside a resident `EngineHost`, returning its terminal
+/// [`host::SlotDone`] outcome to the host event loop.
+///
+/// Connects (or reuses pre-connected) daemon request and process interfaces, runs the claim
+/// handshake, enters an isolated [`host::SlotContext`] binding `source_scope`, `runtime`, and this
+/// slot's [`egress::Relay`], and drives [`MainProcess::serve`] to completion.
+pub(super) fn run_slot(
+    launch: EngineArgs,
+    preconnected: (Option<Connection>, Option<Connection>),
+    runtime: Arc<dyn platform::runtime::DeviceRuntime>,
+    source_scope: ops::SourceScope,
+    inbox: (Sender<Input>, Receiver<Input>),
+) -> host::SlotDone {
+    let engine_id = launch.engine;
+    let epoch = launch.epoch;
+    let _base_ctx = host::SlotContext {
+        source_scope: Some(source_scope.clone()),
+        egress: None,
+        runtime: Some(Arc::clone(&runtime)),
+    }
+    .enter();
+
+    let (req_conn, proc_conn) = preconnected;
+    let mut requests = match req_conn {
+        Some(conn) => conn,
+        None => match launch
+            .requests
+            .parse()
+            .map_err(std::io::Error::from)
+            .and_then(|endpoint| Connection::connect(&endpoint))
+            .with_context(|| format!("connecting to the daemon's requests at {}", launch.requests))
+        {
+            Ok(conn) => conn,
+            Err(error) => {
+                return host::SlotDone {
+                    engine: engine_id,
+                    epoch,
+                    code: 1,
+                    reason: format!("{error:#}"),
+                    sticky_fault: false,
+                    wedged_engine: None,
+                };
+            }
+        },
+    };
+    let (window, agreed) = match connect(&mut requests, &launch) {
+        Ok(pair) => pair,
+        Err(error) => {
+            return host::SlotDone {
+                engine: engine_id,
+                epoch,
+                code: 1,
+                reason: format!("{error:#}"),
+                sticky_fault: false,
+                wedged_engine: None,
+            };
+        }
+    };
     tracing::info!(
+        engine = engine_id,
+        epoch,
         version = agreed.0,
-        "the daemon serves this engine in its version of the engine interface"
+        "the daemon serves this engine slot in its version of the engine interface"
     );
 
     // What fails before the control thread runs is said on the request interface: the daemon
     // waits for the state a start ends in, and a connection that closes says only that it went.
     let claimed = check(&launch).and_then(|()| {
-        let mut process = launch
-            .processes
-            .parse()
-            .map_err(std::io::Error::from)
-            .and_then(|endpoint| Connection::connect(&endpoint))
-            .with_context(|| {
-                format!(
-                    "connecting to the daemon's processes at {}",
-                    launch.processes
-                )
-            })?;
+        let mut process = match proc_conn {
+            Some(conn) => conn,
+            None => launch
+                .processes
+                .parse()
+                .map_err(std::io::Error::from)
+                .and_then(|endpoint| Connection::connect(&endpoint))
+                .with_context(|| {
+                    format!(
+                        "connecting to the daemon's processes at {}",
+                        launch.processes
+                    )
+                })?,
+        };
         let (storage, filed) = daemon::claim(&mut process, &launch, agreed)?;
         Ok((process, storage, filed))
     });
@@ -152,31 +205,64 @@ pub fn run(launch: EngineArgs) -> Result<()> {
                 error: format!("{error:#}"),
             };
             let _ = daemon::send(&mut requests, from_engine::Kind::State(failed), None);
-            return Err(error);
+            return host::SlotDone {
+                engine: engine_id,
+                epoch,
+                code: 1,
+                reason: format!("{error:#}"),
+                sticky_fault: false,
+                wedged_engine: None,
+            };
         }
     };
 
-    let mut main = MainProcess::new(requests, window, agreed, process, launch)?;
+    let mut main =
+        match MainProcess::new_with_inbox(requests, window, agreed, process, launch, inbox) {
+            Ok(main) => main,
+            Err(error) => {
+                return host::SlotDone {
+                    engine: engine_id,
+                    epoch,
+                    code: 1,
+                    reason: format!("{error:#}"),
+                    sticky_fault: false,
+                    wedged_engine: None,
+                };
+            }
+        };
+    // Bind this slot's outbound egress relay alongside its isolated source scope and runtime.
+    let _slot_ctx = host::SlotContext {
+        source_scope: Some(source_scope),
+        egress: Some(Arc::clone(&main.egress_relay)),
+        runtime: Some(runtime),
+    }
+    .enter();
     main.storage = Some(storage.clone());
-    let _term_signal = install_term_signal(main.inbox.0.clone());
     let lost = main.link_closed();
     let start: Start = Box::new(move |launch| {
+        let slot_ctx = host::SlotContext::current();
         // Load the schedule wasm module on a background thread while the ranks initialize their
         // communicators, profile models, and warm up graphs so schedule instantiation adds zero
         // wall-clock startup latency.
         let builtins = launch.engine_config.builtins.clone();
         let package = launch.engine_config.package.clone();
+        let schedule_ctx = slot_ctx.clone();
         let schedule = std::thread::Builder::new()
             .name("engine-schedule-load".to_owned())
-            .spawn(move || generation::schedule(&builtins, package.as_ref()))
+            .spawn(move || {
+                let _ctx = schedule_ctx.enter();
+                generation::schedule(&builtins, package.as_ref())
+            })
             .context("starting schedule module load")?;
         // The packages' device slices, which a module built without them builds on demand, are
         // built beside the ranks' start too: only the schedulers' keys wait for them.
         let builtins = launch.engine_config.builtins.clone();
         let package = launch.engine_config.package.clone();
+        let slices_ctx = slot_ctx;
         let slices = std::thread::Builder::new()
             .name("engine-slices".to_owned())
             .spawn(move || {
+                let _ctx = slices_ctx.enter();
                 crate::modules::slices(&builtins, package.as_ref())
                     .context("building the packages' device slices")
             })
@@ -185,32 +271,39 @@ pub fn run(launch: EngineArgs) -> Result<()> {
 
         start::start(launch, &storage, (schedule, slices), liveness)
     });
-    if let Err(failed) = main.serve(start, filed) {
-        let error = format!("{:#}", failed.error);
-        tracing::error!(%error, "the main process ends: the epoch failed");
-        // The process ends without destroying the communicators the failed epoch formed: its
-        // last statement names every NCCL file they keep, those of communicators a package
-        // formed since the last statement included, for its daemon to remove once it reaped it.
-        state_shared_memory();
-        // Flush stderr/stdout and terminate immediately via `_exit(1)` without running Rust or
-        // C/C++ `atexit` destructors (including CUDA/NCCL library teardown, which can block
-        // indefinitely on a wedged device or collective). The OS reclaims all process memory and
-        // GPU contexts, and the daemon learns of the failure from the process exit status.
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        // SAFETY: `_exit` terminates the current process immediately with status 1 and requires no
-        // invariants beyond being called on a live process.
-        unsafe { libc::_exit(1) };
+
+    match main.serve(start, filed) {
+        Ok(()) => {
+            tracing::info!(engine = engine_id, epoch, "epoch slot shut down cleanly");
+            host::SlotDone {
+                engine: engine_id,
+                epoch,
+                code: 0,
+                reason: String::new(),
+                sticky_fault: false,
+                wedged_engine: None,
+            }
+        }
+        Err(failed) => {
+            let reason = format!("{:#}", failed.error);
+            let sticky_fault = failed.sticky_fault || failed.engine.is_some();
+            tracing::error!(
+                engine = engine_id,
+                epoch,
+                sticky_fault,
+                %reason,
+                "epoch slot failed"
+            );
+            host::SlotDone {
+                engine: engine_id,
+                epoch,
+                code: 1,
+                reason,
+                sticky_fault,
+                wedged_engine: failed.engine,
+            }
+        }
     }
-    tracing::warn!("the main process ends: a shutdown was commanded");
-    // `MainProcess::end` already closed every scheduler and worker, destroyed NCCL communicators,
-    // closed the Storage Server session, reset every CUDA primary context, and announced
-    // `Stopped`. Exit directly after flushing logs to skip multi-second C++/CUDA `atexit`
-    // teardown while the daemon waits to retire the epoch.
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let _ = std::io::Write::flush(&mut std::io::stderr());
-    // SAFETY: `_exit(0)` terminates cleanly after all engine resources have already been released.
-    unsafe { libc::_exit(0) };
 }
 
 /// States the NCCL files this process's communicators keep linked in `/dev/shm` to its daemon,
@@ -240,6 +333,8 @@ pub struct Failed {
     /// The started epoch, boxed as the error of every return it travels in; `None` when the epoch
     /// failed before its start ended.
     pub engine: Option<Box<Engine>>,
+    /// Whether this failure observed a sticky device fault requiring immediate host process exit.
+    pub sticky_fault: bool,
 }
 
 /// A failure that holds no epoch: one before the control thread or the start ran, or of the
@@ -249,21 +344,7 @@ impl From<anyhow::Error> for Failed {
         Self {
             error,
             engine: None,
-        }
-    }
-}
-
-/// Installs an async-signal-safe `SIGTERM` watcher ([`service::SignalWatch`]) that forwards
-/// [`Input::Terminate`] into `inbox`, waking `MainProcess::serve` immediately so the engine can
-/// close its workers and destroy NCCL communicators cleanly instead of leaking `/dev/shm/nccl-*`.
-fn install_term_signal(inbox: Sender<Input>) -> Option<service::SignalWatch> {
-    match service::SignalWatch::once(libc::SIGTERM, "sigterm-watch", move || {
-        let _ = inbox.send(Input::Terminate);
-    }) {
-        Ok(watch) => Some(watch),
-        Err(error) => {
-            tracing::warn!(%error, "failed to install SIGTERM watcher");
-            None
+            sticky_fault: false,
         }
     }
 }
@@ -359,6 +440,9 @@ pub(crate) struct MainProcess {
     pub(in crate::process) process_link: u64,
     /// Outbound egress relay shared with every process-link command reader.
     pub(in crate::process) egress_relay: Arc<egress::Relay>,
+    /// Keeps this epoch slot's egress relay registered in the process-wide egress multiplexer
+    /// until the slot shuts down.
+    pub(in crate::process) _egress_registration: egress::EgressRegistration,
     pub(in crate::process) launch: EngineArgs,
     pub(in crate::process) lifecycle: Lifecycle,
     pub(in crate::process) update: Update,
@@ -385,8 +469,8 @@ pub(crate) struct MainProcess {
     /// What the generation a trial keeps computes with, which its rollback keys the schedulers'
     /// blocks by again (`Engine::numerics` holds the executing generation's).
     pub(in crate::process) kept_numerics: Option<Numerics>,
-    /// The kernel sources of the generation switched to on trial, which the base takes once it
-    /// commits ([`ops::set_sources`]).
+    /// The kernel sources of the generation switched to on trial, which the slot scope takes once
+    /// it commits (`crate::modules::kernels::set_slot_sources`).
     pub(in crate::process) trial_sources: Option<Arc<ops::compute::Sources>>,
     /// The switch of the trial's buckets after its hottest group, which goes on while the
     /// generation is on trial ([`generation::Switching`]): the commit waits for it, and a
@@ -511,6 +595,8 @@ pub(crate) struct MainProcess {
     /// Whether the supervising daemon ended this process with `SIGTERM`: its requests then leave
     /// as lost ([`MainProcess::end`]), for the daemon to continue elsewhere.
     pub(in crate::process) terminated: bool,
+    /// Whether this slot observed a sticky device fault (`Input::Faulted` / `FaultKind::Device`).
+    pub(in crate::process) sticky_fault: bool,
 }
 
 impl MainProcess {
@@ -524,6 +610,19 @@ impl MainProcess {
         launch: EngineArgs,
     ) -> Result<Self> {
         let inbox = crossbeam_channel::unbounded();
+        Self::new_with_inbox(requests, window, agreed, process, launch, inbox)
+    }
+
+    /// Constructs the control thread over an externally owned `inbox` channel (allowing
+    /// [`host::run_host`] to route `ToHost::StopEpoch` / `SIGTERM` directly to this slot).
+    pub(in crate::process) fn new_with_inbox(
+        requests: Connection,
+        window: NonZeroU32,
+        agreed: proto::Version,
+        process: Connection,
+        launch: EngineArgs,
+        inbox: (Sender<Input>, Receiver<Input>),
+    ) -> Result<Self> {
         let front = requests
             .writer()
             .context("a write half of the request connection")?;
@@ -532,11 +631,13 @@ impl MainProcess {
             .context("a write half of the process interface")?;
         let writer: egress::ProcessLink = Arc::new(std::sync::Mutex::new(Some(writer)));
         let relay = Arc::new(egress::Relay::new(Arc::clone(&writer), agreed));
-        egress::install(Arc::clone(&relay));
+        let egress_registration = egress::register(Arc::clone(&relay));
         daemon::read_requests(0, requests, inbox.0.clone())?;
         daemon::read_commands(0, process, inbox.0.clone(), Arc::clone(&relay))?;
 
-        let jobs = JobQueue::new()?;
+        let mut job_ctx = host::SlotContext::current();
+        job_ctx.egress = Some(Arc::clone(&relay));
+        let jobs = JobQueue::with_context(job_ctx)?;
 
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
@@ -564,6 +665,7 @@ impl MainProcess {
             process: writer,
             process_link: 0,
             egress_relay: relay,
+            _egress_registration: egress_registration,
             watchdog: Watchdog::new(launch.engine_config.worker.watchdog_timeout)?,
             launch,
             lifecycle: Lifecycle::Starting,
@@ -621,6 +723,7 @@ impl MainProcess {
             )),
             ending: None,
             terminated: false,
+            sticky_fault: false,
         })
     }
 
@@ -1035,6 +1138,7 @@ impl MainProcess {
             return Err(Failed {
                 error,
                 engine: self.engine.take().map(Box::new),
+                sticky_fault: self.sticky_fault,
             });
         }
 

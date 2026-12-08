@@ -12,6 +12,7 @@ use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
 
 use super::MainProcess;
+use super::host::SlotContext;
 
 /// Number of persistent worker threads handling concurrent `HandleBytes` and `FormatEvents` RPCs.
 pub(in crate::process) const WORK_POOL_THREADS: usize = 16;
@@ -129,19 +130,20 @@ pub(crate) struct JobQueue {
     work_pool: Sender<Task>,
     admin_pool: Sender<Task>,
     query_pool: Sender<Task>,
+    context: SlotContext,
 }
 
 impl JobQueue {
-    /// Starts the serialized operations thread and persistent RPC/admin/query worker pools.
-    pub(crate) fn new() -> Result<Self> {
+    /// Starts the serialized operations thread and persistent worker pools bound to `context`.
+    pub(crate) fn with_context(context: SlotContext) -> Result<Self> {
         let completed = crossbeam_channel::unbounded::<Done>();
-        let operations =
-            spawn_pool("operations", 1, &completed.0).context("starting the operations thread")?;
-        let work_pool = spawn_pool("work-pool", WORK_POOL_THREADS, &completed.0)
+        let operations = spawn_pool("operations", 1, &completed.0, &context)
+            .context("starting the operations thread")?;
+        let work_pool = spawn_pool("work-pool", WORK_POOL_THREADS, &completed.0, &context)
             .context("starting the engine work pool")?;
-        let admin_pool =
-            spawn_pool("admin-pool", 1, &completed.0).context("starting the engine admin pool")?;
-        let query_pool = spawn_pool("query-pool", QUERY_POOL_THREADS, &completed.0)
+        let admin_pool = spawn_pool("admin-pool", 1, &completed.0, &context)
+            .context("starting the engine admin pool")?;
+        let query_pool = spawn_pool("query-pool", QUERY_POOL_THREADS, &completed.0, &context)
             .context("starting the engine query pool")?;
         Ok(Self {
             completed,
@@ -149,6 +151,7 @@ impl JobQueue {
             work_pool,
             admin_pool,
             query_pool,
+            context,
         })
     }
 
@@ -201,9 +204,11 @@ impl JobQueue {
             }),
             Lane::Detached(name) => {
                 let done = self.completed.0.clone();
+                let context = self.context.clone();
                 std::thread::Builder::new()
                     .name(name.to_owned())
                     .spawn(move || {
+                        let _slot_ctx = context.enter();
                         let output = job.run();
                         if J::NOTIFY {
                             let _ = done.send(Box::new(FinishedJob::<J>(output)));
@@ -221,12 +226,19 @@ impl JobQueue {
     }
 }
 
-/// Spawns `count` worker threads reading from one shared queue and sending completions to `done`.
-fn spawn_pool(name: &str, count: usize, done: &Sender<Done>) -> Result<Sender<Task>> {
+/// Spawns `count` worker threads reading from one shared queue and sending completions to `done`,
+/// each entering `context` for its lifetime.
+fn spawn_pool(
+    name: &str,
+    count: usize,
+    done: &Sender<Done>,
+    context: &SlotContext,
+) -> Result<Sender<Task>> {
     let (tx, rx) = crossbeam_channel::unbounded::<Task>();
     for idx in 0..count {
         let rx = rx.clone();
         let done = done.clone();
+        let context = context.clone();
         let thread_name = if count == 1 {
             name.to_owned()
         } else {
@@ -235,6 +247,7 @@ fn spawn_pool(name: &str, count: usize, done: &Sender<Done>) -> Result<Sender<Ta
         std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
+                let _slot_ctx = context.enter();
                 for job in rx {
                     if let Some(finished) = job.execute()
                         && done.send(finished).is_err()
@@ -354,7 +367,7 @@ mod tests {
 
     #[test]
     fn serial_lane_preserves_fifo_order_and_silent_jobs_skip_notifications() {
-        let queue = JobQueue::new().expect("job queue starts");
+        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
         let log = Arc::new(Mutex::new(Vec::new()));
 
         // Silent job runs first on the serial lane without emitting a completion.
@@ -388,7 +401,7 @@ mod tests {
 
     #[test]
     fn detached_lane_and_control_handle_deliver_completions() {
-        let queue = JobQueue::new().expect("job queue starts");
+        let queue = JobQueue::with_context(SlotContext::default()).expect("job queue starts");
         let ran = Arc::new(Mutex::new(Vec::new()));
 
         let ran_detached = Arc::clone(&ran);

@@ -11,10 +11,12 @@
 //! (`ops::external`). The tensor holds the storage's lease ([`Storage::lease`]), and so does a
 //! graph captured over it, so the storage is released only once both are gone.
 
+use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
-use platform::private::{self, PrivateAllocation};
+use platform::private::{self, PrivateAllocation, PrivateReservation};
+use platform::runtime::{EpochId, SlabLease};
 use platform::{
     DeviceAllocation, DeviceId, DeviceRange, DualMapping, HostRegistration, Lease, PeerMapping,
     Protection, Quiet, ReadWrite, SegmentKind, SegmentedMapping,
@@ -24,6 +26,31 @@ use tensor::{DType, Shape, Tensor};
 use crate::error::{Error, Result};
 
 use service::lock;
+
+/// Owns a [`DualMapping`] alongside per-segment and parked [`SlabLease`] + [`PrivateReservation`]
+/// guards for process-local segments backed by the resident host's [`platform::runtime::SlabPool`].
+///
+/// Field drop order is load-bearing: `mapping` drops FIRST (running `cuMemUnmap` and dropping its
+/// `Arc<PhysicalAllocation>` clones while `SlabLease` keeps the pool's `Arc` refcount `>= 1`,
+/// avoiding `cuMemRelease`), and then `segment_slabs` / `parked_slabs` return every slab to
+/// `SlabPool`'s free list and release exact `Item::Private` reservations.
+struct DualMappingState {
+    mapping: DualMapping,
+    segment_slabs: Vec<Option<(SlabLease, PrivateReservation)>>,
+    parked_slabs: VecDeque<Option<(SlabLease, PrivateReservation)>>,
+}
+
+impl DualMappingState {
+    fn new(mapping: DualMapping, segment_count: usize) -> Self {
+        let mut segment_slabs = Vec::with_capacity(segment_count);
+        segment_slabs.resize_with(segment_count, || None);
+        Self {
+            mapping,
+            segment_slabs,
+            parked_slabs: VecDeque::new(),
+        }
+    }
+}
 
 /// One allocation owned by the worker: device storage, or a mapping of storage another process
 /// created.
@@ -64,7 +91,7 @@ enum Kind {
         /// The reserved kernel-facing range (including guard holes), as the mapping stated it at
         /// its reservation; the reservation never moves, so it is read without the mapping's lock.
         range: DeviceRange,
-        mapping: Mutex<DualMapping>,
+        mapping: Mutex<DualMappingState>,
     },
 }
 
@@ -72,51 +99,12 @@ enum Kind {
 ///
 /// Bounding each registration slice to <= 64 MiB (or one exact LCM quantum of `unit_bytes` and
 /// the OS page size when larger, e.g. 122.8 MiB for 16,097,280 B GDN units on 64 KiB pages)
-/// prevents a single `cuMemHostRegister` call from holding Linux `mmap_lock` and `driver_gate`
-/// for tens of milliseconds during live switch-time host attachment.
+/// keeps each `cuMemHostRegister` call brief under the in-process `driver_gate`.
 const HOST_REGISTER_CHUNK_BYTES: usize = 64 << 20;
-
-/// Process-local gate serializing individual `cuMemHostRegister` slices across local rank threads
-/// and enforcing closed-loop `<= 20%` aggregate duty-cycle pacing (`4 * dt`, capped at 40 ms)
-/// whenever [`platform::live_release_pacing_active`] is true (switch-time live host attachment),
-/// while running at 100% full speed with zero sleep during cold start.
-///
-/// Lock order: `extend_lock < HOST_REGISTER_GATE < driver_gate < CUDA driver locks`.
-static HOST_REGISTER_GATE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-
-/// Runs one `cuMemHostRegister` slice under `HOST_REGISTER_GATE`, enforcing the process-wide
-/// `<= 20%` aggregate duty cycle whenever live-release pacing is active. Never holds any lock
-/// while sleeping.
-fn run_paced_host_register<R>(op: impl FnOnce() -> R) -> R {
-    let mut next_allowed = loop {
-        let guard = lock(&HOST_REGISTER_GATE);
-        if platform::live_release_pacing_active()
-            && let Some(until) = *guard
-        {
-            let now = std::time::Instant::now();
-            if until > now {
-                let wait = until - now;
-                drop(guard);
-                std::thread::sleep(wait);
-                continue;
-            }
-        }
-        break guard;
-    };
-    let started = std::time::Instant::now();
-    let out = op();
-    if platform::live_release_pacing_active() {
-        let delay = platform::live_release_pace_delay(started.elapsed());
-        *next_allowed = (!delay.is_zero()).then(|| std::time::Instant::now() + delay);
-    } else {
-        *next_allowed = None;
-    }
-    out
-}
 
 /// Non-destructively faults physical pages and installs page-table entries for
 /// `[pointer, pointer + len)` on the calling thread's NUMA node BEFORE entering
-/// `HOST_REGISTER_GATE` and `driver_gate` for `cuMemHostRegister_v2`.
+/// `driver_gate` for `cuMemHostRegister_v2`.
 ///
 /// On Linux `memfd`, newly extended tail pages are sparse holes until first fault; moving kernel
 /// page allocation and zero-fill out of `cuMemHostRegister_v2` avoids holding `driver_gate`
@@ -224,52 +212,16 @@ struct SharedMap {
 impl Drop for HostMapping {
     fn drop(&mut self) {
         // Drain registered slices explicitly BEFORE `_memory` (`SharedMap`) drops and unmaps
-        // the virtual address range. Multi-slice host KV mappings (up to 147 GiB across 4 ranks)
-        // unregister each <= 64 MiB / 122.8 MiB slice through `HOST_REGISTER_GATE` with
-        // closed-loop `4 * dt` pacing (<= 20% aggregate RM duty cycle) so switch teardown on a
-        // retiring predecessor never locks out the newly promoted live engine's CUDA driver.
+        // the virtual address range.
         let slices = {
             let mut state = lock(&self.registrations);
             state.registered_bytes = 0;
             std::mem::take(&mut state.slices)
         };
-        let slice_count = slices.len();
-        let multi_slice = slice_count > 1;
-        for (idx, (_, registration)) in slices.into_iter().enumerate() {
-            if multi_slice {
-                run_paced_host_unregister(|| drop(registration));
-                if idx + 1 < slice_count {
-                    std::thread::yield_now();
-                }
-            } else {
-                drop(registration);
-            }
+        for (_, registration) in slices {
+            drop(registration);
         }
     }
-}
-
-/// Runs one `cuMemHostUnregister` slice under `HOST_REGISTER_GATE` with closed-loop `4 * dt`
-/// pacing (capped at 40 ms) unconditionally for multi-slice KV host regions, because a retiring
-/// predecessor process tears down its temporary host regions right alongside the newly promoted
-/// live engine sharing the same GPUs and kernel RM lock.
-fn run_paced_host_unregister(op: impl FnOnce()) {
-    let mut next_allowed = loop {
-        let guard = lock(&HOST_REGISTER_GATE);
-        if let Some(until) = *guard {
-            let now = std::time::Instant::now();
-            if until > now {
-                let wait = until - now;
-                drop(guard);
-                std::thread::sleep(wait);
-                continue;
-            }
-        }
-        break guard;
-    };
-    let started = std::time::Instant::now();
-    op();
-    let delay = platform::live_release_pace_delay(started.elapsed());
-    *next_allowed = (!delay.is_zero()).then(|| std::time::Instant::now() + delay);
 }
 
 impl Drop for SharedMap {
@@ -347,21 +299,19 @@ impl HostMapping {
         while cursor < register_len {
             let slice_len = (register_len - cursor).min(chunk_bytes);
             let slice_ptr = pointer.wrapping_add(cursor);
-            // Pre-fault backing memfd pages outside `HOST_REGISTER_GATE` and `driver_gate` so
-            // kernel page allocation and zero-fill never block live collective decode.
+            // Pre-fault backing memfd pages outside `driver_gate` so kernel page allocation and
+            // zero-fill never block live collective decode.
             prefault_host_slice(slice_ptr, slice_len, writable);
-            let registration = run_paced_host_register(|| {
-                // SAFETY: `[cursor, cursor + slice_len)` lies within `memory`, which outlives
-                // every registration because `registrations` is declared before `_memory` and
-                // drops first, and slices are strictly disjoint.
-                unsafe {
-                    if read_only {
-                        HostRegistration::read_only(device, slice_ptr, slice_len)
-                    } else {
-                        HostRegistration::new(device, slice_ptr, slice_len)
-                    }
+            // SAFETY: `[cursor, cursor + slice_len)` lies within `memory`, which outlives
+            // every registration because `registrations` is declared before `_memory` and
+            // drops first, and slices are strictly disjoint.
+            let registration = unsafe {
+                if read_only {
+                    HostRegistration::read_only(device, slice_ptr, slice_len)
+                } else {
+                    HostRegistration::new(device, slice_ptr, slice_len)
                 }
-            })?;
+            }?;
             slices.push((cursor, registration));
             cursor += slice_len;
             if cursor < register_len {
@@ -404,23 +354,21 @@ impl HostMapping {
         while cursor < clamped {
             let slice_len = (clamped - cursor).min(self.chunk_bytes);
             let pointer = (self.address as *mut u8).wrapping_add(cursor);
-            // Pre-fault backing memfd pages outside `HOST_REGISTER_GATE` and `driver_gate` so
-            // kernel page allocation and zero-fill never block live collective decode.
+            // Pre-fault backing memfd pages outside `driver_gate` so kernel page allocation and
+            // zero-fill never block live collective decode.
             prefault_host_slice(pointer, slice_len, !read_only);
-            let registration = run_paced_host_register(|| {
-                // SAFETY: `cursor + slice_len <= self.total_bytes`, so
-                // `[base + cursor, base + cursor + slice_len)` lies strictly inside `_memory`,
-                // outlives this registration (`registrations` drops before `_memory`), and does
-                // not overlap any earlier slice in `state.slices` because `extend_lock` serializes
-                // growth.
-                unsafe {
-                    if read_only {
-                        HostRegistration::read_only(device, pointer, slice_len)
-                    } else {
-                        HostRegistration::new(device, pointer, slice_len)
-                    }
+            // SAFETY: `cursor + slice_len <= self.total_bytes`, so
+            // `[base + cursor, base + cursor + slice_len)` lies strictly inside `_memory`,
+            // outlives this registration (`registrations` drops before `_memory`), and does
+            // not overlap any earlier slice in `state.slices` because `extend_lock` serializes
+            // growth.
+            let registration = unsafe {
+                if read_only {
+                    HostRegistration::read_only(device, pointer, slice_len)
+                } else {
+                    HostRegistration::new(device, pointer, slice_len)
                 }
-            })?;
+            }?;
             let next_cursor = cursor + slice_len;
             {
                 let mut state = lock(&self.registrations);
@@ -556,7 +504,7 @@ impl Storage {
             kind: Kind::DualSegmented {
                 device,
                 range,
-                mapping: Mutex::new(mapping),
+                mapping: Mutex::new(DualMappingState::new(mapping, segments.len())),
             },
         }))
     }
@@ -567,7 +515,9 @@ impl Storage {
     pub(crate) fn create_segment(&self, index: usize) -> Result<OwnedFd> {
         match &self.kind {
             Kind::Segmented { mapping, .. } => Ok(lock(mapping).create(index)?),
-            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).create_segment(index)?),
+            Kind::DualSegmented { mapping, .. } => {
+                Ok(lock(mapping).mapping.create_segment(index)?)
+            }
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -576,11 +526,65 @@ impl Storage {
     /// mapping (e.g., ephemeral `MutableArena` segments that are never retained at StorageServer).
     pub(crate) fn create_segment_local(&self, index: usize) -> Result<()> {
         match &self.kind {
-            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).create_segment_local(index)?),
+            Kind::DualSegmented { mapping, .. } => {
+                Ok(lock(mapping).mapping.create_segment_local(index)?)
+            }
             _ => Err(Error::Invariant(
                 "local segment allocation requires a dual-segmented storage".into(),
             )),
         }
+    }
+
+    /// Maps process-local physical slabs from the resident host's [`platform::runtime::SlabPool`]
+    /// into segment `index` at `offset = 0` (`DualMapping::map_allocation_segments`) when a
+    /// `DeviceRuntime` with physical VMM slabs is active, eliminating `cuMemCreate` /
+    /// `cuMemRelease` churn across epoch handoffs; falls back to [`Self::create_segment_local`]
+    /// otherwise.
+    pub(crate) fn create_segment_local_pooled(
+        &self,
+        index: usize,
+        epoch: u64,
+        bytes: usize,
+    ) -> Result<()> {
+        let Kind::DualSegmented {
+            device, mapping, ..
+        } = &self.kind
+        else {
+            return Err(Error::Invariant(
+                "local segment allocation requires a dual-segmented storage".into(),
+            ));
+        };
+        if bytes > 0
+            && let Some(runtime) = crate::process::control::host::current_runtime()
+        {
+            let pool = runtime.slab_pool();
+            let lease = match pool.slab_bytes(*device) {
+                Ok(slab_bytes) if slab_bytes > 0 && bytes.is_multiple_of(slab_bytes) => {
+                    pool.acquire_slabs(EpochId(epoch), *device, bytes / slab_bytes)?
+                }
+                _ => pool.acquire_sized(EpochId(epoch), *device, bytes, 1)?,
+            };
+            let allocs: Option<Vec<Arc<platform::PhysicalAllocation>>> = lease
+                .slabs()
+                .iter()
+                .map(|slab| slab.physical_allocation())
+                .collect();
+            if let Some(allocs) = allocs {
+                // Pre-book exact `Item::Private` bytes OUTSIDE `mapping` mutex because accounting
+                // re-enters `StorageClient`. `CudaSlabAllocator` uses `PhysicalAllocation::create`
+                // (counted in `platform::created_bytes`), so `NvmlPresence::Excluded` prevents
+                // double-counting against NVML diffs.
+                let reservation =
+                    private::reserve(*device, bytes as u64, private::NvmlPresence::Excluded)?;
+                let mut state = lock(mapping);
+                state.mapping.map_allocation_segments(&[(index, allocs)])?;
+                if let Some(slot) = state.segment_slabs.get_mut(index) {
+                    *slot = Some((lease, reservation));
+                }
+                return Ok(());
+            }
+        }
+        self.create_segment_local(index)
     }
 
     /// Creates `bytes` of storage of this process alone at the start of segment `index`, whose
@@ -592,7 +596,7 @@ impl Storage {
         match &self.kind {
             Kind::Segmented { mapping, .. } => Ok(lock(mapping).create_within(index, bytes)?),
             Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).create_segment_within(index, bytes)?)
+                Ok(lock(mapping).mapping.create_segment_within(index, bytes)?)
             }
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
@@ -605,7 +609,9 @@ impl Storage {
     pub(crate) fn import_segments(&self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
         match &self.kind {
             Kind::Segmented { mapping, .. } => Ok(lock(mapping).import_many(imports)?),
-            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).import_segments(imports)?),
+            Kind::DualSegmented { mapping, .. } => {
+                Ok(lock(mapping).mapping.import_segments(imports)?)
+            }
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -614,12 +620,29 @@ impl Storage {
     /// then releases their physical handles outside the mapping mutex. The caller has retired
     /// every device access to them.
     pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {
-        let released = match &self.kind {
-            Kind::Segmented { mapping, .. } => lock(mapping).take_release_many(indices)?,
-            Kind::DualSegmented { mapping, .. } => lock(mapping).take_release_segments(indices)?,
+        let (released, released_slabs) = match &self.kind {
+            Kind::Segmented { mapping, .. } => {
+                (lock(mapping).take_release_many(indices)?, Vec::new())
+            }
+            Kind::DualSegmented { mapping, .. } => {
+                let mut state = lock(mapping);
+                let batch = state.mapping.take_release_segments(indices)?;
+                let mut slabs = Vec::new();
+                for &idx in indices {
+                    if let Some(entry) = state.segment_slabs.get_mut(idx).and_then(Option::take) {
+                        slabs.push(entry);
+                    }
+                }
+                (batch, slabs)
+            }
             _ => return Err(Error::Invariant("the storage is not segmented".into())),
         };
-        Ok(released.release()?)
+        // Release `DualMapping`'s `Arc<PhysicalAllocation>` clones BEFORE dropping `released_slabs`
+        // so slab-backed segments stay refcount >= 1 in `SlabPool` (0 `cuMemRelease`), then drop
+        // `SlabLease` + `PrivateReservation` outside any mapping mutex.
+        let result = released.release();
+        drop(released_slabs);
+        Ok(result?)
     }
 
     /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
@@ -633,7 +656,16 @@ impl Storage {
     ) -> Result<()> {
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).move_segments_range(src_start, dst_start, count)?)
+                let mut state = lock(mapping);
+                state
+                    .mapping
+                    .move_segments_range(src_start, dst_start, count)?;
+                for k in 0..count {
+                    let src_idx = src_start + count - 1 - k;
+                    let dst_idx = dst_start + k;
+                    state.segment_slabs[dst_idx] = state.segment_slabs[src_idx].take();
+                }
+                Ok(())
             }
             _ => Err(Error::Invariant(
                 "segment range migration requires a dual-segmented storage".into(),
@@ -652,7 +684,23 @@ impl Storage {
     ) -> Result<()> {
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).park_range(start, count, front, reverse)?)
+                let mut state = lock(mapping);
+                state.mapping.park_range(start, count, front, reverse)?;
+                let mut moved: Vec<Option<(SlabLease, PrivateReservation)>> = (start
+                    ..start + count)
+                    .map(|idx| state.segment_slabs[idx].take())
+                    .collect();
+                if reverse {
+                    moved.reverse();
+                }
+                for item in moved {
+                    if front {
+                        state.parked_slabs.push_front(item);
+                    } else {
+                        state.parked_slabs.push_back(item);
+                    }
+                }
+                Ok(())
             }
             _ => Err(Error::Invariant(
                 "segment parking requires a dual-segmented storage".into(),
@@ -666,7 +714,19 @@ impl Storage {
     pub(crate) fn map_parked_indices(&self, start: usize, parked_indices: &[usize]) -> Result<()> {
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
-                Ok(lock(mapping).map_parked_indices(start, parked_indices)?)
+                let mut state = lock(mapping);
+                state.mapping.map_parked_indices(start, parked_indices)?;
+                let mut slots: Vec<Option<Option<(SlabLease, PrivateReservation)>>> =
+                    state.parked_slabs.drain(..).map(Some).collect();
+                for (k, &parked_idx) in parked_indices.iter().enumerate() {
+                    if let Some(entry) = slots.get_mut(parked_idx).and_then(Option::take) {
+                        state.segment_slabs[start + k] = entry;
+                    }
+                }
+                for remaining in slots.into_iter().flatten() {
+                    state.parked_slabs.push_back(remaining);
+                }
+                Ok(())
             }
             _ => Err(Error::Invariant(
                 "free-pool mapping requires a dual-segmented storage".into(),
@@ -678,24 +738,56 @@ impl Storage {
     /// (`front = false` pops from the back first) outside the mapping mutex and returns how many
     /// handles were released.
     pub(crate) fn release_parked(&self, count: usize, front: bool) -> Result<usize> {
-        let (released, batch) = match &self.kind {
-            Kind::DualSegmented { mapping, .. } => lock(mapping).take_release_parked(count, front),
+        let (released, batch, released_slabs) = match &self.kind {
+            Kind::DualSegmented { mapping, .. } => {
+                let mut state = lock(mapping);
+                let (released, batch) = state.mapping.take_release_parked(count, front);
+                let mut slabs = Vec::new();
+                for _ in 0..released {
+                    let popped = if front {
+                        state.parked_slabs.pop_front()
+                    } else {
+                        state.parked_slabs.pop_back()
+                    };
+                    if let Some(Some(entry)) = popped {
+                        slabs.push(entry);
+                    }
+                }
+                (released, batch, slabs)
+            }
             _ => {
                 return Err(Error::Invariant(
                     "free-pool release requires a dual-segmented storage".into(),
                 ));
             }
         };
-        batch.release()?;
+        let res = batch.release();
+        drop(released_slabs);
+        res?;
         Ok(released)
     }
 
     /// Releases parked physical handles at the given indices in the [`DualMapping`] shared free
     /// pool outside the mapping mutex and returns how many handles were released.
     pub(crate) fn release_parked_indices(&self, indices: &[usize]) -> Result<usize> {
-        let (released, batch) = match &self.kind {
+        let (released, batch, released_slabs) = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
-                lock(mapping).take_release_parked_indices(indices)
+                let mut state = lock(mapping);
+                let mut sorted: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| idx < state.parked_slabs.len())
+                    .collect();
+                sorted.sort_unstable_by(|a, b| b.cmp(a));
+                sorted.dedup();
+                let (released, batch) = state.mapping.take_release_parked_indices(indices);
+                let mut slabs = Vec::new();
+                for idx in sorted {
+                    if let Some(Some(entry)) = state.parked_slabs.remove(idx) {
+                        slabs.push(entry);
+                    }
+                }
+                (released, batch, slabs)
             }
             _ => {
                 return Err(Error::Invariant(
@@ -703,7 +795,9 @@ impl Storage {
                 ));
             }
         };
-        batch.release()?;
+        let res = batch.release();
+        drop(released_slabs);
+        res?;
         Ok(released)
     }
 
@@ -719,7 +813,11 @@ impl Storage {
                 // SAFETY: `Arc<Self>` keeps `DualMapping` and both of its VA reservations alive
                 // until every write lease drops.
                 Ok(unsafe {
-                    lock(mapping).write_lease_at_with(Arc::clone(self), kernel_offset, bytes)
+                    lock(mapping).mapping.write_lease_at_with(
+                        Arc::clone(self),
+                        kernel_offset,
+                        bytes,
+                    )
                 }?)
             }
             _ => Err(Error::State(
@@ -732,7 +830,7 @@ impl Storage {
     pub(crate) fn segment_mapped(&self, index: usize) -> Result<bool> {
         match &self.kind {
             Kind::Segmented { mapping, .. } => Ok(lock(mapping).is_mapped(index)),
-            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).is_mapped(index)),
+            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).mapping.is_mapped(index)),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }

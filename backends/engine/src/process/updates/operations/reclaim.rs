@@ -50,15 +50,81 @@ pub(crate) enum ReclaimSignal {
     LiftReclaim { gpu: [u8; 16] },
 }
 
-/// Background watcher polling the head's Storage Server socket for `Event::Reclaim` and
-/// `Event::LiftReclaim` without holding the head mutex while sleeping.
+/// Background watcher polling the head's Storage Server socket for `Event::Reclaim`,
+/// `Event::LiftReclaim`, and same-PID `Event::LocalCopy` without holding the head mutex while
+/// sleeping.
 pub(crate) struct ReclaimWatch {
     stop: UnixStream,
     thread: Option<JoinHandle<()>>,
+    local_copy_tx: Option<Sender<(u64, Vec<storage::protocol::Span>)>>,
+    local_copy_thread: Option<JoinHandle<()>>,
+}
+
+/// Resolves `spans` against `registry` and executes them through `runtime.copy_engine()` at
+/// `CopyPriority::Critical`.
+///
+/// Returns `(ok, fallback)`:
+/// - `(true, false)` when every span resolved locally and finished on the device copy stream;
+/// - `(false, true)` when no runtime is active or any span is non-local / unregistered so the
+///   Storage Server falls back cleanly to the Transfer Server;
+/// - `(false, false)` when the local copy itself failed on the device stream.
+pub(crate) fn execute_local_copy_with(
+    runtime: Option<&dyn platform::runtime::DeviceRuntime>,
+    registry: &crate::storage::pool::local_copy::DeviceBufferRegistry,
+    spans: &[storage::protocol::Span],
+) -> (bool, bool) {
+    let Some(runtime) = runtime else {
+        return (false, true);
+    };
+    let Some(plan) = registry.resolve_spans(spans) else {
+        return (false, true);
+    };
+    let ops: Vec<platform::runtime::CopyOp> = plan
+        .ops
+        .iter()
+        .map(|op| platform::runtime::CopyOp {
+            src_device: op.src_device,
+            src_ptr: op.src_ptr,
+            dst_device: op.dst_device,
+            dst_ptr: op.dst_ptr,
+            bytes: op.bytes,
+        })
+        .collect();
+    let total_bytes = plan.total_bytes;
+    // SAFETY: `plan` pins every source and destination backing storage keepalive across both
+    // `submit_ops` and `ticket.wait()`, and `resolve_spans` verified exact byte bounds.
+    let result = unsafe {
+        runtime
+            .copy_engine()
+            .submit_ops(&ops, platform::runtime::CopyPriority::Critical)
+    }
+    .and_then(platform::runtime::CopyTicket::wait);
+    drop(plan);
+    match result {
+        Ok(()) => {
+            tracing::debug!(
+                ops = ops.len(),
+                bytes = total_bytes,
+                "completed in-process LocalCopy via CopyEngine"
+            );
+            (true, false)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                ops = ops.len(),
+                bytes = total_bytes,
+                "in-process LocalCopy failed on CopyEngine"
+            );
+            (false, false)
+        }
+    }
 }
 
 impl ReclaimWatch {
-    /// Starts watching `head` for unsolicited reclaim events, invoking `deliver` on each signal.
+    /// Starts watching `head` for unsolicited reclaim and same-PID `LocalCopy` events, invoking
+    /// `deliver` on each reclaim signal and executing `Event::LocalCopy` on a dedicated copy
+    /// worker thread so reclaim polling never blocks on P2P transfers.
     pub(crate) fn start(
         head: &Arc<Mutex<StorageClient>>,
         deliver: impl Fn(ReclaimSignal) + Send + 'static,
@@ -67,10 +133,43 @@ impl ReclaimWatch {
         let (stop, stopped) =
             UnixStream::pair().context("creating stop socket pair for head reclaim watcher")?;
         let weak: Weak<Mutex<StorageClient>> = Arc::downgrade(head);
+        let slot_ctx = crate::process::control::host::SlotContext::current();
 
+        let (local_copy_tx, local_copy_rx) =
+            crossbeam_channel::unbounded::<(u64, Vec<storage::protocol::Span>)>();
+        let copy_weak = Weak::clone(&weak);
+        let copy_ctx = slot_ctx.clone();
+        let local_copy_thread = std::thread::Builder::new()
+            .name("head-local-copy".into())
+            .spawn(move || {
+                let _ctx = copy_ctx.enter();
+                for (number, spans) in local_copy_rx {
+                    let runtime = crate::process::control::host::current_runtime();
+                    let (ok, fallback) = execute_local_copy_with(
+                        runtime.as_deref(),
+                        crate::storage::pool::local_copy::host_buffers(),
+                        &spans,
+                    );
+                    if let Some(head) = copy_weak.upgrade()
+                        && let Err(error) = lock(&head).local_copy_done(number, ok, fallback)
+                    {
+                        tracing::warn!(
+                            number,
+                            ok,
+                            fallback,
+                            %error,
+                            "reporting LocalCopyDone to Storage Server failed"
+                        );
+                    }
+                }
+            })
+            .context("spawning head local-copy executor thread")?;
+
+        let watch_copy_tx = local_copy_tx.clone();
         let thread = std::thread::Builder::new()
             .name("head-reclaim-watch".into())
             .spawn(move || {
+                let _ctx = slot_ctx.enter();
                 // Poll with a short timeout so any event already read into `Client::events` during
                 // a synchronous head RPC (`grant`/`withdraw`) is still noticed promptly.
                 const POLL_MS: libc::c_int = 100;
@@ -114,6 +213,9 @@ impl ReclaimWatch {
                                     Event::LiftReclaim { gpu } => {
                                         deliver(ReclaimSignal::LiftReclaim { gpu });
                                     }
+                                    Event::LocalCopy { number, spans } => {
+                                        let _ = watch_copy_tx.send((number, spans));
+                                    }
                                     _ => {}
                                 }
                             }
@@ -137,6 +239,8 @@ impl ReclaimWatch {
         Ok(Self {
             stop,
             thread: Some(thread),
+            local_copy_tx: Some(local_copy_tx),
+            local_copy_thread: Some(local_copy_thread),
         })
     }
 }
@@ -145,6 +249,10 @@ impl Drop for ReclaimWatch {
     fn drop(&mut self) {
         let _ = self.stop.shutdown(std::net::Shutdown::Both);
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        drop(self.local_copy_tx.take());
+        if let Some(thread) = self.local_copy_thread.take() {
             let _ = thread.join();
         }
     }
@@ -821,26 +929,14 @@ fn release_region_tail(
             )
         };
         let steps = reclaim_release_steps(start_owned, keep_owned, MAX_RECLAIM_RELEASE_CHUNK);
-        let _pace = platform::enter_live_release_pacing();
-        for (idx, chunk_keep) in steps.iter().copied().enumerate() {
-            let chunk_started = Instant::now();
+        for chunk_keep in steps.iter().copied() {
             ctx.binding.release_segments_bounded(
                 &candidate.groups,
                 candidate.number,
                 chunk_keep,
                 bounded_mapped,
             )?;
-            if idx + 1 < steps.len() {
-                // Give TransferServer's async fabric-handle releases (in a separate OS process
-                // sharing the kernel RM lock) and live serving steps clean breathing room between
-                // <= 32-segment tail chunks.
-                let breath = chunk_started
-                    .elapsed()
-                    .clamp(Duration::from_millis(15), Duration::from_millis(120));
-                std::thread::sleep(breath);
-            }
         }
-        drop(_pace);
         ctx.binding
             .place_peers(&mut lock(ctx.head), Some(&candidate.groups))?;
         if let Some(peer_region) = dual_peer {
@@ -2318,10 +2414,7 @@ fn ensure_switch_host_attached(
         }
     }
 
-    let attach_result = {
-        let _pace = platform::enter_live_release_pacing();
-        binding.attach_temporary_host_parts(&raw_attachments, &entries)
-    };
+    let attach_result = binding.attach_temporary_host_parts(&raw_attachments, &entries);
     if let Err(error) = attach_result {
         if !newly_recorded.is_empty() {
             let names: Vec<String> = newly_recorded
@@ -2437,10 +2530,7 @@ pub(crate) fn detach_switch_host(
     let _ = ask(schedulers, |reply| {
         Message::DetachHost(classes.clone(), reply)
     });
-    let detach_result = {
-        let _pace = platform::enter_live_release_pacing();
-        binding.detach_temporary_host_parts(&names)
-    };
+    let detach_result = binding.detach_temporary_host_parts(&names);
     if let Err(error) = detach_result {
         tracing::warn!(%error, "detaching temporary switch host parts on ranks failed");
     }
@@ -2591,5 +2681,112 @@ mod tests {
             reclaim_release_steps(150, 50, MAX_RECLAIM_RELEASE_CHUNK),
             vec![118, 86, 54, 50]
         );
+    }
+
+    #[test]
+    fn execute_local_copy_with_submits_critical_p2p_ops_and_falls_back_cleanly() {
+        use crate::storage::pool::local_copy::{DeviceBufferRegistry, LiveDeviceBuffer};
+        use platform::DeviceId;
+        use platform::runtime::{CopyOp, CopyPriority, DeviceKind, MockRuntime, RuntimeConfig};
+        use storage::protocol::{Region, Span};
+        use storage::{Key, Location};
+
+        let rt = MockRuntime::open(
+            DeviceKind::Cpu,
+            &RuntimeConfig {
+                devices: vec![DeviceId(0), DeviceId(1)],
+                slab_bytes: None,
+                preallocate_bytes: Vec::new(),
+            },
+        )
+        .expect("open MockRuntime");
+
+        let registry = Arc::new(DeviceBufferRegistry::new());
+        let gpu0 = [0x11u8; 16];
+        let gpu1 = [0x22u8; 16];
+        let k_src = Key([0xAAu8; 32]);
+        let k_dst = Key([0xBBu8; 32]);
+
+        let _src_reg = registry.register(
+            k_src,
+            LiveDeviceBuffer::new(DeviceId(0), gpu0, 0x1000_0000, None, 4096, Arc::new(())),
+        );
+        // Destination is DualReadOnly with a distinct base-private write alias.
+        let _dst_reg = registry.register(
+            k_dst,
+            LiveDeviceBuffer::new(
+                DeviceId(1),
+                gpu1,
+                0x2000_0000,
+                Some(0x3000_0000),
+                4096,
+                Arc::new(()),
+            ),
+        );
+
+        let span = Span {
+            source: Region::Tensor {
+                key: k_src,
+                at: Some(Location::Device { gpu: gpu0 }),
+            },
+            source_offset: 256,
+            destination: Region::Tensor {
+                key: k_dst,
+                at: Some(Location::Device { gpu: gpu1 }),
+            },
+            destination_offset: 512,
+            bytes: 1024,
+            rows: 0,
+            source_pitch: 0,
+            destination_pitch: 0,
+        };
+
+        // 1. Live buffers + runtime -> executes at Critical priority onto dst write alias.
+        assert_eq!(
+            execute_local_copy_with(Some(&rt), &registry, std::slice::from_ref(&span)),
+            (true, false)
+        );
+        assert_eq!(
+            rt.recorded_copy_ops(),
+            vec![(
+                CopyPriority::Critical,
+                CopyOp {
+                    src_device: DeviceId(0),
+                    src_ptr: 0x1000_0100,
+                    dst_device: DeviceId(1),
+                    dst_ptr: 0x3000_0200,
+                    bytes: 1024,
+                }
+            )]
+        );
+
+        // 2. Missing runtime -> clean fallback.
+        assert_eq!(
+            execute_local_copy_with(None, &registry, &[span]),
+            (false, true)
+        );
+
+        // 3. Unregistered destination key -> clean fallback with zero additional ops.
+        let missing_span = Span {
+            source: Region::Tensor {
+                key: k_src,
+                at: Some(Location::Device { gpu: gpu0 }),
+            },
+            source_offset: 0,
+            destination: Region::Tensor {
+                key: Key([0xCCu8; 32]),
+                at: Some(Location::Device { gpu: gpu1 }),
+            },
+            destination_offset: 0,
+            bytes: 128,
+            rows: 0,
+            source_pitch: 0,
+            destination_pitch: 0,
+        };
+        assert_eq!(
+            execute_local_copy_with(Some(&rt), &registry, &[missing_span]),
+            (false, true)
+        );
+        assert_eq!(rt.recorded_copy_ops().len(), 1);
     }
 }

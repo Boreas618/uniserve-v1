@@ -49,6 +49,7 @@ pub fn record<T, E>(
     forward: impl FnOnce() -> std::result::Result<T, E>,
 ) -> (std::result::Result<T, E>, Recording) {
     install_kernels();
+    let _scope = ops::current_scope().is_none().then(|| meta_scope().enter());
     let context = ops::Context::meta(None);
 
     if axes.iter().any(|axis| *axis != Split::WHOLE) {
@@ -108,10 +109,27 @@ impl ops::Packages for MetaPackages {
     }
 }
 
-/// Sets the meta device build when no build is set: what a meta forward's calls key modules by.
+/// Process-local meta [`ops::SourceScope`] used by [`record`] when the caller did not enter a
+/// scope of its own.
+fn meta_scope() -> &'static ops::SourceScope {
+    static SCOPE: std::sync::OnceLock<ops::SourceScope> = std::sync::OnceLock::new();
+    SCOPE.get_or_init(|| {
+        ops::SourceScope::with_build_and_sources(
+            Some(std::sync::Arc::new(builder::Build::new(
+                "meta", "meta", "meta",
+            ))),
+            None,
+        )
+    })
+}
+
+/// Sets the meta device build on the calling thread's active [`ops::SourceScope`] when none is
+/// set: what a meta forward's calls key modules by.
 pub fn install_kernels() {
-    if !ops::has_build() {
-        ops::set_build(std::sync::Arc::new(builder::Build::new(
+    if let Some(scope) = ops::current_scope()
+        && !scope.has_build()
+    {
+        scope.set_build(std::sync::Arc::new(builder::Build::new(
             "meta", "meta", "meta",
         )));
     }

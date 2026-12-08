@@ -433,9 +433,13 @@ impl Engine {
             features |= scheduler.limits().features;
             max_running_requests = max_running_requests.min(scheduler.max_running_requests());
 
+            let slot_ctx = crate::process::control::host::SlotContext::current();
             let thread = std::thread::Builder::new()
                 .name(format!("scheduler-{index}"))
-                .spawn(move || scheduler.run(mailbox))
+                .spawn(move || {
+                    let _ctx = slot_ctx.enter();
+                    scheduler.run(mailbox)
+                })
                 .with_context(|| format!("starting scheduler {index}'s thread"))?;
             schedulers.push(SchedulerThread {
                 inbox,
@@ -622,10 +626,13 @@ impl Engine {
         }
         drop((remotes, liveness, peer_modules));
 
-        // The workers have all joined and drained their streams; stop queueing tens of thousands
-        // of deferred VMM unmaps into `cuda-reclaim` right before `PrimaryContext::reset_all`
-        // destroys the primary contexts outright.
-        if devices {
+        // When running under `EngineHost` (`has_runtime()`), sibling epoch slots may still own
+        // active device streams and pooled slabs on the shared `DeviceRuntime`, so only standalone
+        // (non-hosted) engines enter `begin_discard` or `PrimaryContext::reset_all` here. Under
+        // `EngineHost`, final runtime shutdown and `reset_devices_on_exit` occur strictly when the
+        // last active slot exits.
+        let hosted = crate::process::control::host::has_runtime();
+        if devices && !hosted {
             platform::reclaim::begin_discard();
         }
         // The weight binding holds the owners of every rank's device storage; a peer's
@@ -635,13 +642,13 @@ impl Engine {
         result = result.and(session().context("ending the session with the buffer pool"));
         drop((head, peer_hosts));
 
-        if devices && released {
+        if devices && released && !hosted {
             // SAFETY: the engine's workers are joined and the owners of their devices' storage
             // released above; the main process makes no use of a device after its engine's close,
             // which is its last step, and no other thread of it issues on one.
             let reset = unsafe { platform::PrimaryContext::reset_all() };
             result = result.and(reset.map(drop).context("resetting the devices' contexts"));
-        } else if devices {
+        } else if devices && !hosted {
             tracing::warn!(
                 "the weight binding or a stream is still held after the engine closed: the \
                  devices' contexts are left to the process's exit"
@@ -720,9 +727,9 @@ pub(crate) fn start(
     // The compile environment of the executable's sysroot is brought to its lock while the
     // packages' modules build: a sysroot the host has not served before (an image's first
     // epoch) runs `uv sync` and describes its toolchain, seconds the start would otherwise
-    // wait for after the builds. A start that returns before its compile jobs take the
-    // environment waits for the sync as it drops it (`kernels::Syncing`).
-    let environment = (!meta)
+    // wait for after the builds. Co-resident subsequent epoch slots in the same `EngineHost`
+    // reuse the already-initialized `Compiler` directly with zero `uv sync`.
+    let environment = (!meta && crate::modules::kernels::compiler().is_none())
         .then(crate::modules::kernels::Syncing::spawn)
         .transpose()
         .context("spawning the compile environment's sync")?;
