@@ -2381,8 +2381,9 @@ mod tests {
             "temporary reload owner's slot must be returned after Detach completes"
         );
         assert!(sched.switch_hosted.is_empty());
-        assert!(
-            sched.serving.contexts().tier_blocks().is_empty(),
+        assert_eq!(
+            sched.serving.contexts().tier_blocks().len(),
+            0,
             "host tier blocks must be forgotten after DetachHost"
         );
         let gpu_keys: Vec<Key> = sched
@@ -2469,7 +2470,7 @@ mod tests {
         );
         assert_eq!(detach_rx.try_recv(), Ok(()));
         assert!(sched.switch_hosted.is_empty());
-        assert!(sched.serving.contexts().tier_blocks().is_empty());
+        assert_eq!(sched.serving.contexts().tier_blocks().len(), 0);
 
         // (b) When draining, `DetachHost` skips reload completely and replies at once.
         let (mut sched2, mut pool2, _, _) = make_hybrid_scheduler();
@@ -2507,7 +2508,7 @@ mod tests {
         );
         assert_eq!(detach_rx2.try_recv(), Ok(()));
         assert!(sched2.switch_hosted.is_empty());
-        assert!(sched2.serving.contexts().tier_blocks().is_empty());
+        assert_eq!(sched2.serving.contexts().tier_blocks().len(), 0);
     }
 
     #[test]
@@ -2600,7 +2601,6 @@ mod tests {
                 .serving
                 .contexts()
                 .tier_blocks()
-                .iter()
                 .any(|(digest, _)| digest.0 == snap_a.0),
             "host tier must preserve demoted snapshot"
         );
@@ -3603,7 +3603,6 @@ mod tests {
                 .serving
                 .contexts()
                 .tier_blocks()
-                .iter()
                 .any(|(digest, _)| digest.0 == snap_live.0),
             "live snapshot must reside on host tier after DemoteUnheld"
         );
@@ -3612,7 +3611,6 @@ mod tests {
                 .serving
                 .contexts()
                 .tier_blocks()
-                .iter()
                 .any(|(digest, _)| digest.0 == snap_superseded.0 || digest.0 == kv_tail.0),
             "superseded checkpoint and sub-block tail must never enter host tier"
         );
