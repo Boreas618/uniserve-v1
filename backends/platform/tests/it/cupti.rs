@@ -71,8 +71,9 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
     // The range now maps other memory; the executable is replayed as it is.
     let mut source = SegmentedMapping::reserve(DEVICE, &[granularity], &[]).unwrap();
     let other = source.create(0).unwrap();
+    let quiet = platform::quiesce(DEVICE).unwrap();
     storage
-        .remap(&[(granularity, &other)], Protection::ReadWrite)
+        .remap(&quiet, &[(granularity, &other)], Protection::ReadWrite)
         .unwrap();
     for _ in 0..4 {
         executable.launch(&stream).unwrap();

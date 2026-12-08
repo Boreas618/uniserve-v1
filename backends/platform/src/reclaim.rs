@@ -24,10 +24,12 @@
 //! [`flush`] waits for every release queued so far and reports failures; the
 //! worker calls it last during shutdown.
 
+use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::driver::driver;
 use crate::sys::cuda as sys;
@@ -35,8 +37,19 @@ use crate::{Error, Result, lock};
 
 type Release = Box<dyn FnOnce() -> Result<()> + Send>;
 
+/// Interval between non-blocking `Point::poll` passes when unfinished parked work is waiting
+/// while the reclaimer stays responsive to incoming `Release`/`Flush`/`Shutdown` messages.
+const PARK_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Unfinished device work parked until all of its recorded stream points complete.
+struct ParkedWork {
+    points: Vec<crate::Point>,
+    held: Box<dyn Any + Send>,
+}
+
 enum Message {
     Release(Release),
+    Park(ParkedWork),
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -93,6 +106,66 @@ struct ReclaimerWorker {
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Polls every pending parked entry non-blockingly, releasing entries whose points have all
+/// completed and quarantining any entry whose point reported a device fault.
+fn poll_parked(
+    pending: &mut Vec<ParkedWork>,
+    discarding: &impl Fn() -> bool,
+    record_failure: &impl Fn(Error),
+) {
+    let mut still_pending = Vec::with_capacity(pending.len());
+    'items: for ParkedWork { points, held } in pending.drain(..) {
+        if discarding() {
+            drop(held);
+            continue;
+        }
+        let mut remaining = Vec::with_capacity(points.len());
+        for point in points {
+            match point.poll() {
+                Ok(Ok(_observed)) => {}
+                Ok(Err(not_ready)) => remaining.push(not_ready),
+                Err(error) => {
+                    quarantine(held);
+                    record_failure(error);
+                    continue 'items;
+                }
+            }
+        }
+        if remaining.is_empty() {
+            drop(held);
+        } else {
+            still_pending.push(ParkedWork {
+                points: remaining,
+                held,
+            });
+        }
+    }
+    *pending = still_pending;
+}
+
+/// Blocks on any remaining parked entries before answering a `Flush` barrier so every release
+/// chained from dropping a parked entry's leases completes before `flush()` returns.
+fn drain_parked_blocking(
+    pending: &mut Vec<ParkedWork>,
+    discarding: &impl Fn() -> bool,
+    record_failure: &impl Fn(Error),
+) {
+    'items: for ParkedWork { points, held } in pending.drain(..) {
+        if discarding() {
+            drop(held);
+            continue;
+        }
+        for point in points {
+            if let Err(error) = point.wait() {
+                quarantine(held);
+                record_failure(error);
+                continue 'items;
+            }
+        }
+        drop(held);
+    }
+}
+
 impl ReclaimerWorker {
     fn spawn(
         name: &str,
@@ -106,7 +179,23 @@ impl ReclaimerWorker {
             .spawn(move || {
                 ON_RECLAIMER.set(true);
                 init_thread();
-                for message in receiver {
+                let mut pending_parks: Vec<ParkedWork> = Vec::new();
+                loop {
+                    let next = if pending_parks.is_empty() {
+                        receiver.recv().ok()
+                    } else {
+                        match receiver.recv_timeout(PARK_POLL_INTERVAL) {
+                            Ok(message) => Some(message),
+                            Err(RecvTimeoutError::Timeout) => {
+                                poll_parked(&mut pending_parks, &discarding_flag, &record_failure);
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => None,
+                        }
+                    };
+                    let Some(message) = next else {
+                        break;
+                    };
                     match message {
                         Message::Release(release) => {
                             if !discarding_flag()
@@ -115,14 +204,27 @@ impl ReclaimerWorker {
                                 record_failure(error);
                             }
                         }
-                        // Messages are handled in order, so every release
-                        // queued before the flush has completed.
+                        Message::Park(work) => {
+                            pending_parks.push(work);
+                            poll_parked(&mut pending_parks, &discarding_flag, &record_failure);
+                        }
+                        // Messages are handled in order, so draining parked work here guarantees
+                        // every park and release queued before `flush()` has completed.
                         Message::Flush(done) => {
+                            drain_parked_blocking(
+                                &mut pending_parks,
+                                &discarding_flag,
+                                &record_failure,
+                            );
                             let _ = done.send(());
                         }
                         Message::Shutdown => break,
                     }
+                    if !pending_parks.is_empty() {
+                        poll_parked(&mut pending_parks, &discarding_flag, &record_failure);
+                    }
                 }
+                drop(pending_parks);
             })
             .ok()?;
         Some(Self {
@@ -136,6 +238,12 @@ impl ReclaimerWorker {
             self.sender.send(Message::Release(release))
         {
             fallback(release);
+        }
+    }
+
+    fn park_or_run(&self, work: ParkedWork, fallback: impl FnOnce(ParkedWork)) {
+        if let Err(mpsc::SendError(Message::Park(work))) = self.sender.send(Message::Park(work)) {
+            fallback(work);
         }
     }
 
@@ -169,7 +277,16 @@ impl ReclaimerWorker {
     }
 }
 
-static RECLAIMER: OnceLock<Option<ReclaimerWorker>> = OnceLock::new();
+/// Process-wide lifecycle of the `cuda-reclaim` worker thread, coordinated under a single mutex
+/// so `defer()` can never race with `discard()` to spawn a new thread after teardown begins.
+enum ReclaimerLifecycle {
+    Idle,
+    Running(Arc<ReclaimerWorker>),
+    Unavailable,
+    Discarding,
+}
+
+static LIFECYCLE: Mutex<ReclaimerLifecycle> = Mutex::new(ReclaimerLifecycle::Idle);
 
 thread_local! {
     /// Whether this thread is a reclaimer's: a release it runs that defers another (the last
@@ -179,10 +296,17 @@ thread_local! {
     static ON_RECLAIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn reclaimer() -> Option<&'static ReclaimerWorker> {
-    RECLAIMER
-        .get_or_init(|| {
-            ReclaimerWorker::spawn(
+fn worker_for_enqueue() -> Option<Arc<ReclaimerWorker>> {
+    let mut state = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
+    match &*state {
+        ReclaimerLifecycle::Running(worker) => Some(Arc::clone(worker)),
+        ReclaimerLifecycle::Unavailable | ReclaimerLifecycle::Discarding => None,
+        ReclaimerLifecycle::Idle => {
+            if discarding() {
+                *state = ReclaimerLifecycle::Discarding;
+                return None;
+            }
+            match ReclaimerWorker::spawn(
                 "cuda-reclaim",
                 discarding,
                 |error| record_in(&FAILURES, error),
@@ -194,9 +318,29 @@ fn reclaimer() -> Option<&'static ReclaimerWorker> {
                         let _ = unsafe { (driver.thread_exchange_capture_mode)(&mut mode) };
                     }
                 },
-            )
-        })
-        .as_ref()
+            ) {
+                Some(worker) => {
+                    let worker = Arc::new(worker);
+                    *state = ReclaimerLifecycle::Running(Arc::clone(&worker));
+                    Some(worker)
+                }
+                None => {
+                    *state = ReclaimerLifecycle::Unavailable;
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn current_worker() -> Option<Arc<ReclaimerWorker>> {
+    let state = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
+    match &*state {
+        ReclaimerLifecycle::Running(worker) => Some(Arc::clone(worker)),
+        ReclaimerLifecycle::Idle
+        | ReclaimerLifecycle::Unavailable
+        | ReclaimerLifecycle::Discarding => None,
+    }
 }
 
 /// Runs `work` on the current thread with `CU_STREAM_CAPTURE_MODE_RELAXED` so
@@ -242,58 +386,99 @@ pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
         run_in(&FAILURES, release);
         return;
     }
-    match reclaimer() {
-        Some(worker) => worker.defer_or_run(release, |r| run_in(&FAILURES, r)),
-        None => run_in(&FAILURES, release),
+    match worker_for_enqueue() {
+        Some(worker) => worker.defer_or_run(release, |r| {
+            if !discarding() {
+                relaxed(|| run_in(&FAILURES, r));
+            }
+        }),
+        None => {
+            if !discarding() {
+                relaxed(|| run_in(&FAILURES, release));
+            }
+        }
     }
 }
 
 /// What a faulted device's unfinished work held: kept for the process's life, since no
 /// observation will ever state that the work stopped using it ([`park`]).
-static QUARANTINE: Mutex<Vec<Box<dyn std::any::Any + Send>>> = Mutex::new(Vec::new());
+static QUARANTINE: Mutex<Vec<Box<dyn Any + Send>>> = Mutex::new(Vec::new());
 
 /// Keeps `held` for the process's life: what device work may still use, when no point can ever
 /// be observed behind that work (a point's wait failed, or no point could be recorded on a
 /// faulted context), is never released.
 pub fn quarantine<H: Send + 'static>(held: H) {
+    if discarding() {
+        drop(held);
+        return;
+    }
     lock(&QUARANTINE).push(Box::new(held));
 }
 
 /// Parks `held`, what unfinished device work uses (its leases, a recording), until the device
 /// passed every one of `points`, the points recorded behind that work, and then drops it: the
-/// release is queued on the reclaimer thread ([`defer`]), which observes the points in order and
-/// only then drops `held`. Nothing `held` keeps is released before the work ended.
+/// reclaimer polls parked points non-blockingly between ordinary releases so long-running work on
+/// one GPU never head-of-line blocks releases or parks belonging to other devices.
 ///
-/// When a point's wait fails (the device faulted), the work's end is unknowable: `held` is
+/// When a point's poll/wait fails (the device faulted), the work's end is unknowable: `held` is
 /// quarantined for the process's life instead of dropped, and the failure is recorded as a
 /// deferred release's ([`flush`] reports it). At process exit ([`discarding`]) nothing is
 /// observed and `held` drops with the release.
-///
-/// The reclaimer thread waits for the points, so releases queued behind a park run once the
-/// device passed them.
 pub fn park<H: Send + 'static>(points: Vec<crate::Point>, held: H) {
-    defer(move || {
-        for point in points {
-            if let Err(error) = point.wait() {
-                quarantine(held);
-                return Err(error);
-            }
-        }
+    if discarding() {
         drop(held);
-        Ok(())
-    });
+        return;
+    }
+    let work = ParkedWork {
+        points,
+        held: Box::new(held),
+    };
+    let run_inline = |work: ParkedWork| {
+        if discarding() {
+            drop(work);
+            return;
+        }
+        relaxed(|| {
+            let mut single = vec![work];
+            drain_parked_blocking(&mut single, &discarding, &|error| {
+                record_in(&FAILURES, error)
+            });
+        });
+    };
+    if ON_RECLAIMER.get() {
+        run_inline(work);
+        return;
+    }
+    match worker_for_enqueue() {
+        Some(worker) => worker.park_or_run(work, run_inline),
+        None => run_inline(work),
+    }
 }
 
 /// Stops running queued releases, waits for any in-flight release to finish,
-/// and joins the `cuda-reclaim` background thread (without spawning one if it
-/// was never started) so [`crate::PrimaryContext::reset_all`] can reset primary
-/// contexts without racing with deferred frees at process exit.
+/// joins the `cuda-reclaim` background thread (without spawning one if it was
+/// never started), and drains [`QUARANTINE`] while [`discarding`] is `true` so
+/// no retained [`crate::PrimaryContext`] or VMM wrapper outlives
+/// [`crate::PrimaryContext::reset_all`].
 pub(crate) fn discard() -> Result<()> {
-    DISCARDING.store(true, Ordering::Release);
-    let stopped = match RECLAIMER.get() {
-        Some(Some(worker)) => worker.shutdown_and_join(),
-        Some(None) | None => Ok(()),
+    let worker = {
+        let mut state = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
+        DISCARDING.store(true, Ordering::Release);
+        let previous = std::mem::replace(&mut *state, ReclaimerLifecycle::Discarding);
+        match previous {
+            ReclaimerLifecycle::Running(worker) => Some(worker),
+            ReclaimerLifecycle::Idle
+            | ReclaimerLifecycle::Unavailable
+            | ReclaimerLifecycle::Discarding => None,
+        }
     };
+    let stopped = match worker {
+        Some(worker) => worker.shutdown_and_join(),
+        None => Ok(()),
+    };
+    let quarantined =
+        std::mem::take(&mut *QUARANTINE.lock().unwrap_or_else(PoisonError::into_inner));
+    drop(quarantined);
     let failures = take_failures(&FAILURES);
     stopped.and(failures)
 }
@@ -308,9 +493,9 @@ pub(crate) fn discard() -> Result<()> {
 /// release failed since the previous flush (the failed storage remains
 /// allocated until process exit).
 pub fn flush() -> Result<()> {
-    let barrier = match RECLAIMER.get() {
-        Some(Some(worker)) => worker.flush_barrier(),
-        Some(None) | None => Ok(()),
+    let barrier = match current_worker() {
+        Some(worker) => worker.flush_barrier(),
+        None => Ok(()),
     };
     let failures = take_failures(&FAILURES);
     barrier.and(failures)

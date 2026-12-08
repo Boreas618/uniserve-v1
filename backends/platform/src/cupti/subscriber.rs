@@ -70,10 +70,18 @@ struct Enabled {
 
 static ENABLED: Mutex<Option<Enabled>> = Mutex::new(None);
 
-/// Stop signal and handle for the background `cupti-flush` thread so process
-/// exit (`PrimaryContext::reset_all`) can join it before destroying contexts.
-static FLUSH_STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-static FLUSH_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// Unified lifecycle state for the background `cupti-flush` thread so `subscribe()` and
+/// `shutdown()` are strictly linearized and a thread handle can never be orphaned.
+struct FlushLifecycle {
+    stopped: bool,
+    thread: Option<JoinHandle<()>>,
+}
+
+static FLUSH_LIFECYCLE: Mutex<FlushLifecycle> = Mutex::new(FlushLifecycle {
+    stopped: false,
+    thread: None,
+});
+static FLUSH_WAKE: Condvar = Condvar::new();
 
 /// RAII rollback guard that invokes `cleanup` (calling `cuptiUnsubscribe`) if
 /// initialization returns early with an error before publishing the
@@ -210,31 +218,41 @@ pub fn subscribe() -> Result<()> {
                 "cuptiActivityRegisterCallbacks",
             )?;
             // The flush thread lives until process exit (`shutdown`), asking
-            // CUPTI to deliver completed buffers every `FLUSH_PERIOD`.
-            let flush_thread = std::thread::Builder::new()
-                .name("cupti-flush".to_owned())
-                .spawn(|| {
-                    loop {
-                        let stopped = FLUSH_STOP.0.lock().unwrap_or_else(PoisonError::into_inner);
-                        if *stopped {
-                            break;
-                        }
-                        let (stopped, _) = FLUSH_STOP
-                            .1
-                            .wait_timeout(stopped, FLUSH_PERIOD)
-                            .unwrap_or_else(PoisonError::into_inner);
-                        if *stopped {
-                            break;
-                        }
-                        drop(stopped);
-                        flush(false);
-                    }
-                })
-                .map_err(|error| Error::Thread {
-                    name: "cupti-flush",
-                    source: std::sync::Arc::new(error),
-                })?;
-            *lock(&FLUSH_THREAD) = Some(flush_thread);
+            // CUPTI to deliver completed buffers every `FLUSH_PERIOD`. Spawn and
+            // store its handle under `FLUSH_LIFECYCLE` so concurrent `shutdown()`
+            // can never miss joining it.
+            {
+                let mut lifecycle = FLUSH_LIFECYCLE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !lifecycle.stopped {
+                    let flush_thread = std::thread::Builder::new()
+                        .name("cupti-flush".to_owned())
+                        .spawn(|| {
+                            loop {
+                                let lifecycle = FLUSH_LIFECYCLE
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if lifecycle.stopped {
+                                    break;
+                                }
+                                let (lifecycle, _) = FLUSH_WAKE
+                                    .wait_timeout(lifecycle, FLUSH_PERIOD)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if lifecycle.stopped {
+                                    break;
+                                }
+                                drop(lifecycle);
+                                flush(false);
+                            }
+                        })
+                        .map_err(|error| Error::Thread {
+                            name: "cupti-flush",
+                            source: std::sync::Arc::new(error),
+                        })?;
+                    lifecycle.thread = Some(flush_thread);
+                }
+            }
             *lock(&ENABLED) = Some(Enabled::default());
             guard.disarm();
             Ok(subscription)
@@ -249,13 +267,12 @@ pub fn subscribe() -> Result<()> {
 /// `cuptiActivityFlushAll` calls at process exit.
 pub(crate) fn shutdown() {
     let handle = {
-        let mut stopped = FLUSH_STOP.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *stopped = true;
-        FLUSH_STOP.1.notify_all();
-        FLUSH_THREAD
+        let mut lifecycle = FLUSH_LIFECYCLE
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .unwrap_or_else(PoisonError::into_inner);
+        lifecycle.stopped = true;
+        FLUSH_WAKE.notify_all();
+        lifecycle.thread.take()
     };
     if let Some(handle) = handle {
         let _ = handle.join();

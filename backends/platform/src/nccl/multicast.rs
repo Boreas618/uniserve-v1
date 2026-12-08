@@ -14,153 +14,53 @@
 //! with the new one. The heap owns the memory and its lifetime; a kernel owns the protocol of the
 //! buffers it reserves.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use super::UniqueId;
-use crate::driver::{CuResult, Driver, driver, in_context, reserve_addresses};
+use super::rendezvous::{DEFAULT_RENDEZVOUS_TIMEOUT, LocalRendezvous};
+use crate::driver::{
+    CU_MULTICAST_GRANULARITY_MINIMUM, CuMulticastObjectProp, Driver, driver, in_context,
+    reserve_addresses,
+};
 use crate::memory::copy::{memset_d8, memset_d16, memset_d32};
 use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
 use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, PrimaryContext,
+    DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, Point, PrimaryContext,
     Result, Stream, lock, reclaim,
 };
-
-/// Upper bound a rank waits for peers in [`rendezvous`] before the communicator goes without a
-/// heap (its collectives then take NCCL's paths).
-pub(super) const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The size stated to `cuMulticastGetGranularity` when the team's granularity is read: one
 /// granule of current devices. The granularity depends on the team's devices, not on the size.
 pub(super) const NOMINAL_BYTES: usize = 2 * 1024 * 1024;
 
-/// `CU_MULTICAST_GRANULARITY_MINIMUM`.
-pub(super) const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
+/// Maximum byte span unmapped or unbound per `enter_background()` + `driver_gate` hold (32 MiB),
+/// matching `memory/vmm` teardown chunking so foreground collectives interleave without stalls.
+const MULTICAST_CHUNK_BYTES: usize = 32 << 20;
 
-/// CUDA 13 `CUmulticastObjectProp` layout (32 bytes on LP64).
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(super) struct CuMulticastObjectProp {
-    pub(super) num_devices: u32,
-    pub(super) _pad: u32,
-    pub(super) size: usize,
-    pub(super) handle_types: u64,
-    pub(super) flags: u64,
-}
-
-/// Optional multicast entry points resolved dynamically from `driver.rs`'s
-/// already-loaded `libcuda.so.1` handle, wrapped in Layer 1 stall timing.
-pub(super) struct MulticastApi {
-    get_granularity:
-        unsafe extern "C" fn(*mut usize, *const CuMulticastObjectProp, u32) -> CuResult,
-    create: unsafe extern "C" fn(*mut u64, *const CuMulticastObjectProp) -> CuResult,
-    add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
-    bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
-    unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
-}
-
-// SAFETY: driver function pointers are immutable process-wide symbols kept
-// alive by `driver.rs`'s `'static` `Driver` handle.
-unsafe impl Send for MulticastApi {}
-// SAFETY: driver entry points are thread-safe.
-unsafe impl Sync for MulticastApi {}
-
-impl MulticastApi {
-    pub(super) fn get() -> Option<&'static Self> {
-        static API: OnceLock<Option<MulticastApi>> = OnceLock::new();
-        API.get_or_init(|| {
-            // Reuse the primary driver table's already-opened `libcuda.so.1` handle.
-            let driver = driver().ok()?;
-            // SAFETY: each prototype matches CUDA 13 `<cuda.h>` multicast APIs.
-            unsafe {
-                let get_granularity = driver.optional_symbol(b"cuMulticastGetGranularity\0")?;
-                let create = driver.optional_symbol(b"cuMulticastCreate\0")?;
-                let add_device = driver.optional_symbol(b"cuMulticastAddDevice\0")?;
-                let bind_mem = driver.optional_symbol(b"cuMulticastBindMem\0")?;
-                let unbind = driver.optional_symbol(b"cuMulticastUnbind\0")?;
-                Some(Self {
-                    get_granularity,
-                    create,
-                    add_device,
-                    bind_mem,
-                    unbind,
-                })
-            }
-        })
-        .as_ref()
+/// Splits `total_bytes` starting at `base` into granularity-aligned `(addr, bytes)` chunks capped
+/// at `max_chunk_bytes` (rounded down to a positive multiple of `granularity`).
+pub(super) fn chunk_byte_runs(
+    base: u64,
+    total_bytes: usize,
+    granularity: usize,
+    max_chunk_bytes: usize,
+) -> Vec<(u64, usize)> {
+    if total_bytes == 0 || granularity == 0 {
+        return Vec::new();
     }
-
-    #[track_caller]
-    #[inline]
-    pub(super) unsafe fn get_granularity(
-        &self,
-        granularity: *mut usize,
-        prop: *const CuMulticastObjectProp,
-        option: u32,
-    ) -> CuResult {
-        crate::driver_gate::cuda_call("cuMulticastGetGranularity", || {
-            // SAFETY: caller upholds `cuMulticastGetGranularity` contract.
-            unsafe { (self.get_granularity)(granularity, prop, option) }
-        })
+    let step = (max_chunk_bytes / granularity).max(1) * granularity;
+    let mut runs = Vec::with_capacity(total_bytes.div_ceil(step));
+    let mut done = 0usize;
+    while done < total_bytes {
+        let len = (total_bytes - done).min(step);
+        runs.push((base + done as u64, len));
+        done += len;
     }
-
-    #[track_caller]
-    #[inline]
-    pub(super) unsafe fn create(
-        &self,
-        handle: *mut u64,
-        prop: *const CuMulticastObjectProp,
-    ) -> CuResult {
-        crate::driver_gate::cuda_call("cuMulticastCreate", || {
-            // SAFETY: caller upholds `cuMulticastCreate` contract.
-            unsafe { (self.create)(handle, prop) }
-        })
-    }
-
-    #[track_caller]
-    #[inline]
-    pub(super) unsafe fn add_device(&self, handle: u64, dev: i32) -> CuResult {
-        crate::driver_gate::cuda_call("cuMulticastAddDevice", || {
-            // SAFETY: caller upholds `cuMulticastAddDevice` contract.
-            unsafe { (self.add_device)(handle, dev) }
-        })
-    }
-
-    #[track_caller]
-    #[inline]
-    pub(super) unsafe fn bind_mem(
-        &self,
-        mc_handle: u64,
-        mc_offset: usize,
-        mem_handle: u64,
-        mem_offset: usize,
-        size: usize,
-        flags: u64,
-    ) -> CuResult {
-        crate::driver_gate::cuda_call("cuMulticastBindMem", || {
-            // SAFETY: caller upholds `cuMulticastBindMem` contract.
-            unsafe { (self.bind_mem)(mc_handle, mc_offset, mem_handle, mem_offset, size, flags) }
-        })
-    }
-
-    #[track_caller]
-    #[inline]
-    pub(super) unsafe fn unbind(
-        &self,
-        mc_handle: u64,
-        dev: i32,
-        mc_offset: usize,
-        size: usize,
-    ) -> CuResult {
-        crate::driver_gate::cuda_call("cuMulticastUnbind", || {
-            // SAFETY: caller upholds `cuMulticastUnbind` contract.
-            unsafe { (self.unbind)(mc_handle, dev, mc_offset, size) }
-        })
-    }
+    runs
 }
 
 /// How a symmetric buffer's memory is filled once, when the buffer is made: the state a kernel's
@@ -275,6 +175,7 @@ struct DeviceSlice {
 /// rank's memory (a reduce-scatter's shard, a Lamport slot) goes through it.
 struct MulticastBuffer {
     mc_handle: u64,
+    granularity: usize,
     bytes: usize,
     /// The team range's base, `slices.len() * bytes` bytes, 0 until reserved.
     team: u64,
@@ -285,11 +186,7 @@ impl MulticastBuffer {
     /// The granularity every extent of a team's buffers is a multiple of: the multicast
     /// object's minimum granularity and every device's physical allocation granularity, so
     /// `cuMulticastCreate`, `cuMemCreate` and `cuMulticastBindMem` all accept the same extent.
-    fn granularity(
-        api: &'static MulticastApi,
-        driver: &'static Driver,
-        devices: &[DeviceId],
-    ) -> Result<usize> {
+    fn granularity(driver: &'static Driver, devices: &[DeviceId]) -> Result<usize> {
         let prop = CuMulticastObjectProp {
             num_devices: u32::try_from(devices.len())
                 .map_err(|_| Error::invalid("multicast team exceeds u32 device count"))?,
@@ -301,7 +198,13 @@ impl MulticastBuffer {
         let mut mc_gran = 0usize;
         driver.check(
             // SAFETY: driver reads `prop` and writes minimum multicast granularity.
-            unsafe { api.get_granularity(&mut mc_gran, &prop, CU_MULTICAST_GRANULARITY_MINIMUM) },
+            unsafe {
+                driver.multicast_get_granularity(
+                    &mut mc_gran,
+                    &prop,
+                    CU_MULTICAST_GRANULARITY_MINIMUM,
+                )
+            },
             "cuMulticastGetGranularity",
         )?;
         if mc_gran == 0 {
@@ -335,7 +238,6 @@ impl MulticastBuffer {
     /// `devices`, every rank's memory mapped into the team range and filled with `fill`; the
     /// fill completed on every device when this returns.
     fn create(
-        api: &'static MulticastApi,
         driver: &'static Driver,
         devices: &[DeviceId],
         gran: usize,
@@ -362,10 +264,11 @@ impl MulticastBuffer {
 
         let mut mc_handle = 0u64;
         {
+            let _background = crate::driver_gate::enter_background("multicast_vmm_setup");
             let _gate = crate::driver_gate::enter_driver_op("cuMulticastCreate");
             driver.check(
                 // SAFETY: driver reads `prop` and writes a new multicast object handle.
-                unsafe { api.create(&mut mc_handle, &prop) },
+                unsafe { driver.multicast_create(&mut mc_handle, &prop) },
                 "cuMulticastCreate",
             )?;
         }
@@ -374,16 +277,18 @@ impl MulticastBuffer {
         // allocations if a later step fails.
         let mut buffer = Self {
             mc_handle,
+            granularity: gran,
             bytes,
             team: 0,
             slices: Vec::with_capacity(devices.len()),
         };
 
         for &dev_handle in &dev_handles {
+            let _background = crate::driver_gate::enter_background("multicast_vmm_setup");
             let _gate = crate::driver_gate::enter_driver_op("cuMulticastAddDevice");
             driver.check(
                 // SAFETY: `mc_handle` is live and `dev_handle` is a distinct valid device.
-                unsafe { api.add_device(buffer.mc_handle, dev_handle) },
+                unsafe { driver.multicast_add_device(buffer.mc_handle, dev_handle) },
                 "cuMulticastAddDevice",
             )?;
         }
@@ -414,6 +319,8 @@ impl MulticastBuffer {
                         )> {
                             let reservation =
                                 private::reserve(device, bytes as u64, NvmlPresence::Counted)?;
+                            let _background =
+                                crate::driver_gate::enter_background("multicast_vmm_setup");
                             let _window = private::lock_device_window(device);
                             let context = PrimaryContext::retain(device)?;
                             let _guard = context.enter()?;
@@ -459,10 +366,20 @@ impl MulticastBuffer {
 
         for (context, dev_handle, phys_handle, reservation) in phys_allocs {
             in_context(context.raw(), |driver| {
+                let _background = crate::driver_gate::enter_background("multicast_vmm_setup");
                 let _gate = crate::driver_gate::enter_driver_op("cuMulticastBindMem");
                 driver.check(
                     // SAFETY: all devices were added above; `bytes` meets granularity.
-                    unsafe { api.bind_mem(buffer.mc_handle, 0, phys_handle.raw(), 0, bytes, 0) },
+                    unsafe {
+                        driver.multicast_bind_mem(
+                            buffer.mc_handle,
+                            0,
+                            phys_handle.raw(),
+                            0,
+                            bytes,
+                            0,
+                        )
+                    },
                     "cuMulticastBindMem",
                 )
             })?;
@@ -482,6 +399,7 @@ impl MulticastBuffer {
             .checked_mul(devices.len())
             .ok_or_else(|| Error::invalid("multicast team range size overflow"))?;
         buffer.team = in_context(buffer.slices[0].context.raw(), |driver| {
+            let _background = crate::driver_gate::enter_background("multicast_vmm_setup");
             reserve_addresses(driver, team_bytes, gran)
         })?;
 
@@ -509,7 +427,11 @@ impl MulticastBuffer {
                         // The rank's place in the team range lies inside the reservation
                         // above, which the buffer frees once every place is unmapped.
                         let uc_addr = team + (rank * bytes) as u64;
-                        map_and_grant(driver, uc_addr, bytes, slice.phys_handle, team_access)?;
+                        {
+                            let _background =
+                                crate::driver_gate::enter_background("multicast_vmm_setup");
+                            map_and_grant(driver, uc_addr, bytes, slice.phys_handle, team_access)?;
+                        }
                         slice.uc_addr = uc_addr;
 
                         // The multicast mapping is this device's alone: a `multimem` access
@@ -519,14 +441,19 @@ impl MulticastBuffer {
                             slice.dev_handle,
                             sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
                         );
-                        let mc_addr = ReservedAddress::reserve(driver, bytes, gran)?;
-                        map_and_grant(
-                            driver,
-                            mc_addr.address(),
-                            bytes,
-                            mc_handle,
-                            std::slice::from_ref(&access),
-                        )?;
+                        let mc_addr = {
+                            let _background =
+                                crate::driver_gate::enter_background("multicast_vmm_setup");
+                            let mc_addr = ReservedAddress::reserve(driver, bytes, gran)?;
+                            map_and_grant(
+                                driver,
+                                mc_addr.address(),
+                                bytes,
+                                mc_handle,
+                                std::slice::from_ref(&access),
+                            )?;
+                            mc_addr
+                        };
                         slice.mc_addr = mc_addr.into_raw();
 
                         // The fill is the buffer's first state: complete on the device before
@@ -560,6 +487,7 @@ impl Drop for MulticastBuffer {
             return;
         }
         let mc_handle = self.mc_handle;
+        let gran = self.granularity;
         let bytes = self.bytes;
         let team = self.team;
         let slices = std::mem::take(&mut self.slices);
@@ -567,31 +495,37 @@ impl Drop for MulticastBuffer {
             if reclaim::discarding() {
                 return Ok(());
             }
-            let api = MulticastApi::get();
             let driver = driver()?;
             let mut result = Ok(());
 
-            // Unmap VAs and unbind physical memory before releasing handles, releasing
-            // `driver_gate` between slices so live collective graph launches interleave.
+            // Unmap VAs and unbind physical memory in bounded <= 32 MiB chunks through
+            // `enter_background()` before releasing handles so foreground collectives interleave.
             for slice in &slices {
                 if reclaim::discarding() {
                     return result;
                 }
                 let step = in_context(slice.context.raw(), |driver| {
-                    let _background = crate::driver_gate::enter_background("multicast_vmm");
                     let mut local = Ok(());
                     if slice.mc_addr != 0 {
+                        for (addr, len) in
+                            chunk_byte_runs(slice.mc_addr, bytes, gran, MULTICAST_CHUNK_BYTES)
                         {
+                            if reclaim::discarding() {
+                                return local;
+                            }
+                            let _background =
+                                crate::driver_gate::enter_background("multicast_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                            // SAFETY: `mc_addr` was mapped by this buffer.
-                            local = local.and(driver.check(
-                                unsafe { driver.mem_unmap(slice.mc_addr, bytes) },
-                                "cuMemUnmap",
-                            ));
+                            // SAFETY: `[addr, addr + len)` is a mapped chunk of `mc_addr`.
+                            local = local.and(
+                                driver.check(unsafe { driver.mem_unmap(addr, len) }, "cuMemUnmap"),
+                            );
                         }
-                        {
-                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                            // SAFETY: `mc_addr` was reserved by this buffer.
+                        if !reclaim::discarding() {
+                            let _background =
+                                crate::driver_gate::enter_background("multicast_vmm_teardown");
+                            let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                            // SAFETY: `mc_addr` was reserved for `bytes`.
                             local = local.and(driver.check(
                                 unsafe { driver.mem_address_free(slice.mc_addr, bytes) },
                                 "cuMemAddressFree",
@@ -599,23 +533,47 @@ impl Drop for MulticastBuffer {
                         }
                     }
                     if slice.uc_addr != 0 {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                        // SAFETY: `uc_addr` is this rank's place in the team range, mapped by
-                        // this buffer; the range itself is freed below.
-                        local = local.and(driver.check(
-                            unsafe { driver.mem_unmap(slice.uc_addr, bytes) },
-                            "cuMemUnmap",
-                        ));
+                        for (addr, len) in
+                            chunk_byte_runs(slice.uc_addr, bytes, gran, MULTICAST_CHUNK_BYTES)
+                        {
+                            if reclaim::discarding() {
+                                return local;
+                            }
+                            let _background =
+                                crate::driver_gate::enter_background("multicast_vmm_teardown");
+                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                            // SAFETY: `[addr, addr + len)` is a mapped chunk of `uc_addr`.
+                            local = local.and(
+                                driver.check(unsafe { driver.mem_unmap(addr, len) }, "cuMemUnmap"),
+                            );
+                        }
                     }
-                    if let Some(api) = api {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-                        // SAFETY: `slice.phys_handle` was bound onto `mc_handle` for `dev_handle`.
-                        local = local.and(driver.check(
-                            unsafe { api.unbind(mc_handle, slice.dev_handle, 0, bytes) },
-                            "cuMulticastUnbind",
-                        ));
+                    if driver.supports_multicast() {
+                        for (offset, len) in chunk_byte_runs(0, bytes, gran, MULTICAST_CHUNK_BYTES)
+                        {
+                            if reclaim::discarding() {
+                                return local;
+                            }
+                            let _background =
+                                crate::driver_gate::enter_background("multicast_vmm_teardown");
+                            let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
+                            // SAFETY: `[offset, offset + len)` was bound onto `mc_handle`.
+                            local = local.and(driver.check(
+                                unsafe {
+                                    driver.multicast_unbind(
+                                        mc_handle,
+                                        slice.dev_handle,
+                                        offset as usize,
+                                        len,
+                                    )
+                                },
+                                "cuMulticastUnbind",
+                            ));
+                        }
                     }
-                    {
+                    if !reclaim::discarding() {
+                        let _background =
+                            crate::driver_gate::enter_background("multicast_vmm_teardown");
                         let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                         // SAFETY: `slice.phys_handle` is owned exclusively by this buffer.
                         local = local.and(driver.check(
@@ -626,13 +584,14 @@ impl Drop for MulticastBuffer {
                     local
                 });
                 result = result.and(step);
-                std::thread::yield_now();
             }
 
             if team != 0 && !reclaim::discarding() {
                 let team_bytes = bytes * slices.len();
                 let first = slices.first().map(|slice| slice.context.raw());
                 let free = |driver: &'static Driver| {
+                    let _background =
+                        crate::driver_gate::enter_background("multicast_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     driver.check(
                         // SAFETY: every rank's place in the team range was unmapped above
@@ -648,6 +607,7 @@ impl Drop for MulticastBuffer {
             }
 
             if !reclaim::discarding() {
+                let _background = crate::driver_gate::enter_background("multicast_vmm_teardown");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                 // SAFETY: all device bindings were unbound above; release the multicast object.
                 result = result
@@ -756,22 +716,23 @@ impl Buffers {
 /// symmetric buffers made over them, by name. Every rank's [`SymmetricHeap`] holds it; the last
 /// one's drop releases every buffer.
 struct Team {
-    api: &'static MulticastApi,
     /// The communicator's devices, by rank.
     devices: Vec<DeviceId>,
     /// What every buffer's extent is a multiple of ([`MulticastBuffer::granularity`]).
     granularity: usize,
-    /// The buffers made so far. A reservation that makes one holds the lock until the buffer is
-    /// filled on every device, so a rank that reserves the same name meanwhile waits and then
-    /// finds it made.
+    /// Serializes cold buffer creation so sibling ranks reserving the same name do not race to
+    /// create duplicate multicast objects, while leaving [`Self::buffers`] unlocked across driver
+    /// calls so concurrent [`SymmetricHeap::reserved`] lookups never block on VMM/sync work.
+    create_lock: Mutex<()>,
+    /// Metadata map and retired spares; held only for microsecond lookup/insertion/retirement.
     buffers: Mutex<Buffers>,
 }
 
 impl Team {
     /// The team of `devices`, or `None` when they cannot share multicast memory: fewer than two,
     /// a device twice, a device without NVSwitch multicast or peer access to every other, a
-    /// driver without the multicast entry points, or a multicast object of one granule that
-    /// cannot be made over them.
+    /// driver without the multicast entry points, or a multicast object that the fabric manager
+    /// refuses to create over them.
     fn try_new(devices: &[DeviceId]) -> Option<Arc<Self>> {
         if devices.len() < 2 {
             return None;
@@ -792,22 +753,59 @@ impl Team {
             }
         }
 
-        let api = MulticastApi::get()?;
         let driver = driver().ok()?;
-        let granularity = MulticastBuffer::granularity(api, driver, devices).ok()?;
+        if !driver.supports_multicast() {
+            return None;
+        }
+        let granularity = MulticastBuffer::granularity(driver, devices).ok()?;
 
-        // The attributes say the devices could; one granule made and released says the fabric
-        // does, so every buffer the heap makes later is made the same way (a host whose fabric
-        // manager refuses multicast objects has no heap, and its collectives take NCCL's paths).
-        let probe =
-            MulticastBuffer::create(api, driver, devices, granularity, granularity, Fill::Zero)
-                .ok()?;
-        drop(probe);
+        // Probe multicast object creation + device attachment without allocating physical HBM or
+        // launching GPU fills: a host whose fabric manager refuses multicast objects fails here
+        // and falls back to NCCL with zero memory churn.
+        let dev_handles = devices
+            .iter()
+            .map(|dev| dev.handle())
+            .collect::<Result<Vec<_>>>()
+            .ok()?;
+        let prop = CuMulticastObjectProp {
+            num_devices: u32::try_from(devices.len()).ok()?,
+            _pad: 0,
+            size: granularity,
+            handle_types: 0,
+            flags: 0,
+        };
+        {
+            let _background = crate::driver_gate::enter_background("multicast_probe");
+            let mut raw = 0u64;
+            {
+                let _gate = crate::driver_gate::enter_driver_op("cuMulticastCreate");
+                driver
+                    .check(
+                        // SAFETY: `prop` is a valid CUDA 13 `CUmulticastObjectProp`.
+                        unsafe { driver.multicast_create(&mut raw, &prop) },
+                        "cuMulticastCreate",
+                    )
+                    .ok()?;
+            }
+            // SAFETY: fresh unmapped multicast object handle released automatically on drop.
+            let probe_handle = unsafe { OwnedAllocationHandle::from_raw(raw) };
+            for &dh in &dev_handles {
+                let _gate = crate::driver_gate::enter_driver_op("cuMulticastAddDevice");
+                driver
+                    .check(
+                        // SAFETY: `probe_handle` is live and `dh` is a distinct local device.
+                        unsafe { driver.multicast_add_device(probe_handle.raw(), dh) },
+                        "cuMulticastAddDevice",
+                    )
+                    .ok()?;
+            }
+            drop(probe_handle);
+        }
 
         Some(Arc::new(Self {
-            api,
             devices: devices.to_vec(),
             granularity,
+            create_lock: Mutex::new(()),
             buffers: Mutex::new(Buffers::default()),
         }))
     }
@@ -822,32 +820,35 @@ impl Team {
             .ok_or_else(|| Error::invalid(format!("a symmetric buffer of {bytes} bytes overflows")))
     }
 
-    /// Makes the buffer `reservation` asks on every device of the team, filled and zeroed: over
-    /// the memory of a spare of the same extent when `buffers` keeps one, which is filled again
-    /// as the reservation states, or over memory new to the team otherwise.
-    fn make(&self, buffers: &mut Buffers, reservation: Reservation) -> Result<Made> {
+    /// Prepares a buffer's multicast object and zeroed per-rank local allocations OUTSIDE
+    /// `self.buffers`, reusing `spare` when provided. If filling or local allocation fails after
+    /// popping a `Spare`, restores `spare` (preserving any still-owned local allocations) back
+    /// into `self.buffers.spares` so retired buffers are never lost on transient error.
+    fn build_unlocked(
+        &self,
+        reservation: Reservation,
+        bytes: usize,
+        spare: Option<Spare>,
+    ) -> Result<(MulticastBuffer, Vec<Option<PrivateAllocation>>)> {
         let driver = driver()?;
-        let bytes = self.extent(reservation.bytes)?;
-        let spare = buffers
-            .spares
-            .iter()
-            .position(|spare| spare.region.bytes == bytes)
-            .map(|at| buffers.spares.swap_remove(at));
 
-        let (region, mut kept) = match spare {
+        let (region, orig_local_bytes, mut spare_locals) = match spare {
             Some(spare) => {
-                // The spare is idle on every rank: no kernel reads or writes it while it is
-                // filled anew, and the fill completes on every device before this returns.
-                for (slice, &device) in spare.region.slices.iter().zip(&self.devices) {
-                    let _guard = slice.context.enter()?;
-                    fill_device_memory(slice.uc_addr, bytes, reservation.fill, device)?;
+                let fill_res = (|| -> Result<()> {
+                    for (slice, &device) in spare.region.slices.iter().zip(&self.devices) {
+                        let _guard = slice.context.enter()?;
+                        fill_device_memory(slice.uc_addr, bytes, reservation.fill, device)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = fill_res {
+                    lock(&self.buffers).spares.push(spare);
+                    return Err(error);
                 }
-                let kept = (spare.local_bytes == reservation.local_bytes).then_some(spare.locals);
-                (spare.region, kept)
+                (spare.region, Some(spare.local_bytes), Some(spare.locals))
             }
             None => (
                 MulticastBuffer::create(
-                    self.api,
                     driver,
                     &self.devices,
                     self.granularity,
@@ -855,35 +856,61 @@ impl Team {
                     reservation.fill,
                 )?,
                 None,
+                None,
             ),
         };
 
+        let reuse_locals = orig_local_bytes == Some(reservation.local_bytes);
         let mut locals = Vec::with_capacity(self.devices.len());
-        for (rank, &device) in self.devices.iter().enumerate() {
-            if reservation.local_bytes == 0 {
-                locals.push(None);
-                continue;
+        let build_locals = (|| -> Result<()> {
+            for (rank, &device) in self.devices.iter().enumerate() {
+                if reservation.local_bytes == 0 {
+                    locals.push(None);
+                    continue;
+                }
+                let local = if reuse_locals {
+                    match spare_locals.as_mut().and_then(|kept| kept[rank].take()) {
+                        Some(local) => local,
+                        None => private::allocate(device, reservation.local_bytes)?,
+                    }
+                } else {
+                    private::allocate(device, reservation.local_bytes)?
+                };
+                let stream = Stream::with_least_priority(device)?;
+                // SAFETY: the allocation belongs to this buffer alone and no kernel addresses it yet.
+                unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
+                Point::record_blocking(&stream)?.wait()?;
+                locals.push(Some(local));
             }
-            let local = match kept.as_mut().and_then(|kept| kept[rank].take()) {
-                Some(local) => local,
-                None => private::allocate(device, reservation.local_bytes)?,
-            };
-            let stream = Stream::with_least_priority(device)?;
-            // SAFETY: the allocation belongs to this buffer alone and no kernel addresses it yet.
-            unsafe { memset_d8(local.address(), 0, reservation.local_bytes, &stream)? };
-            stream.synchronize()?;
-            locals.push(Some(local));
+            Ok(())
+        })();
+
+        if let Err(error) = build_locals {
+            if let Some(orig_bytes) = orig_local_bytes {
+                // Reassemble the popped spare cleanly before returning the error.
+                let restored_locals = if reuse_locals {
+                    let mut slots = spare_locals.unwrap_or_default();
+                    for (rank, local) in locals.into_iter().enumerate() {
+                        if let Some(alloc) = local
+                            && let Some(slot) = slots.get_mut(rank)
+                        {
+                            *slot = Some(alloc);
+                        }
+                    }
+                    slots
+                } else {
+                    spare_locals.unwrap_or_default()
+                };
+                lock(&self.buffers).spares.push(Spare {
+                    region,
+                    locals: restored_locals,
+                    local_bytes: orig_bytes,
+                });
+            }
+            return Err(error);
         }
 
-        buffers.clock += 1;
-        Ok(Made {
-            reservation,
-            region,
-            locals,
-            marks: self.devices.iter().map(|_| Weak::new()).collect(),
-            made: buffers.clock,
-            used: buffers.clock,
-        })
+        Ok((region, locals))
     }
 }
 
@@ -1040,15 +1067,43 @@ impl SymmetricHeap {
                     return Ok(self.window(made));
                 }
 
-                // A buffer is made: the leases of graphs whose last replay passed return before
-                // the buffers retire. A rank that made it meanwhile is found under the lock.
-                reclaim::flush()?;
-                let mut buffers = lock(&team.buffers);
-                if let Some(made) = buffers.find(name, &reservation) {
+                // Serialize cold creations via `create_lock` while keeping `team.buffers` free
+                // during driver VMM creation and fills so concurrent `reserved()` lookups never
+                // stall.
+                let _creating = lock(&team.create_lock);
+                if let Some(made) = lock(&team.buffers).find(name, &reservation) {
                     return Ok(self.window(made));
                 }
-                buffers.retire();
-                let mut made = team.make(&mut buffers, reservation)?;
+
+                // Flush deferred graph drops before retiring superseded buffers.
+                reclaim::flush()?;
+                let bytes = team.extent(reservation.bytes)?;
+                let spare = {
+                    let mut buffers = lock(&team.buffers);
+                    if let Some(made) = buffers.find(name, &reservation) {
+                        return Ok(self.window(made));
+                    }
+                    buffers.retire();
+                    buffers
+                        .spares
+                        .iter()
+                        .position(|spare| spare.region.bytes == bytes)
+                        .map(|at| buffers.spares.swap_remove(at))
+                };
+
+                let (region, locals) = team.build_unlocked(reservation, bytes, spare)?;
+
+                let mut buffers = lock(&team.buffers);
+                buffers.clock += 1;
+                let clock = buffers.clock;
+                let mut made = Made {
+                    reservation,
+                    region,
+                    locals,
+                    marks: team.devices.iter().map(|_| Weak::new()).collect(),
+                    made: clock,
+                    used: clock,
+                };
                 let window = self.window(&mut made);
                 buffers.made.entry(name.to_owned()).or_default().push(made);
                 Ok(window)
@@ -1188,27 +1243,30 @@ fn meta_window_for(
 ///
 /// Guarantees all-or-nothing consensus across all `size` local threads: either every rank
 /// receives a heap over the same team, or every rank receives `None` and the communicator goes
-/// without one. Waits are bounded by [`RENDEZVOUS_TIMEOUT`] so a hung or crashed peer never
-/// wedges the process.
+/// without one. Waits are bounded by [`DEFAULT_RENDEZVOUS_TIMEOUT`] so a hung or crashed peer
+/// never wedges the process.
 pub(super) fn rendezvous(
     device: DeviceId,
     size: i32,
     rank: i32,
     id: &UniqueId,
 ) -> Option<SymmetricHeap> {
+    static LOCAL_RENDEZVOUS: LazyLock<LocalRendezvous<[u8; 128], DeviceId, Team>> =
+        LazyLock::new(LocalRendezvous::new);
+
     let size = usize::try_from(size).ok()?;
     let rank = usize::try_from(rank).ok()?;
     if size < 2 || rank >= size {
         return None;
     }
 
-    rendezvous_consensus(
+    LOCAL_RENDEZVOUS.consensus(
         id.0,
-        device,
         size,
         rank,
-        RENDEZVOUS_TIMEOUT,
-        Team::try_new,
+        device,
+        DEFAULT_RENDEZVOUS_TIMEOUT,
+        |devs| Team::try_new(&devs),
         |team| {
             // Couple the lender to `Arc<Team>` so every minted `Lease` transitively keeps the
             // multicast buffers mapped until the final lease drops, even if the communicator or
@@ -1223,199 +1281,7 @@ pub(super) fn rendezvous(
     )
 }
 
-struct RendezvousState {
-    devices: Vec<Option<DeviceId>>,
-    arrived: usize,
-    aborted: bool,
-    group_done: bool,
-    group: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    finished: usize,
-    all_ready: bool,
-}
-
-struct RendezvousSlot {
-    state: Mutex<RendezvousState>,
-    ready: Condvar,
-}
-
-impl RendezvousSlot {
-    /// Waits under `state` until `condition` holds or `state.aborted` is set, aborting the slot
-    /// and waking all peers if `deadline` expires first.
-    fn wait_until<'a>(
-        &'a self,
-        mut state: std::sync::MutexGuard<'a, RendezvousState>,
-        deadline: Instant,
-        mut condition: impl FnMut(&RendezvousState) -> bool,
-    ) -> std::sync::MutexGuard<'a, RendezvousState> {
-        while !condition(&state) && !state.aborted {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|duration| !duration.is_zero());
-            let Some(remaining) = remaining else {
-                state.aborted = true;
-                state.all_ready = false;
-                self.ready.notify_all();
-                break;
-            };
-            let wait_result;
-            (state, wait_result) = wait_condvar_timeout(&self.ready, state, remaining);
-            if wait_result.timed_out() && !condition(&state) {
-                state.aborted = true;
-                state.all_ready = false;
-                self.ready.notify_all();
-                break;
-            }
-        }
-        state
-    }
-}
-
-type RendezvousTable = Mutex<HashMap<[u8; 128], Arc<RendezvousSlot>>>;
-
-fn rendezvous_table() -> &'static RendezvousTable {
-    static TABLE: OnceLock<RendezvousTable> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn rendezvous_slot(key: [u8; 128], size: usize) -> Arc<RendezvousSlot> {
-    let mut table = lock(rendezvous_table());
-    Arc::clone(table.entry(key).or_insert_with(|| {
-        Arc::new(RendezvousSlot {
-            state: Mutex::new(RendezvousState {
-                devices: vec![None; size],
-                arrived: 0,
-                aborted: false,
-                group_done: false,
-                group: None,
-                finished: 0,
-                all_ready: true,
-            }),
-            ready: Condvar::new(),
-        })
-    }))
-}
-
-fn remove_rendezvous_slot(key: &[u8; 128]) {
-    lock(rendezvous_table()).remove(key);
-}
-
-/// Runs the two-phase all-or-nothing rendezvous with a bounded wait per phase
-/// so a crashed or hung peer cannot wedge the process indefinitely.
-fn rendezvous_consensus<G, R>(
-    key: [u8; 128],
-    device: DeviceId,
-    size: usize,
-    rank: usize,
-    timeout: Duration,
-    make_group: impl FnOnce(&[DeviceId]) -> Option<Arc<G>>,
-    build_rank: impl FnOnce(Arc<G>) -> Option<R>,
-) -> Option<R>
-where
-    G: Send + Sync + 'static,
-{
-    let slot = rendezvous_slot(key, size);
-
-    // Phase 1a: wait for all `size` ranks to arrive and publish their devices.
-    let phase1_devices = {
-        let deadline = Instant::now() + timeout;
-        let mut state = lock(&slot.state);
-        if state.aborted {
-            drop(state);
-            remove_rendezvous_slot(&key);
-            return None;
-        }
-        state.devices[rank] = Some(device);
-        state.arrived += 1;
-        if state.arrived == size {
-            slot.ready.notify_all();
-        } else {
-            state = slot.wait_until(state, deadline, |s| s.arrived >= size);
-        }
-        if state.aborted {
-            drop(state);
-            remove_rendezvous_slot(&key);
-            return None;
-        }
-        if rank == 0 {
-            state.devices.iter().copied().collect::<Option<Vec<_>>>()
-        } else {
-            None
-        }
-    };
-
-    // Phase 1b: rank 0 builds the shared group WITHOUT holding `slot.state` so
-    // peers waiting on `group_done` still honor their timeout if group setup hangs.
-    let group: Option<Arc<G>> = if rank == 0 {
-        let created = phase1_devices.and_then(|devs| make_group(&devs));
-        let mut state = lock(&slot.state);
-        if state.aborted {
-            drop(state);
-            remove_rendezvous_slot(&key);
-            return None;
-        }
-        state.group = created
-            .as_ref()
-            .map(|g| Arc::clone(g) as Arc<dyn std::any::Any + Send + Sync>);
-        state.group_done = true;
-        slot.ready.notify_all();
-        created
-    } else {
-        let deadline = Instant::now() + timeout;
-        let state = slot.wait_until(lock(&slot.state), deadline, |s| s.group_done);
-        if state.aborted {
-            drop(state);
-            remove_rendezvous_slot(&key);
-            return None;
-        }
-        state
-            .group
-            .as_ref()
-            .and_then(|g| Arc::clone(g).downcast::<G>().ok())
-    };
-
-    // Phase 2: each rank builds its own PTX kernels + sequence counters in
-    // parallel, then agrees on all-or-nothing activation so no rank can diverge
-    // between `multimem` and `ncclAllReduce`.
-    let built = group.and_then(build_rank);
-    let (all_ready, should_remove) = {
-        let deadline = Instant::now() + timeout;
-        let mut state = lock(&slot.state);
-        if built.is_none() {
-            state.all_ready = false;
-        }
-        state.finished += 1;
-        if state.finished == size {
-            slot.ready.notify_all();
-            (state.all_ready && !state.aborted, true)
-        } else {
-            state = slot.wait_until(state, deadline, |s| s.finished >= size);
-            let ready = state.all_ready && !state.aborted && state.finished == size;
-            (ready, !ready)
-        }
-    };
-
-    if should_remove {
-        remove_rendezvous_slot(&key);
-    }
-
-    if all_ready { built } else { None }
-}
-
-pub(super) fn wait_condvar_timeout<'a, T>(
-    condvar: &Condvar,
-    guard: std::sync::MutexGuard<'a, T>,
-    timeout: Duration,
-) -> (std::sync::MutexGuard<'a, T>, std::sync::WaitTimeoutResult) {
-    #[expect(
-        clippy::expect_used,
-        reason = "a poisoned lock is a holder's panic, which ends the process"
-    )]
-    condvar
-        .wait_timeout(guard, timeout)
-        .expect("a thread panicked while it held a multicast rendezvous lock")
-}
-
-/// Fills `bytes` at `addr` on `device` with `fill` and synchronizes the fill stream.
+/// Fills `bytes` at `addr` on `device` with `fill` and waits for completion via a blocking event.
 pub(super) fn fill_device_memory(
     addr: u64,
     bytes: usize,
@@ -1432,7 +1298,7 @@ pub(super) fn fill_device_memory(
             Fill::Bits32(bits) => memset_d32(addr, bits, bytes / 4, &stream)?,
         }
     }
-    stream.synchronize()
+    Point::record_blocking(&stream)?.wait().map(|_| ())
 }
 
 /// Maps `handle` starting at `offset` onto `addr` for `bytes` and grants the access of every
@@ -1495,130 +1361,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multicast_prop_matches_cuda13_abi() {
-        assert_eq!(size_of::<CuMulticastObjectProp>(), 32);
-        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, num_devices), 0);
-        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, size), 8);
+    fn chunk_byte_runs_partitions_large_buffers_on_granule_boundaries() {
+        let g = 2 << 20;
+        assert!(chunk_byte_runs(0x1000_0000, 0, g, MULTICAST_CHUNK_BYTES).is_empty());
         assert_eq!(
-            std::mem::offset_of!(CuMulticastObjectProp, handle_types),
-            16
+            chunk_byte_runs(0x1000_0000, 3 * g, g, MULTICAST_CHUNK_BYTES),
+            vec![(0x1000_0000, 3 * g)]
         );
-        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, flags), 24);
-    }
-
-    #[test]
-    fn rendezvous_times_out_when_a_peer_never_arrives() {
-        let key = [0x11; 128];
-        let start = Instant::now();
-        let result: Option<usize> = rendezvous_consensus(
-            key,
-            DeviceId(0),
-            2,
-            0,
-            Duration::from_millis(40),
-            |_| Some(Arc::new(())),
-            |_| Some(1),
+        // 40 MiB split into 32 MiB + 8 MiB.
+        assert_eq!(
+            chunk_byte_runs(0x2000_0000, 20 * g, g, MULTICAST_CHUNK_BYTES),
+            vec![
+                (0x2000_0000, 16 * g),
+                (0x2000_0000 + (16 * g) as u64, 4 * g)
+            ]
         );
-        assert!(result.is_none());
-        assert!(start.elapsed() < Duration::from_secs(2));
-        assert!(!lock(rendezvous_table()).contains_key(&key));
-    }
-
-    #[test]
-    fn rendezvous_all_or_nothing_consensus_and_timeout_on_build_hang() {
-        // Success path: both ranks receive `Some`.
-        let ok_key = [0x22; 128];
-        let results: Vec<Option<usize>> = std::thread::scope(|scope| {
-            let t0 = scope.spawn(|| {
-                rendezvous_consensus(
-                    ok_key,
-                    DeviceId(0),
-                    2,
-                    0,
-                    Duration::from_secs(2),
-                    |devs| Some(Arc::new(devs.to_vec())),
-                    |group| Some(group.len()),
-                )
-            });
-            let t1 = scope.spawn(|| {
-                rendezvous_consensus(
-                    ok_key,
-                    DeviceId(1),
-                    2,
-                    1,
-                    Duration::from_secs(2),
-                    |devs| Some(Arc::new(devs.to_vec())),
-                    |group| Some(group.len()),
-                )
-            });
-            vec![t0.join().unwrap(), t1.join().unwrap()]
-        });
-        assert_eq!(results, vec![Some(2), Some(2)]);
-        assert!(!lock(rendezvous_table()).contains_key(&ok_key));
-
-        // Partial failure: if rank 1 fails `build_rank`, rank 0 also receives `None`.
-        let fail_key = [0x33; 128];
-        let results: Vec<Option<usize>> = std::thread::scope(|scope| {
-            let t0 = scope.spawn(|| {
-                rendezvous_consensus(
-                    fail_key,
-                    DeviceId(0),
-                    2,
-                    0,
-                    Duration::from_secs(2),
-                    |_| Some(Arc::new(())),
-                    |_| Some(7),
-                )
-            });
-            let t1 = scope.spawn(|| {
-                rendezvous_consensus(
-                    fail_key,
-                    DeviceId(1),
-                    2,
-                    1,
-                    Duration::from_secs(2),
-                    |_| Some(Arc::new(())),
-                    |_| None,
-                )
-            });
-            vec![t0.join().unwrap(), t1.join().unwrap()]
-        });
-        assert_eq!(results, vec![None, None]);
-        assert!(!lock(rendezvous_table()).contains_key(&fail_key));
-
-        // Hang in rank 0's `make_group`: rank 1 times out and aborts, so rank 0
-        // also discards its group and returns `None` instead of split-braining.
-        let hang_key = [0x44; 128];
-        let results: Vec<Option<usize>> = std::thread::scope(|scope| {
-            let t0 = scope.spawn(|| {
-                rendezvous_consensus(
-                    hang_key,
-                    DeviceId(0),
-                    2,
-                    0,
-                    Duration::from_millis(40),
-                    |_| {
-                        std::thread::sleep(Duration::from_millis(120));
-                        Some(Arc::new(()))
-                    },
-                    |_| Some(9),
-                )
-            });
-            let t1 = scope.spawn(|| {
-                rendezvous_consensus(
-                    hang_key,
-                    DeviceId(1),
-                    2,
-                    1,
-                    Duration::from_millis(40),
-                    |_| Some(Arc::new(())),
-                    |_| Some(9),
-                )
-            });
-            vec![t0.join().unwrap(), t1.join().unwrap()]
-        });
-        assert_eq!(results, vec![None, None]);
-        assert!(!lock(rendezvous_table()).contains_key(&hang_key));
     }
 
     #[test]

@@ -166,16 +166,12 @@ impl Error {
         Self::InvalidArgument(message.into())
     }
 
-    /// Whether this failure is a CUDA driver out-of-memory error (`CUDA_ERROR_OUT_OF_MEMORY`).
     /// Whether this error indicates GPU out-of-memory (either CUDA driver
-    /// `CUDA_ERROR_OUT_OF_MEMORY` or an NCCL unhandled CUDA OOM error).
+    /// `CUDA_ERROR_OUT_OF_MEMORY` or an NCCL `ncclUnhandledCudaError`).
     pub fn is_out_of_memory(&self) -> bool {
         match self {
             Self::Driver { code, .. } => *code == crate::sys::cuda::CUDA_ERROR_OUT_OF_MEMORY as i32,
-            Self::Nccl { code, message, .. } => {
-                *code == crate::sys::nccl::ncclUnhandledCudaError as i32
-                    || message.to_ascii_lowercase().contains("out of memory")
-            }
+            Self::Nccl { code, .. } => *code == crate::sys::nccl::ncclUnhandledCudaError as i32,
             _ => false,
         }
     }

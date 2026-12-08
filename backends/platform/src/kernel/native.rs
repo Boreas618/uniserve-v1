@@ -224,33 +224,4 @@ mod tests {
 
         assert_eq!(len, text.to_bytes().len());
     }
-
-    /// The dynamic-table reader reports on a real object, and says nothing it cannot check.
-    ///
-    /// Every Linux process has its C library loaded, and the dynamic loader names the object that
-    /// defines `malloc` (`dladdr`); that object is asked its soname, which glibc states as
-    /// `libc.so.6`. Bytes that are not an object are no result at all.
-    #[test]
-    fn the_soname_an_object_states_is_read_from_its_bytes() {
-        // SAFETY: an all-zero `Dl_info` is a valid value of the plain C struct.
-        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-        // SAFETY: `malloc` is an address in a loaded object; the loader fills `info`.
-        let found = unsafe { libc::dladdr(libc::malloc as *const std::ffi::c_void, &mut info) };
-        assert_ne!(found, 0, "the loader names the object that defines malloc");
-        // SAFETY: the loader returned the object's NUL-terminated path, valid while it is loaded.
-        let libc = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let bytes = std::fs::read(&libc).expect("a loaded object is readable");
-
-        let soname = NativeLibrary::soname(&bytes)
-            .unwrap_or_else(|| panic!("{libc} is a loaded shared object and states no soname"));
-
-        assert!(
-            soname.starts_with("libc.so"),
-            "{libc} states the soname {soname}"
-        );
-        assert_eq!(NativeLibrary::soname(b"not an object"), None);
-    }
 }

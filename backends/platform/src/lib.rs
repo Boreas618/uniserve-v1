@@ -1,11 +1,11 @@
 //! The CUDA boundary of HLSE: driver, virtual memory, device memory and
-//! allocator, streams, events, graphs, kernel launch, tensor maps, NVML, NCCL
-//! and CUPTI bindings. No other crate calls CUDA.
+//! allocator, streams, events, graphs, kernel launch, NVML, NCCL and CUPTI
+//! bindings. No other crate calls CUDA.
 //!
 //! Element types are not this crate's: a binding that names one takes the
-//! vendor's own code for it (`ncclDataType_t`, `CUtensorMapDataType`), which
-//! the caller derives from its own element type. cuBLASLt and cuDNN are bound
-//! by the kernel packages that call them, not here.
+//! vendor's own code for it (`ncclDataType_t`), which the caller derives from
+//! its own element type. cuBLASLt and cuDNN are bound by the kernel packages
+//! that call them, not here.
 //!
 //! Every native library is opened at runtime with `libloading`, by the soname
 //! its NVIDIA package installs on the loader's default search path:
@@ -66,7 +66,9 @@ mod sys;
 pub mod trace;
 
 pub use context::{DeviceGuard, PrimaryContext};
-pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo};
+pub use device::{
+    Device, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo,
+};
 pub use driver_gate::{SlowOpSink, set_slow_op_sink};
 pub use error::{Error, Result};
 pub use graph::{
@@ -74,31 +76,28 @@ pub use graph::{
     frontier, join, resume,
 };
 pub use kernel::launch::{Cluster, ClusterScheduling, FunctionAttribute, LaunchConfig};
-pub use kernel::library::{Function, Library, ParamInfo};
+pub use kernel::library::{Function, Library};
 pub use kernel::native::NativeLibrary;
-pub use kernel::tensormap::{Interleave, L2Promotion, OobFill, Swizzle, TensorMap, TensorMapSpec};
 pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
     CopyBatch, CopyRecorder, DEFAULT_SM_COPY_RING_BYTES, Pitched, PitchedBatch, SmCopier,
-    SmCopyBatch, SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u8, fill_rows_u32,
-    fill_u8, fill_u32,
+    SmCopyBatch, SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u32, fill_u8, fill_u32,
 };
 pub use memory::lease::{
     Access, Completed, Drained, Event, EventState, Keeper, Lease, Lender, Memory, Pending,
     ReadOnly, ReadWrite, Recording, WeakLease,
 };
-pub use memory::pool::{Budget, PoolKind, VirtualPool};
+pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{
-    DualMapping, GuardPage, HandleType, PhysicalAllocation, Protection, ReleasedSegments,
-    SegmentKind, SegmentedMapping, ShareableHandle, created_bytes,
+    DualMapping, HandleType, PhysicalAllocation, Protection, ReleasedSegments, SegmentKind,
+    SegmentedMapping, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, HostExchange, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};
 pub use stream::{
-    CaptureStatus, CudaEvent, Device, EventFlags, Observed, Point, Quiet, Stream, WaitValue, Watch,
-    quiesce,
+    CaptureStatus, CudaEvent, EventFlags, Observed, Point, Quiet, Stream, WaitValue, Watch, quiesce,
 };
 
 /// Lock `mutex`.
@@ -140,12 +139,10 @@ mod tests {
         shared::<PinnedBuffer>();
         shared::<HostRegistration>();
         shared::<DualMapping>();
-        shared::<GuardPage>();
         shared::<Lease<ReadOnly>>();
         shared::<Lease<ReadWrite>>();
         shared::<Nvml>();
         shared::<runtime::SlabLease>();
-        shared::<runtime::RuntimeRegistry>();
         shared::<runtime::MockRuntime>();
         movable::<nccl::Communicator>();
         movable::<runtime::CopyTicket>();

@@ -62,163 +62,18 @@ use crate::{Error, Result, Stream, lock};
 /// records that arrive out of order, in nanoseconds.
 pub const RETAINED_NS: u64 = 2_000_000_000;
 
-/// Prefix of `CUpti_ActivityKernel10`..`13` through `streamId` (CUPTI 13 C ABI).
-#[repr(C)]
-struct ActivityKernelPrefix {
-    kind: sys::CUpti_ActivityKind,
-    _cache_config: u8,
-    _shared_memory_config: u8,
-    _registers_per_thread: u16,
-    _partitioned_global_cache_requested: u32,
-    _partitioned_global_cache_executed: u32,
-    start: u64,
-    end: u64,
-    _completed: u64,
-    _device_id: u32,
-    context_id: u32,
-    stream_id: u32,
-}
-
-/// Prefix of `CUpti_ActivityMemcpy6`..`7` and `CUpti_ActivityMemcpyPtoP4`
-/// through `streamId` (CUPTI 13 C ABI).
-#[repr(C)]
-struct ActivityMemcpyPrefix {
-    kind: sys::CUpti_ActivityKind,
-    _copy_kind: u8,
-    _src_kind: u8,
-    _dst_kind: u8,
-    _flags: u8,
-    _bytes: u64,
-    start: u64,
-    end: u64,
-    _device_id: u32,
-    context_id: u32,
-    stream_id: u32,
-}
-
-/// Prefix of `CUpti_ActivityMemset4`..`5` through `streamId` (CUPTI 13 C ABI).
-#[repr(C)]
-struct ActivityMemsetPrefix {
-    kind: sys::CUpti_ActivityKind,
-    _value: u32,
-    _bytes: u64,
-    start: u64,
-    end: u64,
-    _device_id: u32,
-    context_id: u32,
-    stream_id: u32,
-}
-
-/// Prefix of `CUpti_ActivityGraphTrace2` through `streamId` (CUPTI 13 C ABI).
-#[repr(C)]
-struct ActivityGraphTracePrefix {
-    kind: sys::CUpti_ActivityKind,
-    _correlation_id: u32,
-    start: u64,
-    end: u64,
-    _device_id: u32,
-    _graph_id: u32,
-    context_id: u32,
-    stream_id: u32,
-}
-
-/// Where a record keeps its interval and its stream, in bytes from the
-/// record's start (the `CUpti_Activity*` structs of the CUPTI headers the
-/// loaded `libcupti.so` ships with).
-#[derive(Clone, Copy)]
-struct Fields {
-    start: usize,
-    end: usize,
-    context: usize,
-    stream: usize,
-}
-
-/// `CUpti_ActivityKernel13`.
-const KERNEL: Fields = Fields {
-    start: 16,
-    end: 24,
-    context: 44,
-    stream: 48,
-};
-
-/// Where a kernel record keeps what [`record_kernels`] writes beyond its
-/// interval and stream, in bytes from the record's start: the same in
-/// `CUpti_ActivityKernel10` through `13`, each of which extends the one
-/// before it at its end.
-struct KernelDetail;
-
-impl KernelDetail {
-    const DEVICE: usize = 40;
-    const GRID: usize = 52;
-    const BLOCK: usize = 64;
-    /// The correlation id of the API call that launched the kernel; a graph
-    /// launch's kernels share its `cuGraphLaunch`'s.
-    const CORRELATION: usize = 92;
-    /// `const char *`, owned by CUPTI and shared by every record of the kernel.
-    const NAME: usize = 104;
-    const GRAPH_NODE: usize = 144;
-    const GRAPH: usize = 156;
-}
-
-/// `CUpti_ActivityMemcpy7`, `CUpti_ActivityMemcpyPtoP4` and
-/// `CUpti_ActivityMemset5`, which share these offsets.
-const TRANSFER: Fields = Fields {
-    start: 16,
-    end: 24,
-    context: 36,
-    stream: 40,
-};
-
-/// The enabled `CUpti_ActivityKind`s and their records' fields.
-const KINDS: &[(u32, Fields)] = &[
-    (sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, KERNEL),
-    (sys::CUPTI_ACTIVITY_KIND_MEMCPY, TRANSFER),
-    (sys::CUPTI_ACTIVITY_KIND_MEMCPY2, TRANSFER),
-    (sys::CUPTI_ACTIVITY_KIND_MEMSET, TRANSFER),
+/// The `CUpti_ActivityKind` values enabled by [`StreamActivity`].
+///
+/// Record fields are read directly through the bindgen-generated CUPTI 13 structs
+/// (`CUpti_ActivityKernel10`, `CUpti_ActivityMemcpy6`, `CUpti_ActivityMemcpyPtoP4`,
+/// `CUpti_ActivityMemset4`, `CUpti_ActivityGraphTrace2`), which embed compile-time
+/// `size_of!`/`align_of!`/`offset_of!` assertions from the official headers.
+const KINDS: &[u32] = &[
+    sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
+    sys::CUPTI_ACTIVITY_KIND_MEMCPY,
+    sys::CUPTI_ACTIVITY_KIND_MEMCPY2,
+    sys::CUPTI_ACTIVITY_KIND_MEMSET,
 ];
-
-/// `CUpti_ActivityGraphTrace2`.
-const GRAPH: Fields = Fields {
-    start: 8,
-    end: 16,
-    context: 32,
-    stream: 36,
-};
-
-// Compile-time verification that all hardcoded byte offsets match the CUPTI 13
-// C ABI record layouts.
-const _: () = {
-    assert!(std::mem::offset_of!(ActivityKernelPrefix, kind) == 0);
-    assert!(std::mem::offset_of!(ActivityKernelPrefix, start) == KERNEL.start);
-    assert!(std::mem::offset_of!(ActivityKernelPrefix, end) == KERNEL.end);
-    assert!(std::mem::offset_of!(ActivityKernelPrefix, context_id) == KERNEL.context);
-    assert!(std::mem::offset_of!(ActivityKernelPrefix, stream_id) == KERNEL.stream);
-
-    assert!(std::mem::offset_of!(ActivityKernelPrefix, _device_id) == KernelDetail::DEVICE);
-    assert!(std::mem::offset_of!(ActivityKernelPrefix, stream_id) + 4 == KernelDetail::GRID);
-
-    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, kind) == 0);
-    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, start) == TRANSFER.start);
-    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, end) == TRANSFER.end);
-    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, context_id) == TRANSFER.context);
-    assert!(std::mem::offset_of!(ActivityMemcpyPrefix, stream_id) == TRANSFER.stream);
-
-    assert!(std::mem::offset_of!(ActivityMemsetPrefix, kind) == 0);
-    assert!(std::mem::offset_of!(ActivityMemsetPrefix, start) == TRANSFER.start);
-    assert!(std::mem::offset_of!(ActivityMemsetPrefix, end) == TRANSFER.end);
-    assert!(std::mem::offset_of!(ActivityMemsetPrefix, context_id) == TRANSFER.context);
-    assert!(std::mem::offset_of!(ActivityMemsetPrefix, stream_id) == TRANSFER.stream);
-
-    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, kind) == 0);
-    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, start) == GRAPH.start);
-    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, end) == GRAPH.end);
-    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, context_id) == GRAPH.context);
-    assert!(std::mem::offset_of!(ActivityGraphTracePrefix, stream_id) == GRAPH.stream);
-};
-
-/// The kinds accounted besides [`KINDS`] while another collector enables
-/// them: a graph launch recorded whole.
-const ACCOUNTED: &[(u32, Fields)] = &[(GRAPH_TRACE, GRAPH)];
 
 /// The time of one stream that the delivery callback publishes, in whole
 /// microseconds since the stream was registered, and what [`take`] took of
@@ -436,6 +291,8 @@ pub struct StreamActivity {
     enabled: Vec<u32>,
     /// Whether this recording published its `TIMELINES` / `STREAMS` tables.
     published: bool,
+    /// Whether this recording actually acquired `GRAPH_HELD` in `start()`.
+    held_graph_trace: bool,
 }
 
 impl StreamActivity {
@@ -459,6 +316,7 @@ impl StreamActivity {
         let mut recording = Self {
             enabled: Vec::new(),
             published: false,
+            held_graph_trace: false,
         };
 
         let mut registered = Vec::new();
@@ -481,12 +339,13 @@ impl StreamActivity {
             timelines.insert((context, id), Timeline::new(Arc::clone(&counters)));
             registered.push((name.to_owned(), counters));
         }
-        for &(kind, _) in KINDS {
+        for &kind in KINDS {
             subscriber::enable_kind(kind)?;
             recording.enabled.push(kind);
         }
         if whole_graphs {
             hold_graph_trace(true)?;
+            recording.held_graph_trace = true;
         }
         // Publish tables only after every fallible CUPTI call succeeded so a
         // partial failure never leaves stale entries in `TIMELINES` or `STREAMS`.
@@ -499,7 +358,9 @@ impl StreamActivity {
 
 impl Drop for StreamActivity {
     fn drop(&mut self) {
-        let _ = hold_graph_trace(false);
+        if self.held_graph_trace {
+            let _ = hold_graph_trace(false);
+        }
         for &kind in &self.enabled {
             subscriber::disable_kind(kind);
         }
@@ -581,25 +442,61 @@ impl Delivery {
 /// Merge one record into the timeline of its stream, if registered.
 ///
 /// # Safety
-/// `record` points at a whole activity record.
+/// `record` points at a whole activity record returned by `cuptiActivityGetNextRecord`.
 unsafe fn merge(timelines: &mut HashMap<(u32, u32), Timeline>, record: *const u8) {
-    // SAFETY: every record starts with its `CUpti_ActivityKind`.
-    let kind = unsafe { read::<u32>(record, 0) };
-    let Some(&(_, fields)) = KINDS
-        .iter()
-        .chain(ACCOUNTED)
-        .find(|&&(enabled, _)| enabled == kind)
-    else {
-        return;
-    };
-    // SAFETY: the fields lie inside a record of this kind.
+    // SAFETY: every CUPTI activity record begins with its `CUpti_ActivityKind`.
+    let kind = unsafe { record.cast::<sys::CUpti_ActivityKind>().read_unaligned() };
+    // SAFETY: each branch casts to the exact bindgen-generated CUPTI 13 struct for `kind`
+    // (or an ABI-preserving prefix extension in the CUDA 13 series) and reads fields unaligned.
     let (start, end, context, stream) = unsafe {
-        (
-            read::<u64>(record, fields.start),
-            read::<u64>(record, fields.end),
-            read::<u32>(record, fields.context),
-            read::<u32>(record, fields.stream),
-        )
+        match kind {
+            sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL => {
+                let rec = record.cast::<sys::CUpti_ActivityKernel10>();
+                (
+                    std::ptr::addr_of!((*rec).start).read_unaligned(),
+                    std::ptr::addr_of!((*rec).end).read_unaligned(),
+                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
+                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
+                )
+            }
+            sys::CUPTI_ACTIVITY_KIND_MEMCPY => {
+                let rec = record.cast::<sys::CUpti_ActivityMemcpy6>();
+                (
+                    std::ptr::addr_of!((*rec).start).read_unaligned(),
+                    std::ptr::addr_of!((*rec).end).read_unaligned(),
+                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
+                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
+                )
+            }
+            sys::CUPTI_ACTIVITY_KIND_MEMCPY2 => {
+                let rec = record.cast::<sys::CUpti_ActivityMemcpyPtoP4>();
+                (
+                    std::ptr::addr_of!((*rec).start).read_unaligned(),
+                    std::ptr::addr_of!((*rec).end).read_unaligned(),
+                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
+                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
+                )
+            }
+            sys::CUPTI_ACTIVITY_KIND_MEMSET => {
+                let rec = record.cast::<sys::CUpti_ActivityMemset4>();
+                (
+                    std::ptr::addr_of!((*rec).start).read_unaligned(),
+                    std::ptr::addr_of!((*rec).end).read_unaligned(),
+                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
+                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
+                )
+            }
+            GRAPH_TRACE => {
+                let rec = record.cast::<sys::CUpti_ActivityGraphTrace2>();
+                (
+                    std::ptr::addr_of!((*rec).start).read_unaligned(),
+                    std::ptr::addr_of!((*rec).end).read_unaligned(),
+                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
+                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
+                )
+            }
+            _ => return,
+        }
     };
     // A record a forced flush delivered before its operation ended has no
     // end; it is not counted.
@@ -630,9 +527,10 @@ static KERNEL_FILE: Mutex<Option<KernelFile>> = Mutex::new(None);
 /// graph.
 struct KernelFile {
     out: BufWriter<File>,
-    /// The id each kernel's name was written under, by CUPTI's name pointer,
-    /// which every record of one kernel shares.
-    names: HashMap<usize, u32>,
+    /// The id each kernel's name was written under, keyed by name text rather
+    /// than raw `const char *` pointer so hot-reloaded modules reusing a heap
+    /// address can never misattribute a new kernel to an unloaded name.
+    names: HashMap<String, u32>,
     written: u64,
     /// The first write error, after which nothing more is written.
     failed: Option<std::io::Error>,
@@ -642,56 +540,74 @@ impl KernelFile {
     /// Write one record when it is a kernel's.
     ///
     /// # Safety
-    /// `record` points at a whole activity record.
+    /// `record` points at a whole activity record returned by `cuptiActivityGetNextRecord`.
     unsafe fn write(&mut self, record: *const u8) {
         // SAFETY: every record starts with its `CUpti_ActivityKind`.
-        let kind = unsafe { read::<u32>(record, 0) };
+        let kind = unsafe { record.cast::<sys::CUpti_ActivityKind>().read_unaligned() };
         if kind != sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL
             || self.written >= KERNEL_RECORD_LIMIT
             || self.failed.is_some()
         {
             return;
         }
-        // SAFETY: the fields lie inside a kernel record.
-        let (start, end, device, stream, correlation, name, node, graph) = unsafe {
+        let rec = record.cast::<sys::CUpti_ActivityKernel10>();
+        // SAFETY: `kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL` identifies a
+        // `CUpti_ActivityKernel10` (or ABI-preserving CUDA 13 prefix extension).
+        let (start, end, device, stream, correlation, name, node, graph, grid, block) = unsafe {
             (
-                read::<u64>(record, KERNEL.start),
-                read::<u64>(record, KERNEL.end),
-                read::<u32>(record, KernelDetail::DEVICE),
-                read::<u32>(record, KERNEL.stream),
-                read::<u32>(record, KernelDetail::CORRELATION),
-                read::<*const std::ffi::c_char>(record, KernelDetail::NAME),
-                read::<u64>(record, KernelDetail::GRAPH_NODE),
-                read::<u32>(record, KernelDetail::GRAPH),
-            )
-        };
-        // SAFETY: three consecutive `int32_t`s at each offset.
-        let (grid, block) = unsafe {
-            (
-                [0, 4, 8].map(|at| read::<i32>(record, KernelDetail::GRID + at)),
-                [0, 4, 8].map(|at| read::<i32>(record, KernelDetail::BLOCK + at)),
+                std::ptr::addr_of!((*rec).start).read_unaligned(),
+                std::ptr::addr_of!((*rec).end).read_unaligned(),
+                std::ptr::addr_of!((*rec).deviceId).read_unaligned(),
+                std::ptr::addr_of!((*rec).streamId).read_unaligned(),
+                std::ptr::addr_of!((*rec).correlationId).read_unaligned(),
+                std::ptr::addr_of!((*rec).name).read_unaligned(),
+                std::ptr::addr_of!((*rec).graphNodeId).read_unaligned(),
+                std::ptr::addr_of!((*rec).graphId).read_unaligned(),
+                [
+                    std::ptr::addr_of!((*rec).gridX).read_unaligned(),
+                    std::ptr::addr_of!((*rec).gridY).read_unaligned(),
+                    std::ptr::addr_of!((*rec).gridZ).read_unaligned(),
+                ],
+                [
+                    std::ptr::addr_of!((*rec).blockX).read_unaligned(),
+                    std::ptr::addr_of!((*rec).blockY).read_unaligned(),
+                    std::ptr::addr_of!((*rec).blockZ).read_unaligned(),
+                ],
             )
         };
 
         let result = (|| {
-            let known = self.names.len();
-            let kernel = *self.names.entry(name as usize).or_insert(known as u32);
-            if kernel as usize == known {
-                let text = if name.is_null() {
+            let text = if name.is_null() {
+                ""
+            } else {
+                // SAFETY: CUPTI's name is a NUL-terminated string valid for the
+                // lifetime of this buffer callback.
+                unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("")
+            };
+            let kernel = if let Some(&existing) = self.names.get(text) {
+                existing
+            } else {
+                let text_owned = if name.is_null() {
                     String::new()
                 } else {
-                    // SAFETY: CUPTI's name is a NUL-terminated string that
-                    // lives as long as the kernel's module.
+                    // SAFETY: valid NUL-terminated string from CUPTI record above.
                     unsafe { CStr::from_ptr(name) }
                         .to_string_lossy()
                         .into_owned()
                 };
-                writeln!(
-                    self.out,
-                    r#"{{"kernel_id":{kernel},"name":"{}"}}"#,
-                    escape(&text)
-                )?;
-            }
+                if let Some(&existing) = self.names.get(&text_owned) {
+                    existing
+                } else {
+                    let id = self.names.len() as u32;
+                    writeln!(
+                        self.out,
+                        r#"{{"kernel_id":{id},"name":"{}"}}"#,
+                        escape(&text_owned)
+                    )?;
+                    self.names.insert(text_owned, id);
+                    id
+                }
+            };
             writeln!(
                 self.out,
                 r#"{{"device":{device},"stream":{stream},"start":{start},"end":{end},"correlation":{correlation},"graph":{graph},"node":{node},"grid":[{},{},{}],"block":[{},{},{}],"kernel":{kernel}}}"#,
@@ -768,13 +684,6 @@ pub fn record_kernels(file: Option<File>) -> std::io::Result<Option<KernelsWritt
         limited: previous.written >= KERNEL_RECORD_LIMIT,
         error: previous.failed,
     }))
-}
-
-/// # Safety
-/// `offset` bytes past `record` lie `size_of::<T>()` readable bytes.
-unsafe fn read<T: Copy>(record: *const u8, offset: usize) -> T {
-    // SAFETY: forwarded from the caller.
-    unsafe { record.add(offset).cast::<T>().read_unaligned() }
 }
 
 #[cfg(test)]

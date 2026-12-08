@@ -21,6 +21,19 @@
 //! operation is counted and its first instances kept with the operation in the process's names
 //! ([`Refused`]), and serving goes on, so a live server is checked without being disturbed.
 
+mod format;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
+
+use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Item};
+use hlse_core::machine::Machine;
+
+use crate::trace::{EntryWrite, IssueOp, Range, Rank};
+
+pub use hlse_core::device::Rule;
+
 /// What a refused operation does to the operation itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -35,6 +48,10 @@ pub enum Mode {
 /// step and a kept record of each would grow without bound.
 pub const KEPT: usize = 16;
 
+/// Maximum unmapped-address tombstones retained to suppress immediate duplicate `release`/`unmap`
+/// calls without growing unboundedly over long runs.
+const MAX_UNMAPPED_TOMBSTONES: usize = 4096;
+
 /// A refusal kept with the operation it refused: the operation as the memory trace would record
 /// it, in the process's names (streams by driver handle, ranges by address or page, points and
 /// leases by their process numbers), so the record reads beside a trace of the same run.
@@ -43,17 +60,6 @@ pub struct Refused {
     pub refusal: Refusal,
     pub input: String,
 }
-
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt;
-use std::hash::{BuildHasherDefault, Hasher};
-
-use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Item};
-use hlse_core::machine::Machine;
-
-use crate::trace::{EntryWrite, IssueOp, Range, Rank};
-
-pub use hlse_core::device::Rule;
 
 /// Fast non-cryptographic hasher for trusted internal ledger keys (handles, addresses, offsets).
 #[derive(Default)]
@@ -190,23 +196,35 @@ pub struct LedgerStats {
 enum Held {
     Owned,
     Retiring,
-    Unmapped,
 }
 
 /// Live in-process state machine checking device operations against [`DeviceModel`].
 pub struct DeviceLedger {
     model: DeviceModel,
     streams: FastMap<usize, usize>,
+    /// Reverse lookup `model_stream_id -> stream_handle` (`[0]` reserved for `UNTRACKED_STREAM`).
+    stream_handles: Vec<usize>,
     ranks: FastMap<Rank, usize>,
+    /// Reverse lookup `model_rank_id -> Rank`.
+    rank_keys: Vec<Rank>,
     /// Directly addressed range (`Range::Address(addr)`) -> `model_range_id`.
     direct_ranges: FastMap<u64, usize>,
     /// Arena page ranges grouped by `(base, arena)` so batched reads hash only one `u64` offset.
     page_ranges: FastMap<(u64, u32), FastMap<u64, usize>>,
+    /// Reverse lookup `model_range_id -> Range`.
+    range_keys: Vec<Range>,
     units: FastMap<u64, usize>,
+    /// Reverse lookup `model_unit_id -> unit_address`.
+    unit_addrs: Vec<u64>,
+    /// Model table entries that currently name (or recently named) each unit, avoiding O(total
+    /// entries) scans during `pass_cleared_tables` and `unmap(dropped=true)`.
+    unit_entries: Vec<FastSet<usize>>,
     /// Device-table entries grouped by `(stream_handle, arena, class, slot)` and indexed directly
     /// by `position` (`UNSET_ENTRY` when unregistered) so batched slot table writes do one map
     /// lookup per slot instead of one per block.
     entries_by_slot: FastMap<(usize, u64, u8, u32), Vec<usize>>,
+    /// Reverse lookup `model_entry_id -> (stream_handle, arena, class, slot, position)`.
+    entry_keys: Vec<(usize, u64, u8, u32, u32)>,
     /// Model stream index owning each model table entry, for `pass_cleared_tables`.
     entry_streams: Vec<usize>,
     /// Live process point id -> `(model_point_id, model_stream_id)`.
@@ -219,8 +237,12 @@ pub struct DeviceLedger {
     retiring_by_stream: Vec<VecDeque<(u64, usize)>>,
     /// Live process lease id -> `model_lease_id`.
     leases: FastMap<u64, usize>,
-    /// Mapping lifecycle of directly addressed ranges seen through `map`/`release`/`unmap`.
+    /// Live mapping lifecycle (`Owned | Retiring`) of directly addressed ranges seen through
+    /// `map`/`release`/`unmap`.
     mapped: FastMap<u64, Held>,
+    /// Bounded FIFO of recently unmapped addresses suppressing immediate duplicate teardown calls.
+    unmapped_order: VecDeque<u64>,
+    unmapped_set: FastSet<u64>,
     /// Per-model-range bit flags (`FLAG_FOLLOWED`, `FLAG_IMPLICIT_FOLLOWED`, `FLAG_WRITTEN`,
     /// `FLAG_UNOBSERVED_WRITE`).
     range_flags: Vec<u8>,
@@ -262,17 +284,25 @@ impl DeviceLedger {
         Self {
             model,
             streams: FastMap::default(),
+            stream_handles: vec![0],
             ranks: FastMap::default(),
+            rank_keys: Vec::new(),
             direct_ranges: FastMap::default(),
             page_ranges: FastMap::default(),
+            range_keys: Vec::new(),
             units: FastMap::default(),
+            unit_addrs: Vec::new(),
+            unit_entries: Vec::new(),
             entries_by_slot: FastMap::default(),
+            entry_keys: Vec::new(),
             entry_streams: Vec::new(),
             points: FastMap::default(),
             observed_points: FastSet::default(),
             retiring_by_stream: vec![VecDeque::new()],
             leases: FastMap::default(),
             mapped: FastMap::default(),
+            unmapped_order: VecDeque::new(),
+            unmapped_set: FastSet::default(),
             range_flags: Vec::new(),
             units_seen: Vec::new(),
             mode,
@@ -337,132 +367,22 @@ impl DeviceLedger {
         }
     }
 
-    /// The refused operation `input` named `op`, in the memory trace's terms and the process's
-    /// names: every model number is mapped back to the stream handle, rank, range, point, lease,
-    /// unit or table entry it interns. A number the ledger no longer maps (a forgotten point) is
-    /// stated as the model's.
-    fn describe(&self, op: &str, input: &DeviceInput) -> String {
-        let stream = |id: usize| -> String {
-            if id == UNTRACKED_STREAM {
-                return "untracked".to_owned();
-            }
-            self.streams
-                .iter()
-                .find(|&(_, &model)| model == id)
-                .map_or_else(|| format!("#{id}"), |(handle, _)| format!("{handle:#x}"))
-        };
-        let range = |id: usize| -> String {
-            let direct = self
-                .direct_ranges
-                .iter()
-                .find(|&(_, &model)| model == id)
-                .map(|(&address, _)| Range::Address(address));
-            let page = || {
-                self.page_ranges.iter().find_map(|(&(base, arena), table)| {
-                    table
-                        .iter()
-                        .find(|&(_, &model)| model == id)
-                        .map(|(&offset, _)| Range::Page {
-                            base,
-                            arena,
-                            offset,
-                        })
-                })
-            };
-            direct
-                .or_else(page)
-                .map_or_else(|| format!("#{id}"), |range| range.to_string())
-        };
-        let rank = |id: usize| -> String {
-            self.ranks
-                .iter()
-                .find(|&(_, &model)| model == id)
-                .map_or_else(|| format!("#{id}"), |(rank, _)| rank.to_string())
-        };
-        let point = |id: usize| -> String {
-            self.points
-                .iter()
-                .find(|&(_, &(model, _))| model == id)
-                .map_or_else(|| format!("#{id}"), |(point, _)| point.to_string())
-        };
-        let lease = |id: usize| -> String {
-            self.leases
-                .iter()
-                .find(|&(_, &model)| model == id)
-                .map_or_else(|| format!("#{id}"), |(lease, _)| lease.to_string())
-        };
-        let unit = |id: usize| -> String {
-            self.units
-                .iter()
-                .find(|&(_, &model)| model == id)
-                .map_or_else(
-                    || format!("#{id}"),
-                    |(&address, _)| Range::Address(address).to_string(),
-                )
-        };
-        let entry = |id: usize| -> String {
-            self.entries_by_slot
-                .iter()
-                .find_map(|(&(handle, arena, class, slot), positions)| {
-                    let position = positions.iter().position(|&model| model == id)?;
-                    Some(format!(
-                        "{handle:#x}/{}/{class}.{slot}.{position}",
-                        Range::Address(arena)
-                    ))
-                })
-                .unwrap_or_else(|| format!("#{id}"))
-        };
-        let flag = |set: bool| u8::from(set);
-
-        match *input {
-            DeviceInput::Issue {
-                stream: s,
-                rank: r,
-                batch,
-                range: x,
-                write,
-                fill,
-                moved,
-                lease: l,
-                tables,
-            } => format!(
-                "{op} s={} rank={} batch={batch} range={} w={} fill={} move={} lease={} tables={}",
-                stream(s),
-                r.map_or_else(|| "-".to_owned(), rank),
-                range(x),
-                flag(write),
-                flag(fill),
-                flag(moved),
-                l.map_or_else(|| "-".to_owned(), lease),
-                flag(tables),
-            ),
-            DeviceInput::Record { stream: s } => format!("{op} s={}", stream(s)),
-            DeviceInput::Wait {
-                stream: s,
-                point: p,
-            } => format!("{op} s={} p={}", stream(s), point(p)),
-            DeviceInput::Pass { stream: s } => format!("{op} s={}", stream(s)),
-            DeviceInput::Lose { stream: s } => format!("{op} s={}", stream(s)),
-            DeviceInput::Observe { point: p } => format!("{op} p={}", point(p)),
-            DeviceInput::Report { rank: r, batch } => {
-                format!("{op} rank={} batch={batch}", rank(r))
-            }
-            DeviceInput::Grant { range: x } => format!("{op} range={}", range(x)),
-            DeviceInput::Return { lease: l } => format!("{op} l={}", lease(l)),
-            DeviceInput::Map { range: x }
-            | DeviceInput::Release { range: x }
-            | DeviceInput::Unmap { range: x }
-            | DeviceInput::Remap { range: x }
-            | DeviceInput::Place { range: x } => format!("{op} range={}", range(x)),
-            DeviceInput::SetEntry { entry: e, unit: u } => format!(
-                "{op} e={} unit={}",
-                entry(e),
-                u.map_or_else(|| "-".to_owned(), unit)
-            ),
-            DeviceInput::GiveBack { unit: u } | DeviceInput::Grow { unit: u } => {
-                format!("{op} unit={}", unit(u))
+    fn mark_unmapped(&mut self, address: u64) {
+        self.mapped.remove(&address);
+        if self.unmapped_set.insert(address) {
+            self.unmapped_order.push_back(address);
+            while self.unmapped_set.len() > MAX_UNMAPPED_TOMBSTONES {
+                if let Some(oldest) = self.unmapped_order.pop_front() {
+                    self.unmapped_set.remove(&oldest);
+                } else {
+                    break;
+                }
             }
         }
+    }
+
+    fn clear_unmapped(&mut self, address: u64) {
+        self.unmapped_set.remove(&address);
     }
 
     /// Takes and clears any refusal previously recorded at an infallible (e.g. `Drop`) site.
@@ -483,6 +403,7 @@ impl DeviceLedger {
             return Err(refusal);
         };
         self.streams.insert(handle, id);
+        self.stream_handles.push(handle);
         self.retiring_by_stream.push(VecDeque::new());
         Ok(id)
     }
@@ -500,6 +421,7 @@ impl DeviceLedger {
             return Err(refusal);
         };
         self.ranks.insert(rank, id);
+        self.rank_keys.push(rank);
         Ok(id)
     }
 
@@ -518,6 +440,7 @@ impl DeviceLedger {
                     return Err(refusal);
                 };
                 self.direct_ranges.insert(address, id);
+                self.range_keys.push(range);
                 self.range_flags.push(0);
                 Ok(id)
             }
@@ -539,6 +462,7 @@ impl DeviceLedger {
                     return Err(refusal);
                 };
                 table.insert(offset, id);
+                self.range_keys.push(range);
                 self.range_flags.push(0);
                 Ok(id)
             }
@@ -560,6 +484,8 @@ impl DeviceLedger {
             return Err(refusal);
         };
         self.units.insert(unit_address, id);
+        self.unit_addrs.push(unit_address);
+        self.unit_entries.push(FastSet::default());
         self.units_seen.push(false);
         Ok(id)
     }
@@ -596,6 +522,8 @@ impl DeviceLedger {
             return Err(refusal);
         };
         self.entry_streams.push(stream);
+        self.entry_keys
+            .push((stream_handle, arena, class, slot, position));
         if pos >= positions.len() {
             positions.resize(pos + 1, UNSET_ENTRY);
         }
@@ -715,7 +643,8 @@ impl DeviceLedger {
         if self.model.unit_dtbl_refs(unit) == 0 {
             return Ok(());
         }
-        for entry in 0..self.model.entries_len() {
+        let candidates: Vec<usize> = self.unit_entries[unit].iter().copied().collect();
+        for entry in candidates {
             if self.model.dtbl_unit(entry) == Some(unit) && self.model.tbl_unit(entry) != Some(unit)
             {
                 let stream = self.entry_streams[entry];
@@ -728,42 +657,39 @@ impl DeviceLedger {
                         break;
                     }
                 }
-                if self.model.unit_dtbl_refs(unit) == 0 {
-                    break;
-                }
+            }
+            if self.model.tbl_unit(entry) != Some(unit) && self.model.dtbl_unit(entry) != Some(unit)
+            {
+                self.unit_entries[unit].remove(&entry);
+            }
+            if self.model.unit_dtbl_refs(unit) == 0 {
+                break;
             }
         }
         Ok(())
     }
 
-    /// Issues a use of `range` on `stream`, for optional `(rank, batch)`, with `(write, fill)`,
-    /// page-move flag `moved`, optional traced `lease` id, and `tables` (true for table-reading
-    /// forward steps).
-    #[allow(clippy::too_many_arguments)]
-    pub fn issue(
+    /// Shared core for [`Self::issue`] and [`Self::issue_batch`]: resolves the lease, updates
+    /// range fill/write flags, synthesizes untracked fills for pre-existing contents, and feeds
+    /// `DeviceInput::Issue` to `DeviceModel`.
+    fn apply_issue(
         &mut self,
         stream: usize,
-        rank: Option<(Rank, u64)>,
-        range: Range,
-        (write, fill): (bool, bool),
-        moved: bool,
-        lease: Option<u64>,
+        rank: Option<usize>,
+        batch: u64,
+        range_id: usize,
+        op: IssueOp,
         tables: bool,
     ) -> std::result::Result<(), Refusal> {
-        let stream = self.ensure_stream(stream)?;
-        let range = self.ensure_range(range)?;
-        let (rank, batch) = match rank {
-            Some((r, b)) => (Some(self.ensure_rank(r)?), b),
-            None => (None, 0),
-        };
-        let lease = lease.map(|id| self.leases.get(&id).copied().unwrap_or(usize::MAX));
-        if fill {
-            self.range_flags[range] =
-                (self.range_flags[range] | FLAG_WRITTEN) & !FLAG_UNOBSERVED_WRITE;
-        } else if write {
-            self.range_flags[range] |= FLAG_UNOBSERVED_WRITE;
-        } else {
-            self.fill_untracked(stream, range, lease)?;
+        let lease =
+            (op.lease != 0).then(|| self.leases.get(&op.lease).copied().unwrap_or(usize::MAX));
+        if op.fill {
+            self.range_flags[range_id] =
+                (self.range_flags[range_id] | FLAG_WRITTEN) & !FLAG_UNOBSERVED_WRITE;
+        } else if op.write {
+            self.range_flags[range_id] |= FLAG_UNOBSERVED_WRITE;
+        } else if self.range_flags[range_id] & FLAG_WRITTEN == 0 {
+            self.fill_untracked(stream, range_id, lease)?;
         }
         self.take(
             if tables { "step" } else { "issue" },
@@ -771,14 +697,32 @@ impl DeviceLedger {
                 stream,
                 rank,
                 batch,
-                range,
-                write,
-                fill,
-                moved,
+                range: range_id,
+                write: op.write,
+                fill: op.fill,
+                moved: op.moved,
                 lease,
                 tables,
             },
         )
+    }
+
+    /// Issues one use `op` on `stream` for optional `(rank, batch)`; `tables` is true for
+    /// table-reading forward steps.
+    pub fn issue(
+        &mut self,
+        stream: usize,
+        rank: Option<(Rank, u64)>,
+        op: IssueOp,
+        tables: bool,
+    ) -> std::result::Result<(), Refusal> {
+        let stream = self.ensure_stream(stream)?;
+        let range_id = self.ensure_range(op.range)?;
+        let (rank, batch) = match rank {
+            Some((r, b)) => (Some(self.ensure_rank(r)?), b),
+            None => (None, 0),
+        };
+        self.apply_issue(stream, rank, batch, range_id, op, tables)
     }
 
     /// Issues a batch of non-table uses on `stream` for `(rank, batch)`, resolving `stream` and
@@ -817,15 +761,8 @@ impl DeviceLedger {
                 }
                 let mut table = std::mem::take(self.page_ranges.entry((base, arena)).or_default());
                 let result = (|| -> std::result::Result<(), Refusal> {
-                    for &IssueOp {
-                        range,
-                        write,
-                        fill,
-                        moved,
-                        lease: lease_id,
-                    } in &ops[idx..end]
-                    {
-                        let Range::Page { offset, .. } = range else {
+                    for &op in &ops[idx..end] {
+                        let Range::Page { offset, .. } = op.range else {
                             unreachable!();
                         };
                         let range_id = if let Some(&id) = table.get(&offset) {
@@ -836,38 +773,15 @@ impl DeviceLedger {
                                     op: "range",
                                     rule: Rule::Capacity,
                                 };
-                                self.refuse(refusal, |_| format!("range range={range}"));
+                                self.refuse(refusal, |_| format!("range range={}", op.range));
                                 return Err(refusal);
                             };
                             table.insert(offset, id);
+                            self.range_keys.push(op.range);
                             self.range_flags.push(0);
                             id
                         };
-                        let lease = (lease_id != 0)
-                            .then(|| self.leases.get(&lease_id).copied().unwrap_or(usize::MAX));
-                        if fill {
-                            self.range_flags[range_id] = (self.range_flags[range_id]
-                                | FLAG_WRITTEN)
-                                & !FLAG_UNOBSERVED_WRITE;
-                        } else if write {
-                            self.range_flags[range_id] |= FLAG_UNOBSERVED_WRITE;
-                        } else if self.range_flags[range_id] & FLAG_WRITTEN == 0 {
-                            self.fill_untracked(stream, range_id, lease)?;
-                        }
-                        self.take(
-                            "issue",
-                            DeviceInput::Issue {
-                                stream,
-                                rank,
-                                batch,
-                                range: range_id,
-                                write,
-                                fill,
-                                moved,
-                                lease,
-                                tables: false,
-                            },
-                        )?;
+                        self.apply_issue(stream, rank, batch, range_id, op, false)?;
                     }
                     Ok(())
                 })();
@@ -876,38 +790,9 @@ impl DeviceLedger {
                 idx = end;
                 continue;
             }
-            let IssueOp {
-                range,
-                write,
-                fill,
-                moved,
-                lease: lease_id,
-            } = ops[idx];
-            let range_id = self.ensure_range(range)?;
-            let lease =
-                (lease_id != 0).then(|| self.leases.get(&lease_id).copied().unwrap_or(usize::MAX));
-            if fill {
-                self.range_flags[range_id] =
-                    (self.range_flags[range_id] | FLAG_WRITTEN) & !FLAG_UNOBSERVED_WRITE;
-            } else if write {
-                self.range_flags[range_id] |= FLAG_UNOBSERVED_WRITE;
-            } else if self.range_flags[range_id] & FLAG_WRITTEN == 0 {
-                self.fill_untracked(stream, range_id, lease)?;
-            }
-            self.take(
-                "issue",
-                DeviceInput::Issue {
-                    stream,
-                    rank,
-                    batch,
-                    range: range_id,
-                    write,
-                    fill,
-                    moved,
-                    lease,
-                    tables: false,
-                },
-            )?;
+            let op = ops[idx];
+            let range_id = self.ensure_range(op.range)?;
+            self.apply_issue(stream, rank, batch, range_id, op, false)?;
             idx += 1;
         }
         Ok(())
@@ -1011,10 +896,8 @@ impl DeviceLedger {
     /// Grants traced lease `lease` of directly addressed `range`.
     pub fn grant(&mut self, lease: u64, range: Range) -> std::result::Result<(), Refusal> {
         let range_id = self.ensure_range(range)?;
-        if let Range::Address(address) = range
-            && self.mapped.get(&address) == Some(&Held::Unmapped)
-        {
-            self.mapped.remove(&address);
+        if let Range::Address(address) = range {
+            self.clear_unmapped(address);
         }
         self.follow(range_id)?;
         let model_lease = self.model.counts().3;
@@ -1040,6 +923,7 @@ impl DeviceLedger {
         if self.mapped.get(&address) == Some(&Held::Retiring) {
             self.unmap(range, false)?;
         }
+        self.clear_unmapped(address);
         if let Some(&unit) = self.units.get(&address) {
             let first_seen = !std::mem::replace(&mut self.units_seen[unit], true);
             if !(first_seen && self.model.unit_held(unit)) {
@@ -1070,10 +954,9 @@ impl DeviceLedger {
         let Range::Address(address) = range else {
             return Ok(());
         };
-        if matches!(
-            self.mapped.get(&address),
-            Some(Held::Retiring | Held::Unmapped)
-        ) {
+        if self.mapped.get(&address) == Some(&Held::Retiring)
+            || self.unmapped_set.contains(&address)
+        {
             return Ok(());
         }
         let range_id = self.ensure_range(range)?;
@@ -1102,18 +985,24 @@ impl DeviceLedger {
         let Range::Address(address) = range else {
             return Ok(());
         };
-        if self.mapped.get(&address) == Some(&Held::Unmapped) {
+        if self.unmapped_set.contains(&address) {
             return Ok(());
         }
         if let Some(&unit) = self.units.get(&address) {
             self.units_seen[unit] = true;
             if dropped && self.model.unit_tbl_refs(unit) != 0 {
-                for entry in 0..self.model.entries_len() {
+                let candidates: Vec<usize> = self.unit_entries[unit].iter().copied().collect();
+                for entry in candidates {
                     if self.model.tbl_unit(entry) == Some(unit) {
                         self.take("entry", DeviceInput::SetEntry { entry, unit: None })?;
-                        if self.model.unit_tbl_refs(unit) == 0 {
-                            break;
-                        }
+                    }
+                    if self.model.tbl_unit(entry) != Some(unit)
+                        && self.model.dtbl_unit(entry) != Some(unit)
+                    {
+                        self.unit_entries[unit].remove(&entry);
+                    }
+                    if self.model.unit_tbl_refs(unit) == 0 {
+                        break;
                     }
                 }
             }
@@ -1122,7 +1011,7 @@ impl DeviceLedger {
         let range_id = self.ensure_range(range)?;
         self.follow(range_id)?;
         self.take("unmap", DeviceInput::Unmap { range: range_id })?;
-        self.mapped.insert(address, Held::Unmapped);
+        self.mark_unmapped(address);
         self.range_flags[range_id] &= !(FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
         Ok(())
     }
@@ -1149,6 +1038,7 @@ impl DeviceLedger {
             Some(address) => {
                 let id = self.ensure_unit(address)?;
                 self.units_seen[id] = true;
+                self.unit_entries[id].insert(entry_id);
                 Some(id)
             }
             None => None,
@@ -1229,6 +1119,7 @@ impl DeviceLedger {
                             return Err(refusal);
                         };
                         self.entry_streams.push(stream_id);
+                        self.entry_keys.push((stream, arena, class, slot, position));
                         positions[pos] = id;
                         id
                     };
@@ -1244,6 +1135,7 @@ impl DeviceLedger {
                                 last_unit = Some((address, id));
                                 id
                             };
+                            self.unit_entries[id].insert(entry_id);
                             Some(id)
                         }
                         None => None,
@@ -1312,9 +1204,10 @@ impl DeviceLedger {
     }
 }
 
-/// Whether the process-wide ledger is configured on via environment variables.
-pub(crate) fn configured_enabled() -> bool {
-    if let Ok(value) = std::env::var(ENV) {
+/// Resolves whether the process-wide ledger is enabled from an explicit override value (e.g.
+/// `HLSE_DEVICE_LEDGER`) and whether full `HLSE_MEMORY_TRACE` is active without a record filter.
+pub(crate) fn parse_enabled(env_override: Option<&str>, full_trace: bool) -> bool {
+    if let Some(value) = env_override {
         let trimmed = value.trim();
         return !trimmed.is_empty()
             && !matches!(
@@ -1322,8 +1215,7 @@ pub(crate) fn configured_enabled() -> bool {
                 "0" | "false" | "off" | "no"
             );
     }
-    std::env::var_os(crate::trace::DIRECTORY).is_some()
-        && std::env::var_os(crate::trace::RECORDS).is_none()
+    full_trace
 }
 
 #[cfg(test)]
@@ -1336,6 +1228,27 @@ mod tests {
             group: 0,
             rank: r,
         }
+    }
+
+    fn op(range: Range, (write, fill): (bool, bool), moved: bool, lease: u64) -> IssueOp {
+        IssueOp {
+            range,
+            write,
+            fill,
+            moved,
+            lease,
+        }
+    }
+
+    #[test]
+    fn parse_enabled_respects_explicit_override_and_full_trace_fallback() {
+        assert!(parse_enabled(Some("1"), false));
+        assert!(parse_enabled(Some("strict"), false));
+        assert!(!parse_enabled(Some("0"), true));
+        assert!(!parse_enabled(Some("false"), true));
+        assert!(!parse_enabled(Some("   "), true));
+        assert!(parse_enabled(None, true));
+        assert!(!parse_enabled(None, false));
     }
 
     #[test]
@@ -1354,10 +1267,7 @@ mod tests {
             ledger.issue(
                 stream,
                 Some((rank(0), 1)),
-                page,
-                (true, false),
-                false,
-                None,
+                op(page, (true, false), false, 0),
                 false
             ),
             Ok(())
@@ -1367,10 +1277,7 @@ mod tests {
             ledger.issue(
                 stream,
                 Some((rank(0), 1)),
-                page,
-                (false, false),
-                false,
-                None,
+                op(page, (false, false), false, 0),
                 false
             ),
             Err(Refusal {
@@ -1380,17 +1287,14 @@ mod tests {
         );
         // Clearing/filling the page initializes it so reads succeed.
         assert_eq!(
-            ledger.issue(stream, None, page, (true, true), false, None, false),
+            ledger.issue(stream, None, op(page, (true, true), false, 0), false),
             Ok(())
         );
         assert_eq!(
             ledger.issue(
                 stream,
                 Some((rank(0), 1)),
-                page,
-                (false, false),
-                false,
-                None,
+                op(page, (false, false), false, 0),
                 false
             ),
             Ok(())
@@ -1412,17 +1316,14 @@ mod tests {
         // Move read+write on s0 cannot be reported before observed.
         assert_eq!(ledger.place(page), Ok(()));
         assert_eq!(
-            ledger.issue(s0, None, page, (true, true), false, None, false),
+            ledger.issue(s0, None, op(page, (true, true), false, 0), false),
             Ok(())
         );
         assert_eq!(
             ledger.issue(
                 s0,
                 Some((rank(0), 1)),
-                page,
-                (false, false),
-                true,
-                None,
+                op(page, (false, false), true, 0),
                 false
             ),
             Ok(())
@@ -1437,7 +1338,7 @@ mod tests {
 
         // Conflicting write on s1 without waiting a point from s0 breaks Order.
         assert_eq!(
-            ledger.issue(s1, None, page, (true, true), false, None, false),
+            ledger.issue(s1, None, op(page, (true, true), false, 0), false),
             Err(Refusal {
                 op: "issue",
                 rule: Rule::Order,
@@ -1448,7 +1349,7 @@ mod tests {
         assert_eq!(ledger.record(s0, 1), Ok(()));
         assert_eq!(ledger.wait(s1, 1), Ok(()));
         assert_eq!(
-            ledger.issue(s1, None, page, (true, true), false, None, false),
+            ledger.issue(s1, None, op(page, (true, true), false, 0), false),
             Ok(())
         );
 
@@ -1456,7 +1357,7 @@ mod tests {
         assert_eq!(ledger.map(direct), Ok(()));
         assert_eq!(ledger.grant(10, direct), Ok(()));
         assert_eq!(
-            ledger.issue(s1, None, direct, (true, true), false, Some(10), false),
+            ledger.issue(s1, None, op(direct, (true, true), false, 10), false),
             Ok(())
         );
         assert_eq!(
@@ -1495,7 +1396,7 @@ mod tests {
         assert_eq!(ledger.map(direct), Ok(()));
         assert_eq!(ledger.grant(1, direct), Ok(()));
         assert_eq!(
-            ledger.issue(s0, None, direct, (true, true), false, Some(1), false),
+            ledger.issue(s0, None, op(direct, (true, true), false, 1), false),
             Ok(())
         );
 
@@ -1515,7 +1416,7 @@ mod tests {
         ledger.forget_point(1);
         assert_eq!(ledger.remap(direct), Ok(()));
         assert_eq!(
-            ledger.issue(s0, None, direct, (false, false), false, Some(1), false),
+            ledger.issue(s0, None, op(direct, (false, false), false, 1), false),
             Ok(())
         );
 
@@ -1550,10 +1451,7 @@ mod tests {
             ledger.issue(
                 s0,
                 Some((rank(0), 1)),
-                region,
-                (true, false),
-                false,
-                Some(1),
+                op(region, (true, false), false, 1),
                 true
             ),
             Ok(())
@@ -1608,10 +1506,7 @@ mod tests {
                 ledger.issue(
                     s0,
                     Some((rank(0), step)),
-                    region,
-                    (true, false),
-                    false,
-                    Some(1),
+                    op(region, (true, false), false, 1),
                     false,
                 ),
                 Ok(())
@@ -1652,17 +1547,17 @@ mod tests {
             offset: 4096,
         };
         assert_eq!(
-            ledger.issue(0x10, None, rank0_page, (true, true), false, None, false),
+            ledger.issue(0x10, None, op(rank0_page, (true, true), false, 0), false),
             Ok(())
         );
         // Distinct arena bases on distinct streams (TP ranks in one process) do not conflict.
         assert_eq!(
-            ledger.issue(0x20, None, rank1_page, (true, true), false, None, false),
+            ledger.issue(0x20, None, op(rank1_page, (true, true), false, 0), false),
             Ok(())
         );
         // Same base and offset on another stream without waiting still conflicts.
         assert_eq!(
-            ledger.issue(0x20, None, rank0_page, (true, true), false, None, false),
+            ledger.issue(0x20, None, op(rank0_page, (true, true), false, 0), false),
             Err(Refusal {
                 op: "issue",
                 rule: Rule::Order,
@@ -1678,12 +1573,12 @@ mod tests {
         assert_eq!(ledger.grant(1, region), Ok(()));
         // Forward step writes region partially on s0.
         assert_eq!(
-            ledger.issue(0x10, None, region, (true, false), false, Some(1), false),
+            ledger.issue(0x10, None, op(region, (true, false), false, 1), false),
             Ok(())
         );
         // Unordered read on s1 refuses with Order.
         assert_eq!(
-            ledger.issue(0x20, None, region, (false, false), false, Some(1), false),
+            ledger.issue(0x20, None, op(region, (false, false), false, 1), false),
             Err(Refusal {
                 op: "untracked-fill",
                 rule: Rule::Order,
@@ -1691,7 +1586,7 @@ mod tests {
         );
         // Same-stream readback on s0 succeeds cleanly.
         assert_eq!(
-            ledger.issue(0x10, None, region, (false, false), false, Some(1), false),
+            ledger.issue(0x10, None, op(region, (false, false), false, 1), false),
             Ok(())
         );
     }
@@ -1752,10 +1647,7 @@ mod tests {
             ledger.issue(
                 s0,
                 Some((rank(0), 1)),
-                dev,
-                (false, false),
-                false,
-                Some(2),
+                op(dev, (false, false), false, 2),
                 false
             ),
             Ok(())
@@ -1764,10 +1656,7 @@ mod tests {
             ledger.issue(
                 s0,
                 Some((rank(0), 1)),
-                host,
-                (true, true),
-                false,
-                Some(1),
+                op(host, (true, true), false, 1),
                 false
             ),
             Ok(())
@@ -1791,11 +1680,11 @@ mod tests {
         assert_eq!(ledger.grant(3, host), Ok(()));
         assert_eq!(ledger.grant(4, dev), Ok(()));
         assert_eq!(
-            ledger.issue(s0, None, dev, (false, false), false, Some(4), false),
+            ledger.issue(s0, None, op(dev, (false, false), false, 4), false),
             Ok(())
         );
         assert_eq!(
-            ledger.issue(s0, None, host, (true, true), false, Some(3), false),
+            ledger.issue(s0, None, op(host, (true, true), false, 3), false),
             Ok(())
         );
         // Batch 2 can report completed without waiting for the unbatched background copy.
@@ -1826,7 +1715,7 @@ mod tests {
         };
 
         assert_eq!(ledger.place_batch(&[p0, p1]), Ok(()));
-        let op = |range, write, fill| IssueOp {
+        let page_op = |range, write, fill| IssueOp {
             range,
             write,
             fill,
@@ -1835,7 +1724,7 @@ mod tests {
         };
         // Reading placed pages before a filling write must still refuse `Rule::Unwritten`.
         assert_eq!(
-            ledger.issue_batch(s0, Some((rank(0), 1)), &[op(p0, false, false)]),
+            ledger.issue_batch(s0, Some((rank(0), 1)), &[page_op(p0, false, false)]),
             Err(Refusal {
                 op: "issue",
                 rule: Rule::Unwritten,
@@ -1847,7 +1736,7 @@ mod tests {
             ledger.issue_batch(
                 s0,
                 Some((rank(0), 1)),
-                &[op(p0, true, true), op(p1, true, true)]
+                &[page_op(p0, true, true), page_op(p1, true, true)]
             ),
             Ok(())
         );
@@ -1872,14 +1761,14 @@ mod tests {
             ledger.issue_batch(
                 s0,
                 Some((rank(0), 1)),
-                &[op(p0, false, false), op(p1, false, false)]
+                &[page_op(p0, false, false), page_op(p1, false, false)]
             ),
             Ok(())
         );
 
         // Unordered cross-stream read of `p1` on `s1` while `s0`'s fill is live must refuse `Order`.
         assert_eq!(
-            ledger.issue_batch(s1, None, &[op(p1, false, false)]),
+            ledger.issue_batch(s1, None, &[page_op(p1, false, false)]),
             Err(Refusal {
                 op: "issue",
                 rule: Rule::Order,
@@ -1891,7 +1780,7 @@ mod tests {
         assert_eq!(ledger.observe(1), Ok(()));
         assert_eq!(ledger.stats().live_uses, 0);
         assert_eq!(
-            ledger.issue_batch(s1, None, &[op(p1, false, false)]),
+            ledger.issue_batch(s1, None, &[page_op(p1, false, false)]),
             Ok(())
         );
     }

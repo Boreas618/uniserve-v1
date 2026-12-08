@@ -72,12 +72,16 @@ impl Drop for LinearMemory {
         // Every lease of the allocation shares its owner, so none is held once it drops. A
         // refused unmap leaks the allocation rather than free memory a use may still address.
         if let Some(region) = self.region.take()
-            && region.release_owned().is_err()
+            && let Err((region, _)) = region.release_owned()
         {
+            region.leak();
             return;
         }
         let (context, address) = (self.context.clone(), self.address);
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
             let _gate = crate::driver_gate::enter_driver_op("cuMemFree_v2");
             in_context(context.raw(), |driver| {
                 // SAFETY: the allocation is owned and freed once.
@@ -103,12 +107,15 @@ impl DeviceAllocation {
         let driver = driver()?;
 
         let mut address = 0;
-        driver.check(
-            // SAFETY: the driver writes the base of a new allocation to the local
-            // `address`, in the context the guard made current.
-            unsafe { driver.mem_alloc(&mut address, bytes) },
-            "cuMemAlloc_v2",
-        )?;
+        {
+            let _gate = crate::driver_gate::enter_driver_op("cuMemAlloc_v2");
+            driver.check(
+                // SAFETY: the driver writes the base of a new allocation to the local
+                // `address`, in the context the guard made current.
+                unsafe { driver.mem_alloc(&mut address, bytes) },
+                "cuMemAlloc_v2",
+            )?;
+        }
         // The allocation is freed by its drop from here on, the region granted or not.
         let mut storage = LinearMemory {
             context,
@@ -272,10 +279,10 @@ impl DeviceAllocation {
         }
     }
 
-    /// Change the allocation's access in place, at an unchanged address. The
-    /// caller has drained every access the new protection forbids. Fails
-    /// for linear storage, whose access is fixed.
-    pub fn protect(&self, protection: Protection) -> Result<()> {
+    /// Change the allocation's access in place, at an unchanged address, once the
+    /// permission map authorizes the rebind under `quiet`. Fails for linear storage,
+    /// whose access is fixed.
+    pub fn protect(&self, quiet: &Quiet, protection: Protection) -> Result<()> {
         match &self.kind {
             Kind::Linear { .. } => {
                 Err(Error::invalid("the access of linear storage cannot change"))
@@ -283,16 +290,11 @@ impl DeviceAllocation {
             Kind::Exportable { access, range, .. } => {
                 let context = PrimaryContext::retain(self.device)?;
                 let _guard = context.enter()?;
-                range.grant(access, protection)
+                range.rebind_access(quiet, access, protection)
             }
         }
     }
 }
-
-/// `CU_MEMHOSTALLOC_DEVICEMAP` (`cuda.h`): maps page-locked host storage into the device address
-/// space so GPU kernels can read descriptors directly (zero-copy) without a `cuMemcpyAsync` H2D
-/// round-trip through the copy engine.
-const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
 
 /// Page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across contexts).
 ///
@@ -333,7 +335,7 @@ impl PinnedBuffer {
                     driver.mem_host_alloc(
                         &mut pointer,
                         bytes,
-                        sys::CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
+                        sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
                     )
                 },
                 "cuMemHostAlloc",
@@ -419,6 +421,9 @@ impl Drop for PinnedBuffer {
         let context = self.context.clone();
         let address = self.pointer.as_ptr() as usize;
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
             let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
             in_context(context.raw(), |driver| {
                 // SAFETY: the allocation is owned and freed once.
@@ -627,6 +632,9 @@ impl HostRegistration {
 
 impl Drop for HostRegistration {
     fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
         for chunk in self.chunks.iter().rev() {
             let pointer = chunk.as_ptr();
             let _bg = crate::driver_gate::enter_background("cuMemHostUnregister");
@@ -777,14 +785,13 @@ impl PeerMapping {
         })
     }
 
-    /// Change the mapping's access in place, at an unchanged address, so
-    /// that pointers into it, captured graphs among them, stay valid. The
-    /// caller has drained every access the old protection allowed and the
-    /// new one does not.
-    pub fn protect(&self, protection: Protection) -> Result<()> {
+    /// Change the mapping's access in place, at an unchanged address, once the
+    /// permission map authorizes the rebind under `quiet`, so that pointers into it
+    /// (captured graphs among them) stay valid.
+    pub fn protect(&self, quiet: &Quiet, protection: Protection) -> Result<()> {
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
-        self.range.grant(&self.access, protection)
+        self.range.rebind_access(quiet, &self.access, protection)
     }
 
     /// Replace this mapping's backing with another mapping's physical pages.

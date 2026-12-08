@@ -12,6 +12,7 @@
 //! Never call `reclaim::flush()` or perform RPCs while holding a `driver_gate` guard.
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -503,7 +504,7 @@ thread_local! {
 /// Re-entrant on the same thread. Must be acquired outside [`enter_capture`], [`enter_plan`],
 /// `private::lock_device_window`, [`enter_driver_op`], and [`enter_collective_submit`].
 pub struct BackgroundGuard {
-    _private: (),
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for BackgroundGuard {
@@ -525,13 +526,15 @@ fn enter_background_inner(
 ) -> Option<BackgroundGuard> {
     let depth = BG_DEPTH.get();
     if depth > 0 {
-        debug_assert!(depth < usize::MAX, "background lane re-entrancy overflow");
+        assert!(depth < usize::MAX, "background lane re-entrancy overflow");
         BG_DEPTH.set(depth + 1);
-        return Some(BackgroundGuard { _private: () });
+        return Some(BackgroundGuard {
+            _not_send: PhantomData,
+        });
     }
 
     let ts = LOCK_STATE.get();
-    debug_assert!(
+    assert!(
         ts.capture_depth == 0 && ts.plan_depth == 0 && ts.driver_op_depth == 0,
         "background lane violated lock order (must be acquired outside capture/plan/driver_op): {ts:?}"
     );
@@ -543,7 +546,9 @@ fn enter_background_inner(
         return None;
     }
     BG_DEPTH.set(1);
-    let guard = BackgroundGuard { _private: () };
+    let guard = BackgroundGuard {
+        _not_send: PhantomData,
+    };
 
     // Defer cleanly on `GATE` if a live serving collective submission is active or waiting,
     // releasing `BACKGROUND_LANE` automatically via `guard` if cancelled while waiting.
@@ -589,8 +594,12 @@ pub fn notify_background_waiters() {
 }
 
 /// RAII guard for an active CUDA stream capture obtained via [`enter_capture`].
+///
+/// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it so thread-local lock
+/// depths remain consistent with the process-wide gate.
 pub struct CaptureGuard {
     token: Option<u64>,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for CaptureGuard {
@@ -606,8 +615,11 @@ impl Drop for CaptureGuard {
 }
 
 /// RAII guard for a native planning or library-load entry obtained via [`enter_plan`].
+///
+/// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it.
 pub struct PlanGuard {
     token: Option<u64>,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for PlanGuard {
@@ -632,12 +644,10 @@ impl Drop for PlanGuard {
 pub fn enter_capture() -> CaptureGuard {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
-    let outer = ts.try_enter_capture();
-    debug_assert!(
-        outer.is_ok(),
-        "stream capture violated lock order: {outer:?}"
-    );
-    let token = if outer == Ok(true) {
+    let outer = ts
+        .try_enter_capture()
+        .unwrap_or_else(|err| panic!("stream capture violated lock order: {err:?}"));
+    let token = if outer {
         Some(CAPTURE_PLAN_GATE.enter_a_with(
             "capture",
             caller,
@@ -648,7 +658,10 @@ pub fn enter_capture() -> CaptureGuard {
         None
     };
     LOCK_STATE.set(ts);
-    CaptureGuard { token }
+    CaptureGuard {
+        token,
+        _not_send: PhantomData,
+    }
 }
 
 /// Enters the planning / library-load side of the capture/plan gate until the returned guard
@@ -660,18 +673,19 @@ pub fn enter_capture() -> CaptureGuard {
 pub fn enter_plan(tag: &'static str) -> PlanGuard {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
-    let outer = ts.try_enter_plan();
-    debug_assert!(
-        outer.is_ok(),
-        "planning/library load violated lock order: {outer:?}"
-    );
-    let token = if outer == Ok(true) {
+    let outer = ts
+        .try_enter_plan()
+        .unwrap_or_else(|err| panic!("planning/library load violated lock order: {err:?}"));
+    let token = if outer {
         Some(CAPTURE_PLAN_GATE.enter_b_with(tag, caller, None, driver_gate_wait_threshold_us()))
     } else {
         None
     };
     LOCK_STATE.set(ts);
-    PlanGuard { token }
+    PlanGuard {
+        token,
+        _not_send: PhantomData,
+    }
 }
 
 /// Returns whether the current thread holds an active stream-capture guard from [`enter_capture`].
@@ -680,8 +694,11 @@ pub fn in_capture() -> bool {
 }
 
 /// RAII guard for a driver-syncing CUDA call obtained via [`enter_driver_op`].
+///
+/// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it.
 pub struct DriverOpGuard {
     token: Option<u64>,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for DriverOpGuard {
@@ -707,15 +724,19 @@ impl Drop for DriverOpGuard {
 pub fn enter_driver_op(tag: &'static str) -> DriverOpGuard {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
-    let outer = ts.try_enter_driver_op();
-    debug_assert!(outer.is_ok(), "driver-op entry failed: {outer:?}");
-    let token = if outer == Ok(true) {
+    let outer = ts
+        .try_enter_driver_op()
+        .unwrap_or_else(|err| panic!("driver-op entry violated lock order: {err:?}"));
+    let token = if outer {
         Some(GATE.enter_b_prefer_a(tag, caller))
     } else {
         None
     };
     LOCK_STATE.set(ts);
-    DriverOpGuard { token }
+    DriverOpGuard {
+        token,
+        _not_send: PhantomData,
+    }
 }
 
 /// Enters one collective submission epoch on the process-wide gate.
@@ -727,15 +748,15 @@ pub fn enter_driver_op(tag: &'static str) -> DriverOpGuard {
 #[track_caller]
 pub fn enter_collective_submit() {
     let caller = Location::caller();
-    debug_assert!(
+    assert!(
         BG_DEPTH.get() == 0,
         "collective submission must not be entered while holding a background-lane guard"
     );
-    let check = LOCK_STATE.get().check_enter_collective_submit();
-    debug_assert!(
-        check.is_ok(),
-        "collective submission must not be entered while holding a driver-op guard: {check:?}"
-    );
+    if let Err(err) = LOCK_STATE.get().check_enter_collective_submit() {
+        panic!(
+            "collective submission must not be entered while holding a driver-op guard: {err:?}"
+        );
+    }
     let _ = GATE.enter_a_with(
         "collective_submit",
         caller,
@@ -1212,5 +1233,39 @@ mod tests {
             caller_str.contains("driver_gate.rs:"),
             "unexpected caller attribution: {caller_str}"
         );
+    }
+
+    #[test]
+    fn gate_guards_are_not_send_and_reject_lock_order_violations() {
+        // Compile-time proof that none of the thread-local gate guards implement `Send`.
+        trait NotSend {
+            const IS_SEND: bool = false;
+        }
+        impl<T: ?Sized> NotSend for T {}
+        struct CheckSend<T>(std::marker::PhantomData<T>);
+        #[allow(dead_code)]
+        impl<T: Send> CheckSend<T> {
+            const IS_SEND: bool = true;
+        }
+        const {
+            assert!(!CheckSend::<super::BackgroundGuard>::IS_SEND);
+            assert!(!CheckSend::<super::CaptureGuard>::IS_SEND);
+            assert!(!CheckSend::<super::PlanGuard>::IS_SEND);
+            assert!(!CheckSend::<super::DriverOpGuard>::IS_SEND);
+        }
+
+        // Entering `plan` inside `driver_op` violates `capture_plan_gate < driver_gate` and must
+        // panic deterministically without corrupting the outer guard's thread-local depth.
+        let result = std::panic::catch_unwind(|| {
+            let _driver = super::enter_driver_op("outer_op");
+            let _plan = super::enter_plan("illegal_inner_plan");
+        });
+        assert!(result.is_err());
+
+        // Thread-local depths were cleanly unwound when `_driver` dropped, so normal acquisition
+        // succeeds afterward.
+        let _bg = super::enter_background("recovery_bg");
+        let _plan = super::enter_plan("recovery_plan");
+        let _driver = super::enter_driver_op("recovery_op");
     }
 }

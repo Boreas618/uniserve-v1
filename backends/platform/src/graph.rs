@@ -18,6 +18,7 @@
 //! template it was copied from.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::driver::{self, Handle};
 use crate::sys::cuda as sys;
@@ -25,8 +26,15 @@ use crate::{DeviceGuard, DeviceId, Error, Function, PrimaryContext, Result, Stre
 
 /// What a template graph, its executable and its nodes share: the `CUgraph`,
 /// the context it belongs to, and the device.
+///
+/// `owned` distinguishes a driver-owned in-flight capture graph (`false`) from
+/// a completed or cloned `CUgraph` that this crate owns and must destroy on
+/// drop (`true`). If a capture is invalidated mid-flight, `cuStreamEndCapture`
+/// destroys the driver's graph and returns `NULL`; leaving `owned == false`
+/// guarantees `Core::drop` never double-destroys a driver-freed handle.
 struct Core {
     raw: Handle,
+    owned: AtomicBool,
     context: PrimaryContext,
     device: DeviceId,
 }
@@ -50,7 +58,7 @@ impl std::fmt::Debug for Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
-        if reclaim::discarding() {
+        if reclaim::discarding() || !self.owned.load(Ordering::Acquire) {
             return;
         }
         let (raw, context) = (self.raw as usize, self.context.clone());
@@ -152,6 +160,7 @@ impl Graph {
     pub fn with_functions(&self, functions: &[(&Function, Retarget<'_>)]) -> Result<(Self, usize)> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
+        let _gate = crate::driver_gate::enter_driver_op("Graph::with_functions");
         let mut raw = std::ptr::null_mut();
         driver.check(
             // SAFETY: the template is live; the driver writes the copy's handle to `raw`.
@@ -161,6 +170,7 @@ impl Graph {
         let copy = Self {
             core: Arc::new(Core {
                 raw,
+                owned: AtomicBool::new(true),
                 context: self.core.context.clone(),
                 device: self.core.device,
             }),
@@ -460,12 +470,43 @@ impl Capture {
         let guard = context.enter()?;
         let capture_gate = crate::driver_gate::enter_capture();
         let driver = driver::driver()?;
+        // RAII guard ensures `stream` is never left stuck in capture mode if
+        // `capture_info` fails or reports a non-active capture status.
+        struct EndOnError<'a> {
+            driver: &'static driver::Driver,
+            stream: &'a Stream,
+            active: bool,
+        }
+        impl Drop for EndOnError<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let mut raw = std::ptr::null_mut();
+                // SAFETY: capture began on this stream above; end it and release
+                // any returned graph so the stream returns to normal execution.
+                let status = unsafe {
+                    self.driver
+                        .stream_end_capture(self.stream.handle(), &mut raw)
+                };
+                if status == sys::CUDA_SUCCESS && !raw.is_null() {
+                    // SAFETY: `cuStreamEndCapture` transferred ownership of `raw` to us on unwind.
+                    let _ = unsafe { self.driver.graph_destroy(raw) };
+                }
+            }
+        }
+
         driver.check(
             // SAFETY: the stream is live and not capturing, by this type's
             // invariant.
             unsafe { driver.stream_begin_capture(stream.handle(), mode.raw()) },
             "cuStreamBeginCapture",
         )?;
+        let mut rollback = EndOnError {
+            driver,
+            stream,
+            active: true,
+        };
 
         let (status, graph) = capture_info(stream)?;
         if status != sys::CU_STREAM_CAPTURE_STATUS_ACTIVE {
@@ -473,10 +514,12 @@ impl Capture {
                 "the stream's capture is in status {status} right after it began"
             )));
         }
+        rollback.active = false;
         Ok(Self {
             stream: stream.clone(),
             core: Arc::new(Core {
                 raw: graph,
+                owned: AtomicBool::new(false),
                 context,
                 device: stream.device(),
             }),
@@ -491,15 +534,24 @@ impl Capture {
     pub fn end(mut self) -> Result<Graph> {
         let driver = driver::driver()?;
         let mut raw = std::ptr::null_mut();
+        // Mark ended before invoking `cuStreamEndCapture`: even when capture
+        // was invalidated, `cuStreamEndCapture` ends capture mode and frees the
+        // driver's graph, so `Drop` must not end the capture a second time.
+        self.ended = true;
         driver.check(
             // SAFETY: the capture is active on this stream, on this thread.
             unsafe { driver.stream_end_capture(self.stream.handle(), &mut raw) },
             "cuStreamEndCapture",
         )?;
-        self.ended = true;
+        if raw.is_null() {
+            return Err(Error::invalid(
+                "cuStreamEndCapture succeeded but returned a null graph handle",
+            ));
+        }
         // The driver promises the same graph at the end of the capture; a
         // different handle would leave the template's node handles dangling.
         debug_assert_eq!(raw, self.core.raw);
+        self.core.owned.store(true, Ordering::Release);
         Ok(Graph {
             core: Arc::clone(&self.core),
         })
@@ -511,30 +563,46 @@ impl Drop for Capture {
         if self.ended {
             return;
         }
-        // Ends the capture so the stream can be used again. The captured graph
-        // is discarded: its owner drops it along with the capture.
+        self.ended = true;
+        // Ends the capture so the stream can be used again. Only claim
+        // destruction ownership when the driver returns a valid graph handle;
+        // on invalidated capture `raw` is null and the driver already freed it.
         if let Ok(driver) = driver::driver() {
             let mut raw = std::ptr::null_mut();
-            // SAFETY: the capture is active on this stream, on this thread;
-            // the returned graph is the one this capture owns, which is
-            // destroyed when the capture's values drop.
-            let _ = unsafe { driver.stream_end_capture(self.stream.handle(), &mut raw) };
+            // SAFETY: the capture is active on this stream, on this thread.
+            let status = unsafe { driver.stream_end_capture(self.stream.handle(), &mut raw) };
+            if status == sys::CUDA_SUCCESS && !raw.is_null() {
+                if raw == self.core.raw {
+                    self.core.owned.store(true, Ordering::Release);
+                } else {
+                    // SAFETY: `raw` is a newly returned owned graph handle distinct from `self.core`.
+                    let _ = unsafe { driver.graph_destroy(raw) };
+                }
+            }
         }
     }
+}
+
+/// Snapshot of a capturing stream's status, template graph, frontier nodes, and dependency edges.
+struct CaptureEdges {
+    status: sys::CUstreamCaptureStatus,
+    graph: Handle,
+    nodes: Vec<Handle>,
+    edges: Vec<sys::CUgraphEdgeData>,
 }
 
 /// The stream's capture status and the graph being captured
 /// (`cuStreamGetCaptureInfo_v3`).
 fn capture_info(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle)> {
-    let (status, graph, _) = capture_state(stream)?;
-    Ok((status, graph))
+    let info = capture_edges(stream)?;
+    Ok((info.status, info.graph))
 }
 
 /// The stream's capture status, the graph being captured and the nodes the next operation
 /// captured on the stream depends on (`cuStreamGetCaptureInfo_v3`).
 fn capture_state(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle, Vec<Handle>)> {
-    let (status, graph, nodes, _) = capture_edges(stream)?;
-    Ok((status, graph, nodes))
+    let info = capture_edges(stream)?;
+    Ok((info.status, info.graph, info.nodes))
 }
 
 /// As [`capture_state`], with the edge data each dependency gives the edge into the next
@@ -543,15 +611,7 @@ fn capture_state(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle,
 /// The driver refuses a query that asks for a capture's dependencies without their edge data
 /// when one of them carries non-default data (`CUDA_ERROR_LOSSY_QUERY`), as a programmatic
 /// dependent launch's does, so the edge data is always asked for.
-#[allow(clippy::type_complexity)]
-fn capture_edges(
-    stream: &Stream,
-) -> Result<(
-    sys::CUstreamCaptureStatus,
-    Handle,
-    Vec<Handle>,
-    Vec<sys::CUgraphEdgeData>,
-)> {
+fn capture_edges(stream: &Stream) -> Result<CaptureEdges> {
     let driver = driver::driver()?;
     let mut status = 0;
     let mut id = 0u64;
@@ -592,12 +652,13 @@ fn capture_edges(
         // as the dependency array is, and they are copied here before the next capture call.
         unsafe { std::slice::from_raw_parts(edge_data, nodes.len()) }.to_vec()
     };
-    Ok((status, graph, nodes, edges))
+    Ok(CaptureEdges {
+        status,
+        graph,
+        nodes,
+        edges,
+    })
 }
-
-/// `CU_STREAM_SET_CAPTURE_DEPENDENCIES`: a capture dependency update that replaces the stream's
-/// dependencies rather than adding to them.
-const SET_CAPTURE_DEPENDENCIES: u32 = 1;
 
 /// A node of a graph that streams are being captured into: a point of the capture that work
 /// captured later, on any stream of the same capture, is ordered after ([`fence`], [`join`]),
@@ -674,7 +735,7 @@ pub fn fence(stream: &Stream, after: &[CaptureNode]) -> Result<CaptureNode> {
                 &mut node,
                 std::ptr::null(),
                 1,
-                SET_CAPTURE_DEPENDENCIES,
+                sys::CU_STREAM_SET_CAPTURE_DEPENDENCIES,
             )
         },
         "cuStreamUpdateCaptureDependencies_v2",
@@ -715,7 +776,7 @@ pub fn resume(stream: &Stream, nodes: &[CaptureNode]) -> Result<()> {
                 handles.as_mut_ptr(),
                 std::ptr::null(),
                 handles.len(),
-                SET_CAPTURE_DEPENDENCIES,
+                sys::CU_STREAM_SET_CAPTURE_DEPENDENCIES,
             )
         },
         "cuStreamUpdateCaptureDependencies_v2",
@@ -763,7 +824,12 @@ pub fn frontier(stream: &Stream) -> Result<Vec<CaptureNode>> {
 /// [`Error::InvalidArgument`] for a node of `branch` of another capture's graph; the driver's
 /// refusal.
 pub fn join(stream: &Stream, branch: &[CaptureNode]) -> Result<()> {
-    let (status, graph, dependencies, edges) = capture_edges(stream)?;
+    let CaptureEdges {
+        status,
+        graph,
+        nodes: dependencies,
+        edges,
+    } = capture_edges(stream)?;
     if status != sys::CU_STREAM_CAPTURE_STATUS_ACTIVE || branch.is_empty() {
         return Ok(());
     }
@@ -810,7 +876,7 @@ pub fn join(stream: &Stream, branch: &[CaptureNode]) -> Result<()> {
                 kept.as_mut_ptr(),
                 kept_edges.as_ptr(),
                 kept.len(),
-                SET_CAPTURE_DEPENDENCIES,
+                sys::CU_STREAM_SET_CAPTURE_DEPENDENCIES,
             )
         },
         "cuStreamUpdateCaptureDependencies_v2",

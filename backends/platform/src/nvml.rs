@@ -22,12 +22,15 @@
 //! `NVML_ERROR_NOT_FOUND` for a GPU the driver lists.
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::Library;
 
 use crate::sys::nvml as sys;
-use crate::{DeviceId, DeviceUuid, Error, Result};
+use crate::{DeviceId, DeviceUuid, Error, Result, lock};
+
+/// Maximum `NVML_ERROR_INSUFFICIENT_SIZE` resize retries for growing process/sample lists.
+const MAX_RESIZE_ATTEMPTS: usize = 4;
 
 const LIBNVML: &str = "libnvidia-ml.so.1";
 
@@ -216,8 +219,9 @@ const DRIVER_GPUS: &str = "/proc/driver/nvidia/gpus";
 pub struct Nvml {
     api: &'static Api,
     /// Each GPU of the host by UUID, with its PCI location, read from
-    /// [`DRIVER_GPUS`] once the session is first asked about a GPU.
-    locations: OnceLock<Result<Vec<(DeviceUuid, CString)>>>,
+    /// [`DRIVER_GPUS`]. Only successful scans are cached so transient I/O
+    /// failures recover on the next lookup.
+    locations: Mutex<Option<Vec<(DeviceUuid, CString)>>>,
 }
 
 impl Nvml {
@@ -237,7 +241,7 @@ impl Nvml {
         // The session exists from here on, so a refusal below shuts it down on the way out.
         let session = Self {
             api,
-            locations: OnceLock::new(),
+            locations: Mutex::new(None),
         };
 
         let mut version = 0;
@@ -257,17 +261,26 @@ impl Nvml {
     /// The NVML handle of the physical device `uuid` names, found by the PCI
     /// location the driver states for it, which attaches that device alone.
     fn device_by_uuid(&self, uuid: DeviceUuid) -> Result<NvmlDevice> {
-        let locations = self
-            .locations
-            .get_or_init(driver_locations)
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let (_, location) = locations
-            .iter()
-            .find(|(known, _)| *known == uuid)
-            .ok_or_else(|| {
-                Error::invalid(format!("the driver lists no GPU {uuid} in {DRIVER_GPUS}"))
-            })?;
+        let location = {
+            let cached = lock(&self.locations)
+                .as_ref()
+                .and_then(|list| list.iter().find(|(known, _)| *known == uuid))
+                .map(|(_, loc)| loc.clone());
+            match cached {
+                Some(loc) => loc,
+                None => {
+                    let scanned = driver_locations()?;
+                    let found = scanned
+                        .iter()
+                        .find(|(known, _)| *known == uuid)
+                        .map(|(_, loc)| loc.clone());
+                    *lock(&self.locations) = Some(scanned);
+                    found.ok_or_else(|| {
+                        Error::invalid(format!("the driver lists no GPU {uuid} in {DRIVER_GPUS}"))
+                    })?
+                }
+            }
+        };
         let mut handle = std::ptr::null_mut();
         self.api.check(
             // SAFETY: the location is a NUL-terminated string that outlives the call;
@@ -328,14 +341,14 @@ impl Nvml {
     fn processes(&self, query: ProcessQuery, handle: NvmlDevice) -> Result<Vec<ProcessInfo>> {
         let call = "nvmlDevice*RunningProcesses_v3";
         let mut processes = Vec::new();
-        loop {
+        for attempt in 0..MAX_RESIZE_ATTEMPTS {
             // The process list can grow between the size query and the read;
             // NVML then reports INSUFFICIENT_SIZE with the new count.
             let mut count = processes.len() as u32;
             // SAFETY: the buffer holds `count` entries; NVML writes at most
             // that many and stores the number written (or needed) in count.
             let status = unsafe { query(handle, &mut count, processes.as_mut_ptr()) };
-            if status == sys::NVML_ERROR_INSUFFICIENT_SIZE {
+            if status == sys::NVML_ERROR_INSUFFICIENT_SIZE && attempt + 1 < MAX_RESIZE_ATTEMPTS {
                 processes.resize(count as usize + 4, ProcessInfo::default());
                 continue;
             }
@@ -343,6 +356,11 @@ impl Nvml {
             processes.truncate(count as usize);
             return Ok(processes);
         }
+        Err(Error::Nvml {
+            call,
+            code: sys::NVML_ERROR_INSUFFICIENT_SIZE as i32,
+            message: "process list kept growing past retry limit",
+        })
     }
 
     /// Total, reserved, free and used storage of `device`.
@@ -448,23 +466,31 @@ impl Nvml {
         }
         self.api.check(status, call)?;
         let mut samples = vec![sys::nvmlSample_t::default(); count as usize];
-        // SAFETY: the buffer holds `count` samples; NVML writes at most that many and stores the
-        // number written in `count`.
-        let status = unsafe {
-            (self.api.samples)(
-                handle,
-                sys::NVML_GPU_UTILIZATION_SAMPLES,
-                since,
-                &mut kind,
-                &mut count,
-                samples.as_mut_ptr(),
-            )
-        };
-        if status == sys::NVML_ERROR_NOT_FOUND {
-            return Ok(Vec::new());
+        for attempt in 0..MAX_RESIZE_ATTEMPTS {
+            count = samples.len() as u32;
+            // SAFETY: the buffer holds `count` samples; NVML writes at most that many and stores
+            // the number written (or needed) in `count`.
+            let status = unsafe {
+                (self.api.samples)(
+                    handle,
+                    sys::NVML_GPU_UTILIZATION_SAMPLES,
+                    since,
+                    &mut kind,
+                    &mut count,
+                    samples.as_mut_ptr(),
+                )
+            };
+            if status == sys::NVML_ERROR_NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            if status == sys::NVML_ERROR_INSUFFICIENT_SIZE && attempt + 1 < MAX_RESIZE_ATTEMPTS {
+                samples.resize(count as usize + 4, sys::nvmlSample_t::default());
+                continue;
+            }
+            self.api.check(status, call)?;
+            samples.truncate(count as usize);
+            break;
         }
-        self.api.check(status, call)?;
-        samples.truncate(count as usize);
         // nvml.h states no order of the samples the driver's buffer returns: they are put in the
         // order they were taken.
         samples.sort_by_key(|sample| sample.timeStamp);

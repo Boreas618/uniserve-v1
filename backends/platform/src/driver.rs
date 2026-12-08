@@ -64,6 +64,47 @@ impl Default for CuDevResource {
     }
 }
 
+/// `CU_MULTICAST_GRANULARITY_MINIMUM`.
+pub(crate) const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
+
+/// CUDA 13 `CUmulticastObjectProp` layout (32 bytes on LP64).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CuMulticastObjectProp {
+    pub(crate) num_devices: u32,
+    pub(crate) _pad: u32,
+    pub(crate) size: usize,
+    pub(crate) handle_types: u64,
+    pub(crate) flags: u64,
+}
+
+/// Optional NVSwitch multicast driver entry points (CUDA 12.1+ / 13.0). Resolved dynamically
+/// alongside [`Driver`] from the single loaded `libcuda.so.1` handle.
+struct MulticastApi {
+    get_granularity:
+        unsafe extern "C" fn(*mut usize, *const CuMulticastObjectProp, u32) -> CuResult,
+    create: unsafe extern "C" fn(*mut u64, *const CuMulticastObjectProp) -> CuResult,
+    add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
+    bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
+    unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
+}
+
+impl MulticastApi {
+    fn resolve(library: &Library) -> Option<Self> {
+        // SAFETY: every signature matches CUDA 13 `<cuda.h>` multicast APIs; function pointers
+        // remain valid for the lifetime of `Driver::_library`.
+        unsafe {
+            Some(Self {
+                get_granularity: optional_symbol(library, "cuMulticastGetGranularity")?,
+                create: optional_symbol(library, "cuMulticastCreate")?,
+                add_device: optional_symbol(library, "cuMulticastAddDevice")?,
+                bind_mem: optional_symbol(library, "cuMulticastBindMem")?,
+                unbind: optional_symbol(library, "cuMulticastUnbind")?,
+            })
+        }
+    }
+}
+
 /// Optional CUDA Green Context driver entry points (CUDA 12.4+ / 13.0). Resolved dynamically via
 /// `libcuda.so.1` so older drivers and non-CUDA environments degrade gracefully to `None`.
 struct GreenCtxApi {
@@ -168,6 +209,8 @@ macro_rules! driver_table {
             $($tfield: unsafe extern "C" fn($($targ_ty),*) -> CuResult,)*
             /// Optional CUDA Green Context symbols (present on CUDA 12.4+ / 13.0 drivers).
             green_ctx: Option<GreenCtxApi>,
+            /// Optional NVSwitch multicast symbols (present on CUDA 12.1+ / 13.0 drivers).
+            multicast: Option<MulticastApi>,
             // Declared last: the library outlives every copied function pointer.
             _library: Library,
         }
@@ -178,10 +221,12 @@ macro_rules! driver_table {
                 // prototype of the named, versioned entry point.
                 unsafe {
                     let green_ctx = GreenCtxApi::resolve(&library);
+                    let multicast = MulticastApi::resolve(&library);
                     Ok(Self {
                         $($pfield: symbol(&library, $psymbol)?,)*
                         $($tfield: symbol(&library, $tsymbol)?,)*
                         green_ctx,
+                        multicast,
                         _library: library,
                     })
                 }
@@ -274,15 +319,6 @@ driver_table! {
         graph_kernel_node_get_params = "cuGraphKernelNodeGetParams_v2": fn(
             Handle, *mut sys::CUDA_KERNEL_NODE_PARAMS,
         );
-        func_get_param_info = "cuFuncGetParamInfo": fn(
-            Handle, usize, *mut usize, *mut usize,
-        );
-
-        tensor_map_encode_tiled = "cuTensorMapEncodeTiled": fn(
-            *mut sys::CUtensorMap, i32, u32, *mut c_void, *const u64, *const u64, *const u32,
-            *const u32, sys::CUtensorMapInterleave, sys::CUtensorMapSwizzle,
-            sys::CUtensorMapL2promotion, sys::CUtensorMapFloatOOBfill,
-        );
     }
     timed {
         stream_synchronize = "cuStreamSynchronize": fn(stream: Handle);
@@ -366,14 +402,6 @@ driver_table! {
         memset_d8_async = "cuMemsetD8Async": fn(dst: u64, val: u8, count: usize, stream: Handle);
         memset_d16_async = "cuMemsetD16Async": fn(dst: u64, val: u16, count: usize, stream: Handle);
         memset_d32_async = "cuMemsetD32Async": fn(dst: u64, val: u32, count: usize, stream: Handle);
-        memset_d2d8_async = "cuMemsetD2D8Async": fn(
-            dst: u64,
-            pitch: usize,
-            val: u8,
-            width: usize,
-            height: usize,
-            stream: Handle,
-        );
         memset_d2d32_async = "cuMemsetD2D32Async": fn(
             dst: u64,
             pitch: usize,
@@ -402,6 +430,20 @@ driver_table! {
         // One pitched copy between unified addresses, for copies with a host end.
         memcpy_2d_async = "cuMemcpy2DAsync_v2": fn(
             copy: *const sys::CUDA_MEMCPY2D,
+            stream: Handle,
+        );
+        // Cross-context peer access & P2P copies (1D and 2D/3D strided).
+        ctx_enable_peer_access = "cuCtxEnablePeerAccess": fn(peer_ctx: Handle, flags: u32);
+        memcpy_peer_async = "cuMemcpyPeerAsync": fn(
+            dst_device: u64,
+            dst_context: Handle,
+            src_device: u64,
+            src_context: Handle,
+            byte_count: usize,
+            stream: Handle,
+        );
+        memcpy_3d_peer_async = "cuMemcpy3DPeerAsync": fn(
+            copy: *const sys::CUDA_MEMCPY3D_PEER,
             stream: Handle,
         );
 
@@ -540,6 +582,32 @@ const RESERVATIONS_END: u64 = 1 << 47;
 /// The hint of the next reservation: past the end of the last one.
 static NEXT_RESERVATION: AtomicU64 = AtomicU64::new(RESERVATIONS_BASE);
 
+/// Computes the next aligned virtual address hint for `span` bytes with `alignment`, wrapping
+/// within `[RESERVATIONS_BASE, RESERVATIONS_END]` and returning `(0, RESERVATIONS_BASE)` (driver-
+/// chosen placement) if `span` cannot fit in the hint window or any addition overflows.
+fn next_reservation_hint(current: u64, span: u64, alignment: u64) -> (u64, u64) {
+    let alignment = alignment.max(1);
+    let aligned_base = match RESERVATIONS_BASE.checked_next_multiple_of(alignment) {
+        Some(base) if base <= RESERVATIONS_END => base,
+        _ => return (0, RESERVATIONS_BASE),
+    };
+    let try_start = current
+        .checked_next_multiple_of(alignment)
+        .filter(|&start| start >= RESERVATIONS_BASE)
+        .and_then(|start| start.checked_add(span).map(|end| (start, end)))
+        .filter(|&(_, end)| end <= RESERVATIONS_END);
+    if let Some((start, end)) = try_start {
+        return (start, end);
+    }
+    match aligned_base
+        .checked_add(span)
+        .filter(|&end| end <= RESERVATIONS_END)
+    {
+        Some(end) => (aligned_base, end),
+        None => (0, RESERVATIONS_BASE),
+    }
+}
+
 /// Reserves `bytes` of device addresses aligned to `alignment` (both
 /// multiples of the allocation granularity), hinted past the last such
 /// reservation from [`RESERVATIONS_BASE`] on; returns the range's base. The
@@ -554,13 +622,9 @@ pub(crate) fn reserve_addresses(driver: &Driver, bytes: usize, alignment: usize)
     let span = bytes as u64;
     let mut hint = 0;
     let _ = NEXT_RESERVATION.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-        let start = next.next_multiple_of(alignment);
-        hint = if start + span <= RESERVATIONS_END {
-            start
-        } else {
-            RESERVATIONS_BASE.next_multiple_of(alignment)
-        };
-        Some(hint + span)
+        let (chosen, updated) = next_reservation_hint(next, span, alignment);
+        hint = chosen;
+        Some(updated)
     });
     let mut address = 0;
     let _gate = crate::driver_gate::enter_driver_op("cuMemAddressReserve");
@@ -574,22 +638,97 @@ pub(crate) fn reserve_addresses(driver: &Driver, bytes: usize, alignment: usize)
 }
 
 impl Driver {
-    /// Resolves an optional entry point from the already-opened `libcuda.so.1`
-    /// handle, avoiding a second `dlopen`.
-    ///
-    /// # Safety
-    ///
-    /// `T` must be the function-pointer type matching `name`'s C prototype in
-    /// `cuda.h`. Because `Driver` lives in a process-wide `OnceLock`, the
-    /// resolved pointer stays valid for the lifetime of the process.
-    pub(crate) unsafe fn optional_symbol<T: Copy>(&'static self, name: &[u8]) -> Option<T> {
-        // SAFETY: forwarded from the caller; `self._library` lives for `'static`.
-        unsafe { self._library.get::<T>(name) }.ok().map(|sym| *sym)
-    }
-
     /// Reports whether the loaded driver exports the optional CUDA Green Context symbols.
     pub(crate) fn supports_green_context(&self) -> bool {
         self.green_ctx.is_some()
+    }
+
+    /// Reports whether the loaded driver exports the optional NVSwitch multicast symbols.
+    pub(crate) fn supports_multicast(&self) -> bool {
+        self.multicast.is_some()
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_get_granularity(
+        &self,
+        granularity: *mut usize,
+        prop: *const CuMulticastObjectProp,
+        option: u32,
+    ) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastGetGranularity", || {
+            // SAFETY: caller upholds `cuMulticastGetGranularity` contract.
+            unsafe { (api.get_granularity)(granularity, prop, option) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_create(
+        &self,
+        handle: *mut u64,
+        prop: *const CuMulticastObjectProp,
+    ) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastCreate", || {
+            // SAFETY: caller upholds `cuMulticastCreate` contract.
+            unsafe { (api.create)(handle, prop) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_add_device(&self, handle: u64, dev: i32) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastAddDevice", || {
+            // SAFETY: caller upholds `cuMulticastAddDevice` contract.
+            unsafe { (api.add_device)(handle, dev) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_bind_mem(
+        &self,
+        mc_handle: u64,
+        mc_offset: usize,
+        mem_handle: u64,
+        mem_offset: usize,
+        size: usize,
+        flags: u64,
+    ) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastBindMem", || {
+            // SAFETY: caller upholds `cuMulticastBindMem` contract.
+            unsafe { (api.bind_mem)(mc_handle, mc_offset, mem_handle, mem_offset, size, flags) }
+        })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn multicast_unbind(
+        &self,
+        mc_handle: u64,
+        dev: i32,
+        mc_offset: usize,
+        size: usize,
+    ) -> CuResult {
+        let Some(api) = self.multicast.as_ref() else {
+            return sys::CUDA_ERROR_NOT_SUPPORTED;
+        };
+        crate::driver_gate::cuda_call("cuMulticastUnbind", || {
+            // SAFETY: caller upholds `cuMulticastUnbind` contract.
+            unsafe { (api.unbind)(mc_handle, dev, mc_offset, size) }
+        })
     }
 
     /// Splits an SM partition of `dev_handle` chosen by `select_sms(total, min_part, align)` and
@@ -804,6 +943,18 @@ mod tests {
     }
 
     #[test]
+    fn multicast_prop_matches_cuda13_abi() {
+        assert_eq!(std::mem::size_of::<CuMulticastObjectProp>(), 32);
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, num_devices), 0);
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, size), 8);
+        assert_eq!(
+            std::mem::offset_of!(CuMulticastObjectProp, handle_types),
+            16
+        );
+        assert_eq!(std::mem::offset_of!(CuMulticastObjectProp, flags), 24);
+    }
+
+    #[test]
     fn green_ctx_dev_resource_abi_matches_cuda_13() {
         assert_eq!(std::mem::size_of::<CuDevSmResource>(), 12);
         assert_eq!(std::mem::align_of::<CuDevSmResource>(), 4);
@@ -811,5 +962,25 @@ mod tests {
         assert_eq!(std::mem::align_of::<CuDevResource>(), 4);
         assert_eq!(std::mem::offset_of!(CuDevResource, kind), 0);
         assert_eq!(std::mem::offset_of!(CuDevResource, sm), 96);
+    }
+
+    #[test]
+    fn reservation_hint_wraps_and_falls_back_on_overflow() {
+        let align = 2 << 20;
+        let span = 64 << 20;
+
+        let (hint, next) = next_reservation_hint(RESERVATIONS_BASE, span, align);
+        assert_eq!(hint, RESERVATIONS_BASE);
+        assert_eq!(next, RESERVATIONS_BASE + span);
+
+        // Near the top of the 47-bit window: wraps cleanly back to `RESERVATIONS_BASE`.
+        let (wrapped, next_wrapped) = next_reservation_hint(RESERVATIONS_END - align, span, align);
+        assert_eq!(wrapped, RESERVATIONS_BASE);
+        assert_eq!(next_wrapped, RESERVATIONS_BASE + span);
+
+        // Overflowing `span` falls back to driver-selected placement (`0`) without wrapping UB.
+        let (huge_hint, huge_next) = next_reservation_hint(u64::MAX - 16, u64::MAX, align);
+        assert_eq!(huge_hint, 0);
+        assert_eq!(huge_next, RESERVATIONS_BASE);
     }
 }
