@@ -221,7 +221,7 @@ impl<T> Sealed for Option<T> {}
 
 /// Attach more context to an error.
 ///
-/// Inspired by [`anyhow::Context`].
+/// Inspired by `anyhow::Context`.
 #[allow(private_bounds)]
 pub trait Context<T, E>: Sealed {
     /// Wrap the error value with additional context.

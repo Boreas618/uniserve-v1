@@ -4,7 +4,7 @@ use crate::Layout;
 
 /// The most axes a strided operation of the library takes.
 ///
-/// The CPU backend's [`NdIter`] holds its folded axes inline in arrays of this many, and a device
+/// The CPU backend's `NdIter` holds its folded axes inline in arrays of this many, and a device
 /// backend's kernel operand carries no more, so a tensor computes over the same ranks on the CPU
 /// and on a device: the CPU formula of an operation is the reference its device kernel is checked
 /// against, and a reference that took a rank the device refuses would check nothing.
@@ -125,7 +125,7 @@ impl<const N: usize> NdIter<N> {
 /// back as one axis of one element with a zero stride, so the result has at least one axis.
 ///
 /// This is the one statement of axis folding: the CPU backend iterates over the folded axes
-/// ([`NdIter`]), and a device backend states the folded rank of a strided kernel's operands in its
+/// (`NdIter`), and a device backend states the folded rank of a strided kernel's operands in its
 /// key and passes the folded extents and strides as launch words. A device key depends on the
 /// strides this returns for a run of one element, so the rule for it is part of the result.
 ///

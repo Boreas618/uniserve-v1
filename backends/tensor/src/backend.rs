@@ -11,7 +11,7 @@
 //! [`BackendDevice::same_device`] that the operands may meet, so an implementation downcasts
 //! through [`BackendStorage::as_any`] to its own storage type.
 //!
-//! A backend reports a failure of its own as [`Error::Backend`](crate::Error::Backend), which
+//! A backend reports a failure of its own as [`Error::Backend`], which
 //! keeps the backend's error type.
 //!
 //! A layout argument describes how a tensor views its storage: shape, strides and start
