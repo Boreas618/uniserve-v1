@@ -1014,6 +1014,35 @@ impl Graphs {
         for (bucket, table) in committed_tables {
             state.profiles.insert(bucket, table);
         }
+        // Drop stale profiles from uncaptured or `evict_unused`-evicted buckets of a replaced
+        // model whose launch tables still reference kernel keys absent from the committed
+        // generation `number`; future on-demand captures re-profile them against the new model.
+        let kept_kernels: Vec<Arc<Generation>> = state
+            .generations
+            .iter()
+            .filter(|&(&g, _)| g != number)
+            .map(|(_, kernels)| Arc::clone(kernels))
+            .collect();
+        let has_device = self.device.is_some();
+        let committed_gen = Arc::clone(&state.serving);
+        let committed_buckets: BTreeSet<Bucket> = state
+            .graphs
+            .keys()
+            .filter(|(_, generation)| *generation == number)
+            .map(|(bucket, _)| bucket.clone())
+            .collect();
+        state.profiles.retain(|bucket, table| {
+            if committed_buckets.contains(bucket) {
+                return true;
+            }
+            table.iter().all(|(op, key, _)| {
+                if op.as_ref() == BREAK {
+                    return true;
+                }
+                let launched = has_device || kept_kernels.iter().any(|kept| kept.contains(key));
+                !launched || committed_gen.contains(key)
+            })
+        });
 
         // The last reference to the kept generation's kernels that no graph holds drops here.
         state.generations.retain(|&g, _| g == number);
