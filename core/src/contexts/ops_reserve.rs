@@ -2099,6 +2099,7 @@ fn trim_request(
         split ==> spec_placed_count(old(req).steps@) < old(req).steps@.len(),
     ensures
         spec_trim(s, *old(req), *final(req), keep as int),
+        final(req).snap_slot@ == old(req).snap_slot@,
         forall|x: (usize, usize)| #[trigger] res.0@.contains(x) <==> {
             &&& (x.0 as int) < s.decls@.len()
             &&& (x.1 as int) < ni
@@ -2393,6 +2394,32 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(pre, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < pre.reqs@.len()
+                &&& pre.reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k]
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                } else {
+                    assert(self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@);
+                    assert forall|c: int, k: int|
+                        0 <= c < self.decls@.len()
+                        && self.decls@[c].kind == Kind::Overwrite
+                        && 0 <= k < self.num_indices as int
+                    implies (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k] by {
+                        assert(self.reqs@[rr].tab@[c]@[k] == reserved_cell(pre.decls@[c], pre.reqs@[rr].tab@[c]@[k], k, pre.block_size as int, upper as int, top as int));
+                    };
+                }
+            };
+            lemma_snap_slot_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Picked { request, base: upper, top, reserve });
@@ -2478,6 +2505,26 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(pre, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < pre.reqs@.len()
+                &&& pre.reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k]
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                } else {
+                    assert(self.reqs@[rr].tab@ == pre.reqs@[rr].tab@);
+                    assert(self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@);
+                }
+            };
+            lemma_snap_slot_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Placed { request, through });
@@ -2587,6 +2634,32 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(pre, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < pre.reqs@.len()
+                &&& pre.reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k]
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                } else {
+                    assert(self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@);
+                    assert forall|c: int, k: int|
+                        0 <= c < self.decls@.len()
+                        && self.decls@[c].kind == Kind::Overwrite
+                        && 0 <= k < self.num_indices as int
+                    implies (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k] by {
+                        assert(self.reqs@[rr].tab@[c]@[k] == if trim_gone(pre, pre.reqs@[rr], keep as int, c, k) { Cell::Empty } else { pre.reqs@[rr].tab@[c]@[k] });
+                    };
+                }
+            };
+            lemma_snap_slot_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Withdrawn { request, steps: count - keep, released, dropped });
@@ -2712,6 +2785,32 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(pre, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < pre.reqs@.len()
+                &&& pre.reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k]
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                } else {
+                    assert(self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@);
+                    assert forall|c: int, k: int|
+                        0 <= c < self.decls@.len()
+                        && self.decls@[c].kind == Kind::Overwrite
+                        && 0 <= k < self.num_indices as int
+                    implies (#[trigger] self.reqs@[rr].tab@[c]@[k]) == pre.reqs@[rr].tab@[c]@[k] by {
+                        assert(self.reqs@[rr].tab@[c]@[k] == if trim_gone(pre, pre.reqs@[rr], (count - 1) as int, c, k) { Cell::Empty } else { pre.reqs@[rr].tab@[c]@[k] });
+                    };
+                }
+            };
+            lemma_snap_slot_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Withdrawn { request, steps: 1, released, dropped });

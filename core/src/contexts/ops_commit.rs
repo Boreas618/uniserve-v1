@@ -29,7 +29,7 @@
 use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
-use crate::collections::{DenseMap, TableKey};
+use crate::collections::DenseMap;
 use crate::key::Key;
 
 use super::keys;
@@ -40,7 +40,7 @@ use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
     has_holder, lemma_held_inv_frame, lemma_held_inv_same_reqs, lemma_id_index_frame,
-    lemma_snap_digest_extend, lemma_tier_ever,
+    lemma_snap_digest_extend, lemma_snap_slot_frame, lemma_snap_slot_same_reqs, lemma_tier_ever,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -130,54 +130,21 @@ pub open(crate) spec fn commit_map_at(
 /// key is published with it. Opaque, so that the walk carries it without unfolding its
 /// quantifiers over the catalogue beside `commit_map_at`'s.
 #[verifier::opaque]
-pub open(crate) spec fn commit_inserted(pre: Contexts, g: int, map: Map<Key, Shared>, inserted: Seq<Key>) -> bool {
+pub open(crate) spec fn commit_inserted(pre: Contexts, g: int, map: Map<Key, Shared>, inserted: Set<Key>) -> bool {
     &&& forall|x: Key| #[trigger] map.contains_key(x) <==> (pre.has(g, x) || inserted.contains(x))
     &&& forall|x: Key| #[trigger] inserted.contains(x) ==> !pre.has(g, x)
 }
 
 /// Inserting a key the group did not hold, and recording it as inserted, keeps
 /// `commit_inserted`.
-proof fn lemma_inserted_push(pre: Contexts, g: int, m0: Map<Key, Shared>, ins0: Seq<Key>, d: Key, e: Shared)
+proof fn lemma_inserted_push(pre: Contexts, g: int, m0: Map<Key, Shared>, ins0: Set<Key>, d: Key, e: Shared)
     requires
         commit_inserted(pre, g, m0, ins0),
         !m0.contains_key(d),
     ensures
-        commit_inserted(pre, g, m0.insert(d, e), ins0.push(d)),
+        commit_inserted(pre, g, m0.insert(d, e), ins0.insert(d)),
 {
     reveal(commit_inserted);
-    let ins1 = ins0.push(d);
-    assert(ins1[ins0.len() as int] == d);
-    assert forall|x: Key| ins0.contains(x) implies #[trigger] ins1.contains(x) by {
-        let j = choose|j: int| 0 <= j < ins0.len() && ins0[j] == x;
-        assert(ins1[j] == x);
-    };
-    assert forall|x: Key| #[trigger] ins1.contains(x) && x != d implies ins0.contains(x) by {
-        let j = choose|j: int| 0 <= j < ins1.len() && ins1[j] == x;
-        assert(j < ins0.len());
-        assert(ins0[j] == x);
-    };
-}
-
-/// Whether `keys` holds `d`.
-fn holds_key(keys: &Vec<Key>, d: &Key) -> (res: bool)
-    ensures
-        res <==> keys@.contains(*d),
-{
-    let n = keys.len();
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            i <= n,
-            n == keys@.len(),
-            forall|j: int| 0 <= j < i ==> keys@[j] != *d,
-        decreases n - i,
-    {
-        if keys[i].key_eq(d) {
-            return true;
-        }
-        i = i + 1;
-    }
-    false
 }
 
 /// The private values of the landed request whose cells are `tab`: an `Own` block keeps what
@@ -528,6 +495,15 @@ pub(crate) proof fn lemma_commit_outside(pre: Contexts, r: int, snaps: Seq<usize
 // The commit
 // ---------------------------------------------------------------------------
 
+/// Opaque per-row active-snapshot invariant: every non-empty cell in overwritten row `row`
+/// resides at `slot`. Keeping this opaque avoids 2-variable quantifier instantiations over
+/// `req.tab@[cc]@[k]` inside [`Contexts::land`]'s outer `while c < nc` loop.
+#[verifier::opaque]
+pub(crate) open spec fn row_snap_slot_ok(row: Seq<Cell>, slot: Option<usize>, ni: int) -> bool {
+    forall|k: int|
+        0 <= k < ni && (#[trigger] row[k]) != Cell::Empty ==> slot == Some(k as usize)
+}
+
 impl Contexts {
     /// `Input::Commit`: lands the oldest step of running `request` (`Contexts.tla` `Commit`),
     /// taking a snapshot of each overwritten context `snapshots` lists at the block boundary the
@@ -729,6 +705,7 @@ impl Contexts {
             chain: Vec::new(),
             digests: None,
             tab: Vec::new(),
+            snap_slot: Vec::new(),
             live: Vec::new(),
             steps: Vec::new(),
             pval: Ghost(Seq::empty()),
@@ -807,11 +784,19 @@ impl Contexts {
 
         let mut published: Vec<(usize, usize, BlockKey)> = Vec::new();
         let mut released: Vec<(usize, usize)> = Vec::new();
-        let mut inserted: Vec<Key> = Vec::new();
+        let mut inserted: DenseMap<Key, ()> = DenseMap::new();
         proof {
             reveal(commit_inserted);
+            assert(p.snap_slot@.len() == nc && forall|cc: int|
+                0 <= cc < nc && pre.decls@[cc].kind == Kind::Overwrite
+                ==> row_snap_slot_ok(#[trigger] p.tab@[cc]@, p.snap_slot@[cc], ni as int)) by {
+                reveal(Contexts::snap_slot_inv);
+                reveal(row_snap_slot_ok);
+                assert(pre.snap_slot_inv());
+                assert(pre.reqs@[r as int] == p);
+            };
             assert(map.map_view() == pre.shared@[g as int].map_view());
-            assert(commit_inserted(pre, g as int, map.map_view(), inserted@));
+            assert(commit_inserted(pre, g as int, map.map_view(), inserted.dom_spec()));
         }
         let ghost mid = *self;
         let mut c: usize = 0;
@@ -853,10 +838,15 @@ impl Contexts {
                 req.group == p.group,
                 req.steps@ == commit_rest(p),
                 req.live@ == p.live@,
+                req.snap_slot@.len() == nc,
+                forall|cc: int|
+                    0 <= cc < nc && pre.decls@[cc].kind == Kind::Overwrite
+                    ==> row_snap_slot_ok(#[trigger] req.tab@[cc]@, req.snap_slot@[cc], ni as int),
                 req.pval@ == p.pval@,
                 req.lval@ == p.lval@,
                 g == p.group,
                 map.wf(),
+                inserted.wf(),
                 Contexts::group_held_ok(held_map, g_holders@),
                 unheld_map.wf(),
                 forall|d2: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(g_holders@, d2, cell) ==>
@@ -872,9 +862,11 @@ impl Contexts {
                         _ => true,
                     },
                 commit_map_at(pre, p, snaps@, map.map_view(), c as int, 0),
-                commit_inserted(pre, g as int, map.map_view(), inserted@),
+                commit_inserted(pre, g as int, map.map_view(), inserted.dom_spec()),
             decreases nc - c,
         {
+            let ghost pre_tab = req.tab@;
+            let ghost pre_snaps = req.snap_slot@;
             let decl = &self.decls[c];
             if matches!(decl.kind, Kind::Append) {
                 let mut row: Vec<Cell> = Vec::new();
@@ -907,10 +899,12 @@ impl Contexts {
                 );
                 req.tab.set_and_swap(c, &mut row);
             } else if mask[c] {
+                let prev_snap = req.snap_slot[c];
                 let mut row: Vec<Cell> = Vec::new();
                 req.tab.set_and_swap(c, &mut row);
-                Self::land_snapshot(
+                let new_snap = Self::land_snapshot(
                     c,
+                    prev_snap,
                     &mut row,
                     &mut map,
                     &mut held_map,
@@ -930,6 +924,7 @@ impl Contexts {
                     snaps,
                 );
                 req.tab.set_and_swap(c, &mut row);
+                req.snap_slot.set(c, Some(new_snap));
             } else {
                 // An overwritten context that takes no snapshot keeps its cells.
                 proof {
@@ -941,6 +936,17 @@ impl Contexts {
             proof {
                 assert forall|cc: int, k: int| 0 <= cc < c + 1 && 0 <= k < ni implies
                     commit_cell(pre, p, snaps@, cc, k, #[trigger] req.tab@[cc]@[k]) by {};
+                assert forall|cc: int|
+                    0 <= cc < nc && pre.decls@[cc].kind == Kind::Overwrite
+                implies row_snap_slot_ok(#[trigger] req.tab@[cc]@, req.snap_slot@[cc], ni as int) by {
+                    if cc != c as int {
+                        assert(req.tab@[cc]@ == pre_tab[cc]@);
+                        assert(req.snap_slot@[cc] == pre_snaps[cc]);
+                    } else if !mask@[c as int] {
+                        assert(req.tab@[cc]@ == pre_tab[cc]@);
+                        assert(req.snap_slot@[cc] == pre_snaps[cc]);
+                    }
+                };
                 assert forall|cc: int, kk: int| 0 <= cc < nc && 0 <= kk < ni implies
                     match #[trigger] req.tab@[cc]@[kk] {
                         Cell::Shared(d2) => has_holder(g_holders@, d2, (r as int, cc, kk)),
@@ -1068,6 +1074,23 @@ impl Contexts {
                     }
                 };
                 lemma_held_inv_frame(after_rel, *self);
+                assert forall|rr: int|
+                    0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+                implies {
+                    &&& rr < pre.reqs@.len()
+                    &&& pre.reqs@[rr].state == RequestState::Running
+                    &&& self.reqs@[rr].snap_slot@ == pre.reqs@[rr].snap_slot@
+                    &&& forall|cc: int, kk: int|
+                        0 <= cc < self.decls@.len()
+                        && self.decls@[cc].kind == Kind::Overwrite
+                        && 0 <= kk < self.num_indices as int
+                        ==> (#[trigger] self.reqs@[rr].tab@[cc]@[kk]) == pre.reqs@[rr].tab@[cc]@[kk]
+                } by {
+                    assert(rr != r as int);
+                    assert(self.reqs@[rr] == after_rel.reqs@[rr]);
+                    assert(after_rel.reqs@[rr] == pre.reqs@[rr]);
+                };
+                lemma_snap_slot_frame(pre, *self);
             }
         } else {
             req.n = kept;
@@ -1150,6 +1173,37 @@ impl Contexts {
                         assert(pre.unheld_named@[gg].wf());
                     }
                 };
+                assert(self.snap_slot_inv()) by {
+                    reveal(Contexts::snap_slot_inv);
+                    reveal(row_snap_slot_ok);
+                    assert(pre.snap_slot_inv());
+                    assert forall|rr: int|
+                        0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+                    implies {
+                        let q = self.reqs@[rr];
+                        &&& q.snap_slot@.len() == self.decls@.len()
+                        &&& forall|cc: int, kk: int|
+                            0 <= cc < self.decls@.len()
+                            && self.decls@[cc].kind == Kind::Overwrite
+                            && 0 <= kk < self.num_indices as int
+                            && (#[trigger] q.tab@[cc]@[kk]) != Cell::Empty
+                            ==> q.snap_slot@[cc] == Some(kk as usize)
+                    } by {
+                        if rr != r as int {
+                            assert(self.reqs@[rr] == pre.reqs@[rr]);
+                            assert(pre.reqs@[rr].state == RequestState::Running);
+                        } else {
+                            assert forall|cc: int, kk: int|
+                                0 <= cc < self.decls@.len()
+                                && self.decls@[cc].kind == Kind::Overwrite
+                                && 0 <= kk < self.num_indices as int
+                                && (#[trigger] self.reqs@[rr].tab@[cc]@[kk]) != Cell::Empty
+                            implies self.reqs@[rr].snap_slot@[cc] == Some(kk as usize) by {
+                                assert(row_snap_slot_ok(self.reqs@[rr].tab@[cc]@, self.reqs@[rr].snap_slot@[cc], ni as int));
+                            };
+                        }
+                    };
+                };
             }
         }
 
@@ -1216,6 +1270,7 @@ impl Contexts {
             };
             lemma_id_index_frame(pre, post);
             lemma_held_inv_same_reqs(before_emit, post);
+            lemma_snap_slot_same_reqs(before_emit, post);
         }
     }
 
@@ -1277,7 +1332,7 @@ impl Contexts {
         rest_len: usize,
         published: &mut Vec<(usize, usize, BlockKey)>,
         released: &mut Vec<(usize, usize)>,
-        inserted: &mut Vec<Key>,
+        inserted: &mut DenseMap<Key, ()>,
         Ghost(pre): Ghost<Contexts>,
         Ghost(r): Ghost<int>,
         Ghost(snaps): Ghost<Seq<usize>>,
@@ -1302,6 +1357,7 @@ impl Contexts {
             chain@.len() == (rec@.len() as int) / (b as int) + 1,
             forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
             old(map).wf(),
+            old(inserted).wf(),
             Contexts::group_held_ok(*old(held_map), old(g_holders)@),
             old(unheld_map).wf(),
             forall|d2: Key, cell: (int, int, int)|
@@ -1313,9 +1369,10 @@ impl Contexts {
                     _ => true,
                 },
             commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, 0),
-            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted)@),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted).dom_spec()),
         ensures
             final(map).wf(),
+            final(inserted).wf(),
             Contexts::group_held_ok(*final(held_map), final(g_holders)@),
             final(unheld_map).wf(),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
@@ -1331,7 +1388,7 @@ impl Contexts {
                     _ => true,
                 },
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int + 1, 0),
-            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted)@),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
             final(row)@.len() == pre.num_indices,
             forall|k: int| 0 <= k < pre.num_indices as int ==>
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
@@ -1437,7 +1494,8 @@ impl Contexts {
                         _ => true,
                     },
                 commit_map_at(pre, p, snaps, map.map_view(), c as int, k as int),
-                commit_inserted(pre, p.group as int, map.map_view(), inserted@),
+                inserted.wf(),
+                commit_inserted(pre, p.group as int, map.map_view(), inserted.dom_spec()),
             decreases hi - k,
         {
             Self::land_cell(
@@ -1499,7 +1557,7 @@ impl Contexts {
         reserved: usize,
         published: &mut Vec<(usize, usize, BlockKey)>,
         released: &mut Vec<(usize, usize)>,
-        inserted: &mut Vec<Key>,
+        inserted: &mut DenseMap<Key, ()>,
         Ghost(pre): Ghost<Contexts>,
         Ghost(r): Ghost<int>,
         Ghost(snaps): Ghost<Seq<usize>>,
@@ -1530,6 +1588,7 @@ impl Contexts {
             old(row)@.len() == pre.num_indices,
             old(row)@[k as int] == pre.reqs@[r].tab@[c as int]@[k as int],
             old(map).wf(),
+            old(inserted).wf(),
             Contexts::group_held_ok(*old(held_map), old(g_holders)@),
             old(unheld_map).wf(),
             forall|d2: Key, cell: (int, int, int)|
@@ -1541,12 +1600,13 @@ impl Contexts {
                     _ => true,
                 },
             commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, k as int),
-            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted)@),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted).dom_spec()),
         ensures
             final(row)@.len() == old(row)@.len(),
             forall|k2: int| 0 <= k2 < old(row)@.len() && k2 != k ==> #[trigger] final(row)@[k2] == old(row)@[k2],
             commit_cell(pre, pre.reqs@[r], snaps, c as int, k as int, final(row)@[k as int]),
             final(map).wf(),
+            final(inserted).wf(),
             Contexts::group_held_ok(*final(held_map), final(g_holders)@),
             final(unheld_map).wf(),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
@@ -1562,7 +1622,7 @@ impl Contexts {
                     _ => true,
                 },
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, k as int + 1),
-            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted)@),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
     {
         let ghost p = pre.reqs@[r];
         let ghost bi = b as int;
@@ -1661,7 +1721,7 @@ impl Contexts {
         ver: usize,
         b: usize,
         published: &mut Vec<(usize, usize, BlockKey)>,
-        inserted: &mut Vec<Key>,
+        inserted: &mut DenseMap<Key, ()>,
         Ghost(pre): Ghost<Contexts>,
         Ghost(r): Ghost<int>,
         Ghost(snaps): Ghost<Seq<usize>>,
@@ -1682,12 +1742,14 @@ impl Contexts {
             chain@.len() == (rec@.len() as int) / (b as int) + 1,
             forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
             old(map).wf(),
+            old(inserted).wf(),
             commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, k as int),
-            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted)@),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted).dom_spec()),
         ensures
             final(map).wf(),
+            final(inserted).wf(),
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, k as int + 1),
-            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted)@),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
             commit_cell(pre, pre.reqs@[r], snaps, c as int, k as int, cell),
     {
         // The invariant's request and catalogue clauses are carried to the lemmas, not read here.
@@ -1713,7 +1775,7 @@ impl Contexts {
         let form = if decl.by_content { KeyForm::Content } else { KeyForm::Prefix };
         let block_key = BlockKey { ver, ctx: c, form, digest: d, tokens: Ghost(key.tokens) };
         let known = map.contains_key(&d);
-        if known && !holds_key(inserted, &d) {
+        if known && !inserted.contains_key(&d) {
             // A duplicate: the group held the key before the commit.
             published.push((c, k, block_key));
             proof {
@@ -1752,10 +1814,11 @@ impl Contexts {
                 assert(commit_fresh_entry(pre, p, c as int, k as int, entry));
                 lemma_map_at_publish(pre, p, snaps, m0, c as int, k as int, d, entry);
             }
-            let ghost ins0 = inserted@;
+            let ghost ins0 = inserted.dom_spec();
             let _ = map.insert(d, entry);
-            inserted.push(d);
+            let _ = inserted.insert(d, ());
             proof {
+                assert(inserted.dom_spec() =~= ins0.insert(d));
                 lemma_inserted_push(pre, p.group as int, m0, ins0, d, entry);
             }
             published.push((c, k, block_key));
@@ -1773,6 +1836,7 @@ impl Contexts {
     #[verifier::spinoff_prover]
     fn land_snapshot(
         c: usize,
+        prev_snap: Option<usize>,
         row: &mut Vec<Cell>,
         map: &mut DenseMap<Key, Shared>,
         held_map: &mut DenseMap<Key, usize>,
@@ -1786,11 +1850,11 @@ impl Contexts {
         boundary: usize,
         published: &mut Vec<(usize, usize, BlockKey)>,
         released: &mut Vec<(usize, usize)>,
-        inserted: &mut Vec<Key>,
+        inserted: &mut DenseMap<Key, ()>,
         Ghost(pre): Ghost<Contexts>,
         Ghost(r): Ghost<int>,
         Ghost(snaps): Ghost<Seq<usize>>,
-    )
+    ) -> (new_snap: usize)
         requires
             pre.state_wf(),
             commit_landing(pre, r),
@@ -1800,11 +1864,13 @@ impl Contexts {
             b == pre.block_size,
             boundary as int == commit_boundary(pre, pre.reqs@[r]),
             old(row)@ == pre.reqs@[r].tab@[c as int]@,
+            row_snap_slot_ok(old(row)@, prev_snap, pre.num_indices as int),
             rec@ == pre.reqs@[r].steps@[0].record@,
             inputs@ == pre.reqs@[r].inputs@,
             chain@.len() == (rec@.len() as int) / (b as int) + 1,
             forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
             old(map).wf(),
+            old(inserted).wf(),
             Contexts::group_held_ok(*old(held_map), old(g_holders)@),
             old(unheld_map).wf(),
             forall|d2: Key, cell: (int, int, int)|
@@ -1816,9 +1882,10 @@ impl Contexts {
                     _ => true,
                 },
             commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, 0),
-            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted)@),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted).dom_spec()),
         ensures
             final(map).wf(),
+            final(inserted).wf(),
             Contexts::group_held_ok(*final(held_map), final(g_holders)@),
             final(unheld_map).wf(),
             forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
@@ -1834,14 +1901,16 @@ impl Contexts {
                     _ => true,
                 },
             commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int + 1, 0),
-            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted)@),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted).dom_spec()),
             final(row)@.len() == pre.num_indices,
             forall|k: int| 0 <= k < pre.num_indices as int ==>
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
+            row_snap_slot_ok(final(row)@, Some(new_snap), pre.num_indices as int),
     {
         let ghost p = pre.reqs@[r];
         let ghost h0 = g_holders@;
         proof {
+            reveal(row_snap_slot_ok);
             lemma_landing(pre, r);
         }
         let ghost bi = b as int;
@@ -1893,61 +1962,38 @@ impl Contexts {
                 assert(commit_snap_entry(pre, p, c as int, entry));
                 lemma_map_at_snapshot(pre, p, snaps, m0, c as int, d, entry);
             }
-            let ghost ins0 = inserted@;
+            let ghost ins0 = inserted.dom_spec();
             let _ = map.insert(d, entry);
-            inserted.push(d);
+            let _ = inserted.insert(d, ());
             proof {
+                assert(inserted.dom_spec() =~= ins0.insert(d));
                 lemma_inserted_push(pre, p.group as int, m0, ins0, d, entry);
             }
             let snap_key = BlockKey { ver, ctx: c, form: KeyForm::Snapshot, digest: d, tokens: Ghost(tokens) };
             published.push((c, idx, snap_key));
         }
 
-        // Every other snapshot the request holds of the context is released: the pool carries
-        // the output's releases after its commits, so the release of the cell at `idx`, which
-        // the new snapshot takes, is never reported. An overwritten context's cells are set at
-        // the depth the request started from or at a boundary it committed, both at or below its
-        // committed positions, while this boundary lies past them.
-        let len = row.len();
+        // Release the at-most-one previous snapshot cell in O(1) (`snap_slot_inv`): every other
+        // cell is already proved `Cell::Empty`, avoiding an O(num_indices) scan per commit.
         let ghost old_row = row@;
-        let mut k: usize = 0;
-        while k < len
-            invariant
-                0 <= k <= len,
-                len as int == ni,
-                old_row.len() == ni,
-                row@.len() == ni,
-                (idx as int) < ni,
-                map.wf(),
-                Contexts::group_held_ok(*held_map, g_holders@),
-                unheld_map.wf(),
-                forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(g_holders@, d2, cell) ==>
-                    has_holder(h0, d2, cell),
-                forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(h0, d2, cell) ==>
-                    has_holder(g_holders@, d2, cell),
-                forall|d2: Key, cell: (int, int, int)|
-                    #[trigger] has_holder(g_holders@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
-                    0 <= cell.2 < ni && row@[cell.2] == Cell::Shared(d2),
-                forall|kk: int| 0 <= kk < ni ==>
-                    match #[trigger] row@[kk] {
-                        Cell::Shared(d2) => has_holder(g_holders@, d2, (r, c as int, kk)),
-                        _ => true,
-                    },
-                forall|k2: int| 0 <= k2 < k as int && k2 != idx as int ==> #[trigger] row@[k2] == Cell::Empty,
-                forall|k2: int| k as int <= k2 < ni || k2 == idx as int ==> #[trigger] row@[k2] == old_row[k2],
-            decreases len - k,
-        {
-            if k != idx {
-                let cell = row[k];
+        if let Some(prev) = prev_snap {
+            if prev < row.len() && prev != idx {
+                let cell = row[prev];
                 if !matches!(cell, Cell::Empty) {
-                    row.set(k, Cell::Empty);
+                    row.set(prev, Cell::Empty);
                     if let Cell::Shared(old_d) = cell {
-                        dec_held_cell(held_map, unheld_map, map, g_holders, old_d, Ghost((r, c as int, k as int)));
+                        dec_held_cell(held_map, unheld_map, map, g_holders, old_d, Ghost((r, c as int, prev as int)));
                     }
-                    released.push((c, k));
+                    released.push((c, prev));
                 }
             }
-            k = k + 1;
+        }
+        proof {
+            assert forall|k2: int| 0 <= k2 < ni && k2 != idx as int implies #[trigger] row@[k2] == Cell::Empty by {
+                if old_row[k2] != Cell::Empty {
+                    assert(prev_snap == Some(k2 as usize));
+                }
+            };
         }
         if let Cell::Shared(old_d) = row[idx] {
             dec_held_cell(held_map, unheld_map, map, g_holders, old_d, Ghost((r, c as int, idx as int)));
@@ -1973,6 +2019,7 @@ impl Contexts {
                 }
             };
         }
+        idx
     }
 }
 

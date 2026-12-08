@@ -26,6 +26,7 @@ mod holds;
 pub mod image;
 mod lends;
 mod machine;
+mod maintenance;
 #[cfg(any(test, feature = "verification"))]
 pub mod model;
 mod pages;
@@ -52,7 +53,7 @@ use crate::collections::{
 };
 use crate::key::Key;
 use crate::storage::{
-    Cause, Completion, GroupId, Groups, Medium, OwnerId, Page, Request, RequestId, Segments, Stamps,
+    Cause, Completion, GroupId, Medium, OwnerId, Page, Request, RequestId, Segments, Stamps,
 };
 
 /// A kind of block, as a session states it in its layout; the pool keeps
@@ -76,7 +77,7 @@ use region::{Region, Run};
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
 use util::{
-    Queue, bytes32_eq, clone_stamps, clone_vec_usize, group_bit, sat_add_u32, sat_add_u64,
+    Queue, bytes32_eq, clone_stamps, clone_vec_usize, sat_add_u32, sat_add_u64,
     sat_sub_u32, take_quota_from_high,
 };
 
@@ -3779,6 +3780,31 @@ pub(crate) open spec fn imported_sources_wf(
         imported_entry_wf(#[trigger] imported_keys[i], imported_vals[i], blocks, owners, sessions)
 }
 
+/// Bijection invariant linking [`BufferPool::imported_sources`] (`ImportSourceKey -> BlockId`)
+/// and its O(1) reverse index [`BufferPool::imported_by_block`] (`BlockId -> ImportSourceKey`).
+#[verifier::opaque]
+pub(crate) open spec fn imported_by_block_wf(
+    fwd: Map<ImportSourceKey, BlockId>,
+    rev: DenseMap<BlockId, ImportSourceKey>,
+) -> bool {
+    &&& rev.wf()
+    &&& forall|k: ImportSourceKey|
+        #[trigger] fwd.dom().contains(k) ==> (
+            rev.map_view().dom().contains(fwd[k]) && rev.map_view()[fwd[k]] == k
+        )
+    &&& forall|b: BlockId|
+        #[trigger] rev.map_view().dom().contains(b) ==> (
+            fwd.dom().contains(rev.map_view()[b]) && fwd[rev.map_view()[b]] == b
+        )
+}
+
+/// Opaque well-formedness predicate for the internal bounded-step maintenance queue so unrelated
+/// `BufferPool` proofs pay zero SMT overhead for [`FifoQueue::wf`].
+#[verifier::opaque]
+pub(crate) open spec fn pending_maintenance_wf(q: FifoQueue<maintenance::Maintenance>) -> bool {
+    q.wf()
+}
+
 /// [`imported_sources_wf`] carries over an owner-map change when any newly added pin `(o, b)` is
 /// either absent from `imported_sources` or belongs to the entry's own destination session.
 pub(crate) proof fn lemma_imported_sources_owners(
@@ -6204,6 +6230,9 @@ pub struct BufferPool {
     /// imported into `(dst_client, dst_group, dst_class)` to its target [`BlockId`] without
     /// touching `self.cache`.
     pub(crate) imported_sources: DenseMap<ImportSourceKey, BlockId>,
+    /// O(1) reverse index of [`Self::imported_sources`], mapping each indexed [`BlockId`] back
+    /// to its unique [`ImportSourceKey`] (guaranteed unique by `imp <= 1`).
+    pub(crate) imported_by_block: DenseMap<BlockId, ImportSourceKey>,
     /// Monotonic counter assigning each newly created [`Block`] a unique `uid` (`>= 1`).
     pub(crate) next_block_uid: u64,
     /// The blocks of a lend another host's Storage Server borrowed.
@@ -6235,6 +6264,12 @@ pub struct BufferPool {
     pub(crate) responses_out: FifoQueue<Output>,
     /// The trace id of each import's request.
     pub(crate) traces: DenseMap<(QueueId, RequestId), u64>,
+    /// Active bounded-step O(N) maintenance item being advanced across [`Self::step_maintenance`]
+    /// slices, if any.
+    pub(crate) active_maintenance: Option<maintenance::Maintenance>,
+    /// FIFO queue of pending bounded-step O(N) maintenance items (`List`, shrinking `Resize`,
+    /// batch `Evict`, `CommitUpdate`, `RollBack`, `EvictRegion`).
+    pub(crate) pending_maintenance: FifoQueue<maintenance::Maintenance>,
     /// Zero-cost ghost ledger of block references temporarily held in local variables during
     /// multi-step transitions (always empty at public boundaries, enforced by [`Self::safe_inv`]).
     #[allow(dead_code)]
@@ -6328,6 +6363,10 @@ impl BufferPool {
         &&& self.lends.wf()
         &&& self.imports.wf()
         &&& self.imported_sources.wf()
+        &&& imported_by_block_wf(
+            self.imported_sources.map_view(),
+            self.imported_by_block,
+        )
         &&& self.borrows.wf()
         &&& self.traces.wf()
         &&& self.completions.wf()
@@ -6342,6 +6381,7 @@ impl BufferPool {
         &&& self.mapped.wf()
         &&& self.unpublished.wf()
         &&& self.asked.wf()
+        &&& pending_maintenance_wf(self.pending_maintenance)
     }
 
     /// Exact 8-table principal reference count for `bid`.
@@ -6545,6 +6585,7 @@ impl BufferPool {
             lends: DenseMap::new(),
             imports: DenseMap::new(),
             imported_sources: DenseMap::new(),
+            imported_by_block: DenseMap::new(),
             next_block_uid: 1,
             borrows: DenseMap::new(),
             spans: FifoQueue::new(),
@@ -6558,6 +6599,8 @@ impl BufferPool {
             mapped: DenseMap::new(),
             unpublished: DenseMap::new(),
             asked: FifoQueue::new(),
+            active_maintenance: None,
+            pending_maintenance: FifoQueue::new(),
             ghost_held: Ghost(held_empty()),
             ghost_priv: Ghost(held_empty()),
             ghost_commit: Ghost(held_empty()),
@@ -6568,6 +6611,8 @@ impl BufferPool {
             reveal(pins_visible_wf);
             reveal(fills_visible_wf);
             reveal(imported_sources_wf);
+            reveal(imported_by_block_wf);
+            reveal(pending_maintenance_wf);
             res.lemma_new_refines_spec_safety();
         }
         res
@@ -14013,6 +14058,64 @@ impl BufferPool {
         count
     }
 
+    /// Looks up the unique [`ImportSourceKey`] indexing `bid` in `self.imported_sources` in O(1).
+    pub(crate) fn imported_source_key(&self, bid: BlockId) -> (res: Option<ImportSourceKey>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(k) => {
+                    &&& self.imported_sources.dom_spec().contains(k)
+                    &&& self.imported_sources.map_view()[k] == bid
+                    &&& exists|i: int|
+                        0 <= i < self.imported_sources.keys_spec().len()
+                            && self.imported_sources.keys_spec()[i] == k
+                            && self.imported_sources.vals_spec()[i] == bid
+                }
+                None => forall|i: int|
+                    0 <= i < self.imported_sources.keys_spec().len()
+                        ==> self.imported_sources.vals_spec()[i] != bid,
+            },
+    {
+        proof {
+            reveal(imported_by_block_wf);
+        }
+        let res = match self.imported_by_block.get(&bid) {
+            Some(k) => Some(*k),
+            None => None,
+        };
+        proof {
+            self.imported_sources.lemma_wf_lens();
+            match res {
+                Some(k) => {
+                    assert(self.imported_by_block.dom_spec().contains(bid));
+                    assert(self.imported_by_block.map_view()[bid] == k);
+                    assert(self.imported_sources.dom_spec().contains(k));
+                    let i = choose|i: int|
+                        0 <= i < self.imported_sources.keys_spec().len()
+                            && self.imported_sources.keys_spec()[i] == k;
+                    self.imported_sources.lemma_map_view_at(i);
+                    assert(self.imported_sources.vals_spec()[i] == bid);
+                }
+                None => {
+                    assert(!self.imported_by_block.dom_spec().contains(bid));
+                    assert forall|i: int|
+                        0 <= i < self.imported_sources.keys_spec().len()
+                    implies self.imported_sources.vals_spec()[i] != bid by {
+                        if self.imported_sources.vals_spec()[i] == bid {
+                            self.imported_sources.lemma_map_view_at(i);
+                            let k = self.imported_sources.keys_spec()[i];
+                            assert(self.imported_sources.dom_spec().contains(k));
+                            assert(self.imported_sources.map_view()[k] == bid);
+                            assert(self.imported_by_block.dom_spec().contains(bid));
+                        }
+                    };
+                }
+            }
+        }
+        res
+    }
+
     /// Looks up a session-scoped cross-layout import deduplication entry by `key`.
     pub(crate) fn imported_sources_find(&self, key: &ImportSourceKey) -> (res: Option<usize>)
         requires
@@ -14083,10 +14186,58 @@ impl BufferPool {
     {
         let ghost pre_keys = self.imported_sources.keys_spec();
         let ghost pre_vals = self.imported_sources.vals_spec();
+        let ghost pre_fwd = self.imported_sources.map_view();
+        let ghost pre_rev = self.imported_by_block.map_view();
         let ghost pre_gh = self.ghost_held@;
+        proof {
+            reveal(imported_by_block_wf);
+            self.imported_sources.lemma_wf_lens();
+            if pre_rev.dom().contains(bid) {
+                let k0 = pre_rev[bid];
+                assert(pre_fwd.dom().contains(k0));
+                assert(pre_fwd[k0] == bid);
+                let j = choose|j: int| 0 <= j < pre_keys.len() && pre_keys[j] == k0;
+                self.imported_sources.lemma_map_view_at(j);
+                lemma_seq_sum_at(pre_vals, j, f_bid_count(bid));
+                assert(false);
+            }
+        }
         let _ = self.imported_sources.insert(key, bid);
+        let _ = self.imported_by_block.insert(bid, key);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
+            reveal(imported_by_block_wf);
+            assert(self.imported_sources.map_view() =~= pre_fwd.insert(key, bid));
+            assert(self.imported_by_block.map_view() =~= pre_rev.insert(bid, key));
+            assert(imported_by_block_wf(
+                self.imported_sources.map_view(),
+                self.imported_by_block,
+            )) by {
+                assert forall|k2: ImportSourceKey|
+                    #[trigger] self.imported_sources.map_view().dom().contains(k2)
+                implies (
+                    self.imported_by_block.map_view().dom().contains(self.imported_sources.map_view()[k2])
+                    && self.imported_by_block.map_view()[self.imported_sources.map_view()[k2]] == k2
+                ) by {
+                    if k2 != key {
+                        assert(pre_fwd.dom().contains(k2));
+                        assert(pre_rev.dom().contains(pre_fwd[k2]));
+                        assert(pre_fwd[k2] != bid);
+                    }
+                };
+                assert forall|b2: BlockId|
+                    #[trigger] self.imported_by_block.map_view().dom().contains(b2)
+                implies (
+                    self.imported_sources.map_view().dom().contains(self.imported_by_block.map_view()[b2])
+                    && self.imported_sources.map_view()[self.imported_by_block.map_view()[b2]] == b2
+                ) by {
+                    if b2 != bid {
+                        assert(pre_rev.dom().contains(b2));
+                        assert(pre_fwd.dom().contains(pre_rev[b2]));
+                        assert(pre_rev[b2] != key);
+                    }
+                };
+            };
             self.ghost_held = Ghost(held_dec(pre_gh, bid, 1));
             assert(self.imported_sources.keys_spec() =~= pre_keys.push(key));
             assert(self.imported_sources.vals_spec() =~= pre_vals.push(bid));
@@ -14222,16 +14373,54 @@ impl BufferPool {
         };
         let ghost pre_keys = self.imported_sources.keys_spec();
         let ghost pre_vals = self.imported_sources.vals_spec();
+        let ghost pre_fwd = self.imported_sources.map_view();
+        let ghost pre_rev = self.imported_by_block.map_view();
         let ghost pre_gh = self.ghost_held@;
         proof {
+            reveal(imported_by_block_wf);
             self.imported_sources.lemma_map_view_at(_idx as int);
         }
         let bid = match self.imported_sources.remove(key) {
             Some(b) => b,
             None => return None,
         };
+        let _ = self.imported_by_block.remove(&bid);
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
+            assert(self.imported_sources.map_view() =~= pre_fwd.remove(*key));
+            assert(self.imported_by_block.map_view() =~= pre_rev.remove(bid));
+            assert(imported_by_block_wf(
+                self.imported_sources.map_view(),
+                self.imported_by_block,
+            )) by {
+                assert forall|k2: ImportSourceKey|
+                    #[trigger] self.imported_sources.map_view().dom().contains(k2)
+                implies (
+                    self.imported_by_block.map_view().dom().contains(self.imported_sources.map_view()[k2])
+                    && self.imported_by_block.map_view()[self.imported_sources.map_view()[k2]] == k2
+                ) by {
+                    assert(k2 != *key);
+                    assert(pre_fwd.dom().contains(k2));
+                    assert(pre_rev.dom().contains(pre_fwd[k2]));
+                    assert(pre_rev[pre_fwd[k2]] == k2);
+                    assert(pre_fwd.dom().contains(*key));
+                    assert(pre_fwd[*key] == bid);
+                    assert(pre_rev[bid] == *key);
+                    assert(pre_fwd[k2] != bid);
+                };
+                assert forall|b2: BlockId|
+                    #[trigger] self.imported_by_block.map_view().dom().contains(b2)
+                implies (
+                    self.imported_sources.map_view().dom().contains(self.imported_by_block.map_view()[b2])
+                    && self.imported_sources.map_view()[self.imported_by_block.map_view()[b2]] == b2
+                ) by {
+                    assert(b2 != bid);
+                    assert(pre_rev.dom().contains(b2));
+                    assert(pre_fwd.dom().contains(pre_rev[b2]));
+                    assert(pre_fwd[pre_rev[b2]] == b2);
+                    assert(pre_rev[b2] != *key);
+                };
+            };
             let rm_idx = choose|idx: int|
                 0 <= idx < pre_vals.len()
                 && pre_keys[idx] == *key
@@ -14582,86 +14771,6 @@ impl BufferPool {
                     assert(!self.imported_sources.dom_spec().contains(drop_keys@[m]));
                 }
             };
-        }
-    }
-
-    /// Evicts unpinned (`refs == 1`) `imported_sources` entries whose pages reach past `bytes` in
-    /// `region` so an arena shrink is never blocked by an unheld import-dedup reference.
-    pub(crate) fn evict_imported_past(&mut self, region: u8, bytes: u64)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            regions_units_le(old(self).regions@, final(self).regions@),
-    {
-        let mut past: Vec<ImportSourceKey> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.imported_sources.len()
-            invariant
-                self.inv(),
-                0 <= i <= self.imported_sources.keys_spec().len(),
-            decreases self.imported_sources.keys_spec().len() - i,
-        {
-            let bid = *self.imported_sources.val_at(i);
-            if self.block_refs(bid) == 1 && self.reaches_past(bid, region as u32, bytes) {
-                past.push(*self.imported_sources.key_at(i));
-            }
-            i = i + 1;
-        }
-        let mut k: usize = 0;
-        while k < past.len()
-            invariant
-                self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                regions_units_le(old(self).regions@, self.regions@),
-                0 <= k <= past@.len(),
-            decreases past@.len() - k,
-        {
-            let key = past[k];
-            if let Some(idx) = self.imported_sources_find(&key) {
-                let bid = *self.imported_sources.val_at(idx);
-                if self.block_refs(bid) == 1 {
-                    proof {
-                        lemma_seq_sum_at(self.imported_sources.vals_spec(), idx as int, f_bid_count(bid));
-                        assert(block_refs_ok_fields(
-                            self.blocks@,
-                            self.ghost_held@,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
-                            bid,
-                        ));
-                        lemma_subcounts_from_principal_refs(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.copies.vals_spec(),
-                            bid,
-                        );
-                        assert(seq_sum(self.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
-                    }
-                    if let Some(rm) = self.imported_sources_remove(&key) {
-                        self.reclaim(rm);
-                    }
-                }
-            }
-            k = k + 1;
         }
     }
 
@@ -15478,6 +15587,10 @@ impl BufferPool {
 
     /// Takes one request of a queue pair and produces its completion: now,
     /// when its stamps are reached, or when its task ends.
+    /// Takes one queue-pair request synchronously (running any maintenance work to completion).
+    ///
+    /// Delegates to [`Self::take_budgeted`] with `usize::MAX` so synchronous and bounded-step
+    /// execution share one unified path.
     pub fn take(&mut self, queue: QueueId, id: RequestId, request: Request)
         requires
             old(self).safe_inv(),
@@ -15488,147 +15601,158 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        let result: Taken = match self.numbered(queue, id) {
-            Err(cause) => Err(cause),
-            Ok(()) => match request {
-                Request::Attach { owner, group } => self.attach(queue, owner, group),
-                Request::Detach { owner, after } => self.detach(queue, owner, &after),
-                Request::Grow { group, stamp, items } => self.grow(queue, id, group, stamp, items.as_slice()),
-                // An answer or a move's end reaches the pool only as the token it answers
-                // (`Input::Reply`): the Storage Server consumes the token it holds.
-                Request::Reply { .. } | Request::Moved { .. } => Err(Cause::Request),
-                Request::Instance => self.instance(queue),
-                Request::Lease { arena } => self.lease(queue, arena),
-                Request::Owners => Ok(Some(self.owners_of(queue.0))),
-                Request::Take {
-                    owner,
-                    session,
-                    lent,
-                    class,
-                    at,
-                    count,
-                } => self.take_lent(queue, owner, session, lent, class, at, count),
-                Request::Pin {
-                    owner,
-                    class,
-                    at,
-                    keys,
-                } => self.pin(queue, owner, class, at, keys.as_slice()),
-                Request::Release {
-                    owner,
-                    class,
-                    at,
-                    count,
-                    after,
-                } => self.release(queue, owner, class, at, count, &after),
-                Request::Commit {
-                    owner,
-                    class,
-                    at,
-                    key,
-                    tokens,
-                    after,
-                } => match self.commit_imported(queue, owner, class, at, key, tokens, &after) {
-                    Ok(Some(completion)) => Ok(Some(completion)),
+        self.take_budgeted(queue, id, request, usize::MAX);
+    }
+
+    /// Dispatches one fast-path online request after R1 numbering succeeded.
+    pub(crate) fn dispatch_online_request(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        request: Request,
+    ) -> Taken
+        requires
+            old(self).safe_inv(),
+            old(self).sessions.dom_spec().contains(queue.0),
+            !old(self).copies.dom_spec().contains((queue, id)),
+            !old(self).imports.dom_spec().contains((queue, id)),
+        ensures
+            final(self).inv(),
+            keeps_held(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        match request {
+            Request::Attach { owner, group } => self.attach(queue, owner, group),
+            Request::Detach { owner, after } => self.detach(queue, owner, &after),
+            Request::Grow { group, stamp, items } => self.grow(queue, id, group, stamp, items.as_slice()),
+            // An answer or a move's end reaches the pool only as the token it answers
+            // (`Input::Reply`): the Storage Server consumes the token it holds.
+            Request::Reply { .. } | Request::Moved { .. } => Err(Cause::Request),
+            Request::Instance => self.instance(queue),
+            Request::Lease { arena } => self.lease(queue, arena),
+            Request::Owners => Ok(Some(self.owners_of(queue.0))),
+            Request::Take {
+                owner,
+                session,
+                lent,
+                class,
+                at,
+                count,
+            } => self.take_lent(queue, owner, session, lent, class, at, count),
+            Request::Pin {
+                owner,
+                class,
+                at,
+                keys,
+            } => self.pin(queue, owner, class, at, keys.as_slice()),
+            Request::Release {
+                owner,
+                class,
+                at,
+                count,
+                after,
+            } => self.release(queue, owner, class, at, count, &after),
+            Request::Commit {
+                owner,
+                class,
+                at,
+                key,
+                tokens,
+                after,
+            } => match self.commit_imported(queue, owner, class, at, key, tokens, &after) {
+                Ok(Some(completion)) => Ok(Some(completion)),
+                Err(cause) => Err(cause),
+                Ok(None) => match self.committed(queue, owner, class, at, &after) {
                     Err(cause) => Err(cause),
-                    Ok(None) => match self.committed(queue, owner, class, at, &after) {
-                        Err(cause) => Err(cause),
-                        Ok(block) => {
-                            let commit = Deferred::Commit {
-                                queue,
-                                request: id,
-                                owner,
-                                class,
-                                at,
-                                block,
-                                key,
-                                tokens,
-                                rest: Vec::new(),
-                            };
-                            self.defer(queue.0, after, commit);
-                            Ok(None)
-                        }
-                    },
+                    Ok(block) => {
+                        let commit = Deferred::Commit {
+                            queue,
+                            request: id,
+                            owner,
+                            class,
+                            at,
+                            block,
+                            key,
+                            tokens,
+                            rest: Vec::new(),
+                        };
+                        self.defer(queue.0, after, commit);
+                        Ok(None)
+                    }
                 },
-                Request::Evict { keys } => Ok(Some(self.evict(queue, keys.as_slice()))),
-                Request::List => Ok(Some(self.list(queue.0))),
-                Request::Resize { arena, bytes } => self.resize(queue, id, arena, bytes),
-                Request::Clone {
-                    owner,
-                    class,
-                    at,
-                    key,
-                } => self.clone_block(queue, id, owner, class, at, key),
-                Request::Load {
-                    owner,
-                    class,
-                    at,
-                    keys,
-                } => self.load(queue, id, owner, class, at, keys.as_slice()),
-                Request::Store {
-                    group,
-                    keys,
-                    tier: Medium::Remote,
-                } => {
-                    if self.groups_find(queue.0, group).is_none() {
-                        Err(Cause::Group)
-                    } else {
-                        self.put(queue, id, keys.as_slice())
-                    }
-                }
-                Request::Store { group, keys, tier } => {
-                    self.store(queue, id, group, keys.as_slice(), tier)
-                }
-                Request::Save { owner, key, units } => self.save(queue, id, owner, key, units),
-                Request::Restore { owner, key } => self.restore(queue, id, owner, key),
-                Request::Finish { copy, ok, after } => self.finish(queue, id, copy, ok, after),
-                Request::Lend {
-                    owner,
-                    lease,
-                    after,
-                } => self.lend(queue, id, owner, lease, after),
-                Request::Import {
-                    owner,
-                    tables,
-                    lender,
-                    push,
-                    transport,
-                    trace,
-                } => {
-                    if trace != 0 {
-                        self.traces_insert((queue, id), trace);
-                    }
-                    self.import(queue, id, owner, tables.as_slice(), (lender, push, transport))
-                }
-                Request::Prefetch {
-                    group,
-                    class,
-                    units,
-                    keys,
-                    deadline,
-                } => self.prefetch(queue, id, group, class, units, keys.as_slice(), deadline),
-                Request::Replicate {
-                    owner,
-                    class,
-                    at,
-                    from,
-                    group,
-                    after,
-                } => self.replicate(queue, id, (owner, class, at), from, group, after),
             },
-        };
-        match result {
-            Ok(Some(completion)) => self.complete(queue, id, completion),
-            Ok(None) => {}
-            Err(cause) => self.complete(queue, id, Completion::Refused { cause }),
+            Request::Evict { .. } | Request::List | Request::Resize { .. } => Err(Cause::Request),
+            Request::Clone {
+                owner,
+                class,
+                at,
+                key,
+            } => self.clone_block(queue, id, owner, class, at, key),
+            Request::Load {
+                owner,
+                class,
+                at,
+                keys,
+            } => self.load(queue, id, owner, class, at, keys.as_slice()),
+            Request::Store {
+                group,
+                keys,
+                tier: Medium::Remote,
+            } => {
+                if self.groups_find(queue.0, group).is_none() {
+                    Err(Cause::Group)
+                } else {
+                    self.put(queue, id, keys.as_slice())
+                }
+            }
+            Request::Store { group, keys, tier } => {
+                self.store(queue, id, group, keys.as_slice(), tier)
+            }
+            Request::Save { owner, key, units } => self.save(queue, id, owner, key, units),
+            Request::Restore { owner, key } => self.restore(queue, id, owner, key),
+            Request::Finish { copy, ok, after } => self.finish(queue, id, copy, ok, after),
+            Request::Lend {
+                owner,
+                lease,
+                after,
+            } => self.lend(queue, id, owner, lease, after),
+            Request::Import {
+                owner,
+                tables,
+                lender,
+                push,
+                transport,
+                trace,
+            } => {
+                if trace != 0 {
+                    self.traces_insert((queue, id), trace);
+                }
+                self.import(queue, id, owner, tables.as_slice(), (lender, push, transport))
+            }
+            Request::Prefetch {
+                group,
+                class,
+                units,
+                keys,
+                deadline,
+            } => self.prefetch(queue, id, group, class, units, keys.as_slice(), deadline),
+            Request::Replicate {
+                owner,
+                class,
+                at,
+                from,
+                group,
+                after,
+            } => self.replicate(queue, id, (owner, class, at), from, group, after),
         }
-        self.settle();
     }
 
     /// R1: a request's number is above every number its queue pair's
     /// requests had, its queue pair is of an open session, and no in-flight task already uses
     /// `(queue, id)` (guarding against `ClientId` reuse while a closed session's task runs).
-    fn numbered(&mut self, queue: QueueId, id: RequestId) -> (res: Result<(), Cause>)
+    pub(crate) fn numbered(&mut self, queue: QueueId, id: RequestId) -> (res: Result<(), Cause>)
         requires
             old(self).inv(),
         ensures
@@ -20652,159 +20776,6 @@ impl BufferPool {
                 self.ghost_commit@,
             );
         }
-    }
-
-    /// Evicts each of `keys` that nothing holds from the arenas queue pair `queue` places (its
-    /// own, or one it holds the lease of), and from every region no allocator answers for. A key
-    /// cached in several sessions' or schedulers' arenas is several copies, and the copies of an
-    /// arena another queue pair places are that scheduler's: its machine still holds them as
-    /// cached, so another scheduler's eviction, which follows a reclaim of its own block, leaves
-    /// them.
-    fn evict(&mut self, queue: QueueId, keys: &[Key]) -> Completion
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
-            keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-    {
-        let mut evicted: Vec<Key> = Vec::new();
-        let mut ki: usize = 0;
-        while ki < keys.len()
-            invariant
-                self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                0 <= ki <= keys@.len(),
-            decreases keys@.len() - ki,
-        {
-            let key = keys[ki];
-            let mut regions: Vec<u8> = Vec::new();
-            if let Some(entry) = self.cache_get(&key) {
-                let mut di: usize = 0;
-                while di < entry.device.len()
-                    invariant
-                        self.inv(),
-                        0 <= di <= entry.device@.len(),
-                    decreases entry.device@.len() - di,
-                {
-                    let bid = entry.device[di].0;
-                    if self.evicts_block(queue, bid) {
-                        regions.push(self.block_region(bid));
-                    }
-                    di = di + 1;
-                }
-            }
-            let mut any = false;
-            let mut ri: usize = 0;
-            while ri < regions.len()
-                invariant
-                    self.inv(),
-                    held_eq(self.ghost_held@, old(self).ghost_held@),
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
-                    keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    self.groups == old(self).groups,
-                    0 <= ri <= regions@.len(),
-                decreases regions@.len() - ri,
-            {
-                if self.evict_in(&key, regions[ri]) {
-                    any = true;
-                }
-                ri = ri + 1;
-            }
-            if any {
-                evicted.push(key);
-            }
-            ki = ki + 1;
-        }
-        Completion::Evicted { keys: evicted }
-    }
-
-    fn list(&self, client: ClientId) -> Completion
-        requires
-            self.inv(),
-    {
-        let mut groups: Vec<(GroupId, Groups)> = Vec::new();
-        let mut gi: usize = 0;
-        while gi < self.groups.len()
-            invariant
-                self.inv(),
-                0 <= gi <= self.groups.keys_spec().len(),
-            decreases self.groups.keys_spec().len() - gi,
-        {
-            if self.groups.key_at(gi).0 == client {
-                let g = self.groups.key_at(gi).1;
-                groups.push((g, group_bit(g)));
-            }
-            gi = gi + 1;
-        }
-
-        // The keys are listed in their cache order.
-        let mut keys: Vec<(Key, u8, u16, u8, Groups, Groups)> = Vec::new();
-        let mut ci: usize = 0;
-        while ci < self.cache.len()
-            invariant
-                self.inv(),
-                0 <= ci <= self.cache.keys_spec().len(),
-            decreases self.cache.keys_spec().len() - ci,
-        {
-            let key = *self.cache.key_at(ci);
-            let entry = self.cache.val_at(ci);
-            let mut held: Groups = 0;
-            let mut j: usize = 0;
-            while j < groups.len()
-                invariant
-                    self.inv(),
-                    0 <= j <= groups@.len(),
-                decreases groups@.len() - j,
-            {
-                if self.usable(client, groups[j].0, entry.class, &key).is_some() {
-                    held = held | groups[j].1;
-                }
-                j = j + 1;
-            }
-            let host_opt = match entry.host {
-                Some((hid, maker, _)) if self.visible(maker, client) => Some(hid),
-                _ => None,
-            };
-            let mut hosts: Groups = 0;
-            if let Some(hid) = host_opt {
-                let mut k: usize = 0;
-                while k < groups.len()
-                    invariant
-                        self.inv(),
-                        0 <= k <= groups@.len(),
-                    decreases groups@.len() - k,
-                {
-                    if self.loadable(client, groups[k].0, entry.class, hid) {
-                        hosts = hosts | groups[k].1;
-                    }
-                    k = k + 1;
-                }
-            }
-            let t0: u8 = if held != 0 { 1 } else { 0 };
-            let t1: u8 = if host_opt.is_some() { 2 } else { 0 };
-            let t2: u8 = if entry.remote { 4 } else { 0 };
-            let tiers: u8 = t0 | t1 | t2;
-            if tiers != 0 {
-                keys.push((key, entry.class, entry.tokens, tiers, held, hosts));
-            }
-            ci = ci + 1;
-        }
-        Completion::Listing { keys }
     }
 
 }

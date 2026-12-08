@@ -626,6 +626,7 @@ impl Contexts {
                 }
             };
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Reclaimed { group: g, block, digest });
@@ -684,6 +685,7 @@ impl Contexts {
             lemma_store_preserves(*old(self), *self, group, block);
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Stored { group, block, digest });
@@ -818,6 +820,7 @@ impl Contexts {
                 }
             };
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Loaded { group, block, digest });
@@ -876,6 +879,7 @@ impl Contexts {
             lemma_tier_learned_preserves(*old(self), *self, key.spec_view(), key.spec_digest());
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::TierLearned { digest });
@@ -909,6 +913,7 @@ impl Contexts {
             lemma_tier_evict_preserves(*old(self), *self, digest);
             lemma_id_index_frame(*old(self), *self);
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::TierEvicted { digest });
@@ -1035,6 +1040,7 @@ impl Contexts {
                 }
             };
             lemma_held_inv_same_reqs(*old(self), *self);
+            lemma_snap_slot_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Demoted { group: g, block, digest });

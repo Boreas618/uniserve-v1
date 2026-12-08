@@ -252,6 +252,9 @@ pub struct Request {
     pub(crate) digests: Option<Digests>,
     /// `[ctx][block_idx]`: appended blocks and overwritten boundary snapshots.
     pub tab: Vec<Vec<Cell>>,
+    /// `[ctx]`: active snapshot cell index for each `Kind::Overwrite` context (O(1) lookup for
+    /// `land_snapshot`; populated on `Admit`, updated on `Commit`).
+    pub(crate) snap_slot: Vec<Option<usize>>,
     /// `[ctx]`: whether the request holds the private value of each `Kind::Overwrite` context.
     pub live: Vec<bool>,
     /// FIFO queue of in-flight steps between `Pick` and `Commit`/`Discard`/`Withdraw`/`Fault`.
@@ -802,6 +805,7 @@ impl Clone for Request {
             chain: self.chain.clone(),
             digests: self.digests.clone(),
             tab: self.tab.clone(),
+            snap_slot: self.snap_slot.clone(),
             live: self.live.clone(),
             steps: self.steps.clone(),
             pval: self.pval,

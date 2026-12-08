@@ -1072,10 +1072,27 @@ impl Contexts {
         &&& forall|g: int| 0 <= g < self.shared@.len() ==> (#[trigger] self.unheld_named@[g]).wf()
     }
 
+    /// O(1) active-snapshot index invariant: for every running request and overwritten context
+    /// `c`, every non-empty cell in `req.tab[c]` lies at `req.snap_slot[c]`.
+    #[verifier::opaque]
+    pub open(crate) spec fn snap_slot_inv(&self) -> bool {
+        forall|r: int| 0 <= r < self.reqs@.len() && (#[trigger] self.reqs@[r]).state == RequestState::Running ==> {
+            let req = self.reqs@[r];
+            &&& req.snap_slot@.len() == self.decls@.len()
+            &&& forall|c: int, k: int|
+                0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Overwrite
+                && 0 <= k < self.num_indices as int
+                && (#[trigger] req.tab@[c]@[k]) != Cell::Empty
+                ==> req.snap_slot@[c] == Some(k as usize)
+        }
+    }
+
     /// Combined O(1) index invariants kept alongside `state_wf`.
     pub open(crate) spec fn index_wf(&self) -> bool {
         &&& self.id_index_inv()
         &&& self.held_inv()
+        &&& self.snap_slot_inv()
     }
 
     pub open(crate) spec fn wf(&self) -> bool {

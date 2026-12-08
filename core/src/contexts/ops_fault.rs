@@ -15,7 +15,8 @@ use crate::key::Key;
 use super::keys::spec_block_digest;
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame, spec_snaps_kept,
+    has_holder, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
+    lemma_snap_slot_frame, spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -415,6 +416,7 @@ spec fn fault_frame(pre: Contexts, cur: Contexts) -> bool {
     &&& cur.shared@ == pre.shared@
     &&& cur.by_id == pre.by_id
     &&& cur.held_inv()
+    &&& cur.snap_slot_inv()
     &&& cur.tier == pre.tier
     &&& cur.ver == pre.ver
     &&& cur.ever@ == pre.ever@
@@ -1074,6 +1076,23 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(after_rel, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < old(self).reqs@.len()
+                &&& old(self).reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == old(self).reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == old(self).reqs@[rr].tab@[c]@[k]
+            } by {
+                assert(rr != r as int);
+                assert(self.reqs@[rr] == after_rel.reqs@[rr]);
+                assert(after_rel.reqs@[rr] == old(self).reqs@[rr]);
+            };
+            lemma_snap_slot_frame(*old(self), *self);
         }
 
         let mut i: usize = 0;
@@ -1152,6 +1171,26 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(before_steps, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < before_steps.reqs@.len()
+                &&& before_steps.reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == before_steps.reqs@[rr].snap_slot@
+                &&& forall|c: int, k: int|
+                    0 <= c < self.decls@.len()
+                    && self.decls@[c].kind == Kind::Overwrite
+                    && 0 <= k < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c]@[k]) == before_steps.reqs@[rr].tab@[c]@[k]
+            } by {
+                if rr != r as int {
+                    assert(self.reqs@[rr] == before_steps.reqs@[rr]);
+                } else {
+                    assert(self.reqs@[rr].tab@ == before_steps.reqs@[rr].tab@);
+                    assert(self.reqs@[rr].snap_slot@ == before_steps.reqs@[rr].snap_slot@);
+                }
+            };
+            lemma_snap_slot_frame(before_steps, *self);
         }
 
         let mut c: usize = 0;
@@ -1245,6 +1284,33 @@ impl Contexts {
                                 }
                             };
                             lemma_held_inv_frame(before_state, *self);
+                            assert forall|rr: int|
+                                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+                            implies {
+                                &&& rr < before_state.reqs@.len()
+                                &&& before_state.reqs@[rr].state == RequestState::Running
+                                &&& self.reqs@[rr].snap_slot@ == before_state.reqs@[rr].snap_slot@
+                                &&& forall|c2: int, k2: int|
+                                    0 <= c2 < self.decls@.len()
+                                    && self.decls@[c2].kind == Kind::Overwrite
+                                    && 0 <= k2 < self.num_indices as int
+                                    ==> (#[trigger] self.reqs@[rr].tab@[c2]@[k2]) == before_state.reqs@[rr].tab@[c2]@[k2]
+                            } by {
+                                if rr != r as int {
+                                    assert(self.reqs@[rr] == before_state.reqs@[rr]);
+                                } else {
+                                    assert(self.reqs@[rr].snap_slot@ == before_state.reqs@[rr].snap_slot@);
+                                    assert forall|c2: int, k2: int|
+                                        0 <= c2 < self.decls@.len()
+                                        && self.decls@[c2].kind == Kind::Overwrite
+                                        && 0 <= k2 < self.num_indices as int
+                                    implies (#[trigger] self.reqs@[rr].tab@[c2]@[k2]) == before_state.reqs@[rr].tab@[c2]@[k2] by {
+                                        assert(c2 != c as int);
+                                        assert(self.reqs@[rr].tab@[c2]@[k2] == before_state.reqs@[rr].tab@[c2]@[k2]);
+                                    };
+                                }
+                            };
+                            lemma_snap_slot_frame(before_state, *self);
                         }
                     }
                     proof {
@@ -1309,6 +1375,26 @@ impl Contexts {
                 }
             };
             lemma_held_inv_frame(before_pval, *self);
+            assert forall|rr: int|
+                0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).state == RequestState::Running
+            implies {
+                &&& rr < before_pval.reqs@.len()
+                &&& before_pval.reqs@[rr].state == RequestState::Running
+                &&& self.reqs@[rr].snap_slot@ == before_pval.reqs@[rr].snap_slot@
+                &&& forall|c2: int, k2: int|
+                    0 <= c2 < self.decls@.len()
+                    && self.decls@[c2].kind == Kind::Overwrite
+                    && 0 <= k2 < self.num_indices as int
+                    ==> (#[trigger] self.reqs@[rr].tab@[c2]@[k2]) == before_pval.reqs@[rr].tab@[c2]@[k2]
+            } by {
+                if rr != r as int {
+                    assert(self.reqs@[rr] == before_pval.reqs@[rr]);
+                } else {
+                    assert(self.reqs@[rr].tab@ == before_pval.reqs@[rr].tab@);
+                    assert(self.reqs@[rr].snap_slot@ == before_pval.reqs@[rr].snap_slot@);
+                }
+            };
+            lemma_snap_slot_frame(before_pval, *self);
         }
 
         proof {

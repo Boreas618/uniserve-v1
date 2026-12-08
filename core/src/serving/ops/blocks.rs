@@ -7,32 +7,319 @@ use super::*;
 verus! {
 
 impl Serving {
-    pub(super) fn learned(&mut self, learned: Learned)
+    /// Advances one [`PendingWork`] item by at most `budget` context-layer updates.
+    /// Returns `(remaining_item, consumed)`.
+    pub(super) fn step_one_work(
+        &mut self,
+        item: PendingWork,
+        budget: usize,
+    ) -> (res: (Option<PendingWork>, usize))
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            res.1 <= budget,
+    {
+        match item {
+            PendingWork::LearnBlocks { group, mut blocks } => {
+                let mut consumed: usize = 0;
+                while blocks.len() > 0 && consumed < budget
+                    invariant
+                        self.spec_inv(),
+                        consumed <= budget,
+                    decreases budget - consumed,
+                {
+                    let (block, key) = match blocks.pop() {
+                        Some(b) => b,
+                        None => break,
+                    };
+                    let ghost before = *self;
+                    self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
+                    let mut none: Vec<(usize, usize)> = Vec::new();
+                    let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    proof {
+                        reveal(spec_learned);
+                        lemma_same_links(before, *self, Set::empty());
+                    }
+                    consumed = consumed + 1;
+                }
+                if blocks.len() == 0 {
+                    (None, consumed)
+                } else {
+                    (Some(PendingWork::LearnBlocks { group, blocks }), consumed)
+                }
+            },
+            PendingWork::LearnCatalogue {
+                group,
+                request,
+                mut blocks,
+                mut tiered,
+            } => {
+                let mut consumed: usize = 0;
+                while blocks.len() > 0 && consumed < budget
+                    invariant
+                        self.spec_inv(),
+                        consumed <= budget,
+                    decreases budget - consumed,
+                {
+                    let (block, digest, ctx, form) = match blocks.pop() {
+                        Some(b) => b,
+                        None => break,
+                    };
+                    let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
+                    let ghost before = *self;
+                    self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
+                    let mut none: Vec<(usize, usize)> = Vec::new();
+                    let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    proof {
+                        reveal(spec_learned);
+                        lemma_same_links(before, *self, Set::empty());
+                    }
+                    consumed = consumed + 1;
+                }
+                while tiered.len() > 0 && consumed < budget
+                    invariant
+                        self.spec_inv(),
+                        consumed <= budget,
+                    decreases budget - consumed,
+                {
+                    let (digest, ctx, form) = match tiered.pop() {
+                        Some(t) => t,
+                        None => break,
+                    };
+                    let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
+                    let ghost before = *self;
+                    self.contexts.take(CtxInput::TierLearned { key });
+                    let mut none: Vec<(usize, usize)> = Vec::new();
+                    let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                    proof {
+                        reveal(spec_tier_learned);
+                        lemma_same_links(before, *self, Set::empty());
+                    }
+                    consumed = consumed + 1;
+                }
+                if blocks.len() == 0 && tiered.len() == 0 {
+                    if let Some(req) = request {
+                        self.resume(req);
+                    }
+                    (None, consumed)
+                } else {
+                    (
+                        Some(PendingWork::LearnCatalogue {
+                            group,
+                            request,
+                            blocks,
+                            tiered,
+                        }),
+                        consumed,
+                    )
+                }
+            },
+            PendingWork::ForgetTier { mut digests } => {
+                let mut consumed: usize = 0;
+                while digests.len() > 0 && consumed < budget
+                    invariant
+                        self.spec_inv(),
+                        consumed <= budget,
+                    decreases budget - consumed,
+                {
+                    let digest = match digests.pop() {
+                        Some(d) => d,
+                        None => break,
+                    };
+                    let ghost before = *self;
+                    self.contexts.take(CtxInput::TierEvict { digest });
+                    let mut none: Vec<(usize, usize)> = Vec::new();
+                    let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
+                    proof {
+                        reveal(spec_tier_evict);
+                        lemma_same_links(before, *self, Set::empty());
+                    }
+                    consumed = consumed + 1;
+                }
+                if digests.len() == 0 {
+                    (None, consumed)
+                } else {
+                    (Some(PendingWork::ForgetTier { digests }), consumed)
+                }
+            },
+            PendingWork::MigrateBlocks { group, blocks, mut next } => {
+                let mut consumed: usize = 0;
+                while next < blocks.len() && consumed < budget
+                    invariant
+                        self.spec_inv(),
+                        consumed <= budget,
+                    decreases budget - consumed,
+                {
+                    if (group as usize) >= self.contexts.shared.len() {
+                        return (None, consumed);
+                    }
+                    let (block, digest) = blocks[next];
+                    next = next + 1;
+                    proof {
+                        assert(self.contexts.shared@[group as int].wf());
+                    }
+                    let key_opt: Option<BlockKey> = match self.contexts.shared[group as usize].get(&digest) {
+                        Some(entry) => {
+                            if entry.id.is_none() {
+                                Some(BlockKey {
+                                    ver: entry.ver,
+                                    ctx: entry.ctx,
+                                    form: entry.form,
+                                    digest,
+                                    tokens: Ghost(entry.tokens@),
+                                })
+                            } else {
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    if let Some(key) = key_opt {
+                        let ghost before = *self;
+                        self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
+                        let mut none: Vec<(usize, usize)> = Vec::new();
+                        let _ = self.drain_contexts(0, 0, group, 0, &mut none);
+                        proof {
+                            reveal(spec_learned);
+                            lemma_same_links(before, *self, Set::empty());
+                        }
+                    }
+                    consumed = consumed + 1;
+                }
+                if next >= blocks.len() {
+                    (None, consumed)
+                } else {
+                    (Some(PendingWork::MigrateBlocks { group, blocks, next }), consumed)
+                }
+            },
+        }
+    }
+
+    /// Runs `item` inline up to `budget` items (`0` = enqueue only) and queues any remainder in
+    /// `self.pending_work`.
+    pub(super) fn run_or_enqueue_work(&mut self, item: PendingWork, budget: usize)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        if budget == 0 {
+            let ghost pre = *self;
+            self.pending_work.push_back(item);
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            return;
+        }
+        let (rem, _consumed) = self.step_one_work(item, budget);
+        if let Some(pending) = rem {
+            let ghost pre = *self;
+            self.pending_work.push_back(pending);
+            proof {
+                lemma_same_links(pre, *self, Set::empty());
+            }
+        }
+    }
+
+    /// Whether any bounded-step catalogue/tier work is currently active or queued.
+    pub fn has_pending(&self) -> (res: bool)
+        requires
+            self.spec_inv(),
+    {
+        self.active_work.is_some() || !self.pending_work.is_empty()
+    }
+
+    /// Advances queued internal catalogue/tier work (`Learned`, `Listed`, `Catalogued`,
+    /// `ForgetTier`) by at most `budget.max(1)` items, preserving `self.spec_inv()` across every
+    /// call. Returns `true` iff more work remains queued.
+    pub fn step_pending(&mut self, budget: usize) -> (more: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre_swap = *self;
+        let mut active = self.active_work.take();
+        let mut pending: FifoQueue<PendingWork> = FifoQueue::new();
+        core::mem::swap(&mut self.pending_work, &mut pending);
+        proof {
+            lemma_same_links(pre_swap, *self, Set::empty());
+        }
+
+        let mut remaining: usize = if budget == 0 { 1 } else { budget };
+        while remaining > 0
+            invariant
+                self.spec_inv(),
+                pending.wf(),
+            decreases
+                remaining,
+                (if active.is_some() { 1nat } else { 0nat }) + pending.view().len(),
+        {
+            let item = match active.take() {
+                Some(a) => a,
+                None => match pending.pop_front() {
+                    Some(next) => next,
+                    None => break,
+                },
+            };
+            let (rem, consumed) = self.step_one_work(item, remaining);
+            match rem {
+                Some(still) => {
+                    active = Some(still);
+                    break;
+                },
+                None => {
+                    if consumed > 0 {
+                        remaining = remaining - consumed;
+                    }
+                },
+            }
+        }
+
+        while !self.pending_work.is_empty()
+            invariant
+                self.spec_inv(),
+                pending.wf(),
+            decreases self.pending_work.view().len(),
+        {
+            let ghost pre_pop = *self;
+            if let Some(extra) = self.pending_work.pop_front() {
+                pending.push_back(extra);
+                proof {
+                    lemma_same_links(pre_pop, *self, Set::empty());
+                }
+            }
+        }
+        let ghost pre_restore = *self;
+        if let Some(new_active) = self.active_work.take() {
+            if active.is_none() {
+                active = Some(new_active);
+            } else {
+                pending.push_back(new_active);
+            }
+        }
+        self.active_work = active;
+        self.pending_work = pending;
+        proof {
+            lemma_same_links(pre_restore, *self, Set::empty());
+        }
+        self.try_launch();
+        self.lend_due();
+        self.has_pending()
+    }
+
+    pub(super) fn learned_budgeted(&mut self, learned: Learned, budget: usize)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
         let Learned { group, blocks } = learned;
-        let mut blocks = blocks;
-        while blocks.len() > 0
-            invariant
-                self.spec_inv(),
-            decreases blocks@.len(),
-        {
-            let (block, key) = match blocks.pop() {
-                Some(b) => b,
-                None => break,
-            };
-            let ghost before = *self;
-            self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
-            let mut none: Vec<(usize, usize)> = Vec::new();
-            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
-            proof {
-                reveal(spec_learned);
-                lemma_same_links(before, *self, Set::empty());
-            }
+        if blocks.len() == 0 {
+            return;
         }
+        self.run_or_enqueue_work(PendingWork::LearnBlocks { group, blocks }, budget);
     }
 
     /// The pool keeps a copy of shared block `block` in the host tier, or (`demote`) evicts it
@@ -196,110 +483,61 @@ impl Serving {
     /// them ([`List`]): the group's catalogue learns them ([`Self::learn`]), and the request is
     /// admitted then (or waits for the host tier's blocks that would let it start deeper,
     /// [`Load`]).
-    pub(super) fn listed(&mut self, listed: Listed)
+    pub(super) fn listed_budgeted(&mut self, listed: Listed, budget: usize)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
         let Listed { request, group, blocks, tiered } = listed;
-        self.learn(group, blocks, tiered);
-        self.resume(request);
+        if blocks.len() == 0 && tiered.len() == 0 {
+            self.resume(request);
+            return;
+        }
+        self.run_or_enqueue_work(
+            PendingWork::LearnCatalogue {
+                group,
+                request: Some(request),
+                blocks,
+                tiered,
+            },
+            budget,
+        );
     }
 
-    /// The pool listed the shared blocks it holds in a group with no request waiting
-    /// ([`Catalogue`]): the group's catalogue learns them ([`Self::learn`]), and nothing else
-    /// changes.
-    pub(super) fn catalogued(&mut self, catalogue: Catalogue)
+    pub(super) fn catalogued_budgeted(&mut self, catalogue: Catalogue, budget: usize)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
         let Catalogue { group, blocks, tiered } = catalogue;
-        self.learn(group, blocks, tiered);
+        if blocks.len() == 0 && tiered.len() == 0 {
+            return;
+        }
+        self.run_or_enqueue_work(
+            PendingWork::LearnCatalogue {
+                group,
+                request: None,
+                blocks,
+                tiered,
+            },
+            budget,
+        );
     }
 
     /// Drops `digests` from the context layer's host tier when the underlying host region was
     /// detached or evicted.
-    pub(super) fn forget_tier(&mut self, digests: Vec<Key>)
+    pub(super) fn forget_tier_budgeted(&mut self, digests: Vec<Key>, budget: usize)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
-        let mut digests = digests;
-        while digests.len() > 0
-            invariant
-                self.spec_inv(),
-            decreases digests@.len(),
-        {
-            let digest = match digests.pop() {
-                Some(d) => d,
-                None => break,
-            };
-            let ghost before = *self;
-            self.contexts.take(CtxInput::TierEvict { digest });
-            let mut none: Vec<(usize, usize)> = Vec::new();
-            let _ = self.drain_contexts(0, 0, 0, 0, &mut none);
-            proof {
-                reveal(spec_tier_evict);
-                lemma_same_links(before, *self, Set::empty());
-            }
+        if digests.len() == 0 {
+            return;
         }
-    }
-
-    /// `Contexts` learns each block of `blocks` its catalogue does not know in `group`, under the
-    /// stated digest, context and form of the declaration version in effect (`Learned`; a block
-    /// it knows, or an identity it knows, changes nothing), then each block of `tiered`, which
-    /// the pool's host tier holds, that its tier does not (`TierLearned`, under the same version;
-    /// one it holds changes nothing).
-    fn learn(&mut self, group: GroupId, blocks: Vec<(usize, Key, usize, KeyForm)>, tiered: Vec<(Key, usize, KeyForm)>)
-        requires
-            old(self).spec_inv(),
-        ensures
-            final(self).spec_inv(),
-    {
-        let mut blocks = blocks;
-        while blocks.len() > 0
-            invariant
-                self.spec_inv(),
-            decreases blocks@.len(),
-        {
-            let (block, digest, ctx, form) = match blocks.pop() {
-                Some(b) => b,
-                None => break,
-            };
-            let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
-            let ghost before = *self;
-            self.contexts.take(CtxInput::Learned { group: group as usize, block, key });
-            let mut none: Vec<(usize, usize)> = Vec::new();
-            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
-            proof {
-                reveal(spec_learned);
-                lemma_same_links(before, *self, Set::empty());
-            }
-        }
-        let mut tiered = tiered;
-        while tiered.len() > 0
-            invariant
-                self.spec_inv(),
-            decreases tiered@.len(),
-        {
-            let (digest, ctx, form) = match tiered.pop() {
-                Some(t) => t,
-                None => break,
-            };
-            let key = BlockKey::stated(self.contexts.ver, ctx, form, digest);
-            let ghost before = *self;
-            self.contexts.take(CtxInput::TierLearned { key });
-            let mut none: Vec<(usize, usize)> = Vec::new();
-            let _ = self.drain_contexts(0, 0, group, 0, &mut none);
-            proof {
-                reveal(spec_tier_learned);
-                lemma_same_links(before, *self, Set::empty());
-            }
-        }
+        self.run_or_enqueue_work(PendingWork::ForgetTier { digests }, budget);
     }
 
     pub(super) fn reclaim(&mut self, block: usize)

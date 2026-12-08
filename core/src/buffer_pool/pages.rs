@@ -70,7 +70,6 @@ use crate::collections::{
     lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_swap_remove,
     lemma_seq_sum_update, seq_sum,
 };
-use crate::key::Key;
 use crate::storage::{Completion, Context, GroupId, Location, OwnerId, Page, RequestId, Stamps};
 
 use crate::machine::Machine;
@@ -4379,7 +4378,7 @@ impl BufferPool {
     }
 
     /// Removes and returns every queued unpublished publish item in O(1).
-    fn take_unpublished(&mut self) -> (out: DenseMap<UnpublishedKey, UnpublishedItem>)
+    pub(crate) fn take_unpublished(&mut self) -> (out: DenseMap<UnpublishedKey, UnpublishedItem>)
         requires
             old(self).inv(),
         ensures
@@ -4408,7 +4407,7 @@ impl BufferPool {
     }
 
     /// Re-appends previously saved unpublished publish items in O(1) when empty, or O(U) otherwise.
-    fn restore_unpublished(&mut self, items: DenseMap<UnpublishedKey, UnpublishedItem>)
+    pub(crate) fn restore_unpublished(&mut self, items: DenseMap<UnpublishedKey, UnpublishedItem>)
         requires
             old(self).inv(),
             items.wf(),
@@ -4490,50 +4489,7 @@ impl BufferPool {
             final(self).regions@.len() == old(self).regions@.len(),
             super::regions_units_le(old(self).regions@, final(self).regions@),
     {
-        let mut past: Vec<(Key, u8)> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.cache.len()
-            invariant
-                self.inv(),
-                0 <= i <= self.cache.keys_spec().len(),
-            decreases self.cache.keys_spec().len() - i,
-        {
-            let entry = self.cache.val_at(i);
-            let mut d: usize = 0;
-            while d < entry.device.len()
-                invariant
-                    self.inv(),
-                    i < self.cache.keys_spec().len(),
-                    entry == self.cache.vals_spec()[i as int],
-                    0 <= d <= entry.device@.len(),
-                decreases entry.device@.len() - d,
-            {
-                let id = entry.device[d].0;
-                if self.reaches_past(id, region as u32, bytes) {
-                    past.push((*self.cache.key_at(i), self.block_region(id)));
-                }
-                d = d + 1;
-            }
-            i = i + 1;
-        }
-        let mut k: usize = 0;
-        while k < past.len()
-            invariant
-                self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                super::regions_units_le(old(self).regions@, self.regions@),
-                0 <= k <= past@.len(),
-            decreases past@.len() - k,
-        {
-            let _ = self.evict_in(&past[k].0, past[k].1);
-            k = k + 1;
-        }
-        self.evict_imported_past(region, bytes);
+        let _ = self.evict_region_slice(region, bytes, false, false, 0, usize::MAX, false);
     }
 
     /// Evicts all unheld cached blocks residing in any epoch-private [`LEDGER_MUTABLE`] arena
@@ -4599,13 +4555,16 @@ impl BufferPool {
     }
 
     /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
-    /// It grows as far as its memory space's quota (plus its dual-arena peer's free quota)
-    /// holds, capped by [`Self::active_peer_cap`] (`NoAllocPastPeerMapped`); an arena of a ledger
-    /// shrinks only once no page reaches past the new end, any other region gives up its free
-    /// units past it. A shrink of an arena first evicts the cached blocks past the new end that
-    /// nothing but the cache holds ([`Self::evict_past`]). The response states the bytes it takes
-    /// now. Only the queue pair whose ledger holds an arena resizes it.
-    pub(crate) fn resize(&mut self, queue: QueueId, id: RequestId, arena: u32, bytes: u64) -> (res: Taken)
+    /// When `run_evict_past` is `false`, the caller already ran bounded [`Self::evict_region_slice`]
+    /// to drain tail blocks and flush freed pages, so the shrink finishes in O(1).
+    pub(crate) fn resize_inner(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        arena: u32,
+        bytes: u64,
+        run_evict_past: bool,
+    ) -> (res: Taken)
         requires
             old(self).inv(),
         ensures
@@ -4719,7 +4678,7 @@ impl BufferPool {
             }
             return Ok(None);
         } else if wanted < now {
-            if owner.is_some() {
+            if owner.is_some() && run_evict_past {
                 self.evict_past(region, bytes);
                 // Return pages freed by `evict_past` immediately while holding aside publish
                 // retries so freed tail pages are not re-targeted before the shrink takes effect.
