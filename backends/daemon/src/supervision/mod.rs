@@ -138,7 +138,7 @@ pub fn daemon_options(
 /// after the file it was loaded from is replaced or removed.
 pub(crate) const RUNNING_IMAGE: &str = "/proc/self/exe";
 
-pub(crate) use crate::engine::{Within, engine_window};
+pub(crate) use crate::engine::{VersionWindow, Within};
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -585,6 +585,7 @@ pub(crate) struct AdoptedService {
     pub(crate) fds: ::service::FdTable,
     pub(crate) storage: Option<storage_server::Storage>,
     pub(crate) previous: Option<PreviousImage>,
+    pub(crate) window: VersionWindow,
 }
 
 impl Daemon {
@@ -796,6 +797,7 @@ impl Daemon {
                         fds,
                         storage,
                         previous: None,
+                        window: VersionWindow::new(),
                     },
                     updater,
                     None,
@@ -1316,7 +1318,7 @@ fn join_members(
             tracing::info!("the node stopped while it awaited the deployment's other nodes");
             return Ok(None);
         }
-        let admitted = joins.admit(&members)?;
+        let admitted = joins.admit(&members, proto::ENGINE_INTERFACE)?;
         members.extend(admitted);
         if awaited(&members) == 0 {
             return Ok(Some((Some(joins), members)));
@@ -1432,12 +1434,14 @@ fn join_leader(
         &options.host,
         reached_at,
         options.join_timeout,
+        proto::ENGINE_INTERFACE,
         stop,
     )
 }
 
 /// Connects to a leader's join endpoint, sending this member's `Join` hello (carrying any durable
 /// `handover.toml` outcome for `deployment`) and awaiting its `Welcome`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn join_endpoint(
     address: &::service::Endpoint,
     deployment: &str,
@@ -1445,11 +1449,11 @@ pub(super) fn join_endpoint(
     host: &str,
     reached_at: IpAddr,
     join_timeout: Duration,
+    window: ::service::Versions,
     stop: &mut Stop,
 ) -> anyhow::Result<Option<(Connection, u32, Option<lease::Lease>)>> {
     let mut connection =
         Connection::connect(address).with_context(|| format!("joining the leader at {address}"))?;
-    let window = engine_window();
     // Report any recorded switchover outcome so a leader waiting on `handing` learns immediately if
     // this node restarted without taking the revision (`Leadership.tla::Resume`).
     let answer = crate::package::revision::directory(deployment)
@@ -1520,10 +1524,10 @@ pub(crate) fn query_switchover(
     deployment: &str,
     revision: u64,
     timeout: Duration,
+    window: ::service::Versions,
 ) -> anyhow::Result<proto::process::HandoverStatus> {
     let mut connection = Connection::connect(address)
         .with_context(|| format!("querying handover status at {address}"))?;
-    let window = engine_window();
     connection.deliver(&Hello {
         oldest: window.oldest(),
         newest: window.newest(),

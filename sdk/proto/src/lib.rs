@@ -170,17 +170,6 @@ pub const MEDIA_REQUESTS: u32 = 28;
 /// the store's rows never cross whole within a request (`HandleBytes::events_json`, reserved).
 pub const METRICS: u32 = 29;
 
-/// The version of the engine interface in which an update's trial thresholds and comparison
-/// tolerance are the `trial` controller package's own parameters (`packages/controllers/trial`):
-/// the leader daemon publishes a trial's readings as the deployment's series
-/// (`hlse::controller::TRIAL_*`, handed over as [`SERIES`] states), `TuneControllers` lends
-/// no series of its own (its field 5 reserved), and `Tune` carries no comparison tolerance (its
-/// field 28 reserved). An engine whose connection agreed on an earlier version reads its trial's
-/// thresholds from controller options the daemon no longer states and its readings from a field
-/// the daemon no longer sends: its trial controller judges a trial by a lost target alone, and a
-/// preparation's comparison by its default tolerance.
-pub const TRIAL_SERIES: u32 = 30;
-
 /// The version of the engine interface in which a member daemon runs the deployment's processes
 /// under a lease the leader grants it (Gray and Cheriton's leases): the leader's welcome states the
 /// lease (`process::Welcome::lease_ms`), the member sends a heartbeat every tenth of it
@@ -235,16 +224,6 @@ pub const MEDIA_URLS: u32 = 35;
 /// method, so its drafter proposes its argmax, whose verification keeps the target's
 /// distribution.
 pub const SAMPLED_DRAFTS: u32 = 36;
-
-/// The version of the engine interface in which the request slots keep the distributions their
-/// proposed drafts were drawn from, where the deployment's drafter draws its drafts
-/// (`GraphOptions::draft_sample_method` probabilistic) under a rule that judges them by those
-/// distributions: a model states them with its proposal (`hlse::model::Proposal::drawn_from`),
-/// the commit installs them beside the proposal in the slot, and the next verification's forward
-/// is lent them in place with each token's row of them (`hlse::model::Batch::draft`,
-/// `draft_rows`). They come out of the memory the engine gives its cache. A model package built
-/// for an engine of an earlier version is lent neither and states none.
-pub const DRAFT_DISTRIBUTIONS: u32 = 37;
 
 /// The version of the engine interface in which the graph options name the drafter released as a
 /// checkpoint of its own (`GraphOptions::drafter`, `speculative_config.model` and `model_dir`),

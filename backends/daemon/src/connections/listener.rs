@@ -149,7 +149,9 @@ impl Listener {
         use std::sync::atomic::{AtomicU32, Ordering};
 
         static BINDS: AtomicU32 = AtomicU32::new(0);
-        let bind = BINDS.fetch_add(1, Ordering::Relaxed);
+        // Keep the per-process suffix within one hex digit (`0..=f`) so the temporary socket name
+        // stays bounded to <= 10 bytes even after more than 16 live rebinds.
+        let bind = BINDS.fetch_add(1, Ordering::Relaxed) & 0x0f;
         let beside = path.with_file_name(format!(".{:x}.{bind:x}", std::process::id()));
         let _ = std::fs::remove_file(&beside);
         let listener = std::os::unix::net::UnixListener::bind(&beside)?;

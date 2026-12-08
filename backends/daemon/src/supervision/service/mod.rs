@@ -176,9 +176,11 @@ impl Local {
         adopted_launches: &[proto::config::EngineArgs],
         storage: Option<storage_server::Storage>,
         previous: Option<PreviousImage>,
+        window: super::VersionWindow,
     ) -> anyhow::Result<Self> {
-        let mut supervisor =
-            Supervisor::restore(snap.processes, fds, &host)?.with_previous(previous);
+        let mut supervisor = Supervisor::restore(snap.processes, fds, &host)?
+            .with_previous(previous)
+            .with_window(window);
         let mut claims =
             ClaimHolder::restore_with_storage(snap.claims, fds, host, snap.address, storage)?;
         if supervisor.has_unaccounted_gpus() {
@@ -590,7 +592,11 @@ impl Joins {
     /// # Errors
     ///
     /// Fails when the listener cannot accept.
-    pub(crate) fn admit(&mut self, members: &[Membership]) -> anyhow::Result<Vec<Membership>> {
+    pub(crate) fn admit(
+        &mut self,
+        members: &[Membership],
+        window: ::service::Versions,
+    ) -> anyhow::Result<Vec<Membership>> {
         while let Some(connection) = self.listener.try_accept()? {
             self.connecting.push(connection);
         }
@@ -610,8 +616,9 @@ impl Joins {
             };
             let mut connection = self.connecting.swap_remove(index);
             if let Some(hello::Peer::HandoverQuery(query)) = &hello.peer {
-                let agreed =
-                    agreement(&hello, |peer| matches!(peer, hello::Peer::HandoverQuery(_)));
+                let agreed = agreement(&hello, window, |peer| {
+                    matches!(peer, hello::Peer::HandoverQuery(_))
+                });
                 let status = agreed.as_ref().ok().map(|_| {
                     let answer = self
                         .deployment
@@ -660,8 +667,8 @@ impl Joins {
                 Some(hello::Peer::Join(join)) => Some(join.clone()),
                 _ => None,
             };
-            let agreed = agreement(&hello, |peer| matches!(peer, hello::Peer::Join(_))).and_then(
-                |version| {
+            let agreed = agreement(&hello, window, |peer| matches!(peer, hello::Peer::Join(_)))
+                .and_then(|version| {
                     let taken = member.as_ref().is_some_and(|member| {
                         member.node_rank == 0
                             || members
@@ -675,8 +682,7 @@ impl Joins {
                         }
                         _ => Ok(version),
                     }
-                },
-            );
+                });
             // A member that speaks leases runs its processes under one from its join on.
             let lease = agreed
                 .as_ref()
@@ -766,8 +772,12 @@ impl Role {
     /// in, or why it is refused: no version in common with this daemon, a peer the process socket
     /// does not serve, a process link that states no engine number, or a link of an engine that
     /// holds that link already (`links`).
-    fn of_hello(hello: &Hello, links: &Links) -> Result<(Self, u32), Refusal> {
-        let version = agreement(hello, |peer| matches!(peer, hello::Peer::Engine(_)))?;
+    fn of_hello(
+        hello: &Hello,
+        links: &Links,
+        window: ::service::Versions,
+    ) -> Result<(Self, u32), Refusal> {
+        let version = agreement(hello, window, |peer| matches!(peer, hello::Peer::Engine(_)))?;
         let (stated, interface) = match &hello.peer {
             Some(hello::Peer::Engine(engine)) => (
                 Some(engine.engine).filter(|number| *number != 0),
@@ -1158,6 +1168,7 @@ impl MemberState {
         fds: &mut FdTable,
         storage: Option<storage_server::Storage>,
         previous: Option<PreviousImage>,
+        window: super::VersionWindow,
     ) -> anyhow::Result<Self> {
         match snap {
             ServiceSnapshot::Member {
@@ -1167,7 +1178,7 @@ impl MemberState {
                 local,
             } => {
                 let leader = Connection::restore(leader, fds, &())?;
-                let local = Local::restore_from(host, *local, fds, &[], storage, previous)?;
+                let local = Local::restore_from(host, *local, fds, &[], storage, previous, window)?;
                 Ok(Self {
                     local,
                     leader,
@@ -1510,6 +1521,7 @@ pub(crate) fn serve_member(
                         local.supervisor.host(),
                         address,
                         super::JOIN_TIMEOUT,
+                        local.supervisor.window(),
                         stop,
                     ) {
                         Ok(Some((new_leader, new_version, new_lease))) => {
@@ -1714,14 +1726,14 @@ impl PendingStop {
 }
 
 /// The version of the engine interface this daemon serves the hello `hello` in, the newest both
-/// windows hold (this daemon's, [`super::engine_window`]), or why it is refused: the windows
-/// share no version, or the peer is of the wrong kind for the socket it reached.
+/// windows hold (`window`), or why it is refused: the windows share no version, or the peer is of
+/// the wrong kind for the socket it reached.
 pub(crate) fn agreement(
     hello: &Hello,
+    window: ::service::Versions,
     accepts: impl Fn(&hello::Peer) -> bool,
 ) -> Result<u32, Refusal> {
-    let version = proto::agree(hello.oldest, hello.newest, super::engine_window())
-        .map_err(Refusal::of_versions)?;
+    let version = proto::agree(hello.oldest, hello.newest, window).map_err(Refusal::of_versions)?;
     match &hello.peer {
         Some(peer) if accepts(peer) => Ok(version),
         _ => Err(Refusal::because(Reason::Unserved(Unserved {}))),
@@ -1751,34 +1763,24 @@ fn downstream_exit(exit: proto::process::Exit) -> Downstream {
     }
 }
 
-/// The memory of every GPU `quotas` name, as NVML reads it now: what an epoch update lends the
-/// deployment's quota beside the serving epoch is bounded by what the devices hold free outside
-/// the quotas. A GPU NVML cannot read is left out, and none is stated when NVML cannot start (a
-/// host of no driver), so the update lends nothing there.
+/// The memory of every GPU `quotas` name, read via `storage_server` (which owns the NVML device
+/// boundary): what an epoch update lends the deployment's quota beside the serving epoch is
+/// bounded by what the devices hold free outside the quotas. A GPU NVML cannot read is left out,
+/// and none is stated when NVML cannot start (a host of no driver), so the update lends nothing
+/// there.
 fn gpu_memory(quotas: &[storage::protocol::Quota]) -> Vec<proto::process::GpuMemory> {
-    let nvml = match platform::Nvml::init() {
-        Ok(nvml) => nvml,
-        Err(error) => {
-            tracing::warn!(%error, "NVML cannot read the GPUs' memory: no memory is stated");
-            return Vec::new();
-        }
-    };
-    let gpus: std::collections::BTreeSet<[u8; 16]> = quotas.iter().map(|quota| quota.gpu).collect();
-    gpus.into_iter()
-        .filter_map(|gpu| match nvml.storage_of(platform::DeviceUuid(gpu)) {
-            Ok(memory) => Some(proto::process::GpuMemory {
-                gpu: gpu.to_vec(),
-                total: memory.total,
-                free: memory.free,
-            }),
-            Err(error) => {
-                tracing::warn!(
-                    gpu = %platform::DeviceUuid(gpu),
-                    %error,
-                    "NVML cannot read the GPU's memory"
-                );
-                None
-            }
+    let gpus: Vec<[u8; 16]> = quotas
+        .iter()
+        .map(|quota| quota.gpu)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    storage_server::transfer::gpu_memory(&gpus)
+        .into_iter()
+        .map(|(gpu, total, free)| proto::process::GpuMemory {
+            gpu: gpu.to_vec(),
+            total,
+            free,
         })
         .collect()
 }

@@ -352,6 +352,37 @@ impl Drop for SignalWatch {
     }
 }
 
+/// Returns `true` when `/proc/self/status` reports exactly one live OS thread in this process.
+///
+/// Used to verify the single-threaded precondition required before mutating the process
+/// environment via `std::env::remove_var`.
+pub(crate) fn is_single_threaded() -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|count| count.trim().parse::<usize>().ok())
+        == Some(1)
+}
+
+/// Removes `var` from the process environment only when the process is confirmed single-threaded,
+/// preventing undefined behavior if an inherited-FD intake helper is ever invoked after threads
+/// have already been spawned.
+pub(crate) fn remove_env_if_single_threaded(var: &str) {
+    if is_single_threaded() {
+        // SAFETY: `/proc/self/status` verified `Threads: 1` immediately above, so no other thread
+        // can concurrently read or mutate the process environment.
+        unsafe { std::env::remove_var(var) };
+    } else {
+        tracing::debug!(
+            variable = var,
+            "skipping env removal because process is already multi-threaded; descriptor is already CLOEXEC"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;

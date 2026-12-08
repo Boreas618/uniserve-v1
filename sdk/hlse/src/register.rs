@@ -200,9 +200,14 @@ impl Interface for dyn Architecture {
     }
 }
 
-/// Monotonic handle allocator shared across architectures in one instance so a handle opened by
-/// one architecture can never alias a handle opened by another.
-static NEXT_MODEL_HANDLE: AtomicU64 = AtomicU64::new(1);
+/// Monotonic guest-local handle allocator shared across models and processors in one module
+/// instance so opened handles are non-zero and never alias across architectures or types.
+static NEXT_GUEST_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates the next non-zero opaque handle for a guest-owned model or processor instance.
+pub(crate) fn next_guest_handle() -> u64 {
+    NEXT_GUEST_HANDLE.fetch_add(1, Ordering::Relaxed)
+}
 
 struct Typed<M> {
     models: Vec<(u64, M)>,
@@ -230,7 +235,7 @@ impl<M: Model> Architecture for Typed<M> {
 
     fn open(&mut self, checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<u64> {
         let model = M::open(checkpoint, mesh)?;
-        let handle = NEXT_MODEL_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let handle = next_guest_handle();
         self.models.push((handle, model));
         Ok(handle)
     }

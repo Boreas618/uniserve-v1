@@ -129,7 +129,10 @@ pub(crate) fn next_trace() -> u64 {
         let seconds = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        AtomicU64::new((seconds & 0xff_ffff) << 24)
+        // Mix the PID into the high 24-bit seed so rapid daemon restarts within the same wall
+        // second start in disjoint trace-id ranges.
+        let seed = (seconds ^ u64::from(std::process::id()).wrapping_mul(0x9e37_79b9)) & 0xff_ffff;
+        AtomicU64::new(seed << 24)
     });
     loop {
         let trace = NEXT.fetch_add(1, Ordering::Relaxed) % service::span::IDS;

@@ -323,6 +323,8 @@ pub(crate) struct Supervisor {
     /// The previous daemon's executable image and sysroot held while an uncommitted cross-build
     /// exec may still need to restart an adopted old-epoch engine; cleared once the update commits.
     previous: Option<PreviousImage>,
+    /// Instance-scoped engine-interface version window spoken by this daemon.
+    window: super::VersionWindow,
     /// All supervised OS processes on this node (resident multi-slot hosts, standalone legacy or
     /// previous-build processes, and draining processes awaiting session empty + reap).
     hosts: HashMap<u64, HostProcess>,
@@ -367,6 +369,7 @@ impl Supervisor {
             image,
             build: builder::sysroot::engine_build(),
             previous: None,
+            window: super::VersionWindow::new(),
             hosts: HashMap::new(),
             next_host: 1,
             next_host_request: 1,
@@ -377,6 +380,18 @@ impl Supervisor {
             reservations: HashMap::new(),
             next_reservation: 1,
         }
+    }
+
+    /// Binds this supervisor to the owning daemon's instance-scoped [`VersionWindow`].
+    #[must_use]
+    pub(crate) fn with_window(mut self, window: super::VersionWindow) -> Self {
+        self.window = window;
+        self
+    }
+
+    /// Returns the engine-interface version window currently spoken by this daemon instance.
+    pub(crate) fn window(&self) -> ::service::Versions {
+        self.window.current()
     }
 
     /// Drops the retained previous-daemon executable image once a cross-build update commits and
@@ -1288,7 +1303,12 @@ impl Supervisor {
         while !self.hosts.is_empty() && Instant::now() < deadline {
             let _ = self.exits();
             if !self.hosts.is_empty() {
-                std::thread::sleep(ENDING_POLL);
+                let wait = ENDING_POLL.min(deadline.saturating_duration_since(Instant::now()));
+                let mut fds = self.poll_fds();
+                if fds.is_empty() {
+                    break;
+                }
+                let _ = ::service::wait_ready(&mut fds, Some(wait));
             }
         }
         if !self.hosts.is_empty() {
@@ -1548,7 +1568,7 @@ impl Supervisor {
         for msg in received {
             match msg.kind {
                 Some(from_host::Kind::Hello(hello)) => {
-                    let window = super::engine_window();
+                    let window = self.window.current();
                     let compatible = self.hosts.get(&host_id).is_some_and(|host| {
                         (hello.build == proto::BUILD
                             || hello.build == proto::ENGINE_BUILD

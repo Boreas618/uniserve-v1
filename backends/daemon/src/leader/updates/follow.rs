@@ -28,12 +28,47 @@ fn settle_rolled_back_trial(
             },
         );
         let plan = wal.plan_soft_fault_recovery(reason);
+        for action in &plan.actions {
+            match action {
+                crate::leader::wal::RecoveryAction::TerminateStream {
+                    request_id,
+                    emitted_cursor,
+                    trial_start_emitted,
+                    reason,
+                } => {
+                    tracing::debug!(
+                        update = number,
+                        scope,
+                        request = request_id.0,
+                        emitted_cursor,
+                        trial_start_emitted,
+                        reason,
+                        "soft-fault rollback terminated and woke tainted stream"
+                    );
+                }
+                crate::leader::wal::RecoveryAction::RestoreAndRecomputeTail {
+                    request_id,
+                    committed_len,
+                    recompute_tail_tokens,
+                    ..
+                } => {
+                    tracing::debug!(
+                        update = number,
+                        scope,
+                        request = request_id.0,
+                        committed_len,
+                        tail_tokens = recompute_tail_tokens.len(),
+                        "soft-fault rollback rewound untainted stream to committed checkpoint tail"
+                    );
+                }
+            }
+        }
         info!(
             update = number,
             scope,
             terminated_streams = plan.terminated_count(),
             restored_streams = plan.restored_count(),
-            "planned soft-fault WAL recovery after fault rollback"
+            "settled soft-fault WAL recovery after fault rollback"
         );
     } else {
         wal.cancel_trial(number);
