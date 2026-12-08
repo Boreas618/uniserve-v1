@@ -1719,6 +1719,13 @@ impl MainProcess {
         if !lifecycle::grow(self.lifecycle, &mut self.grow) {
             return;
         }
+        if !matches!(self.update, Update::Steady) {
+            // Defer live KV growth while a generation update or sanitizer is active so VMM
+            // allocations do not contend with co-resident graph capture or replay; `grow_after_update`
+            // resumes automatically once `self.update` returns to `Update::Steady`.
+            self.grow = true;
+            return;
+        }
         if self.grow_in_flight {
             self.grow_retrigger = true;
             return;
@@ -2407,24 +2414,6 @@ impl Job for DrainStartJob {
     }
 
     fn run(self) -> Self::Output {
-        if self.lend {
-            // Same-layout successors share `kv_ro` (`sessions > 1`) and do not pre-copy private
-            // `kv_rw` suffix blocks, so bound drain waves to 4 concurrent requests to keep 75% of
-            // requests decoding during TransferServer warmup and suffix copies. Cross-layout
-            // successors pre-copied KV ahead of drain and take a single full-concurrency wave.
-            let wave_limit = if self
-                .head
-                .as_ref()
-                .is_some_and(|head| epoch::has_shared_dual_ro(head))
-            {
-                Some(4)
-            } else {
-                Some(usize::MAX)
-            };
-            for inbox in &self.schedulers {
-                let _ = inbox.send(crate::scheduler::Message::LendConcurrency(wave_limit));
-            }
-        }
         let replies = epoch::drain(&self.schedulers, self.deadline, self.shrink, self.lend);
         let parked_freed = if self.shrink
             && let Some(head) = self.head.as_ref()
@@ -2561,7 +2550,11 @@ impl Job for GrowPaceJob {
     }
 
     fn finish(next: Self::Output, proc: &mut MainProcess) {
-        if proc.lifecycle == Lifecycle::Serving && !lock(&proc.switch_host).has_active_reclaim() {
+        let update_steady = matches!(proc.update, Update::Steady);
+        if proc.lifecycle == Lifecycle::Serving
+            && update_steady
+            && !lock(&proc.switch_host).has_active_reclaim()
+        {
             proc.dispatch(*next);
             return;
         }
@@ -2573,6 +2566,9 @@ impl Job for GrowPaceJob {
         }));
         proc.grow_in_flight = false;
         proc.grow_retrigger = false;
+        if proc.lifecycle == Lifecycle::Serving && !update_steady {
+            proc.grow = true;
+        }
     }
 }
 
@@ -2668,11 +2664,16 @@ impl Job for GrowRoundJob {
                 GrowRoundOutcome::Done
             }
             Ok((_, _)) => {
-                let pause = crate::storage::pool::live_grow_round_pause(
-                    round_began.elapsed(),
-                    slept_in_slices,
-                );
-                self.round = self.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
+                let total_elapsed = round_began.elapsed();
+                let active_dt = total_elapsed.saturating_sub(slept_in_slices);
+                let mut pause =
+                    crate::storage::pool::live_grow_round_pause(total_elapsed, slept_in_slices);
+                if active_dt >= Duration::from_millis(250) {
+                    pause = pause.max(Duration::from_millis(500));
+                    self.round = self.round.min(4);
+                } else {
+                    self.round = self.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
+                }
                 GrowRoundOutcome::Continue {
                     next: Box::new(self),
                     pause,
@@ -2689,7 +2690,9 @@ impl Job for GrowRoundJob {
     fn finish(outcome: Self::Output, proc: &mut MainProcess) {
         match outcome {
             GrowRoundOutcome::Continue { next, pause } => {
+                let update_steady = matches!(proc.update, Update::Steady);
                 if proc.lifecycle == Lifecycle::Serving
+                    && update_steady
                     && !lock(&proc.switch_host).has_active_reclaim()
                 {
                     proc.dispatch(GrowPaceJob { next, pause });
@@ -2703,6 +2706,9 @@ impl Job for GrowRoundJob {
                 }));
                 proc.grow_in_flight = false;
                 proc.grow_retrigger = false;
+                if proc.lifecycle == Lifecycle::Serving && !update_steady {
+                    proc.grow = true;
+                }
             }
             GrowRoundOutcome::Done => {
                 proc.grow_in_flight = false;

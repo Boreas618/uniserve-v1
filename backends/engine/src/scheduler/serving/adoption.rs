@@ -21,7 +21,7 @@
 //! lent under another key root publishes nothing it commits (`Arrival::no_write`), so no other
 //! request of this scheduler maps KV its kernels did not compute.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use hlse_core::serving::Import;
 use proto::request::RequestId;
@@ -75,6 +75,7 @@ impl Scheduler {
         let end = u32::try_from(top / block).unwrap_or(u32::MAX);
         let checkpoint = self.checkpoint(RequestId(request), base, top);
 
+        let already_held = self.adopted.get(&owner);
         let mut runs: Vec<(u8, u32, u32)> = Vec::new();
         for (context, &class) in self.contexts.iter().enumerate() {
             if self.class_exceeds_mapped(class) {
@@ -88,8 +89,9 @@ impl Scheduler {
                 );
                 continue;
             }
+            let held = already_held.and_then(|held| held.get(&class));
             if self.overwritten.contains(&class) {
-                if checkpoint > 0 {
+                if checkpoint > 0 && held.is_none_or(|held| !held.contains(&checkpoint)) {
                     runs.push((class, checkpoint, 1));
                 }
                 continue;
@@ -100,9 +102,8 @@ impl Scheduler {
             } else {
                 first.max(u32::try_from(top.saturating_sub(window) / block).unwrap_or(u32::MAX))
             };
-            let count = end.saturating_sub(at);
-            if count > 0 {
-                runs.push((class, at, count));
+            if end > at {
+                runs.extend(super::precopy::lacking(held, class, at, end));
             }
         }
 
@@ -118,7 +119,8 @@ impl Scheduler {
                 realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
                 "a lent request's committed blocks are taken in place"
             );
-            self.adopted.insert(owner, BTreeMap::new());
+            self.adoptions_done.insert(owner);
+            self.adopted.entry(owner).or_default();
             self.import(import);
             return;
         }
@@ -208,12 +210,12 @@ impl Scheduler {
             .cache
             .get(&id)
             .is_some_and(|entry| entry.owner.is_some_and(|(held, _)| held == owner));
+        self.adoptions_done.insert(owner);
         if current {
-            let mut held: BTreeMap<u8, BTreeSet<u32>> = BTreeMap::new();
+            let held = self.adopted.entry(owner).or_default();
             for &(class, position) in &adoption.taken {
                 held.entry(class).or_default().insert(position);
             }
-            self.adopted.insert(owner, held);
             if !adoption.taken.is_empty() {
                 self.in_place.insert(owner, adoption.taken);
             }

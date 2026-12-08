@@ -66,30 +66,6 @@ pub(crate) fn drain(
     drain_for(MigrationCause::Drain, schedulers, deadline, shrink, lend)
 }
 
-/// Returns whether any dual-arena read-only KV region (`kv_ro`) of this epoch is currently
-/// shared with another live session (`sessions > 1`), indicating a same-layout successor whose
-/// private `kv_rw` suffix blocks were not pre-copied ahead of drain.
-pub(crate) fn has_shared_dual_ro(head: &Mutex<StorageClient>) -> bool {
-    let head = lock(head);
-    let Ok((open, opened)) = session(&head) else {
-        return false;
-    };
-    dual_pairs(open, opened)
-        .into_iter()
-        .any(|(_, _, ro_num, _)| {
-            let Ok(ro_idx) = index_of(opened, ro_num) else {
-                return false;
-            };
-            let Some(ro_name) = open.regions.get(ro_idx).map(|r| r.name.as_str()) else {
-                return false;
-            };
-            head.server_region_state(ro_name)
-                .ok()
-                .and_then(|(_, _, sessions)| sessions)
-                .is_some_and(|sessions| sessions > 1)
-        })
-}
-
 /// [`drain`] for `cause`: the requests that leave by the deadline are migratable for it. With
 /// `lend`, a request still running at the deadline leaves with a lend of its positions, for the
 /// KV cache's lease (`Message::Drain`).
@@ -1469,21 +1445,12 @@ fn precopy_beside(
                     .map(move |(region, units)| (scheduler, region, units))
             })
             .collect();
-        // Cross-layout dual-arena targets have an unsegmented epoch-private `kv_rw` whose partner
-        // `kv_ro` holds no predecessor-epoch segments; include `kv_rw`'s live mapped units so
-        // `Message::Precopy` can allocate into `MutableArena`.
+        // Every dual-arena target (both same-layout and cross-layout) owns an epoch-private
+        // `kv_rw` (`MutableArena`); include `kv_rw`'s live mapped units so `Message::Precopy`
+        // pre-copies all non-in-place committed blocks (`kv_rw` suffix blocks on same-layout,
+        // all blocks on cross-layout) ahead of drain (`Minimal-Copy Dual-Arena Partition`).
         let mut unshared_dual_rw = Vec::new();
-        for (scheduler, rw_num, ro_num, groups) in dual_pairs(open, opened) {
-            let Ok(ro_idx) = index_of(opened, ro_num) else {
-                continue;
-            };
-            let ro_shared = opened
-                .segments
-                .get(ro_idx)
-                .is_some_and(|segs| segs.iter().any(|(seg, ..)| seg.epoch != epoch));
-            if ro_shared {
-                continue;
-            }
+        for (scheduler, rw_num, _ro_num, groups) in dual_pairs(open, opened) {
             let Ok(rw_idx) = index_of(opened, rw_num) else {
                 continue;
             };

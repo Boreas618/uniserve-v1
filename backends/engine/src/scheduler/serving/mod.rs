@@ -1157,6 +1157,7 @@ impl Scheduler {
     fn detached(&mut self, owner: OwnerId, after: &[(GroupId, u64)]) {
         let home = self.detaching.remove(&owner);
         self.in_place.remove(&owner);
+        self.adoptions_done.remove(&owner);
         let waits: Vec<(usize, u64)> = after
             .iter()
             .filter_map(|&(group, stamp)| {
@@ -1583,6 +1584,7 @@ impl Scheduler {
                             );
                         }
                         self.adopted.remove(owner);
+                        self.adoptions_done.remove(owner);
                         import.imported(Vec::new())
                     } else {
                         self.count_import(None);

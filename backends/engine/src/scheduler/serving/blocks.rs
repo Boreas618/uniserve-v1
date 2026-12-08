@@ -1092,10 +1092,11 @@ impl Scheduler {
             return;
         };
         let trace = entry.input.trace;
-        // A lend of this pool is adopted in place first: the import then names only what the
-        // takes did not hold. A continuation that took a pre-copy holder holds its positions
-        // already, and its lent blocks lie in another layout.
-        if self.lent_here(&lend) && !self.adopted.contains_key(&owner) {
+        // A lend of this pool runs one in-place `Take` pass first so same-layout continuations
+        // zero-copy adopt shared `kv_ro` blocks even when a pre-copy holder already populated
+        // private `kv_rw` blocks (`Minimal-Copy Dual-Arena Partition`); both sets are unioned in
+        // `self.adopted` so `Import` copies only the remaining dirty tail.
+        if self.lent_here(&lend) && !self.adoptions_done.contains(&owner) {
             self.adopt_in_place(owner, &lend, import);
             return;
         }
@@ -1143,6 +1144,7 @@ impl Scheduler {
             let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
             let input = if top < record {
                 self.adopted.remove(&owner);
+                self.adoptions_done.remove(&owner);
                 self.count_import(Some(0));
                 if let Some(entry) = self.cache.get_mut(&id) {
                     entry.restore = None;
