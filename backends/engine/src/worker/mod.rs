@@ -833,9 +833,21 @@ impl Worker {
         // (`platform::Stream::reserve`), so no thread of the worker waits for the driver to make
         // one beside serving.
         if let Some(device) = device {
-            platform::Stream::reserve(device, 0, STREAMS_RESERVED * runners.len()).map_err(
+            let (least, _) = platform::Stream::priority_range(device).map_err(|error| {
+                Error::transport_source("querying the device's stream priority range", error)
+            })?;
+            let serving = platform::Stream::serving_priority(device).map_err(|error| {
+                Error::transport_source("querying the device's serving stream priority", error)
+            })?;
+            platform::Stream::reserve(device, least, STREAMS_RESERVED * runners.len()).map_err(
                 |error| Error::transport_source("reserving the update's streams", error),
             )?;
+            if serving != least {
+                platform::Stream::reserve(device, serving, STREAMS_RESERVED * runners.len())
+                    .map_err(|error| {
+                        Error::transport_source("reserving the serving streams", error)
+                    })?;
+            }
             ops::Group::reserve_side_streams(device, STREAMS_RESERVED * groups.len()).map_err(
                 |error| Error::transport_source("reserving the update's streams", error),
             )?;

@@ -1496,6 +1496,10 @@ fn spawn_process(
             command.env(key, value);
         }
     }
+    // Sanitizer executes pure eager replay (no CUDA graph capture). Explicitly override the parent
+    // engine's inherited `CUDA_MODULE_LOADING=EAGER` so `cublasLtCreate` does not eagerly blast
+    // hundreds of megabytes of unused GEMM cubins across colocated live serving GPUs.
+    command.env("CUDA_MODULE_LOADING", "LAZY");
     // SAFETY: calls only async-signal-safe `setpgid` and `fcntl`.
     unsafe {
         command.pre_exec(move || {

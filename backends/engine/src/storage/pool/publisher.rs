@@ -120,7 +120,9 @@ impl Publisher {
     pub(crate) fn new(device: DeviceId) -> Result<Self> {
         let ring = platform::private::allocate(device, PUBLISHER_RING_BYTES)?;
         let copier = SmCopier::with_device_ring(device, ring.lease())?;
-        let copy_stream = Stream::new(device)?;
+        // Async `kv_rw -> kv_ro` promotion runs at least priority so live serving decode kernels
+        // (`serving_priority`) retain strict GPU scheduling priority.
+        let copy_stream = Stream::with_least_priority(device)?;
         let e_ready = CudaEvent::new(EventFlags::default());
         let e_published = CudaEvent::new(EventFlags::default());
         Ok(Self {

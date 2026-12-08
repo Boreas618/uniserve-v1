@@ -2797,3 +2797,104 @@ fn select_fitting_batch_prefers_lighter_dense_batch_over_heavier_compact_batch()
         );
     }
 }
+
+#[test]
+fn select_batch_with_lazy_headroom_reserves_headroom_without_shrinking_rows() {
+    use super::poison::build_compact_poison_layout;
+    use super::worker::{LAZY_CUBIN_FIRST_FORWARD_HEADROOM, select_batch_with_lazy_headroom};
+
+    let kv_fields = vec![
+        StateField {
+            name: "keys".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 64],
+        },
+        StateField {
+            name: "values".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 64],
+        },
+    ];
+    let kv = ContextLayout::appended_planes("kv", (0, 0), 10, kv_fields);
+    let gdn_layer = vec![StateField {
+        name: "recurrent".to_owned(),
+        dtype: DType::F32,
+        dims: vec![8, 128, 128],
+    }];
+    let gdn = ContextLayout::overwritten("gdn", 0, vec![gdn_layer; 30]);
+    let layout = CacheLayout::new(&[kv, gdn], 16, DType::BF16).unwrap();
+    let shape = ReplayShape {
+        max_model_len: 1024,
+        prefill: std::borrow::Cow::Borrowed("prefill"),
+        decode: std::borrow::Cow::Borrowed("decode"),
+        decode_rows: 8,
+        drafts: 0,
+        max_prefill_chunk: 512,
+        vocabulary: 32,
+    };
+    let unit = crate::storage::pool::layout::MAX_ALIGN;
+    let batch_4 = ReplayBatch {
+        seq: 500,
+        rows: (0..4)
+            .map(|row| {
+                let toks: Vec<u32> = (0..48).map(|t| ((row + t) % 15 + 1) as u32).collect();
+                sample_row(
+                    row as u64 + 1,
+                    &[],
+                    &toks,
+                    &[5, 6, 7, 8],
+                    ReplayKind::Prefill,
+                )
+            })
+            .collect(),
+    };
+    let plan_4 = CalibratedPlan::build(&batch_4, &shape, layout.positions).unwrap();
+    let compact_4 = build_compact_poison_layout(&layout, &plan_4.full.pages)
+        .total_bytes
+        .div_ceil(unit)
+        * unit;
+    let non_arena_4 = 10 * unit;
+    let required_4 = non_arena_4 + compact_4;
+
+    // Plenty of room: reserves the full 64 MiB lazy headroom while keeping all 4 rows.
+    let generous_avail = required_4 + LAZY_CUBIN_FIRST_FORWARD_HEADROOM + 4 * unit;
+    let (picked, sizing_avail) = select_batch_with_lazy_headroom(
+        std::slice::from_ref(&batch_4),
+        &layout,
+        &shape,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: generous_avail,
+            prefer_verbatim: false,
+        },
+        LAZY_CUBIN_FIRST_FORWARD_HEADROOM,
+        |_, _| non_arena_4,
+    )
+    .expect("4-row batch must fit with lazy headroom");
+    assert_eq!(picked.rows.len(), 4);
+    assert_eq!(
+        sizing_avail,
+        generous_avail - LAZY_CUBIN_FIRST_FORWARD_HEADROOM
+    );
+
+    // Tight budget (only 2 MiB above compact 4-row minimum): subtracting 64 MiB would collapse
+    // 4 rows -> 2 rows, so the helper preserves all 4 rows rather than shrinking calibration.
+    let tight_avail = required_4 + unit;
+    let (picked_tight, sizing_tight) = select_batch_with_lazy_headroom(
+        std::slice::from_ref(&batch_4),
+        &layout,
+        &shape,
+        BatchLimits {
+            max_replay_tokens: 8192,
+            max_rows_cap: None,
+            avail_bytes: tight_avail,
+            prefer_verbatim: false,
+        },
+        LAZY_CUBIN_FIRST_FORWARD_HEADROOM,
+        |_, _| non_arena_4,
+    )
+    .expect("4-row batch must still fit on tight budget");
+    assert_eq!(picked_tight.rows.len(), 4);
+    assert_eq!(sizing_tight, tight_avail);
+}

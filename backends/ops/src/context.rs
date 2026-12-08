@@ -20,8 +20,8 @@ use tensor::Tensor;
 use tensor::backend::Recording;
 
 use crate::base::{
-    ALIGNMENT, Allocation, Allocator, BRANCH_PRIORITY, Branch, CaptureSession, ExchangeTransport,
-    ExpertLoad, HostWork, Meet, Profiler,
+    ALIGNMENT, Allocation, Allocator, Branch, CaptureSession, ExchangeTransport, ExpertLoad,
+    HostWork, Meet, Profiler,
 };
 use crate::kernel::Image;
 use crate::plan::Planner;
@@ -802,7 +802,7 @@ impl Context {
     ///
     /// [`Error::Platform`] when the branch's stream cannot be made.
     pub(crate) fn branch(&self) -> Result<Option<Arc<Branch>>> {
-        let Some((ordinal, _)) = &self.device else {
+        let Some((ordinal, stream)) = &self.device else {
             return Ok(None);
         };
         let mut held = self.branch.lock().unwrap_or_else(PoisonError::into_inner);
@@ -812,7 +812,8 @@ impl Context {
                     operation: "a branch stream",
                     reason: format!("GPU {ordinal} has no driver ordinal"),
                 })?);
-            *held = Some(Arc::new(Branch::new(device)?));
+            let priority = stream.priority()?;
+            *held = Some(Arc::new(Branch::with_priority(device, priority)?));
         }
         Ok(held.clone())
     }
@@ -825,14 +826,21 @@ impl Context {
             .clone()
     }
 
-    /// Makes `count` streams of `device` at a branch's priority and leaves them idle
-    /// ([`Stream::reserve`]): the branches of contexts made beside serving later take them.
+    /// Makes `count` streams of `device` at both live-serving and least (background capture)
+    /// branch priorities and leaves them idle ([`Stream::reserve`]): the branches of serving and
+    /// beside-serving contexts take them without runtime driver stream creation.
     ///
     /// # Errors
     ///
     /// When a stream cannot be created.
     pub fn reserve_branch_streams(device: platform::DeviceId, count: usize) -> Result<()> {
-        Ok(Stream::reserve(device, BRANCH_PRIORITY, count)?)
+        let serving = Stream::serving_priority(device)?;
+        Stream::reserve(device, serving, count)?;
+        let (least, _) = Stream::priority_range(device)?;
+        if least != serving {
+            Stream::reserve(device, least, count)?;
+        }
+        Ok(())
     }
 
     /// The GPU a launching context's tensors are on; `None` under a meta context.

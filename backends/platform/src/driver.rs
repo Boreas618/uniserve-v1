@@ -26,6 +26,85 @@ pub(crate) type HostFn = unsafe extern "C" fn(Handle);
 
 pub(crate) const LIBCUDA: &str = "libcuda.so.1";
 
+/// `CUdevResourceType::CU_DEV_RESOURCE_TYPE_SM`.
+pub(crate) const CU_DEV_RESOURCE_TYPE_SM: u32 = 1;
+
+/// `CUgreenCtxCreate_flags::CU_GREEN_CTX_DEFAULT_STREAM` (required by `cuGreenCtxCreate`).
+pub(crate) const CU_GREEN_CTX_DEFAULT_STREAM: u32 = 0x1;
+
+/// `CUdevSmResource`: SM partition metadata returned by `cuDeviceGetDevResource` and
+/// `cuDevSmResourceSplitByCount` (CUDA 12.4+ / 13.0 ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CuDevSmResource {
+    pub(crate) sm_count: u32,
+    pub(crate) min_sm_partition_size: u32,
+    pub(crate) sm_coscheduled_alignment: u32,
+}
+
+/// `CUdevResource_v1` (144 bytes, 4-byte aligned, `sm` at offset 96; verified against CUDA 13.0
+/// `cuda.h` `RESOURCE_ABI_VERSION=1`, `RESOURCE_ABI_EXTERNAL_BYTES=48`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct CuDevResource {
+    pub(crate) kind: u32,
+    pub(crate) internal_padding: [u8; 92],
+    pub(crate) sm: CuDevSmResource,
+    pub(crate) external_padding: [u8; 48 - std::mem::size_of::<CuDevSmResource>()],
+}
+
+impl Default for CuDevResource {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            internal_padding: [0; 92],
+            sm: CuDevSmResource::default(),
+            external_padding: [0; 48 - std::mem::size_of::<CuDevSmResource>()],
+        }
+    }
+}
+
+/// Optional CUDA Green Context driver entry points (CUDA 12.4+ / 13.0). Resolved dynamically via
+/// `libcuda.so.1` so older drivers and non-CUDA environments degrade gracefully to `None`.
+pub(crate) struct GreenCtxApi {
+    pub(crate) device_get_dev_resource:
+        unsafe extern "C" fn(i32, *mut CuDevResource, u32) -> CuResult,
+    pub(crate) dev_sm_resource_split_by_count: unsafe extern "C" fn(
+        *mut CuDevResource,
+        *mut u32,
+        *const CuDevResource,
+        *mut CuDevResource,
+        u32,
+        u32,
+    ) -> CuResult,
+    pub(crate) dev_resource_generate_desc:
+        unsafe extern "C" fn(*mut Handle, *mut CuDevResource, u32) -> CuResult,
+    pub(crate) green_ctx_create: unsafe extern "C" fn(*mut Handle, Handle, i32, u32) -> CuResult,
+    pub(crate) green_ctx_destroy: unsafe extern "C" fn(Handle) -> CuResult,
+    pub(crate) green_ctx_stream_create:
+        unsafe extern "C" fn(*mut Handle, Handle, u32, i32) -> CuResult,
+}
+
+impl GreenCtxApi {
+    fn resolve(library: &Library) -> Option<Self> {
+        // SAFETY: every signature matches the CUDA 13.0 `cuda.h` Green Context C prototype;
+        // function pointers remain valid for the lifetime of `Driver::_library`.
+        unsafe {
+            Some(Self {
+                device_get_dev_resource: optional_symbol(library, "cuDeviceGetDevResource")?,
+                dev_sm_resource_split_by_count: optional_symbol(
+                    library,
+                    "cuDevSmResourceSplitByCount",
+                )?,
+                dev_resource_generate_desc: optional_symbol(library, "cuDevResourceGenerateDesc")?,
+                green_ctx_create: optional_symbol(library, "cuGreenCtxCreate")?,
+                green_ctx_destroy: optional_symbol(library, "cuGreenCtxDestroy")?,
+                green_ctx_stream_create: optional_symbol(library, "cuGreenCtxStreamCreate")?,
+            })
+        }
+    }
+}
+
 /// `CUgraphExecUpdateResultInfo`: what `cuGraphExecUpdate` reports beside its status, the update's
 /// result and the nodes it failed at.
 #[repr(C)]
@@ -78,6 +157,8 @@ macro_rules! driver_table {
     ($($field:ident = $symbol:literal: fn($($arg:ty),* $(,)?);)*) => {
         pub(crate) struct Driver {
             $(pub(crate) $field: unsafe extern "C" fn($($arg),*) -> CuResult,)*
+            /// Optional CUDA Green Context symbols (present on CUDA 12.4+ / 13.0 drivers).
+            pub(crate) green_ctx: Option<GreenCtxApi>,
             // Declared last: the library outlives every copied function pointer.
             _library: Library,
         }
@@ -87,8 +168,10 @@ macro_rules! driver_table {
                 // SAFETY: every signature matches the CUDA 13 `cuda.h`
                 // prototype of the named, versioned entry point.
                 unsafe {
+                    let green_ctx = GreenCtxApi::resolve(&library);
                     Ok(Self {
                         $($field: symbol(&library, $symbol)?,)*
+                        green_ctx,
                         _library: library,
                     })
                 }
@@ -250,6 +333,18 @@ unsafe fn symbol<T: Copy>(library: &Library, name: &'static str) -> Result<T> {
             symbol: name,
             source: Arc::new(source),
         })
+}
+
+/// Resolves one optional entry point of `libcuda.so.1`, returning `None` when absent.
+///
+/// # Safety
+/// `T` must be the function-pointer type of the named symbol's C prototype.
+unsafe fn optional_symbol<T: Copy>(library: &Library, name: &'static str) -> Option<T> {
+    // SAFETY: forwarded from the caller; the pointer is copied out while the
+    // library is alive and the table keeps the library alive with it.
+    unsafe { library.get::<T>(name.as_bytes()) }
+        .ok()
+        .map(|symbol| *symbol)
 }
 
 /// The process driver table, set by the first [`driver`] call.

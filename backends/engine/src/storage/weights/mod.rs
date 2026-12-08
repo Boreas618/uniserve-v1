@@ -292,7 +292,7 @@ impl WeightStore {
             device,
             gpu,
             granularity,
-            stream: Stream::new(device)?,
+            stream: Stream::with_least_priority(device)?,
             offload: OnceLock::new(),
             readonly: None,
             converter: None,

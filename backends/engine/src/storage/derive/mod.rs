@@ -1836,9 +1836,11 @@ fn convert_host_waves(
     }
 
     let waves_started = std::time::Instant::now();
-    // Use a least-priority stream for co-resident weight conversions so active serving decode
-    // kernels take SM priority on shared GPUs, paired with closed-loop 4x inter-wave pacing.
-    let conversion_stream = platform::Stream::with_least_priority(store.device()).ok();
+    // Isolate co-resident weight-conversion kernels inside a dedicated 8-SM background CUDA Green
+    // Context (least stream priority, falling back gracefully to a least-priority primary-context
+    // stream on older drivers/GPUs) so active serving decode retains full SM priority. Never used
+    // for CUDA graph capture.
+    let conversion_stream = platform::Stream::with_background_green_context(store.device()).ok();
     let mut converted_bytes = 0_u64;
     let mut wave_count = 0_usize;
     let mut budget = WAVE_STAGING_BUDGET;
@@ -2046,6 +2048,9 @@ fn convert_host_waves(
         unique_run_shapes = unique_runs.len(),
         index_scratch_bytes,
         reusable_staging = reusable_mode,
+        green_ctx_sms = conversion_stream
+            .as_ref()
+            .and_then(platform::Stream::green_context_sms),
         waves = wave_count,
         bytes = converted_bytes,
         alloc_seconds,

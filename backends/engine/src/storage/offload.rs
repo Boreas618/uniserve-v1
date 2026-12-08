@@ -406,7 +406,7 @@ impl HostLayers {
             .collect();
         slots.import_segments(&imports)?;
 
-        let stream = platform::Stream::new(device)?;
+        let stream = platform::Stream::with_least_priority(device)?;
         // Each slot's range is mapped above and written by nothing else yet.
         let mut zeroed = platform::Event::recording(&stream);
         for slot in 0..ops::offload::SLOTS {
