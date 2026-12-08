@@ -208,20 +208,12 @@ impl Attention {
     /// `rotary`, which also turns a group's first token. The layer writes its keys, values and
     /// index keys into layer `layer` of `kv` and reads and advances its ring, layer `layer` of
     /// `ring`, in place, at the step's columns or those `placement` states.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tensors an attention layer reads and the contexts it writes"
-    )]
     pub fn forward(
         &self,
         hidden: &Tensor,
-        rope: (&Tensor, &Tensor),
-        rotary: &Rotary,
-        coordinates: &Tensor,
+        (rope, rotary, coordinates): ((&Tensor, &Tensor), &Rotary, &Tensor),
         columns: &Columns,
-        kv: &mut Context,
-        ring: &mut Context,
-        layer: usize,
+        (kv, ring, layer): (&mut Context, &mut Context, usize),
         placement: Placement<'_>,
     ) -> Result<Partial> {
         let tokens = hidden.len();

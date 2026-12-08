@@ -10,9 +10,54 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
 use serde::{Deserialize, Deserializer};
 
-use super::layers::{Linear, Partial, RowLinear};
+use super::linear::{Linear, Partial, RowLinear};
 use crate::ops::{GatedDelta, GatedDeltaArgs, MATRICES, WINDOW, axes};
 use crate::quantization::Quantization;
+
+/// What a hybrid decoder layer mixes its tokens with (`layer_types`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerType {
+    /// A gated delta network over the request's overwritten state.
+    LinearAttention,
+    /// Full or indexed attention over the request's appended keys and values.
+    FullAttention,
+}
+
+impl LayerType {
+    /// Checks that `layer_types` declares one entry for each of `num_layers` layers.
+    pub fn validate(layer_types: &[Self], num_layers: usize) -> Result<()> {
+        if layer_types.len() != num_layers {
+            return Err(Error::new(format!(
+                "{} layer types for {num_layers} layers",
+                layer_types.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Number of layers of `self` kind in `layer_types`.
+    #[must_use]
+    pub fn count(self, layer_types: &[Self]) -> usize {
+        layer_types.iter().filter(|kind| **kind == self).count()
+    }
+
+    /// Each layer in `range`'s `(index, kind, ordinal)`, where `ordinal` counts earlier layers
+    /// of the same kind within `range`.
+    #[must_use]
+    pub fn indexed(layer_types: &[Self], range: Range<usize>) -> Vec<(usize, Self, usize)> {
+        let mut ordinals = [0usize; 2];
+        layer_types[range.clone()]
+            .iter()
+            .zip(range)
+            .map(|(&kind, index)| {
+                let ordinal = ordinals[kind as usize];
+                ordinals[kind as usize] += 1;
+                (index, kind, ordinal)
+            })
+            .collect()
+    }
+}
 
 /// Shape and numerics of a gated delta network.
 #[derive(Clone, Copy, Debug)]
@@ -268,5 +313,34 @@ impl GatedDeltaNet {
     /// The dense `[hidden, local_value_width]` output projection weight, when dense.
     pub fn out_proj_weight(&self) -> Option<&Tensor> {
         self.out_proj.dense_weight()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LayerType;
+
+    #[test]
+    fn hybrid_layer_types_validate_count_and_assign_ordinals() {
+        let types = [
+            LayerType::LinearAttention,
+            LayerType::LinearAttention,
+            LayerType::FullAttention,
+            LayerType::LinearAttention,
+            LayerType::FullAttention,
+        ];
+        LayerType::validate(&types, 5).unwrap();
+        assert!(LayerType::validate(&types, 4).is_err());
+        assert_eq!(LayerType::LinearAttention.count(&types), 3);
+        assert_eq!(LayerType::FullAttention.count(&types), 2);
+        assert_eq!(
+            LayerType::indexed(&types, 1..5),
+            vec![
+                (1, LayerType::LinearAttention, 0),
+                (2, LayerType::FullAttention, 0),
+                (3, LayerType::LinearAttention, 1),
+                (4, LayerType::FullAttention, 1),
+            ]
+        );
     }
 }

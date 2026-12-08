@@ -157,17 +157,10 @@ impl DecoderLayer {
     /// layer reads. `fused` states that the step is one the fused operator serves, which a layer
     /// that holds it then computes with. An attention layer writes and reads `contexts` at the
     /// step's columns or those `placement` states (a drafter's chained pass).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tensors a decoder layer reads and the contexts it writes"
-    )]
     pub fn forward(
         &self,
-        streams: Tensor,
-        pending: Option<(Tensor, Tensor)>,
-        rope: (&Tensor, &Tensor),
-        rotary: &Rotary,
-        coordinates: &Tensor,
+        (streams, pending): (Tensor, Option<(Tensor, Tensor)>),
+        (rope, rotary, coordinates): ((&Tensor, &Tensor), &Rotary, &Tensor),
         columns: &Columns,
         context: Option<&Tensor>,
         contexts: LayerContexts<'_>,
@@ -219,9 +212,7 @@ impl DecoderLayer {
                         pending,
                         columns,
                         (rotary.inv_freq(), axes),
-                        kv,
-                        ring,
-                        self.ordinal,
+                        (kv, ring, self.ordinal),
                     )
                     .map_err(|error| at("the fused indexed attention layer", error));
             }
@@ -244,13 +235,9 @@ impl DecoderLayer {
             Mixer::Attention(attention) => attention
                 .forward(
                     &input,
-                    rope,
-                    rotary,
-                    coordinates,
+                    (rope, rotary, coordinates),
                     columns,
-                    kv,
-                    ring,
-                    self.ordinal,
+                    (kv, ring, self.ordinal),
                     placement,
                 )
                 .map_err(|error| at("the indexed attention", error))?,

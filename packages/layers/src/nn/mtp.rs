@@ -123,6 +123,28 @@ pub fn draft_context((kv_heads, head_dim, dtype): (Slice, usize, DType), drafts:
     draft_cache(attention_context(1, kv_heads, head_dim, dtype), drafts)
 }
 
+/// The target step's borrowed tensors that [`MtpChain::propose`] drafts after.
+pub struct DraftStep<'a> {
+    /// `[tokens]` U32: the next staged token of a prompt chunk, or the prompt token after it
+    /// (`Batch::following`).
+    pub following: &'a Tensor,
+    /// `[logits]` U32: the sampling token indices of the step (`Batch::logits`).
+    pub logits: &'a Tensor,
+    /// `[tokens]` or `[axes, tokens]` I32: each token's position (`Batch::positions`).
+    pub positions: &'a Tensor,
+    /// The target's `(cos, sin)` rotation factors for `positions`.
+    pub entry_rope: (&'a Tensor, &'a Tensor),
+    /// `[rows + 1]` U32: where each row's tokens begin (`Batch::offsets`).
+    pub offsets: &'a Tensor,
+    /// `[tokens, width]`: the target's final hidden states.
+    pub hidden: &'a Tensor,
+    /// In a verification (`commit.is_some()`), the committed token after each position
+    /// (`[tokens]` U32); otherwise the token chosen at each logits row (`[logits]` U32).
+    pub chosen: &'a Tensor,
+    /// `[tokens]` U32: a verification's commit flags; `None` outside verification.
+    pub commit: Option<&'a Tensor>,
+}
+
 /// The chain of a one-layer MTP drafter proposing `drafts` tokens a step.
 pub struct MtpChain {
     drafts: usize,
@@ -207,26 +229,26 @@ impl MtpChain {
     /// Runs the entry pass over the step's hidden rows followed by `drafts - 1` chained passes,
     /// returning the `[rows, drafts]` [`Proposal`].
     ///
-    /// The entry at a position embeds the token after it: `following[t]` where the step states
-    /// it (`Batch::following`: the next staged token of a prompt chunk, or the prompt token after
-    /// a chunk that does not end the prompt), else the step's own choice after token `t`. That is
-    /// `chosen_or_committed[t]` in a verification (`commit` bound: the committed token after each
-    /// position, `[tokens]`), and otherwise `chosen_or_committed[l]` for the logits row `l` of
-    /// token `t` (`logits`, `Batch::logits`: the sampling tokens in increasing order, then the
-    /// shape's padding rows). `entry_rope` is the target's rotation of the step's `positions`.
-    #[allow(clippy::too_many_arguments)]
+    /// The entry at a position embeds the token after it: `step.following[t]` where the step
+    /// states it, else the step's own choice after token `t` (`step.chosen[t]` in a verification
+    /// when `step.commit` is `Some`, and `step.chosen[l]` for the logits row `l` of token `t`
+    /// otherwise).
     pub fn propose<C: ?Sized>(
         &self,
         drafter: &impl MtpStep<C>,
-        (following, logits): (&Tensor, &Tensor),
-        positions: &Tensor,
-        entry_rope: (&Tensor, &Tensor),
-        offsets: &Tensor,
-        hidden: &Tensor,
-        chosen_or_committed: &Tensor,
-        commit: Option<&Tensor>,
+        step: &DraftStep<'_>,
         contexts: &mut C,
     ) -> Result<Proposal> {
+        let DraftStep {
+            following,
+            logits,
+            positions,
+            entry_rope,
+            offsets,
+            hidden,
+            chosen: chosen_or_committed,
+            commit,
+        } = *step;
         let tokens = following.len();
         let rows = offsets.len().saturating_sub(1);
         let pos_shape = positions.shape();

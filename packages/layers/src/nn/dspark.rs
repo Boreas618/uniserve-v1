@@ -43,10 +43,13 @@ use hlse::model::Proposal;
 use hlse::progress::Drafting;
 use serde::Deserialize;
 
-use super::layers::{
-    Attention, Embedding, Head, Heads, Linear, Mlp, Partial, Placement, RmsNorm, Rotary,
-    attention_context, kv_split,
-};
+use super::attention::{Attention, Heads, Placement, attention_context, kv_split};
+use super::embedding::Embedding;
+use super::head::Head;
+use super::linear::{Linear, Partial};
+use super::mlp::Mlp;
+use super::norm::RmsNorm;
+use super::rotary::Rotary;
 use crate::ops::{
     AllReduceArgmax, AllReduceArgmaxArgs, BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs,
     KEYS, LocalArgmax, LocalArgmaxArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovChain,
