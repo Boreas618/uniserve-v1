@@ -93,16 +93,15 @@ STAGES = {
     "pack_dense": 3,
     "pack_stream_gates": 4,
     "pack_scales": 5,
-    "hyper_norm": 10,
-    "hyper_low": 11,
-    "hyper_mix": 12,
-    "project": 13,
-    "prepare": 14,
-    "attend": 15,
-    "output": 16,
-    "reduce": 17,
-    "experts": 18,
-    "combine": 19,
+    "hyper_norm": 6,
+    "hyper_low": 7,
+    "hyper_mix": 8,
+    "project": 9,
+    "prepare": 10,
+    "attend": 11,
+    "output": 12,
+    "experts": 13,
+    "combine": 14,
 }
 
 
@@ -1075,13 +1074,27 @@ class Rank:
                 EXPERTS * 20 * 13824, dtype=torch.uint8, device=self.device
             )
             up_gate, up_gate_scales, down, down_scales = held_experts(w)
+            segments = -(-EXPERT_COLUMNS // 64)
+            padded = segments * 64
+            first_scratch = EXPERTS * (
+                2 * EXPERT_COLUMNS * HIDDEN // 2
+                + (128 * segments) * HIDDEN // 16
+            )
+            second_scratch = EXPERTS * (
+                HIDDEN * padded // 2 + HIDDEN * padded // 16
+            )
+            pack_scratch = torch.empty(
+                max(first_scratch, second_scratch),
+                dtype=torch.uint8,
+                device=self.device,
+            )
             module.launch(
                 "pack_second",
                 self.stream,
                 pack_source=down,
                 pack_scales=down_scales,
                 pack_tiles=self.second_tiles,
-                pack_stream=self.first_stream,
+                pack_scratch=pack_scratch,
             )
             module.launch(
                 "pack_first",
@@ -1090,6 +1103,7 @@ class Rank:
                 pack_scales=up_gate_scales,
                 pack_tiles=self.first_tiles,
                 pack_stream=self.first_stream,
+                pack_scratch=pack_scratch,
             )
             self.first_scales = torch.empty(
                 EXPERTS + 2, dtype=torch.float32, device=self.device
@@ -1265,12 +1279,20 @@ def gemm_f32(x, weight):
     return torch.mm(x, weight.t(), out_dtype=torch.float32)
 
 
-def splits_of(rows: int, encoded: bool) -> int:
+def splits_of(rows: int) -> int:
     if rows <= 4:
         return 33
-    if encoded:
-        return 4 if rows == 256 else 8
     return 8 if rows <= 64 else 4
+
+
+def radix_parts(columns: int, chunk: int) -> int:
+    if columns <= 16_384:
+        return 4
+    if columns <= 32_768:
+        return 8 if chunk <= 8 else 4 if chunk <= 32 else 2
+    if columns <= 65_536:
+        return 16 if chunk <= 8 else 8 if chunk <= 16 else 4
+    return 16
 
 
 def run(
@@ -1362,6 +1384,7 @@ def run(
                 hc_product=partial,
                 hc_low=out["low"],
                 hc_injection=out["injection"],
+                hc_k_splits=splits,
             )
             module.launch(
                 "hyper_mix",
@@ -1477,15 +1500,30 @@ def run(
             rows * 16 * (2 * 4096 + 2), dtype=torch.int32, device=dev
         )
         chosen = torch.empty(rows, SELECTION, dtype=torch.int32, device=dev)
-        # Steps of 32 or more rows in multiples of 16, and of 8 or more in
-        # multiples of 4 over more groups than the histogram selector serves,
-        # split their selection and attention across the four ranks, exchanged
-        # through the symmetric buffer (the package's rule, `src/qsa.rs`).
+        # Host-planned sharding, top-k selector mode, radix parts, and attention
+        # splits matching `packages/kernels/fused-layers/src/qsa.rs`.
+        multiprocessors = torch.cuda.get_device_properties(
+            rank.rank
+        ).multi_processor_count
         shard = (
-            (rows >= 32 and rows % 16 == 0)
-            or (rows >= 8 and rows % 4 == 0 and columns > 20480)
-        ) and columns <= 65536
-        splits = splits_of(rows, step.kv != "bf16")
+            (
+                (rows >= 8 * WORLD and rows % (4 * WORLD) == 0)
+                or (rows >= 2 * WORLD and rows % WORLD == 0 and columns > 20480)
+            )
+            and columns <= 65536
+            and multiprocessors >= rows // WORLD
+        )
+        select_chunk = rows // WORLD if shard else rows
+        if columns <= 20480:
+            select_mode = 1
+        elif (columns <= 65536 and (shard or rows <= 64)) or (
+            rows <= 4 and columns <= 262_144
+        ):
+            select_mode = 2
+        else:
+            select_mode = 3
+        parts = radix_parts(columns, select_chunk) if select_mode == 2 else 0
+        splits = splits_of(rows)
         partial = torch.empty(
             rows, HEADS, splits, HEAD, dtype=torch.float32, device=dev
         )
@@ -1517,6 +1555,10 @@ def run(
             top_width=top_width,
             chosen=chosen,
             select_scratch=scratch,
+            select_mode=select_mode,
+            shard_attend=int(shard),
+            radix_parts=parts,
+            attention_splits=splits,
             kv_keys=b.keys,
             kv_values=b.values,
             key_scales=b.key_scales,
@@ -1624,6 +1666,7 @@ def run(
             **common(rank),
             block_input=x,
             gate_tiles=rank.tiles["gate"],
+            fuse_router=int(rows in (4, 32)),
             first_tiles=rank.first_tiles,
             first_stream=rank.first_stream,
             second_tiles=rank.second_tiles,
