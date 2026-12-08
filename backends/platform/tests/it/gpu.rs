@@ -1204,7 +1204,7 @@ fn single_rank_communicators_run_collectives() {
     let data = DeviceAllocation::linear(DEVICE, 16).unwrap();
     let host = PinnedBuffer::new(DEVICE, 16).unwrap();
     let id = UniqueId::new().unwrap();
-    let communicator = Communicator::init(DEVICE, 1, 0, &id).unwrap();
+    let mut communicator = Communicator::init(DEVICE, 1, 0, &id).unwrap();
     assert_eq!((communicator.rank(), communicator.size()), (0, 1));
 
     // SAFETY: the buffers outlive the synchronization below.
@@ -1259,7 +1259,7 @@ fn single_rank_communicators_run_collectives() {
         .collect();
     assert_eq!(words, [41; 4]);
 
-    communicator.destroy().unwrap();
+    communicator.try_destroy().unwrap();
 }
 
 #[test]
@@ -2071,7 +2071,7 @@ fn the_sticky_error_probe_returns_from_another_thread() {
 /// back after the exchange.
 fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
     let device = DeviceId(rank);
-    let group = Communicator::init(device, 2, rank, &id).map_err(|error| error.to_string())?;
+    let mut group = Communicator::init(device, 2, rank, &id).map_err(|error| error.to_string())?;
     assert_eq!((group.rank(), group.size()), (rank, 2));
 
     let stream = Stream::with_least_priority(device).map_err(|error| error.to_string())?;
@@ -2133,7 +2133,7 @@ fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
         .collect();
     assert_eq!(words, [100, 102, 120, 122], "rank {rank}");
 
-    group.destroy().map_err(|error| error.to_string())
+    group.try_destroy().map_err(|error| error.to_string())
 }
 
 /// Two ranks in one process, one thread per device: the shape the
@@ -2174,7 +2174,7 @@ fn bf16_bits_to_f32(bits: u16) -> f32 {
 
 fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), String> {
     let device = DeviceId(rank);
-    let comm = Communicator::init_local(device, size, rank, &id).map_err(|e| e.to_string())?;
+    let mut comm = Communicator::init_local(device, size, rank, &id).map_err(|e| e.to_string())?;
     let stream = Stream::with_least_priority(device).map_err(|e| e.to_string())?;
 
     const HIDDEN: usize = 5120;
@@ -2403,7 +2403,7 @@ fn local_all_reduce_rank(rank: i32, size: i32, id: UniqueId) -> Result<(), Strin
         drop(graph);
     }
 
-    comm.destroy().map_err(|e| e.to_string())
+    comm.try_destroy().map_err(|e| e.to_string())
 }
 
 /// Local multi-GPU communicator (`Communicator::init_local`) verifying exact
@@ -2517,7 +2517,7 @@ fn launch(
 fn peer_store_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Result<(), String> {
     const OFFSET: u64 = 1 << 20;
 
-    let (comm, heap) = local_heap(rank, size, id)?;
+    let (mut comm, heap) = local_heap(rank, size, id)?;
     let window = heap
         .reserve("peer-store", zeroed(2 << 20))
         .map_err(|e| e.to_string())?;
@@ -2587,7 +2587,7 @@ fn peer_store_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Res
     // The window's leases go before the communicator, whose destruction refuses while one is held.
     drop(window);
     barrier.wait();
-    comm.destroy().map_err(|e| e.to_string())
+    comm.try_destroy().map_err(|e| e.to_string())
 }
 
 /// A symmetric buffer maps every rank's memory side by side at `peers`, this
@@ -2614,7 +2614,7 @@ fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Resul
     /// Every launch takes the same grid, as the kernel's call counter requires.
     const GRID: (u32, u32) = (8, 256);
 
-    let (comm, heap) = local_heap(rank, size, id)?;
+    let (mut comm, heap) = local_heap(rank, size, id)?;
     let window = heap
         .reserve("two-shot", zeroed(3 * SLOT_BYTES as usize))
         .map_err(|e| e.to_string())?;
@@ -2712,7 +2712,7 @@ fn two_shot_rank(rank: i32, size: i32, id: UniqueId, barrier: &Barrier) -> Resul
     // The window's leases go before the communicator, whose destruction refuses while one is held.
     drop(window);
     barrier.wait();
-    comm.destroy().map_err(|e| e.to_string())
+    comm.try_destroy().map_err(|e| e.to_string())
 }
 
 /// A barrier-free two-shot sum (the Lamport protocol: every rank stores its part
@@ -2792,7 +2792,7 @@ fn filled_buffers_rank(
     /// The byte of every rank's memory the multicast stores land at.
     const OFFSET: u64 = 4096;
 
-    let (comm, heap) = local_heap(rank, size, id)?;
+    let (mut comm, heap) = local_heap(rank, size, id)?;
     let ranks = size as usize;
     let halves = Reservation {
         bytes: 3 << 20,
@@ -2926,7 +2926,7 @@ fn filled_buffers_rank(
 
     drop((half, word, again, found));
     barrier.wait();
-    comm.destroy().map_err(|e| e.to_string())
+    comm.try_destroy().map_err(|e| e.to_string())
 }
 
 /// Every rank reserves the same named buffers: each name is made once, filled
@@ -3011,7 +3011,7 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
     const COUNT: usize = 4096;
     const GRID: (u32, u32) = (8, 256);
 
-    let comm = Communicator::init(DeviceId(device_id), size, rank, &id)
+    let mut comm = Communicator::init(DeviceId(device_id), size, rank, &id)
         .map_err(|e| format!("init: {e}"))?;
     let heap = comm
         .symmetric()
@@ -3197,7 +3197,7 @@ fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Res
 
     drop((first, second, third));
     nccl_barrier()?;
-    comm.destroy().map_err(|e| e.to_string())
+    comm.try_destroy().map_err(|e| e.to_string())
 }
 
 #[test]
