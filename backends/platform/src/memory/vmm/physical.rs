@@ -1,0 +1,350 @@
+//! Unmapped VMM physical allocations (`cuMemCreate`) and process-wide created-byte accounting.
+
+use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
+use std::sync::{LazyLock, Mutex};
+
+use super::handle::{HandleType, ShareableHandle, allocation_granularity};
+use crate::driver::driver;
+use crate::sys::cuda as sys;
+use crate::{DeviceId, Error, PrimaryContext, Result, lock, reclaim};
+
+/// The bytes of segments this process created and keeps the creating handles of, by device
+/// ordinal: NVML attributes them to this process although a Storage Server retains them.
+/// Cleared on [`PrimaryContext::reset_all`] so stale counts cannot outlive a reset context.
+static CREATED: LazyLock<Mutex<BTreeMap<i32, u64>>> = LazyLock::new(|| {
+    crate::context::on_reset(|| lock(&CREATED).clear());
+    Mutex::new(BTreeMap::new())
+});
+
+/// The bytes of segments this process created on `device` and keeps the
+/// creating handles of ([`crate::SegmentedMapping::create`]), which NVML counts
+/// among the process's device storage although a Storage Server retains
+/// them: what this process holds of its own is NVML's figure less these.
+pub fn created_bytes(device: DeviceId) -> u64 {
+    lock(&CREATED).get(&device.0).copied().unwrap_or(0)
+}
+
+/// Counts `bytes` more (or, with `held` false, fewer) created bytes on `device`.
+pub(crate) fn count_created(device: DeviceId, bytes: usize, held: bool) {
+    let mut created = lock(&CREATED);
+    let entry = created.entry(device.0).or_default();
+    *entry = if held {
+        entry.saturating_add(bytes as u64)
+    } else {
+        entry.saturating_sub(bytes as u64)
+    };
+}
+
+/// The creating handle of a physical allocation (`cuMemCreate`), held apart
+/// from every virtual mapping and from every CUDA context.
+///
+/// Only the creator exports a fabric handle of an allocation, and that handle
+/// imports on another host of the NVLink fabric only while the creating handle
+/// lives: releasing it, or the creator's exit, makes every later import fail
+/// although the storage lives on through its POSIX descriptor. Holding the
+/// creating handle keeps the fabric export importable while addresses are
+/// remapped, or while another process (a Storage Server) retains the storage.
+///
+/// The value holds no primary context: the driver keeps the allocation, and
+/// its fabric export importable, while the creator's contexts are released,
+/// and NVML then lists the creator on no GPU. While the creator holds a
+/// context on the allocation's GPU, NVML counts the allocation among the
+/// creator's device storage ([`created_bytes`]).
+///
+/// Dropping queues `cuMemRelease`, which needs no current context, to the
+/// [`crate::reclaim`]er; [`Self::release`] releases it at once.
+pub struct PhysicalAllocation {
+    device: DeviceId,
+    /// The creating handle; `None` once taken into a batched teardown
+    /// ([`Self::take_created`]).
+    handle: Option<u64>,
+    /// The allocation's length, counted in [`CREATED`] while the handle is
+    /// held.
+    bytes: usize,
+    fabric: Option<[u8; 64]>,
+}
+
+impl PhysicalAllocation {
+    /// The size unit of storage [`Self::create`] makes on `device`: a length
+    /// that is a multiple of it exports a POSIX descriptor and, where the
+    /// device makes fabric-exportable storage ([`HandleType::probe`]), a
+    /// fabric handle.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the driver reports no granularity.
+    pub fn granularity(device: DeviceId) -> Result<usize> {
+        let descriptor = HandleType::Descriptor.granularity(device)?;
+        let probed = HandleType::probe(device)?.granularity(device)?;
+        // Both are powers of two, so the larger is a multiple of the other.
+        Ok(descriptor.max(probed))
+    }
+
+    /// Creates `bytes` of device storage on `device`, unmapped, and returns
+    /// its creating handle with its POSIX descriptor, which another process
+    /// maps and a Storage Server retains. The storage is fabric-exportable
+    /// where the device makes such storage and `bytes` is a multiple of its
+    /// fabric granularity ([`Self::fabric_handle`]). The device's primary
+    /// context is current for the creation alone and retained by nothing
+    /// after it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `bytes` is not a positive multiple of the descriptor
+    /// granularity, or the driver refuses.
+    pub fn create(device: DeviceId, bytes: usize) -> Result<(Self, OwnedFd)> {
+        let local = crate::memory::private::lock_device_window(device);
+        Self::create_with_lock(device, bytes, &local)
+    }
+
+    /// Creates `bytes` of process-local unexported physical storage on `device`
+    /// (`CU_MEM_HANDLE_TYPE_NONE`), consuming no POSIX file descriptor or fabric export.
+    ///
+    /// Used by in-process slab pools that map handles exclusively into this process's
+    /// [`crate::DualMapping`] reservations. Counted in [`created_bytes`] while held so NVML
+    /// window accounting stays aligned.
+    pub(crate) fn create_private(device: DeviceId, bytes: usize) -> Result<Self> {
+        let granularity =
+            allocation_granularity(device, sys::CU_MEM_HANDLE_TYPE_NONE, "private allocations")?;
+        if bytes == 0 || !bytes.is_multiple_of(granularity) {
+            return Err(Error::invalid(format!(
+                "private physical allocation of {bytes} bytes is not a positive multiple of the \
+                 {granularity}-byte granularity"
+            )));
+        }
+        let properties =
+            sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
+        let _local = crate::memory::private::lock_device_window(device);
+        let context = PrimaryContext::retain(device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+        let mut handle = 0;
+        {
+            let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
+            driver.check(
+                // SAFETY: the driver reads the borrowed properties and writes one fresh handle.
+                unsafe { driver.mem_create(&mut handle, bytes, &properties, 0) },
+                "cuMemCreate",
+            )?;
+        }
+        count_created(device, bytes, true);
+        Ok(Self {
+            device,
+            handle: Some(handle),
+            bytes,
+            fabric: None,
+        })
+    }
+
+    /// Creates `bytes` of device storage on `device` while the caller already holds
+    /// `device`'s process-local window lock (`LocalWindowGuard`), avoiding re-entrant locking
+    /// on paths like [`crate::SegmentedMapping::create`].
+    pub(crate) fn create_with_lock(
+        device: DeviceId,
+        bytes: usize,
+        _window: &crate::memory::private::LocalWindowGuard,
+    ) -> Result<(Self, OwnedFd)> {
+        let granularity = HandleType::Descriptor.granularity(device)?;
+        if bytes == 0 || !bytes.is_multiple_of(granularity) {
+            return Err(Error::invalid(format!(
+                "created storage of {bytes} bytes is not a positive multiple of the \
+                 {granularity}-byte granularity"
+            )));
+        }
+        let fabric = HandleType::probe(device)? == HandleType::Fabric
+            && bytes.is_multiple_of(HandleType::Fabric.granularity(device)?);
+        let mut handle_types = sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        if fabric {
+            handle_types |= sys::CU_MEM_HANDLE_TYPE_FABRIC;
+        }
+        let properties = sys::CUmemAllocationProp::device(device.handle()?, handle_types);
+
+        let context = PrimaryContext::retain(device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+        let mut handle = 0;
+        // Caller holds `_window`, keeping `cuMemCreate` + `count_created` atomic against
+        // in-process NVML window sampling so `nvml - created_bytes` never observes an uncounted
+        // handle.
+        {
+            let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
+            driver.check(
+                // SAFETY: the driver reads the borrowed properties and writes one
+                // handle to the local `handle`.
+                unsafe { driver.mem_create(&mut handle, bytes, &properties, 0) },
+                "cuMemCreate",
+            )?;
+        }
+        count_created(device, bytes, true);
+        // From here on dropping `created` releases the handle, on every error
+        // path as well.
+        let mut created = Self {
+            device,
+            handle: Some(handle),
+            bytes,
+            fabric: None,
+        };
+
+        let ShareableHandle::Descriptor(descriptor) =
+            ShareableHandle::export(handle, HandleType::Descriptor)?
+        else {
+            return Err(Error::invalid(
+                "a descriptor export returned a fabric handle",
+            ));
+        };
+        if fabric
+            && let ShareableHandle::Fabric(exported) =
+                ShareableHandle::export(handle, HandleType::Fabric)?
+        {
+            created.fabric = Some(exported);
+        }
+        Ok((created, descriptor))
+    }
+
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    /// The allocation's length in bytes.
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether the allocation holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Exports a POSIX file descriptor referencing this physical allocation while its creating
+    /// handle is still held.
+    pub fn export_descriptor(&self) -> Result<OwnedFd> {
+        let handle = self
+            .handle
+            .ok_or_else(|| Error::invalid("physical allocation handle was already released"))?;
+        match ShareableHandle::export(handle, HandleType::Descriptor)? {
+            ShareableHandle::Descriptor(descriptor) => Ok(descriptor),
+            ShareableHandle::Fabric(_) => Err(Error::invalid(
+                "a descriptor export returned a fabric handle",
+            )),
+        }
+    }
+
+    /// The fabric handle the allocation exported, when it is
+    /// fabric-exportable: another host of the NVLink fabric imports it while
+    /// this value lives.
+    pub fn fabric_handle(&self) -> Option<[u8; 64]> {
+        self.fabric
+    }
+
+    /// Releases the creating handle on the calling thread (`cuMemRelease`)
+    /// rather than queueing it to the [`crate::reclaim`]er as a drop does:
+    /// once this returns, the allocation's physical storage has left the
+    /// device unless another handle, mapping or descriptor of it still lives
+    /// elsewhere. The calling thread must not be capturing a CUDA graph in
+    /// global mode.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the driver refuses the release; the handle is given up
+    /// either way.
+    pub fn release(mut self) -> Result<()> {
+        let (handle, bytes) = self.take_created();
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        let driver = driver()?;
+        // Serialize `cuMemRelease` + `count_created` against in-process NVML window sampling so
+        // `nvml.process_storage(device) - created_bytes(device)` never skews mid-release.
+        let _local = crate::memory::private::lock_device_window(self.device);
+        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+        // SAFETY: the creating handle is this value's own reference, taken out
+        // above so that the drop releases nothing more; `cuMemRelease` needs no
+        // current context.
+        let released = driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease");
+        // As in the drop, the count follows the release attempt so that it
+        // stays aligned with NVML.
+        count_created(self.device, bytes, false);
+        released
+    }
+
+    /// The raw creating `CUmemGenericAllocationHandle` while still owned here.
+    pub(crate) fn raw_handle(&self) -> Option<u64> {
+        self.handle
+    }
+
+    /// Takes the creating handle and its [`CREATED`] byte count out of this
+    /// allocation so the caller can release it synchronously or fold it into a
+    /// batched range teardown without queueing a separate reclaimer job.
+    pub(super) fn take_created(&mut self) -> (Option<u64>, usize) {
+        let handle = self.handle.take();
+        let bytes = if handle.is_some() { self.bytes } else { 0 };
+        (handle, bytes)
+    }
+}
+
+impl Drop for PhysicalAllocation {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        if reclaim::discarding() {
+            return;
+        }
+        let (device, bytes) = (self.device, self.bytes);
+        reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
+            let driver = driver()?;
+            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+            // SAFETY: the creating handle is this value's own reference,
+            // released once; `cuMemRelease` needs no current context.
+            let released = driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease");
+            // As in `VirtualRange`'s teardown, the count follows the release
+            // attempt so that it stays aligned with NVML.
+            count_created(device, bytes, false);
+            released
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_with_lock_and_reclaim_flush_never_self_deadlock_under_device_window() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let device = DeviceId(9_099);
+        let guard = crate::memory::private::lock_device_window(device);
+
+        // Mirrors `SegmentedMapping::create`: calling `create_with_lock` while already holding
+        // `LocalWindowGuard` must reach validation/driver check without re-acquiring the
+        // non-reentrant window mutex.
+        let err = PhysicalAllocation::create_with_lock(device, 0, &guard);
+        assert!(err.is_err());
+
+        // Mirrors `TransferContext::retain`: flushing deferred drops while holding
+        // `LocalWindowGuard` must complete without deadlocking against the reclaim worker.
+        crate::reclaim::flush().unwrap();
+
+        // Another thread attempting to lock the same device window must block until `guard` drops.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _other = crate::memory::private::lock_device_window(device);
+            let _ = entered_tx.send(());
+        });
+        assert!(
+            entered_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "second thread entered device window while first guard was still held"
+        );
+        drop(guard);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second thread did not acquire device window after guard dropped");
+        waiter.join().unwrap();
+    }
+}

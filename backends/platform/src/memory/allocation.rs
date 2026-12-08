@@ -72,8 +72,9 @@ impl Drop for LinearMemory {
         // Every lease of the allocation shares its owner, so none is held once it drops. A
         // refused unmap leaks the allocation rather than free memory a use may still address.
         if let Some(region) = self.region.take()
-            && region.release_owned().is_err()
+            && let Err((region, _)) = region.release_owned()
         {
+            region.leak();
             return;
         }
         let (context, address) = (self.context.clone(), self.address);

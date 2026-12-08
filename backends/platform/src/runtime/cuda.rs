@@ -134,8 +134,8 @@ impl PhysicalSlab for CudaPhysicalSlab {
 
 /// CUDA VMM allocator invoked by [`ManagedSlabPool`] on cold start or pool expansion.
 ///
-/// Uses [`PhysicalAllocation::create`] so every resident slab is automatically accounted in
-/// [`crate::created_bytes`] and never double-counted into `StorageTag::Process` by NVML diffs.
+/// Uses [`PhysicalAllocation::create_private`] (`CU_MEM_HANDLE_TYPE_NONE`) so every resident slab
+/// is accounted in [`crate::created_bytes`] with zero wasted POSIX/Fabric descriptor exports.
 struct CudaSlabAllocator;
 
 impl SlabAllocator for CudaSlabAllocator {
@@ -145,7 +145,7 @@ impl SlabAllocator for CudaSlabAllocator {
         device: DeviceId,
         bytes: usize,
     ) -> Result<Arc<dyn PhysicalSlab>> {
-        let (allocation, _descriptor) = PhysicalAllocation::create(device, bytes)?;
+        let allocation = PhysicalAllocation::create_private(device, bytes)?;
         Ok(Arc::new(CudaPhysicalSlab {
             id,
             allocation: Arc::new(allocation),

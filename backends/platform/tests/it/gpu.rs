@@ -1376,7 +1376,8 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
             .unwrap();
     }
     stream.synchronize().unwrap();
-    source.protect(Protection::ReadOnly).unwrap();
+    let quiet = platform::quiesce(DEVICE).unwrap();
+    source.protect(&quiet, Protection::ReadOnly).unwrap();
     let capture = Capture::begin(&stream, CaptureMode::Relaxed).unwrap();
     let mut kept = Kept::default();
     // SAFETY: the copy borrows allocations that outlive the executable.
@@ -1390,8 +1391,10 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
     stream.synchronize().unwrap();
     assert_eq!(read(&host), vec![7; bytes]);
 
+    let quiet = platform::quiesce(DEVICE).unwrap();
     active
         .remap(
+            &quiet,
             &descriptors
                 .iter()
                 .map(|descriptor| (granularity, descriptor))
