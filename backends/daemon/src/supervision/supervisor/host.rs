@@ -12,10 +12,11 @@ use super::{Asker, Child, Key, LiveProcess, Owner, Reservation};
 
 /// How long a newly spawned current-build `hlse engine` process stays in [`HostPhase::Starting`]
 /// awaiting [`proto::process::HostHello`] before being treated as [`HostPhase::Standalone`].
-/// A real `hlse engine` sends `HostHello` immediately on startup (under a few milliseconds);
-/// binaries that do not speak `--host-control` either close the descriptor immediately or time out
-/// here without stalling subsequent spawns.
-pub(super) const HOST_HELLO_GRACE: Duration = Duration::from_millis(250);
+/// A real multi-GPU `hlse engine` opens `CudaRuntime` (retaining primary contexts and enabling
+/// P2P across 4–8 GPUs, taking several seconds) before sending `HostHello`, whereas binaries that
+/// do not speak `--host-control` close the descriptor immediately and transition via EOF with
+/// zero wait.
+pub(super) const HOST_HELLO_GRACE: Duration = Duration::from_secs(30);
 
 /// Maximum time to wait for [`proto::process::EpochSpawned`] over `--host-control` before
 /// treating the host channel as unresponsive and falling back to a fresh OS host process.

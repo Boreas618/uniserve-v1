@@ -955,3 +955,68 @@ fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     assert!(supervisor.gpus.held().is_empty());
     assert!(reaped(pid));
 }
+
+/// A real multi-GPU `hlse engine` opens `CudaRuntime` (retaining primary contexts and enabling
+/// P2P across GPUs) for several seconds before delivering `HostHello`. `Supervisor` must keep the
+/// `--host-control` channel open across that startup window and transition cleanly to
+/// `HostPhase::Ready` once `HostHello` arrives.
+#[test]
+fn host_hello_arriving_after_cuda_init_delay_transitions_to_ready() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let started_at = Instant::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or_else(Instant::now);
+    let (pid, mut host_peer) = supervise_resident_host(
+        &mut supervisor,
+        HostPhase::Starting { started_at },
+        1,
+        BTreeSet::new(),
+    );
+
+    // Polling after 5 seconds of startup must NOT expire `HOST_HELLO_GRACE` or close the channel.
+    assert!(supervisor.exits().is_empty());
+    let host_id = *supervisor.hosts.keys().next().unwrap();
+    assert!(matches!(
+        supervisor.hosts[&host_id].phase,
+        HostPhase::Starting { .. }
+    ));
+    assert!(supervisor.hosts[&host_id].channel.is_some());
+
+    // Delivering `HostHello` after that startup delay transitions the host to `HostPhase::Ready`
+    // and multiplexes the next same-build spawn into the same OS PID.
+    host_peer
+        .deliver(&FromHost {
+            kind: Some(from_host::Kind::Hello(process::HostHello {
+                oldest: proto::ENGINE_INTERFACE.oldest(),
+                newest: proto::ENGINE_INTERFACE.newest(),
+                build: build.clone(),
+                initial_engine: 1,
+            })),
+        })
+        .unwrap();
+    assert!(supervisor.exits().is_empty());
+    assert_eq!(supervisor.hosts[&host_id].phase, HostPhase::Ready);
+
+    let outcome = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 55, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(outcome, SpawnOutcome::Pending);
+    let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
+    let Some(to_host::Kind::SpawnEpoch(req)) = frame.kind else {
+        panic!("expected SpawnEpoch on ready host, got {frame:?}");
+    };
+    host_peer
+        .deliver(&FromHost {
+            kind: Some(from_host::Kind::EpochSpawned(process::EpochSpawned {
+                request_id: req.request_id,
+                engine: 2,
+                error: String::new(),
+            })),
+        })
+        .unwrap();
+    assert!(supervisor.exits().is_empty());
+    assert_eq!(supervisor.pid_of("engine", 0, 2), Some(pid));
+}
