@@ -95,6 +95,21 @@ impl Scheduler {
                     .map(|(context, index, key)| (id, *context, *index, Key(key.digest.0))),
             );
         }
+        if tail.is_none()
+            && let Some(first_appended) = self.first_appended()
+            && let Some(entry) = self.cache.get(&id)
+        {
+            for (context, index, key) in publish.blocks() {
+                if self
+                    .contexts
+                    .get(*context)
+                    .is_some_and(|class| self.overwritten.contains(class))
+                    && let Some(&app_key) = entry.shared.get(&(first_appended, *index))
+                {
+                    self.blocks.anchor_snapshot(Key(key.digest.0), app_key);
+                }
+            }
+        }
         let mut blocks = Vec::new();
         for (context, index, key) in publish.blocks() {
             let Some(&class) = self.contexts.get(*context) else {
@@ -183,6 +198,7 @@ impl Scheduler {
             class,
             at,
             key,
+            tokens,
             ..
         } = request
         else {
@@ -190,10 +206,13 @@ impl Scheduler {
         };
         let published = matches!(completion, Completion::Committed | Completion::Duplicate);
         let identity = published.then(|| self.blocks.identity(*key, *class));
-        if let Some(block) = identity
-            && self.overwritten.contains(class)
-        {
-            self.checkpoint_published(*owner, *at, block);
+        if let Some(block) = identity {
+            if usize::from(*tokens) < self.block_size {
+                self.blocks.mark_tail(block);
+            }
+            if self.overwritten.contains(class) {
+                self.checkpoint_published(*owner, *at, block);
+            }
         }
         // Every page a commit names was placed by the step's `Grow` (a checkpoint as the reach
         // of its overwritten class), so a refusal is no lack of a page: the machine took the
@@ -341,10 +360,24 @@ impl Scheduler {
                     .map(|(context, index, key)| ((*context, *index), *key)),
             );
         }
-        // A superseded decode checkpoint another request's prefix ends at is in use again.
-        for (_, _, key) in &blocks {
-            if let Some(block) = self.blocks.id_of(key) {
+        // A superseded decode checkpoint another request's prefix ends at is in use again, and
+        // any mapped overwritten snapshot anchors to the appended block at the same index.
+        let first_appended = self.first_appended();
+        for &(context, index, key) in &blocks {
+            if let Some(block) = self.blocks.id_of(&key) {
                 self.blocks.reused(block);
+            }
+            if let Some(app_ctx) = first_appended
+                && self
+                    .contexts
+                    .get(context)
+                    .is_some_and(|class| self.overwritten.contains(class))
+                && let Some(&app_key) = self
+                    .cache
+                    .get(&id)
+                    .and_then(|entry| entry.shared.get(&(app_ctx, index)))
+            {
+                self.blocks.anchor_snapshot(key, app_key);
             }
         }
         // An admission's blocks its loads already put in the owner's pages are not pinned
@@ -765,7 +798,7 @@ impl Scheduler {
     }
 
     /// The index of the first appended context, whose blocks' events the scheduler states.
-    fn first_appended(&self) -> Option<usize> {
+    pub(super) fn first_appended(&self) -> Option<usize> {
         self.contexts
             .iter()
             .position(|class| !self.overwritten.contains(class))
@@ -1002,6 +1035,7 @@ impl Scheduler {
         }
         self.granted += 1;
         if let Some(key) = self.blocks.forget(reclaim.block()) {
+            self.eviction_demotes.remove(&key);
             if self.block_events_observed() {
                 self.block_event(BlockEvent::Changed {
                     key: key.0,

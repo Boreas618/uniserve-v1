@@ -198,7 +198,11 @@ impl Scheduler {
                 KeyForm::Prefix
             };
             let digest = hlse_core::key::Key(key.0);
-            blocks.push((self.blocks.identity(key, class), digest, context, form));
+            let block_id = self.blocks.identity(key, class);
+            if usize::from(tokens) < self.block_size {
+                self.blocks.mark_tail(block_id);
+            }
+            blocks.push((block_id, digest, context, form));
         }
         (blocks, tiered, held_keys)
     }
@@ -823,6 +827,7 @@ impl Scheduler {
     /// is responded to.
     pub(super) fn stored(&mut self, ended: impl IntoIterator<Item = (Key, StoreEnd)>) {
         let mut offload_drained = false;
+        let mut completed_eviction_demotes: Vec<(usize, usize, u8)> = Vec::new();
         for (key, end) in ended {
             let block_bytes = self
                 .store_key_bytes
@@ -837,9 +842,14 @@ impl Scheduler {
                 }
             }
             let Some(store) = self.storing.remove(&key) else {
+                self.eviction_demotes.remove(&key);
                 continue;
             };
-            let class = self.blocks.class_of(store.block()).unwrap_or(0);
+            let block = store.block();
+            let group_index = usize::try_from(store.group()).ok();
+            let demotes = store.demotes();
+            let class = self.blocks.class_of(block).unwrap_or(0);
+            let was_eviction_demote = self.eviction_demotes.remove(&key);
             let measured_bytes = if block_bytes > 0 {
                 block_bytes
             } else {
@@ -851,6 +861,26 @@ impl Scheduler {
                 StoreEnd::Failed => {
                     self.offered.remove(&key);
                 }
+            }
+            if was_eviction_demote {
+                match end {
+                    StoreEnd::Held if !demotes => {
+                        // An async write-through store was already in flight when device eviction
+                        // pressure picked this block; now that the host holds it, synchronously
+                        // demote its device copy while keeping the host tier entry.
+                        self.take(Input::Demote { block });
+                    }
+                    StoreEnd::Held => {}
+                    StoreEnd::Skipped | StoreEnd::Failed => {
+                        // Host tier skipped, is full, or refused the store; fall back to direct
+                        // reclaim so device eviction pressure always makes forward progress
+                        // without livelock.
+                        self.take(Input::Reclaim { block });
+                    }
+                }
+            }
+            if was_eviction_demote && let Some(index) = group_index {
+                completed_eviction_demotes.push((index, block, class));
             }
             if let Some((_, pending, demoted)) = self.demoting.as_mut()
                 && pending.remove(&key)
@@ -885,6 +915,21 @@ impl Scheduler {
             }
         }
         self.perform();
+        for (index, block, class) in completed_eviction_demotes {
+            if self.blocks.key_of(block).is_some() {
+                continue;
+            }
+            let Some(completed) = self
+                .groups
+                .get(index)
+                .map(|group| group.submitted.saturating_sub(u64::from(group.in_flight)))
+            else {
+                continue;
+            };
+            if let Some(places) = self.eviction_places_for_class(index, class) {
+                self.reserve.evicted(index, completed, &places);
+            }
+        }
         self.flush_evicts();
         if offload_drained {
             self.approach_bounds(None);
@@ -1512,6 +1557,30 @@ impl Scheduler {
             self.switch_hosted.clear();
         } else {
             self.switch_hosted.retain(|c| !classes.contains(c));
+        }
+        // Abort any unsubmitted queued stores for classes that no longer have an attached host
+        // tier so pending eviction-demotions fall back immediately instead of targeting a detached
+        // host region.
+        let detached_buckets: Vec<(runtime::GroupId, u8)> = self
+            .pending_stores
+            .keys()
+            .copied()
+            .filter(|(_, class)| {
+                !self.hosted.contains(class) && !self.switch_hosted.contains(class)
+            })
+            .collect();
+        let mut aborted_stores = Vec::new();
+        for bucket in detached_buckets {
+            if let Some(queue) = self.pending_stores.remove(&bucket) {
+                aborted_stores.extend(queue);
+            }
+        }
+        if !aborted_stores.is_empty() {
+            self.stored(
+                aborted_stores
+                    .into_iter()
+                    .map(|key| (key, StoreEnd::Failed)),
+            );
         }
         // Drop every host-tier block belonging to a class that no longer has any attached host
         // tier (`hosted` or `switch_hosted`), so future arrivals never try to `Load` from a
@@ -2337,5 +2406,152 @@ mod tests {
         assert_eq!(detach_rx2.try_recv(), Ok(()));
         assert!(sched2.switch_hosted.is_empty());
         assert!(sched2.serving.contexts().tier_blocks().is_empty());
+    }
+
+    #[test]
+    fn eviction_demotes_unheld_blocks_to_switch_host_and_falls_back_on_shortage() {
+        use super::super::reserve::EvictOutcome;
+        let prompt_a: Vec<u32> = (100..124).collect();
+        let prompt_b: Vec<u32> = (200..224).collect();
+        let prompt_c: Vec<u32> = (300..324).collect();
+        let (prefix_a, snap_a) = derive_hybrid_block_keys(&prompt_a);
+        let (_prefix_b, snap_b) = derive_hybrid_block_keys(&prompt_b);
+        let (_prefix_c, snap_c) = derive_hybrid_block_keys(&prompt_c);
+
+        let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+        finish_listing(&mut sched, &mut pool, Vec::new());
+
+        // Attach temporary switch host tier for classes 0 and 1.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+        sched.step();
+        assert_eq!(rx.try_recv(), Ok(()));
+
+        // Seed all blocks as device-only (`held = 1, hosts = 0`).
+        sched.apply(Message::Relist);
+        finish_listing(
+            &mut sched,
+            &mut pool,
+            vec![
+                (prefix_a, 0, 16, 0, 1, 0),
+                (snap_a, 1, 16, 0, 1, 0),
+                (snap_b, 1, 16, 0, 1, 0),
+                (snap_c, 1, 16, 0, 1, 0),
+            ],
+        );
+
+        let id_snap_a = sched.blocks.id_of(&snap_a).expect("snap_a tracked");
+        let id_snap_b = sched.blocks.id_of(&snap_b).expect("snap_b tracked");
+        let id_snap_c = sched.blocks.id_of(&snap_c).expect("snap_c tracked");
+
+        // (1) Non-superseded full snapshot demotes to temporary switch host instead of direct
+        // `Request::Evict`: `Request::Store` is emitted and `returning()` stays true while in
+        // flight.
+        assert_eq!(
+            sched.evict_or_demote_block(id_snap_a),
+            EvictOutcome::Demoting
+        );
+        // Repeating on the same in-flight key stays `Demoting` without submitting a duplicate store.
+        assert_eq!(
+            sched.evict_or_demote_block(id_snap_a),
+            EvictOutcome::Demoting
+        );
+        sched.flush_stores();
+        sched.flush_evicts();
+        sched.step();
+        assert!(sched.returning());
+        let reqs = drain_requests(&mut pool);
+        let store_a = reqs
+            .iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Store { keys, tier, .. }
+                    if *tier == Medium::Host && keys.contains(&snap_a) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("eviction must offload unheld snapshot via Request::Store");
+        assert!(
+            !reqs.iter().any(
+                |(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&snap_a))
+            ),
+            "must not evict from device before host store completes: {reqs:?}"
+        );
+
+        // Once the pool reports `Stored`, the block stays in the host tier and evicts from GPU.
+        push_completion(
+            &mut pool,
+            store_a,
+            Completion::Stored { keys: vec![snap_a] },
+        );
+        sched.step();
+        let evict_reqs = drain_requests(&mut pool);
+        assert!(
+            evict_reqs.iter().any(
+                |(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&snap_a))
+            ),
+            "device copy must evict after host store lands: {evict_reqs:?}"
+        );
+        assert!(
+            sched
+                .serving
+                .contexts()
+                .tier_blocks()
+                .iter()
+                .any(|(digest, _)| digest.0 == snap_a.0),
+            "host tier must preserve demoted snapshot"
+        );
+        assert!(sched.blocks.id_of(&snap_a).is_none());
+
+        // (2) When the host tier is full (`Completion::Shortage`), eviction-demotion falls back to
+        // direct `Request::Evict` so GPU eviction always makes forward progress without livelock.
+        assert_eq!(
+            sched.evict_or_demote_block(id_snap_b),
+            EvictOutcome::Demoting
+        );
+        sched.flush_stores();
+        sched.step();
+        let reqs_b = drain_requests(&mut pool);
+        let store_b = reqs_b
+            .iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::Store { keys, .. } if keys.contains(&snap_b) => Some(*id),
+                _ => None,
+            })
+            .expect("snap_b store submitted");
+        push_completion(&mut pool, store_b, Completion::Shortage { owner: None });
+        sched.step();
+        let fallback_reqs = drain_requests(&mut pool);
+        assert!(
+            fallback_reqs.iter().any(
+                |(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&snap_b))
+            ),
+            "host-full Shortage must fall back to direct device Evict: {fallback_reqs:?}"
+        );
+        assert!(sched.blocks.id_of(&snap_b).is_none());
+
+        // (3) Superseded decode checkpoints bypass host offload and reclaim directly via Evict.
+        sched.blocks.supersede(id_snap_c);
+        assert_eq!(
+            sched.evict_or_demote_block(id_snap_c),
+            EvictOutcome::Evicted
+        );
+        sched.flush_stores();
+        sched.flush_evicts();
+        sched.step();
+        let reqs_c = drain_requests(&mut pool);
+        assert!(
+            !reqs_c.iter().any(
+                |(_, req)| matches!(req, PoolRequest::Store { keys, .. } if keys.contains(&snap_c))
+            ),
+            "superseded decode checkpoint must not waste host tier bandwidth: {reqs_c:?}"
+        );
+        assert!(
+            reqs_c.iter().any(
+                |(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&snap_c))
+            ),
+            "superseded decode checkpoint must evict directly: {reqs_c:?}"
+        );
     }
 }

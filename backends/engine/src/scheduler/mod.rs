@@ -601,6 +601,11 @@ pub struct Scheduler {
     /// The keys of granted reclaims whose block a host-tier store still copies: the pool keeps
     /// a block a copy reads, so each is evicted once its store ended ([`Scheduler::stored`]).
     behind_stores: Vec<storage::Key>,
+    /// Keys whose host-tier store was triggered (or joined while in flight) by device eviction
+    /// pressure (`evict_in`, `relieve`, or `reclaim_unheld`): each evicts from device as soon as
+    /// its host store lands, or falls back to direct `Input::Reclaim` if the host store fails so
+    /// device eviction always makes forward progress when the host tier fills.
+    eviction_demotes: HashSet<storage::Key>,
     /// The admission maps' pins and clones the pool has not answered whole, by owner, class and
     /// first position: a pin until its answer, a clone until its copy's `Finish` is answered or
     /// the clone fails. The request forms no step until they are answered, and a map that is a
@@ -1088,6 +1093,7 @@ impl Scheduler {
             store_key_bytes: HashMap::new(),
             store_copies: HashMap::new(),
             behind_stores: Vec::new(),
+            eviction_demotes: HashSet::new(),
             mapping_pins: HashSet::new(),
             unpinned: HashMap::new(),
             vanished: HashSet::new(),
