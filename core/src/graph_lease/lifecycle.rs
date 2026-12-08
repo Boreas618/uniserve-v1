@@ -222,7 +222,7 @@ pub struct GraphLifecycle {
     /// Live leases held by each graph: `(graph, range) -> true`.
     pub graph_leases: DenseMap<(GraphId, RangeId), bool>,
     /// Execution stream carrying queued replays and drop observation points.
-    pub stream_queue: Vec<StreamItem>,
+    pub stream_queue: FifoQueue<StreamItem>,
     /// FIFO output queue for [`Machine::next`].
     pub outputs: FifoQueue<LifecycleOutput>,
 }
@@ -467,7 +467,7 @@ impl GraphLifecycle {
             graphs: DenseMap::new(),
             graph_names: DenseMap::new(),
             graph_leases: DenseMap::new(),
-            stream_queue: Vec::new(),
+            stream_queue: FifoQueue::new(),
             outputs: FifoQueue::new(),
         }
     }
@@ -480,6 +480,11 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            res.is_ok() ==> (!old(self).ranges.dom_spec().contains(range)
+                && final(self).ranges.dom_spec().contains(range)
+                && final(self).ranges.map_view()[range].mapped
+                && final(self).ranges.map_view()[range].owned),
     {
         if self.ranges.contains_key(&range) {
             return Err(LifecycleError::RangeStillMapped);
@@ -501,6 +506,11 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            res.is_ok() ==> (old(self).ranges.dom_spec().contains(range)
+                && final(self).ranges.dom_spec().contains(range)
+                && final(self).ranges.map_view()[range].mapped
+                && !final(self).ranges.map_view()[range].owned),
     {
         let Some(rec) = self.ranges.get(&range) else {
             return Err(LifecycleError::RangeNotAvailable);
@@ -563,6 +573,10 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            res.is_ok() ==> (final(self).ranges.dom_spec().contains(range)
+                && !final(self).ranges.map_view()[range].mapped
+                && (forall|gid: GraphId| !old(self).graph_leases.dom_spec().contains((gid, range)))),
     {
         let Some(rec) = self.ranges.get(&range) else {
             return Err(LifecycleError::RangeNotRetiring);
@@ -589,6 +603,14 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            res.is_ok() ==> (old(self).ranges.dom_spec().contains(range)
+                && !old(self).ranges.map_view()[range].mapped
+                && final(self).ranges.dom_spec().contains(range)
+                && final(self).ranges.map_view()[range].mapped
+                && final(self).ranges.map_view()[range].owned
+                && final(self).ranges.map_view()[range].epoch
+                    == old(self).ranges.map_view()[range].epoch + 1),
     {
         let Some(rec) = self.ranges.get(&range) else {
             return Err(LifecycleError::RangeNotAvailable);
@@ -663,6 +685,7 @@ impl GraphLifecycle {
             final(self).held == old(self).held,
             final(self).unexamined == old(self).unexamined,
             final(self).active == old(self).active,
+            final(self).outputs == old(self).outputs,
             match res {
                 Ok(gid) => {
                     &&& gid == old(self).next_graph_id
@@ -765,6 +788,7 @@ impl GraphLifecycle {
             final(self).ranges == old(self).ranges,
             final(self).graph_names == old(self).graph_names,
             final(self).graph_leases == old(self).graph_leases,
+            final(self).outputs == old(self).outputs,
             forall|g2: GraphId|
                 g2 != gid ==> (
                     final(self).graphs.dom_spec().contains(g2)
@@ -791,7 +815,7 @@ impl GraphLifecycle {
                 },
             );
             let ghost prev_q = self.stream_queue@;
-            self.stream_queue.push(StreamItem {
+            self.stream_queue.push_back(StreamItem {
                 kind: StreamItemKind::Point,
                 graph: gid,
             });
@@ -831,6 +855,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
     {
         let mut rem: Vec<(BucketId, GenId)> = Vec::new();
         let n = self.active.len();
@@ -908,6 +933,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
     {
         let Some(rec) = self.graphs.get(&gid) else {
             return Err(LifecycleError::GraphNotLive);
@@ -924,7 +950,7 @@ impl GraphLifecycle {
             },
         );
         let ghost prev_q = self.stream_queue@;
-        self.stream_queue.push(StreamItem {
+        self.stream_queue.push_back(StreamItem {
             kind: StreamItemKind::Replay,
             graph: gid,
         });
@@ -945,12 +971,15 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
     {
         if self.stream_queue.is_empty() {
             return Err(LifecycleError::StreamEmpty);
         }
         let ghost prev_q = self.stream_queue@;
-        let item = self.stream_queue.remove(0);
+        let Some(item) = self.stream_queue.pop_front() else {
+            return Err(LifecycleError::StreamEmpty);
+        };
         if matches!(item.kind, StreamItemKind::Point) {
             let Some(&rec) = self.graphs.get(&item.graph) else {
                 return Err(LifecycleError::GraphNotLive);
@@ -982,6 +1011,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
     {
         let Some(rec) = self.graphs.get(&gid) else {
             return Err(LifecycleError::GraphNotDropped);
@@ -1219,6 +1249,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
     {
         let Some(g) = self.chosen(bucket, stamp) else {
             return Err(LifecycleError::GraphNotLive);
@@ -1236,6 +1267,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             res.is_ok() ==> (
                 final(self).phase == Phase::Preparing
                     && final(self).next_gen == Some(next)
@@ -1279,6 +1311,12 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            res.is_ok() ==> (
+                final(self).phase == Phase::Preparing
+                    && final(self).next_gen == Some(next)
+                    && next != old(self).serving
+            ),
     {
         self.prepare(next, &[])
     }
@@ -1297,6 +1335,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
     {
         let serving = self.serving;
         let already = self.active.contains_key(&(bucket, number));
@@ -1364,6 +1403,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
     {
         if self.active.contains_key(&(bucket, number)) {
             return Ok(InstallOutcome::AlreadyInstalled);
@@ -1418,6 +1458,7 @@ impl GraphLifecycle {
             final(self).held == old(self).held,
             final(self).unexamined == old(self).unexamined,
             final(self).active == old(self).active,
+            final(self).outputs == old(self).outputs,
             match res {
                 Ok(dst_gid) => {
                     &&& dst_gid == old(self).next_graph_id
@@ -1544,6 +1585,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             match res {
                 Ok(dst_gid) => {
                     &&& final(self).active.dom_spec().contains((bucket, next))
@@ -1589,6 +1631,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
     {
         match self.phase {
             Phase::Preparing => {
@@ -1682,6 +1725,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             res.is_ok() ==> (
                 final(self).phase == Phase::Trial
                     && final(self).serving == number
@@ -1744,51 +1788,6 @@ impl GraphLifecycle {
         Ok(())
     }
 
-    /// Whether `active` holds a newer generation `g2 > gen` for `bucket`.
-    fn has_newer_graph(&self, bucket: BucketId, gen_id: GenId) -> (res: bool)
-        requires
-            self.active.wf(),
-        ensures
-            res <==> exists|g2: GenId|
-                self.active.dom_spec().contains((bucket, g2)) && g2 > gen_id,
-    {
-        let n = self.active.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.active.wf(),
-                n == self.active.keys_spec().len(),
-                0 <= i <= n,
-                forall|j: int|
-                    0 <= j < i ==> !(self.active.keys_spec()[j].0 == bucket
-                        && self.active.keys_spec()[j].1 > gen_id),
-            decreases n - i,
-        {
-            let entry = *self.active.key_at(i);
-            if entry.0 == bucket && entry.1 > gen_id {
-                proof {
-                    assert(self.active.keys_spec()[i as int] == (bucket, entry.1));
-                    assert(self.active.dom_spec().contains((bucket, entry.1)));
-                }
-                return true;
-            }
-            i = i + 1;
-        }
-        proof {
-            assert forall|g2: GenId|
-                !(self.active.dom_spec().contains((bucket, g2)) && g2 > gen_id) by {
-                if self.active.dom_spec().contains((bucket, g2)) && g2 > gen_id {
-                    let idx = choose|j: int|
-                        0 <= j < self.active.keys_spec().len()
-                            && self.active.keys_spec()[j] == (bucket, g2);
-                    assert(!(self.active.keys_spec()[idx].0 == bucket
-                        && self.active.keys_spec()[idx].1 > gen_id));
-                }
-            };
-        }
-        false
-    }
-
     /// Commits the trial of generation `number`.
     ///
     /// Proves:
@@ -1801,6 +1800,7 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             res.is_ok() ==> (
                 old(self).phase == Phase::Trial
                     && old(self).serving == number
@@ -1823,13 +1823,37 @@ impl GraphLifecycle {
             assert(self.pending.dom_spec() =~= Set::empty());
         }
 
+        // Precompute the highest active generation per bucket in O(|active|) so supersession
+        // checks avoid an O(|active|^2) nested scan.
+        let mut max_gen: DenseMap<BucketId, GenId> = DenseMap::new();
+        let n = self.active.len();
+        let mut mi: usize = 0;
+        while mi < n
+            invariant
+                self.inv(),
+                max_gen.wf(),
+                n == self.active.keys_spec().len(),
+                0 <= mi <= n,
+            decreases n - mi,
+        {
+            let k = *self.active.key_at(mi);
+            let update = match max_gen.get(&k.0) {
+                Some(&cur) => k.1 > cur,
+                None => true,
+            };
+            if update {
+                let _ = max_gen.insert(k.0, k.1);
+            }
+            mi = mi + 1;
+        }
+
         // Collect all keys to evict: superseded older graphs AND unexamined older-gen graphs.
         let mut evict: Vec<(BucketId, GenId)> = Vec::new();
-        let n = self.active.len();
         let mut i: usize = 0;
         while i < n
             invariant
                 self.inv(),
+                max_gen.wf(),
                 self.phase == Phase::Trial,
                 self.serving == number,
                 n == self.active.keys_spec().len(),
@@ -1843,7 +1867,10 @@ impl GraphLifecycle {
             decreases n - i,
         {
             let k = *self.active.key_at(i);
-            let superseded = self.has_newer_graph(k.0, k.1);
+            let superseded = match max_gen.get(&k.0) {
+                Some(&newest) => newest > k.1,
+                None => false,
+            };
             // Guard (`UnexaminedLeakedAtCommit`): evict unexamined cold buckets of older gens.
             let stale_unexamined = self.unexamined.contains_key(&k.0) && k.1 != number;
             let ghost prev_ev = evict@;
@@ -1872,6 +1899,7 @@ impl GraphLifecycle {
         while ei < evict.len()
             invariant
                 self.inv(),
+                self.outputs == old(self).outputs,
                 self.phase == Phase::Trial,
                 self.serving == number,
                 self.unexamined == old(self).unexamined,
@@ -1939,12 +1967,13 @@ impl GraphLifecycle {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             res.is_ok() ==> (
                 final(self).phase == Phase::Steady
-                    && forall|b: BucketId| !final(self).active.dom_spec().contains((b, number))
-                    && forall|b: BucketId, g: GenId|
-                        old(self).active.dom_spec().contains((b, g)) && g != number
-                            ==> final(self).active.dom_spec().contains((b, g))
+                    && (forall|b: BucketId| !final(self).active.dom_spec().contains((b, number)))
+                    && (forall|b: BucketId, g: GenId|
+                        #[trigger] old(self).active.dom_spec().contains((b, g)) && g != number
+                            ==> final(self).active.dom_spec().contains((b, g)))
             ),
     {
         let restored_serving = match self.phase {
@@ -2003,6 +2032,7 @@ impl GraphLifecycle {
         while ei < evict.len()
             invariant
                 self.inv(),
+                self.outputs == old(self).outputs,
                 0 <= ei <= evict@.len(),
                 forall|j: int| 0 <= j < evict@.len() ==> evict@[j].1 == number,
                 forall|j: int| 0 <= j < ei ==> !self.active.dom_spec().contains(evict@[j]),
@@ -2090,12 +2120,124 @@ impl GraphLifecycle {
         matches!(self.phase, Phase::Trial) && !self.unexamined.is_empty()
     }
 
+    /// Behavioral step relation for [`Self::step`] covering every [`LifecycleInput`] variant.
+    pub closed spec fn spec_step_out(
+        pre: Self,
+        post: Self,
+        input: LifecycleInput,
+        out: LifecycleOutput,
+    ) -> bool {
+        match input {
+            LifecycleInput::MapRange { range } => match out {
+                LifecycleOutput::Ok => !pre.ranges.dom_spec().contains(range)
+                    && post.ranges.dom_spec().contains(range)
+                    && post.ranges.map_view()[range].mapped
+                    && post.ranges.map_view()[range].owned,
+                LifecycleOutput::Refused(_) => true,
+                _ => false,
+            },
+            LifecycleInput::GiveBackRange { range } => match out {
+                LifecycleOutput::Ok => pre.ranges.dom_spec().contains(range)
+                    && post.ranges.dom_spec().contains(range)
+                    && post.ranges.map_view()[range].mapped
+                    && !post.ranges.map_view()[range].owned,
+                LifecycleOutput::Refused(_) => true,
+                _ => false,
+            },
+            LifecycleInput::ReleaseRange { range } => match out {
+                LifecycleOutput::Ok => post.ranges.dom_spec().contains(range)
+                    && !post.ranges.map_view()[range].mapped
+                    && (forall|gid: GraphId| !pre.graph_leases.dom_spec().contains((gid, range))),
+                LifecycleOutput::Refused(_) => true,
+                _ => false,
+            },
+            LifecycleInput::RemapRange { range } => match out {
+                LifecycleOutput::Ok => pre.ranges.dom_spec().contains(range)
+                    && !pre.ranges.map_view()[range].mapped
+                    && post.ranges.dom_spec().contains(range)
+                    && post.ranges.map_view()[range].mapped
+                    && post.ranges.map_view()[range].owned
+                    && post.ranges.map_view()[range].epoch == pre.ranges.map_view()[range].epoch + 1,
+                LifecycleOutput::Refused(_) => true,
+                _ => false,
+            },
+            LifecycleInput::Prepare { next, .. } | LifecycleInput::PrepareShape { next } => {
+                match out {
+                    LifecycleOutput::Ok => post.phase == Phase::Preparing
+                        && post.next_gen == Some(next)
+                        && next != pre.serving,
+                    LifecycleOutput::Refused(_) => true,
+                    _ => false,
+                }
+            }
+            LifecycleInput::InstallBackground { .. } | LifecycleInput::InstallOnDemand { .. } => {
+                matches!(out, LifecycleOutput::Installed(_) | LifecycleOutput::Refused(_))
+            }
+            LifecycleInput::Retarget { bucket, next } => match out {
+                LifecycleOutput::Retargeted(dst_gid) => {
+                    &&& post.active.dom_spec().contains((bucket, next))
+                    &&& post.active.map_view()[(bucket, next)] == dst_gid
+                    &&& post.graphs.dom_spec().contains(dst_gid)
+                    &&& post.graphs.map_view()[dst_gid].state == GraphState::Live
+                    &&& forall|r: RangeId|
+                        post.graph_names.dom_spec().contains((dst_gid, r))
+                            ==> post.graph_leases.dom_spec().contains((dst_gid, r))
+                }
+                LifecycleOutput::Refused(_) => post.active == pre.active && post.graphs == pre.graphs,
+                _ => false,
+            },
+            LifecycleInput::SwitchBuckets { .. } => {
+                matches!(out, LifecycleOutput::Ok | LifecycleOutput::Refused(_))
+            }
+            LifecycleInput::Switch { generation } => match out {
+                LifecycleOutput::Ok => post.phase == Phase::Trial
+                    && post.serving == generation
+                    && post.kept_gen == Some(pre.serving)
+                    && post.active == pre.active
+                    && post.graphs == pre.graphs,
+                LifecycleOutput::Refused(_) => true,
+                _ => false,
+            },
+            LifecycleInput::Commit { generation } => match out {
+                LifecycleOutput::Committed(_) => pre.phase == Phase::Trial
+                    && pre.serving == generation
+                    && pre.pending.dom_spec().is_empty()
+                    && post.phase == Phase::Steady
+                    && post.serving == generation
+                    && (forall|b: BucketId, g: GenId|
+                        pre.unexamined.dom_spec().contains(b) && g != generation
+                            ==> !post.active.dom_spec().contains((b, g))),
+                LifecycleOutput::Refused(_) => true,
+                _ => false,
+            },
+            LifecycleInput::Rollback { generation } => match out {
+                LifecycleOutput::RolledBack(_) => post.phase == Phase::Steady
+                    && (forall|b: BucketId| !post.active.dom_spec().contains((b, generation)))
+                    && (forall|b: BucketId, g: GenId|
+                        #[trigger] pre.active.dom_spec().contains((b, g)) && g != generation
+                            ==> post.active.dom_spec().contains((b, g))),
+                LifecycleOutput::Refused(_) => true,
+                _ => false,
+            },
+            LifecycleInput::Launch { .. } | LifecycleInput::LaunchGraph { .. } => {
+                matches!(out, LifecycleOutput::Launched(_) | LifecycleOutput::Refused(_))
+            }
+            LifecycleInput::DropGraph { .. }
+            | LifecycleInput::PassStream
+            | LifecycleInput::ReturnLeases { .. } => {
+                matches!(out, LifecycleOutput::Ok | LifecycleOutput::Refused(_))
+            }
+        }
+    }
+
     /// Steps one [`LifecycleInput`] synchronously and returns its [`LifecycleOutput`].
     pub fn step(&mut self, input: LifecycleInput) -> (out: LifecycleOutput)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            Self::spec_step_out(*old(self), *final(self), input, out),
     {
         match input {
             LifecycleInput::MapRange { range } => match self.map_range(range) {
@@ -2200,18 +2342,27 @@ impl Machine for GraphLifecycle {
         &&& self.graphs.wf()
         &&& self.graph_names.wf()
         &&& self.graph_leases.wf()
+        &&& self.stream_queue.wf()
         &&& self.outputs.wf()
         &&& self.spec_lease_inv()
         &&& self.spec_update_inv()
     }
 
-    closed spec fn spec_step(pre: Self, post: Self, _input: Self::Input) -> bool {
-        pre.inv() && post.inv()
+    closed spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& pre.inv()
+        &&& post.inv()
+        &&& post.outputs.view().len() == pre.outputs.view().len() + 1
+        &&& post.outputs.view().drop_last() =~= pre.outputs.view()
+        &&& Self::spec_step_out(pre, post, input, post.outputs.view().last())
     }
 
     fn take(&mut self, input: Self::Input) {
         let out = self.step(input);
         self.outputs.push_back(out);
+        proof {
+            assert(self.outputs.view().drop_last() =~= old(self).outputs.view());
+            assert(self.outputs.view().last() == out);
+        }
     }
 
     fn next(&mut self) -> Option<Self::Output> {
