@@ -594,11 +594,12 @@ fn operate(
             {
                 let mut hosts = lock(hosts);
                 for attach in &attachments {
-                    // Peer Storage Server holds a host-only session (`open_hosts`), so attach
-                    // the region without scheduler class bindings or group parts.
+                    // Peer Storage Server holds a host-only session (`open_hosts`) that preserves
+                    // the deployment's class table without scheduler groups, so forward class
+                    // bindings and omit group parts.
                     let peer_attach = storage::runtime::HostAttachment {
                         region: attach.region.clone(),
-                        bindings: Vec::new(),
+                        bindings: attach.bindings.clone(),
                         parts: Vec::new(),
                     };
                     hosts.attach_host(peer_attach)?;
