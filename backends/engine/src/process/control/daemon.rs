@@ -546,20 +546,6 @@ pub(crate) fn queue(
     connection.send(&frame)
 }
 
-/// Sends one report on the process interface, which the daemon responds with nothing.
-///
-/// # Errors
-///
-/// When the interface closed or its socket failed.
-pub(crate) fn report(
-    process: &mut Connection,
-    report: proto::process::Report,
-) -> std::io::Result<()> {
-    process.deliver(&proto::process::Upstream {
-        kind: Some(upstream::Kind::Report(report)),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;

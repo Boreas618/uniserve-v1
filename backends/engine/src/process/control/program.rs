@@ -1,0 +1,384 @@
+//! Host-program hot-swap orchestration (`ApplyProgram`, `ProgramReady`, `Instances`, and
+//! undo-program retention) separated from general telemetry and daemon reporting.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use crossbeam_channel::Sender;
+use proto::request::wire;
+
+use super::MainProcess;
+use super::jobs::{Job, Lane};
+use super::reports::starting;
+use crate::executor::messages::RankOperation;
+use crate::process::ingress::{chat, handlers, router};
+use crate::process::topology::binding::WeightBinding;
+use crate::process::updates::generation;
+use crate::scheduler::Message;
+
+/// What a program's modules take, as `MainProcess::apply_program` classifies them: a swap at the
+/// next step boundary of the program prepared beside serving, or a generation with the modules
+/// built, as the reply hands them to the siblings.
+enum Program {
+    Swap(Box<ProgramReady>),
+    Generation((crate::modules::Built, Option<crate::modules::Built>)),
+}
+
+/// A program ready to swap to at the next step: its packages, its modules, the same modules as
+/// the reply hands them to the siblings, and its host programs instantiated beside serving.
+pub(in crate::process) struct ProgramReady {
+    /// The program's packages, the built-in packages and the deployment's.
+    pub(in crate::process) target: (proto::config::Package, Option<proto::config::Package>),
+    /// The program's modules, the built-in packages' and the deployment's.
+    pub(in crate::process) schedule: (registry::Module, Option<registry::Module>),
+    pub(in crate::process) built: (crate::modules::Built, Option<crate::modules::Built>),
+    pub(in crate::process) instances: Instances,
+}
+
+/// A program's host programs instantiated beside serving, which a swap hands over instead of
+/// instantiating on a serving path: every scheduler's schedule over its own records, the
+/// router's registry, and the handler instances the next calls take.
+pub(in crate::process) struct Instances {
+    pub(in crate::process) schedules: Vec<crate::scheduler::Prepared>,
+    pub(in crate::process) router: router::Served,
+    pub(in crate::process) handlers: Vec<handlers::HandlerHost>,
+}
+
+impl Instances {
+    /// The instances of the program of `packages`, whose modules are `modules`: one schedule
+    /// for each of `schedulers` over its own records, the router's registry over the host of
+    /// `router`, and `handlers` handler instances (at least one).
+    ///
+    /// # Errors
+    ///
+    /// A scheduler that stopped, or a module whose `main` fails or registers what does not link.
+    pub(in crate::process) fn prepare(
+        (schedulers, router, handlers): (
+            &[crossbeam_channel::Sender<crate::scheduler::Message>],
+            &std::sync::Mutex<router::Router>,
+            usize,
+        ),
+        packages: (&proto::config::Package, Option<&proto::config::Package>),
+        modules: (&registry::Module, Option<&registry::Module>),
+    ) -> Result<Self> {
+        let schedule = (modules.0.clone(), modules.1.cloned());
+        let schedules = generation::prepare_schedules(schedulers, &schedule)
+            .map_err(|error| anyhow::anyhow!("the program's schedule: {error:#}"))?;
+        let host = service::lock(router).preparation();
+        let router =
+            router::Served::prepare(host, (packages.0.clone(), packages.1.cloned()), modules)
+                .map_err(|error| anyhow::anyhow!("the program's router: {error}"))?;
+        let handlers = (0..handlers.max(1))
+            .map(|_| {
+                handlers::HandlerHost::new(
+                    modules.0,
+                    modules.1,
+                    "/",
+                    handlers::HandlerContext::default(),
+                )
+                .map_err(|error| anyhow::anyhow!("the program's handler: {error}"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            schedules,
+            router,
+            handlers,
+        })
+    }
+}
+
+impl MainProcess {
+    /// `ApplyProgram`: replaces the serving generation's packages (the built-in packages and the
+    /// deployment's) with `req`'s at the next step boundary (`Effect::Program`) when their modules
+    /// compute on the devices as the serving ones do (`modules::computes_alike`: every layer's
+    /// device slice and the device probe attachments are the same), so only host code differs;
+    /// the models, kernels, graphs and contexts keep serving untouched.
+    ///
+    /// The target's modules are built here, or installed from the bytes a sibling replica built
+    /// (`req.built_builtins`, `req.built`), and validated (its schedule, its handler) before any
+    /// serving state changes. A target that computes otherwise replies
+    /// `ProgramApplied { swapped: false }` with nothing changed, its modules kept for the
+    /// generation that follows. Either reply hands back the target's modules for the siblings.
+    pub(in crate::process) fn apply_program(&mut self, front: usize, req: wire::ApplyProgram) {
+        let id = req.id;
+        if let Some(refusal) = self.lifecycle.boundary_refusal() {
+            return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
+        }
+        if self.update != super::lifecycle::Update::Steady {
+            return self.operated(
+                front,
+                id,
+                Err(anyhow::anyhow!(
+                    "a generation update is already in progress"
+                )),
+            );
+        }
+        let Some(engine) = self.engine.as_ref() else {
+            return self.operated(front, id, Err(starting()));
+        };
+        let binding = Arc::clone(&engine.binding);
+        let schedulers = engine.inboxes();
+        let router = Arc::clone(&self.router);
+        let pooled = self.handlers.idle();
+        let chat = Arc::clone(&self.chat);
+        let serving = (self.options.builtins.clone(), self.options.package.clone());
+        let target = (
+            proto::config::Package {
+                directory: req.builtins,
+                digest: req.builtins_digest,
+                kernels: proto::config::Package::kernels_of(req.builtins_kernels),
+            },
+            req.directory.map(|directory| proto::config::Package {
+                directory,
+                digest: req.digest,
+                kernels: proto::config::Package::kernels_of(req.kernels),
+            }),
+        );
+        let handed = (
+            req.built_builtins.map(crate::modules::Built::from),
+            req.built.map(crate::modules::Built::from),
+        );
+
+        // The program a swap replaced, kept ready since: it swaps at the next step, nothing
+        // built, compared or instantiated. Any other program drops it.
+        if let Some(kept) = self.kept_program.take()
+            && kept.target == target
+        {
+            return self.install_program(front, id, kept);
+        }
+
+        self.dispatch(PrepareProgramJob {
+            front,
+            id,
+            binding,
+            schedulers,
+            router,
+            pooled,
+            chat,
+            serving,
+            target,
+            handed,
+        });
+    }
+
+    /// Prepares `replaced`, the program a swap just replaced, again beside serving, and keeps it
+    /// once ready ([`MainProcess::kept_program`]): a swap back to it then takes it at the next
+    /// step. Its modules are this process's already, so nothing builds or compiles; its
+    /// instances are new, as a swap to it would instantiate them.
+    pub(in crate::process) fn keep_program(
+        &mut self,
+        replaced: (proto::config::Package, Option<proto::config::Package>),
+    ) {
+        self.changes += 1;
+        let changes = self.changes;
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let schedulers = engine.inboxes();
+        let router = Arc::clone(&self.router);
+        let pooled = self.handlers.idle();
+        self.dispatch(KeepProgramJob {
+            changes,
+            replaced,
+            schedulers,
+            router,
+            pooled,
+        });
+    }
+}
+
+/// Builds, compares, and instantiates candidate host program modules beside serving for
+/// `ApplyProgram`.
+struct PrepareProgramJob {
+    front: usize,
+    id: u64,
+    binding: Arc<WeightBinding>,
+    schedulers: Vec<Sender<Message>>,
+    router: Arc<Mutex<router::Router>>,
+    pooled: usize,
+    chat: Arc<chat::ChatEngine>,
+    serving: (proto::config::Package, Option<proto::config::Package>),
+    target: (proto::config::Package, Option<proto::config::Package>),
+    handed: (Option<crate::modules::Built>, Option<crate::modules::Built>),
+}
+
+impl Job for PrepareProgramJob {
+    type Output = (usize, u64, Result<Program>);
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("work")
+    }
+
+    fn run(self) -> Self::Output {
+        let Self {
+            front,
+            id,
+            binding,
+            schedulers,
+            router,
+            pooled,
+            chat,
+            serving,
+            target,
+            handed,
+        } = self;
+        let prepared = (|| -> Result<Program> {
+            let installing = std::time::Instant::now();
+            let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
+            let module = target
+                .1
+                .as_ref()
+                .map(|package| crate::modules::installed(package, handed.1.as_ref()))
+                .transpose()?;
+            service::logging::phase("install", installing);
+            let alike = service::logging::timed("alike", || -> weights::Result<bool> {
+                if crate::probes::device(&serving.0, serving.1.as_ref())
+                    != crate::probes::device(&target.0, target.1.as_ref())
+                {
+                    return Ok(false);
+                }
+                crate::modules::computes_alike(
+                    (&serving.0, serving.1.as_ref()),
+                    (&target.0, target.1.as_ref()),
+                )
+            })?;
+            // Read the modules back after `computes_alike` so any on-demand slice digest is
+            // carried in `Built` when handing the compiled module to sibling processes.
+            let built = (
+                crate::modules::module(&target.0)
+                    .map(|cached| crate::modules::Built::of(&cached))
+                    .unwrap_or_else(|_| crate::modules::Built::of(&builtins)),
+                match (&target.1, &module) {
+                    (Some(package), Some(loaded)) => Some(
+                        crate::modules::module(package)
+                            .map(|cached| crate::modules::Built::of(&cached))
+                            .unwrap_or_else(|_| crate::modules::Built::of(loaded)),
+                    ),
+                    _ => None,
+                },
+            );
+            if !alike {
+                return Ok(Program::Generation(built));
+            }
+
+            // The target's host programs are instantiated, and so validated, before any serving
+            // state changes: every scheduler's schedule, the router's registry and the handlers
+            // the next calls take.
+            let checking = std::time::Instant::now();
+            if schedulers.is_empty() {
+                crate::scheduler::Scheduler::check_schedule(&builtins, module.as_ref())
+                    .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
+            }
+            let instances = Instances::prepare(
+                (&schedulers, &router, pooled),
+                (&target.0, target.1.as_ref()),
+                (&builtins, module.as_ref()),
+            )?;
+            chat.check_processor(&builtins, module.as_ref())
+                .map_err(|error| anyhow::anyhow!("the program's processor: {error}"))?;
+            service::logging::phase("check", checking);
+            service::logging::timed("peers", || {
+                binding.on_peers(&RankOperation::ServeProbes {
+                    builtins: target.0.clone(),
+                    package: target.1.clone(),
+                    built: Box::new(built.clone()),
+                })
+            })?;
+            Ok(Program::Swap(Box::new(ProgramReady {
+                target: target.clone(),
+                schedule: (builtins, module),
+                built,
+                instances,
+            })))
+        })();
+        (front, id, prepared)
+    }
+
+    fn finish((front, id, prepared): Self::Output, proc: &mut MainProcess) {
+        match prepared {
+            Ok(Program::Swap(program)) => proc.install_program(front, id, program),
+            Ok(Program::Generation(built)) => {
+                proc.operated(front, id, Ok(Some(program_applied(false, built))));
+            }
+            Err(error) => proc.operated(front, id, Err(error)),
+        }
+    }
+}
+
+/// Re-instantiates a replaced program beside serving so an undo/restore can swap back at the next
+/// step if no newer change intervened.
+struct KeepProgramJob {
+    changes: u64,
+    replaced: (proto::config::Package, Option<proto::config::Package>),
+    schedulers: Vec<Sender<Message>>,
+    router: Arc<Mutex<router::Router>>,
+    pooled: usize,
+}
+
+impl Job for KeepProgramJob {
+    type Output = (u64, Option<Box<ProgramReady>>);
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("work")
+    }
+
+    fn run(self) -> Self::Output {
+        let Self {
+            changes,
+            replaced,
+            schedulers,
+            router,
+            pooled,
+        } = self;
+        let kept = (|| -> Result<ProgramReady> {
+            let builtins = crate::modules::module(&replaced.0)?;
+            let module = replaced
+                .1
+                .as_ref()
+                .map(crate::modules::module)
+                .transpose()?;
+            let built = (
+                crate::modules::Built::of(&builtins),
+                module.as_ref().map(crate::modules::Built::of),
+            );
+            let instances = Instances::prepare(
+                (&schedulers, &router, pooled),
+                (&replaced.0, replaced.1.as_ref()),
+                (&builtins, module.as_ref()),
+            )?;
+            Ok(ProgramReady {
+                target: replaced,
+                schedule: (builtins, module),
+                built,
+                instances,
+            })
+        })();
+        match kept {
+            Ok(kept) => (changes, Some(Box::new(kept))),
+            Err(error) => {
+                tracing::warn!("the replaced program is not kept for a swap back: {error:#}");
+                (changes, None)
+            }
+        }
+    }
+
+    fn finish((changes, program): Self::Output, proc: &mut MainProcess) {
+        // A program kept is the swapped one's alternative only while nothing changed since.
+        if changes == proc.changes {
+            proc.kept_program = program;
+        }
+    }
+}
+
+/// The reply to `ApplyProgram`: whether the program `swapped`, and the modules it was of, the
+/// built-in packages' and the deployment's.
+pub(in crate::process) fn program_applied(
+    swapped: bool,
+    (builtins, package): (crate::modules::Built, Option<crate::modules::Built>),
+) -> wire::operated::Reports {
+    wire::operated::Reports::ProgramApplied(wire::ProgramApplied {
+        swapped,
+        builtins: Some(builtins.into()),
+        package: package.map(Into::into),
+    })
+}

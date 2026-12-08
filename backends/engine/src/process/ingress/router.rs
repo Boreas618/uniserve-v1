@@ -32,9 +32,9 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use proto::config::{EngineConfig, Package};
@@ -43,6 +43,7 @@ use registry::{Budget as Fuel, Module, Registry};
 use service::lock;
 use tracing::warn;
 
+use crate::process::control::jobs::WORK_POOL_THREADS;
 use crate::scheduler::Fault;
 use hlse::decision::Brand;
 use hlse::interface::Stub;
@@ -173,10 +174,20 @@ pub(in crate::process) fn objects(host: &Host) -> registry::Objects {
     objects
 }
 
-/// The registry a router routes with, of one generation's modules.
+/// Maximum distinct `(replica, scheduler)` slots retained in the prefix table before absent
+/// departed slots are evicted so long-running scale-outs never grow memory unboundedly.
+const MAX_PREFIX_SLOTS: usize = 256;
+
+/// Number of route calls a slot may be absent from `slots` before its prefix table is pruned.
+const PREFIX_PRUNE_ABSENCE: u64 = 4096;
+
+/// The registry a router routes with, of one generation's modules, paired with its dedicated
+/// per-instance [`Host`] so concurrent `WorkPool` threads never clobber each other's routing
+/// inputs.
 pub(in crate::process) struct Served {
     /// The built-in packages and the deployment's package the registry's modules are built from.
     packages: (Package, Option<Package>),
+    host: Host,
     registry: Registry,
 }
 
@@ -196,7 +207,20 @@ impl Served {
     ) -> Result<Self, String> {
         let registry = Registry::with_builtins(built, module, objects(&host), Fuel::DAEMON)
             .map_err(|err| err.to_string())?;
-        Ok(Self { packages, registry })
+        Ok(Self {
+            packages,
+            host,
+            registry,
+        })
+    }
+
+    fn build(packages: &(Package, Option<Package>)) -> Result<Self, String> {
+        let built: Module = crate::package::module(&packages.0).map_err(|err| err.to_string())?;
+        let module: Option<Module> = match &packages.1 {
+            None => None,
+            Some(pkg) => Some(crate::package::module(pkg).map_err(|err| err.to_string())?),
+        };
+        Self::prepare(Host::default(), packages.clone(), (&built, module.as_ref()))
     }
 }
 
@@ -211,92 +235,153 @@ struct Wait {
     asked: u64,
 }
 
+/// Pooled Wasm `Schedule` instances for concurrent routing across all `WorkPool` threads.
+#[derive(Default)]
+struct SchedulePool {
+    epoch: u64,
+    packages: Option<(Package, Option<Package>)>,
+    idle: Vec<Served>,
+    /// Set once the deployment's schedule is unregistered for starvation in the current `epoch`
+    /// so every pooled or newly built instance of this epoch applies the same fallback.
+    deployment_taken_down: bool,
+}
+
+/// Concurrent routing core shared via `Arc` so `WorkPool` threads execute prefix lookups and Wasm
+/// `Schedule::pick` in parallel without serializing on a single `Mutex<Router>`.
+#[derive(Default)]
+pub(super) struct RouterCore {
+    pool: Mutex<SchedulePool>,
+    prefixes: RwLock<HashMap<(u32, u32), (Prefixes, u64)>>,
+    route_seq: AtomicU64,
+    /// By the leader's waiter number, the requests whose routing answers routed nothing so far.
+    waits: Mutex<HashMap<u64, Wait>>,
+    /// The routing answers the interface refused since [`Router::take_refusals`] last took them.
+    refusals: AtomicU64,
+}
+
 /// Engine-hosted replica router running the deployment's `Schedule::pick` over serving slots.
 #[derive(Default)]
 pub(in crate::process) struct Router {
-    served: Option<Served>,
-    host: Host,
-    prefixes: HashMap<(u32, u32), Prefixes>,
-    /// By the leader's waiter number, the requests whose routing answers routed nothing so far.
-    waits: HashMap<u64, Wait>,
-    /// The routing answers the interface refused since [`Self::take_refusals`] last took them.
-    refusals: u64,
+    core: Arc<RouterCore>,
 }
 
 impl Router {
+    /// Returns a lock-free handle to the concurrent routing core so `WorkPool` threads release
+    /// any outer `Mutex<Router>` immediately before running prefix lookup and Wasm routing.
+    pub(super) fn core(&self) -> Arc<RouterCore> {
+        Arc::clone(&self.core)
+    }
+
     /// Drops the loaded schedule registry so the next request reloads the active deployment module
     /// (called on generation `Switch` / `Rollback`). Keeps approximate prefix records intact; the
     /// waits start over, each schedule being at fault only for the waits it caused.
     pub(in crate::process) fn clear(&mut self) {
-        self.served = None;
-        self.waits.clear();
+        let replaced = {
+            let mut pool = lock(&self.core.pool);
+            pool.epoch = pool.epoch.wrapping_add(1);
+            pool.packages = None;
+            pool.deployment_taken_down = false;
+            std::mem::take(&mut pool.idle)
+        };
+        crate::reaper::reap(replaced);
+        lock(&self.core.waits).clear();
     }
 
     /// The routing answers the interface refused since the last call: the process states them
     /// in its metrics as the scheduler states the refusals of its steps.
     pub(in crate::process) fn take_refusals(&mut self) -> u64 {
-        std::mem::take(&mut self.refusals)
+        self.core.refusals.swap(0, Ordering::AcqRel)
     }
 
-    /// What a registry of this router is instantiated over: its host, which a program update
-    /// prepares the router's next registry with beside serving ([`Served::prepare`]).
+    /// Returns a fresh per-instance [`Host`] for preparing the next generation's [`Served`]
+    /// registry beside serving ([`Served::prepare`]).
     pub(in crate::process) fn preparation(&self) -> Host {
-        self.host.clone()
+        Host::default()
     }
 
     /// Routes with `served` from the next request on, prepared beside serving
-    /// ([`Served::prepare`]), and returns the registry it replaces, which the caller drops
-    /// outside the router's lock (`crate::reaper`). The waits start over, each schedule being at
-    /// fault only for the waits it caused.
+    /// ([`Served::prepare`]), and returns one replaced registry for the caller to drop outside
+    /// locks (reaping any additional idle instances asynchronously).
     #[must_use]
     pub(in crate::process) fn install(&mut self, served: Served) -> Option<Served> {
-        self.waits.clear();
-        self.served.replace(served)
-    }
-
-    /// Ensures the registry of the serving generation's built-in packages `builtins` and
-    /// deployment's `package` is loaded, building their modules if needed.
-    fn ensure_loaded(
-        &mut self,
-        (builtins, package): (&Package, Option<&Package>),
-    ) -> Result<&mut Served, String> {
-        let packages = (builtins.clone(), package.cloned());
-        let needs_load = self
-            .served
-            .as_ref()
-            .is_none_or(|served| served.packages != packages);
-        if needs_load {
-            let built: Module = crate::package::module(builtins).map_err(|err| err.to_string())?;
-            let module: Option<Module> = match package {
-                None => None,
-                Some(pkg) => Some(crate::package::module(pkg).map_err(|err| err.to_string())?),
-            };
-            let host = self.host.clone();
-            self.served = Some(Served::prepare(host, packages, (&built, module.as_ref()))?);
+        let mut replaced = {
+            let mut pool = lock(&self.core.pool);
+            pool.epoch = pool.epoch.wrapping_add(1);
+            pool.packages = Some(served.packages.clone());
+            pool.deployment_taken_down = false;
+            std::mem::replace(&mut pool.idle, vec![served])
+        };
+        lock(&self.core.waits).clear();
+        let first = replaced.pop();
+        if !replaced.is_empty() {
+            crate::reaper::reap(replaced);
         }
-        self.served
-            .as_mut()
-            .ok_or_else(|| "router registry unavailable".to_owned())
+        first
     }
 
-    /// Routes `request` over `slots` with the schedule of the serving generation's `packages` (its
-    /// built-in packages and its deployment's package), returning `(prefill_slot_index,
-    /// decode_slot_index)` into `slots`.
-    ///
-    /// `None` routes nothing, and the caller holds the request and asks again: `slots` is empty,
-    /// the schedule does not load, or its answer places the request nowhere, is refused (counted,
-    /// with no effect) or faults. Past `starvation_timeout` since the first answer that left the
-    /// request unrouted, each one leaving it so while a slot had room for its prompt, the
-    /// deployment's registration is taken down and the schedule it covered routes the request in
-    /// this call. A refused or faulting decision of the generating replica
-    /// generates the request where its prompt is computed.
-    ///
-    /// `waiter` is the number the leader gives the request while it holds it and asks again,
-    /// distinct among the requests it routes, under which the request's wait is counted. `None`
-    /// asks once (the route a request's lowering proposes): an answer that leaves the request
-    /// unrouted starts no wait, which the leader's asks count from their first.
-    pub(super) fn route(
+    #[cfg(test)]
+    fn route(
         &mut self,
+        config: &EngineConfig,
+        packages: (&Package, Option<&Package>),
+        request: &GenerationRequest,
+        slots: &[Slot],
+        waiter: Option<u64>,
+    ) -> Option<(usize, usize)> {
+        self.core.route(config, packages, request, slots, waiter)
+    }
+}
+
+impl RouterCore {
+    /// Checks out a pooled [`Served`] instance matching `packages` (creating one outside the pool
+    /// lock if none are idle so concurrent threads never block each other on Wasm instantiation).
+    fn checkout(
+        &self,
+        (builtins, package): (&Package, Option<&Package>),
+    ) -> Result<(u64, Served), String> {
+        let wanted = (builtins.clone(), package.cloned());
+        let (epoch, existing, taken_down) = {
+            let mut pool = lock(&self.pool);
+            if pool.packages.as_ref() != Some(&wanted) {
+                let stale = std::mem::take(&mut pool.idle);
+                pool.epoch = pool.epoch.wrapping_add(1);
+                pool.packages = Some(wanted.clone());
+                pool.deployment_taken_down = false;
+                if !stale.is_empty() {
+                    crate::reaper::reap(stale);
+                }
+            }
+            (pool.epoch, pool.idle.pop(), pool.deployment_taken_down)
+        };
+        let mut served = match existing {
+            Some(served) => served,
+            None => Served::build(&wanted)?,
+        };
+        if taken_down && served.registry.resolves_in_deployment(INTERFACE, KEY) {
+            let _ = served.registry.unregister(INTERFACE, KEY);
+        }
+        Ok((epoch, served))
+    }
+
+    fn checkin(&self, epoch: u64, served: Served) {
+        let mut pool = lock(&self.pool);
+        if pool.epoch == epoch && pool.idle.len() < WORK_POOL_THREADS {
+            let mut served = served;
+            if pool.deployment_taken_down && served.registry.resolves_in_deployment(INTERFACE, KEY)
+            {
+                let _ = served.registry.unregister(INTERFACE, KEY);
+            }
+            pool.idle.push(served);
+        } else {
+            drop(pool);
+            crate::reaper::reap(served);
+        }
+    }
+
+    /// Routes `request` over `slots` with the schedule of the serving generation's `packages`,
+    /// returning `(prefill_slot_index, decode_slot_index)` into `slots`.
+    pub(super) fn route(
+        &self,
         config: &EngineConfig,
         packages: (&Package, Option<&Package>),
         request: &GenerationRequest,
@@ -308,20 +393,30 @@ impl Router {
         }
         let page = config.kv_cache.block_tokens().max(1);
         let chain = chain(&request.prompt_token_ids, page);
-        let hits: Vec<u32> = slots
-            .iter()
-            .map(|slot| {
-                self.prefixes
-                    .get(&slot.key)
-                    .map_or(0, |prefix| prefix.hit(&chain))
-                    .saturating_mul(page)
-            })
-            .collect();
+        let hits: Vec<u32> = {
+            let prefixes = self
+                .prefixes
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots
+                .iter()
+                .map(|slot| {
+                    prefixes
+                        .get(&slot.key)
+                        .map_or(0, |(prefix, _)| prefix.hit(&chain))
+                        .saturating_mul(page)
+                })
+                .collect()
+        };
 
-        if let Err(err) = self.ensure_loaded(packages) {
-            warn!(%err, "loading deployment schedule for routing failed");
-            return None;
-        }
+        let (epoch, mut served) = match self.checkout(packages) {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(%err, "loading deployment schedule for routing failed");
+                return None;
+            }
+        };
+        let mut keep_served = true;
         let id = request.request_id.0.max(1);
         let continues = request.lend.is_some() || !request.generated_token_ids.is_empty();
         let generated = u32::try_from(request.generated_token_ids.len()).unwrap_or(u32::MAX);
@@ -341,21 +436,37 @@ impl Router {
         };
 
         let first = loop {
-            match self.decided(config, slots, &hits, id, fields, None) {
+            match Self::decided(&mut served, config, slots, &hits, id, fields, None) {
                 Ok(Some(group)) => break group,
                 Ok(None) => {}
-                Err(fault) => self.faulted(&fault),
+                Err(fault) => {
+                    keep_served &= self.faulted(&fault);
+                }
             }
             // The request waits at the leader, routed nowhere; once it has waited with room past
             // the starvation bound, the schedule it covered decides in its place.
-            let waiter = waiter?;
+            let Some(waiter) = waiter else {
+                if keep_served {
+                    self.checkin(epoch, served);
+                } else {
+                    crate::reaper::reap(served);
+                }
+                return None;
+            };
             let bound = config.scheduler.starvation_timeout;
-            if !self.starved(waiter, bound, room(slots, prompt)) || !self.take_down(waiter) {
+            if !self.starved(waiter, bound, room(slots, prompt))
+                || !self.take_down(epoch, &mut served, waiter)
+            {
+                if keep_served {
+                    self.checkin(epoch, served);
+                } else {
+                    crate::reaper::reap(served);
+                }
                 return None;
             }
         };
         if let Some(waiter) = waiter {
-            self.waits.remove(&waiter);
+            lock(&self.waits).remove(&waiter);
         }
 
         let decode = if continues {
@@ -368,55 +479,70 @@ impl Router {
                 pending: 1,
                 ..fields
             };
-            match self.decided(config, slots, &hits, id, running, Some(first)) {
+            match Self::decided(&mut served, config, slots, &hits, id, running, Some(first)) {
                 Ok(group) => group.unwrap_or(first),
                 Err(fault) => {
-                    self.faulted(&fault);
+                    keep_served &= self.faulted(&fault);
                     first
                 }
             }
         };
 
-        for index in [first, decode] {
-            self.prefixes
-                .entry(slots[index].key)
-                .or_default()
-                .insert(&chain);
+        if keep_served {
+            self.checkin(epoch, served);
+        } else {
+            crate::reaper::reap(served);
+        }
+
+        let seq = self.route_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut prefixes = self
+                .prefixes
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for index in [first, decode] {
+                let entry = prefixes.entry(slots[index].key).or_default();
+                entry.0.insert(&chain);
+                entry.1 = seq;
+            }
+            // Periodically prune departed `(replica, scheduler)` entries so long-running scale
+            // changes never leak prefix tables unboundedly.
+            if prefixes.len() > slots.len()
+                && (prefixes.len() > MAX_PREFIX_SLOTS || seq.is_multiple_of(PREFIX_PRUNE_ABSENCE))
+            {
+                let live: HashSet<(u32, u32)> = slots.iter().map(|slot| slot.key).collect();
+                prefixes.retain(|key, (_, last_seen)| {
+                    live.contains(key) || seq.saturating_sub(*last_seen) < PREFIX_PRUNE_ABSENCE
+                });
+            }
         }
         Some((first, decode))
     }
 
-    /// A decision ended in `fault`, which routes nothing. A refused answer is counted and leaves
-    /// the serving instance whole, as a scheduler's step leaves it; any other fault drops the
-    /// registry, so the next decision loads the module again.
-    fn faulted(&mut self, fault: &Fault) {
+    /// A decision ended in `fault`. Returns `true` when the checked-out instance stays healthy
+    /// (refused answer), or `false` when the instance should be dropped and rebuilt.
+    fn faulted(&self, fault: &Fault) -> bool {
         warn!(%fault, "the deployment's schedule faulted on the request path");
         if matches!(fault, Fault::Illegal(_)) {
-            self.refusals = self.refusals.saturating_add(1);
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+            true
         } else {
-            self.served = None;
+            false
         }
     }
 
-    /// Whether the request of waiter number `waiter`, which a decision just left unrouted while a
-    /// slot had `room` for it or not, has waited with room past `bound` since the first answer
-    /// that left it so. The first
-    /// such answer starts its wait; an answer while no slot has room ends it, as the request then
-    /// waits for room, which no schedule can give it. A wait the leader has not asked about for
-    /// longer than `bound` is forgotten: its request no longer waits for a route (it was answered
-    /// or ended), as the leader asks about a request it holds every few milliseconds.
-    fn starved(&mut self, waiter: u64, bound: std::time::Duration, room: bool) -> bool {
-        // The base's clock, monotone within the process, on which every wait is stated.
+    /// Whether the request of waiter number `waiter` has waited with room past `bound`.
+    fn starved(&self, waiter: u64, bound: std::time::Duration, room: bool) -> bool {
         let now = registry::clock::now();
         let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
-        self.waits
-            .retain(|&waiting, wait| waiting == waiter || now.saturating_sub(wait.asked) <= bound);
+        let mut waits = lock(&self.waits);
+        waits.retain(|&waiting, wait| waiting == waiter || now.saturating_sub(wait.asked) <= bound);
         if !room {
-            self.waits.remove(&waiter);
+            waits.remove(&waiter);
             return false;
         }
 
-        match self.waits.entry(waiter) {
+        match waits.entry(waiter) {
             Entry::Vacant(entry) => {
                 entry.insert(Wait {
                     since: now,
@@ -432,15 +558,9 @@ impl Router {
         }
     }
 
-    /// The starvation bound's fault of the deployment's schedule, which left the request of
-    /// waiter number `waiter` unrouted past it: its registration is taken down in the router's
-    /// registry, so the schedule it covered decides from now on, and every wait starts over under
-    /// it. `false` when no registration of the deployment's serves, which leaves the request
-    /// waiting.
-    fn take_down(&mut self, waiter: u64) -> bool {
-        let Some(served) = self.served.as_mut() else {
-            return false;
-        };
+    /// Unregisters the starved deployment schedule in `served` and records takedown for `epoch`
+    /// so every pooled instance of the same generation falls back consistently.
+    fn take_down(&self, epoch: u64, served: &mut Served, waiter: u64) -> bool {
         let registry = &mut served.registry;
         if !(registry.resolves_in_deployment(INTERFACE, KEY) && registry.unregister(INTERFACE, KEY))
         {
@@ -452,15 +572,23 @@ impl Router {
             "the deployment's schedule faulted on the request path: it left the request of \
              waiter {waiter} unrouted past starvation_timeout; the schedule it covered routes"
         );
-        self.waits.clear();
+        {
+            let mut pool = lock(&self.pool);
+            if pool.epoch == epoch {
+                pool.deployment_taken_down = true;
+                for idle in &mut pool.idle {
+                    if idle.registry.resolves_in_deployment(INTERFACE, KEY) {
+                        let _ = idle.registry.unregister(INTERFACE, KEY);
+                    }
+                }
+            }
+        }
+        lock(&self.waits).clear();
         true
     }
 
-    /// [`Self::ask`], and again after each call that ended without an answer: the call's lease
-    /// expired and the mount point fell back, so the implementation it covered decides, as long
-    /// as one is mounted. Each fault unmounts one registration, so the asking ends.
     fn decided(
-        &mut self,
+        served: &mut Served,
         config: &EngineConfig,
         slots: &[Slot],
         hits: &[u32],
@@ -469,19 +597,13 @@ impl Router {
         held: Option<usize>,
     ) -> Result<Option<usize>, Fault> {
         loop {
-            let unmounted = |served: Option<&Served>| {
-                served.map_or(0, |served| served.registry.taken_down().len())
-            };
-            let before = unmounted(self.served.as_ref());
-            let fault = match self.ask(config, slots, hits, id, fields, held) {
+            let before = served.registry.taken_down().len();
+            let fault = match Self::ask(served, config, slots, hits, id, fields, held) {
                 Ok(group) => return Ok(group),
                 Err(fault) => fault,
             };
-            let fell_back = unmounted(self.served.as_ref()) > before
-                && self
-                    .served
-                    .as_ref()
-                    .is_some_and(|served| served.registry.resolves(INTERFACE, KEY));
+            let fell_back = served.registry.taken_down().len() > before
+                && served.registry.resolves(INTERFACE, KEY);
             if !fell_back {
                 return Err(fault);
             }
@@ -490,7 +612,7 @@ impl Router {
     }
 
     fn ask(
-        &mut self,
+        served: &mut Served,
         config: &EngineConfig,
         slots: &[Slot],
         hits: &[u32],
@@ -498,8 +620,6 @@ impl Router {
         fields: Fields,
         held: Option<usize>,
     ) -> Result<Option<usize>, Fault> {
-        // What the base could not prepare is no answer of the schedule's: it routes nothing, and
-        // the next decision loads the registry again.
         let unprepared = |reason: String| Fault::Package(registry::Error::Load(reason));
         let mut inputs = Inputs {
             options: hlse::abi::encode(&options(config))
@@ -523,23 +643,12 @@ impl Router {
         }
         inputs.fields.insert(id, fields);
 
-        // The one request, waiting or running on the group that holds it, and the slots as
-        // groups are the routing decision's candidates.
         let request = View::new(ViewId(id), held);
         let budget = budget(config);
-        self.host.set_inputs(inputs);
+        served.host.set_inputs(inputs);
 
-        let served = self
-            .served
-            .as_mut()
-            .ok_or_else(|| unprepared("router registry unavailable".to_owned()))?;
-        // The decision's host time and fuel, from its lend to its checked answer, go to the
-        // process's routing account (`scheduler::cost::ROUTES`); what the registry ran before
-        // (its `main`s) is not this decision's fuel.
         let started = Instant::now();
         served.registry.take_fuel();
-        // Each call's failure is a `Fault::Package`, and each value outside the interface that
-        // the stub refuses a `Fault::Illegal`, as on a scheduler's step.
         let mut call = |method: u32, input: &[u8]| {
             served
                 .registry
@@ -655,14 +764,26 @@ fn room(slots: &[Slot], prompt: u32) -> bool {
         .any(|slot| slot.free.is_none_or(|free| free >= u64::from(prompt)))
 }
 
+/// Deterministic chained prefix-page hash (FNV-1a 64-bit with SplitMix64 avalanche), replacing
+/// process-randomized `DefaultHasher` so prefix hashes remain stable across restarts.
 fn chain(tokens: &[u32], page: u32) -> Vec<u64> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
     let page = page as usize;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut state = FNV_OFFSET;
     tokens
         .chunks_exact(page)
         .map(|chunk| {
-            chunk.hash(&mut hasher);
-            hasher.finish()
+            for &token in chunk {
+                state ^= u64::from(token);
+                state = state.wrapping_mul(FNV_PRIME);
+            }
+            // SplitMix64 finalizer for strong bit dispersion across hash buckets.
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
         })
         .collect()
 }
