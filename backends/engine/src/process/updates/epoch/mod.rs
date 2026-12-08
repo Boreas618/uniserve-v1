@@ -1555,10 +1555,6 @@ fn precopy_beside(
                 batch_segs,
                 "growing unshared cross-layout kv_rw for pre-copy demand"
             );
-            // Pre-copy grows co-resident with the serving predecessor: cap each batch to <= 32
-            // segments and activate closed-loop `6 * dt` (<= 14% duty) serialized `<= 8`-segment
-            // VMM slices so live serving decode never stalls behind a 128-segment grow burst.
-            let _pacing = crate::storage::pool::enter_live_grow_pacing();
             while cur_owned < target_owned {
                 let next_to = cur_owned.saturating_add(batch_segs).min(target_owned);
                 match binding.create_segments(&groups, rw_num, Some(next_to)) {

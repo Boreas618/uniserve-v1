@@ -35,6 +35,7 @@ pub(crate) fn packages() -> Arc<dyn ops::Packages> {
 pub(crate) struct Kernels {
     jobs: Jobs,
     device: platform::Device,
+    _scope: ops::ScopeGuard,
 }
 
 impl Kernels {
@@ -59,10 +60,17 @@ impl Kernels {
             target,
             name,
         )?;
-        ops::set_build(Arc::new(jobs.build().clone()));
+        let base_generation = engine::modules::generation(0);
+        let base_sources = Arc::clone(base_generation.sources());
+        let scope = ops::SourceScope::with_build_and_sources(
+            Some(Arc::new(jobs.build().clone())),
+            Some(base_sources),
+        );
+        let _scope = scope.enter();
         Ok(Self {
             jobs,
             device: platform::Device::new(DEVICE)?,
+            _scope,
         })
     }
 

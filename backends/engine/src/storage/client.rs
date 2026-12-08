@@ -42,11 +42,11 @@
 //! A rank makes no Storage Server call while it serves: only at startup, when the segments of
 //! its planes are given back or created again, and at its orderly close.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, bail};
 use platform::private::{AccountingGuard, StorageAccounting};
@@ -67,6 +67,7 @@ use crate::storage::capacity::CapacityPlanner;
 use crate::storage::exclusive::{
     CachePlaneRun, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
+use crate::storage::pool::local_copy::{LiveDeviceBuffer, host_buffers};
 
 /// The Storage Server a rank retains its storage at, and its deployment's claim there: what a
 /// rank's connection is made from ([`StorageClient::connect_rank`]).
@@ -191,6 +192,119 @@ impl StorageAccounting for ServingAccounting {
     }
 }
 
+/// Process-wide per-device multiplexer keeping `platform::private` accounting live across
+/// overlapping `EpochSlot`s inside one `hlse engine` host.
+///
+/// When an earlier epoch slot shuts down while a successor slot is still serving on `device`:
+/// 1. the retiring slot zeroes its own `StorageTag::Process` and `StorageTag::Private` entries at
+///    the Storage Server before its worker socket closes so `DisconnectProc` leaves `0` bytes in
+///    `lost` and immediately releases that retiring epoch's `ProcessQuota`;
+/// 2. the hub transfers active `StorageAccounting` ownership to the surviving slot and re-books
+///    current process/private bytes onto the surviving slot's `StorageClient`;
+/// 3. `platform::private`'s underlying `AccountingGuard` drops only when the last slot on `device`
+///    exits.
+struct DeviceAccountingHub {
+    device: DeviceId,
+    slots: Mutex<Vec<(u64, u64, Arc<ServingAccounting>)>>,
+    platform_guard: Mutex<Option<AccountingGuard>>,
+}
+
+impl DeviceAccountingHub {
+    fn for_device(device: DeviceId) -> Arc<Self> {
+        static HUBS: OnceLock<Mutex<BTreeMap<i32, Arc<DeviceAccountingHub>>>> = OnceLock::new();
+        let map = HUBS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = lock(map);
+        Arc::clone(guard.entry(device.0).or_insert_with(|| {
+            Arc::new(Self {
+                device,
+                slots: Mutex::new(Vec::new()),
+                platform_guard: Mutex::new(None),
+            })
+        }))
+    }
+
+    fn active(&self) -> platform::Result<Arc<ServingAccounting>> {
+        lock(&self.slots)
+            .last()
+            .map(|(_, _, backend)| Arc::clone(backend))
+            .ok_or_else(|| {
+                platform::Error::InvalidArgument(format!(
+                    "no active epoch slot accounting registered for {}",
+                    self.device
+                ))
+            })
+    }
+}
+
+impl StorageAccounting for DeviceAccountingHub {
+    fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
+        self.active()?.charge(device, bytes)
+    }
+
+    fn begin_window(&self, device: DeviceId) -> platform::Result<()> {
+        self.active()?.begin_window(device)
+    }
+
+    fn end_window(&self, device: DeviceId, tag: StorageTag, bytes: u64) -> platform::Result<()> {
+        self.active()?.end_window(device, tag, bytes)
+    }
+
+    fn reclaim(&self, device: DeviceId, bytes: u64) -> platform::Result<bool> {
+        self.active()?.reclaim(device, bytes)
+    }
+}
+
+static NEXT_ACCOUNTING_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// RAII accounting registration for one rank of one `EpochSlot` (or a standalone sanitizer child).
+pub(crate) struct SlotAccountingGuard(SlotAccountingKind);
+
+enum SlotAccountingKind {
+    /// Standalone non-MPS sanitizer process directly owning `platform::private::AccountingGuard`.
+    Standalone { _guard: AccountingGuard },
+    /// Co-resident serving `EpochSlot` registered in [`DeviceAccountingHub`].
+    Multiplexed {
+        hub: Arc<DeviceAccountingHub>,
+        token: u64,
+    },
+}
+
+impl Drop for SlotAccountingGuard {
+    fn drop(&mut self) {
+        let SlotAccountingKind::Multiplexed { hub, token } = &self.0 else {
+            return;
+        };
+        let (removed, survivor) = {
+            let mut slots = lock(&hub.slots);
+            let removed = slots
+                .iter()
+                .position(|(t, _, _)| *t == *token)
+                .map(|idx| slots.remove(idx).2);
+            let survivor = slots.last().map(|(_, _, b)| Arc::clone(b));
+            (removed, survivor)
+        };
+        // Zero the retiring slot's process/private reservations BEFORE its rank StorageClient
+        // disconnects so `StorageServer::DisconnectProc` records `0` `lost` bytes and immediately
+        // deducts that retiring session's `ProcessQuota`.
+        if let Some(retiring) = removed {
+            let _ = retiring.this.clear_slot_reservations(hub.device);
+        }
+        if let Some(survivor) = survivor {
+            // Re-book the live host process's current `Process` and `Private` bytes onto the
+            // surviving slot's StorageClient so the ledger stays exact with zero gap.
+            let private = platform::private::reserved_bytes(hub.device);
+            let process = platform::private::process_bytes(hub.device);
+            let _ =
+                survivor
+                    .this
+                    .sync_slot_reservations(hub.device, survivor.total, process, private);
+        } else {
+            // Last slot on this device exited: release the underlying `platform::private` hook.
+            drop(lock(&hub.platform_guard).take());
+        }
+    }
+}
+
 /// Dedicated Storage Server connection for a shadow sandbox worker's GPU, combining both private
 /// VMM allocations (`charge`) and driver-measured context/module bytes (`end_window`) into the
 /// single [`StorageTag::Sanitizer`] reservation (outside deployment quota, bounded by whole-GPU
@@ -260,6 +374,36 @@ struct State {
     /// Locations outside the rank's own whose copies it retains: another GPU of the host whose
     /// retained weights the rank's derivations read ([`StorageClient::record_retained_at`]).
     elsewhere: BTreeSet<Location>,
+    /// Live segmented [`Storage`] weak handles keyed by base VA so `restore_many` and
+    /// `import_existing_segments` can pin keepalives in [`host_buffers()`] without extending
+    /// storage lifetime past `Arena::drop`.
+    storages: HashMap<u64, Weak<Storage>>,
+    /// Registrations placed by this rank in [`host_buffers()`] for in-process zero-IPC P2P copies,
+    /// automatically unregistered on segment give-back or client drop.
+    buffer_tokens: HashMap<(Key, [u8; 16]), u64>,
+    /// Shared same-layout `kv_ro` views registered in the resident host's `SlabPool`, detached on
+    /// segment release or client drop.
+    shared_arenas: HashMap<(Key, [u8; 16]), platform::runtime::SharedArenaKey>,
+    /// Epoch owning this client's shared arena attachments.
+    epoch: u64,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        let registry = host_buffers();
+        for ((key, gpu), token) in self.buffer_tokens.drain() {
+            registry.unregister(key, gpu, token);
+        }
+        if !self.shared_arenas.is_empty()
+            && let Some(runtime) = crate::process::control::host::current_runtime()
+        {
+            let pool = runtime.slab_pool();
+            let epoch = platform::runtime::EpochId(self.epoch);
+            for (_, arena_key) in self.shared_arenas.drain() {
+                pool.detach_shared_arena(epoch, &arena_key);
+            }
+        }
+    }
 }
 
 impl State {
@@ -387,6 +531,10 @@ impl StorageClient {
                 retained: BTreeSet::new(),
                 retained_synced: false,
                 elsewhere: BTreeSet::new(),
+                storages: HashMap::new(),
+                buffer_tokens: HashMap::new(),
+                shared_arenas: HashMap::new(),
+                epoch,
             }),
             session: None,
             window_launch,
@@ -398,12 +546,16 @@ impl StorageClient {
     /// before `cuMemCreate` and every [`platform::private::MeasuredWindow`] serializes through a
     /// dedicated Storage Server connection without deadlocking on `self.state`.
     ///
-    /// If another rank in this process already registered `device`, returns `Ok(None)`.
+    /// Serving ranks register into the per-device [`DeviceAccountingHub`] (one entry per distinct
+    /// epoch on `device`) so co-resident `EpochSlot`s seamlessly share `platform::private` and a
+    /// retiring slot cleanly zeroes its own `ProcessQuota` without tearing down accounting for
+    /// surviving slots. Returns `Ok(None)` if another rank of the same epoch already registered
+    /// `device`.
     pub(crate) fn register_private_device(
         self: &Arc<Self>,
         device: DeviceId,
         tag: StorageTag,
-    ) -> Result<Option<AccountingGuard>> {
+    ) -> Result<Option<SlotAccountingGuard>> {
         let Some((socket, role)) = self.window_launch.clone() else {
             return Ok(None);
         };
@@ -411,28 +563,183 @@ impl StorageClient {
         let total = device.total_memory()?;
         let this = Arc::clone(self);
 
-        let guard = platform::private::register_if_unregistered(device, move || {
-            let dedicated = Client::connect(&socket, role)
-                .map_err(|error| platform::Error::InvalidArgument(error.to_string()))?;
-            let backend: Arc<dyn StorageAccounting> = match tag {
-                StorageTag::Sanitizer => Arc::new(ShadowAccounting {
+        if tag == StorageTag::Sanitizer {
+            let guard = platform::private::register_if_unregistered(device, move || {
+                let dedicated = Client::connect(&socket, role)
+                    .map_err(|error| platform::Error::InvalidArgument(error.to_string()))?;
+                Ok(Arc::new(ShadowAccounting {
                     gpu,
                     total,
                     private_bytes: AtomicU64::new(0),
                     driver_bytes: AtomicU64::new(0),
                     client: Mutex::new(dedicated),
-                }),
-                _ => Arc::new(ServingAccounting {
-                    this,
-                    tag,
-                    gpu,
-                    total,
-                    client: Mutex::new(dedicated),
-                }),
-            };
-            Ok(backend)
-        })?;
-        Ok(guard)
+                }) as Arc<dyn StorageAccounting>)
+            })?;
+            return Ok(guard.map(|guard| {
+                SlotAccountingGuard(SlotAccountingKind::Standalone { _guard: guard })
+            }));
+        }
+
+        let hub = DeviceAccountingHub::for_device(device);
+        if lock(&hub.slots)
+            .iter()
+            .any(|(_, epoch, _)| *epoch == self.epoch)
+        {
+            return Ok(None);
+        }
+        let dedicated = Client::connect(&socket, role)
+            .map_err(|error| storage_error("connecting dedicated accounting client", error))?;
+        let backend = Arc::new(ServingAccounting {
+            this,
+            tag,
+            gpu,
+            total,
+            client: Mutex::new(dedicated),
+        });
+        let token = NEXT_ACCOUNTING_TOKEN.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut slots = lock(&hub.slots);
+            if slots.iter().any(|(_, epoch, _)| *epoch == self.epoch) {
+                return Ok(None);
+            }
+            slots.push((token, self.epoch, backend));
+        }
+        {
+            let mut platform_guard = lock(&hub.platform_guard);
+            if platform_guard.is_none() {
+                let hub_backend: Arc<dyn StorageAccounting> =
+                    Arc::clone(&hub) as Arc<dyn StorageAccounting>;
+                match platform::private::register(device, hub_backend) {
+                    Ok(guard) => *platform_guard = Some(guard),
+                    Err(error) => {
+                        lock(&hub.slots).retain(|(t, _, _)| *t != token);
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+        Ok(Some(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
+            hub,
+            token,
+        })))
+    }
+
+    /// Zeroes this rank's `StorageTag::Process` and `StorageTag::Private` reservations on `device`
+    /// before closing a retiring `EpochSlot` inside a shared `hlse engine` host so
+    /// `StorageServer::DisconnectProc` records `0` `lost` bytes and immediately releases the
+    /// retiring epoch's `ProcessQuota`.
+    pub(crate) fn clear_slot_reservations(&self, device: DeviceId) -> Result<()> {
+        let total = device.total_memory().unwrap_or(0);
+        self.sync_slot_reservations(device, total, 0, 0)
+    }
+
+    /// Atomically updates `StorageTag::Process` and `StorageTag::Private` reservations on `device`.
+    fn sync_slot_reservations(
+        &self,
+        device: DeviceId,
+        total: u64,
+        process_bytes: u64,
+        private_bytes: u64,
+    ) -> Result<()> {
+        let mut state = lock(&self.state);
+        let gpu = state.gpu(device)?;
+        state
+            .client
+            .reserve(
+                gpu,
+                total,
+                None,
+                vec![
+                    (StorageTag::Process, process_bytes),
+                    (StorageTag::Private, private_bytes),
+                ],
+            )
+            .map_err(|error| storage_error("synchronizing slot reservations", error))?;
+        Ok(())
+    }
+
+    /// Reports completion (or Transfer Server fallback) of a same-PID [`Event::LocalCopy`] task
+    /// delegated to this engine head (`storage::Client::local_copy_done`).
+    pub(crate) fn local_copy_done(&self, number: u64, ok: bool, fallback: bool) -> Result<()> {
+        let mut state = lock(&self.state);
+        state
+            .client
+            .local_copy_done(number, ok, fallback)
+            .map_err(|error| storage_error("reporting local copy completion", error))
+    }
+
+    /// Registers a mapped KV segment part in the process-wide [`host_buffers()`] address table so
+    /// sibling co-resident epochs inside this `hlse engine` host can resolve same-PID `LocalCopy`
+    /// spans without IPC handle export/import.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "segment registration maps storage identity, device, VA range, and writability"
+    )]
+    fn register_segment_buffer(
+        state: &mut State,
+        key: Key,
+        gpu: [u8; 16],
+        device: DeviceId,
+        storage: &Arc<Storage>,
+        part_offset: u64,
+        part_len: u64,
+        dual_ro: bool,
+    ) {
+        if part_len == 0 {
+            return;
+        }
+        let read_ptr = storage.address().saturating_add(part_offset);
+        let write_ptr = if dual_ro {
+            storage
+                .write_lease_at(part_offset, part_len)
+                .ok()
+                .map(|lease| {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "base-private CopyEngine destination for in-process LocalCopy; \
+                                  never exposed to ops tensors or package handles"
+                    )]
+                    // SAFETY: `LiveDeviceBuffer` holds `Arc::clone(storage)` as its keepalive, so
+                    // the base-private VA stays reserved and valid while the registry entry lives.
+                    unsafe {
+                        lease.launch_address()
+                    }
+                })
+        } else {
+            None
+        };
+        let registry = host_buffers();
+        if let Some(prev) = state.buffer_tokens.remove(&(key, gpu)) {
+            registry.unregister(key, gpu, prev);
+        }
+        let keepalive: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::clone(storage) as Arc<dyn std::any::Any + Send + Sync>;
+        let token = registry.register_raw(
+            key,
+            LiveDeviceBuffer::new(device, gpu, read_ptr, write_ptr, part_len, keepalive),
+        );
+        state.buffer_tokens.insert((key, gpu), token);
+
+        if dual_ro && let Some(runtime) = crate::process::control::host::current_runtime() {
+            let arena_key = platform::runtime::SharedArenaKey::new(
+                device,
+                format!("kv_ro/{}", key.hex()),
+                part_len,
+            );
+            let epoch = platform::runtime::EpochId(state.epoch);
+            if let Some(prev) = state.shared_arenas.remove(&(key, gpu)) {
+                runtime.slab_pool().detach_shared_arena(epoch, &prev);
+            }
+            let view = platform::runtime::SharedArenaView::new(
+                arena_key.clone(),
+                read_ptr,
+                write_ptr,
+                part_len as usize,
+                Arc::clone(storage),
+            );
+            let _ = runtime.slab_pool().insert_shared_arena(epoch, view);
+            state.shared_arenas.insert((key, gpu), arena_key);
+        }
     }
 
     /// Updates a single process-owned ledger tag without changing the deployment's quota limit.
@@ -2025,7 +2332,7 @@ impl ExclusiveStorage for StorageClient {
                 if let Some(key) = key {
                     missing.push((plane_idx, part_idx, *key));
                 } else if config.dual {
-                    storage.create_segment_local(part_idx)?;
+                    storage.create_segment_local_pooled(part_idx, self.epoch, part.length)?;
                 } else {
                     storage.create_segment(part_idx)?;
                 }
@@ -2083,16 +2390,36 @@ impl ExclusiveStorage for StorageClient {
             }
 
             let mut out = Vec::with_capacity(configs.len());
-            for ((item, (storage, _)), created) in
-                fetched.into_iter().zip(imported).zip(created_flags)
+            for ((config, item), ((storage, _), created)) in configs
+                .iter()
+                .zip(fetched)
+                .zip(imported.into_iter().zip(created_flags))
             {
+                let gpu = state.gpu(config.device)?;
+                state
+                    .storages
+                    .insert(storage.address(), Arc::downgrade(&storage));
+                let mut part_offset = 0u64;
                 for (index, key) in item.keys.iter().enumerate() {
+                    let part = &config.parts[index];
+                    let part_len = part.length as u64;
                     if let Some(key) = key
                         && storage.segment_mapped(index)?
                     {
                         state.taken.insert(*key);
                         state.retained.insert(*key);
+                        Self::register_segment_buffer(
+                            state,
+                            *key,
+                            gpu,
+                            config.device,
+                            &storage,
+                            part_offset,
+                            part_len,
+                            part.kind == platform::SegmentKind::DualReadOnly,
+                        );
                     }
+                    part_offset += part_len;
                 }
                 out.push((storage, created));
             }
@@ -2161,6 +2488,16 @@ impl ExclusiveStorage for StorageClient {
             }
             let key = self.part_key(config.name, part, &gpu)?;
             state.taken.remove(&key);
+            if let Some(token) = state.buffer_tokens.remove(&(key, gpu)) {
+                host_buffers().unregister(key, gpu, token);
+            }
+            if let Some(arena_key) = state.shared_arenas.remove(&(key, gpu))
+                && let Some(runtime) = crate::process::control::host::current_runtime()
+            {
+                runtime
+                    .slab_pool()
+                    .detach_shared_arena(platform::runtime::EpochId(state.epoch), &arena_key);
+            }
             given.insert(key);
         }
 
@@ -2210,6 +2547,16 @@ impl ExclusiveStorage for StorageClient {
                 }
                 let key = self.part_key(config.name, part, &gpu)?;
                 state.taken.remove(&key);
+                if let Some(token) = state.buffer_tokens.remove(&(key, gpu)) {
+                    host_buffers().unregister(key, gpu, token);
+                }
+                if let Some(arena_key) = state.shared_arenas.remove(&(key, gpu))
+                    && let Some(runtime) = crate::process::control::host::current_runtime()
+                {
+                    runtime
+                        .slab_pool()
+                        .detach_shared_arena(platform::runtime::EpochId(state.epoch), &arena_key);
+                }
                 given.insert(key);
             }
         }
@@ -2263,7 +2610,7 @@ impl ExclusiveStorage for StorageClient {
                         continue;
                     }
                     if config.dual {
-                        storage.create_segment_local(part_idx)?;
+                        storage.create_segment_local_pooled(part_idx, self.epoch, part.length)?;
                     } else {
                         storage.create_segment(part_idx)?;
                     }
@@ -2300,6 +2647,31 @@ impl ExclusiveStorage for StorageClient {
             }
             Self::create_and_publish_segments(&mut state, restores, &requests)?;
 
+            for &(plane_idx, part_idx, key) in &requests {
+                let (config, storage) = restores[plane_idx];
+                let gpu = state.gpu(config.device)?;
+                if let Some(arc_storage) = state
+                    .storages
+                    .get(&storage.address())
+                    .and_then(Weak::upgrade)
+                {
+                    let part_offset: u64 = config.parts[..part_idx]
+                        .iter()
+                        .map(|p| p.length as u64)
+                        .sum();
+                    let part = &config.parts[part_idx];
+                    Self::register_segment_buffer(
+                        &mut state,
+                        key,
+                        gpu,
+                        config.device,
+                        &arc_storage,
+                        part_offset,
+                        part.length as u64,
+                        part.kind == platform::SegmentKind::DualReadOnly,
+                    );
+                }
+            }
             state.taken.extend(keys.iter().copied());
             state.retained.extend(keys);
             Ok(())
@@ -2410,6 +2782,32 @@ impl ExclusiveStorage for StorageClient {
         }
         {
             let mut state = lock(&self.state);
+            let gpu = state.gpu(config.device)?;
+            let arc_storage = state
+                .storages
+                .get(&storage.address())
+                .and_then(Weak::upgrade);
+            if let Some(arc_storage) = arc_storage {
+                for &(part_idx, _) in &imports {
+                    if let Some((_, key)) = wanted_keys.iter().find(|(idx, _)| *idx == part_idx) {
+                        let part_offset: u64 = config.parts[..part_idx]
+                            .iter()
+                            .map(|p| p.length as u64)
+                            .sum();
+                        let part = &config.parts[part_idx];
+                        Self::register_segment_buffer(
+                            &mut state,
+                            *key,
+                            gpu,
+                            config.device,
+                            &arc_storage,
+                            part_offset,
+                            part.length as u64,
+                            part.kind == platform::SegmentKind::DualReadOnly,
+                        );
+                    }
+                }
+            }
             state.taken.extend(kept_keys.iter().copied());
             state.retained.extend(kept_keys);
             if !skipped_keys.is_empty() {

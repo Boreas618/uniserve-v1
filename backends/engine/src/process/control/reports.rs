@@ -278,6 +278,7 @@ impl MainProcess {
             None => format!("the rank's device reports a sticky error: {error}"),
         };
         let fault = lifecycle::fault(proto::process::FaultKind::Device, error.to_string(), device);
+        self.sticky_fault = true;
         self.fail(reason, fault);
     }
 
@@ -298,6 +299,13 @@ impl MainProcess {
     pub(in crate::process) fn fail(&mut self, reason: String, report: proto::process::Report) {
         if self.lifecycle == Lifecycle::Failed {
             return;
+        }
+        if matches!(
+            &report.kind,
+            Some(report::Kind::Fault(fault))
+                if fault.kind == proto::process::FaultKind::Device as i32
+        ) {
+            self.sticky_fault = true;
         }
         tracing::error!(%reason, "the epoch fails");
         self.lifecycle = Lifecycle::Failed;

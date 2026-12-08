@@ -1427,7 +1427,7 @@ impl MainProcess {
         self.kept_numerics = None;
         // Every generation made from now on keys its packages' kernels by the committed sources.
         if let Some(sources) = self.trial_sources.take() {
-            ops::set_sources(sources);
+            crate::modules::kernels::set_slot_sources(sources);
         }
         // The shadow sandbox's baseline is the generation that serves.
         if let Some(sanitizer) = &self.sanitizer {
@@ -2629,8 +2629,6 @@ impl Job for GrowRoundJob {
             return GrowRoundOutcome::Done;
         }
 
-        let round_began = Instant::now();
-        let pacing = crate::storage::pool::enter_live_grow_pacing();
         let result = epoch::grow_round(
             &self.schedulers,
             &self.head,
@@ -2638,8 +2636,6 @@ impl Job for GrowRoundJob {
             self.round,
             &mut self.blocked_grants,
         );
-        let slept_in_slices = pacing.slept();
-        drop(pacing);
 
         match result {
             Ok((0, _)) => {
@@ -2664,19 +2660,10 @@ impl Job for GrowRoundJob {
                 GrowRoundOutcome::Done
             }
             Ok((_, _)) => {
-                let total_elapsed = round_began.elapsed();
-                let active_dt = total_elapsed.saturating_sub(slept_in_slices);
-                let mut pause =
-                    crate::storage::pool::live_grow_round_pause(total_elapsed, slept_in_slices);
-                if active_dt >= Duration::from_millis(250) {
-                    pause = pause.max(Duration::from_millis(500));
-                    self.round = self.round.min(4);
-                } else {
-                    self.round = self.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
-                }
+                self.round = self.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
                 GrowRoundOutcome::Continue {
                     next: Box::new(self),
-                    pause,
+                    pause: Duration::from_millis(10),
                 }
             }
             Err(error) => {

@@ -19,7 +19,7 @@ pub(crate) mod updates;
 
 pub use control::daemon::connect;
 pub(crate) use control::state_shared_memory;
-pub use control::{Failed, Start, run, serve};
+pub use control::{Failed, Start, run, run_host, serve};
 pub(crate) use sanitizer::run_sanitizer_worker;
 pub use topology::describe::describe;
 pub use topology::start::Engine;

@@ -310,9 +310,10 @@ fn prune_unused_entries<T>(
 /// What compiles and loads the modules of the process's devices.
 pub(crate) struct Compiler {
     jobs: Jobs,
-    /// The keys the revision the process starts for records: each is looked up in the cache's
-    /// roots by the key alone.
-    recorded: BTreeSet<Key>,
+    /// The keys the revision(s) hosted in this process record: each is looked up in the cache's
+    /// roots by the key alone. Guarded by a mutex so subsequent co-resident `EpochSlot`s can merge
+    /// their revision records without reinitializing the compiler or re-running `uv sync`.
+    recorded: Mutex<BTreeSet<Key>>,
     /// The key of every module the process loaded on any of its devices, which its reports state.
     loaded: Mutex<BTreeSet<Key>>,
     /// Modules loaded into each device's primary context. An entry no generation references any
@@ -446,49 +447,59 @@ fn meta_build() -> Arc<Build> {
     Arc::new(Build::new("meta", "meta", "meta"))
 }
 
-/// Makes the built-in kernels the process's base with modules keyed for no device, unless the
-/// start set a base: what a forward on the meta backend outside a serving start resolves in.
-pub(crate) fn ensure_base() {
-    if !ops::has_build() {
-        ops::set_build(meta_build());
-    }
-    serve_built_sources();
+/// Process-default fallback [`ops::SourceScope`] used by standalone tools, tests, and single-slot
+/// processes (`describe`, `sanitizer`) that did not enter a per-slot scope via
+/// [`ops::SourceScope::enter`]. Multi-slot `EngineHost` epochs each create their own isolated
+/// [`ops::SourceScope`] via [`open_scope`] and enter it on every slot thread.
+fn fallback_scope() -> &'static ops::SourceScope {
+    static FALLBACK_SCOPE: std::sync::OnceLock<ops::SourceScope> = std::sync::OnceLock::new();
+    FALLBACK_SCOPE.get_or_init(ops::SourceScope::new)
 }
 
-/// Makes the kernel sources the packages of `launch` record those every generation of the process
-/// keys its packages' kernels by, from now on: what a start does before anything of it makes a
-/// generation (a runner's graphs, a model's opening), so no generation keys a kernel by sources
-/// the launch does not state. Setting them again for the same launch reads nothing new.
+/// Returns the active [`ops::SourceScope`] for the calling thread: the entered epoch slot's scope
+/// when present, or the standalone fallback scope otherwise.
+pub(crate) fn active_scope() -> ops::SourceScope {
+    ops::current_scope().unwrap_or_else(|| fallback_scope().clone())
+}
+
+/// Updates the active slot scope's kernel sources (called when a generation update commits).
+pub(crate) fn set_slot_sources(sources: Arc<ops::compute::Sources>) {
+    active_scope().set_sources(sources);
+}
+
+/// Makes the built-in kernels the active scope's base with modules keyed for no device, unless
+/// the scope already holds a build: what a forward on the meta backend outside a serving start
+/// resolves in.
+pub(crate) fn ensure_base() {
+    let scope = active_scope();
+    if !scope.has_build() {
+        scope.set_build(meta_build());
+    }
+    if ops::current_scope().is_none() {
+        serve_built_sources(&scope);
+    }
+}
+
+/// Loads `launch`'s kernel sources into the calling thread's active [`ops::SourceScope`].
 ///
 /// # Errors
 ///
 /// A kernel source the host does not hold by the digest the launch records.
 pub(crate) fn serve(launch: &EngineArgs) -> Result<()> {
-    if STARTED.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(());
-    }
     let config = &launch.engine_config;
     let sources = super::sources(&config.builtins, config.package.as_ref(), None)
         .context("reading the kernel sources of the epoch's packages")?;
-    ops::set_sources(Arc::new(sources));
-    STARTED.store(true, std::sync::atomic::Ordering::Release);
+    active_scope().set_sources(Arc::new(sources));
     Ok(())
 }
 
-/// Whether a start set the process's kernel sources: those its launch's packages record.
-static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The kernel directories whose sources the process serves outside a start.
+/// The kernel directories whose sources the standalone fallback scope serves outside a start.
 static SERVED: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
-/// Outside a start (a test, a tool), the kernel sources every generation keys its packages'
-/// kernels by are those of the modules the process built ([`registry::built_kernel_directories`]),
-/// read again whenever it built a module of other path packages. The process computes with the
-/// tree's built-in packages there, so they are built first. A start's are its launch's.
-fn serve_built_sources() {
-    if STARTED.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
+/// Outside a slot start (a test, a tool), populates `scope` with the kernel sources of the
+/// modules the process built ([`registry::built_kernel_directories`]), read again whenever it
+/// built a module of other path packages.
+fn serve_built_sources(scope: &ops::SourceScope) {
     if let Err(error) = registry::tree_builtins() {
         tracing::warn!(%error, "the tree's built-in packages did not build");
     }
@@ -505,7 +516,7 @@ fn serve_built_sources() {
             tracing::warn!(%error, directory = %directory.display(), "a kernel directory did not read");
         }
     }
-    ops::set_sources(Arc::new(ops::compute::Sources::of(files.iter().map(
+    scope.set_sources(Arc::new(ops::compute::Sources::of(files.iter().map(
         |(package, file, text)| (package.as_str(), file.as_str(), text.as_str()),
     ))));
     *served = built;
@@ -540,7 +551,7 @@ fn read_directory(
 /// here, so none resolves its calls in an empty registry.
 pub fn generation(number: u64) -> ops::Generation {
     ensure_base();
-    ops::Generation::new(number)
+    active_scope().generation(number)
 }
 
 /// Sets the process's base for the epoch `launch` starts, and returns the compiler of its
@@ -568,8 +579,30 @@ pub(crate) fn start(
 ) -> Result<Option<Arc<Compiler>>> {
     serve(launch)?;
     if meta || launch.devices.is_empty() {
-        ops::set_build(meta_build());
+        active_scope().set_build(meta_build());
         return Ok(None);
+    }
+
+    if let Some(existing) = COMPILER.get() {
+        let recorded = launch
+            .module_keys
+            .iter()
+            .map(|key| Key::parse(key))
+            .collect::<builder::Result<BTreeSet<Key>>>()
+            .context("the module keys the revision records")?;
+        let added = {
+            let mut guard = service::lock(&existing.recorded);
+            let before = guard.len();
+            guard.extend(recorded);
+            guard.len() - before
+        };
+        active_scope().set_build(Arc::new(existing.jobs.build().clone()));
+        tracing::info!(
+            added,
+            cached_images = service::lock(&existing.images).1.len(),
+            "reusing resident process compiler and loaded module cache for co-resident epoch slot"
+        );
+        return Ok(Some(Arc::clone(existing)));
     }
 
     let mut models = BTreeSet::new();
@@ -630,7 +663,7 @@ pub(crate) fn start(
         "the revision's record names the modules its engines loaded"
     );
 
-    ops::set_build(Arc::new(jobs.build().clone()));
+    active_scope().set_build(Arc::new(jobs.build().clone()));
     // A process starts one epoch over devices of one model: their properties are every kernel's.
     let _ = PROPERTIES.set(Properties {
         capability,
@@ -638,7 +671,7 @@ pub(crate) fn start(
     });
     let compiler = Arc::new(Compiler {
         jobs,
-        recorded,
+        recorded: Mutex::new(recorded),
         loaded: Mutex::new(BTreeSet::new()),
         images: Mutex::new((0, HashMap::new())),
         staged: StageCache::new(),
@@ -1000,7 +1033,7 @@ impl Compiler {
         let mut missing_indices = Vec::new();
 
         for (index, (key, hit)) in keys.iter().zip(cached).enumerate() {
-            let recorded = self.recorded.contains(key);
+            let recorded = service::lock(&self.recorded).contains(key);
             if let Some(directory) = hit {
                 if recorded {
                     by_record += 1;

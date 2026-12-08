@@ -143,30 +143,30 @@ impl ModelRunner {
             .context("reading which cross-group served devices reach the rank's KV cache")
     }
 
-    /// The bytes of each allocation of the rank's cache planes on `device`, a segment's part of
-    /// one column: the device's allocation granularity, times the fewest power of two that keeps
-    /// the caches of every device the process serves within their share of the driver's mappings
-    /// ([`CACHE_MAPPINGS`]).
+    /// The bytes of each allocation of the rank's cache planes on `device`, unified with the
+    /// resident runtime's adaptive coarse slab size (`SlabPool::slab_bytes(device)` -> `128 MiB` on
+    /// GB200, `64 MiB` on H100, `16 MiB` on 24 GiB GPUs).
     ///
-    /// Each allocation is mapped for `device` and every peer that reaches it
-    /// ([`Self::peers`]), and every device the process serves maps a cache of its own, so a
-    /// process of `d` devices that reach each other takes `d²` mappings for each allocation size
-    /// of cache: one granularity is the allocation of a process of one device, and four devices
-    /// of 186 GB each take allocations of eight granularities. A segment (`memory::pool::
-    /// segments`) is the fewest units whose part of each column fills one such allocation.
+    /// A segment (`storage::pool::segments`) is the fewest units whose part of each column fills
+    /// one such slab, so every KV plane segment matches a pooled physical slab 1:1 with zero VMM
+    /// mapping explosion and zero `cuMemCreate` / `cuMemRelease` on epoch handoff.
     ///
     /// # Errors
     ///
-    /// When the driver cannot state the device's granularity, its bytes or its peers.
+    /// When the driver cannot state the device's granularity or total memory.
     pub(crate) fn segment_granularity(&self, device: DeviceId) -> Result<u64> {
+        if let Some(runtime) = crate::process::control::host::current_runtime()
+            && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
+        {
+            return Ok(bytes as u64);
+        }
         let granularity = granularity(device)?;
-        let served = self.launch.devices.len().max(1) as u64;
-        let reach = 1 + self.peers(device)?.len() as u64;
         let total = device
             .total_memory()
             .with_context(|| format!("reading device {}'s bytes", device.0))?;
-
-        Ok(segment_bytes(granularity, total, (served, reach)))
+        let bytes = platform::runtime::adaptive_slab_bytes(total, granularity as usize)
+            .with_context(|| format!("computing device {}'s adaptive slab size", device.0))?;
+        Ok(bytes as u64)
     }
 
     /// The layout of the rank's arena for `model` (step 5): the pages of every context the model
@@ -684,8 +684,14 @@ pub(crate) fn unreserved(
     let (quota, _) = client.usage(device)?;
     let (held, kept) = client.scope_bytes(device)?;
     let memory = device.memory_info()?;
+    // Resident free slabs parked in this host's `SlabPool` are unmapped physical memory owned by
+    // this process and immediately reusable without driver allocation, so add their exact byte
+    // count to `cuMemGetInfo::free`.
+    let slab_free = crate::process::control::host::current_runtime()
+        .map_or(0, |runtime| runtime.slab_pool().stats(device).free_bytes);
+    let effective_free = memory.free.saturating_add(slab_free);
 
-    let planner = client.capacity_planner(&quota, kept, local, memory.free)?;
+    let planner = client.capacity_planner(&quota, kept, local, effective_free)?;
     let (now, alone) = (planner.unreserved_now(), planner.unreserved_alone());
 
     // A rank of a group that states its own share holds no more of the GPU than it, whatever
@@ -792,32 +798,6 @@ pub(crate) fn pool_granularity(device: DeviceId) -> Result<u64> {
     Ok(granularity as u64)
 }
 
-/// The mappings of device storage the CUDA driver grants one process, an allocation mapped for
-/// `n` devices taking `n` of them: the mapping past the last is refused as out of memory
-/// (`cuMemSetAccess`) whatever the devices hold. Measured on GB200: a process mapped 130,703
-/// allocations of 2 MiB, each for four devices, and was refused the next.
-const PROCESS_MAPPINGS: u64 = 1 << 19;
-
-/// The share of [`PROCESS_MAPPINGS`] the KV caches of a process's devices take: the rest maps
-/// their weights, graph pools, buffers and the libraries' own storage.
-const CACHE_MAPPINGS: u64 = PROCESS_MAPPINGS / 2;
-
-/// The bytes of each allocation of a cache plane on a device of `total` bytes and an allocation
-/// granularity of `granularity` bytes, in a process whose `served` devices each map a cache whose
-/// every allocation is mapped for `reach` devices: the granularity times the fewest power of two
-/// whose allocations of every device's cache, a device's bytes each at the most, take at most
-/// [`CACHE_MAPPINGS`] mappings.
-fn segment_bytes(granularity: u64, total: u64, (served, reach): (u64, u64)) -> u64 {
-    let granularity = granularity.max(1);
-    let allocations = (CACHE_MAPPINGS / (served.max(1) * reach.max(1))).max(1);
-    let multiple = total
-        .div_ceil(allocations)
-        .div_ceil(granularity)
-        .next_power_of_two();
-
-    granularity * multiple
-}
-
 /// The size and alignment unit of the exportable allocations of `device`, which a pool's mapping
 /// and a segment's every part take whole.
 pub(crate) fn granularity(device: DeviceId) -> Result<u64> {
@@ -905,23 +885,24 @@ mod tests {
         CacheLayout::new(&contexts, 64, DType::BF16).unwrap()
     }
 
-    /// A process of one device maps each arena allocation once and takes one granularity a
-    /// segment; a process of four GB200s that reach each other maps each four times on each of
-    /// four arenas, and takes the fewest power of two of granularities whose mappings of four
-    /// whole devices stay within the arenas' share of the driver's: eight, where one granularity
-    /// would take 1.5 million of the driver's 524,288.
+    /// `segment_granularity` delegates to the resident runtime's adaptive slab size (`128 MiB` on
+    /// GB200, `64 MiB` on H100, `16 MiB` on 24 GiB GPUs), keeping coarse physical slabs 1:1 with KV
+    /// segments across all co-resident epochs.
     #[test]
-    fn a_cache_allocation_keeps_the_process_s_caches_within_the_driver_s_mappings() {
-        const GB200: u64 = 197_897_748_480;
-        let mappings = |bytes: u64, devices: u64| devices * devices * GB200.div_ceil(bytes);
-
-        assert_eq!(segment_bytes(GRANULARITY, GB200, (1, 1)), GRANULARITY);
-        assert!(mappings(GRANULARITY, 4) > PROCESS_MAPPINGS);
-
-        let four = segment_bytes(GRANULARITY, GB200, (4, 4));
-        assert_eq!(four, 8 * GRANULARITY);
-        assert!(mappings(four, 4) <= CACHE_MAPPINGS);
-        assert!(mappings(four / 2, 4) > CACHE_MAPPINGS);
+    fn segment_granularity_matches_adaptive_slab_bytes() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(
+            platform::runtime::adaptive_slab_bytes(192 * GIB, GRANULARITY as usize).unwrap(),
+            128 << 20
+        );
+        assert_eq!(
+            platform::runtime::adaptive_slab_bytes(80 * GIB, GRANULARITY as usize).unwrap(),
+            64 << 20
+        );
+        assert_eq!(
+            platform::runtime::adaptive_slab_bytes(24 * GIB, GRANULARITY as usize).unwrap(),
+            16 << 20
+        );
     }
 
     /// A unit of the arena costs its bytes and the written flags of its pages; the start makes

@@ -48,6 +48,11 @@ pub struct Args {
     /// does.
     #[arg(long, value_name = "FD")]
     pub lifeline: Option<i32>,
+    /// The descriptor of the supervising daemon's Unix socketpair control channel
+    /// (`proto::HOST_CONTROL_OPTION`), used to multiplex same-build `EpochSlot`s inside this
+    /// resident `hlse engine` host (`ToHost` / `FromHost`).
+    #[arg(long, value_name = "FD", hide = true)]
+    pub host_control: Option<i32>,
     /// The descriptor of the specification of a colocated sanitizer the engine starts
     /// (`crate::process::sanitizer`): a sealed file holding the sanitizer's launch. The process
     /// is then the sanitizer, not an engine.
@@ -102,6 +107,7 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
 /// epoch until its daemon commands it down.
 fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     let lifeline = args.lifeline.map(take_lifeline).transpose()?;
+    let host_control = args.host_control.map(take_host_control).transpose()?;
     let descriptor = args
         .launch
         .context("an engine is started with the descriptor of its launch (--launch)")?;
@@ -115,7 +121,7 @@ fn serve(args: &Args, levels: &logging::Levels) -> Result<()> {
     exit_reason::report_panics();
     // Once the log is up, to report a failure: it starts the C allocator's threads.
     crate::heap::start();
-    crate::run(launch)
+    crate::run_host(launch, host_control)
 }
 
 /// The description of an epoch update's target on this host (`crate::describe`): its input read
@@ -183,6 +189,15 @@ fn read_launch(descriptor: i32) -> Result<proto::config::EngineArgs> {
 fn take_lifeline(descriptor: i32) -> Result<std::os::fd::OwnedFd> {
     service::take_inherited_fd(descriptor)
         .with_context(|| format!("taking the lifeline descriptor {descriptor}"))
+}
+
+/// Takes the host-control Unix socketpair descriptor (`--host-control`) inherited from the
+/// supervising daemon and wraps it as a [`service::Connection`].
+fn take_host_control(descriptor: i32) -> Result<service::Connection> {
+    let fd = service::take_inherited_fd(descriptor)
+        .with_context(|| format!("taking the host-control descriptor {descriptor}"))?;
+    service::Connection::new(std::os::unix::net::UnixStream::from(fd))
+        .with_context(|| format!("wrapping host-control descriptor {descriptor}"))
 }
 
 /// Ends this process once its supervisor is gone: the end of the lifeline's pipe

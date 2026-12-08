@@ -317,7 +317,7 @@ pub(crate) struct LoadedRank {
     /// RAII guard keeping this rank's device private-VMM budget callback and exclusive
     /// measurement window hook registered while the rank lives; `None` for a meta start or a
     /// secondary rank sharing an already-registered device.
-    pub(crate) private: Option<Arc<platform::private::AccountingGuard>>,
+    pub(crate) private: Option<Arc<crate::storage::client::SlotAccountingGuard>>,
     /// Primary CUDA context retained during Step 1 when startup preload deferred on OOM; kept
     /// alive through `open_ranks` until streams and pools take over retention.
     pub(crate) _context: Option<platform::PrimaryContext>,
@@ -642,9 +642,11 @@ pub(crate) fn load_ranks_with_hook(
                 .context("a rank of this process has no share of the host's manifest")?;
             let weights_loaded = weights_loaded.clone();
             let rank = model_runner.rank();
+            let slot_ctx = crate::process::control::host::SlotContext::current();
             let handle = std::thread::Builder::new()
                 .name(format!("rank-load-{index}"))
                 .spawn_scoped(scope, move || {
+                    let _ctx = slot_ctx.enter();
                     load_rank(
                         model_runner,
                         host,
@@ -1117,9 +1119,11 @@ fn load_rank(
         std::thread::scope(|scope| -> Result<_> {
             let model_runner_ref = &model_runner;
             let experts_ref = &experts;
+            let meta_ctx = crate::process::control::host::SlotContext::current();
             let meta_thread = std::thread::Builder::new()
                 .name(format!("rank-meta-{}", model_runner_ref.rank()))
                 .spawn_scoped(scope, move || {
+                    let _ctx = meta_ctx.enter();
                     let planned = MetaWeights::new();
                     let meta = model_runner_ref
                         .load_text(&planned, experts_ref)
@@ -1625,10 +1629,12 @@ fn load_rank(
             (Some(compiler), true) => {
                 let rank_num = model_runner.rank();
                 let module_keys_ref = &module_keys;
+                let compile_ctx = crate::process::control::host::SlotContext::current();
                 Some(
                     std::thread::Builder::new()
                         .name(format!("rank-compile-{rank_num}"))
                         .spawn_scoped(scope, move || {
+                            let _ctx = compile_ctx.enter();
                             let staged = compiler
                                 .prepare_load(device, module_keys_ref)
                                 .context("staging the rank's kernels")?;
@@ -2264,13 +2270,16 @@ fn profile_media(
             .collect()
     };
 
+    let media_ctx = crate::process::control::host::SlotContext::current();
     let found = std::thread::scope(|scope| -> Result<Vec<_>> {
         let mut threads = Vec::with_capacity(count.saturating_sub(1));
         for index in 1..count {
             let share = share(index);
+            let ctx = media_ctx.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("rank-media-profile-{index}"))
                 .spawn_scoped(scope, move || -> Result<_> {
+                    let _ctx = ctx.enter();
                     let instance = model_runner
                         .load_text(&weights::MetaWeights::new(), experts)
                         .context("loading an instance of the epoch's model from its checkpoint's headers")?;
@@ -2415,12 +2424,17 @@ fn profile_instances(
         Ok(runner)
     };
 
+    let instance_ctx = crate::process::control::host::SlotContext::current();
     std::thread::scope(|scope| {
         let mut threads = Vec::with_capacity(count);
         for index in 0..count {
+            let ctx = instance_ctx.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("rank-instance-{}", index + 1))
-                .spawn_scoped(scope, instance)
+                .spawn_scoped(scope, move || {
+                    let _ctx = ctx.enter();
+                    instance()
+                })
                 .context("starting a thread of the rank's profile instances")?;
             threads.push(thread);
         }

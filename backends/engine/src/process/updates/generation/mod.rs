@@ -121,7 +121,7 @@ enum Plan {
 /// Makes generation `generation` of kernels ready beside the serving one on every worker
 /// (`Prepare`, the architecture documentation), and returns, for a generation of other graph
 /// options, the kernel sources of its packages, which every generation made once
-/// it committed starts from (`ops::set_sources`).
+/// it committed starts from (`crate::modules::kernels::set_slot_sources`).
 ///
 /// Every call a launch table of the devices names the modules its kernel reached (`ops::call`):
 /// those a device's serving generation lacks are compiled through the compile cache and loaded on

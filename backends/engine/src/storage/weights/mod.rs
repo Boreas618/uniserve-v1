@@ -97,6 +97,7 @@ use crate::storage::allocation::Storage;
 use crate::storage::client::{StorageClient, byte_tensor};
 use crate::storage::manifest;
 use crate::storage::offload::{HostLayers, Plan, Scope};
+use crate::storage::pool::local_copy::{BufferRegistration, LiveDeviceBuffer, host_buffers};
 pub(crate) use crate::storage::storage_key;
 use service::lock;
 
@@ -129,9 +130,21 @@ struct Mapping {
     offset: u64,
     /// The weight's length in bytes, as its record states it.
     length: u64,
+    /// RAII registration in the process-wide [`host_buffers()`] table so co-resident `EpochSlot`s
+    /// resolve this weight's live VA directly for zero-IPC P2P derivation.
+    registration: Option<Arc<BufferRegistration>>,
 }
 
 impl Mapping {
+    fn new(storage: Arc<Storage>, offset: u64, length: u64) -> Self {
+        Self {
+            storage,
+            offset,
+            length,
+            registration: None,
+        }
+    }
+
     /// The device address of the weight's first byte.
     fn address(&self) -> u64 {
         self.storage.address() + self.offset
@@ -1032,13 +1045,11 @@ impl WeightStore {
 
             // The mapping the replacement was published through ends with `source`: its
             // address is one nothing reads, and the allocation lives on behind the serving
-            // address.
-            state.mapped.insert(
+            // address. Drop `target.registration` and re-register under `replacement_key`.
+            self.insert_mapped(
+                &mut state,
                 replacement_key,
-                Mapping {
-                    length: source.length,
-                    ..target
-                },
+                Mapping::new(target.storage, target.offset, source.length),
             );
             released.insert(serving_key);
         }
@@ -1179,13 +1190,37 @@ impl WeightStore {
         let Some(mapping) = self.fetch(key)? else {
             return Ok(None);
         };
-        state.mapped.insert(key, mapping.clone());
+        let mapping = self.insert_mapped(state, key, mapping);
         state.from_store += 1;
         Ok(Some(mapping))
     }
 
-    /// Maps the weight the Storage Server retains under `key` read-only on the store's device;
-    /// `None` when it holds nothing under the key.
+    /// Registers `mapping` in the process-wide [`host_buffers()`] table when it backs live device
+    /// memory (for zero-IPC intra-host weight derivation) and stores it under `key` in `state`.
+    fn insert_mapped(&self, state: &mut State, key: Key, mut mapping: Mapping) -> Mapping {
+        if mapping.length > 0 && mapping.storage.device().is_some() {
+            let keepalive: Arc<dyn std::any::Any + Send + Sync> =
+                Arc::clone(&mapping.storage) as Arc<dyn std::any::Any + Send + Sync>;
+            let reg = host_buffers().register(
+                key,
+                LiveDeviceBuffer::new(
+                    self.device,
+                    self.gpu,
+                    mapping.address(),
+                    None,
+                    mapping.length,
+                    keepalive,
+                ),
+            );
+            mapping.registration = Some(Arc::new(reg));
+        }
+        let cloned = mapping.clone();
+        state.mapped.insert(key, mapping);
+        cloned
+    }
+
+    /// Maps `key` read-only on this device if the Storage Server holds it; returns `None` when no
+    /// epoch has published it there.
     fn fetch(&self, key: Key) -> Result<Option<Mapping>> {
         // A read-only store maps only what the server retained when it was made.
         if self
@@ -1243,11 +1278,7 @@ impl WeightStore {
             )));
         }
 
-        Ok(Some(Mapping {
-            storage,
-            offset: tensor.offset,
-            length,
-        }))
+        Ok(Some(Mapping::new(storage, tensor.offset, length)))
     }
 
     /// Publishes the host bytes `bytes` under `key`, placed as `replaced` lies when it names a
@@ -1328,7 +1359,7 @@ impl WeightStore {
                     length,
                 )?;
                 let tensor = self.tensor(&mapping, key, shape)?;
-                state.mapped.insert(storage_key, mapping);
+                let _ = self.insert_mapped(&mut state, storage_key, mapping);
                 return Ok(tensor);
             }
             drop(state);
@@ -1354,14 +1385,10 @@ impl WeightStore {
                     return Err(error);
                 }
             };
-            let mapping = Mapping {
-                storage: ro,
-                offset: 0,
-                length: length as u64,
-            };
+            let mapping = Mapping::new(ro, 0, length as u64);
             let tensor = self.tensor(&mapping, key, shape)?;
             let mut state = lock(&self.state);
-            state.mapped.insert(storage_key, mapping);
+            let _ = self.insert_mapped(&mut state, storage_key, mapping);
             state.ephemeral_storages.insert(storage_key, storage_id);
             return Ok(tensor);
         }
@@ -1387,7 +1414,7 @@ impl WeightStore {
         };
 
         let tensor = self.tensor(&mapping, key, shape)?;
-        state.mapped.insert(storage_key, mapping);
+        let _ = self.insert_mapped(&mut state, storage_key, mapping);
         state.published += 1;
         Ok(tensor)
     }
@@ -1518,11 +1545,7 @@ impl WeightStore {
             Sharing::Shared,
         ));
 
-        Ok(Mapping {
-            storage,
-            offset: offset as u64,
-            length: length as u64,
-        })
+        Ok(Mapping::new(storage, offset as u64, length as u64))
     }
 
     /// Reserves an aligned range of `length` bytes inside an unpublished shared Storage Server
@@ -1598,11 +1621,7 @@ impl WeightStore {
             Protection::ReadOnly,
         )?;
         pack.keys.insert(key);
-        Ok(Mapping {
-            storage,
-            offset: offset as u64,
-            length: length as u64,
-        })
+        Ok(Mapping::new(storage, offset as u64, length as u64))
     }
 
     /// Allocates an unpublished whole-granularity Storage Server allocation for a read-only store
@@ -2088,11 +2107,7 @@ impl WeightStore {
                         index,
                         storage_key,
                         storage_id,
-                        Mapping {
-                            storage: ro,
-                            offset: 0,
-                            length: length as u64,
-                        },
+                        Mapping::new(ro, 0, length as u64),
                     ));
                 }
                 Target::Packed {
@@ -2134,7 +2149,7 @@ impl WeightStore {
 
         let mut state = lock(&self.state);
         for (storage_key, mapping) in published_own {
-            state.mapped.insert(storage_key, mapping);
+            let _ = self.insert_mapped(&mut state, storage_key, mapping);
             state.published += 1;
         }
         for (index, pack_index, storage_key, offset, length) in packed_finish {
@@ -2144,7 +2159,7 @@ impl WeightStore {
                 .map_err(|error| refusal(key, error))?;
             state.packed += 1;
             state.published += 1;
-            state.mapped.insert(storage_key, mapping.clone());
+            let mapping = self.insert_mapped(&mut state, storage_key, mapping);
             resolved[index] = Some(mapping);
         }
         for (index, pack_index, storage_key, offset, length) in readonly_packed_finish {
@@ -2152,11 +2167,11 @@ impl WeightStore {
             let mapping = self
                 .finish_ephemeral_packed(&mut state, pack_index, storage_key, offset, length)
                 .map_err(|error| refusal(key, error))?;
-            state.mapped.insert(storage_key, mapping.clone());
+            let mapping = self.insert_mapped(&mut state, storage_key, mapping);
             resolved[index] = Some(mapping);
         }
         for (index, storage_key, storage_id, mapping) in readonly_own_finish {
-            state.mapped.insert(storage_key, mapping.clone());
+            let mapping = self.insert_mapped(&mut state, storage_key, mapping);
             state.ephemeral_storages.insert(storage_key, storage_id);
             resolved[index] = Some(mapping);
         }

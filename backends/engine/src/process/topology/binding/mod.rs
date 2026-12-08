@@ -251,7 +251,9 @@ pub(crate) struct Rank {
     pub stream: Stream,
     /// RAII guard keeping this device's private VMM budget callback and exclusive measurement
     /// window hook registered for the life of the rank.
-    pub _private: Option<Arc<platform::private::AccountingGuard>>,
+    /// Keeps this rank's private VMM and measurement-window accounting hook registered until the
+    /// rank closes (multiplexed across co-resident `EpochSlot`s on the same GPU).
+    pub _private: Option<Arc<crate::storage::client::SlotAccountingGuard>>,
     /// How the rank loads its model.
     pub model: Arc<dyn ModelLoad>,
     /// The weights the rank serves, in its load's order, each with whether the model writes it
@@ -560,7 +562,10 @@ fn share(fractions: &BTreeMap<u32, f64>, rank: u32) -> Result<f64> {
 
 fn room_of(rank: &Rank) -> Result<Room> {
     let (quota, _) = rank.client.usage(rank.device)?;
-    let free = rank.device.memory_info()?.free;
+    let slab_free = crate::process::control::host::current_runtime().map_or(0, |runtime| {
+        runtime.slab_pool().stats(rank.device).free_bytes
+    });
+    let free = rank.device.memory_info()?.free.saturating_add(slab_free);
 
     Ok(Room::of(&quota, free, rank.client.epoch()))
 }

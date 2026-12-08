@@ -2437,131 +2437,9 @@ pub(crate) struct SplitRestore {
 }
 
 /// Maximum segments restored and mapped/parked in one `driver_gate` slice inside
-/// [`SplitRestore::run`]: keeps each CUDA VMM `cuMemImport` + `cuMemMap` + `cuMemSetAccess` +
-/// `park_range` burst to ~6-8 ms on GB200 so `BipartiteGate` Side A (`cuGraphLaunch` decode)
-/// interleaves smoothly between slices instead of stalling for 1-2 s on 256-segment grows.
+/// Maximum segments processed per chunk inside [`SplitRestore::run`] so concurrent serving steps
+/// interleave cleanly through the single in-process `driver_gate`.
 const GROW_CHUNK_SEGMENTS: usize = 8;
-
-/// Closed-loop duty-cycle pacing for live-serving incremental `GrowRoundJob` (`#866`/`#868`):
-/// while active (`LIVE_GROW_PACING > 0`), at most ONE local rank enters a `<= 8`-segment VMM
-/// slice at a time (`LIVE_GROW_SLICE_GATE`), measures its exact wall duration `dt`, and sets a
-/// process-wide quiet window `6 * dt` (clamped to `[6 ms, 100 ms]`, `<= 14%` duty cycle)
-/// enforced OUTSIDE every mutex and CUDA driver gate so live serving decode receives >= 86%
-/// hardware time. Cold startup (`settle_warm`), `wake`, and `precopy_beside` never enter this
-/// guard and run at full unthrottled speed.
-static LIVE_GROW_PACING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static LIVE_GROW_SLICE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static LIVE_GROW_NEXT_SLICE: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
-static LIVE_GROW_SLEPT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-const LIVE_GROW_SLICE_MIN_PAUSE: std::time::Duration = std::time::Duration::from_millis(6);
-const LIVE_GROW_SLICE_MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
-const LIVE_GROW_ROUND_MIN_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
-const LIVE_GROW_ROUND_MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// Scoped RAII guard activating closed-loop `6 * dt` duty-cycle pacing for [`SplitRestore::run`]
-/// during a live-serving `GrowRoundJob` round and tracking exact inter-slice sleep spent within
-/// that round.
-pub(crate) struct LiveGrowPacingGuard {
-    slept_start_ns: u64,
-}
-
-impl LiveGrowPacingGuard {
-    /// Exact inter-slice sleep duration already observed across rank threads since this guard
-    /// was entered.
-    pub(crate) fn slept(&self) -> std::time::Duration {
-        let now_ns = LIVE_GROW_SLEPT_NS.load(std::sync::atomic::Ordering::Relaxed);
-        std::time::Duration::from_nanos(now_ns.saturating_sub(self.slept_start_ns))
-    }
-}
-
-impl Drop for LiveGrowPacingGuard {
-    fn drop(&mut self) {
-        LIVE_GROW_PACING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-/// Enters live-serving incremental grow pacing for the lifetime of the returned guard.
-pub(crate) fn enter_live_grow_pacing() -> LiveGrowPacingGuard {
-    LIVE_GROW_PACING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    LiveGrowPacingGuard {
-        slept_start_ns: LIVE_GROW_SLEPT_NS.load(std::sync::atomic::Ordering::Relaxed),
-    }
-}
-
-/// Whether live-serving incremental grow pacing is currently active.
-fn is_live_grow_paced() -> bool {
-    LIVE_GROW_PACING.load(std::sync::atomic::Ordering::Acquire) > 0
-}
-
-/// Closed-loop `6 * dt` inter-slice quiet pause for one live-serving VMM slice (`<= 14%` duty).
-pub(crate) fn live_grow_slice_pause(dt: std::time::Duration) -> std::time::Duration {
-    dt.saturating_mul(6)
-        .clamp(LIVE_GROW_SLICE_MIN_PAUSE, LIVE_GROW_SLICE_MAX_PAUSE)
-}
-
-/// Closed-loop `6 * dt` inter-round quiet pause (`[10 ms, 200 ms]`) after subtracting sleep
-/// already elapsed between slices inside the same round, while keeping a `10 ms` floor between
-/// `GrowRoundJob` dispatches off `Lane::Serial`.
-pub(crate) fn live_grow_round_pause(
-    total_elapsed: std::time::Duration,
-    slept_in_slices: std::time::Duration,
-) -> std::time::Duration {
-    let active_dt = total_elapsed.saturating_sub(slept_in_slices);
-    let target_quiet = active_dt
-        .saturating_mul(6)
-        .clamp(LIVE_GROW_ROUND_MIN_PAUSE, LIVE_GROW_ROUND_MAX_PAUSE);
-    target_quiet
-        .saturating_sub(slept_in_slices)
-        .max(LIVE_GROW_ROUND_MIN_PAUSE)
-}
-
-/// Executes one `<= 8`-segment VMM slice: runs directly when unpaced (cold startup / wake /
-/// precopy), or serializes across local ranks behind `LIVE_GROW_SLICE_GATE` with a lock-free
-/// `4 * dt` global quiet gap between slices when live-serving grow pacing is active.
-fn run_grow_slice<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    if !is_live_grow_paced() {
-        return f();
-    }
-    let _gate = loop {
-        let wait = {
-            let next = LIVE_GROW_NEXT_SLICE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            next.and_then(|t| t.checked_duration_since(std::time::Instant::now()))
-        };
-        if let Some(d) = wait {
-            let before = std::time::Instant::now();
-            std::thread::sleep(d);
-            LIVE_GROW_SLEPT_NS.fetch_add(
-                before.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        let guard = LIVE_GROW_SLICE_GATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let again = {
-            let next = LIVE_GROW_NEXT_SLICE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            next.and_then(|t| t.checked_duration_since(std::time::Instant::now()))
-        };
-        if again.is_none() {
-            break guard;
-        }
-        drop(guard);
-    };
-    let began = std::time::Instant::now();
-    let res = f();
-    let pause = live_grow_slice_pause(began.elapsed());
-    let mut next = LIVE_GROW_NEXT_SLICE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *next = Some(std::time::Instant::now() + pause);
-    res
-}
 
 impl SplitRestore {
     /// The held-segment count to commit once [`Self::run`] succeeds.
@@ -2598,12 +2476,9 @@ impl SplitRestore {
         };
 
         // Unsegmented dual `kv_rw` restores (`column = 3`, `!self.dual_ro && self.dual_storage`)
-        // pass the full batch to `owner.restore_segments` in ONE call when unpaced (such as
-        // `precopy_beside` on a parked target) so `StorageClient` submits ONE `AllocateBatch`
-        // (triggering one coarse `Event::Reclaim` for the full 512 MiB batch). During live-serving
-        // `GrowRoundJob` pacing, every `<= 8`-segment slice runs serialized across ranks under
-        // `run_grow_slice` so live decode keeps >= 80% hardware time.
-        let batch_allocate_whole = self.dual_storage && !self.dual_ro && !is_live_grow_paced();
+        // pass the full batch to `owner.restore_segments` in ONE call so `StorageClient` acquires
+        // slabs / submits one `AllocateBatch` in a single round-trip.
+        let batch_allocate_whole = self.dual_storage && !self.dual_ro;
 
         if let Some(park_front) = self.park_into_free {
             let mut created: Vec<usize> = Vec::with_capacity(self.indices.len());
@@ -2632,7 +2507,7 @@ impl SplitRestore {
                 if park_front {
                     runs.reverse();
                 }
-                let slice_res: Result<()> = run_grow_slice(|| {
+                let slice_res: Result<()> = (|| {
                     if !batch_allocate_whole {
                         owner.restore_segments(&config, &self.storage, chunk)?;
                         created.extend_from_slice(chunk);
@@ -2643,7 +2518,7 @@ impl SplitRestore {
                         parked += len;
                     }
                     Ok(())
-                });
+                })();
                 if let Err(error) = slice_res {
                     if parked > 0 {
                         let _ = self.storage.release_parked(parked, park_front);
@@ -2653,7 +2528,7 @@ impl SplitRestore {
                     }
                     return Err(error);
                 }
-                if ci + 1 < chunk_count && !is_live_grow_paced() {
+                if ci + 1 < chunk_count {
                     std::thread::yield_now();
                 }
             }
@@ -2676,7 +2551,7 @@ impl SplitRestore {
         let chunk_count = self.indices.len().div_ceil(GROW_CHUNK_SEGMENTS);
         for (ci, chunk) in self.indices.chunks(GROW_CHUNK_SEGMENTS).enumerate() {
             let chunk_start = offset;
-            let slice_res: Result<u64> = run_grow_slice(|| {
+            let slice_res: Result<u64> = (|| {
                 if !batch_allocate_whole {
                     owner.restore_segments(&config, &self.storage, chunk)?;
                     created.extend_from_slice(chunk);
@@ -2697,7 +2572,7 @@ impl SplitRestore {
                 }
                 filled.wait()?;
                 Ok(pos)
-            });
+            })();
             match slice_res {
                 Ok(next_offset) => offset = next_offset,
                 Err(error) => {
@@ -2714,7 +2589,7 @@ impl SplitRestore {
                     return Err(error);
                 }
             }
-            if ci + 1 < chunk_count && !is_live_grow_paced() {
+            if ci + 1 < chunk_count {
                 std::thread::yield_now();
             }
         }
@@ -3846,51 +3721,5 @@ mod tests {
             .map(|s| s.ordinal)
             .collect();
         assert_eq!(after_grows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-    }
-
-    #[test]
-    fn live_grow_pacing_enforces_six_x_duty_cycle_bounds_and_refcount() {
-        use std::time::Duration;
-
-        use super::{
-            enter_live_grow_pacing, is_live_grow_paced, live_grow_round_pause,
-            live_grow_slice_pause,
-        };
-
-        assert!(!is_live_grow_paced());
-        assert_eq!(
-            live_grow_slice_pause(Duration::from_millis(0)),
-            Duration::from_millis(6)
-        );
-        assert_eq!(
-            live_grow_slice_pause(Duration::from_millis(5)),
-            Duration::from_millis(30)
-        );
-        assert_eq!(
-            live_grow_slice_pause(Duration::from_millis(50)),
-            Duration::from_millis(100)
-        );
-
-        assert_eq!(
-            live_grow_round_pause(Duration::from_millis(20), Duration::ZERO),
-            Duration::from_millis(120)
-        );
-        assert_eq!(
-            live_grow_round_pause(Duration::from_millis(100), Duration::ZERO),
-            Duration::from_millis(200)
-        );
-        assert_eq!(
-            live_grow_round_pause(Duration::from_millis(200), Duration::from_millis(160)),
-            Duration::from_millis(40)
-        );
-        assert_eq!(
-            live_grow_round_pause(Duration::from_millis(200), Duration::from_millis(195)),
-            Duration::from_millis(10)
-        );
-
-        let guard = enter_live_grow_pacing();
-        assert!(is_live_grow_paced());
-        drop(guard);
-        assert!(!is_live_grow_paced());
     }
 }

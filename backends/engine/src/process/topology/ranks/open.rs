@@ -90,15 +90,20 @@ pub(crate) fn open_ranks(
         regions.push(Some((rw, ro)));
     }
 
+    let open_ctx = crate::process::control::host::SlotContext::current();
     let opened: Vec<(Segments, Option<Segments>)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
         for (index, (rank, region)) in ranks.iter_mut().zip(&regions).enumerate() {
             let spec = region
                 .as_ref()
                 .map(|((_, rw), ro)| (*rw, ro.as_ref().map(|(_, ro)| *ro)));
+            let ctx = open_ctx.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("rank-open-{index}"))
-                .spawn_scoped(scope, move || open_rank(rank, spec))
+                .spawn_scoped(scope, move || {
+                    let _ctx = ctx.enter();
+                    open_rank(rank, spec)
+                })
                 .context("starting a rank's opening")?;
             handles.push(handle);
         }
