@@ -1909,9 +1909,11 @@ impl Scheduler {
                     if req.is_some() {
                         // Dropping a lent owner may drop published shared blocks in `ro` from
                         // `refs == 2` to `refs == 1` (cache-only, no `Completion::Freed`), so
-                        // re-enable the one-shot `evict_past(0)` pass to unpin tail segments.
+                        // re-enable the one-shot `evict_past(0)` pass and refresh progress time so
+                        // active handoff imports finish without mid-cutover eviction interference.
                         drain.lent_evicted.clear();
                         drain.lent_shrunk = false;
+                        drain.lent_progress_at = Some(Instant::now());
                     }
                     req
                 });

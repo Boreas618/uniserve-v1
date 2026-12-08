@@ -262,6 +262,13 @@ const CATALOGUE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// the drain's deadline in time.
 const DRAIN_TICK: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// How long a lending shrinking drain waits without any `Completion::Returned` progress before
+/// running an eager mid-handoff `evict_past(0)` + tail-shrink pass (`Scheduler::give_back`): long
+/// enough that a healthy cross-layout cutover imports all lent requests without suffering a
+/// single-threaded `BufferPool::evict_past` freeze or concurrent VMM `SplitRelease`, while still
+/// breaking a tight-memory catch-22 automatically if the successor genuinely stalls for space.
+const LENT_GIVE_BACK_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
 /// the deadline, or lends what still runs then; the reply is owed once it holds no request and
 /// every lend it made ended, and with `shrink` once every arena of the scheduler's groups
@@ -309,6 +316,9 @@ struct Drain {
     /// Whether the lending drain already ran a tail-shrink pass for the current `lent` set;
     /// cleared when `Completion::Returned` releases a lent owner.
     lent_shrunk: bool,
+    /// Last instant a lending drain entered the all-lent state or saw a `Completion::Returned`
+    /// reduce `lent`: gates premature mid-cutover `give_back()` (`LENT_GIVE_BACK_GRACE`).
+    lent_progress_at: Option<Instant>,
 }
 
 /// Wire payload, arena byte needs, and latency timestamps of an active handoff import whose
@@ -1401,6 +1411,7 @@ impl Scheduler {
                     giving: Vec::new(),
                     lent_evicted: HashSet::new(),
                     lent_shrunk: false,
+                    lent_progress_at: None,
                 });
                 self.expand_take(ExpandInput::SetDraining { draining: true });
                 self.end_waiting(cause);
@@ -1703,6 +1714,7 @@ impl Scheduler {
             now: registry::clock::now(),
         });
         self.perform();
+        self.give_back();
         self.retry_drain_shrink(false);
         self.retry_mapped_shrink();
         self.respond_to_drain();
@@ -2155,6 +2167,20 @@ impl Scheduler {
         // actually drops below `bytes`).
         if drain.lend && self.serving.drained() && !drain.lent.is_empty() {
             if drain.lent_shrunk {
+                return;
+            }
+            // Defer mid-cutover `evict_past(0)` + tail shrink while lent owners are actively
+            // returning so the old engine neither freezes the single-threaded BufferPool loop nor
+            // contends on CUDA VMM locks during the successor's cutover `Import`/`LocalCopy` wave.
+            // If `lent` stalls with zero `Completion::Returned` progress past
+            // `LENT_GIVE_BACK_GRACE`, break the tight-memory catch-22 automatically.
+            let stalled = if let Some(drain) = self.draining.as_mut() {
+                let since = *drain.lent_progress_at.get_or_insert_with(Instant::now);
+                since.elapsed() >= LENT_GIVE_BACK_GRACE
+            } else {
+                false
+            };
+            if !stalled {
                 return;
             }
             let mut started_evict = false;
@@ -5935,6 +5961,110 @@ mod drain_tests {
         assert!(
             wave2_demoting > 0 && wave2_demoting <= expected_wave,
             "second refill wave must advance incrementally within the same bounded window (<={expected_wave}), got {wave2_demoting}"
+        );
+    }
+
+    /// Regression for cross-layout cutover freeze (`P0-2`): during a shrinking lending drain,
+    /// `give_back()` must NOT eagerly issue `Resize(0)` (`BufferPool::evict_past`) while lent
+    /// owners are actively returning; once `drain.lent` stalls past `LENT_GIVE_BACK_GRACE`, it
+    /// breaks a tight-memory catch-22 cleanly, and once the last `Completion::Returned` arrives it
+    /// enters the final shrink immediately.
+    #[test]
+    fn lending_drain_defers_give_back_during_active_cutover_and_breaks_stall() {
+        let (mut sched, mut pool, _submitted, _mapped) = make_scheduler();
+        let cached_key = Key([0x99; 32]);
+        finish_initial_listing(&mut sched, &mut pool, vec![(cached_key, 0, 16, 0, 1, 0)]);
+
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+        // Enter the drained serving state (`self.serving.drained() == true`), then simulate an
+        // active shrinking lending drain right after all running requests were lent
+        // (`!drain.lent.is_empty()`).
+        sched.take(Input::Drain {
+            deadline: Some(0),
+            lend: true,
+            fallback: None,
+            wave_limit: Some(usize::MAX),
+        });
+        sched.perform();
+        assert!(sched.serving.drained());
+
+        let lent_a = OwnerId(42);
+        let lent_b = OwnerId(43);
+        let mut lent = HashMap::new();
+        lent.insert(lent_a, 777);
+        lent.insert(lent_b, 778);
+        sched.draining = Some(Drain {
+            reply: reply_tx,
+            cause: MigrationCause::Drain,
+            lent,
+            shrink: true,
+            lend: true,
+            flushing: false,
+            flushed_published: false,
+            flushed_aside: false,
+            shrinking: None,
+            retry_shrink: Vec::new(),
+            retry_shrink_at: None,
+            giving: Vec::new(),
+            lent_evicted: HashSet::new(),
+            lent_shrunk: false,
+            lent_progress_at: None,
+        });
+
+        // Immediately after lending completes, `step()` -> `give_back()` MUST defer `Resize(0)` so
+        // the old engine never freezes the BufferPool loop during the successor's cutover wave.
+        sched.step();
+        let immediate = drain_requests(&mut pool);
+        assert!(
+            immediate
+                .iter()
+                .all(|(_, req)| !matches!(req, Request::Resize { .. })),
+            "active cutover must not emit eager Resize(0) while lent owners are returning: {immediate:?}"
+        );
+        let armed = sched
+            .draining
+            .as_ref()
+            .and_then(|d| d.lent_progress_at)
+            .expect("give_back arms lent_progress_at on first entry");
+
+        // Age `lent_progress_at` near the deadline, then simulate `Completion::Returned` for
+        // `lent_a`: progress refreshes `lent_progress_at` and keeps `Resize(0)` deferred while
+        // `lent_b` is still returning.
+        let near_stale = armed - LENT_GIVE_BACK_GRACE + Duration::from_millis(5);
+        sched.draining.as_mut().unwrap().lent_progress_at = Some(near_stale);
+        push_completion(
+            &mut pool,
+            RequestId(0),
+            Completion::Returned { owner: lent_a },
+        );
+        sched.step();
+        let after_progress = drain_requests(&mut pool);
+        assert!(
+            after_progress
+                .iter()
+                .all(|(_, req)| !matches!(req, Request::Resize { .. })),
+            "active Completion::Returned progress must keep give_back deferred: {after_progress:?}"
+        );
+        assert!(
+            sched
+                .draining
+                .as_ref()
+                .and_then(|d| d.lent_progress_at)
+                .is_some_and(|t| t > near_stale),
+            "Completion::Returned must refresh lent_progress_at"
+        );
+
+        // If `Completion::Returned` stalls past `LENT_GIVE_BACK_GRACE` (tight-memory catch-22),
+        // `step()` -> `give_back()` breaks the stall automatically by issuing `Resize(0)`.
+        sched.draining.as_mut().unwrap().lent_progress_at =
+            Some(Instant::now() - LENT_GIVE_BACK_GRACE - Duration::from_millis(5));
+        sched.step();
+        let stalled = drain_requests(&mut pool);
+        assert!(
+            stalled
+                .iter()
+                .any(|(_, req)| matches!(req, Request::Resize { arena: 0, bytes: 0 })),
+            "stalled tight-memory catch-22 must emit Resize(0) after LENT_GIVE_BACK_GRACE: {stalled:?}"
         );
     }
 }
