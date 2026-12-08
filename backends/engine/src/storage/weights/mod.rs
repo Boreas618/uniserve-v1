@@ -157,35 +157,109 @@ impl Mapping {
     }
 }
 
-/// An allocation small weights are packed into, until their tensor records are published in it.
-struct Pack {
-    /// The number the Storage Server gave the allocation it created, which the put names.
-    storage: u64,
-    /// The allocation's writable mapping, which the weights are copied in through.
-    written: Arc<Storage>,
-    /// The descriptor the server granted the allocation with, which each weight's mapping
-    /// imports.
-    descriptor: OwnedFd,
-    /// The byte ranges its weights take.
-    taken: Vec<Range<usize>>,
-    /// The records of its weights, published with the allocation.
-    tensors: Vec<TensorRecord>,
+/// Whether a shared pack allocation holds retained weights published on [`WeightStore::finish`]
+/// or unpublished candidate-only weights freed once every key in it is forgotten or the store ends.
+enum PackEntries {
+    Retained(Vec<TensorRecord>),
+    Ephemeral(BTreeSet<Key>),
 }
 
-/// A shared Storage Server allocation holding small (`< granularity`) candidate-only weights
-/// loaded into a read-only store ([`WeightStore::new_readonly`], e.g. an in-place drafter such as
-/// `mtp.*` verified by the sanitizer). Never published under any tensor key; freed via
-/// [`WeightStore::free_storages`] once every weight placed in it is forgotten or the store drops.
-struct EphemeralPack {
+impl PackEntries {
+    /// Removes any forgotten keys from this pack; returns `true` when an ephemeral pack is now
+    /// empty and its backing Storage Server allocation should be freed.
+    fn retain_unforgotten(&mut self, released: &BTreeSet<Key>) -> bool {
+        match self {
+            Self::Retained(tensors) => {
+                tensors.retain(|tensor| !released.contains(&tensor.key));
+                false
+            }
+            Self::Ephemeral(keys) => {
+                keys.retain(|key| !released.contains(key));
+                keys.is_empty()
+            }
+        }
+    }
+}
+
+/// A shared granularity-sized Storage Server allocation small (`< granularity`) weights are
+/// packed into, parameterized by [`PackEntries`] across retained and read-only ephemeral stores.
+struct Pack {
+    /// The number the Storage Server gave the allocation it created.
     storage: u64,
+    /// The allocation's writable mapping, which weights are copied in through.
     written: Arc<Storage>,
-    descriptor: OwnedFd,
+    /// The descriptor the server granted the allocation with, shared across read-only weight
+    /// mappings created outside `WeightStore::state`.
+    descriptor: Arc<OwnedFd>,
+    /// The byte ranges its weights take.
     taken: Vec<Range<usize>>,
-    keys: BTreeSet<Key>,
+    /// Retained tensor records awaiting `finish()` or ephemeral keys awaiting `forget()`/`close()`.
+    entries: PackEntries,
+}
+
+impl Pack {
+    fn is_retained(&self) -> bool {
+        matches!(self.entries, PackEntries::Retained(_))
+    }
+
+    fn retain_unforgotten(&mut self, released: &BTreeSet<Key>) -> bool {
+        self.entries.retain_unforgotten(released)
+    }
+}
+
+/// A reserved byte slot inside a shared [`Pack`] allocation, carrying cloned handles so writes,
+/// stream synchronization, and read-only VMM mapping execute without holding `WeightStore::state`.
+struct ReservedPackSlot {
+    storage: u64,
+    offset: usize,
+    written: Arc<Storage>,
+    descriptor: Arc<OwnedFd>,
+}
+
+/// A newly allocated whole-granularity Storage Server allocation mapped writable for population.
+struct WritableAllocation {
+    storage: u64,
+    descriptor: OwnedFd,
+    bytes: usize,
+    written: Arc<Storage>,
+}
+
+/// One output target prepared for [`WeightStore::derive_replacing`].
+enum DeriveTarget {
+    /// Output was already retained; write into private scratch so read-only storage is never
+    /// written, then keep the existing mapping.
+    Existing {
+        mapping: Mapping,
+        scratch: Arc<Storage>,
+    },
+    /// Small output (`< granularity`) reserved inside a shared [`Pack`] (retained or ephemeral).
+    Packed {
+        slot: ReservedPackSlot,
+        storage_key: Key,
+        length: usize,
+    },
+    /// Whole-granularity output backed by its own [`WritableAllocation`] (retained or ephemeral).
+    Own {
+        alloc: WritableAllocation,
+        storage_key: Key,
+        length: usize,
+    },
+}
+
+impl DeriveTarget {
+    fn write_lease(&self, length: usize) -> Result<platform::Lease> {
+        let len = length as u64;
+        match self {
+            Self::Existing { scratch, .. } => Ok(scratch.lease().slice(0, len)?),
+            Self::Packed { slot, .. } => Ok(slot.written.lease().slice(slot.offset as u64, len)?),
+            Self::Own { alloc, .. } => Ok(alloc.written.lease().slice(0, len)?),
+        }
+    }
 }
 
 /// A table a model writes after its load ([`weights::RetainedWeights::writable`]): device storage of
 /// this process alone, under the key the load asked it by.
+#[derive(Clone)]
 struct Written {
     key: WeightKey,
     storage: Arc<Storage>,
@@ -199,14 +273,12 @@ struct Written {
 struct State {
     /// Every weight this rank has mapped on the device, by the key of the device's copy.
     mapped: BTreeMap<Key, Mapping>,
-    /// The shared allocations of the weights packed since the last [`WeightStore::finish`].
+    /// Shared granularity-sized allocations for small (`< granularity`) weights: retained packs
+    /// awaiting [`WeightStore::finish`], or ephemeral packs for read-only stores.
     packs: Vec<Pack>,
     /// Unpublished Storage Server allocations backing whole-granularity candidate-only weights
     /// loaded into a read-only store (`WeightStore::new_readonly`).
     ephemeral_storages: BTreeMap<Key, u64>,
-    /// Shared unpublished Storage Server allocations backing small (`< granularity`)
-    /// candidate-only weights loaded into a read-only store.
-    ephemeral_packs: Vec<EphemeralPack>,
     /// The tables the serving model writes after its load, released when a replacement commits.
     serving_tables: Option<Vec<Written>>,
     /// Writable tables allocated during the load currently in progress.
@@ -576,7 +648,8 @@ impl WeightStore {
     }
     /// Ends the load: publishes the shared allocations of the weights packed since the last
     /// call and returns the weights the load reached, in its order, each with whether the
-    /// model writes it after the load.
+    /// model writes it after the load. All Storage Server IPC, GPU stream synchronization,
+    /// readback, and launch-fingerprint registration execute outside `self.state`.
     ///
     /// A packed weight is retained only from here on: until its allocation is published, a
     /// reader of another process misses it.
@@ -590,67 +663,98 @@ impl WeightStore {
         if let Some(layers) = self.offload.get() {
             layers.finish()?;
         }
-        let mut state = lock(&self.state);
 
-        // Each pack's storage was created, and counted by the GPU's quota, when the pack began
-        // ([`Self::pack`]); the put names it, and one that holds no weight is given back by it.
-        for pack in std::mem::take(&mut state.packs) {
-            let keys: Vec<Key> = pack.tensors.iter().map(|tensor| tensor.key).collect();
-            self.client.put(
-                "publishing an allocation of packed weights",
-                vec![pack.storage],
-                pack.tensors,
+        let (retained_packs, loaded_tables, serving_tables, order, manifest_entries, prev_manifest) = {
+            let mut state = lock(&self.state);
+            let mut retained_packs = Vec::new();
+            let mut remaining_packs = Vec::new();
+            for pack in std::mem::take(&mut state.packs) {
+                if pack.is_retained() {
+                    retained_packs.push(pack);
+                } else {
+                    remaining_packs.push(pack);
+                }
+            }
+            state.packs = remaining_packs;
+
+            let loaded_tables = std::mem::take(&mut state.loading_tables);
+            let serving_tables = state.serving_tables.clone();
+            let order = std::mem::take(&mut state.order);
+            let manifest_entries = if self.readonly.is_none() {
+                let mut listed = BTreeSet::new();
+                let mut retained = Vec::new();
+                for (key, writable) in &order {
+                    if *writable || self.offloaded(key).is_some() {
+                        continue;
+                    }
+                    let record = self.key(key);
+                    if !state.mapped.contains_key(&record) {
+                        continue;
+                    }
+                    if listed.insert(record) {
+                        retained.push((key.clone(), record));
+                    }
+                }
+                retained
+            } else {
+                Vec::new()
+            };
+            let prev_manifest = state.manifest;
+            (
+                retained_packs,
+                loaded_tables,
+                serving_tables,
+                order,
+                manifest_entries,
+                prev_manifest,
+            )
+        };
+
+        // Each retained pack's storage was created, and counted by the GPU's quota, when the pack
+        // began ([`Self::reserve_pack_slot`]); the put names it, and an empty pack is given back.
+        for pack in retained_packs {
+            if let PackEntries::Retained(tensors) = pack.entries {
+                let keys: Vec<Key> = tensors.iter().map(|tensor| tensor.key).collect();
+                self.client.put(
+                    "publishing an allocation of packed weights",
+                    vec![pack.storage],
+                    tensors,
+                )?;
+                self.client.record_retained(keys);
+            }
+        }
+
+        self.equate(&loaded_tables, serving_tables.as_deref())?;
+        let new_manifest = self.prepare_manifest(prev_manifest, &manifest_entries)?;
+
+        let superseded_manifest = {
+            let mut state = lock(&self.state);
+            if state.serving_tables.is_none() {
+                state.serving_tables = Some(loaded_tables);
+            } else {
+                state.staged_tables = Some(loaded_tables);
+            }
+            new_manifest.and_then(|key| state.manifest.replace(key))
+        };
+        if let Some(previous) = superseded_manifest {
+            self.client.end_retention(
+                &BTreeSet::from([previous]),
+                "releasing a superseded weights manifest",
             )?;
-            self.client.record_retained(keys);
         }
-
-        let loaded_tables = std::mem::take(&mut state.loading_tables);
-        self.equate(&loaded_tables, state.serving_tables.as_deref())?;
-        if state.serving_tables.is_none() {
-            state.serving_tables = Some(loaded_tables);
-        } else {
-            state.staged_tables = Some(loaded_tables);
-        }
-
-        let order = std::mem::take(&mut state.order);
-        self.retain_manifest(&mut state, &order)?;
 
         Ok(order)
     }
 
-    /// Retains the manifest of the weights `order` names that this store maps on its device
-    /// ([`manifest`]): host bytes beside the weights, under the name the copy manifest reads the
-    /// source epochs of weights by, and ends the retention of the manifest it retained before,
-    /// when that one differs. A manifest of the same records another epoch retains already is
-    /// retained by this store's epoch as it is ([`manifest::key`]). A weight the model writes after the load or an offloaded layer
-    /// stack holds in host storage lies on no device of a source and is not listed; a read-only
-    /// store publishes nothing.
-    ///
-    /// # Errors
-    ///
-    /// When a weight's layout cannot be stated, or the Storage Server refuses the manifest's
-    /// storage or its put.
-    fn retain_manifest(&self, state: &mut State, order: &[(WeightKey, bool)]) -> Result<()> {
-        if self.readonly.is_some() {
-            return Ok(());
-        }
-
-        let mut listed = BTreeSet::new();
-        let mut retained = Vec::new();
-        for (key, writable) in order {
-            if *writable || self.offloaded(key).is_some() {
-                continue;
-            }
-            let record = self.key(key);
-            if !state.mapped.contains_key(&record) {
-                continue;
-            }
-            if listed.insert(record) {
-                retained.push((key, record));
-            }
-        }
-        if retained.is_empty() {
-            return Ok(());
+    /// Retains or publishes the weights manifest for `retained` without holding `self.state`,
+    /// returning `Some(key)` when the active manifest key changed from `prev_manifest`.
+    fn prepare_manifest(
+        &self,
+        prev_manifest: Option<Key>,
+        retained: &[(WeightKey, Key)],
+    ) -> Result<Option<Key>> {
+        if self.readonly.is_some() || retained.is_empty() {
+            return Ok(None);
         }
 
         // The manifest's key follows from the records alone (`manifest::key`), so the manifest
@@ -658,8 +762,8 @@ impl WeightStore {
         // the one it replaces) is found by its key and retained for this store's epoch by the
         // get, without stating the layout of every weight again.
         let key = manifest::key(retained.iter().map(|(_, record)| *record));
-        if state.manifest == Some(key) {
-            return Ok(());
+        if prev_manifest == Some(key) {
+            return Ok(None);
         }
         let host = Location::Host { numa_node: None };
         let (found, _) = self.client.get(
@@ -671,16 +775,9 @@ impl WeightStore {
         if found.tensors.iter().any(|tensor| tensor.key == key) {
             self.client.record_retained([key]);
         } else {
-            self.publish_manifest(key, &retained)?;
+            self.publish_manifest(key, retained)?;
         }
-
-        if let Some(previous) = state.manifest.replace(key) {
-            self.client.end_retention(
-                &BTreeSet::from([previous]),
-                "releasing a superseded weights manifest",
-            )?;
-        }
-        Ok(())
+        Ok(Some(key))
     }
 
     /// Publishes the manifest of the weights `retained` (each its key and the record its copy on
@@ -691,10 +788,10 @@ impl WeightStore {
     ///
     /// When a weight's layout cannot be stated, or the Storage Server refuses the manifest's
     /// storage or its put.
-    fn publish_manifest(&self, key: Key, retained: &[(&WeightKey, Key)]) -> Result<()> {
+    fn publish_manifest(&self, key: Key, retained: &[(WeightKey, Key)]) -> Result<()> {
         let storages = retained
             .iter()
-            .map(|(weight, record)| Ok((*weight, manifest::storage(weight, *record)?)))
+            .map(|(weight, record)| Ok((weight, manifest::storage(weight, *record)?)))
             .collect::<Result<Vec<_>>>()?;
         let text = manifest::text(&storages)?;
 
@@ -878,7 +975,7 @@ impl WeightStore {
     /// When this rank maps no weight under `key` and the Storage Server holds none.
     pub(crate) fn replacement_bytes(&self, key: &WeightKey) -> Result<u64> {
         let mapping = self
-            .mapping(&mut lock(&self.state), self.key(key))?
+            .resolve_mapping(self.key(key))?
             .ok_or_else(|| Error::Invariant(format!("the rank maps no weight {key}")))?;
 
         Ok(if self.packs(mapping.length) {
@@ -926,7 +1023,7 @@ impl WeightStore {
         slots: &[usize],
     ) -> Result<Option<Tensor>> {
         let length = byte_length(key, shape)?;
-        let Some(source) = self.mapping(&mut lock(&self.state), self.key(replaced))? else {
+        let Some(source) = self.resolve_mapping(self.key(replaced))? else {
             return Ok(None);
         };
 
@@ -990,66 +1087,92 @@ impl WeightStore {
     /// permission map or the driver while the weights move leaves the rank with weights of two
     /// orders, and the caller retires the rank.
     pub fn rebind(&self, pairs: &[(WeightKey, WeightKey)], quiet: &Quiet) -> Result<usize> {
-        let mut state = lock(&self.state);
+        // Validate every pair and extract the mappings under one brief lock so a refusal changes
+        // nothing, then execute CUDA VMM rebinds, buffer registration, and Storage Server IPC
+        // outside `self.state`.
+        let planned: Vec<(Key, Key, Mapping, Mapping)> = {
+            let mut state = lock(&self.state);
+            let mut named = BTreeSet::new();
+            for (serving, replacement) in pairs {
+                let (serving_key, replacement_key) = (self.key(serving), self.key(replacement));
+                if !named.insert(serving_key) || !named.insert(replacement_key) {
+                    return Err(Error::Invariant(format!(
+                        "the weight {serving} or its replacement {replacement} is named by two \
+                         pairs"
+                    )));
+                }
 
-        // Every pair is checked before any mapping changes, so a refusal changes nothing.
-        let mut named = BTreeSet::new();
-        for (serving, replacement) in pairs {
-            let (serving_key, replacement_key) = (self.key(serving), self.key(replacement));
-            if !named.insert(serving_key) || !named.insert(replacement_key) {
-                return Err(Error::Invariant(format!(
-                    "the weight {serving} or its replacement {replacement} is named by two pairs"
-                )));
+                let target = state.mapped.get(&serving_key).ok_or_else(|| {
+                    Error::Invariant(format!("the rank maps no weight {serving} to rebind"))
+                })?;
+                let source = state.mapped.get(&replacement_key).ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "the rank mapped no weight {replacement} to rebind onto"
+                    ))
+                })?;
+
+                // The replacement's allocation is mapped over the whole of the serving one: a
+                // packed weight's replacement lies at its offset of a shared allocation, so the
+                // address the rank's tensors and graphs hold is the replacement's first byte.
+                if (target.offset, target.storage.bytes())
+                    != (source.offset, source.storage.bytes())
+                {
+                    return Err(Error::Invariant(format!(
+                        "the weight {serving} lies at byte {} of {} and its replacement at byte \
+                         {} of {}",
+                        target.offset,
+                        target.storage.bytes(),
+                        source.offset,
+                        source.storage.bytes()
+                    )));
+                }
             }
 
-            let target = state.mapped.get(&serving_key).ok_or_else(|| {
-                Error::Invariant(format!("the rank maps no weight {serving} to rebind"))
-            })?;
-            let source = state.mapped.get(&replacement_key).ok_or_else(|| {
-                Error::Invariant(format!(
-                    "the rank mapped no weight {replacement} to rebind onto"
-                ))
-            })?;
-
-            // The replacement's allocation is mapped over the whole of the serving one: a
-            // packed weight's replacement lies at its offset of a shared allocation, so the
-            // address the rank's tensors and graphs hold is the replacement's first byte.
-            if (target.offset, target.storage.bytes()) != (source.offset, source.storage.bytes()) {
-                return Err(Error::Invariant(format!(
-                    "the weight {serving} lies at byte {} of {} and its replacement at byte {} \
-                     of {}",
-                    target.offset,
-                    target.storage.bytes(),
-                    source.offset,
-                    source.storage.bytes()
-                )));
+            let mut planned = Vec::with_capacity(pairs.len());
+            for (serving, replacement) in pairs {
+                let (serving_key, replacement_key) = (self.key(serving), self.key(replacement));
+                let (Some(target), Some(source)) = (
+                    state.mapped.remove(&serving_key),
+                    state.mapped.remove(&replacement_key),
+                ) else {
+                    return Err(Error::Invariant(format!(
+                        "the weight {serving} or its replacement {replacement} left the store \
+                         while it moved"
+                    )));
+                };
+                planned.push((serving_key, replacement_key, target, source));
             }
-        }
+            planned
+        };
 
+        let mut rebound = Vec::with_capacity(planned.len());
         let mut released = BTreeSet::new();
-        for (serving, replacement) in pairs {
-            let (serving_key, replacement_key) = (self.key(serving), self.key(replacement));
-            let (Some(target), Some(source)) = (
-                state.mapped.remove(&serving_key),
-                state.mapped.remove(&replacement_key),
-            ) else {
-                return Err(Error::Invariant(format!(
-                    "the weight {serving} or its replacement {replacement} left the store while \
-                     it moved"
-                )));
-            };
+        for (serving_key, replacement_key, target, source) in planned {
             target.storage.rebind(&source.storage, quiet)?;
-
-            // The mapping the replacement was published through ends with `source`: its
-            // address is one nothing reads, and the allocation lives on behind the serving
-            // address. Drop `target.registration` and re-register under `replacement_key`.
-            self.insert_mapped(
-                &mut state,
+            // The mapping the replacement was published through ends with `source`: its address
+            // is one nothing reads, and the allocation lives on behind the serving address. Drop
+            // old registrations outside `self.state` and register under `replacement_key`.
+            let mapping = self.with_live_buffer(
                 replacement_key,
                 Mapping::new(target.storage, target.offset, source.length),
             );
+            drop(target.registration);
+            drop(source);
+            rebound.push((replacement_key, mapping));
             released.insert(serving_key);
         }
+
+        let superseded = {
+            let mut state = lock(&self.state);
+            let mut superseded = Vec::new();
+            for (replacement_key, mapping) in rebound {
+                if let Some(old) = state.mapped.insert(replacement_key, mapping) {
+                    superseded.push(old);
+                }
+            }
+            superseded
+        };
+        drop(superseded);
 
         self.client
             .end_retention(&released, "ending the retention of replaced weights")?;
@@ -1100,12 +1223,6 @@ impl WeightStore {
                 released.insert(key);
             }
 
-            // A weight packed in an allocation not published yet is not published with it.
-            for pack in &mut state.packs {
-                pack.tensors
-                    .retain(|tensor| !released.contains(&tensor.key));
-            }
-
             let mut freed_ephemeral = Vec::new();
             let mut dropped_packs = Vec::new();
             if self.readonly.is_some() {
@@ -1114,18 +1231,19 @@ impl WeightStore {
                         freed_ephemeral.push(storage);
                     }
                 }
-                let mut kept_packs = Vec::with_capacity(state.ephemeral_packs.len());
-                for mut pack in std::mem::take(&mut state.ephemeral_packs) {
-                    pack.keys.retain(|key| !released.contains(key));
-                    if pack.keys.is_empty() {
-                        freed_ephemeral.push(pack.storage);
-                        dropped_packs.push(pack);
-                    } else {
-                        kept_packs.push(pack);
-                    }
-                }
-                state.ephemeral_packs = kept_packs;
             }
+            // Retained packs drop unpublished tensor records for forgotten weights; ephemeral
+            // packs are freed once their last key is forgotten.
+            let mut kept_packs = Vec::with_capacity(state.packs.len());
+            for mut pack in std::mem::take(&mut state.packs) {
+                if pack.retain_unforgotten(&released) {
+                    freed_ephemeral.push(pack.storage);
+                    dropped_packs.push(pack);
+                } else {
+                    kept_packs.push(pack);
+                }
+            }
+            state.packs = kept_packs;
             (released, dropped_mappings, dropped_packs, freed_ephemeral)
         };
 
@@ -1143,6 +1261,51 @@ impl WeightStore {
         }
         self.client
             .end_retention(&released, "releasing an abandoned weight load")
+    }
+
+    /// Explicitly drains and frees any unpublished ephemeral Storage Server allocations held by
+    /// this store, returning any transport or server error synchronously instead of deferring to
+    /// background teardown in [`Drop`]. Safe to call multiple times or on retained stores.
+    pub fn close(&self) -> Result<()> {
+        let (dropped_mappings, dropped_packs, freed_ephemeral) = self.drain_ephemeral();
+        drop(dropped_mappings);
+        drop(dropped_packs);
+        if !freed_ephemeral.is_empty() {
+            let _ = platform::reclaim::flush();
+            self.free_storages(freed_ephemeral)?;
+        }
+        Ok(())
+    }
+
+    /// Removes all remaining unpublished ephemeral storages and packs from `self.state`.
+    fn drain_ephemeral(&self) -> (Vec<Mapping>, Vec<Pack>, Vec<u64>) {
+        let mut state = lock(&self.state);
+        let mut freed = Vec::new();
+        let mut dropped_mappings = Vec::new();
+        let mut dropped_packs = Vec::new();
+        for (key, storage) in std::mem::take(&mut state.ephemeral_storages) {
+            if let Some(mapping) = state.mapped.remove(&key) {
+                dropped_mappings.push(mapping);
+            }
+            freed.push(storage);
+        }
+        let mut kept_packs = Vec::new();
+        for pack in std::mem::take(&mut state.packs) {
+            match &pack.entries {
+                PackEntries::Ephemeral(keys) => {
+                    for key in keys {
+                        if let Some(mapping) = state.mapped.remove(key) {
+                            dropped_mappings.push(mapping);
+                        }
+                    }
+                    freed.push(pack.storage);
+                    dropped_packs.push(pack);
+                }
+                PackEntries::Retained(_) => kept_packs.push(pack),
+            }
+        }
+        state.packs = kept_packs;
+        (dropped_mappings, dropped_packs, freed)
     }
 
     /// The key this device's copy of `weight` is retained under.
@@ -1176,25 +1339,37 @@ impl WeightStore {
         )?)
     }
 
-    /// The rank's mapping of the weight retained under `key`, mapped now when the rank has not
-    /// mapped it yet; `None` when the Storage Server holds nothing under the key. A miss is not
-    /// remembered: another rank of the deployment may publish the weight while this one serves.
-    fn mapping(&self, state: &mut State, key: Key) -> Result<Option<Mapping>> {
-        if let Some(mapping) = state.mapped.get(&key) {
-            return Ok(Some(mapping.clone()));
+    /// The rank's mapping of the weight retained under `key`, mapped outside `self.state` when
+    /// the rank has not mapped it yet; `None` when the Storage Server holds nothing under the
+    /// key. A miss is not remembered: another rank of the deployment may publish the weight while
+    /// this one serves.
+    fn resolve_mapping(&self, key: Key) -> Result<Option<Mapping>> {
+        if let Some(mapping) = lock(&self.state).mapped.get(&key).cloned() {
+            return Ok(Some(mapping));
         }
 
-        let Some(mapping) = self.fetch(key)? else {
+        let Some(fetched) = self.fetch(key)? else {
             return Ok(None);
         };
-        let mapping = self.insert_mapped(state, key, mapping);
-        state.from_store += 1;
+        let fetched = self.with_live_buffer(key, fetched);
+        let (mapping, unused) = {
+            let mut state = lock(&self.state);
+            if let Some(existing) = state.mapped.get(&key) {
+                (existing.clone(), Some(fetched))
+            } else {
+                let cloned = fetched.clone();
+                state.mapped.insert(key, fetched);
+                state.from_store += 1;
+                (cloned, None)
+            }
+        };
+        drop(unused);
         Ok(Some(mapping))
     }
 
-    /// Registers `mapping` in the process-wide [`host_buffers()`] table when it backs live device
-    /// memory (for zero-IPC intra-host weight derivation) and stores it under `key` in `state`.
-    fn insert_mapped(&self, state: &mut State, key: Key, mut mapping: Mapping) -> Mapping {
+    /// Registers `mapping` in the process-wide [`host_buffers()`] table outside `self.state` when
+    /// it backs live device memory (for zero-IPC intra-host weight derivation).
+    fn with_live_buffer(&self, key: Key, mut mapping: Mapping) -> Mapping {
         if mapping.length > 0 && mapping.storage.device().is_some() {
             let keepalive: Arc<dyn std::any::Any + Send + Sync> =
                 Arc::clone(&mapping.storage) as Arc<dyn std::any::Any + Send + Sync>;
@@ -1211,9 +1386,7 @@ impl WeightStore {
             );
             mapping.registration = Some(Arc::new(reg));
         }
-        let cloned = mapping.clone();
-        state.mapped.insert(key, mapping);
-        cloned
+        mapping
     }
 
     /// Maps `key` read-only on this device if the Storage Server holds it; returns `None` when no
@@ -1311,7 +1484,9 @@ impl WeightStore {
     }
 
     /// Publishes a weight of `length` bytes under `key`, whose bytes `write` copies on the
-    /// device, and returns the tensor over its read-only mapping.
+    /// device, and returns the tensor over its read-only mapping. All Storage Server IPC, CUDA
+    /// VMM mapping, writes, stream synchronization, and buffer registration run outside
+    /// `self.state`.
     ///
     /// `write` is given the device address of the weight's first byte in a writable mapping
     /// and the store's stream to issue its copies on; the stream is waited for before the
@@ -1329,313 +1504,56 @@ impl WeightStore {
         }
         let storage_key = self.key(key);
 
-        let mut state = lock(&self.state);
-        state.order.push((key.clone(), false));
-
-        // Publishing a key this rank already mapped returns the tensor over the mapping it
-        // holds: the bytes are the same weight.
-        if let Some(mapping) = state.mapped.get(&storage_key) {
-            return self.tensor(mapping, key, shape);
-        }
-
-        // A read-only store publishes no tensor keys: allocate candidate-only weights (such as a
-        // newly enabled MTP drafter absent from Gen 0's snapshot) as unpublished ephemeral
-        // Storage Server allocations mapped read-only, so exact deployment quota accounts for the
-        // checkpoint weights rather than misbilling them against `sanitizer_config.memory_limit`.
-        if self.readonly.is_some() {
-            if self.packs(length as u64) {
-                let (pack_index, offset) = self.reserve_ephemeral_pack(&mut state, length)?;
-                let lease = state.ephemeral_packs[pack_index]
-                    .written
-                    .lease()
-                    .slice(offset as u64, length as u64)?;
-                write(&lease, &self.stream)?;
-                self.stream.synchronize()?;
-                let mapping = self.finish_ephemeral_packed(
-                    &mut state,
-                    pack_index,
-                    storage_key,
-                    offset,
-                    length,
-                )?;
-                let tensor = self.tensor(&mapping, key, shape)?;
-                let _ = self.insert_mapped(&mut state, storage_key, mapping);
-                return Ok(tensor);
-            }
-            drop(state);
-            let (storage_id, descriptor, alloc_bytes, written) =
-                self.allocate_ephemeral_own(length)?;
-            let mapped_ro = (|| -> Result<Arc<Storage>> {
-                write(&written.lease().slice(0, length as u64)?, &self.stream)?;
-                self.stream.synchronize()?;
-                drop(written);
-                Storage::map_device(
-                    &descriptor,
-                    alloc_bytes,
-                    self.device,
-                    &[],
-                    Protection::ReadOnly,
-                )
-            })();
-            let ro = match mapped_ro {
-                Ok(ro) => ro,
-                Err(error) => {
-                    let _ = platform::reclaim::flush();
-                    let _ = self.free_storages(vec![storage_id]);
-                    return Err(error);
-                }
-            };
-            let mapping = Mapping::new(ro, 0, length as u64);
-            let tensor = self.tensor(&mapping, key, shape)?;
+        let at = {
             let mut state = lock(&self.state);
-            let _ = self.insert_mapped(&mut state, storage_key, mapping);
-            state.ephemeral_storages.insert(storage_key, storage_id);
-            return Ok(tensor);
-        }
+            state.order.push((key.clone(), false));
+
+            // Publishing a key this rank already mapped returns the tensor over the mapping it
+            // holds: the bytes are the same weight.
+            if let Some(mapping) = state.mapped.get(&storage_key).cloned() {
+                drop(state);
+                return self.tensor(&mapping, key, shape);
+            }
+
+            if self.readonly.is_none() && self.packs(length as u64) {
+                // The replacement of a packed weight lies at that weight's offset of a shared
+                // allocation of its own, which the rebind then maps at the serving address.
+                replaced
+                    .and_then(|replaced| state.mapped.get(&self.key(replaced)))
+                    .filter(|replaced| self.packs(replaced.length))
+                    .map(|replaced| replaced.offset as usize)
+            } else {
+                None
+            }
+        };
 
         let mapping = if self.packs(length as u64) {
-            // The replacement of a packed weight lies at that weight's offset of a shared
-            // allocation of its own, which the rebind then maps at the serving address.
-            let at = replaced
-                .and_then(|replaced| state.mapped.get(&self.key(replaced)))
-                .filter(|replaced| self.packs(replaced.length))
-                .map(|replaced| replaced.offset as usize);
-
-            let mapping = self.pack(&mut state, storage_key, length, at, write)?;
-            state.packed += 1;
-            mapping
+            let slot = self.reserve_pack_slot(length, at)?;
+            write(
+                &slot
+                    .written
+                    .lease()
+                    .slice(slot.offset as u64, length as u64)?,
+                &self.stream,
+            )?;
+            self.stream.synchronize()?;
+            self.commit_packed_mapping(slot, storage_key, length)?
         } else {
-            // The copy of a whole allocation runs with the store free: a reader of this rank
-            // waits for no device work of a load.
-            drop(state);
-            let mapping = self.publish_own(storage_key, length, write)?;
-            state = lock(&self.state);
-            mapping
+            self.publish_own(storage_key, length, write)?
         };
-
-        let tensor = self.tensor(&mapping, key, shape)?;
-        let _ = self.insert_mapped(&mut state, storage_key, mapping);
-        state.published += 1;
-        Ok(tensor)
+        self.tensor(&mapping, key, shape)
     }
 
-    /// Publishes a weight of `length` bytes in an allocation of its own and maps it read-only.
-    ///
-    /// The allocation is the weight's length rounded up to the granularity, which the server
-    /// creates ([`Self::allocate`]) and this rank writes through a mapping of the granted
-    /// descriptor. The tensor states the weight's own length, and the bytes past it are read by
-    /// nothing.
-    fn publish_own(
-        &self,
-        key: Key,
-        length: usize,
-        write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
-    ) -> Result<Mapping> {
+    /// Allocates a whole-granularity Storage Server allocation and maps it writable, freeing the
+    /// server allocation if VMM mapping fails so no allocation leaks.
+    fn allocate_writable_storage(&self, what: &str, length: usize) -> Result<WritableAllocation> {
         let allocation = rounded_allocation_bytes(length, self.granularity).ok_or_else(|| {
             Error::Invalid(format!(
                 "a weight of {length} bytes has no allocation of whole multiples of {}",
                 self.granularity
             ))
         })?;
-
-        let (storage, record, descriptor) =
-            self.allocate("creating a retained weight's storage", allocation as u64)?;
-        let written = Storage::map_device(
-            &descriptor,
-            record.bytes as usize,
-            self.device,
-            &[],
-            Protection::ReadWrite,
-        )?;
-        write(&written.lease().slice(0, length as u64)?, &self.stream)?;
-        self.stream.synchronize()?;
-
-        let tensor = byte_tensor(key, weight_name(&key), 0, length as u64, Sharing::Shared);
-        self.client
-            .put("publishing a retained weight", vec![storage], vec![tensor])?;
-        self.client.record_retained([key]);
-        drop(written);
-
-        // The weight is mapped as any reader maps it. When another rank published the key
-        // first, the server kept that allocation, and this is the one both read.
-        self.fetch(key)?.ok_or_else(|| {
-            Error::Interface("a published weight was not found under its own key".into())
-        })
-    }
-
-    /// Reserves `length` bytes at `at` (or the first free aligned offset) in a shared pack
-    /// allocation, allocating a new granularity-sized storage from the server when none fits.
-    fn reserve_pack(
-        &self,
-        state: &mut State,
-        length: usize,
-        at: Option<usize>,
-    ) -> Result<(usize, usize)> {
-        let allocation = self.granularity;
-
-        let found = state.packs.iter().enumerate().find_map(|(index, pack)| {
-            packed_offset(&pack.taken, length, at, allocation).map(|offset| (index, offset))
-        });
-        let (index, offset) = match found {
-            Some(found) => found,
-            None => {
-                let offset = packed_offset(&[], length, at, allocation).ok_or_else(|| {
-                    Error::Invariant(format!(
-                        "a weight of {length} bytes at {at:?} does not fit an empty allocation \
-                         of {allocation} bytes"
-                    ))
-                })?;
-                // The server creates the shared allocation now and the GPU's quota counts it
-                // from here on; the put of its weights names it at the load's end
-                // ([`Self::finish`]).
-                let (storage, record, descriptor) = self.allocate(
-                    "creating an allocation of packed weights",
-                    allocation as u64,
-                )?;
-                let written = Storage::map_device(
-                    &descriptor,
-                    record.bytes as usize,
-                    self.device,
-                    &[],
-                    Protection::ReadWrite,
-                )?;
-
-                state.packs.push(Pack {
-                    storage,
-                    written,
-                    descriptor,
-                    taken: Vec::new(),
-                    tensors: Vec::new(),
-                });
-                state.packed_allocations += 1;
-                (state.packs.len() - 1, offset)
-            }
-        };
-        state.packs[index].taken.push(offset..offset + length);
-        Ok((index, offset))
-    }
-
-    /// Maps a reserved range of `state.packs[index]` read-only and records its tensor for
-    /// [`Self::finish`] to publish.
-    fn finish_packed(
-        &self,
-        state: &mut State,
-        index: usize,
-        key: Key,
-        offset: usize,
-        length: usize,
-    ) -> Result<Mapping> {
-        let allocation = self.granularity;
-        let pack = &mut state.packs[index];
-        // The weight's own read-only mapping of the allocation: the writable one is the pack's
-        // until it is published, and a replacement rebinds this one alone.
-        let storage = Storage::map_device(
-            &pack.descriptor,
-            allocation,
-            self.device,
-            &[],
-            Protection::ReadOnly,
-        )?;
-        pack.tensors.push(byte_tensor(
-            key,
-            weight_name(&key),
-            offset as u64,
-            length as u64,
-            Sharing::Shared,
-        ));
-
-        Ok(Mapping::new(storage, offset as u64, length as u64))
-    }
-
-    /// Reserves an aligned range of `length` bytes inside an unpublished shared Storage Server
-    /// allocation for a read-only store (`WeightStore::new_readonly`).
-    fn reserve_ephemeral_pack(&self, state: &mut State, length: usize) -> Result<(usize, usize)> {
-        let allocation = self.granularity;
-        let found = state
-            .ephemeral_packs
-            .iter()
-            .enumerate()
-            .find_map(|(index, pack)| {
-                packed_offset(&pack.taken, length, None, allocation).map(|offset| (index, offset))
-            });
-        let (index, offset) = match found {
-            Some(found) => found,
-            None => {
-                let offset = packed_offset(&[], length, None, allocation).ok_or_else(|| {
-                    Error::Invariant(format!(
-                        "a weight of {length} bytes does not fit an empty allocation of \
-                         {allocation} bytes"
-                    ))
-                })?;
-                let (storage, record, descriptor) = self.allocate(
-                    "creating an ephemeral sanitizer weight pack",
-                    allocation as u64,
-                )?;
-                let written = match Storage::map_device(
-                    &descriptor,
-                    record.bytes as usize,
-                    self.device,
-                    &[],
-                    Protection::ReadWrite,
-                ) {
-                    Ok(written) => written,
-                    Err(error) => {
-                        let _ = self.free_storages(vec![storage]);
-                        return Err(error);
-                    }
-                };
-                state.ephemeral_packs.push(EphemeralPack {
-                    storage,
-                    written,
-                    descriptor,
-                    taken: Vec::new(),
-                    keys: BTreeSet::new(),
-                });
-                (state.ephemeral_packs.len() - 1, offset)
-            }
-        };
-        state.ephemeral_packs[index]
-            .taken
-            .push(offset..offset + length);
-        Ok((index, offset))
-    }
-
-    /// Maps a reserved range of `state.ephemeral_packs[index]` read-only and tracks `key` so
-    /// [`Self::forget`] frees the backing Storage Server allocation once its last key is dropped.
-    fn finish_ephemeral_packed(
-        &self,
-        state: &mut State,
-        index: usize,
-        key: Key,
-        offset: usize,
-        length: usize,
-    ) -> Result<Mapping> {
-        let allocation = self.granularity;
-        let pack = &mut state.ephemeral_packs[index];
-        let storage = Storage::map_device(
-            &pack.descriptor,
-            allocation,
-            self.device,
-            &[],
-            Protection::ReadOnly,
-        )?;
-        pack.keys.insert(key);
-        Ok(Mapping::new(storage, offset as u64, length as u64))
-    }
-
-    /// Allocates an unpublished whole-granularity Storage Server allocation for a read-only store
-    /// and maps it writable so the caller can populate it before re-mapping read-only.
-    fn allocate_ephemeral_own(&self, length: usize) -> Result<(u64, OwnedFd, usize, Arc<Storage>)> {
-        let allocation = rounded_allocation_bytes(length, self.granularity).ok_or_else(|| {
-            Error::Invalid(format!(
-                "a weight of {length} bytes has no allocation of whole multiples of {}",
-                self.granularity
-            ))
-        })?;
-        let (storage, record, descriptor) = self.allocate(
-            "creating an ephemeral sanitizer weight's storage",
-            allocation as u64,
-        )?;
+        let (storage, record, descriptor) = self.allocate(what, allocation as u64)?;
         let bytes = record.bytes as usize;
         let written = match Storage::map_device(
             &descriptor,
@@ -1650,30 +1568,209 @@ impl WeightStore {
                 return Err(error);
             }
         };
-        Ok((storage, descriptor, bytes, written))
+        Ok(WritableAllocation {
+            storage,
+            descriptor,
+            bytes,
+            written,
+        })
     }
 
-    /// Places a weight of `length` bytes in an allocation shared with other weights smaller
-    /// than the granularity, at `at` or the first free aligned offset, has `write` copy its
-    /// bytes in and maps it read-only. The allocation is published by [`Self::finish`].
-    fn pack(
+    /// Publishes (or, on a read-only store, maps ephemerally) a whole-granularity weight of
+    /// `length` bytes in its own allocation outside `self.state`.
+    fn publish_own(
         &self,
-        state: &mut State,
         key: Key,
         length: usize,
-        at: Option<usize>,
         write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
     ) -> Result<Mapping> {
-        let (index, offset) = self.reserve_pack(state, length, at)?;
-        write(
-            &state.packs[index]
-                .written
-                .lease()
-                .slice(offset as u64, length as u64)?,
-            &self.stream,
+        let what = if self.readonly.is_some() {
+            "creating an ephemeral sanitizer weight's storage"
+        } else {
+            "creating a retained weight's storage"
+        };
+        let alloc = self.allocate_writable_storage(what, length)?;
+        let write_result = (|| -> Result<()> {
+            write(
+                &alloc.written.lease().slice(0, length as u64)?,
+                &self.stream,
+            )?;
+            self.stream.synchronize()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            drop(alloc.written);
+            let _ = platform::reclaim::flush();
+            let _ = self.free_storages(vec![alloc.storage]);
+            return Err(error);
+        }
+
+        if self.readonly.is_some() {
+            drop(alloc.written);
+            let ro = match Storage::map_device(
+                &alloc.descriptor,
+                alloc.bytes,
+                self.device,
+                &[],
+                Protection::ReadOnly,
+            ) {
+                Ok(ro) => ro,
+                Err(error) => {
+                    let _ = platform::reclaim::flush();
+                    let _ = self.free_storages(vec![alloc.storage]);
+                    return Err(error);
+                }
+            };
+            let mapping = self.with_live_buffer(key, Mapping::new(ro, 0, length as u64));
+            let superseded = {
+                let mut state = lock(&self.state);
+                state.ephemeral_storages.insert(key, alloc.storage);
+                state.mapped.insert(key, mapping.clone())
+            };
+            drop(superseded);
+            return Ok(mapping);
+        }
+
+        let tensor = byte_tensor(key, weight_name(&key), 0, length as u64, Sharing::Shared);
+        if let Err(error) = self.client.put(
+            "publishing a retained weight",
+            vec![alloc.storage],
+            vec![tensor],
+        ) {
+            drop(alloc.written);
+            let _ = platform::reclaim::flush();
+            let _ = self.free_storages(vec![alloc.storage]);
+            return Err(error);
+        }
+        self.client.record_retained([key]);
+        drop(alloc.written);
+
+        // The weight is mapped as any reader maps it. When another rank published the key first,
+        // the server kept that allocation, and this is the one both read.
+        let fetched = self.fetch(key)?.ok_or_else(|| {
+            Error::Interface("a published weight was not found under its own key".into())
+        })?;
+        let mapping = self.with_live_buffer(key, fetched);
+        let superseded = {
+            let mut state = lock(&self.state);
+            state.published += 1;
+            state.mapped.insert(key, mapping.clone())
+        };
+        drop(superseded);
+        Ok(mapping)
+    }
+
+    /// Reserves `length` bytes at `at` (or the first free aligned offset) inside a shared pack
+    /// allocation, allocating a new granularity-sized storage outside `self.state` when none fits.
+    fn reserve_pack_slot(&self, length: usize, at: Option<usize>) -> Result<ReservedPackSlot> {
+        let allocation = self.granularity;
+        {
+            let mut state = lock(&self.state);
+            let found = state.packs.iter().enumerate().find_map(|(index, pack)| {
+                packed_offset(&pack.taken, length, at, allocation).map(|offset| (index, offset))
+            });
+            if let Some((index, offset)) = found {
+                let pack = &mut state.packs[index];
+                pack.taken.push(offset..offset + length);
+                return Ok(ReservedPackSlot {
+                    storage: pack.storage,
+                    offset,
+                    written: Arc::clone(&pack.written),
+                    descriptor: Arc::clone(&pack.descriptor),
+                });
+            }
+        }
+
+        let offset = packed_offset(&[], length, at, allocation).ok_or_else(|| {
+            Error::Invariant(format!(
+                "a weight of {length} bytes at {at:?} does not fit an empty allocation of \
+                 {allocation} bytes"
+            ))
+        })?;
+        let what = if self.readonly.is_some() {
+            "creating an ephemeral sanitizer weight pack"
+        } else {
+            "creating an allocation of packed weights"
+        };
+        let alloc = self.allocate_writable_storage(what, allocation)?;
+        let descriptor = Arc::new(alloc.descriptor);
+        let entries = if self.readonly.is_some() {
+            PackEntries::Ephemeral(BTreeSet::new())
+        } else {
+            PackEntries::Retained(Vec::new())
+        };
+        let slot = ReservedPackSlot {
+            storage: alloc.storage,
+            offset,
+            written: Arc::clone(&alloc.written),
+            descriptor: Arc::clone(&descriptor),
+        };
+        let first_range = offset..offset + length;
+        let mut state = lock(&self.state);
+        state.packs.push(Pack {
+            storage: alloc.storage,
+            written: alloc.written,
+            descriptor,
+            taken: vec![first_range],
+            entries,
+        });
+        if self.readonly.is_none() {
+            state.packed_allocations += 1;
+        }
+        Ok(slot)
+    }
+
+    /// Maps a populated [`ReservedPackSlot`] read-only and registers its live buffer outside
+    /// `self.state`, then records the weight in its pack and `state.mapped` under a brief lock.
+    fn commit_packed_mapping(
+        &self,
+        slot: ReservedPackSlot,
+        key: Key,
+        length: usize,
+    ) -> Result<Mapping> {
+        let storage = Storage::map_device(
+            &slot.descriptor,
+            self.granularity,
+            self.device,
+            &[],
+            Protection::ReadOnly,
         )?;
-        self.stream.synchronize()?;
-        self.finish_packed(state, index, key, offset, length)
+        let mapping = self.with_live_buffer(
+            key,
+            Mapping::new(storage, slot.offset as u64, length as u64),
+        );
+        let superseded = {
+            let mut state = lock(&self.state);
+            let pack = state
+                .packs
+                .iter_mut()
+                .find(|pack| pack.storage == slot.storage)
+                .ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "shared weight pack {} disappeared before commit",
+                        slot.storage
+                    ))
+                })?;
+            match &mut pack.entries {
+                PackEntries::Retained(tensors) => {
+                    tensors.push(byte_tensor(
+                        key,
+                        weight_name(&key),
+                        slot.offset as u64,
+                        length as u64,
+                        Sharing::Shared,
+                    ));
+                    state.packed += 1;
+                    state.published += 1;
+                }
+                PackEntries::Ephemeral(keys) => {
+                    keys.insert(key);
+                }
+            }
+            state.mapped.insert(key, mapping.clone())
+        };
+        drop(superseded);
+        Ok(mapping)
     }
 
     /// Retains a group of device-computed weights (`outputs`), placed as `replaced` states when
@@ -1727,12 +1824,11 @@ impl WeightStore {
             })
             .collect::<weights::Result<Vec<_>>>()?;
 
-        let mut state = lock(&self.state);
         let mut existing: Vec<Option<Mapping>> = Vec::with_capacity(outputs.len());
         let mut all_hit = true;
         for (index, &storage_key) in storage_keys.iter().enumerate() {
             let mapping = self
-                .mapping(&mut state, storage_key)
+                .resolve_mapping(storage_key)
                 .map_err(|error| refusal(outputs[index].0, error))?;
             if mapping.is_none() {
                 all_hit = false;
@@ -1741,444 +1837,41 @@ impl WeightStore {
         }
 
         if all_hit {
-            let mut tensors = Vec::with_capacity(outputs.len());
-            for (index, ((key, shape), mapping)) in outputs.iter().zip(existing).enumerate() {
-                let mapping = mapping.ok_or_else(|| {
-                    refusal(
-                        outputs[index].0,
-                        Error::Invariant("hit derived output missing mapping".into()),
-                    )
-                })?;
-                tensors.push(
-                    self.tensor(&mapping, key, shape)
-                        .map_err(|error| refusal(key, error))?,
-                );
-            }
+            let tensors = self.tensors_from_mappings(outputs, existing)?;
+            let mut state = lock(&self.state);
             for (key, _) in outputs {
                 state.order.push(((*key).clone(), false));
             }
             return Ok(tensors);
         }
 
-        // Cache miss on at least one output of the group.
-        enum Target {
-            /// Output was already retained; write into private scratch so read-only storage is
-            /// never written, then keep the existing mapping.
-            Existing {
-                mapping: Mapping,
-                scratch: Arc<Storage>,
-            },
-            /// Read-only store small output (< granularity): reserved in an unpublished shared
-            /// Storage Server pack and mapped read-only on completion.
-            ReadOnlyPacked {
-                pack_index: usize,
-                offset: usize,
-                written: Arc<Storage>,
-                storage_key: Key,
-                length: usize,
-            },
-            /// Read-only store whole-granularity output: allocated as an unpublished Storage
-            /// Server allocation and mapped read-only after synchronization.
-            ReadOnlyOwn {
-                storage_id: u64,
-                descriptor: OwnedFd,
-                alloc_bytes: usize,
-                written: Arc<Storage>,
-                storage_key: Key,
-                length: usize,
-            },
-            /// Small output (< granularity): reserved in a shared pack allocation published on
-            /// `WeightStore::finish`.
-            Packed {
-                pack_index: usize,
-                offset: usize,
-                written: Arc<Storage>,
-                storage_key: Key,
-                length: usize,
-            },
-            /// Whole-granularity output: allocated directly from the Storage Server and published
-            /// immediately after synchronization.
-            Own {
-                storage: u64,
-                written: Arc<Storage>,
-                storage_key: Key,
-                length: usize,
-            },
-        }
-
-        impl Target {
-            fn write_lease(&self, length: usize) -> Result<platform::Lease> {
-                let len = length as u64;
-                match self {
-                    Self::Existing { scratch, .. } => Ok(scratch.lease().slice(0, len)?),
-                    Self::ReadOnlyPacked {
-                        written, offset, ..
-                    } => Ok(written.lease().slice(*offset as u64, len)?),
-                    Self::ReadOnlyOwn { written, .. } => Ok(written.lease().slice(0, len)?),
-                    Self::Packed {
-                        written, offset, ..
-                    } => Ok(written.lease().slice(*offset as u64, len)?),
-                    Self::Own { written, .. } => Ok(written.lease().slice(0, len)?),
-                }
-            }
-        }
-
-        // Reserve packed offsets under the store lock first, then drop the lock before any large
-        // Storage Server allocation (`RoomAsk`), zeroing, or GPU kernel launch.
-        let mut packed_slots: Vec<Option<(usize, usize, Arc<Storage>)>> = vec![None; outputs.len()];
-        let mut ephemeral_packed_slots: Vec<Option<(usize, usize, Arc<Storage>)>> =
-            vec![None; outputs.len()];
-        if self.readonly.is_none() {
-            for index in 0..outputs.len() {
-                if existing[index].is_some() || !self.packs(lengths[index] as u64) {
-                    continue;
-                }
-                let at = replaced
-                    .get(index)
-                    .copied()
-                    .flatten()
-                    .and_then(|old| state.mapped.get(&self.key(old)))
-                    .filter(|old| self.packs(old.length))
-                    .map(|old| old.offset as usize);
-                let (pack_index, offset) = self
-                    .reserve_pack(&mut state, lengths[index], at)
-                    .map_err(|error| refusal(outputs[index].0, error))?;
-                let written = Arc::clone(&state.packs[pack_index].written);
-                packed_slots[index] = Some((pack_index, offset, written));
-            }
-        } else {
-            for index in 0..outputs.len() {
-                if existing[index].is_some() || !self.packs(lengths[index] as u64) {
-                    continue;
-                }
-                let (pack_index, offset) = self
-                    .reserve_ephemeral_pack(&mut state, lengths[index])
-                    .map_err(|error| refusal(outputs[index].0, error))?;
-                let written = Arc::clone(&state.ephemeral_packs[pack_index].written);
-                ephemeral_packed_slots[index] = Some((pack_index, offset, written));
-            }
-        }
-        drop(state);
-
-        let release_ephemeral_targets = |targets: Vec<Target>| {
-            let mut freed = Vec::new();
-            for target in targets {
-                if let Target::ReadOnlyOwn {
-                    storage_id,
-                    written,
-                    ..
-                } = target
-                {
-                    drop(written);
-                    freed.push(storage_id);
-                }
-            }
-            if !freed.is_empty() {
-                let _ = platform::reclaim::flush();
-                let _ = self.free_storages(freed);
-            }
-        };
-
-        let cuda_device = ops::cuda(self.device.0 as usize);
-        let mut targets: Vec<Target> = Vec::with_capacity(outputs.len());
-        for (index, ((key, _), existing_mapping)) in outputs.iter().zip(existing).enumerate() {
-            let length = lengths[index];
-            let storage_key = storage_keys[index];
-            let built: weights::Result<Target> = if let Some(mapping) = existing_mapping {
-                Storage::linear(self.device, length)
-                    .map(|scratch| Target::Existing { mapping, scratch })
-                    .map_err(|error| refusal(key, error))
-            } else if let Some((pack_index, offset, written)) = ephemeral_packed_slots[index].take()
-            {
-                Ok(Target::ReadOnlyPacked {
-                    pack_index,
-                    offset,
-                    written,
-                    storage_key,
-                    length,
-                })
-            } else if self.readonly.is_some() {
-                self.allocate_ephemeral_own(length)
-                    .map(
-                        |(storage_id, descriptor, alloc_bytes, written)| Target::ReadOnlyOwn {
-                            storage_id,
-                            descriptor,
-                            alloc_bytes,
-                            written,
-                            storage_key,
-                            length,
-                        },
-                    )
-                    .map_err(|error| refusal(key, error))
-            } else if let Some((pack_index, offset, written)) = packed_slots[index].take() {
-                Ok(Target::Packed {
-                    pack_index,
-                    offset,
-                    written,
-                    storage_key,
-                    length,
-                })
-            } else {
-                rounded_allocation_bytes(length, self.granularity)
-                    .ok_or_else(|| {
-                        refusal(
-                            key,
-                            Error::Invalid(format!(
-                                "a weight of {length} bytes has no allocation of whole multiples \
-                                 of {}",
-                                self.granularity
-                            )),
-                        )
-                    })
-                    .and_then(|allocation| {
-                        let (storage, record, descriptor) = self
-                            .allocate("creating a retained weight's storage", allocation as u64)
-                            .map_err(|error| refusal(key, error))?;
-                        let written = Storage::map_device(
-                            &descriptor,
-                            record.bytes as usize,
-                            self.device,
-                            &[],
-                            Protection::ReadWrite,
-                        )
-                        .map_err(|error| refusal(key, error))?;
-                        Ok(Target::Own {
-                            storage,
-                            written,
-                            storage_key,
-                            length,
-                        })
-                    })
-            };
-            match built {
-                Ok(target) => targets.push(target),
-                Err(error) => {
-                    release_ephemeral_targets(targets);
-                    return Err(error);
-                }
-            }
-        }
-
-        // Zero-initialize all writable targets on the store stream and wait before `write`
-        // runs on the active execution stream so kernels observe clean zeroed memory.
-        let prepared = (|| -> weights::Result<()> {
-            let mut fills = Vec::with_capacity(targets.len());
-            for (index, target) in targets.iter().enumerate() {
-                let lease = target
-                    .write_lease(lengths[index])
-                    .map_err(|error| refusal(outputs[index].0, error))?;
-                fills.push(
-                    platform::fill_u8(&lease, 0, &self.stream)
-                        .map_err(|error| refusal(outputs[index].0, Error::Cuda(error)))?,
-                );
-            }
-            for (index, fill) in fills.into_iter().enumerate() {
-                fill.wait()
-                    .map_err(|error| refusal(outputs[index].0, Error::Cuda(error)))?;
-            }
-
-            let writable_tensors: Vec<Tensor> = targets
-                .iter()
-                .zip(outputs.iter())
-                .zip(lengths.iter())
-                .map(|((target, (key, shape)), &length)| {
-                    let lease = target
-                        .write_lease(length)
-                        .map_err(|error| refusal(key, error))?;
-                    Ok(ops::retained(
-                        &lease,
-                        (*shape).clone(),
-                        key.dtype,
-                        &cuda_device,
-                    )?)
-                })
-                .collect::<weights::Result<Vec<_>>>()?;
-
-            write(&writable_tensors)?;
-            drop(writable_tensors);
-
-            // Synchronize both the active execution context's stream (where `write` launched
-            // kernels) and the store's own stream so no reader can ever map partly-written
-            // storage.
-            if ops::compute::device().ok().flatten().is_some() {
-                cuda_device.synchronize()?;
-            }
-            self.stream
-                .synchronize()
-                .map_err(|error| refusal(outputs[0].0, Error::Cuda(error)))?;
-            Ok(())
-        })();
-        if let Err(error) = prepared {
-            release_ephemeral_targets(targets);
+        let targets =
+            self.build_derive_targets(outputs, replaced, &storage_keys, &lengths, existing)?;
+        if let Err(error) = self.execute_derive_write(outputs, &lengths, &targets, write) {
+            self.release_unpublished_targets(targets);
             return Err(error);
         }
-
-        // Publish whole-allocation outputs to the Storage Server before re-acquiring `state`.
-        let mut resolved: Vec<Option<Mapping>> = vec![None; outputs.len()];
-        let mut published_own: Vec<(Key, Mapping)> = Vec::new();
-        for (index, target) in targets.iter_mut().enumerate() {
-            if let Target::Own {
-                storage,
-                storage_key,
-                length,
-                ..
-            } = target
-            {
-                let key = outputs[index].0;
-                let tensor = byte_tensor(
-                    *storage_key,
-                    weight_name(storage_key),
-                    0,
-                    *length as u64,
-                    Sharing::Shared,
-                );
-                self.client
-                    .put("publishing a retained weight", vec![*storage], vec![tensor])
-                    .map_err(|error| refusal(key, error))?;
-                self.client.record_retained([*storage_key]);
-            }
-        }
-        // Drop writable mappings for `Own` / `ReadOnlyOwn` targets before fetching / mapping
-        // read-only mappings.
-        let mut own_keys: Vec<(usize, Key)> = Vec::new();
-        let mut packed_finish: Vec<(usize, usize, Key, usize, usize)> = Vec::new();
-        let mut readonly_packed_finish: Vec<(usize, usize, Key, usize, usize)> = Vec::new();
-        let mut readonly_own_finish: Vec<(usize, Key, u64, Mapping)> = Vec::new();
-        let mut iter = targets.into_iter().enumerate();
-        while let Some((index, target)) = iter.next() {
-            match target {
-                Target::Existing { mapping, scratch } => {
-                    drop(scratch);
-                    resolved[index] = Some(mapping);
-                }
-                Target::ReadOnlyPacked {
-                    pack_index,
-                    offset,
-                    written,
-                    storage_key,
-                    length,
-                } => {
-                    drop(written);
-                    readonly_packed_finish.push((index, pack_index, storage_key, offset, length));
-                }
-                Target::ReadOnlyOwn {
-                    storage_id,
-                    descriptor,
-                    alloc_bytes,
-                    written,
-                    storage_key,
-                    length,
-                } => {
-                    drop(written);
-                    let ro = match Storage::map_device(
-                        &descriptor,
-                        alloc_bytes,
-                        self.device,
-                        &[],
-                        Protection::ReadOnly,
-                    ) {
-                        Ok(ro) => ro,
-                        Err(error) => {
-                            let mut freed = vec![storage_id];
-                            for (_, _, id, mapping) in readonly_own_finish {
-                                drop(mapping);
-                                freed.push(id);
-                            }
-                            for (_, rem) in iter {
-                                if let Target::ReadOnlyOwn {
-                                    storage_id,
-                                    written,
-                                    ..
-                                } = rem
-                                {
-                                    drop(written);
-                                    freed.push(storage_id);
-                                }
-                            }
-                            let _ = platform::reclaim::flush();
-                            let _ = self.free_storages(freed);
-                            return Err(refusal(outputs[index].0, error));
-                        }
-                    };
-                    readonly_own_finish.push((
-                        index,
-                        storage_key,
-                        storage_id,
-                        Mapping::new(ro, 0, length as u64),
-                    ));
-                }
-                Target::Packed {
-                    pack_index,
-                    offset,
-                    written,
-                    storage_key,
-                    length,
-                } => {
-                    drop(written);
-                    packed_finish.push((index, pack_index, storage_key, offset, length));
-                }
-                Target::Own {
-                    written,
-                    storage_key,
-                    ..
-                } => {
-                    drop(written);
-                    own_keys.push((index, storage_key));
-                }
-            }
-        }
-        for (index, storage_key) in own_keys {
-            let key = outputs[index].0;
-            let mapping = self
-                .fetch(storage_key)
-                .map_err(|error| refusal(key, error))?
-                .ok_or_else(|| {
-                    refusal(
-                        key,
-                        Error::Interface(
-                            "a published derived weight was not found under its own key".into(),
-                        ),
-                    )
-                })?;
-            published_own.push((storage_key, mapping.clone()));
-            resolved[index] = Some(mapping);
-        }
+        let resolved = self.finalize_derive_targets(outputs, targets)?;
+        let tensors = self.tensors_from_mappings(outputs, resolved)?;
 
         let mut state = lock(&self.state);
-        for (storage_key, mapping) in published_own {
-            let _ = self.insert_mapped(&mut state, storage_key, mapping);
-            state.published += 1;
+        for (key, _) in outputs {
+            state.order.push(((*key).clone(), false));
         }
-        for (index, pack_index, storage_key, offset, length) in packed_finish {
-            let key = outputs[index].0;
-            let mapping = self
-                .finish_packed(&mut state, pack_index, storage_key, offset, length)
-                .map_err(|error| refusal(key, error))?;
-            state.packed += 1;
-            state.published += 1;
-            let mapping = self.insert_mapped(&mut state, storage_key, mapping);
-            resolved[index] = Some(mapping);
-        }
-        for (index, pack_index, storage_key, offset, length) in readonly_packed_finish {
-            let key = outputs[index].0;
-            let mapping = self
-                .finish_ephemeral_packed(&mut state, pack_index, storage_key, offset, length)
-                .map_err(|error| refusal(key, error))?;
-            let mapping = self.insert_mapped(&mut state, storage_key, mapping);
-            resolved[index] = Some(mapping);
-        }
-        for (index, storage_key, storage_id, mapping) in readonly_own_finish {
-            let mapping = self.insert_mapped(&mut state, storage_key, mapping);
-            state.ephemeral_storages.insert(storage_key, storage_id);
-            resolved[index] = Some(mapping);
-        }
+        Ok(tensors)
+    }
 
+    fn tensors_from_mappings(
+        &self,
+        outputs: &[(&WeightKey, &Shape)],
+        mappings: Vec<Option<Mapping>>,
+    ) -> weights::Result<Vec<Tensor>> {
         let mut tensors = Vec::with_capacity(outputs.len());
-        for (index, ((key, shape), mapping)) in outputs.iter().zip(resolved).enumerate() {
+        for ((key, shape), mapping) in outputs.iter().zip(mappings) {
             let mapping = mapping.ok_or_else(|| {
                 refusal(
-                    outputs[index].0,
-                    Error::Invariant("derived output missing finalized mapping".into()),
+                    key,
+                    Error::Invariant("derived output missing mapping".into()),
                 )
             })?;
             tensors.push(
@@ -2186,21 +1879,300 @@ impl WeightStore {
                     .map_err(|error| refusal(key, error))?,
             );
         }
-        for (key, _) in outputs {
-            state.order.push(((*key).clone(), false));
-        }
         Ok(tensors)
+    }
+
+    fn release_unpublished_targets(&self, targets: Vec<DeriveTarget>) {
+        let mut freed = Vec::new();
+        for target in targets {
+            if let DeriveTarget::Own { alloc, .. } = target {
+                drop(alloc.written);
+                freed.push(alloc.storage);
+            }
+        }
+        if !freed.is_empty() {
+            let _ = platform::reclaim::flush();
+            let _ = self.free_storages(freed);
+        }
+    }
+
+    fn build_derive_targets(
+        &self,
+        outputs: &[(&WeightKey, &Shape)],
+        replaced: &[Option<&WeightKey>],
+        storage_keys: &[Key],
+        lengths: &[usize],
+        existing: Vec<Option<Mapping>>,
+    ) -> weights::Result<Vec<DeriveTarget>> {
+        let pack_offsets: Vec<Option<usize>> = if self.readonly.is_none() {
+            let state = lock(&self.state);
+            (0..outputs.len())
+                .map(|index| {
+                    replaced
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .and_then(|old| state.mapped.get(&self.key(old)))
+                        .filter(|old| self.packs(old.length))
+                        .map(|old| old.offset as usize)
+                })
+                .collect()
+        } else {
+            vec![None; outputs.len()]
+        };
+
+        let own_what = if self.readonly.is_some() {
+            "creating an ephemeral sanitizer weight's storage"
+        } else {
+            "creating a retained weight's storage"
+        };
+        let mut targets = Vec::with_capacity(outputs.len());
+        for (index, ((key, _), existing_mapping)) in outputs.iter().zip(existing).enumerate() {
+            let length = lengths[index];
+            let storage_key = storage_keys[index];
+            let built: weights::Result<DeriveTarget> = if let Some(mapping) = existing_mapping {
+                Storage::linear(self.device, length)
+                    .map(|scratch| DeriveTarget::Existing { mapping, scratch })
+                    .map_err(|error| refusal(key, error))
+            } else if self.packs(length as u64) {
+                self.reserve_pack_slot(length, pack_offsets[index])
+                    .map(|slot| DeriveTarget::Packed {
+                        slot,
+                        storage_key,
+                        length,
+                    })
+                    .map_err(|error| refusal(key, error))
+            } else {
+                self.allocate_writable_storage(own_what, length)
+                    .map(|alloc| DeriveTarget::Own {
+                        alloc,
+                        storage_key,
+                        length,
+                    })
+                    .map_err(|error| refusal(key, error))
+            };
+            match built {
+                Ok(target) => targets.push(target),
+                Err(error) => {
+                    self.release_unpublished_targets(targets);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    fn execute_derive_write(
+        &self,
+        outputs: &[(&WeightKey, &Shape)],
+        lengths: &[usize],
+        targets: &[DeriveTarget],
+        write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
+    ) -> weights::Result<()> {
+        let cuda_device = ops::cuda(self.device.0 as usize);
+        // Zero-initialize all writable targets on the store stream in one joined wait before
+        // `write` runs on the active execution stream so kernels observe clean zeroed memory.
+        let mut zeroed = platform::Event::recording(&self.stream);
+        for (index, target) in targets.iter().enumerate() {
+            let lease = target
+                .write_lease(lengths[index])
+                .map_err(|error| refusal(outputs[index].0, error))?;
+            let fill = platform::fill_u8(&lease, 0, &self.stream)
+                .map_err(|error| refusal(outputs[index].0, Error::Cuda(error)))?;
+            zeroed
+                .join(fill)
+                .map_err(|error| refusal(outputs[index].0, Error::Cuda(error)))?;
+        }
+        zeroed
+            .wait()
+            .map_err(|error| refusal(outputs[0].0, Error::Cuda(error)))?;
+
+        let writable_tensors: Vec<Tensor> = targets
+            .iter()
+            .zip(outputs.iter())
+            .zip(lengths.iter())
+            .map(|((target, (key, shape)), &length)| {
+                let lease = target
+                    .write_lease(length)
+                    .map_err(|error| refusal(key, error))?;
+                Ok(ops::retained(
+                    &lease,
+                    (*shape).clone(),
+                    key.dtype,
+                    &cuda_device,
+                )?)
+            })
+            .collect::<weights::Result<Vec<_>>>()?;
+
+        write(&writable_tensors)?;
+        drop(writable_tensors);
+
+        // Synchronize the active execution stream (falling back to device sync when no explicit
+        // stream is bound) and the store's own stream so no reader maps partly-written storage.
+        if let Some(stream) = ops::context::current_stream() {
+            stream
+                .synchronize()
+                .map_err(|error| refusal(outputs[0].0, Error::Cuda(error)))?;
+        } else if ops::compute::device().ok().flatten().is_some() {
+            cuda_device.synchronize()?;
+        }
+        self.stream
+            .synchronize()
+            .map_err(|error| refusal(outputs[0].0, Error::Cuda(error)))?;
+        Ok(())
+    }
+
+    fn finalize_derive_targets(
+        &self,
+        outputs: &[(&WeightKey, &Shape)],
+        targets: Vec<DeriveTarget>,
+    ) -> weights::Result<Vec<Option<Mapping>>> {
+        let mut resolved: Vec<Option<Mapping>> = vec![None; outputs.len()];
+        let mut newly_mapped_own: Vec<(Key, Mapping, Option<u64>)> = Vec::new();
+        let cleanup_own =
+            |extra_id: Option<u64>,
+             mapped: Vec<(Key, Mapping, Option<u64>)>,
+             remaining: &mut dyn Iterator<Item = (usize, DeriveTarget)>| {
+                let mut freed = Vec::new();
+                if let Some(id) = extra_id {
+                    freed.push(id);
+                }
+                for (_, mapping, id) in mapped {
+                    drop(mapping);
+                    if let Some(id) = id {
+                        freed.push(id);
+                    }
+                }
+                for (_, rem) in remaining {
+                    if let DeriveTarget::Own { alloc, .. } = rem {
+                        drop(alloc.written);
+                        freed.push(alloc.storage);
+                    }
+                }
+                if !freed.is_empty() {
+                    let _ = platform::reclaim::flush();
+                    let _ = self.free_storages(freed);
+                }
+            };
+
+        let mut iter = targets.into_iter().enumerate();
+        while let Some((index, target)) = iter.next() {
+            let key = outputs[index].0;
+            match target {
+                DeriveTarget::Existing { mapping, scratch } => {
+                    drop(scratch);
+                    resolved[index] = Some(mapping);
+                }
+                DeriveTarget::Packed {
+                    slot,
+                    storage_key,
+                    length,
+                } => match self.commit_packed_mapping(slot, storage_key, length) {
+                    Ok(mapping) => resolved[index] = Some(mapping),
+                    Err(error) => {
+                        cleanup_own(None, newly_mapped_own, &mut iter);
+                        return Err(refusal(key, error));
+                    }
+                },
+                DeriveTarget::Own {
+                    alloc,
+                    storage_key,
+                    length,
+                } => {
+                    let storage_id = alloc.storage;
+                    if self.readonly.is_some() {
+                        drop(alloc.written);
+                        let ro = match Storage::map_device(
+                            &alloc.descriptor,
+                            alloc.bytes,
+                            self.device,
+                            &[],
+                            Protection::ReadOnly,
+                        ) {
+                            Ok(ro) => ro,
+                            Err(error) => {
+                                cleanup_own(Some(storage_id), newly_mapped_own, &mut iter);
+                                return Err(refusal(key, error));
+                            }
+                        };
+                        let mapping =
+                            self.with_live_buffer(storage_key, Mapping::new(ro, 0, length as u64));
+                        newly_mapped_own.push((storage_key, mapping.clone(), Some(storage_id)));
+                        resolved[index] = Some(mapping);
+                    } else {
+                        let tensor = byte_tensor(
+                            storage_key,
+                            weight_name(&storage_key),
+                            0,
+                            length as u64,
+                            Sharing::Shared,
+                        );
+                        if let Err(error) = self.client.put(
+                            "publishing a retained weight",
+                            vec![storage_id],
+                            vec![tensor],
+                        ) {
+                            drop(alloc.written);
+                            cleanup_own(Some(storage_id), newly_mapped_own, &mut iter);
+                            return Err(refusal(key, error));
+                        }
+                        self.client.record_retained([storage_key]);
+                        drop(alloc.written);
+                        let fetched = match self.fetch(storage_key) {
+                            Ok(Some(fetched)) => fetched,
+                            Ok(None) => {
+                                cleanup_own(None, newly_mapped_own, &mut iter);
+                                return Err(refusal(
+                                    key,
+                                    Error::Interface(
+                                        "a published derived weight was not found under its own \
+                                         key"
+                                        .into(),
+                                    ),
+                                ));
+                            }
+                            Err(error) => {
+                                cleanup_own(None, newly_mapped_own, &mut iter);
+                                return Err(refusal(key, error));
+                            }
+                        };
+                        let mapping = self.with_live_buffer(storage_key, fetched);
+                        newly_mapped_own.push((storage_key, mapping.clone(), None));
+                        resolved[index] = Some(mapping);
+                    }
+                }
+            }
+        }
+
+        if !newly_mapped_own.is_empty() {
+            let superseded = {
+                let mut state = lock(&self.state);
+                let mut superseded = Vec::new();
+                for (storage_key, mapping, ephemeral_id) in newly_mapped_own {
+                    if let Some(id) = ephemeral_id {
+                        state.ephemeral_storages.insert(storage_key, id);
+                    } else {
+                        state.published += 1;
+                    }
+                    if let Some(old) = state.mapped.insert(storage_key, mapping) {
+                        superseded.push(old);
+                    }
+                }
+                superseded
+            };
+            drop(superseded);
+        }
+
+        Ok(resolved)
     }
 
     /// The weight retained under `key` as a tensor, when the store or the server holds it.
     fn find(&self, key: &WeightKey, shape: &Shape) -> Result<Option<Tensor>> {
-        let mut state = lock(&self.state);
-
-        let Some(mapping) = self.mapping(&mut state, self.key(key))? else {
+        let Some(mapping) = self.resolve_mapping(self.key(key))? else {
             return Ok(None);
         };
         let tensor = self.tensor(&mapping, key, shape)?;
-        state.order.push((key.clone(), false));
+        lock(&self.state).order.push((key.clone(), false));
         Ok(Some(tensor))
     }
 
@@ -2240,8 +2212,8 @@ impl Drop for WeightStore {
     /// reused its weights from one that grew the store; these two figures do, once per store
     /// because the question is about the store and not about a weight.
     fn drop(&mut self) {
-        let (dropped_mappings, dropped_packs, freed_ephemeral) = {
-            let mut state = lock(&self.state);
+        {
+            let state = lock(&self.state);
             if state.from_store > 0 || state.published > 0 {
                 tracing::info!(
                     device = %self.device,
@@ -2253,26 +2225,8 @@ impl Drop for WeightStore {
                     "the rank's retained weights: what it mapped, read back and published"
                 );
             }
-            let mut freed = Vec::new();
-            let mut dropped_mappings = Vec::new();
-            let mut dropped_packs = Vec::new();
-            for (key, storage) in std::mem::take(&mut state.ephemeral_storages) {
-                if let Some(mapping) = state.mapped.remove(&key) {
-                    dropped_mappings.push(mapping);
-                }
-                freed.push(storage);
-            }
-            for pack in std::mem::take(&mut state.ephemeral_packs) {
-                for key in &pack.keys {
-                    if let Some(mapping) = state.mapped.remove(key) {
-                        dropped_mappings.push(mapping);
-                    }
-                }
-                freed.push(pack.storage);
-                dropped_packs.push(pack);
-            }
-            (dropped_mappings, dropped_packs, freed)
-        };
+        }
+        let (dropped_mappings, dropped_packs, freed_ephemeral) = self.drain_ephemeral();
         drop(dropped_mappings);
         drop(dropped_packs);
         if !freed_ephemeral.is_empty() {
