@@ -3,9 +3,10 @@
 //!
 //! - `members[s]`: the tensors that lie in storage `s`, so a storage is released with its last
 //!   tensor without a scan.
-//! - `retained[(r, a)]`: the tensors retainer `r` retains, by access `a` (0 read-only, 1
-//!   exclusive), so an epoch's retirement, an unclaim, a weights-only retention or a worker's
-//!   `Retain` visits only the tensors it changes.
+//! - `retained[(d, ep)][(sc, a)]`: the tensors retainer `(d, sc, ep)` retains, by access `a` (0
+//!   read-only, 1 exclusive), grouped by `(deployment, epoch)` so an epoch's retirement, an
+//!   unclaim, a weights-only retention, a worker's `Retain`, or move planning visits only the
+//!   relevant `(deployment, epoch)` bucket without scanning unrelated deployments or epochs.
 //! - `refs[p]`: the tensors that name process `p` as writer, standby or past writer, so a fence's
 //!   end, a claim's victims and a prune visit only those.
 //! - `bytes[(d, g)]`: the bytes of the storages `d` owns at `g`, the storage part of a quota.
@@ -21,7 +22,6 @@ use vstd::prelude::*;
 
 use crate::collections::{DenseMap, TableKey};
 
-#[cfg(verus_keep_ghost)]
 use super::ops::*;
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -68,6 +68,67 @@ pub(crate) open spec fn index_has<K>(ix: Map<K, Set<TensorId>>, k: K, x: TensorI
     ix.contains_key(k) && ix[k].contains(x)
 }
 
+/// Every bucket of the two-level `retained` index is a well-formed scope/access index.
+pub(crate) open spec fn retained_wf(
+    m: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+) -> bool {
+    &&& m.wf()
+    &&& forall|de: (DeploymentId, EpochId)| #[trigger] m.dom_spec().contains(de) ==>
+        index_wf(m.map_view()[de])
+}
+
+/// The finite set of flattened `(retainer, access_bit)` keys present in two-level `retained`.
+#[verifier::opaque]
+pub(crate) open spec fn retained_dom(
+    m: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+) -> Set<(Retainer, u8)> {
+    m.dom_spec().map(|de: (DeploymentId, EpochId)|
+        m.map_view()[de].dom_spec().map(|sa: (ScopeId, u8)| ((de.0, sa.0, de.1), sa.1))
+    ).flatten()
+}
+
+/// The flattened retainer/access view of the two-level `retained` index.
+pub(crate) open spec fn retained_view(
+    m: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+) -> Map<(Retainer, u8), Set<TensorId>> {
+    Map::new(
+        retained_dom(m),
+        |k: (Retainer, u8)| m.map_view()[(k.0.0, k.0.2)].map_view()[(k.0.1, k.1)].dom_spec(),
+    )
+}
+
+/// Membership in `retained_dom(m)` is equivalent to two-level membership in `m`.
+pub(crate) proof fn lemma_retained_dom_iff(
+    m: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    k: (Retainer, u8),
+)
+    ensures
+        retained_view(m).contains_key(k) <==> (
+            m.dom_spec().contains((k.0.0, k.0.2))
+            && m.map_view()[(k.0.0, k.0.2)].dom_spec().contains((k.0.1, k.1))
+        ),
+{
+    reveal(retained_dom);
+    let de = (k.0.0, k.0.2);
+    let sa = (k.0.1, k.1);
+    let outer = m.dom_spec().map(|d: (DeploymentId, EpochId)|
+        m.map_view()[d].dom_spec().map(|s: (ScopeId, u8)| ((d.0, s.0, d.1), s.1))
+    );
+    if retained_dom(m).contains(k) {
+        let inner = choose|inner: Set<(Retainer, u8)>| outer.contains(inner) && inner.contains(k);
+        let d = choose|d: (DeploymentId, EpochId)| m.dom_spec().contains(d)
+            && inner == m.map_view()[d].dom_spec().map(|s: (ScopeId, u8)| ((d.0, s.0, d.1), s.1));
+        let s = choose|s: (ScopeId, u8)| m.map_view()[d].dom_spec().contains(s) && ((d.0, s.0, d.1), s.1) == k;
+        assert(d == de && s == sa);
+    }
+    if m.dom_spec().contains(de) && m.map_view()[de].dom_spec().contains(sa) {
+        let inner = m.map_view()[de].dom_spec().map(|s: (ScopeId, u8)| ((de.0, s.0, de.1), s.1));
+        assert(outer.contains(inner));
+        assert(inner.contains(k));
+        assert(retained_dom(m).contains(k));
+    }
+}
+
 /// The tensors that lie in each storage, as the storages' records index them.
 pub(crate) open spec fn members_view(m: DenseMap<StorageId, StorageRecord>) -> Map<StorageId, Set<TensorId>> {
     Map::new(m.dom_spec(), |s: StorageId| m.map_view()[s].members.dom_spec())
@@ -100,8 +161,6 @@ pub(crate) open spec fn ledger_ok(
     locations: Seq<LocationId>,
     next: u64,
 ) -> bool {
-    &&& tens.dom().finite()
-    &&& stos.dom().finite()
     &&& members.dom() == stos.dom()
     &&& forall|id: TensorId| #[trigger] tens.contains_key(id) ==> {
         &&& stos.contains_key(tens[id].storage)
@@ -118,6 +177,7 @@ pub(crate) open spec fn ledger_ok(
         tens.contains_key(x) && tensor_refers(tens[x], p)
     &&& forall|x: TensorId, p: ProcId| tens.contains_key(x) && #[trigger] tensor_refers(tens[x], p) ==>
         index_has(refs, p, x)
+    &&& forall|k: (DeploymentId, LocationId)| #[trigger] bytes.contains_key(k) ==> bytes[k] > 0
     &&& forall|d: DeploymentId, g: LocationId|
         #![trigger count_of(bytes, (d, g))]
         #![trigger owned_bytes(stos, d, g)]
@@ -134,7 +194,7 @@ impl DeviceStorage {
         &&& forall|id: TensorId| #[trigger] self.tensors.dom_spec().contains(id) ==> self.tensors.map_view()[id].wf()
         &&& self.storages.wf()
         &&& forall|s: StorageId| #[trigger] self.storages.dom_spec().contains(s) ==> self.storages.map_view()[s].members.wf()
-        &&& index_wf(self.retained)
+        &&& retained_wf(self.retained)
         &&& index_wf(self.refs)
         &&& self.bytes.wf()
         &&& self.pending.wf()
@@ -142,7 +202,7 @@ impl DeviceStorage {
             tensors_view(self.tensors),
             storages_view(self.storages),
             members_view(self.storages),
-            index_view(self.retained),
+            retained_view(self.retained),
             index_view(self.refs),
             self.bytes.map_view(),
             self.pending.dom_spec(),
@@ -222,7 +282,7 @@ impl DeviceStorage {
 // Index sets
 // ===========================================================================
 
-/// Adds `x` to the set `ix` holds under `k`.
+/// Adds `x` to the set `ix` holds under `k` in place without leaving hash tombstones.
 pub(crate) fn index_add<K: TableKey + Copy>(ix: &mut DenseMap<K, DenseMap<TensorId, ()>>, k: K, x: TensorId)
     requires
         index_wf(*old(ix)),
@@ -232,45 +292,68 @@ pub(crate) fn index_add<K: TableKey + Copy>(ix: &mut DenseMap<K, DenseMap<Tensor
             index_has(index_view(*old(ix)), kk, y) || (kk == k && y == x)),
 {
     let ghost pre = *ix;
-    let mut inner = match ix.remove(&k) {
-        Some(v) => v,
-        None => DenseMap::new(),
-    };
-    proof {
-        if pre.dom_spec().contains(k) {
-            assert(pre.map_view().dom() =~= pre.dom_spec());
-        }
-    }
-    let ghost inner0 = inner;
-    inner.insert(x, ());
-    ix.insert(k, inner);
-    proof {
-        assert(ix.map_view() =~= pre.map_view().remove(k).insert(k, inner));
-        assert forall|kk: K| #[trigger] ix.dom_spec().contains(kk) implies ix.map_view()[kk].wf() by {
-            assert(ix.map_view().dom() =~= ix.dom_spec());
-            if kk != k {
+    match ix.find(&k) {
+        Some(idx) => {
+            let mut inner: DenseMap<TensorId, ()> = DenseMap::new();
+            ix.swap_val(idx, &mut inner);
+            let ghost inner0 = inner;
+            proof {
                 assert(pre.map_view().dom() =~= pre.dom_spec());
+                assert(pre.dom_spec().contains(k));
+                assert(inner0 == pre.map_view()[k]);
+                assert(inner0.wf());
             }
-        };
-        assert forall|kk: K, y: TensorId| #[trigger] index_has(index_view(*ix), kk, y) <==> (
-            index_has(index_view(pre), kk, y) || (kk == k && y == x)) by {
-            assert(ix.map_view().dom() =~= ix.dom_spec());
-            assert(pre.map_view().dom() =~= pre.dom_spec());
-            if kk == k {
-                assert(inner.map_view().dom() =~= inner.dom_spec());
+            inner.insert(x, ());
+            let ghost inner1 = inner;
+            ix.swap_val(idx, &mut inner);
+            proof {
+                assert(ix.map_view() =~= pre.map_view().insert(k, inner1));
+                assert(ix.map_view().dom() =~= ix.dom_spec());
+                assert(inner1.map_view().dom() =~= inner1.dom_spec());
                 assert(inner0.map_view().dom() =~= inner0.dom_spec());
-                assert(inner.dom_spec() =~= inner0.dom_spec().insert(x));
-                if pre.dom_spec().contains(k) {
-                    assert(inner0 == pre.map_view()[k]);
-                } else {
-                    assert(inner0.dom_spec() =~= Set::empty());
-                }
+                assert(inner1.dom_spec() =~= inner0.dom_spec().insert(x));
+                assert forall|kk: K| #[trigger] ix.dom_spec().contains(kk) implies ix.map_view()[kk].wf() by {
+                    if kk != k {
+                        assert(pre.dom_spec().contains(kk));
+                    }
+                };
+                assert forall|kk: K, y: TensorId| #[trigger] index_has(index_view(*ix), kk, y) <==> (
+                    index_has(index_view(pre), kk, y) || (kk == k && y == x)) by {
+                    if kk == k {
+                        assert(index_view(*ix)[k] == inner1.dom_spec());
+                        assert(index_view(pre)[k] == inner0.dom_spec());
+                    }
+                };
             }
-        };
+        }
+        None => {
+            let mut inner: DenseMap<TensorId, ()> = DenseMap::new();
+            inner.insert(x, ());
+            let ghost inner1 = inner;
+            ix.insert(k, inner);
+            proof {
+                assert(pre.map_view().dom() =~= pre.dom_spec());
+                assert(ix.map_view() =~= pre.map_view().insert(k, inner1));
+                assert(ix.map_view().dom() =~= ix.dom_spec());
+                assert(inner1.map_view().dom() =~= inner1.dom_spec());
+                assert(inner1.dom_spec() =~= Set::<TensorId>::empty().insert(x));
+                assert forall|kk: K| #[trigger] ix.dom_spec().contains(kk) implies ix.map_view()[kk].wf() by {
+                    if kk != k {
+                        assert(pre.dom_spec().contains(kk));
+                    }
+                };
+                assert forall|kk: K, y: TensorId| #[trigger] index_has(index_view(*ix), kk, y) <==> (
+                    index_has(index_view(pre), kk, y) || (kk == k && y == x)) by {
+                    if kk == k {
+                        assert(index_view(*ix)[k] == inner1.dom_spec());
+                    }
+                };
+            }
+        }
     }
 }
 
-/// Takes `x` out of the set `ix` holds under `k`; a set left empty goes with its key.
+/// Takes `x` out of the set `ix` holds under `k` in place; a set left empty goes with its key.
 pub(crate) fn index_del<K: TableKey + Copy>(ix: &mut DenseMap<K, DenseMap<TensorId, ()>>, k: K, x: TensorId)
     requires
         index_wf(*old(ix)),
@@ -280,64 +363,274 @@ pub(crate) fn index_del<K: TableKey + Copy>(ix: &mut DenseMap<K, DenseMap<Tensor
             index_has(index_view(*old(ix)), kk, y) && !(kk == k && y == x)),
 {
     let ghost pre = *ix;
-    match ix.remove(&k) {
-        Some(inner) => {
-            let mut inner = inner;
-            proof {
-                assert(pre.map_view().dom() =~= pre.dom_spec());
-                assert(inner.wf());
-            }
+    match ix.find(&k) {
+        Some(idx) => {
+            let mut inner: DenseMap<TensorId, ()> = DenseMap::new();
+            ix.swap_val(idx, &mut inner);
             let ghost inner0 = inner;
             proof {
-                assert(inner0 == pre.map_view()[k]);
+                assert(pre.map_view().dom() =~= pre.dom_spec());
                 assert(pre.dom_spec().contains(k));
+                assert(inner0 == pre.map_view()[k]);
+                assert(inner0.wf());
             }
             inner.remove(&x);
+            let ghost inner1 = inner;
             proof {
-                assert(inner.map_view().dom() =~= inner.dom_spec());
+                assert(inner1.map_view().dom() =~= inner1.dom_spec());
                 assert(inner0.map_view().dom() =~= inner0.dom_spec());
-                assert(inner.dom_spec() =~= inner0.dom_spec().remove(x));
+                assert(inner1.dom_spec() =~= inner0.dom_spec().remove(x));
             }
             if !inner.is_empty() {
-                ix.insert(k, inner);
+                ix.swap_val(idx, &mut inner);
                 proof {
-                    assert(ix.map_view() =~= pre.map_view().insert(k, inner));
+                    assert(ix.map_view() =~= pre.map_view().insert(k, inner1));
                     assert(ix.map_view().dom() =~= ix.dom_spec());
+                    assert forall|kk: K| #[trigger] ix.dom_spec().contains(kk) implies ix.map_view()[kk].wf() by {
+                        if kk != k {
+                            assert(pre.dom_spec().contains(kk));
+                        }
+                    };
                     assert forall|kk: K, y: TensorId| #[trigger] index_has(index_view(*ix), kk, y) <==> (
                         index_has(index_view(pre), kk, y) && !(kk == k && y == x)) by {
                         if kk == k {
-                            assert(index_view(*ix)[k] == inner.dom_spec());
+                            assert(index_view(*ix)[k] == inner1.dom_spec());
                             assert(index_view(pre)[k] == inner0.dom_spec());
                         }
                     };
                 }
             } else {
+                let _ = ix.remove_at(idx);
                 proof {
                     assert(ix.map_view() =~= pre.map_view().remove(k));
-                    assert(inner.dom_spec() =~= Set::empty());
+                    assert(inner1.dom_spec() =~= Set::empty());
                     assert(ix.map_view().dom() =~= ix.dom_spec());
+                    assert forall|kk: K| #[trigger] ix.dom_spec().contains(kk) implies ix.map_view()[kk].wf() by {
+                        assert(pre.dom_spec().contains(kk));
+                    };
                     assert forall|kk: K, y: TensorId| #[trigger] index_has(index_view(*ix), kk, y) <==> (
                         index_has(index_view(pre), kk, y) && !(kk == k && y == x)) by {
                         if kk == k {
                             assert(index_view(pre)[k] == inner0.dom_spec());
-                            assert(!inner.dom_spec().contains(y));
+                            assert(!inner1.dom_spec().contains(y));
                         }
                     };
                 }
-            }
-            proof {
-                assert forall|kk: K| #[trigger] ix.dom_spec().contains(kk) implies ix.map_view()[kk].wf() by {
-                    assert(ix.map_view().dom() =~= ix.dom_spec());
-                };
             }
         }
         None => {
             proof {
                 assert(pre.map_view().dom() =~= pre.dom_spec());
-                assert(ix.map_view() =~= pre.map_view());
                 assert forall|kk: K, y: TensorId| #[trigger] index_has(index_view(*ix), kk, y) <==> (
-                    index_has(index_view(pre), kk, y) && !(kk == k && y == x)) by {
-                    assert(ix.map_view().dom() =~= ix.dom_spec());
+                    index_has(index_view(pre), kk, y) && !(kk == k && y == x)) by {};
+            }
+        }
+    }
+}
+
+/// Adds `x` to the two-level `retained` index under `k = ((d, sc, ep), bit)` in place.
+pub(crate) fn retained_add(
+    m: &mut DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    k: (Retainer, u8),
+    x: TensorId,
+)
+    requires
+        retained_wf(*old(m)),
+    ensures
+        retained_wf(*final(m)),
+        forall|kk: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(*final(m)), kk, y) <==> (
+            index_has(retained_view(*old(m)), kk, y) || (kk == k && y == x)),
+{
+    let ghost pre = *m;
+    let de = (k.0.0, k.0.2);
+    let sa = (k.0.1, k.1);
+    match m.find(&de) {
+        Some(idx) => {
+            let mut ep_map: DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>> = DenseMap::new();
+            m.swap_val(idx, &mut ep_map);
+            let ghost ep0 = ep_map;
+            proof {
+                assert(pre.map_view().dom() =~= pre.dom_spec());
+                assert(pre.dom_spec().contains(de));
+                assert(ep0 == pre.map_view()[de]);
+                assert(index_wf(ep0));
+            }
+            index_add(&mut ep_map, sa, x);
+            let ghost ep1 = ep_map;
+            m.swap_val(idx, &mut ep_map);
+            proof {
+                assert(m.map_view() =~= pre.map_view().insert(de, ep1));
+                assert(m.map_view().dom() =~= m.dom_spec());
+                assert forall|d2: (DeploymentId, EpochId)| #[trigger] m.dom_spec().contains(d2) implies
+                    index_wf(m.map_view()[d2]) by {
+                    if d2 != de {
+                        assert(pre.dom_spec().contains(d2));
+                    }
+                };
+                assert forall|kk: (Retainer, u8), y: TensorId|
+                    #[trigger] index_has(retained_view(*m), kk, y) <==> (
+                        index_has(retained_view(pre), kk, y) || (kk == k && y == x))
+                by {
+                    let kk_de = (kk.0.0, kk.0.2);
+                    let kk_sa = (kk.0.1, kk.1);
+                    lemma_retained_dom_iff(*m, kk);
+                    lemma_retained_dom_iff(pre, kk);
+                    if kk_de == de {
+                        assert(index_has(retained_view(*m), kk, y) == index_has(index_view(ep1), kk_sa, y));
+                        assert(index_has(retained_view(pre), kk, y) == index_has(index_view(ep0), kk_sa, y));
+                        assert((kk == k) <==> (kk_sa == sa));
+                    } else {
+                        assert(m.dom_spec().contains(kk_de) == pre.dom_spec().contains(kk_de));
+                        if m.dom_spec().contains(kk_de) {
+                            assert(m.map_view()[kk_de] == pre.map_view()[kk_de]);
+                        }
+                    }
+                };
+            }
+        }
+        None => {
+            let mut ep_map: DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>> = DenseMap::new();
+            index_add(&mut ep_map, sa, x);
+            let ghost ep1 = ep_map;
+            m.insert(de, ep_map);
+            proof {
+                assert(pre.map_view().dom() =~= pre.dom_spec());
+                assert(m.map_view() =~= pre.map_view().insert(de, ep1));
+                assert(m.map_view().dom() =~= m.dom_spec());
+                assert forall|d2: (DeploymentId, EpochId)| #[trigger] m.dom_spec().contains(d2) implies
+                    index_wf(m.map_view()[d2]) by {
+                    if d2 != de {
+                        assert(pre.dom_spec().contains(d2));
+                    }
+                };
+                assert forall|kk: (Retainer, u8), y: TensorId|
+                    #[trigger] index_has(retained_view(*m), kk, y) <==> (
+                        index_has(retained_view(pre), kk, y) || (kk == k && y == x))
+                by {
+                    let kk_de = (kk.0.0, kk.0.2);
+                    let kk_sa = (kk.0.1, kk.1);
+                    lemma_retained_dom_iff(*m, kk);
+                    lemma_retained_dom_iff(pre, kk);
+                    if kk_de == de {
+                        assert(index_has(retained_view(*m), kk, y) == index_has(index_view(ep1), kk_sa, y));
+                        assert(!index_has(retained_view(pre), kk, y));
+                        assert((kk == k) <==> (kk_sa == sa));
+                    } else {
+                        assert(m.dom_spec().contains(kk_de) == pre.dom_spec().contains(kk_de));
+                        if m.dom_spec().contains(kk_de) {
+                            assert(m.map_view()[kk_de] == pre.map_view()[kk_de]);
+                        }
+                    }
+                };
+            }
+        }
+    }
+}
+
+/// Removes `x` from the two-level `retained` index under `k = ((d, sc, ep), bit)` in place;
+/// removes an empty `(scope, access)` or `(deployment, epoch)` bucket when its last tensor goes.
+pub(crate) fn retained_del(
+    m: &mut DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    k: (Retainer, u8),
+    x: TensorId,
+)
+    requires
+        retained_wf(*old(m)),
+    ensures
+        retained_wf(*final(m)),
+        forall|kk: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(*final(m)), kk, y) <==> (
+            index_has(retained_view(*old(m)), kk, y) && !(kk == k && y == x)),
+{
+    let ghost pre = *m;
+    let de = (k.0.0, k.0.2);
+    let sa = (k.0.1, k.1);
+    match m.find(&de) {
+        Some(idx) => {
+            let mut ep_map: DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>> = DenseMap::new();
+            m.swap_val(idx, &mut ep_map);
+            let ghost ep0 = ep_map;
+            proof {
+                assert(pre.map_view().dom() =~= pre.dom_spec());
+                assert(pre.dom_spec().contains(de));
+                assert(ep0 == pre.map_view()[de]);
+                assert(index_wf(ep0));
+            }
+            index_del(&mut ep_map, sa, x);
+            let ghost ep1 = ep_map;
+            if !ep_map.is_empty() {
+                m.swap_val(idx, &mut ep_map);
+                proof {
+                    assert(m.map_view() =~= pre.map_view().insert(de, ep1));
+                    assert(m.map_view().dom() =~= m.dom_spec());
+                    assert forall|d2: (DeploymentId, EpochId)| #[trigger] m.dom_spec().contains(d2) implies
+                        index_wf(m.map_view()[d2]) by {
+                        if d2 != de {
+                            assert(pre.dom_spec().contains(d2));
+                        }
+                    };
+                    assert forall|kk: (Retainer, u8), y: TensorId|
+                        #[trigger] index_has(retained_view(*m), kk, y) <==> (
+                            index_has(retained_view(pre), kk, y) && !(kk == k && y == x))
+                    by {
+                        let kk_de = (kk.0.0, kk.0.2);
+                        let kk_sa = (kk.0.1, kk.1);
+                        lemma_retained_dom_iff(*m, kk);
+                        lemma_retained_dom_iff(pre, kk);
+                        if kk_de == de {
+                            assert(index_has(retained_view(*m), kk, y) == index_has(index_view(ep1), kk_sa, y));
+                            assert(index_has(retained_view(pre), kk, y) == index_has(index_view(ep0), kk_sa, y));
+                            assert((kk == k) <==> (kk_sa == sa));
+                        } else {
+                            assert(m.dom_spec().contains(kk_de) == pre.dom_spec().contains(kk_de));
+                            if m.dom_spec().contains(kk_de) {
+                                assert(m.map_view()[kk_de] == pre.map_view()[kk_de]);
+                            }
+                        }
+                    };
+                }
+            } else {
+                let _ = m.remove_at(idx);
+                proof {
+                    assert(m.map_view() =~= pre.map_view().remove(de));
+                    assert(ep1.dom_spec() =~= Set::empty()) by {
+                        ep1.lemma_wf_facts();
+                    };
+                    assert(m.map_view().dom() =~= m.dom_spec());
+                    assert forall|d2: (DeploymentId, EpochId)| #[trigger] m.dom_spec().contains(d2) implies
+                        index_wf(m.map_view()[d2]) by {
+                        assert(pre.dom_spec().contains(d2));
+                    };
+                    assert forall|kk: (Retainer, u8), y: TensorId|
+                        #[trigger] index_has(retained_view(*m), kk, y) <==> (
+                            index_has(retained_view(pre), kk, y) && !(kk == k && y == x))
+                    by {
+                        let kk_de = (kk.0.0, kk.0.2);
+                        let kk_sa = (kk.0.1, kk.1);
+                        lemma_retained_dom_iff(*m, kk);
+                        lemma_retained_dom_iff(pre, kk);
+                        if kk_de == de {
+                            assert(!index_has(retained_view(*m), kk, y));
+                            assert(index_has(retained_view(pre), kk, y) == index_has(index_view(ep0), kk_sa, y));
+                            assert(!index_has(index_view(ep1), kk_sa, y));
+                            assert((kk == k) <==> (kk_sa == sa));
+                        } else {
+                            assert(m.dom_spec().contains(kk_de) == pre.dom_spec().contains(kk_de));
+                            if m.dom_spec().contains(kk_de) {
+                                assert(m.map_view()[kk_de] == pre.map_view()[kk_de]);
+                            }
+                        }
+                    };
+                }
+            }
+        }
+        None => {
+            proof {
+                assert(pre.map_view().dom() =~= pre.dom_spec());
+                assert forall|kk: (Retainer, u8), y: TensorId|
+                    #[trigger] index_has(retained_view(*m), kk, y) <==> (
+                        index_has(retained_view(pre), kk, y) && !(kk == k && y == x))
+                by {
+                    lemma_retained_dom_iff(*m, kk);
                 };
             }
         }
@@ -357,7 +650,6 @@ pub(crate) proof fn lemma_owned_bytes_frame(
     g: LocationId,
 )
     requires
-        s0.dom().finite(),
         forall|s: StorageId| #[trigger] s1.contains_key(s) && s1[s].owner == d && s1[s].location == g
             ==> s0.contains_key(s) && s0[s].size == s1[s].size && s0[s].owner == d && s0[s].location == g,
         forall|s: StorageId| #[trigger] s0.contains_key(s) && s0[s].owner == d && s0[s].location == g
@@ -378,7 +670,6 @@ pub(crate) proof fn lemma_owned_bytes_insert(
     g: LocationId,
 )
     requires
-        s0.dom().finite(),
         !s0.contains_key(s),
     ensures
         owned_bytes(s0.insert(s, st), d, g) == owned_bytes(s0, d, g) + (if st.owner == d && st.location == g { st.size } else { 0 }),
@@ -386,7 +677,6 @@ pub(crate) proof fn lemma_owned_bytes_insert(
     let s1 = s0.insert(s, st);
     if st.owner == d && st.location == g {
         assert(owned(s1, d, g) =~= owned(s0, d, g).insert(s));
-        assert(owned(s0, d, g).finite());
         lemma_set_sum_insert(owned(s0, d, g), s, |x: StorageId| s1[x].size);
         lemma_set_sum_eq(owned(s0, d, g), owned(s0, d, g), |x: StorageId| s1[x].size, |x: StorageId| s0[x].size);
     } else {
@@ -402,15 +692,29 @@ pub(crate) proof fn lemma_owned_bytes_remove(
     g: LocationId,
 )
     requires
-        s0.dom().finite(),
         s0.contains_key(s),
     ensures
         owned_bytes(s0, d, g) == owned_bytes(s0.remove(s), d, g) + (if s0[s].owner == d && s0[s].location == g { s0[s].size } else { 0 }),
 {
     let s1 = s0.remove(s);
-    assert(s1.dom().finite());
     assert(s1.insert(s, s0[s]) =~= s0);
     lemma_owned_bytes_insert(s1, s, s0[s], d, g);
+}
+
+/// A tensor record that stands in for one taken out of its map while it is updated in place.
+pub(crate) fn placeholder_tensor() -> (res: TensorRecord) {
+    TensorRecord {
+        access: TensorAccess::Shared,
+        retainers: Vec::new(),
+        publisher: (0, 0),
+        writer: None,
+        standby: Vec::new(),
+        storage: 0,
+        wrote: Vec::new(),
+        offset: 0,
+        len: 0,
+        meta: Vec::new(),
+    }
 }
 
 /// A storage record that stands in for one taken out of its map while it is updated.
@@ -460,7 +764,7 @@ impl DeviceStorage {
             tensors_view(self.tensors),
             storages_view(self.storages),
             members_view(self.storages),
-            index_view(self.retained),
+            retained_view(self.retained),
             index_view(self.refs),
             self.bytes.map_view(),
             self.pending.dom_spec(),
@@ -495,14 +799,14 @@ impl DeviceStorage {
     /// Indexes tensor `x`, of record `t`, under its retainers and the processes it names.
     pub(crate) fn index_tensor(&mut self, x: TensorId, t: &TensorRecord)
         requires
-            index_wf(old(self).retained),
+            retained_wf(old(self).retained),
             index_wf(old(self).refs),
             t.wf(),
         ensures
-            index_wf(final(self).retained),
+            retained_wf(final(self).retained),
             index_wf(final(self).refs),
-            forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(final(self).retained), k, y) <==> (
-                index_has(index_view(old(self).retained), k, y)
+            forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(final(self).retained), k, y) <==> (
+                index_has(retained_view(old(self).retained), k, y)
                 || (y == x && k.1 == access_bit(t.access) && t.spec_view().retainers.contains(k.0))),
             forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(final(self).refs), p, y) <==> (
                 index_has(index_view(old(self).refs), p, y) || (y == x && tensor_refers(t.spec_view(), p))),
@@ -518,12 +822,12 @@ impl DeviceStorage {
         while i < t.retainers.len()
             invariant
                 0 <= i <= t.retainers@.len(),
-                index_wf(self.retained),
+                retained_wf(self.retained),
                 index_wf(self.refs),
                 index_view(self.refs) == index_view(old(self).refs),
                 self.refs == old(self).refs,
-                forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(self.retained), k, y) <==> (
-                    index_has(index_view(old(self).retained), k, y)
+                forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
+                    index_has(retained_view(old(self).retained), k, y)
                     || (y == x && k.1 == bit && exists|j: int| 0 <= j < i && t.retainers@[j] == k.0)),
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
@@ -534,11 +838,11 @@ impl DeviceStorage {
             decreases t.retainers@.len() - i,
         {
             let r = t.retainers[i];
-            let ghost before = index_view(self.retained);
-            index_add(&mut self.retained, (r, bit), x);
+            let ghost before = retained_view(self.retained);
+            retained_add(&mut self.retained, (r, bit), x);
             proof {
-                assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(self.retained), k, y) <==> (
-                    index_has(index_view(old(self).retained), k, y)
+                assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
+                    index_has(retained_view(old(self).retained), k, y)
                     || (y == x && k.1 == bit && exists|j: int| 0 <= j < i + 1 && t.retainers@[j] == k.0)) by {
                     if y == x && k.1 == bit && k.0 == r {
                         assert(t.retainers@[i as int] == k.0);
@@ -551,15 +855,15 @@ impl DeviceStorage {
                         }
                     }
                     assert(index_has(before, k, y) <==> (
-                        index_has(index_view(old(self).retained), k, y)
+                        index_has(retained_view(old(self).retained), k, y)
                         || (y == x && k.1 == bit && exists|j: int| 0 <= j < i && t.retainers@[j] == k.0)));
                 };
             }
             i += 1;
         }
         proof {
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(self.retained), k, y) <==> (
-                index_has(index_view(old(self).retained), k, y)
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
+                index_has(retained_view(old(self).retained), k, y)
                 || (y == x && k.1 == access_bit(t.access) && t.spec_view().retainers.contains(k.0))) by {
                 if t.spec_view().retainers.contains(k.0) {
                     let j = choose|j: int| 0 <= j < t.retainers@.len() && t.retainers@[j] == k.0;
@@ -669,14 +973,14 @@ impl DeviceStorage {
     /// Takes tensor `x`, of record `t`, out of the indexes of its retainers and processes.
     pub(crate) fn unindex_tensor(&mut self, x: TensorId, t: &TensorRecord)
         requires
-            index_wf(old(self).retained),
+            retained_wf(old(self).retained),
             index_wf(old(self).refs),
             t.wf(),
         ensures
-            index_wf(final(self).retained),
+            retained_wf(final(self).retained),
             index_wf(final(self).refs),
-            forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(final(self).retained), k, y) <==> (
-                index_has(index_view(old(self).retained), k, y)
+            forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(final(self).retained), k, y) <==> (
+                index_has(retained_view(old(self).retained), k, y)
                 && !(y == x && k.1 == access_bit(t.access) && t.spec_view().retainers.contains(k.0))),
             forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(final(self).refs), p, y) <==> (
                 index_has(index_view(old(self).refs), p, y) && !(y == x && tensor_refers(t.spec_view(), p))),
@@ -692,11 +996,11 @@ impl DeviceStorage {
         while i < t.retainers.len()
             invariant
                 0 <= i <= t.retainers@.len(),
-                index_wf(self.retained),
+                retained_wf(self.retained),
                 index_wf(self.refs),
                 self.refs == old(self).refs,
-                forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(self.retained), k, y) <==> (
-                    index_has(index_view(old(self).retained), k, y)
+                forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
+                    index_has(retained_view(old(self).retained), k, y)
                     && !(y == x && k.1 == bit && exists|j: int| 0 <= j < i && t.retainers@[j] == k.0)),
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
@@ -707,11 +1011,11 @@ impl DeviceStorage {
             decreases t.retainers@.len() - i,
         {
             let r = t.retainers[i];
-            let ghost before = index_view(self.retained);
-            index_del(&mut self.retained, (r, bit), x);
+            let ghost before = retained_view(self.retained);
+            retained_del(&mut self.retained, (r, bit), x);
             proof {
-                assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(self.retained), k, y) <==> (
-                    index_has(index_view(old(self).retained), k, y)
+                assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
+                    index_has(retained_view(old(self).retained), k, y)
                     && !(y == x && k.1 == bit && exists|j: int| 0 <= j < i + 1 && t.retainers@[j] == k.0)) by {
                     if y == x && k.1 == bit && k.0 == r {
                         assert(t.retainers@[i as int] == k.0);
@@ -723,15 +1027,15 @@ impl DeviceStorage {
                         }
                     }
                     assert(index_has(before, k, y) <==> (
-                        index_has(index_view(old(self).retained), k, y)
+                        index_has(retained_view(old(self).retained), k, y)
                         && !(y == x && k.1 == bit && exists|j: int| 0 <= j < i && t.retainers@[j] == k.0)));
                 };
             }
             i += 1;
         }
         proof {
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(self.retained), k, y) <==> (
-                index_has(index_view(old(self).retained), k, y)
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
+                index_has(retained_view(old(self).retained), k, y)
                 && !(y == x && k.1 == access_bit(t.access) && t.spec_view().retainers.contains(k.0))) by {
                 if t.spec_view().retainers.contains(k.0) {
                     let j = choose|j: int| 0 <= j < t.retainers@.len() && t.retainers@[j] == k.0;
@@ -958,7 +1262,7 @@ impl DeviceStorage {
                 }
             };
             assert forall|y: TensorId, r: Retainer| tens1.contains_key(y) && #[trigger] tens1[y].retainers.contains(r) implies
-                index_has(index_view(self.retained), (r, access_bit(tens1[y].access)), y) by {
+                index_has(retained_view(self.retained), (r, access_bit(tens1[y].access)), y) by {
                 if y != x {
                     assert(tens0[y].retainers.contains(r));
                 }
@@ -969,10 +1273,10 @@ impl DeviceStorage {
                     assert(tensor_refers(tens0[y], p));
                 }
             };
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(self.retained), k, y) implies
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) implies
                 tens1.contains_key(y) && tens1[y].retainers.contains(k.0) && access_bit(tens1[y].access) == k.1 by {
                 if !(y == x) {
-                    assert(index_has(index_view(pre.retained), k, y));
+                    assert(index_has(retained_view(pre.retained), k, y));
                 }
             };
             assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) implies
@@ -981,7 +1285,6 @@ impl DeviceStorage {
                     assert(index_has(index_view(pre.refs), p, y));
                 }
             };
-            assert(tens1.dom().finite());
         }
         // A backend that tracks changes recounts what it derives from this storage.
         if self.tracking {
@@ -1061,16 +1364,16 @@ impl DeviceStorage {
                 assert(mem0[s2].contains(y));
             };
             assert forall|y: TensorId, r: Retainer| tens1.contains_key(y) && #[trigger] tens1[y].retainers.contains(r) implies
-                index_has(index_view(self.retained), (r, access_bit(tens1[y].access)), y) by {
+                index_has(retained_view(self.retained), (r, access_bit(tens1[y].access)), y) by {
                 assert(tens0[y].retainers.contains(r));
             };
             assert forall|y: TensorId, p: ProcId| tens1.contains_key(y) && #[trigger] tensor_refers(tens1[y], p) implies
                 index_has(index_view(self.refs), p, y) by {
                 assert(tensor_refers(tens0[y], p));
             };
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(index_view(self.retained), k, y) implies
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) implies
                 tens1.contains_key(y) && tens1[y].retainers.contains(k.0) && access_bit(tens1[y].access) == k.1 by {
-                assert(index_has(index_view(pre.retained), k, y));
+                assert(index_has(retained_view(pre.retained), k, y));
             };
             assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) implies
                 tens1.contains_key(y) && tensor_refers(tens1[y], p) by {
@@ -1082,6 +1385,100 @@ impl DeviceStorage {
             self.changed.push(t.storage);
         }
         t
+    }
+
+    /// Removes one retainer `r` from tensor `x` in place (without touching `members`, `refs`, or
+    /// creating tombstones in `tensors`), emitting a single `changed` notification.
+    pub(crate) fn drop_retainer_in_place(&mut self, x: TensorId, r: Retainer)
+        requires
+            old(self).wf_ledger(),
+            tensors_view(old(self).tensors).contains_key(x),
+            tensors_view(old(self).tensors)[x].retainers.contains(r),
+            old(self).tensors.map_view()[x].retainers@.len() > 1,
+        ensures
+            final(self).wf_ledger(),
+            tensors_view(final(self).tensors) =~= tensors_view(old(self).tensors).insert(
+                x,
+                SpecTensor {
+                    retainers: tensors_view(old(self).tensors)[x].retainers.remove(r),
+                    ..tensors_view(old(self).tensors)[x]
+                },
+            ),
+            storages_view(final(self).storages) =~= storages_view(old(self).storages),
+            members_view(final(self).storages) =~= members_view(old(self).storages),
+            final(self).pending == old(self).pending,
+            final(self).next_storage == old(self).next_storage,
+            final(self).same_small(old(self)),
+    {
+        let ghost pre = *old(self);
+        proof {
+            assert(pre.tensors.map_view().dom() =~= pre.tensors.dom_spec());
+        }
+        let idx = match self.tensors.find(&x) {
+            Some(i) => i,
+            None => {
+                proof { assert(false); }
+                return;
+            }
+        };
+        let mut t = placeholder_tensor();
+        self.tensors.swap_val(idx, &mut t);
+        let ghost t0 = t;
+        let bit = access_bit_of(t.access);
+        let s = t.storage;
+        vec_set_remove(&mut t.retainers, r);
+        let ghost t1 = t;
+        self.tensors.swap_val(idx, &mut t);
+        retained_del(&mut self.retained, (r, bit), x);
+        proof {
+            let tens0 = tensors_view(pre.tensors);
+            let tens1 = tensors_view(self.tensors);
+            assert(t0 == pre.tensors.map_view()[x]);
+            assert(self.tensors.map_view() =~= pre.tensors.map_view().insert(x, t1));
+            assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
+            assert(t1.wf());
+            assert(t1.spec_view() == SpecTensor {
+                retainers: tens0[x].retainers.remove(r),
+                ..tens0[x]
+            });
+            assert(tens1 =~= tens0.insert(x, t1.spec_view()));
+            assert forall|y: TensorId| #[trigger] self.tensors.dom_spec().contains(y) implies self.tensors.map_view()[y].wf() by {};
+            let stos = storages_view(self.storages);
+            let mem = members_view(self.storages);
+            assert forall|y: TensorId| #[trigger] tens1.contains_key(y) implies {
+                &&& stos.contains_key(tens1[y].storage)
+                &&& mem[tens1[y].storage].contains(y)
+                &&& self.locations@.contains(y.1)
+            } by {
+                assert(tens0.contains_key(y));
+            };
+            assert forall|s2: StorageId, y: TensorId| #[trigger] mem[s2].contains(y) && mem.contains_key(s2) implies
+                tens1.contains_key(y) && tens1[y].storage == s2 by {
+                assert(tens0.contains_key(y));
+            };
+            assert forall|y: TensorId, rr: Retainer| tens1.contains_key(y) && #[trigger] tens1[y].retainers.contains(rr) implies
+                index_has(retained_view(self.retained), (rr, access_bit(tens1[y].access)), y) by {
+                assert(tens0.contains_key(y));
+                assert(tens0[y].retainers.contains(rr));
+                assert(!(y == x && rr == r));
+            };
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) implies
+                tens1.contains_key(y) && tens1[y].retainers.contains(k.0) && access_bit(tens1[y].access) == k.1 by {
+                assert(index_has(retained_view(pre.retained), k, y));
+                assert(!(k == (r, bit) && y == x));
+            };
+            assert forall|y: TensorId, p: ProcId| tens1.contains_key(y) && #[trigger] tensor_refers(tens1[y], p) implies
+                index_has(index_view(self.refs), p, y) by {
+                assert(tensor_refers(tens0[y], p));
+            };
+            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) implies
+                tens1.contains_key(y) && tensor_refers(tens1[y], p) by {
+                assert(tensor_refers(tens0[y], p));
+            };
+        }
+        if self.tracking {
+            self.changed.push(s);
+        }
     }
 
     /// A fresh storage number, never given before; `None` once the numbers ran out.
@@ -1143,7 +1540,10 @@ impl DeviceStorage {
         let rec = StorageRecord { location, size, owner, state, origin, derivation, members: DenseMap::new() };
         let ghost st = rec.spec_view();
         self.storages.insert(s, rec);
-        self.bytes.insert((owner, location), cur + size);
+        let next_b = cur + size;
+        if next_b > 0 {
+            self.bytes.insert((owner, location), next_b);
+        }
         if !matches!(state, StorageState::Retained) {
             self.pending.insert(s, ());
         }
@@ -1235,7 +1635,12 @@ impl DeviceStorage {
             assert(pre.spec_view().storages_of(owner, location) =~= owned(storages_view(pre.storages), owner, location));
         }
         self.storages.remove(&s);
-        self.bytes.insert((owner, location), cur - size);
+        let next_b = cur - size;
+        if next_b > 0 {
+            self.bytes.insert((owner, location), next_b);
+        } else {
+            self.bytes.remove(&(owner, location));
+        }
         self.pending.remove(&s);
         proof {
             let stos0 = storages_view(pre.storages);
@@ -1343,7 +1748,6 @@ impl DeviceStorage {
                 #![trigger owned_bytes(stos1, d, g)]
                 count_of(self.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
                 let mid = stos0.remove(s);
-                assert(mid.dom().finite());
                 lemma_owned_bytes_remove(stos0, s, d, g);
                 assert(stos1 =~= mid.insert(s, st));
                 lemma_owned_bytes_insert(mid, s, st, d, g);
@@ -1422,7 +1826,12 @@ impl DeviceStorage {
         proof {
             lemma_dense_update(pre.storages, self.storages, idx as int, rec1);
         }
-        self.bytes.insert((owner, location), cur - old_size + size);
+        let next_b = cur - old_size + size;
+        if next_b > 0 {
+            self.bytes.insert((owner, location), next_b);
+        } else {
+            self.bytes.remove(&(owner, location));
+        }
         if matches!(state, StorageState::Retained) {
             self.pending.remove(&s);
         } else {
@@ -1449,7 +1858,6 @@ impl DeviceStorage {
                 #![trigger owned_bytes(stos1, d, g)]
                 count_of(self.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
                 let mid = stos0.remove(s);
-                assert(mid.dom().finite());
                 lemma_owned_bytes_remove(stos0, s, d, g);
                 assert(stos1 =~= mid.insert(s, st));
                 lemma_owned_bytes_insert(mid, s, st, d, g);

@@ -7,7 +7,6 @@ use super::*;
 verus! {
 
 broadcast use {
-    group_btree_axioms,
     vstd::laws_cmp::group_laws_cmp,
     vstd::set_lib::group_set_lib_default,
     vstd::seq_lib::group_seq_properties,

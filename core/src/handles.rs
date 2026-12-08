@@ -39,9 +39,6 @@
 //!
 //! Verified in place with Verus (zero `assume`, `admit`, `external_body`, or `unsafe`).
 
-// Verus does not support `?` propagation or `if let ... && ...` chains inside `verus!`.
-#![allow(clippy::question_mark, clippy::collapsible_if)]
-
 use core::cmp::Ordering;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -112,6 +109,30 @@ impl Extent {
         self.offset >= outer.offset && self.length <= outer.length && self.offset - outer.offset
             <= outer.length - self.length
     }
+
+    /// Whether two byte extents share at least one byte.
+    pub open spec fn spec_overlaps(self, other: Extent) -> bool {
+        &&& self.length > 0
+        &&& other.length > 0
+        &&& (self.offset as int) < (other.offset as int) + (other.length as int)
+        &&& (other.offset as int) < (self.offset as int) + (self.length as int)
+    }
+
+    /// Whether two byte extents share at least one byte ([`Extent::spec_overlaps`]), computed
+    /// without overflow.
+    pub fn overlaps(&self, other: &Extent) -> (res: bool)
+        ensures
+            res == self.spec_overlaps(*other),
+    {
+        if self.length == 0 || other.length == 0 {
+            return false;
+        }
+        if self.offset < other.offset {
+            other.offset - self.offset < self.length
+        } else {
+            self.offset - other.offset < other.length
+        }
+    }
 }
 
 /// One live entry of a table: what the handle of its slot names.
@@ -131,6 +152,11 @@ pub struct Entry<T> {
     /// The generation of the loan whose fragment the handle names: a number the table gives
     /// each loan once.
     pub loan: Generation,
+    /// Root object provenance shared across a handle and every view derived from it
+    /// ([`Handles::derive`]): a fresh [`Handles::lend`] receives its initial loan generation,
+    /// while derived views inherit their source's `origin` so [`Handles::borrow`] rejects
+    /// overlapping writes between a parent handle and derived views.
+    pub origin: Generation,
     /// Whether the object is reborrowed by another instance's call ([`Handles::reborrow`]): the
     /// handle stays named and reaches nothing until the object comes back
     /// ([`Handles::inherit`]).
@@ -562,11 +588,32 @@ impl<T> Handles<T> {
         &&& access_allows(self.view_map()[handle].access, access)
     }
 
-    /// Spec-level non-aliasing predicate for a multi-handle call.
+    /// Spec-level non-aliasing predicate for a multi-handle call (same raw handle).
     pub open spec fn no_write_alias_spec(arguments: Seq<(Handle, Access)>) -> bool {
         forall|i: int, j: int|
             0 <= i < arguments.len() && 0 <= j < arguments.len() && i != j
                 && arguments[i].0 == arguments[j].0
+            ==> arguments[i].1 == Access::Read && arguments[j].1 == Access::Read
+    }
+
+    /// Whether two handles alias the same underlying bytes: either identical handles, or two
+    /// visible handles sharing an underlying `origin` (parent/derived views) with overlapping
+    /// byte extents.
+    pub open spec fn handles_alias_spec(&self, h1: Handle, h2: Handle) -> bool {
+        h1 == h2 || (
+            self.visible(h1)
+            && self.visible(h2)
+            && self.view_map()[h1].origin == self.view_map()[h2].origin
+            && self.view_map()[h1].extent.spec_overlaps(self.view_map()[h2].extent)
+        )
+    }
+
+    /// Spec-level non-aliasing predicate across both identical handles and derived overlapping
+    /// views of the same underlying object.
+    pub open spec fn no_derived_write_alias_spec(&self, arguments: Seq<(Handle, Access)>) -> bool {
+        forall|i: int, j: int|
+            0 <= i < arguments.len() && 0 <= j < arguments.len() && i != j
+                && self.handles_alias_spec(arguments[i].0, arguments[j].0)
             ==> arguments[i].1 == Access::Read && arguments[j].1 == Access::Read
     }
 
@@ -575,6 +622,7 @@ impl<T> Handles<T> {
         &&& forall|i: int| 0 <= i < arguments.len() ==>
             self.check_spec(#[trigger] arguments[i].0, interface, arguments[i].1)
         &&& Self::no_write_alias_spec(arguments)
+        &&& self.no_derived_write_alias_spec(arguments)
     }
 
     /// The entry `handle` names as a fault describes it: [`Fault::Stale`] for a handle whose

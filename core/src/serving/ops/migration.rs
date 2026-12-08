@@ -123,7 +123,8 @@ impl Serving {
         ensures
             final(self).spec_inv(),
     {
-        let Migrated { group, blocks } = migrated;
+        let group = migrated.group;
+        let blocks = migrated.blocks;
         if (group as usize) >= self.contexts.shared.len() || blocks.len() == 0 {
             return;
         }

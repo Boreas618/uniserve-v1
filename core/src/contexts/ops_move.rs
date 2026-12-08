@@ -3,6 +3,8 @@
 //! `move_group` changes a request's group at a step boundary, copying to the new group every
 //! shared block the request holds that the group does not know.
 
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::div_mod::*;
 use vstd::prelude::*;
 
 use crate::collections::DenseMap;
@@ -16,8 +18,10 @@ use super::ops_fault::{
 use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
-    lemma_snap_slot_frame, spec_snaps_kept,
+    has_holder, lemma_digests_frame, lemma_free_hint_frame, lemma_group_tails_insert,
+    lemma_group_unheld_insert_unnamed, lemma_held_inv_frame, lemma_id_index_frame,
+    lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_can_inc,
+    lemma_tail_count_same_shared, spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -64,6 +68,8 @@ spec fn move_copied(pre: Contexts, cur: Contexts, r: int, g2: int, c: int, k: in
     &&& cur.outputs == pre.outputs
     &&& cur.reqs@ == pre.reqs@
     &&& cur.by_id == pre.by_id
+    &&& cur.free_hint == pre.free_hint
+    &&& cur.tail_count_inv()
     &&& cur.shared@.len() == pre.shared@.len()
     &&& forall|g: int| 0 <= g < pre.shared@.len() && g != g2 ==> #[trigger] cur.shared@[g] == pre.shared@[g]
     &&& cur.shared@[g2].wf()
@@ -181,6 +187,7 @@ proof fn lemma_move_spec(pre: Contexts, cur: Contexts, post: Contexts, request: 
             &&& q.rec@ == p.rec@
             &&& q.inputs@ == p.inputs@
             &&& q.salt@ == p.salt@
+            &&& q.skip_reading_prefix_cache == p.skip_reading_prefix_cache
             &&& q.no_write == p.no_write
             &&& q.chain@ == p.chain@
             &&& q.steps@ == p.steps@
@@ -275,7 +282,6 @@ proof fn lemma_move_request_body(pre: Contexts, post: Contexts, r: usize, group:
 /// A move preserves the invariant, keeps a running request running with every position it
 /// holds (C7), and changes no record (C11).
 #[verifier::spinoff_prover]
-#[verifier::rlimit(30)]
 proof fn lemma_move_preserves(pre: Contexts, post: Contexts, r: usize, group: usize)
     requires
         pre.state_wf(),
@@ -464,25 +470,25 @@ impl Contexts {
             spec_move(*old(self), *final(self), request, group) || spec_stutter(*old(self), *final(self)),
     {
         if request >= self.reqs.len() {
-            self.emit(Output::Rejected { reason: "unknown request" });
+            self.emit(Output::Rejected { reason: "move: unknown request" });
             return;
         }
         if group >= self.shared.len() {
-            self.emit(Output::Rejected { reason: "unknown group" });
+            self.emit(Output::Rejected { reason: "move: unknown group" });
             return;
         }
         let from = self.reqs[request].group;
         if from == group {
-            self.emit(Output::Rejected { reason: "request already in group" });
+            self.emit(Output::Rejected { reason: "move: request already in group" });
             return;
         }
         if self.reqs[request].steps.len() > 0 {
-            self.emit(Output::Rejected { reason: "steps in flight" });
+            self.emit(Output::Rejected { reason: "move: steps in flight" });
             return;
         }
         let running = matches!(self.reqs[request].state, RequestState::Running);
         if !running && !matches!(self.reqs[request].state, RequestState::Waiting) {
-            self.emit(Output::Rejected { reason: "request not active" });
+            self.emit(Output::Rejected { reason: "move: request not active" });
             return;
         }
 
@@ -534,11 +540,23 @@ impl Contexts {
                 let nc = self.decls@.len();
                 let ni = self.num_indices as int;
                 assert forall|gg: int| 0 <= gg < self.shared@.len() implies {
-                    &&& Contexts::group_held_ok(#[trigger] self.held@[gg], self.holders@[gg])
+                    &&& Contexts::group_held_ok(
+                        #[trigger] self.held@[gg],
+                        self.holders@[gg],
+                        self.reqs@.len() as int,
+                        self.decls@.len() as int,
+                        self.num_indices as int,
+                    )
                     &&& self.group_holders_match(gg, self.holders@[gg])
                 } by {
                     assert(pre.held_inv());
-                    assert(Contexts::group_held_ok(pre.held@[gg], pre.holders@[gg]));
+                    assert(Contexts::group_held_ok(
+                        pre.held@[gg],
+                        pre.holders@[gg],
+                        pre.reqs@.len() as int,
+                        pre.decls@.len() as int,
+                        pre.num_indices as int,
+                    ));
                     assert(pre.group_holders_match(gg, pre.holders@[gg]));
                     if gg == g1 {
                         assert forall|rr: int, c: int, k: int|
@@ -638,11 +656,20 @@ impl Contexts {
                         };
                     }
                 };
-                assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
+                assert forall|gg: int| 0 <= gg < self.shared@.len() implies Contexts::group_unheld_ok(
+                    #[trigger] self.unheld_named@[gg],
+                    self.shared@[gg].map_view(),
+                    self.held@[gg].map_view(),
+                ) by {
                     if gg != g1 && gg != g2 {
                         assert(cur.held@[gg] == pre.held@[gg]);
                         assert(self.unheld_named@[gg] == pre.unheld_named@[gg]);
-                        assert(pre.unheld_named@[gg].wf());
+                        assert(self.shared@[gg] == pre.shared@[gg]);
+                        assert(Contexts::group_unheld_ok(
+                            pre.unheld_named@[gg],
+                            pre.shared@[gg].map_view(),
+                            pre.held@[gg].map_view(),
+                        ));
                     }
                 };
             } else {
@@ -687,6 +714,34 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
+            if !running {
+                lemma_tail_count_same_shared(pre, *self);
+            } else {
+                assert(self.tail_count_inv()) by {
+                    reveal(Contexts::tail_count_inv);
+                };
+            }
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != request as int {
+                    assert(self.reqs@[i] == pre.reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::MovedGroup { request, from, to: group, copied });
@@ -722,10 +777,30 @@ impl Contexts {
                 &&& final(self).holders@[gg] == pre.holders@[gg]
                 &&& final(self).unheld_named@[gg] == pre.unheld_named@[gg]
             },
-            Contexts::group_held_ok(final(self).held@[pre.reqs@[r as int].group as int], final(self).holders@[pre.reqs@[r as int].group as int]),
-            final(self).unheld_named@[pre.reqs@[r as int].group as int].wf(),
-            Contexts::group_held_ok(final(self).held@[g2 as int], final(self).holders@[g2 as int]),
-            final(self).unheld_named@[g2 as int].wf(),
+            Contexts::group_held_ok(
+                final(self).held@[pre.reqs@[r as int].group as int],
+                final(self).holders@[pre.reqs@[r as int].group as int],
+                pre.reqs@.len() as int,
+                pre.decls@.len() as int,
+                pre.num_indices as int,
+            ),
+            Contexts::group_unheld_ok(
+                final(self).unheld_named@[pre.reqs@[r as int].group as int],
+                final(self).shared@[pre.reqs@[r as int].group as int].map_view(),
+                final(self).held@[pre.reqs@[r as int].group as int].map_view(),
+            ),
+            Contexts::group_held_ok(
+                final(self).held@[g2 as int],
+                final(self).holders@[g2 as int],
+                pre.reqs@.len() as int,
+                pre.decls@.len() as int,
+                pre.num_indices as int,
+            ),
+            Contexts::group_unheld_ok(
+                final(self).unheld_named@[g2 as int],
+                final(self).shared@[g2 as int].map_view(),
+                final(self).held@[g2 as int].map_view(),
+            ),
             forall|dx: Key, cell: (int, int, int)|
                 #[trigger] has_holder(final(self).holders@[pre.reqs@[r as int].group as int], dx, cell) ==>
                 cell.0 != r as int && has_holder(pre.holders@[pre.reqs@[r as int].group as int], dx, cell),
@@ -757,15 +832,15 @@ impl Contexts {
             reveal(Contexts::held_inv);
             assert(pre.held_inv());
         }
-        let mut held_g1: DenseMap<Key, usize> = DenseMap::new();
+        let mut held_g1: DenseMap<Key, u128> = DenseMap::new();
         self.held.set_and_swap(g1, &mut held_g1);
-        let mut unheld_g1: DenseMap<usize, usize> = DenseMap::new();
+        let mut unheld_g1: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g1, &mut unheld_g1);
         let mut holders_g1: Ghost<Map<Key, Set<(int, int, int)>>> = Ghost(self.holders@[g1 as int]);
 
-        let mut held_g2: DenseMap<Key, usize> = DenseMap::new();
+        let mut held_g2: DenseMap<Key, u128> = DenseMap::new();
         self.held.set_and_swap(g2, &mut held_g2);
-        let mut unheld_g2: DenseMap<usize, usize> = DenseMap::new();
+        let mut unheld_g2: DenseMap<(usize, usize), usize> = DenseMap::new();
         self.unheld_named.set_and_swap(g2, &mut unheld_g2);
         let mut holders_g2: Ghost<Map<Key, Set<(int, int, int)>>> = Ghost(self.holders@[g2 as int]);
         let ghost mid_held = self.held@;
@@ -774,10 +849,12 @@ impl Contexts {
         proof {
             lemma_req_inv(pre);
             assert(req_body(pre, p));
-            assert(Contexts::group_held_ok(held_g1, holders_g1@));
+            assert(Contexts::group_held_ok(held_g1, holders_g1@, pre.reqs@.len() as int, nc as int, ni as int));
             assert(pre.group_holders_match(g1 as int, holders_g1@));
-            assert(Contexts::group_held_ok(held_g2, holders_g2@));
+            assert(Contexts::group_unheld_ok(unheld_g1, self.shared@[g1 as int].map_view(), held_g1.map_view()));
+            assert(Contexts::group_held_ok(held_g2, holders_g2@, pre.reqs@.len() as int, nc as int, ni as int));
             assert(pre.group_holders_match(g2 as int, holders_g2@));
+            assert(Contexts::group_unheld_ok(unheld_g2, self.shared@[g2 as int].map_view(), held_g2.map_view()));
             assert forall|dx: Key, cell: (int, int, int)|
                 #[trigger] has_holder(holders_g1@, dx, cell) && cell.0 == r as int implies
                 0 <= cell.1 < nc && 0 <= cell.2 < ni && p.tab@[cell.1]@[cell.2] == Cell::Shared(dx)
@@ -800,6 +877,10 @@ impl Contexts {
             assert forall|x: Key| !move_scanned(p, ni as int, 0, 0, x) by {};
             lemma_below(0, n as int, b as int);
             assert((n as int) < (ni as int) * (b as int));
+            assert(p.snap_slot@.len() == nc) by {
+                reveal(Contexts::snap_slot_inv);
+            };
+            lemma_tail_count_same_shared(pre, *self);
         }
 
         let mut c: usize = 0;
@@ -814,6 +895,7 @@ impl Contexts {
                 g1 != g2,
                 p.state == RequestState::Running,
                 nc == pre.decls@.len(),
+                p.snap_slot@.len() == nc,
                 ni == pre.num_indices,
                 b == pre.block_size,
                 b >= 1,
@@ -823,10 +905,10 @@ impl Contexts {
                 self.held@ == mid_held,
                 self.holders@ == pre.holders@,
                 self.unheld_named@ == mid_unheld,
-                Contexts::group_held_ok(held_g1, holders_g1@),
-                unheld_g1.wf(),
-                Contexts::group_held_ok(held_g2, holders_g2@),
-                unheld_g2.wf(),
+                Contexts::group_held_ok(held_g1, holders_g1@, pre.reqs@.len() as int, nc as int, ni as int),
+                Contexts::group_unheld_ok(unheld_g1, self.shared@[g1 as int].map_view(), held_g1.map_view()),
+                Contexts::group_held_ok(held_g2, holders_g2@, pre.reqs@.len() as int, nc as int, ni as int),
+                Contexts::group_unheld_ok(unheld_g2, self.shared@[g2 as int].map_view(), held_g2.map_view()),
                 forall|dx: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(holders_g1@, dx, cell) ==>
                     has_holder(pre.holders@[g1 as int], dx, cell),
                 forall|dx: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(pre.holders@[g1 as int], dx, cell) ==>
@@ -854,17 +936,198 @@ impl Contexts {
                 move_copied(pre, *self, r as int, g2 as int, c as int, 0),
             decreases nc - c,
         {
-            // An appended context holds shared blocks only among its committed positions; an
-            // overwritten one holds its boundary snapshots at any index.
+            // An appended context holds shared blocks only within its window among its committed
+            // positions (`lo .. n / b`); an overwritten one holds at most one snapshot at
+            // `snap_slot[c]` (O(1) via `snap_slot_inv`).
             let append = matches!(self.decls[c].kind, Kind::Append);
-            let lim = if append { n / b } else { ni };
+            if !append {
+                if let Some(k) = self.reqs[r].snap_slot[c] {
+                    if k < ni {
+                        let ghost before = *self;
+                        if let Cell::Shared(d) = self.reqs[r].tab[c][k] {
+                            proof {
+                                assert(pre.has(g1 as int, d));
+                                assert(before.shared@[g1 as int] == pre.shared@[g1 as int]);
+                            }
+                            if !self.shared[g2].contains_key(&d) {
+                                if let Some(e) = self.shared[g1].get(&d) {
+                                    let f = Shared {
+                                        ver: e.ver,
+                                        ctx: e.ctx,
+                                        form: e.form,
+                                        id: None,
+                                        tokens: e.tokens,
+                                        val: e.val,
+                                    };
+                                    let f_is_tail = matches!(f.form, KeyForm::Tail);
+                                    let ghost copy = f;
+                                    proof {
+                                        assert(move_copy(pre.entry(g1 as int, d), copy));
+                                        assert(!before.has(g2 as int, d));
+                                        assert(!pre.has(g2 as int, d));
+                                    }
+                                    self.shared[g2].insert(d, f);
+                                    if f_is_tail {
+                                        let _shared_len = self.shared[g2].len();
+                                        proof {
+                                            reveal(Contexts::tail_count_inv);
+                                            lemma_tail_count_can_inc(
+                                                before.shared@[g2 as int].map_view(),
+                                                self.shared@[g2 as int],
+                                                d,
+                                                copy,
+                                                before.tail_count@[g2 as int],
+                                            );
+                                        }
+                                        let cur = self.tail_count[g2];
+                                        self.tail_count.set(g2, cur + 1);
+                                    }
+                                    copied.push(d);
+                                    proof {
+                                        assert(self.tail_count_inv()) by {
+                                            reveal(Contexts::tail_count_inv);
+                                            lemma_group_tails_insert(
+                                                before.shared@[g2 as int].map_view(),
+                                                self.shared@[g2 as int].map_view(),
+                                                d,
+                                                copy,
+                                            );
+                                            assert forall|gg: int| 0 <= gg < self.shared@.len() implies
+                                                #[trigger] self.tail_count@[gg] as nat == Contexts::group_tails_of(self.shared@[gg].map_view()).len()
+                                            by {
+                                                if gg != g2 as int {
+                                                    assert(self.shared@[gg] == before.shared@[gg]);
+                                                    assert(self.tail_count@[gg] == before.tail_count@[gg]);
+                                                }
+                                            };
+                                        };
+                                        lemma_group_unheld_insert_unnamed(
+                                            unheld_g2,
+                                            before.shared@[g2 as int].map_view(),
+                                            self.shared@[g2 as int].map_view(),
+                                            held_g2.map_view(),
+                                            d,
+                                            copy,
+                                        );
+                                        assert forall|x: Key| #[trigger] self.has(g2 as int, x)
+                                            <==> (before.has(g2 as int, x) || x == d) by {};
+                                        assert forall|x: Key| x != d implies #[trigger] self.entry(g2 as int, x)
+                                            == before.entry(g2 as int, x) by {};
+                                        assert(self.entry(g2 as int, d) == copy);
+                                        assert forall|g: int| 0 <= g < pre.shared@.len() && g != g2 as int implies
+                                            #[trigger] self.shared@[g] == pre.shared@[g] by {
+                                            assert(self.shared@[g] == before.shared@[g]);
+                                        };
+                                    }
+                                }
+                            }
+                            dec_held_cell(
+                                &mut held_g1,
+                                &mut unheld_g1,
+                                &self.shared[g1],
+                                &mut holders_g1,
+                                d,
+                                Ghost((r as int, c as int, k as int)),
+                                Ghost((pre.reqs@.len() as int, nc as int, ni as int)),
+                            );
+                            inc_held_cell(
+                                &mut held_g2,
+                                &mut unheld_g2,
+                                &self.shared[g2],
+                                &mut holders_g2,
+                                d,
+                                Ghost((r as int, c as int, k as int)),
+                                Ghost((pre.reqs@.len() as int, nc as int, ni as int)),
+                            );
+                        }
+                    }
+                }
+                proof {
+                    let slot = p.snap_slot@[c as int];
+                    assert forall|k2: int| 0 <= k2 < ni as int && Some(k2 as usize) != slot implies
+                        #[trigger] p.tab@[c as int]@[k2] == Cell::Empty
+                    by {
+                        reveal(Contexts::snap_slot_inv);
+                        assert(pre.snap_slot_inv());
+                        assert(pre.reqs@[r as int] == p);
+                    };
+                    assert forall|x: Key| move_scanned(p, ni as int, c as int + 1, 0, x)
+                        <==> (move_scanned(p, ni as int, c as int, 0, x)
+                            || match slot {
+                                Some(ks) => (ks as int) < ni as int && p.tab@[c as int]@[ks as int] == Cell::Shared(x),
+                                None => false,
+                            })
+                    by {
+                        if move_scanned(p, ni as int, c as int + 1, 0, x) {
+                            let (cc, kk) = choose|cc: int, kk: int|
+                                0 <= cc < p.tab@.len() && 0 <= kk < ni as int
+                                && (cc < c as int + 1)
+                                && p.tab@[cc]@[kk] == Cell::Shared(x);
+                            if cc == c as int {
+                                assert(p.tab@[c as int]@[kk] != Cell::Empty);
+                                assert(slot == Some(kk as usize));
+                            }
+                        } else if move_scanned(p, ni as int, c as int, 0, x) {
+                            let (cc, kk) = choose|cc: int, kk: int|
+                                0 <= cc < p.tab@.len() && 0 <= kk < ni as int
+                                && (cc < c as int)
+                                && p.tab@[cc]@[kk] == Cell::Shared(x);
+                            assert(cc < c as int + 1);
+                        } else if let Some(ks) = slot {
+                            if (ks as int) < ni as int && p.tab@[c as int]@[ks as int] == Cell::Shared(x) {
+                                assert(0 <= c as int && (c as int) < p.tab@.len() && 0 <= (ks as int) && (ks as int) < ni as int);
+                            }
+                        }
+                    };
+                }
+                c = c + 1;
+                continue;
+            }
+            let w = self.decls[c].window;
+            let lim = n / b;
+            let lo_raw = if w == 0 || w >= n { 0 } else { (n - w) / b };
+            let lo = if lo_raw < lim { lo_raw } else { lim };
             proof {
                 // `n < ni * b`, so block `n / b` is one of the indices.
                 lemma_below(ni as int, n as int, b as int);
                 assert(p.tab@[c as int]@.len() == ni as int);
+                assert forall|k2: int| 0 <= k2 < lo as int implies
+                    !(#[trigger] p.tab@[c as int]@[k2] is Shared)
+                by {
+                    if let Cell::Shared(_) = p.tab@[c as int]@[k2] {
+                        assert(w > 0 && n >= w);
+                        lemma_fundamental_div_mod((n - w) as int, b as int);
+                        lemma_mod_pos_bound((n - w) as int, b as int);
+                        assert((k2 + 1) * (b as int) <= (n - w) as int) by (nonlinear_arith)
+                            requires
+                                b >= 1,
+                                0 <= k2 < ((n - w) as int) / (b as int),
+                                (n - w) as int == (b as int) * (((n - w) as int) / (b as int)) + ((n - w) as int) % (b as int),
+                                ((n - w) as int) % (b as int) >= 0;
+                    }
+                };
+                assert forall|x: Key| move_scanned(p, ni as int, c as int, 0, x)
+                    <==> move_scanned(p, ni as int, c as int, lo as int, x)
+                by {
+                    if move_scanned(p, ni as int, c as int, lo as int, x) {
+                        let (cc, kk) = choose|cc: int, kk: int|
+                            0 <= cc < p.tab@.len() && 0 <= kk < ni as int
+                            && (cc < c as int || (cc == c as int && kk < lo as int))
+                            && p.tab@[cc]@[kk] == Cell::Shared(x);
+                        if cc == c as int {
+                            assert(!(p.tab@[c as int]@[kk] is Shared));
+                        }
+                    } else if move_scanned(p, ni as int, c as int, 0, x) {
+                        let (cc, kk) = choose|cc: int, kk: int|
+                            0 <= cc < p.tab@.len() && 0 <= kk < ni as int
+                            && cc < c as int
+                            && p.tab@[cc]@[kk] == Cell::Shared(x);
+                        assert(cc < c as int || (cc == c as int && kk < lo as int));
+                    }
+                };
             }
 
-            let mut k: usize = 0;
+            let mut k: usize = lo;
             while k < lim
                 invariant
                     pre.wf(),
@@ -881,16 +1144,19 @@ impl Contexts {
                     b >= 1,
                     n == p.n,
                     0 <= c < nc,
-                    0 <= k <= lim,
+                    self.decls@[c as int].kind == Kind::Append,
+                    0 <= lo <= k <= lim,
+                    lim == n / b,
                     lim <= ni,
+                    forall|k2: int| 0 <= k2 < lo as int ==> !(#[trigger] p.tab@[c as int]@[k2] is Shared),
                     p.tab@[c as int]@.len() == ni as int,
                     self.held@ == mid_held,
                     self.holders@ == pre.holders@,
                     self.unheld_named@ == mid_unheld,
-                    Contexts::group_held_ok(held_g1, holders_g1@),
-                    unheld_g1.wf(),
-                    Contexts::group_held_ok(held_g2, holders_g2@),
-                    unheld_g2.wf(),
+                    Contexts::group_held_ok(held_g1, holders_g1@, pre.reqs@.len() as int, nc as int, ni as int),
+                    Contexts::group_unheld_ok(unheld_g1, self.shared@[g1 as int].map_view(), held_g1.map_view()),
+                    Contexts::group_held_ok(held_g2, holders_g2@, pre.reqs@.len() as int, nc as int, ni as int),
+                    Contexts::group_unheld_ok(unheld_g2, self.shared@[g2 as int].map_view(), held_g2.map_view()),
                     forall|dx: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(holders_g1@, dx, cell) ==>
                         has_holder(pre.holders@[g1 as int], dx, cell),
                     forall|dx: Key, cell: (int, int, int)| cell.0 != r as int && #[trigger] has_holder(pre.holders@[g1 as int], dx, cell) ==>
@@ -949,6 +1215,7 @@ impl Contexts {
                                 tokens: e.tokens,
                                 val: e.val,
                             };
+                            let f_is_tail = matches!(f.form, KeyForm::Tail);
                             let ghost copy = f;
                             proof {
                                 assert(move_copy(pre.entry(g1 as int, d), copy));
@@ -956,8 +1223,48 @@ impl Contexts {
                                 assert(!pre.has(g2 as int, d));
                             }
                             self.shared[g2].insert(d, f);
+                            if f_is_tail {
+                                let _shared_len = self.shared[g2].len();
+                                proof {
+                                    reveal(Contexts::tail_count_inv);
+                                    lemma_tail_count_can_inc(
+                                        before.shared@[g2 as int].map_view(),
+                                        self.shared@[g2 as int],
+                                        d,
+                                        copy,
+                                        before.tail_count@[g2 as int],
+                                    );
+                                }
+                                let cur = self.tail_count[g2];
+                                self.tail_count.set(g2, cur + 1);
+                            }
                             copied.push(d);
                             proof {
+                                assert(self.tail_count_inv()) by {
+                                    reveal(Contexts::tail_count_inv);
+                                    lemma_group_tails_insert(
+                                        before.shared@[g2 as int].map_view(),
+                                        self.shared@[g2 as int].map_view(),
+                                        d,
+                                        copy,
+                                    );
+                                    assert forall|gg: int| 0 <= gg < self.shared@.len() implies
+                                        #[trigger] self.tail_count@[gg] as nat == Contexts::group_tails_of(self.shared@[gg].map_view()).len()
+                                    by {
+                                        if gg != g2 as int {
+                                            assert(self.shared@[gg] == before.shared@[gg]);
+                                            assert(self.tail_count@[gg] == before.tail_count@[gg]);
+                                        }
+                                    };
+                                };
+                                lemma_group_unheld_insert_unnamed(
+                                    unheld_g2,
+                                    before.shared@[g2 as int].map_view(),
+                                    self.shared@[g2 as int].map_view(),
+                                    held_g2.map_view(),
+                                    d,
+                                    copy,
+                                );
                                 assert forall|x: Key| #[trigger] self.has(g2 as int, x)
                                     <==> (before.has(g2 as int, x) || x == d) by {};
                                 assert forall|x: Key| x != d implies #[trigger] self.entry(g2 as int, x)
@@ -977,6 +1284,7 @@ impl Contexts {
                         &mut holders_g1,
                         d,
                         Ghost((r as int, c as int, k as int)),
+                        Ghost((pre.reqs@.len() as int, nc as int, ni as int)),
                     );
                     inc_held_cell(
                         &mut held_g2,
@@ -985,6 +1293,7 @@ impl Contexts {
                         &mut holders_g2,
                         d,
                         Ghost((r as int, c as int, k as int)),
+                        Ghost((pre.reqs@.len() as int, nc as int, ni as int)),
                     );
                 }
                 k = k + 1;
@@ -1013,6 +1322,7 @@ impl Contexts {
         self.holders = Ghost(self.holders@.update(g1 as int, holders_g1@).update(g2 as int, holders_g2@));
         proof {
             assert(self.shared@ == after_copy.shared@);
+            lemma_tail_count_same_shared(after_copy, *self);
             assert forall|x: Key| #[trigger] self.has(g2 as int, x) <==> after_copy.has(g2 as int, x) by {};
             assert forall|x: Key| self.has(g2 as int, x) implies #[trigger] self.entry(g2 as int, x) == after_copy.entry(g2 as int, x) by {};
         }

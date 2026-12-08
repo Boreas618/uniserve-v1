@@ -1,4 +1,4 @@
-//! Spec-level safety: the invariant implies C1–C12, and the lemmas the actions share to carry
+//! Spec-level safety: the invariant implies C1–C16, and the lemmas the actions share to carry
 //! it across a transition.
 
 use vstd::prelude::*;
@@ -17,6 +17,42 @@ verus! {
 // ---------------------------------------------------------------------------
 // Positions and digests
 // ---------------------------------------------------------------------------
+
+/// `x / b` counts the whole blocks of `b` positions in `x`.
+pub(crate) proof fn lemma_div_floor(x: int, b: int)
+    requires
+        x >= 0,
+        b >= 1,
+    ensures
+        x / b >= 0,
+        (x / b) * b <= x,
+        x < (x / b) * b + b,
+        x < (x / b + 1) * b,
+{
+    let q = x / b;
+    assert(x == q * b + x % b && 0 <= x % b < b && 0 <= q) by (nonlinear_arith)
+        requires
+            b >= 1,
+            x >= 0,
+            q == x / b,
+    ;
+    assert((q + 1) * b == q * b + b) by (nonlinear_arith);
+}
+
+/// Block `k2` starts no earlier than block `k`.
+pub(crate) proof fn lemma_mul_le(k: int, k2: int, b: int)
+    requires
+        0 <= k <= k2,
+        b >= 0,
+    ensures
+        k * b <= k2 * b,
+{
+    assert(k * b <= k2 * b) by (nonlinear_arith)
+        requires
+            0 <= k <= k2,
+            b >= 0,
+    ;
+}
 
 /// A position below `ni` blocks of `b` lies in one of them, at one of its `b` slots.
 pub(crate) proof fn lemma_block_in_range(i: int, b: int, ni: int)
@@ -78,7 +114,7 @@ pub(crate) proof fn lemma_block_digest_extend(
         k >= 0,
         (k + 1) * (b as int) + (after as int) <= s1.len(),
         s1.len() <= s2.len(),
-        s2.subrange(0, s1.len() as int) == s1,
+        s2.subrange(0, s1.len() as int) =~= s1,
     ensures
         spec_block_digest(ver, c, by_content, after, salt, s1, x, k, b)
             == spec_block_digest(ver, c, by_content, after, salt, s2, x, k, b),
@@ -152,7 +188,6 @@ pub open(crate) spec fn spec_ran_step(req: Request, j: int) -> bool {
 /// position and the record the `k`-th leaves extend the request's own, lie within its
 /// reservation, and extend what every earlier step left.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(60)]
 pub(crate) proof fn lemma_step_chain_prefix(req: Request, k: int)
     requires
         (req.n as int) < req.rec@.len(),
@@ -709,11 +744,11 @@ pub(crate) proof fn lemma_idle_frame(pre: Contexts, post: Contexts)
 }
 
 // ---------------------------------------------------------------------------
-// The invariant implies C1–C6, C9, C10, C12, C13 and C15
+// The invariant implies C1–C6, C9, C10, C12–C16
 // ---------------------------------------------------------------------------
 
 impl Contexts {
-    /// C1–C6, C9, C10, C12, C13 and C15 follow from the invariant.
+    /// C1–C6, C9, C10, C12–C16 follow from the invariant.
     pub(crate) proof fn lemma_wf_implies_safety(&self)
         requires
             self.state_wf(),
@@ -729,6 +764,8 @@ impl Contexts {
             self.released(),
             self.salt_isolated(),
             self.filled(),
+            self.windowed(),
+            tier_inv(self.tier.map_view(), self.ever@, self.block_size as nat),
     {
         self.lemma_wf_implies_filled();
         self.lemma_wf_implies_coherent();
@@ -736,6 +773,21 @@ impl Contexts {
         self.lemma_wf_implies_isolated();
         self.lemma_wf_implies_released();
         self.lemma_wf_implies_salt_isolated();
+        assert(self.windowed()) by {
+            assert forall|r: int, c: int, k: int|
+                0 <= r < self.reqs@.len()
+                && (#[trigger] self.reqs@[r]).state == RequestState::Running
+                && 0 <= c < self.decls@.len()
+                && self.decls@[c].kind == Kind::Append
+                && self.decls@[c].window > 0
+                && 0 <= k < self.num_indices as int
+            implies match #[trigger] self.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(_) => (k + 1) * (self.block_size as int) + (self.decls@[c].window as int) > self.reqs@[r].n as int,
+                _ => true,
+            } by {
+                assert(self.reqs@[r] == self.reqs@[r]);
+            };
+        };
     }
 
     /// C15: an appended block a running request holds is named by its own block key
@@ -1117,7 +1169,7 @@ pub open(crate) spec fn holders_insert(
 }
 
 /// Ghost update of a group's holder map when cell `cell` releases `Cell::Shared(d)`.
-/// `keep_key` is true when `held[d]` stays present (either count > 1 or saturated at `usize::MAX`).
+/// `keep_key` is true when `held[d]` stays present (count > 1).
 pub open(crate) spec fn holders_remove(
     m: Map<Key, Set<(int, int, int)>>,
     d: Key,
@@ -1171,7 +1223,7 @@ pub(crate) proof fn lemma_id_index_frame(pre: Contexts, post: Contexts)
 }
 
 /// `held_inv` holds across any step that leaves `reqs`, `decls`, `num_indices`, `shared.len()`,
-/// `held`, `holders` unchanged and keeps every `unheld_named[g].wf()`.
+/// `held`, `holders` unchanged and preserves `group_unheld_ok` on every group.
 pub(crate) proof fn lemma_held_inv_same_reqs(pre: Contexts, post: Contexts)
     requires
         pre.held_inv(),
@@ -1181,18 +1233,34 @@ pub(crate) proof fn lemma_held_inv_same_reqs(pre: Contexts, post: Contexts)
         post.reqs@ == pre.reqs@,
         post.held@ == pre.held@,
         post.holders@ == pre.holders@,
-        post.unheld_named@ == pre.unheld_named@
+        (post.unheld_named@ == pre.unheld_named@ && post.shared@ == pre.shared@)
             || (post.unheld_named@.len() == post.shared@.len()
-                && forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.unheld_named@[g]).wf()),
+                && forall|g: int| 0 <= g < post.shared@.len() ==> Contexts::group_unheld_ok(
+                    #[trigger] post.unheld_named@[g],
+                    post.shared@[g].map_view(),
+                    post.held@[g].map_view(),
+                )),
     ensures
         post.held_inv(),
 {
     reveal(Contexts::held_inv);
     assert forall|g: int| 0 <= g < post.shared@.len() implies {
-        &&& Contexts::group_held_ok(#[trigger] post.held@[g], post.holders@[g])
+        &&& Contexts::group_held_ok(
+            #[trigger] post.held@[g],
+            post.holders@[g],
+            post.reqs@.len() as int,
+            post.decls@.len() as int,
+            post.num_indices as int,
+        )
         &&& post.group_holders_match(g, post.holders@[g])
     } by {
-        assert(Contexts::group_held_ok(pre.held@[g], pre.holders@[g]));
+        assert(Contexts::group_held_ok(
+            pre.held@[g],
+            pre.holders@[g],
+            pre.reqs@.len() as int,
+            pre.decls@.len() as int,
+            pre.num_indices as int,
+        ));
         assert(pre.group_holders_match(g, pre.holders@[g]));
         assert forall|r: int, c: int, k: int|
             0 <= r < post.reqs@.len()
@@ -1215,9 +1283,17 @@ pub(crate) proof fn lemma_held_inv_same_reqs(pre: Contexts, post: Contexts)
             assert(pre.cell_holds_shared(g, d, cell.0, cell.1, cell.2));
         };
     };
-    assert forall|g: int| 0 <= g < post.shared@.len() implies (#[trigger] post.unheld_named@[g]).wf() by {
-        if post.unheld_named@ == pre.unheld_named@ {
-            assert(pre.unheld_named@[g].wf());
+    assert forall|g: int| 0 <= g < post.shared@.len() implies Contexts::group_unheld_ok(
+        #[trigger] post.unheld_named@[g],
+        post.shared@[g].map_view(),
+        post.held@[g].map_view(),
+    ) by {
+        if post.unheld_named@ == pre.unheld_named@ && post.shared@ == pre.shared@ {
+            assert(Contexts::group_unheld_ok(
+                pre.unheld_named@[g],
+                pre.shared@[g].map_view(),
+                pre.held@[g].map_view(),
+            ));
         }
     };
 }
@@ -1233,6 +1309,185 @@ pub(crate) proof fn lemma_snap_slot_same_reqs(pre: Contexts, post: Contexts)
         post.snap_slot_inv(),
 {
     reveal(Contexts::snap_slot_inv);
+}
+
+/// `digests_inv` holds across any step that leaves `block_size` and `reqs` unchanged.
+pub(crate) proof fn lemma_digests_same_reqs(pre: Contexts, post: Contexts)
+    requires
+        pre.digests_inv(),
+        post.block_size == pre.block_size,
+        post.reqs@ == pre.reqs@,
+    ensures
+        post.digests_inv(),
+{
+    reveal(Contexts::digests_inv);
+}
+
+/// `digests_inv` holds across any step that leaves `block_size` unchanged and either keeps a
+/// request's `(state, salt, rec, inputs, digests)` from `pre` or clears `digests` to `None`.
+pub(crate) proof fn lemma_digests_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.digests_inv(),
+        post.block_size == pre.block_size,
+        forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).digests.is_some() ==> {
+            &&& r < pre.reqs@.len()
+            &&& post.reqs@[r].digests == pre.reqs@[r].digests
+            &&& post.reqs@[r].state == pre.reqs@[r].state
+            &&& post.reqs@[r].salt@ == pre.reqs@[r].salt@
+            &&& post.reqs@[r].rec@ == pre.reqs@[r].rec@
+            &&& post.reqs@[r].inputs@ == pre.reqs@[r].inputs@
+        },
+    ensures
+        post.digests_inv(),
+{
+    reveal(Contexts::digests_inv);
+    assert forall|r: int| 0 <= r < post.reqs@.len() implies match (#[trigger] post.reqs@[r]).digests {
+        Some(d) => {
+            &&& post.reqs@[r].state == RequestState::Waiting
+            &&& d.spec_for(
+                post.reqs@[r].salt@,
+                post.reqs@[r].rec@,
+                post.reqs@[r].inputs@,
+                post.block_size as nat,
+            )
+        },
+        None => true,
+    } by {
+        if post.reqs@[r].digests.is_some() {
+            assert(pre.reqs@[r].digests == post.reqs@[r].digests);
+        }
+    };
+}
+
+/// `tail_count_inv` holds across any step that leaves `shared` and `tail_count` unchanged.
+pub(crate) proof fn lemma_tail_count_same_shared(pre: Contexts, post: Contexts)
+    requires
+        pre.tail_count_inv(),
+        post.shared@ == pre.shared@,
+        post.tail_count@ == pre.tail_count@,
+    ensures
+        post.tail_count_inv(),
+{
+    reveal(Contexts::tail_count_inv);
+}
+
+/// `group_tails_of` has the same cardinality whenever two maps agree on which keys carry `Tail`.
+pub(crate) proof fn lemma_group_tails_same(old_map: Map<Key, Shared>, new_map: Map<Key, Shared>)
+    requires
+        forall|d: Key| #[trigger] old_map.contains_key(d) && old_map[d].form == KeyForm::Tail
+            <==> new_map.contains_key(d) && new_map[d].form == KeyForm::Tail,
+    ensures
+        Contexts::group_tails_of(new_map) =~= Contexts::group_tails_of(old_map),
+{
+}
+
+/// Inserting a fresh key `(d, e)` into `old_map` adds 1 to `group_tails_of` iff `e.form == Tail`.
+pub(crate) proof fn lemma_group_tails_insert(
+    old_map: Map<Key, Shared>,
+    new_map: Map<Key, Shared>,
+    d: Key,
+    e: Shared,
+)
+    requires
+        !old_map.contains_key(d),
+        new_map == old_map.insert(d, e),
+    ensures
+        Contexts::group_tails_of(new_map).len()
+            == Contexts::group_tails_of(old_map).len() + if e.form == KeyForm::Tail { 1nat } else { 0nat },
+{
+    let s0 = Contexts::group_tails_of(old_map);
+    let s1 = Contexts::group_tails_of(new_map);
+    if e.form == KeyForm::Tail {
+        assert(!s0.contains(d));
+        assert(s1 =~= s0.insert(d));
+        vstd::set::lemma_set_insert_len(s0, d);
+    } else {
+        assert(s1 =~= s0);
+    }
+}
+
+/// After inserting a fresh `Tail` key into `new_shared`, `old_count` is strictly below `usize::MAX`.
+pub(crate) proof fn lemma_tail_count_can_inc(
+    old_map: Map<Key, Shared>,
+    new_shared: DenseMap<Key, Shared>,
+    d: Key,
+    e: Shared,
+    old_count: usize,
+)
+    requires
+        new_shared.wf(),
+        !old_map.contains_key(d),
+        new_shared.map_view() == old_map.insert(d, e),
+        e.form == KeyForm::Tail,
+        old_count as nat == Contexts::group_tails_of(old_map).len(),
+        new_shared.keys_spec().len() <= usize::MAX,
+    ensures
+        old_count < usize::MAX,
+{
+    lemma_group_tails_insert(old_map, new_shared.map_view(), d, e);
+    let s1 = Contexts::group_tails_of(new_shared.map_view());
+    assert(new_shared.map_view().dom() =~= new_shared.keys_spec().to_set());
+    new_shared.keys_spec().lemma_cardinality_of_set();
+    new_shared.map_view().dom().lemma_len_filter(|k: Key| new_shared.map_view()[k].form == KeyForm::Tail);
+    assert(s1.len() <= new_shared.map_view().dom().len());
+    assert(old_count as nat + 1 == s1.len());
+}
+
+/// Removing an existing key `d` from `old_map` subtracts 1 from `group_tails_of` iff `old_map[d].form == Tail`.
+pub(crate) proof fn lemma_group_tails_remove(
+    old_map: Map<Key, Shared>,
+    new_map: Map<Key, Shared>,
+    d: Key,
+)
+    requires
+        old_map.contains_key(d),
+        new_map == old_map.remove(d),
+    ensures
+        old_map[d].form == KeyForm::Tail ==> Contexts::group_tails_of(old_map).len() >= 1,
+        Contexts::group_tails_of(new_map).len()
+            == Contexts::group_tails_of(old_map).len() - if old_map[d].form == KeyForm::Tail { 1nat } else { 0nat },
+{
+    let s0 = Contexts::group_tails_of(old_map);
+    let s1 = Contexts::group_tails_of(new_map);
+    if old_map[d].form == KeyForm::Tail {
+        assert(s0.contains(d));
+        assert(s1 =~= s0.remove(d));
+        vstd::set::lemma_set_remove_len(s0, d);
+    } else {
+        assert(s1 =~= s0);
+    }
+}
+
+/// `free_hint_inv` holds across any step that leaves `reqs` and `free_hint` unchanged.
+pub(crate) proof fn lemma_free_hint_same_reqs(pre: Contexts, post: Contexts)
+    requires
+        pre.free_hint_inv(),
+        post.free_hint == pre.free_hint,
+        post.reqs@ == pre.reqs@,
+    ensures
+        post.free_hint_inv(),
+{
+    reveal(Contexts::free_hint_inv);
+}
+
+/// `free_hint_inv` holds across any step that keeps `free_hint`, keeps `reqs.len()`, and turns no
+/// non-`Free` slot into `Free`.
+pub(crate) proof fn lemma_free_hint_frame(pre: Contexts, post: Contexts)
+    requires
+        pre.free_hint_inv(),
+        post.free_hint == pre.free_hint,
+        post.reqs@.len() == pre.reqs@.len(),
+        forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free ==>
+            post.reqs@[i].state != RequestState::Free,
+    ensures
+        post.free_hint_inv(),
+{
+    reveal(Contexts::free_hint_inv);
+    assert forall|i: int| 0 <= i < post.free_hint as int implies
+        (#[trigger] post.reqs@[i]).state != RequestState::Free
+    by {
+        assert(pre.reqs@[i].state != RequestState::Free);
+    };
 }
 
 /// `snap_slot_inv` holds across any step that leaves `decls` and `num_indices` unchanged and
@@ -1278,17 +1533,21 @@ pub(crate) proof fn lemma_snap_slot_frame(pre: Contexts, post: Contexts)
     };
 }
 
-/// `held_inv` holds across any step that leaves `decls`, `num_indices`, `shared.len()`, `held`,
-/// `holders`, `unheld_named` unchanged and preserves every running request's `(group, Shared cells)`.
+/// `held_inv` holds across any step that leaves `decls`, `num_indices`, `shared`, `held`,
+/// `holders`, `unheld_named` unchanged, preserves every running request's `(group, Shared cells)`,
+/// and keeps `cells_fit` (automatically satisfied when `reqs.len()` is unchanged).
 pub(crate) proof fn lemma_held_inv_frame(pre: Contexts, post: Contexts)
     requires
         pre.held_inv(),
-        post.shared@.len() == pre.shared@.len(),
+        post.shared@ == pre.shared@,
         post.decls@ == pre.decls@,
         post.num_indices == pre.num_indices,
         post.held@ == pre.held@,
         post.holders@ == pre.holders@,
         post.unheld_named@ == pre.unheld_named@,
+        post.reqs@.len() == pre.reqs@.len()
+            || (post.reqs@.len() > pre.reqs@.len()
+                && Contexts::cells_fit(post.reqs@.len() as int, post.decls@.len() as int)),
         forall|r: int, c: int, k: int|
             0 <= r < post.reqs@.len()
             && post.reqs@[r].state == RequestState::Running
@@ -1304,12 +1563,39 @@ pub(crate) proof fn lemma_held_inv_frame(pre: Contexts, post: Contexts)
         post.held_inv(),
 {
     reveal(Contexts::held_inv);
+    reveal(Contexts::group_held_ok);
+    assert(Contexts::cells_fit(post.reqs@.len() as int, post.decls@.len() as int));
     assert forall|g: int| 0 <= g < post.shared@.len() implies {
-        &&& Contexts::group_held_ok(#[trigger] post.held@[g], post.holders@[g])
+        &&& Contexts::group_held_ok(
+            #[trigger] post.held@[g],
+            post.holders@[g],
+            post.reqs@.len() as int,
+            post.decls@.len() as int,
+            post.num_indices as int,
+        )
         &&& post.group_holders_match(g, post.holders@[g])
     } by {
-        assert(Contexts::group_held_ok(pre.held@[g], pre.holders@[g]));
+        assert(Contexts::group_held_ok(
+            pre.held@[g],
+            pre.holders@[g],
+            pre.reqs@.len() as int,
+            pre.decls@.len() as int,
+            pre.num_indices as int,
+        ));
         assert(pre.group_holders_match(g, pre.holders@[g]));
+        assert forall|d: Key| #[trigger] post.holders@[g].dom().contains(d) implies {
+            let s = post.holders@[g][d];
+            &&& s.finite()
+            &&& post.held@[g].map_view().contains_key(d)
+            &&& post.held@[g].map_view()[d] >= 1
+            &&& post.held@[g].map_view()[d] as nat == s.len()
+            &&& forall|cell: (int, int, int)| #[trigger] s.contains(cell) ==>
+                0 <= cell.0 < post.reqs@.len()
+                && 0 <= cell.1 < post.decls@.len()
+                && 0 <= cell.2 < post.num_indices as int
+        } by {
+            assert(pre.holders@[g].dom().contains(d));
+        };
         assert forall|r: int, c: int, k: int|
             0 <= r < post.reqs@.len()
             && post.reqs@[r].state == RequestState::Running
@@ -1337,38 +1623,387 @@ pub(crate) proof fn lemma_held_inv_frame(pre: Contexts, post: Contexts)
             assert(pre.cell_holds_shared(g, d, cell.0, cell.1, cell.2));
         };
     };
-    assert forall|g: int| 0 <= g < post.shared@.len() implies (#[trigger] post.unheld_named@[g]).wf() by {
-        assert(pre.unheld_named@[g].wf());
+    assert forall|g: int| 0 <= g < post.shared@.len() implies Contexts::group_unheld_ok(
+        #[trigger] post.unheld_named@[g],
+        post.shared@[g].map_view(),
+        post.held@[g].map_view(),
+    ) by {
+        assert(Contexts::group_unheld_ok(
+            pre.unheld_named@[g],
+            pre.shared@[g].map_view(),
+            pre.held@[g].map_view(),
+        ));
     };
 }
 
-/// Increments the count of unheld named blocks for context `ctx` in `map`.
-pub(super) fn inc_unheld_named(map: &mut DenseMap<usize, usize>, ctx: usize)
+/// Any set of `(request, ctx, index)` cells lying inside `0..reqs × 0..decls × 0..indices` has
+/// cardinality strictly below `u128::MAX` under `cells_fit(reqs, decls)` and `indices <= usize::MAX`.
+pub(crate) proof fn lemma_cells_card_lt_max(
+    s: Set<(int, int, int)>,
+    reqs: int,
+    decls: int,
+    indices: int,
+)
+    requires
+        Contexts::cells_fit(reqs, decls),
+        0 <= reqs,
+        0 <= decls,
+        0 <= indices <= usize::MAX as int,
+        forall|cell: (int, int, int)| #[trigger] s.contains(cell) ==>
+            0 <= cell.0 < reqs && 0 <= cell.1 < decls && 0 <= cell.2 < indices,
+    ensures
+        s.len() < u128::MAX as nat,
+{
+    if reqs == 0 || decls == 0 || indices == 0 {
+        assert(s =~= Set::empty());
+    } else {
+        let f = |cell: (int, int, int)| (cell.0 * decls + cell.1) * indices + cell.2;
+        assert(s.injective_on(f)) by {
+            assert forall|a: (int, int, int), b: (int, int, int)|
+                s.contains(a) && s.contains(b) && f(a) == f(b) implies a == b
+            by {
+                assert(a.0 == b.0 && a.1 == b.1 && a.2 == b.2) by (nonlinear_arith)
+                    requires
+                        0 <= a.0 < reqs && 0 <= a.1 < decls && 0 <= a.2 < indices,
+                        0 <= b.0 < reqs && 0 <= b.1 < decls && 0 <= b.2 < indices,
+                        (a.0 * decls + a.1) * indices + a.2 == (b.0 * decls + b.1) * indices + b.2;
+            };
+        };
+        let img = s.map(f);
+        let prod = reqs * decls * indices;
+        assert(usize::MAX as int <= u64::MAX as int);
+        assert(0 <= prod && prod < u128::MAX as int) by (nonlinear_arith)
+            requires
+                reqs > 0,
+                decls > 0,
+                indices > 0,
+                prod == reqs * decls * indices,
+                reqs * decls <= usize::MAX as int,
+                indices <= usize::MAX as int,
+                usize::MAX as int <= u64::MAX as int,
+                u64::MAX as int == 0xffff_ffff_ffff_ffffint,
+                u128::MAX as int == 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffffint;
+        let rng = vstd::set_lib::set_int_range(0, prod);
+        vstd::set_lib::lemma_int_range(0, prod);
+        assert(img.subset_of(rng)) by {
+            broadcast use vstd::set::Set::lemma_map_contains;
+            assert forall|y: int| #[trigger] img.contains(y) implies rng.contains(y) by {
+                let a = choose|a: (int, int, int)| s.contains(a) && f(a) == y;
+                assert(0 <= (a.0 * decls + a.1) * indices + a.2 < reqs * decls * indices) by (nonlinear_arith)
+                    requires
+                        0 <= a.0 < reqs,
+                        0 <= a.1 < decls,
+                        0 <= a.2 < indices;
+            };
+        };
+        vstd::set_lib::lemma_map_size(s, img, f);
+        vstd::set_lib::lemma_len_subset(img, rng);
+    }
+}
+
+/// The unheld named blocks under `(ver, ctx)` cannot outnumber the entries stored in `shared`.
+pub(crate) proof fn lemma_unheld_of_len_le_shared(
+    shared: DenseMap<Key, Shared>,
+    held: Map<Key, u128>,
+    at: (usize, usize),
+)
+    requires
+        shared.wf(),
+    ensures
+        Contexts::unheld_of(shared.map_view(), held, at).len() <= shared.keys_spec().len(),
+{
+    let dom = shared.map_view().dom();
+    let f = |d: Key| Contexts::named_at(shared.map_view(), d) == Some(at) && !held.contains_key(d);
+    assert(dom =~= shared.keys_spec().to_set());
+    dom.lemma_len_filter(f);
+    shared.keys_spec().lemma_cardinality_of_set();
+}
+
+/// Inserting an unnamed (`id: None`) shared block at a fresh digest preserves `group_unheld_ok`.
+pub(crate) proof fn lemma_group_unheld_insert_unnamed(
+    unheld: DenseMap<(usize, usize), usize>,
+    shared0: Map<Key, Shared>,
+    shared1: Map<Key, Shared>,
+    held: Map<Key, u128>,
+    d: Key,
+    entry: Shared,
+)
+    requires
+        Contexts::group_unheld_ok(unheld, shared0, held),
+        !shared0.contains_key(d),
+        entry.id.is_none(),
+        shared1 =~= shared0.insert(d, entry),
+    ensures
+        Contexts::group_unheld_ok(unheld, shared1, held),
+{
+    reveal(Contexts::group_unheld_ok);
+    assert forall|at: (usize, usize)|
+        #[trigger] Contexts::unheld_of(shared1, held, at).len() == Contexts::count_at(unheld.map_view(), at)
+    by {
+        assert(Contexts::unheld_of(shared1, held, at) =~= Contexts::unheld_of(shared0, held, at));
+    };
+}
+
+/// Preserves `group_unheld_ok` when `named_at` agrees on every digest and `held` is unchanged.
+pub(crate) proof fn lemma_group_unheld_same_named(
+    unheld: DenseMap<(usize, usize), usize>,
+    shared0: Map<Key, Shared>,
+    shared1: Map<Key, Shared>,
+    held: Map<Key, u128>,
+)
+    requires
+        Contexts::group_unheld_ok(unheld, shared0, held),
+        forall|d: Key| #[trigger] Contexts::named_at(shared1, d) == Contexts::named_at(shared0, d),
+    ensures
+        Contexts::group_unheld_ok(unheld, shared1, held),
+{
+    reveal(Contexts::group_unheld_ok);
+    assert forall|at: (usize, usize)|
+        #[trigger] Contexts::unheld_of(shared1, held, at).len() == Contexts::count_at(unheld.map_view(), at)
+    by {
+        assert forall|d: Key|
+            Contexts::unheld_of(shared1, held, at).contains(d)
+                <==> Contexts::unheld_of(shared0, held, at).contains(d)
+        by {
+            assert(Contexts::named_at(shared1, d) == Contexts::named_at(shared0, d));
+        };
+        assert(Contexts::unheld_of(shared1, held, at) =~= Contexts::unheld_of(shared0, held, at));
+    };
+}
+
+/// Preserves `group_unheld_ok` when `unheld_of` is identical for every `(ver, ctx)`.
+pub(crate) proof fn lemma_group_unheld_unchanged(
+    unheld: DenseMap<(usize, usize), usize>,
+    shared0: Map<Key, Shared>,
+    shared1: Map<Key, Shared>,
+    held0: Map<Key, u128>,
+    held1: Map<Key, u128>,
+)
+    requires
+        Contexts::group_unheld_ok(unheld, shared0, held0),
+        forall|at: (usize, usize)|
+            #[trigger] Contexts::unheld_of(shared1, held1, at) =~= Contexts::unheld_of(shared0, held0, at),
+    ensures
+        Contexts::group_unheld_ok(unheld, shared1, held1),
+{
+    reveal(Contexts::group_unheld_ok);
+    assert forall|at: (usize, usize)|
+        #[trigger] Contexts::unheld_of(shared1, held1, at).len() == Contexts::count_at(unheld.map_view(), at)
+    by {
+        assert(Contexts::unheld_of(shared1, held1, at) =~= Contexts::unheld_of(shared0, held0, at));
+    };
+}
+
+/// Preserves `group_unheld_ok` when an empty `unheld` matches an empty `shared` map.
+pub(crate) proof fn lemma_group_unheld_empty(
+    unheld: DenseMap<(usize, usize), usize>,
+    shared: Map<Key, Shared>,
+    held: Map<Key, u128>,
+)
+    requires
+        unheld.wf(),
+        unheld.map_view() == Map::<(usize, usize), usize>::empty(),
+        shared == Map::<Key, Shared>::empty(),
+    ensures
+        Contexts::group_unheld_ok(unheld, shared, held),
+{
+    reveal(Contexts::group_unheld_ok);
+    assert forall|at: (usize, usize)|
+        #[trigger] Contexts::unheld_of(shared, held, at).len() == Contexts::count_at(unheld.map_view(), at)
+    by {
+        assert(Contexts::unheld_of(shared, held, at) =~= Set::<Key>::empty());
+    };
+}
+
+/// Derives `count_at(unheld, at) < usize::MAX` when `d` newly enters `unheld_of(shared1, held, at)`.
+pub(crate) proof fn lemma_group_unheld_can_inc(
+    unheld: DenseMap<(usize, usize), usize>,
+    shared0: Map<Key, Shared>,
+    shared1: DenseMap<Key, Shared>,
+    held0: Map<Key, u128>,
+    held1: Map<Key, u128>,
+    d: Key,
+    at: (usize, usize),
+)
+    requires
+        Contexts::group_unheld_ok(unheld, shared0, held0),
+        shared1.wf(),
+        shared1.keys_spec().len() <= usize::MAX as nat,
+        !Contexts::unheld_of(shared0, held0, at).contains(d),
+        Contexts::unheld_of(shared1.map_view(), held1, at) =~= Contexts::unheld_of(shared0, held0, at).insert(d),
+    ensures
+        unheld.wf(),
+        Contexts::count_at(unheld.map_view(), at) < usize::MAX as nat,
+        forall|k: (usize, usize)| #[trigger] unheld.map_view().contains_key(k) ==> unheld.map_view()[k] >= 1,
+{
+    reveal(Contexts::group_unheld_ok);
+    let s0 = Contexts::unheld_of(shared0, held0, at);
+    let s1 = Contexts::unheld_of(shared1.map_view(), held1, at);
+    vstd::set::lemma_set_insert_len(s0, d);
+    lemma_unheld_of_len_le_shared(shared1, held1, at);
+    assert(s0.len() + 1 == s1.len());
+}
+
+/// Derives `count_at(unheld, at) >= 1` when `d` is currently in `unheld_of(shared, held, at)`.
+pub(crate) proof fn lemma_group_unheld_can_dec(
+    unheld: DenseMap<(usize, usize), usize>,
+    shared: Map<Key, Shared>,
+    held: Map<Key, u128>,
+    d: Key,
+    at: (usize, usize),
+)
+    requires
+        Contexts::group_unheld_ok(unheld, shared, held),
+        Contexts::unheld_of(shared, held, at).contains(d),
+    ensures
+        unheld.wf(),
+        Contexts::count_at(unheld.map_view(), at) >= 1,
+        forall|k: (usize, usize)| #[trigger] unheld.map_view().contains_key(k) ==> unheld.map_view()[k] >= 1,
+{
+    reveal(Contexts::group_unheld_ok);
+    let s0 = Contexts::unheld_of(shared, held, at);
+    vstd::set::lemma_set_remove_len(s0, d);
+}
+
+/// Preserves `group_unheld_ok` when exactly one fresh digest `d` enters `unheld_of(..., at)` and
+/// `unheld[at]` was incremented by 1.
+pub(crate) proof fn lemma_group_unheld_add_key(
+    unheld0: DenseMap<(usize, usize), usize>,
+    unheld1: DenseMap<(usize, usize), usize>,
+    shared0: Map<Key, Shared>,
+    shared1: Map<Key, Shared>,
+    held0: Map<Key, u128>,
+    held1: Map<Key, u128>,
+    d: Key,
+    at: (usize, usize),
+)
+    requires
+        Contexts::group_unheld_ok(unheld0, shared0, held0),
+        unheld1.wf(),
+        forall|k: (usize, usize)| Contexts::count_at(unheld1.map_view(), k)
+            == Contexts::count_at(unheld0.map_view(), k) + (if k == at { 1nat } else { 0nat }),
+        forall|k: (usize, usize)| #[trigger] unheld1.map_view().contains_key(k) ==> unheld1.map_view()[k] >= 1,
+        !Contexts::unheld_of(shared0, held0, at).contains(d),
+        Contexts::unheld_of(shared1, held1, at) =~= Contexts::unheld_of(shared0, held0, at).insert(d),
+        forall|k: (usize, usize)| k != at ==>
+            #[trigger] Contexts::unheld_of(shared1, held1, k) =~= Contexts::unheld_of(shared0, held0, k),
+    ensures
+        Contexts::group_unheld_ok(unheld1, shared1, held1),
+{
+    reveal(Contexts::group_unheld_ok);
+    assert forall|k: (usize, usize)|
+        #[trigger] Contexts::unheld_of(shared1, held1, k).len() == Contexts::count_at(unheld1.map_view(), k)
+    by {
+        let s0 = Contexts::unheld_of(shared0, held0, k);
+        let s1 = Contexts::unheld_of(shared1, held1, k);
+        if k == at {
+            vstd::set::lemma_set_insert_len(s0, d);
+            assert(s1 =~= s0.insert(d));
+        } else {
+            assert(s1 =~= s0);
+        }
+    };
+}
+
+/// Preserves `group_unheld_ok` when exactly one digest `d` leaves `unheld_of(..., at)` and
+/// `unheld[at]` was decremented by 1.
+pub(crate) proof fn lemma_group_unheld_remove_key(
+    unheld0: DenseMap<(usize, usize), usize>,
+    unheld1: DenseMap<(usize, usize), usize>,
+    shared0: Map<Key, Shared>,
+    shared1: Map<Key, Shared>,
+    held0: Map<Key, u128>,
+    held1: Map<Key, u128>,
+    d: Key,
+    at: (usize, usize),
+)
+    requires
+        Contexts::group_unheld_ok(unheld0, shared0, held0),
+        unheld1.wf(),
+        forall|k: (usize, usize)| Contexts::count_at(unheld1.map_view(), k)
+            == if k == at { (Contexts::count_at(unheld0.map_view(), k) - 1) as nat } else { Contexts::count_at(unheld0.map_view(), k) },
+        forall|k: (usize, usize)| #[trigger] unheld1.map_view().contains_key(k) ==> unheld1.map_view()[k] >= 1,
+        Contexts::unheld_of(shared0, held0, at).contains(d),
+        Contexts::unheld_of(shared1, held1, at) =~= Contexts::unheld_of(shared0, held0, at).remove(d),
+        forall|k: (usize, usize)| k != at ==>
+            #[trigger] Contexts::unheld_of(shared1, held1, k) =~= Contexts::unheld_of(shared0, held0, k),
+    ensures
+        Contexts::group_unheld_ok(unheld1, shared1, held1),
+{
+    reveal(Contexts::group_unheld_ok);
+    assert forall|k: (usize, usize)|
+        #[trigger] Contexts::unheld_of(shared1, held1, k).len() == Contexts::count_at(unheld1.map_view(), k)
+    by {
+        let s0 = Contexts::unheld_of(shared0, held0, k);
+        let s1 = Contexts::unheld_of(shared1, held1, k);
+        if k == at {
+            vstd::set::lemma_set_remove_len(s0, d);
+            assert(s1 =~= s0.remove(d));
+        } else {
+            assert(s1 =~= s0);
+        }
+    };
+}
+
+/// Checks `Contexts::cells_fit(requests, contexts)` without overflow.
+pub(super) fn cells_fit_exec(requests: usize, contexts: usize) -> (res: bool)
+    ensures
+        res <==> Contexts::cells_fit(requests as int, contexts as int),
+{
+    if contexts == 0 {
+        proof {
+            assert((requests as int) * (contexts as int) == 0) by (nonlinear_arith)
+                requires contexts == 0;
+        }
+        return true;
+    }
+    let res = requests <= usize::MAX / contexts;
+    proof {
+        assert(res <==> (requests as int) * (contexts as int) <= usize::MAX as int) by (nonlinear_arith)
+            requires
+                contexts >= 1,
+                res <==> (requests as int) <= (usize::MAX as int) / (contexts as int);
+    }
+    res
+}
+
+/// Increments the exact count of unheld named blocks for `(ver, ctx)` in `map`.
+pub(super) fn inc_unheld_named(map: &mut DenseMap<(usize, usize), usize>, at: (usize, usize))
     requires
         old(map).wf(),
+        Contexts::count_at(old(map).map_view(), at) < usize::MAX as nat,
+        forall|k: (usize, usize)| #[trigger] old(map).map_view().contains_key(k) ==> old(map).map_view()[k] >= 1,
     ensures
         final(map).wf(),
+        forall|k: (usize, usize)| Contexts::count_at(final(map).map_view(), k)
+            == Contexts::count_at(old(map).map_view(), k) + (if k == at { 1nat } else { 0nat }),
+        forall|k: (usize, usize)| #[trigger] final(map).map_view().contains_key(k) ==> final(map).map_view()[k] >= 1,
 {
-    let next = match map.get(&ctx) {
-        Some(&cnt) => if cnt < usize::MAX { cnt + 1 } else { usize::MAX },
+    let next = match map.get(&at) {
+        Some(&cnt) => cnt + 1,
         None => 1,
     };
-    let _ = map.insert(ctx, next);
+    let _ = map.insert(at, next);
 }
 
-/// Decrements the count of unheld named blocks for context `ctx` in `map`.
-pub(super) fn dec_unheld_named(map: &mut DenseMap<usize, usize>, ctx: usize)
+/// Decrements the exact count of unheld named blocks for `(ver, ctx)` in `map`.
+pub(super) fn dec_unheld_named(map: &mut DenseMap<(usize, usize), usize>, at: (usize, usize))
     requires
         old(map).wf(),
+        Contexts::count_at(old(map).map_view(), at) >= 1,
+        forall|k: (usize, usize)| #[trigger] old(map).map_view().contains_key(k) ==> old(map).map_view()[k] >= 1,
     ensures
         final(map).wf(),
+        forall|k: (usize, usize)| Contexts::count_at(final(map).map_view(), k)
+            == if k == at { (Contexts::count_at(old(map).map_view(), k) - 1) as nat } else { Contexts::count_at(old(map).map_view(), k) },
+        forall|k: (usize, usize)| #[trigger] final(map).map_view().contains_key(k) ==> final(map).map_view()[k] >= 1,
 {
-    match map.get(&ctx) {
+    match map.get(&at) {
         Some(&cnt) => {
             if cnt <= 1 {
-                let _ = map.remove(&ctx);
+                let _ = map.remove(&at);
             } else {
-                let _ = map.insert(ctx, cnt - 1);
+                let _ = map.insert(at, cnt - 1);
             }
         },
         None => {},
@@ -1376,23 +2011,25 @@ pub(super) fn dec_unheld_named(map: &mut DenseMap<usize, usize>, ctx: usize)
 }
 
 /// Records that cell `cell` (`(request, ctx, block_index)`) now holds `Cell::Shared(d)` in its
-/// group, updating both `held` and `unheld_named` in O(1).
+/// group, updating both `held` and `unheld_named` in O(1) without saturation.
 pub(super) fn inc_held_cell(
-    held: &mut DenseMap<Key, usize>,
-    unheld_named: &mut DenseMap<usize, usize>,
+    held: &mut DenseMap<Key, u128>,
+    unheld_named: &mut DenseMap<(usize, usize), usize>,
     shared: &DenseMap<Key, Shared>,
     holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
     d: Key,
     Ghost(cell): Ghost<(int, int, int)>,
+    Ghost(bounds): Ghost<(int, int, int)>,
 )
     requires
-        Contexts::group_held_ok(*old(held), old(holders)@),
-        old(unheld_named).wf(),
+        Contexts::group_held_ok(*old(held), old(holders)@, bounds.0, bounds.1, bounds.2),
+        Contexts::group_unheld_ok(*old(unheld_named), shared.map_view(), old(held).map_view()),
         shared.wf(),
         !has_holder(old(holders)@, d, cell),
+        0 <= cell.0 < bounds.0 && 0 <= cell.1 < bounds.1 && 0 <= cell.2 < bounds.2,
     ensures
-        Contexts::group_held_ok(*final(held), final(holders)@),
-        final(unheld_named).wf(),
+        Contexts::group_held_ok(*final(held), final(holders)@, bounds.0, bounds.1, bounds.2),
+        Contexts::group_unheld_ok(*final(unheld_named), shared.map_view(), final(held).map_view()),
         final(holders)@ == holders_insert(old(holders)@, d, cell),
         has_holder(final(holders)@, d, cell),
         forall|d2: Key, x: (int, int, int)| #[trigger] has_holder(final(holders)@, d2, x) ==>
@@ -1401,12 +2038,56 @@ pub(super) fn inc_held_cell(
             has_holder(final(holders)@, d2, x),
 {
     let ghost old_h = holders@;
+    let ghost old_held = *held;
+    let ghost old_unheld = *unheld_named;
+    proof {
+        reveal(Contexts::group_held_ok);
+    }
     match held.get(&d) {
         None => {
             let _ = held.insert(d, 1);
             if let Some(entry) = shared.get(&d) {
                 if entry.id.is_some() {
-                    dec_unheld_named(unheld_named, entry.ctx);
+                    let at = (entry.ver, entry.ctx);
+                    proof {
+                        assert(Contexts::unheld_of(shared.map_view(), old_held.map_view(), at).contains(d));
+                        lemma_group_unheld_can_dec(old_unheld, shared.map_view(), old_held.map_view(), d, at);
+                    }
+                    dec_unheld_named(unheld_named, at);
+                    proof {
+                        assert forall|k: (usize, usize)| k != at implies
+                            #[trigger] Contexts::unheld_of(shared.map_view(), held.map_view(), k)
+                                =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), k)
+                        by {};
+                        assert(Contexts::unheld_of(shared.map_view(), held.map_view(), at)
+                            =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), at).remove(d));
+                        lemma_group_unheld_remove_key(
+                            old_unheld, *unheld_named, shared.map_view(), shared.map_view(),
+                            old_held.map_view(), held.map_view(), d, at,
+                        );
+                    }
+                } else {
+                    proof {
+                        assert forall|k: (usize, usize)|
+                            #[trigger] Contexts::unheld_of(shared.map_view(), held.map_view(), k)
+                                =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), k)
+                        by {};
+                        lemma_group_unheld_unchanged(
+                            *unheld_named, shared.map_view(), shared.map_view(),
+                            old_held.map_view(), held.map_view(),
+                        );
+                    }
+                }
+            } else {
+                proof {
+                    assert forall|k: (usize, usize)|
+                        #[trigger] Contexts::unheld_of(shared.map_view(), held.map_view(), k)
+                            =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), k)
+                    by {};
+                    lemma_group_unheld_unchanged(
+                        *unheld_named, shared.map_view(), shared.map_view(),
+                        old_held.map_view(), held.map_view(),
+                    );
                 }
             }
             *holders = Ghost(holders_insert(old_h, d, cell));
@@ -1422,11 +2103,10 @@ pub(super) fn inc_held_cell(
                     let sd = holders@[d2];
                     &&& sd.finite()
                     &&& held.map_view().contains_key(d2)
-                    &&& {
-                        let cnt = held.map_view()[d2];
-                        &&& cnt >= 1
-                        &&& (cnt < usize::MAX ==> sd.len() > 0 && cnt as nat == sd.len())
-                    }
+                    &&& held.map_view()[d2] >= 1
+                    &&& held.map_view()[d2] as nat == sd.len()
+                    &&& forall|x: (int, int, int)| #[trigger] sd.contains(x) ==>
+                        0 <= x.0 < bounds.0 && 0 <= x.1 < bounds.1 && 0 <= x.2 < bounds.2
                 } by {
                     if d2 != d {
                         assert(old_h.dom().contains(d2));
@@ -1442,27 +2122,30 @@ pub(super) fn inc_held_cell(
             }
         },
         Some(&cnt) => {
-            let next = if cnt < usize::MAX - 1 { cnt + 1 } else { usize::MAX };
-            let _ = held.insert(d, next);
-            *holders = Ghost(holders_insert(old_h, d, cell));
             proof {
                 assert(old_h.dom().contains(d));
                 let s0 = old_h[d];
                 let s1 = s0.insert(cell);
-                assert(s0.finite());
                 assert(!s0.contains(cell));
-                assert(s1.finite());
+                vstd::set::lemma_set_insert_len(s0, cell);
                 assert(s1.len() == s0.len() + 1);
+                lemma_cells_card_lt_max(s1, bounds.0, bounds.1, bounds.2);
+                assert(cnt < u128::MAX);
+            }
+            let _ = held.insert(d, cnt + 1);
+            *holders = Ghost(holders_insert(old_h, d, cell));
+            proof {
+                let s0 = old_h[d];
+                let s1 = s0.insert(cell);
                 assert(holders@[d] == s1);
                 assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
                     let sd = holders@[d2];
                     &&& sd.finite()
                     &&& held.map_view().contains_key(d2)
-                    &&& {
-                        let c2 = held.map_view()[d2];
-                        &&& c2 >= 1
-                        &&& (c2 < usize::MAX ==> sd.len() > 0 && c2 as nat == sd.len())
-                    }
+                    &&& held.map_view()[d2] >= 1
+                    &&& held.map_view()[d2] as nat == sd.len()
+                    &&& forall|x: (int, int, int)| #[trigger] sd.contains(x) ==>
+                        0 <= x.0 < bounds.0 && 0 <= x.1 < bounds.1 && 0 <= x.2 < bounds.2
                 } by {
                     if d2 != d {
                         assert(old_h.dom().contains(d2));
@@ -1475,29 +2158,38 @@ pub(super) fn inc_held_cell(
                         assert(old(held).map_view().contains_key(d2));
                     }
                 };
+                assert forall|k: (usize, usize)|
+                    #[trigger] Contexts::unheld_of(shared.map_view(), held.map_view(), k)
+                        =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), k)
+                by {};
+                lemma_group_unheld_unchanged(
+                    *unheld_named, shared.map_view(), shared.map_view(),
+                    old_held.map_view(), held.map_view(),
+                );
             }
         },
     }
 }
 
 /// Records that cell `cell` (`(request, ctx, block_index)`) no longer holds `Cell::Shared(d)` in
-/// its group, updating both `held` and `unheld_named` in O(1).
+/// its group, updating both `held` and `unheld_named` in O(1) without saturation.
 pub(super) fn dec_held_cell(
-    held: &mut DenseMap<Key, usize>,
-    unheld_named: &mut DenseMap<usize, usize>,
+    held: &mut DenseMap<Key, u128>,
+    unheld_named: &mut DenseMap<(usize, usize), usize>,
     shared: &DenseMap<Key, Shared>,
     holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
     d: Key,
     Ghost(cell): Ghost<(int, int, int)>,
+    Ghost(bounds): Ghost<(int, int, int)>,
 )
     requires
-        Contexts::group_held_ok(*old(held), old(holders)@),
-        old(unheld_named).wf(),
+        Contexts::group_held_ok(*old(held), old(holders)@, bounds.0, bounds.1, bounds.2),
+        Contexts::group_unheld_ok(*old(unheld_named), shared.map_view(), old(held).map_view()),
         shared.wf(),
         has_holder(old(holders)@, d, cell),
     ensures
-        Contexts::group_held_ok(*final(held), final(holders)@),
-        final(unheld_named).wf(),
+        Contexts::group_held_ok(*final(held), final(holders)@, bounds.0, bounds.1, bounds.2),
+        Contexts::group_unheld_ok(*final(unheld_named), shared.map_view(), final(held).map_view()),
         !has_holder(final(holders)@, d, cell),
         forall|d2: Key, x: (int, int, int)| #[trigger] has_holder(final(holders)@, d2, x) ==>
             (d2 != d || x != cell) && has_holder(old(holders)@, d2, x),
@@ -1505,75 +2197,90 @@ pub(super) fn dec_held_cell(
             has_holder(final(holders)@, d2, x),
 {
     let ghost old_h = holders@;
+    let ghost old_held = *held;
+    let ghost old_unheld = *unheld_named;
+    proof {
+        reveal(Contexts::group_held_ok);
+    }
     let cnt = match held.get(&d) {
         Some(&c) => c,
         None => {
-            // Unreachable under `group_held_ok`: `old_h.dom().contains(d)` implies `held` has `d`.
             proof {
                 assert(old(held).map_view().contains_key(d));
             }
             0
         },
     };
-    if cnt == usize::MAX {
-        *holders = Ghost(holders_remove(old_h, d, cell, true));
-        proof {
-            let s0 = old_h[d];
-            let s1 = s0.remove(cell);
-            assert(s0.finite());
-            assert(s1.finite());
-            assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
-                let sd = holders@[d2];
-                &&& sd.finite()
-                &&& held.map_view().contains_key(d2)
-                &&& {
-                    let c2 = held.map_view()[d2];
-                    &&& c2 >= 1
-                    &&& (c2 < usize::MAX ==> sd.len() > 0 && c2 as nat == sd.len())
-                }
-            } by {
-                if d2 != d {
-                    assert(old_h.dom().contains(d2));
-                }
-            };
-            assert forall|d2: Key| #[trigger] held.map_view().contains_key(d2) implies
-                holders@.dom().contains(d2)
-            by {
-                if d2 != d {
-                    assert(old(held).map_view().contains_key(d2));
-                }
-            };
-        }
-    } else if cnt <= 1 {
+    if cnt <= 1 {
         let _ = held.remove(&d);
         if let Some(entry) = shared.get(&d) {
             if entry.id.is_some() {
-                inc_unheld_named(unheld_named, entry.ctx);
+                let at = (entry.ver, entry.ctx);
+                let _shared_len = shared.len();
+                proof {
+                    assert(!Contexts::unheld_of(shared.map_view(), old_held.map_view(), at).contains(d));
+                    assert(Contexts::unheld_of(shared.map_view(), held.map_view(), at)
+                        =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), at).insert(d));
+                    lemma_group_unheld_can_inc(
+                        old_unheld, shared.map_view(), *shared, old_held.map_view(), held.map_view(), d, at,
+                    );
+                }
+                inc_unheld_named(unheld_named, at);
+                proof {
+                    assert forall|k: (usize, usize)| k != at implies
+                        #[trigger] Contexts::unheld_of(shared.map_view(), held.map_view(), k)
+                            =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), k)
+                    by {};
+                    lemma_group_unheld_add_key(
+                        old_unheld, *unheld_named, shared.map_view(), shared.map_view(),
+                        old_held.map_view(), held.map_view(), d, at,
+                    );
+                }
+            } else {
+                proof {
+                    assert forall|k: (usize, usize)|
+                        #[trigger] Contexts::unheld_of(shared.map_view(), held.map_view(), k)
+                            =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), k)
+                    by {};
+                    lemma_group_unheld_unchanged(
+                        *unheld_named, shared.map_view(), shared.map_view(),
+                        old_held.map_view(), held.map_view(),
+                    );
+                }
+            }
+        } else {
+            proof {
+                assert forall|k: (usize, usize)|
+                    #[trigger] Contexts::unheld_of(shared.map_view(), held.map_view(), k)
+                        =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), k)
+                by {};
+                lemma_group_unheld_unchanged(
+                    *unheld_named, shared.map_view(), shared.map_view(),
+                    old_held.map_view(), held.map_view(),
+                );
             }
         }
         *holders = Ghost(holders_remove(old_h, d, cell, false));
         proof {
             let s0 = old_h[d];
             let s1 = s0.remove(cell);
-            assert(s0.finite() && s0.len() == 1);
-            assert(s1.finite() && s1.len() == 0);
+            assert(s0.len() == 1);
+            vstd::set::lemma_set_remove_len(s0, cell);
+            assert(s1.len() == 0);
             assert forall|x: (int, int, int)| x != cell implies !s0.contains(x) by {
                 if s0.contains(x) {
                     assert(s1.contains(x));
-                    assert(s1.len() >= 1) by {
-                        assert(s1.remove(x).insert(x) =~= s1);
-                    };
+                    vstd::set::lemma_set_remove_len(s1, x);
                 }
             };
             assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
                 let sd = holders@[d2];
                 &&& sd.finite()
                 &&& held.map_view().contains_key(d2)
-                &&& {
-                    let c2 = held.map_view()[d2];
-                    &&& c2 >= 1
-                    &&& (c2 < usize::MAX ==> sd.len() > 0 && c2 as nat == sd.len())
-                }
+                &&& held.map_view()[d2] >= 1
+                &&& held.map_view()[d2] as nat == sd.len()
+                &&& forall|x: (int, int, int)| #[trigger] sd.contains(x) ==>
+                    0 <= x.0 < bounds.0 && 0 <= x.1 < bounds.1 && 0 <= x.2 < bounds.2
             } by {
                 assert(d2 != d && old_h.dom().contains(d2));
             };
@@ -1589,17 +2296,16 @@ pub(super) fn dec_held_cell(
         proof {
             let s0 = old_h[d];
             let s1 = s0.remove(cell);
-            assert(s0.finite() && s0.len() == cnt as nat);
-            assert(s1.finite() && s1.len() == (cnt - 1) as nat);
+            vstd::set::lemma_set_remove_len(s0, cell);
+            assert(s1.len() == (cnt - 1) as nat);
             assert forall|d2: Key| #[trigger] holders@.dom().contains(d2) implies {
                 let sd = holders@[d2];
                 &&& sd.finite()
                 &&& held.map_view().contains_key(d2)
-                &&& {
-                    let c2 = held.map_view()[d2];
-                    &&& c2 >= 1
-                    &&& (c2 < usize::MAX ==> sd.len() > 0 && c2 as nat == sd.len())
-                }
+                &&& held.map_view()[d2] >= 1
+                &&& held.map_view()[d2] as nat == sd.len()
+                &&& forall|x: (int, int, int)| #[trigger] sd.contains(x) ==>
+                    0 <= x.0 < bounds.0 && 0 <= x.1 < bounds.1 && 0 <= x.2 < bounds.2
             } by {
                 if d2 != d {
                     assert(old_h.dom().contains(d2));
@@ -1612,6 +2318,14 @@ pub(super) fn dec_held_cell(
                     assert(old(held).map_view().contains_key(d2));
                 }
             };
+            assert forall|k: (usize, usize)|
+                #[trigger] Contexts::unheld_of(shared.map_view(), held.map_view(), k)
+                    =~= Contexts::unheld_of(shared.map_view(), old_held.map_view(), k)
+            by {};
+            lemma_group_unheld_unchanged(
+                *unheld_named, shared.map_view(), shared.map_view(),
+                old_held.map_view(), held.map_view(),
+            );
         }
     }
 }

@@ -222,6 +222,58 @@ fn one_call_cannot_write_an_object_it_names_twice() {
         handles.borrow(TENSOR, &[(present, Access::Read), (present, Access::Write)]),
         Err(Fault::Aliased(present))
     );
+
+    // Derived views inherit root provenance: overlapping parent/child or sibling writes alias,
+    // while disjoint derived extents may be written concurrently and overlapping reads coexist.
+    let left = Extent {
+        offset: 0,
+        length: 32,
+    };
+    let right = Extent {
+        offset: 32,
+        length: 32,
+    };
+    let middle = Extent {
+        offset: 16,
+        length: 32,
+    };
+    let v_left = handles
+        .derive(present, "left", left, Access::Write)
+        .expect("left slice within parent");
+    let v_right = handles
+        .derive(present, "right", right, Access::Write)
+        .expect("right slice within parent");
+    let v_mid = handles
+        .derive(present, "middle", middle, Access::Write)
+        .expect("middle slice within parent");
+
+    assert_eq!(
+        handles.borrow(TENSOR, &[(present, Access::Write), (v_left, Access::Read)]),
+        Err(Fault::Aliased(v_left))
+    );
+    assert_eq!(
+        handles.borrow(TENSOR, &[(v_left, Access::Read), (present, Access::Write)]),
+        Err(Fault::Aliased(present))
+    );
+    assert_eq!(
+        handles.borrow(TENSOR, &[(v_left, Access::Write), (v_mid, Access::Read)]),
+        Err(Fault::Aliased(v_mid))
+    );
+    assert_eq!(
+        handles.borrow(TENSOR, &[(v_left, Access::Write), (v_right, Access::Write)]),
+        Ok(())
+    );
+    assert_eq!(
+        handles.borrow(TENSOR, &[(present, Access::Read), (v_left, Access::Read)]),
+        Ok(())
+    );
+    assert!(!handles.can_inherit(present));
+    let (reborrowed, _) = handles
+        .reborrow(present, Access::Write, "placeholder")
+        .expect("reborrow succeeds");
+    assert!(handles.can_inherit(present));
+    assert_eq!(handles.inherit(present, reborrowed), Ok("placeholder"));
+    assert!(!handles.can_inherit(present));
 }
 
 #[test]

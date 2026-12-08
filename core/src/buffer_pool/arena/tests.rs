@@ -913,7 +913,7 @@ fn publish_relocates_pages_and_handles_full_evicted_priority_and_snapshot() {
     arenas.take(Input::Publish {
         demands: vec![pub2],
     });
-    let image = arenas.stated().expect("outputs drained before snapshot");
+    let image = arenas.stated(0).expect("outputs drained before snapshot");
     let mut arenas = Arenas::restore(&image).expect("image with Publish restores");
     assert_eq!(arenas.outstanding().len(), 1);
 
@@ -1043,7 +1043,7 @@ fn a_move_carried_across_lease_notifies_the_previous_mover_before_the_lessee() {
     assert!(outs.iter().any(|o| matches!(o, Output::Repointed(_))));
 
     // Snapshot / restore round-trip must preserve `Retirement.mover = Some(OWNER)`.
-    let image = arenas.stated().expect("outputs drained before snapshot");
+    let image = arenas.stated(0).expect("outputs drained before snapshot");
     let mut arenas = Arenas::restore(&image).expect("image with mover retirement restores");
 
     // Advance OWNER's group to 2: Deallocate for mover OWNER MUST precede Deallocate for lessee OTHER.
@@ -1194,8 +1194,7 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
     assert!(ro.has_external_publish_for(1));
 
     // Snapshot & restore while external flight is in flight (tag = 0 / tag = 1).
-    let mut ro_snap = ro.stated().expect("ro snapshot");
-    ro_snap.tag = 0;
+    let ro_snap = ro.stated(0).expect("ro snapshot");
     assert!(ro_snap.flights[0].external);
     let mut ro = Arenas::restore(&ro_snap).expect("restore ro with external flight");
     assert!(ro.has_flight_from(src));

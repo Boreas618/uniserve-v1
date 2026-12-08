@@ -309,53 +309,6 @@ pub(super) proof fn lemma_counted_out(
     };
 }
 
-/// Whether a row of `members` is in slot `slot`.
-pub(super) fn holds_slot(members: &Vec<(RequestId, usize)>, slot: usize) -> (res: bool)
-    ensures
-        res == exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 == slot,
-{
-    let mut j: usize = 0;
-    while j < members.len()
-        invariant
-            j <= members@.len(),
-            forall|k: int| 0 <= k < j ==> (#[trigger] members@[k]).1 != slot,
-        decreases members@.len() - j,
-    {
-        if members[j].1 == slot {
-            return true;
-        }
-        j += 1;
-    }
-    false
-}
-
-/// Takes the outcome of `request`'s row out of `results`; a row with no outcome failed.
-pub(super) fn take_outcome(results: &mut Vec<(RequestId, usize, RowOutcome)>, request: RequestId) -> RowOutcome {
-    let mut found: Option<RowOutcome> = None;
-    let mut rest: Vec<(RequestId, usize, RowOutcome)> = Vec::new();
-    core::mem::swap(results, &mut rest);
-    let mut rest = reversed(rest);
-    while rest.len() > 0
-        decreases rest@.len(),
-    {
-        match rest.pop() {
-            Some((r, slot, outcome)) => {
-                let first = r == request && found.is_none();
-                if first {
-                    found = Some(outcome);
-                } else {
-                    results.push((r, slot, outcome));
-                }
-            },
-            None => {},
-        }
-    }
-    match found {
-        Some(outcome) => outcome,
-        None => RowOutcome::Failed,
-    }
-}
-
 impl Serving {
     /// Ends the request in `slot`, which stays held there in every machine since `pre` while
     /// nothing but what is kept of it changed.
@@ -409,7 +362,9 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Finished { launch, rows, outcomes } = finished;
+        let launch = finished.launch;
+        let rows = finished.rows;
+        let outcomes = finished.outcomes;
         let group = launch.group();
         let step = launch.step();
         if !self.scheduler.finishes_oldest(step, group) {
@@ -424,6 +379,7 @@ impl Serving {
         // group, each slot once.
         let batch = self.scheduler.oldest_batch(group);
         let mut members: Vec<(RequestId, usize)> = Vec::new();
+        let mut seen_slots: DenseMap<usize, ()> = DenseMap::new();
         let ghost mut l: Set<int> = Set::empty();
         let mut i: usize = 0;
         while i < batch.len()
@@ -431,6 +387,9 @@ impl Serving {
                 *self == pre,
                 pre.spec_inv(),
                 i <= batch@.len(),
+                seen_slots.wf(),
+                forall|s: usize| seen_slots.dom_spec().contains(s)
+                    <==> exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 == s,
                 spec_member_slots(l, members@, 0),
                 forall|j: int| 0 <= j < members@.len() ==> spec_member(pre, group, #[trigger] members@[j]),
                 forall|j: int| 0 <= j < members@.len()
@@ -458,11 +417,36 @@ impl Serving {
                 }
                 match self.slot_of(request) {
                     Some(slot) => {
-                        if !holds_slot(&members, slot) {
+                        if !seen_slots.contains_key(&slot) {
                             let ghost listed = members@;
+                            let ghost pre_seen = seen_slots;
                             members.push((request, slot));
+                            let _ = seen_slots.insert(slot, ());
                             proof {
                                 let l2 = l.insert(slot as int);
+                                assert forall|j: int| 0 <= j < listed.len() implies (#[trigger] listed[j]).1 != slot by {
+                                    if listed[j].1 == slot {
+                                        assert(exists|j0: int| 0 <= j0 < listed.len() && (#[trigger] listed[j0]).1 == slot);
+                                        assert(pre_seen.dom_spec().contains(slot));
+                                    }
+                                };
+                                assert forall|s: usize| seen_slots.dom_spec().contains(s)
+                                    <==> exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 == s by {
+                                    if s == slot {
+                                        assert(members@[listed.len() as int].1 == slot);
+                                    } else {
+                                        assert(seen_slots.dom_spec().contains(s) == pre_seen.dom_spec().contains(s));
+                                        if pre_seen.dom_spec().contains(s) {
+                                            let j = choose|j: int| 0 <= j < listed.len() && listed[j].1 == s;
+                                            assert(members@[j] == listed[j]);
+                                        }
+                                        if exists|j: int| 0 <= j < members@.len() && members@[j].1 == s {
+                                            let j = choose|j: int| 0 <= j < members@.len() && members@[j].1 == s;
+                                            assert(j < listed.len());
+                                            assert(listed[j] == members@[j]);
+                                        }
+                                    }
+                                };
                                 assert forall|s: int| #[trigger] l2.contains(s) <==> exists|j: int| 0 <= j < members@.len() && (#[trigger] members@[j]).1 as int == s by {
                                     if s == slot as int {
                                         assert(members@[members@.len() - 1].1 as int == s);
@@ -528,7 +512,7 @@ impl Serving {
             lemma_counted_out(pre, *self, taken, step, group, batch@, members@, l);
         }
 
-        // Each row with its outcome, in the order of the batch's rows.
+        // Index each row's outcome by request id in `O(B)` for `O(1)` lookup per member.
         let mut outcomes = outcomes;
         while outcomes.len() > rows.len()
             invariant
@@ -538,12 +522,14 @@ impl Serving {
         {
             let _ = outcomes.pop();
         }
-        let mut results: Vec<(RequestId, usize, RowOutcome)> = Vec::new();
+        let mut by_req: DenseMap<RequestId, (usize, RowOutcome)> = DenseMap::new();
+        let mut extras: Vec<(RequestId, usize)> = Vec::new();
         let mut i: usize = rows.len();
         while i > 0
             invariant
                 self.wf(),
                 self.spec_linked(l),
+                by_req.wf(),
                 i <= rows@.len(),
                 outcomes@.len() <= i,
             decreases i,
@@ -557,7 +543,11 @@ impl Serving {
             } else {
                 RowOutcome::Failed
             };
-            results.push((rows[i].request, rows[i].slot, outcome));
+            let req = rows[i].request;
+            let slot = rows[i].slot;
+            if let Some((prev_slot, _)) = by_req.insert(req, (slot, outcome)) {
+                extras.push((req, prev_slot));
+            }
         }
 
         // Each request the scheduler counted out commits its row.
@@ -566,6 +556,7 @@ impl Serving {
             invariant
                 self.wf(),
                 self.spec_linked(l),
+                by_req.wf(),
                 k <= members@.len(),
                 spec_member_slots(l, members@, k as int),
                 forall|j: int, j2: int| 0 <= j < j2 < members@.len()
@@ -580,7 +571,10 @@ impl Serving {
             decreases members@.len() - k,
         {
             let (request, slot) = members[k];
-            let outcome = take_outcome(&mut results, request);
+            let outcome = match by_req.remove(&request) {
+                Some((_, o)) => o,
+                None => RowOutcome::Failed,
+            };
             let ghost before = *self;
             proof {
                 assert(l.contains(slot as int)) by {
@@ -626,13 +620,23 @@ impl Serving {
         }
 
         // The rows of requests that already ended leave the device.
-        while results.len() > 0
+        while by_req.len() > 0
             invariant
                 self.spec_inv(),
-            decreases results@.len(),
+                by_req.wf(),
+            decreases by_req.keys_spec().len(),
         {
-            match results.pop() {
-                Some((request, slot, _)) => self.retire_row(request, slot),
+            let last = by_req.len() - 1;
+            let (request, (slot, _)) = by_req.remove_at(last);
+            self.retire_row(request, slot);
+        }
+        while extras.len() > 0
+            invariant
+                self.spec_inv(),
+            decreases extras@.len(),
+        {
+            match extras.pop() {
+                Some((request, slot)) => self.retire_row(request, slot),
                 None => {},
             }
         }
@@ -815,7 +819,7 @@ impl Serving {
     {
         let ghost start = *self;
         let n = self.contexts.reqs[slot].n;
-        let ran_tokens = copy_tokens(tokens);
+        let ran_tokens = copy_vec(tokens);
         let mut none: Vec<(usize, usize)> = Vec::new();
         self.contexts.take(CtxInput::Forward { request: slot, tokens: ran_tokens });
         let ghost forwarded = self.contexts;
@@ -840,7 +844,7 @@ impl Serving {
         let bound = self.contexts.reqs[slot].steps[0].bound;
         let held = self.contexts.reqs[slot].steps.len();
         // A request that writes nothing takes no snapshot.
-        let snapshots = if self.contexts.reqs[slot].no_write { Vec::new() } else { copy_indices(&self.snapshots) };
+        let snapshots = if self.contexts.reqs[slot].no_write { Vec::new() } else { copy_vec(&self.snapshots) };
         let ghost snapped = snapshots@;
         self.contexts.take(CtxInput::Commit { request: slot, snapshots });
         let ghost landed_c = self.contexts;

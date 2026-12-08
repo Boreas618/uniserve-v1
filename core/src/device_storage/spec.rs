@@ -1,6 +1,4 @@
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::std_specs::btree::group_btree_axioms;
 
 use super::types::*;
 
@@ -16,7 +14,6 @@ pub use {proofs::*, steps::*};
 verus! {
 
 broadcast use {
-    group_btree_axioms,
     vstd::laws_cmp::group_laws_cmp,
     vstd::set_lib::group_set_lib_default,
     vstd::seq_lib::group_seq_properties,
@@ -30,7 +27,7 @@ broadcast use {
 pub open spec fn set_sum<K>(s: Set<K>, f: spec_fn(K) -> nat) -> nat
     decreases s.len(),
 {
-    if s.finite() && !s.is_empty() {
+    if !s.is_empty() {
         let x = s.choose();
         f(x) + set_sum(s.remove(x), f)
     } else {
@@ -46,7 +43,6 @@ pub(crate) proof fn lemma_set_sum_empty<K>(f: spec_fn(K) -> nat)
 
 pub(crate) proof fn lemma_set_sum_remove<K>(s: Set<K>, x: K, f: spec_fn(K) -> nat)
     requires
-        s.finite(),
         s.contains(x),
     ensures
         set_sum(s, f) == f(x) + set_sum(s.remove(x), f),
@@ -56,12 +52,10 @@ pub(crate) proof fn lemma_set_sum_remove<K>(s: Set<K>, x: K, f: spec_fn(K) -> na
     if y == x {
     } else {
         let s1 = s.remove(y);
-        assert(s1.finite());
         assert(s1.contains(x));
         assert(s1.len() < s.len());
         lemma_set_sum_remove(s1, x, f);
         let s2 = s.remove(x);
-        assert(s2.finite());
         assert(s2.contains(y));
         assert(s2.len() < s.len());
         lemma_set_sum_remove(s2, y, f);
@@ -71,13 +65,11 @@ pub(crate) proof fn lemma_set_sum_remove<K>(s: Set<K>, x: K, f: spec_fn(K) -> na
 
 pub(crate) proof fn lemma_set_sum_insert<K>(s: Set<K>, x: K, f: spec_fn(K) -> nat)
     requires
-        s.finite(),
         !s.contains(x),
     ensures
         set_sum(s.insert(x), f) == set_sum(s, f) + f(x),
 {
     let s1 = s.insert(x);
-    assert(s1.finite());
     assert(s1.contains(x));
     lemma_set_sum_remove(s1, x, f);
     assert(s1.remove(x) =~= s);
@@ -85,7 +77,6 @@ pub(crate) proof fn lemma_set_sum_insert<K>(s: Set<K>, x: K, f: spec_fn(K) -> na
 
 pub(crate) proof fn lemma_set_sum_eq<K>(s1: Set<K>, s2: Set<K>, f1: spec_fn(K) -> nat, f2: spec_fn(K) -> nat)
     requires
-        s1.finite(),
         s1 =~= s2,
         forall|x: K| s1.contains(x) ==> f1(x) == f2(x),
     ensures
@@ -101,7 +92,6 @@ pub(crate) proof fn lemma_set_sum_eq<K>(s1: Set<K>, s2: Set<K>, f1: spec_fn(K) -
 
 pub(crate) proof fn lemma_set_sum_subset<K>(s1: Set<K>, s2: Set<K>, f: spec_fn(K) -> nat)
     requires
-        s2.finite(),
         s1.subset_of(s2),
     ensures
         set_sum(s1, f) <= set_sum(s2, f),
@@ -119,7 +109,6 @@ pub(crate) proof fn lemma_set_sum_subset<K>(s1: Set<K>, s2: Set<K>, f: spec_fn(K
 
 pub(crate) proof fn lemma_set_sum_le<K>(s: Set<K>, f1: spec_fn(K) -> nat, f2: spec_fn(K) -> nat)
     requires
-        s.finite(),
         forall|x: K| s.contains(x) ==> f1(x) <= f2(x),
     ensures
         set_sum(s, f1) <= set_sum(s, f2),
@@ -138,7 +127,6 @@ pub(crate) proof fn lemma_set_sum_subset_le<K>(
     f2: spec_fn(K) -> nat,
 )
     requires
-        s2.finite(),
         s1.subset_of(s2),
         forall|x: K| s1.contains(x) ==> f1(x) <= f2(x),
     ensures
@@ -149,16 +137,116 @@ pub(crate) proof fn lemma_set_sum_subset_le<K>(
     lemma_set_sum_subset(s1, s2, f2);
 }
 
-pub(crate) proof fn lemma_seq_nodup_to_set_finite<K>(s: Seq<K>)
+pub(crate) proof fn lemma_set_sum_zero_const<K>(s: Set<K>)
     ensures
-        s.to_set().finite(),
+        set_sum(s, |_x: K| 0nat) == 0,
+    decreases s.len(),
 {
+    if !s.is_empty() {
+        let x = s.choose();
+        lemma_set_sum_zero_const(s.remove(x));
+    }
 }
 
-pub(crate) proof fn lemma_map_finite<A, B>(s: Set<A>, f: spec_fn(A) -> B)
+pub(crate) proof fn lemma_set_sum_add<K>(s: Set<K>, f1: spec_fn(K) -> nat, f2: spec_fn(K) -> nat)
     ensures
-        s.map(f).finite(),
+        set_sum(s, |x: K| f1(x) + f2(x)) == set_sum(s, f1) + set_sum(s, f2),
+    decreases s.len(),
 {
+    if !s.is_empty() {
+        let x = s.choose();
+        lemma_set_sum_add(s.remove(x), f1, f2);
+    }
+}
+
+/// Groups a finite sum over pairs `(a, b)` by their first component `a` within `ds`.
+pub(crate) proof fn lemma_set_sum_group_by_fst<A, B>(
+    pairs: Set<(A, B)>,
+    ds: Set<A>,
+    f: spec_fn(A, B) -> nat,
+)
+    requires
+        forall|p: (A, B)| pairs.contains(p) ==> ds.contains(p.0),
+    ensures
+        set_sum(pairs, |p: (A, B)| f(p.0, p.1))
+            == set_sum(ds, |a: A| set_sum(
+                pairs.filter(|p: (A, B)| p.0 == a).map(|p: (A, B)| p.1),
+                |b: B| f(a, b),
+            )),
+    decreases pairs.len(),
+{
+    let h_pairs = |a: A| set_sum(
+        pairs.filter(|p: (A, B)| p.0 == a).map(|p: (A, B)| p.1),
+        |b: B| f(a, b),
+    );
+    if pairs.is_empty() {
+        assert forall|a: A| ds.contains(a) implies h_pairs(a) == 0 by {
+            assert(pairs.filter(|p: (A, B)| p.0 == a).map(|p: (A, B)| p.1) =~= Set::<B>::empty());
+            lemma_set_sum_empty(|b: B| f(a, b));
+        };
+        lemma_set_sum_eq(ds, ds, h_pairs, |_a: A| 0nat);
+        lemma_set_sum_zero_const(ds);
+    } else {
+        let p0 = pairs.choose();
+        let a0 = p0.0;
+        let b0 = p0.1;
+        let rest = pairs.remove(p0);
+        assert(ds.contains(a0));
+        lemma_set_sum_group_by_fst(rest, ds, f);
+        let h_rest = |a: A| set_sum(
+            rest.filter(|p: (A, B)| p.0 == a).map(|p: (A, B)| p.1),
+            |b: B| f(a, b),
+        );
+        lemma_set_sum_remove(ds, a0, h_pairs);
+        lemma_set_sum_remove(ds, a0, h_rest);
+        assert forall|a: A| ds.remove(a0).contains(a) implies h_pairs(a) == h_rest(a) by {
+            assert(a != a0);
+            let s1 = pairs.filter(|p: (A, B)| p.0 == a).map(|p: (A, B)| p.1);
+            let s2 = rest.filter(|p: (A, B)| p.0 == a).map(|p: (A, B)| p.1);
+            assert(s1 =~= s2) by {
+                assert forall|b: B| s1.contains(b) <==> s2.contains(b) by {
+                    if s1.contains(b) {
+                        let p = choose|p: (A, B)| pairs.contains(p) && p.0 == a && p.1 == b;
+                        assert(p != p0);
+                        assert(rest.filter(|q: (A, B)| q.0 == a).contains(p));
+                    }
+                    if s2.contains(b) {
+                        let p = choose|p: (A, B)| rest.contains(p) && p.0 == a && p.1 == b;
+                        assert(pairs.filter(|q: (A, B)| q.0 == a).contains(p));
+                    }
+                };
+            };
+        };
+        lemma_set_sum_eq(ds.remove(a0), ds.remove(a0), h_pairs, h_rest);
+        let r0 = rest.filter(|p: (A, B)| p.0 == a0).map(|p: (A, B)| p.1);
+        let q0 = pairs.filter(|p: (A, B)| p.0 == a0).map(|p: (A, B)| p.1);
+        assert(!r0.contains(b0)) by {
+            if r0.contains(b0) {
+                let p = choose|p: (A, B)| rest.contains(p) && p.0 == a0 && p.1 == b0;
+                assert(p == p0);
+            }
+        };
+        assert(q0 =~= r0.insert(b0)) by {
+            assert forall|b: B| q0.contains(b) <==> r0.insert(b0).contains(b) by {
+                if q0.contains(b) {
+                    let p = choose|p: (A, B)| pairs.contains(p) && p.0 == a0 && p.1 == b;
+                    if p != p0 {
+                        assert(rest.filter(|q: (A, B)| q.0 == a0).contains(p));
+                    }
+                }
+                if r0.insert(b0).contains(b) {
+                    if b == b0 {
+                        assert(pairs.filter(|q: (A, B)| q.0 == a0).contains(p0));
+                    } else {
+                        let p = choose|p: (A, B)| rest.contains(p) && p.0 == a0 && p.1 == b;
+                        assert(pairs.filter(|q: (A, B)| q.0 == a0).contains(p));
+                    }
+                }
+            };
+        };
+        lemma_set_sum_insert(r0, b0, |b: B| f(a0, b));
+        assert(h_pairs(a0) == h_rest(a0) + f(a0, b0));
+    }
 }
 
 // ===========================================================================
@@ -302,7 +390,7 @@ pub ghost struct DeviceStorageSpec {
     /// only device figure the ledger reads; a GPU it holds none for is not calibrated.
     pub device_room: Map<LocationId, nat>,
     /// `outsideLimits` in `DeviceStorage.tla`: per-deployment, per-GPU caps on outside-quota
-    /// reservations (`Item::Sanitizer`); absent means uncapped.
+    /// reservations (`StorageTag::Sanitizer`); absent means uncapped.
     pub outside_limits: Map<(DeploymentId, LocationId), nat>,
 }
 
@@ -361,7 +449,7 @@ pub open spec fn map_slot_bytes(m: Map<(LocationId, ItemId), nat>, slot: (Locati
 pub open spec fn set_max_nat(s: Set<nat>) -> nat
     decreases s.len(),
 {
-    if s.finite() && !s.is_empty() {
+    if !s.is_empty() {
         let x = s.choose();
         let rest = set_max_nat(s.remove(x));
         if x >= rest { x } else { rest }
@@ -372,7 +460,6 @@ pub open spec fn set_max_nat(s: Set<nat>) -> nat
 
 pub(crate) proof fn lemma_set_max_nat_member(s: Set<nat>, x: nat)
     requires
-        s.finite(),
         s.contains(x),
     ensures
         x <= set_max_nat(s),
@@ -386,7 +473,6 @@ pub(crate) proof fn lemma_set_max_nat_member(s: Set<nat>, x: nat)
 
 pub(crate) proof fn lemma_set_max_nat_bound(s: Set<nat>, b: nat)
     requires
-        s.finite(),
         forall|x: nat| s.contains(x) ==> x <= b,
     ensures
         set_max_nat(s) <= b,
@@ -400,7 +486,6 @@ pub(crate) proof fn lemma_set_max_nat_bound(s: Set<nat>, b: nat)
 
 pub(crate) proof fn lemma_set_max_nat_in_set(s: Set<nat>)
     requires
-        s.finite(),
         !s.is_empty(),
     ensures
         s.contains(set_max_nat(s)),
@@ -639,7 +724,7 @@ impl DeviceStorageSpec {
         self.worker_keys(d, g).filter(|k: (ScopeId, EpochId, ItemId)| !item_outside(k.2))
     }
 
-    /// The keys of `worker_keys(d, g)` whose item lies outside the quota (`Item::Sanitizer`).
+    /// The keys of `worker_keys(d, g)` whose item lies outside the quota (`StorageTag::Sanitizer`).
     pub open spec fn outside_keys(self, d: DeploymentId, g: LocationId) -> Set<(ScopeId, EpochId, ItemId)> {
         self.worker_keys(d, g).filter(|k: (ScopeId, EpochId, ItemId)| item_outside(k.2))
     }
@@ -651,7 +736,7 @@ impl DeviceStorageSpec {
             self.worker_res(d, g, k.0, k.1, k.2))
     }
 
-    /// Total worker + lost outside-quota reservation bytes for `(d, g)` (`Item::Sanitizer`).
+    /// Total worker + lost outside-quota reservation bytes for `(d, g)` (`StorageTag::Sanitizer`).
     pub open spec fn worker_outside_bytes(self, d: DeploymentId, g: LocationId) -> nat {
         set_sum(self.outside_keys(d, g), |k: (ScopeId, EpochId, ItemId)|
             self.worker_res(d, g, k.0, k.1, k.2))
@@ -760,7 +845,7 @@ impl DeviceStorageSpec {
     }
 
     /// No disconnected outside-quota leak (`NoLostOutside` in `StorageSafety.tla`): no lost
-    /// reservation ever carries an outside-quota item (`Item::Sanitizer`).
+    /// reservation ever carries an outside-quota item (`StorageTag::Sanitizer`).
     #[verifier::opaque]
     pub open spec fn no_lost_outside(self) -> bool {
         forall|r: Retainer, slot: (LocationId, ItemId)|
@@ -769,16 +854,15 @@ impl DeviceStorageSpec {
                 ==> !item_outside(slot.1)
     }
 
-/// Well-formedness of declared outside-quota caps (`outside_limits`): positive and on GPUs.
-#[verifier::opaque]
-pub open spec fn outside_limits_map_inv(
-    outside_limits: Map<(DeploymentId, LocationId), nat>,
-    gpu_locations: Set<LocationId>,
-) -> bool {
-    &&& outside_limits.dom().finite()
-    &&& forall|k: (DeploymentId, LocationId)| #[trigger] outside_limits.contains_key(k) ==>
-        outside_limits[k] > 0 && gpu_locations.contains(k.1)
-}
+    /// Well-formedness of declared outside-quota caps (`outside_limits`): positive and on GPUs.
+    #[verifier::opaque]
+    pub open spec fn outside_limits_map_inv(
+        outside_limits: Map<(DeploymentId, LocationId), nat>,
+        gpu_locations: Set<LocationId>,
+    ) -> bool {
+        forall|k: (DeploymentId, LocationId)| #[trigger] outside_limits.contains_key(k) ==>
+            outside_limits[k] > 0 && gpu_locations.contains(k.1)
+    }
 
     /// Whether, from `pre` to `self`, what `d` holds on `g` and the Transfer Server's
     /// reservations there did not grow: a step that keeps this at every deployment and GPU,
@@ -821,12 +905,10 @@ pub open spec fn outside_limits_map_inv(
 
     /// `ProcInv` in `StorageInductive.tla`.
     pub open spec fn proc_inv(self) -> bool {
-        &&& self.procs.dom().finite()
-        &&& forall|p: ProcId| #[trigger] self.procs.contains_key(p) ==> {
+        forall|p: ProcId| #[trigger] self.procs.contains_key(p) ==> {
             let st = self.procs[p];
             &&& st.lifecycle != ProcLifecycle::Idle
             &&& (st.shoot == ShootState::Done ==> !st.alive)
-            &&& st.reservations.dom().finite()
             &&& forall|slot: (LocationId, ItemId)|
                 #[trigger] st.reservations.contains_key(slot) ==> st.reservations[slot] > 0
         }
@@ -834,11 +916,8 @@ pub open spec fn outside_limits_map_inv(
 
     /// `TensorInv` in `StorageInductive.tla` + storage liveness / no-orphan invariant (D1/D3).
     pub open spec fn tensor_inv(self) -> bool {
-        &&& self.tensors.dom().finite()
-        &&& self.storages.dom().finite()
         &&& forall|id: (TensorKey, LocationId)| #[trigger] self.tensors.contains_key(id) ==> {
             let t = self.tensors[id];
-            &&& t.retainers.finite()
             &&& !t.retainers.is_empty()
             &&& forall|r: Retainer| #[trigger] t.retainers.contains(r) ==> r.0 == t.publisher.0
             &&& self.storages.contains_key(t.storage)
@@ -854,9 +933,7 @@ pub open spec fn outside_limits_map_inv(
                 Some(w) => self.procs.contains_key(w) && !t.standby.contains(w),
                 None => true,
             }
-            &&& t.standby.finite()
             &&& forall|q: ProcId| #[trigger] t.standby.contains(q) ==> self.procs.contains_key(q)
-            &&& t.wrote.finite()
             &&& forall|q: ProcId| #[trigger] t.wrote.contains(q) ==>
                 self.procs.contains_key(q)
                 && (self.procs[q].alive ==> t.writer == Some(q))
@@ -880,13 +957,9 @@ pub open spec fn outside_limits_map_inv(
         }
     }
 
-    /// Deployment & quota map finiteness + D4 (`published <= epochs` and `epochs` disjoint from
+    /// Deployment & quota invariant + D4 (`published <= epochs` and `epochs` disjoint from
     /// `discarded`, so no active or published epoch is ever marked discarded).
     pub open spec fn dep_and_quota_inv(self) -> bool {
-        &&& self.deployments.dom().finite()
-        &&& self.limits.dom().finite()
-        &&& self.lost.dom().finite()
-        &&& self.ts.res.dom().finite()
         &&& forall|d: DeploymentId| #[trigger] self.deployments.contains_key(d) ==> {
             &&& self.deployments[d].published.subset_of(self.deployments[d].epochs)
             &&& self.deployments[d].epochs.disjoint(self.deployments[d].discarded)
@@ -894,8 +967,7 @@ pub open spec fn outside_limits_map_inv(
         &&& forall|k: (DeploymentId, LocationId, EpochId)| #[trigger] self.limits.contains_key(k) ==>
             self.limits[k] > 0 && self.deployments.contains_key(k.0)
         &&& forall|r: Retainer| #[trigger] self.lost.contains_key(r) ==> {
-            &&& self.lost[r].dom().finite()
-            &&& forall|slot: (LocationId, ItemId)|
+            forall|slot: (LocationId, ItemId)|
                 #[trigger] self.lost[r].contains_key(slot) ==> self.lost[r][slot] > 0
         }
         &&& forall|slot: (LocationId, ItemId)| #[trigger] self.ts.res.contains_key(slot) ==>

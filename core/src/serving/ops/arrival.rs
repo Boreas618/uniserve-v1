@@ -202,7 +202,7 @@ impl Serving {
     /// and mounts its record, which reaches that prefix with no step; the backend learns it is
     /// admitted ([`Admit`]) and the model is asked for its first step. A
     /// request of a number served already, an empty prompt or one no shorter than the length
-    /// limit, or a group that does not exist, is refused.
+    /// limit, a group that does not exist, or a stop that allows no token, is refused.
     pub(super) fn arrive(&mut self, arrival: Arrival)
         requires
             old(self).spec_inv(),
@@ -210,27 +210,27 @@ impl Serving {
             final(self).spec_inv(),
     {
         let ghost pre = *self;
-        let Arrival {
-            request,
-            prompt,
-            seed,
-            stop,
-            home,
-            inputs,
-            salt,
-            skip_reading_prefix_cache,
-            no_write,
-            continues,
-            import,
-            chain,
-        } = arrival;
+        let request = arrival.request;
+        let prompt = arrival.prompt;
+        let seed = arrival.seed;
+        let stop = arrival.stop;
+        let home = arrival.home;
+        let inputs = arrival.inputs;
+        let salt = arrival.salt;
+        let skip_reading_prefix_cache = arrival.skip_reading_prefix_cache;
+        let no_write = arrival.no_write;
+        let continues = arrival.continues;
+        let import = arrival.import;
+        let chain = arrival.chain;
         // An import names positions of the prompt.
         let imports_within = match import {
             Some(through) => through <= prompt.len(),
             None => true,
         };
+        // A request that may generate no token has nothing to compute (`Requests` refuses it).
         if self.cordoned || self.ids.contains_key(&request) || prompt.len() == 0 || prompt.len() >= self.contexts.max_len
             || home as usize >= self.contexts.shared.len() || !inputs_within(&inputs, prompt.len()) || !imports_within
+            || stop.max_tokens == 0
         {
             self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
             proof {
@@ -242,7 +242,7 @@ impl Serving {
         // `Contexts` registers the request in its lowest free slot, which holds no request.
         let slot = self.contexts.first_free();
         let mut none: Vec<(usize, usize)> = Vec::new();
-        let registered = copy_tokens(&prompt);
+        let registered = copy_vec(&prompt);
         let ghost rows = inputs@;
         let ghost key = salt@;
         self.contexts.take(CtxInput::AddRequest {
@@ -353,7 +353,6 @@ impl Serving {
             self.requests.take(ReqInput::Mapped { request, prefix });
             self.drain_requests(End::Refused);
         }
-        let ghost recorded = *self;
         proof {
             assert(!before.requests.records_spec().dom().contains(request));
             let r = self.requests.records_spec()[request];
@@ -383,24 +382,11 @@ impl Serving {
         }
 
         // The slot's entry, and the request's number.
-        let ghost unextended = *self;
-        while self.entries.len() <= slot
-            invariant
-                self.wf(),
-                Serving::spec_same_machines(unextended, *self),
-                self.entries@.len() >= unextended.entries@.len(),
-                forall|s: int| 0 <= s < unextended.entries@.len() ==> #[trigger] self.entries@[s] == unextended.entries@[s],
-                forall|s: int| unextended.entries@.len() <= s < self.entries@.len() ==> (#[trigger] self.entries@[s]) is None,
-                self.entries@.len() <= if (slot as int) < unextended.entries@.len() { unextended.entries@.len() as int } else { slot as int + 1 },
-            decreases slot + 1 - self.entries@.len(),
-        {
-            self.entries.push(None);
-        }
+        self.extend_entries(slot);
         let import_top = match import {
             Some(through) => through,
             None => 0,
         };
-        let ghost extended = *self;
         self.put_entry(slot, Some(Entry {
             id: request,
             group: home,
@@ -437,14 +423,11 @@ impl Serving {
             None => self.ask_next(slot),
         }
     }
-}
 
-impl Serving {
     /// The arrival of `request`, registered waiting in `Contexts` slot `slot` (free before the
-    /// arrival `pre`), whose start the host tier's blocks `digests` would deepen: `Requests`
-    /// admits its record, which is not mounted and reaches no position, the backend learns it is
-    /// admitted ([`Admit`]), and the pool is asked to load the blocks
-    /// ([`Load`]). It is admitted in `Contexts` once they are loaded ([`Load::loaded`]).
+    /// arrival `pre`): `Requests` admits its record, which is not mounted and reaches no
+    /// position, the backend learns it is admitted ([`Admit`]), and the pool is asked for
+    /// `asked` ([`List`] or [`Load`]). It is admitted in `Contexts` once that answer arrives.
     pub(super) fn arrive_waiting(
         &mut self,
         request: RequestId,
@@ -472,6 +455,7 @@ impl Serving {
             old(self).contexts.reqs@[slot as int].state == RequestState::Waiting,
             old(self).contexts.reqs@[slot as int].rec@ == prompt@,
             prompt@.len() > 0,
+            stop.max_tokens >= 1,
         ensures
             final(self).spec_inv(),
     {
@@ -490,19 +474,7 @@ impl Serving {
         }
 
         // The slot's entry, and the request's number.
-        let ghost unextended = *self;
-        while self.entries.len() <= slot
-            invariant
-                self.wf(),
-                Serving::spec_same_machines(unextended, *self),
-                self.entries@.len() >= unextended.entries@.len(),
-                forall|s: int| 0 <= s < unextended.entries@.len() ==> #[trigger] self.entries@[s] == unextended.entries@[s],
-                forall|s: int| unextended.entries@.len() <= s < self.entries@.len() ==> (#[trigger] self.entries@[s]) is None,
-                self.entries@.len() <= if (slot as int) < unextended.entries@.len() { unextended.entries@.len() as int } else { slot as int + 1 },
-            decreases slot + 1 - self.entries@.len(),
-        {
-            self.entries.push(None);
-        }
+        self.extend_entries(slot);
         self.put_entry(slot, Some(Entry {
             id: request,
             group: home,

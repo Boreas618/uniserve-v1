@@ -507,6 +507,12 @@ impl DualExpandPolicy {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_draining() == old(self).spec_draining(),
+            final(self).spec_pairs().len() == old(self).spec_pairs().len()
+                || final(self).spec_pairs().len() == old(self).spec_pairs().len() + 1,
+            old(self).spec_outputs().len() <= final(self).spec_outputs().len(),
+            final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
+                == old(self).spec_outputs(),
     {
         if rw_arena == ro_arena {
             return self.refuse(ExpandRule::InvalidPair);
@@ -540,6 +546,11 @@ impl DualExpandPolicy {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_draining() == old(self).spec_draining(),
+            final(self).spec_pairs().len() == old(self).spec_pairs().len(),
+            old(self).spec_outputs().len() <= final(self).spec_outputs().len(),
+            final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
+                == old(self).spec_outputs(),
     {
         let idx = match self.find_pair(rw_arena) {
             Some(i) => i,
@@ -568,6 +579,9 @@ impl DualExpandPolicy {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_draining() == old(self).spec_draining(),
+            final(self).spec_pairs().len() == old(self).spec_pairs().len(),
+            final(self).spec_outputs() == old(self).spec_outputs(),
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
@@ -595,6 +609,9 @@ impl DualExpandPolicy {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_draining() == old(self).spec_draining(),
+            final(self).spec_pairs().len() == old(self).spec_pairs().len(),
+            final(self).spec_outputs() == old(self).spec_outputs(),
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
@@ -614,6 +631,9 @@ impl DualExpandPolicy {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_draining() == old(self).spec_draining(),
+            final(self).spec_pairs().len() == old(self).spec_pairs().len(),
+            final(self).spec_outputs() == old(self).spec_outputs(),
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
@@ -633,6 +653,9 @@ impl DualExpandPolicy {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_draining() == old(self).spec_draining(),
+            final(self).spec_pairs().len() == old(self).spec_pairs().len(),
+            final(self).spec_outputs() == old(self).spec_outputs(),
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
@@ -700,6 +723,9 @@ impl DualExpandPolicy {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_draining() == old(self).spec_draining(),
+            final(self).spec_pairs().len() == old(self).spec_pairs().len(),
+            final(self).spec_outputs() == old(self).spec_outputs(),
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
@@ -719,6 +745,9 @@ impl DualExpandPolicy {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_draining() == old(self).spec_draining(),
+            final(self).spec_pairs().len() == old(self).spec_pairs().len(),
+            final(self).spec_outputs() == old(self).spec_outputs(),
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
@@ -850,7 +879,6 @@ impl DualExpandPolicy {
             let want = if missing_units > b { missing_units } else { b };
             if want < cap { want } else { cap }
         };
-        let units = if units == 0 { 1 } else { units };
         p.in_flight = Some(ExpandFlight {
             target: target_side,
             donor: donor_side,
@@ -910,7 +938,36 @@ impl Machine for DualExpandPolicy {
                     ExpandOutput::Refused { .. } => true,
                 }
             }
-            _ => true,
+            ExpandInput::SetDraining { draining } => {
+                &&& post.spec_draining() == draining
+                &&& post.spec_pairs() == pre.spec_pairs()
+                &&& post.spec_outputs() == pre.spec_outputs()
+            }
+            ExpandInput::RegisterPair { .. } => {
+                &&& post.spec_draining() == pre.spec_draining()
+                &&& (post.spec_pairs().len() == pre.spec_pairs().len()
+                    || post.spec_pairs().len() == pre.spec_pairs().len() + 1)
+                &&& pre.spec_outputs().len() <= post.spec_outputs().len()
+                &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+                    == pre.spec_outputs()
+            }
+            ExpandInput::SetPoolCapacity { .. } => {
+                &&& post.spec_draining() == pre.spec_draining()
+                &&& post.spec_pairs().len() == pre.spec_pairs().len()
+                &&& pre.spec_outputs().len() <= post.spec_outputs().len()
+                &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+                    == pre.spec_outputs()
+            }
+            ExpandInput::SetSessions { .. }
+            | ExpandInput::SetResizing { .. }
+            | ExpandInput::SetBounded { .. }
+            | ExpandInput::Resized { .. }
+            | ExpandInput::DonorFreed { .. }
+            | ExpandInput::CancelInFlight { .. } => {
+                &&& post.spec_draining() == pre.spec_draining()
+                &&& post.spec_pairs().len() == pre.spec_pairs().len()
+                &&& post.spec_outputs() == pre.spec_outputs()
+            }
         }
     }
 

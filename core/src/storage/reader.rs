@@ -74,6 +74,28 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
+    /// Reads one [`GroupId`] byte and rejects any value at or above [`GROUPS`].
+    pub(super) fn group(&mut self) -> (res: Result<GroupId, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(group) => {
+                    &&& spec_valid_group(group)
+                    &&& old(self).rem() =~= seq![group.0] + final(self).rem()
+                }
+                Err(_) => old(self).rem().len() < 1 || old(self).rem()[0] >= GROUPS,
+            },
+    {
+        let g = self.byte()?;
+        if g >= GROUPS {
+            return Err(wire_err_u8("group ", g, " is out of range"));
+        }
+        Ok(GroupId(g))
+    }
+
     pub(super) fn short(&mut self) -> (res: Result<u16, WireError>)
         requires
             old(self).wf(),
@@ -771,6 +793,7 @@ impl<'a> Reader<'a> {
             match res {
                 Ok(is) => {
                     &&& is@.len() <= u32::MAX
+                    &&& forall|k: int| 0 <= k < is@.len() ==> (#[trigger] is@[k]).1@.len() <= u32::MAX
                     &&& old(self).rem() =~= spec_encode_items(is@) + final(self).rem()
                 }
                 Err(_) => true,
@@ -787,6 +810,7 @@ impl<'a> Reader<'a> {
                 self.wf(),
                 self.buf == old(self).buf,
                 out@.len() == i,
+                forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).1@.len() <= u32::MAX,
                 after_len =~= spec_items_body(out@) + self.rem(),
             decreases count - i,
         {
@@ -825,6 +849,7 @@ impl<'a> Reader<'a> {
             match res {
                 Ok(bs) => {
                     &&& bs@.len() <= u32::MAX
+                    &&& forall|k: int| 0 <= k < bs@.len() ==> (#[trigger] bs@[k]).2@.len() <= u32::MAX
                     &&& old(self).rem() =~= spec_encode_placed_blocks(bs@) + final(self).rem()
                 }
                 Err(_) => true,
@@ -841,6 +866,7 @@ impl<'a> Reader<'a> {
                 self.wf(),
                 self.buf == old(self).buf,
                 out@.len() == i,
+                forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).2@.len() <= u32::MAX,
                 after_len =~= spec_placed_body(out@) + self.rem(),
             decreases count - i,
         {
@@ -880,7 +906,13 @@ impl<'a> Reader<'a> {
             final(self).wf(),
             final(self).buf == old(self).buf,
             match res {
-                Ok(h) => old(self).rem() =~= spec_encode_held(h) + final(self).rem(),
+                Ok(h) => {
+                    &&& match h {
+                        Some(pages) => pages@.len() <= u32::MAX,
+                        None => true,
+                    }
+                    &&& old(self).rem() =~= spec_encode_held(h) + final(self).rem()
+                }
                 Err(_) => true,
             },
     {
@@ -929,7 +961,7 @@ impl<'a> Reader<'a> {
             final(self).buf == old(self).buf,
             match res {
                 Ok(ss) => {
-                    &&& ss@.len() <= u32::MAX
+                    &&& spec_valid_stamps(ss@)
                     &&& old(self).rem() =~= spec_encode_stamps(ss@) + final(self).rem()
                 }
                 Err(_) => true,
@@ -946,18 +978,19 @@ impl<'a> Reader<'a> {
                 self.wf(),
                 self.buf == old(self).buf,
                 out@.len() == i,
+                forall|k: int| 0 <= k < out@.len() ==> spec_valid_group((#[trigger] out@[k]).0),
                 after_len =~= spec_stamps_body(out@) + self.rem(),
             decreases count - i,
         {
-            let g = self.byte()?;
+            let group = self.group()?;
             let seq_num = self.long()?;
             let ghost prev_out = out@;
-            out.push((GroupId(g), seq_num));
+            out.push((group, seq_num));
             proof {
                 assert(out@.drop_last() =~= prev_out);
-                assert(out@.last() == (GroupId(g), seq_num));
+                assert(out@.last() == (group, seq_num));
                 assert(spec_stamps_body(out@)
-                    =~= spec_stamps_body(prev_out) + seq![g] + spec_u64_to_le_bytes(seq_num));
+                    =~= spec_stamps_body(prev_out) + seq![group.0] + spec_u64_to_le_bytes(seq_num));
                 assert(after_len =~= spec_stamps_body(out@) + self.rem());
             }
             i += 1;

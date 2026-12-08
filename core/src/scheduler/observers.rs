@@ -60,9 +60,9 @@ impl Scheduler {
             self.spec_requests_map().dom().contains(request) ==> res == self.spec_requests_map()[request].2,
             !self.spec_requests_map().dom().contains(request) ==> res == 0,
     {
-        match self.search_request(request) {
-            Ok(idx) => self.requests[idx].1.in_flight,
-            Err(_) => 0,
+        match self.record(request) {
+            Some(r) => r.in_flight,
+            None => 0,
         }
     }
 
@@ -104,16 +104,30 @@ impl Scheduler {
     /// Whether the end of the batch launched at `step` on `group` is the end of the oldest batch
     /// in flight there, the only end [`Input::Finished`] takes.
     pub(crate) fn finishes_oldest(&self, step: u64, group: GroupId) -> (res: bool)
+        requires
+            self.inv(),
         ensures
             res == self.spec_finishes_oldest(step, group),
     {
         let g = group as usize;
-        g < self.group_steps.len() && self.group_steps[g].len() > 0 && self.group_steps[g][0] == step
+        if g < self.group_steps.len() {
+            proof {
+                assert(self.running@[g as int] <= self.budget.queue_depth);
+            }
+            match self.group_steps[g].peek_front() {
+                Some(front) => *front == step,
+                None => false,
+            }
+        } else {
+            false
+        }
     }
 
     /// The step of the oldest batch in flight on `group`, the one [`Input::Finished`] takes next;
     /// `None` when nothing runs there.
     pub(crate) fn oldest_step(&self, group: GroupId) -> (res: Option<u64>)
+        requires
+            self.inv(),
         ensures
             match res {
                 Some(step) => self.spec_finishes_oldest(step, group),
@@ -122,8 +136,14 @@ impl Scheduler {
             },
     {
         let g = group as usize;
-        if g < self.group_steps.len() && self.group_steps[g].len() > 0 {
-            Some(self.group_steps[g][0])
+        if g < self.group_steps.len() {
+            proof {
+                assert(self.running@[g as int] <= self.budget.queue_depth);
+            }
+            match self.group_steps[g].peek_front() {
+                Some(front) => Some(*front),
+                None => None,
+            }
         } else {
             None
         }
@@ -151,26 +171,11 @@ impl Scheduler {
             }
         }
         let g = group as usize;
-        if g < self.group_batches.len() && self.group_batches[g].len() > 0 {
-            let batch = &self.group_batches[g][0];
-            let mut out: Vec<RequestId> = Vec::with_capacity(batch.len());
-            let mut i: usize = 0;
-            while i < batch.len()
-                invariant
-                    i <= batch@.len(),
-                    out@ == batch@.subrange(0, i as int),
-                decreases batch@.len() - i,
-            {
-                out.push(batch[i]);
-                i += 1;
-                proof {
-                    assert(out@ =~= batch@.subrange(0, i as int));
-                }
+        if g < self.group_batches.len() {
+            match self.group_batches[g].peek_front() {
+                Some(batch) => copy_vec(batch),
+                None => Vec::new(),
             }
-            proof {
-                assert(out@ =~= batch@);
-            }
-            out
         } else {
             Vec::new()
         }
@@ -191,27 +196,30 @@ impl Scheduler {
                 None => !self.spec_requests_map().dom().contains(request),
             },
     {
-        match self.search_request(request) {
-            Ok(idx) => {
-                proof {
-                    // The invariant at the request's row: a group of steps in flight has one.
-                    assert(self.requests@[idx as int].0 == request);
-                }
-                Some(self.requests[idx].1.group)
-            },
-            Err(_) => None,
+        match self.record(request) {
+            Some(r) => Some(r.group),
+            None => None,
         }
     }
 
     /// Whether `batches` has the form an answer of the step's decision has
     /// ([`Self::spec_batches_formed`]): what the decision's brand gives a schedule's answer, checked
     /// for an answer held across inputs, whose candidates may since have changed.
+    ///
+    /// One pass over the answer's work: the groups seen so far are marked by id and the requests by
+    /// their index in the table, so a group or a request named twice is caught where it is named
+    /// again. Linear in the answer's work, with no allocation for up to 256 groups and requests.
     pub(crate) fn formed(&self, batches: &Vec<Batch>) -> (res: bool)
         requires
             self.inv(),
         ensures
             res ==> self.spec_batches_formed(batches@),
     {
+        let mut seen_groups = IndexSet::new(self.running.len());
+        let mut seen_requests = IndexSet::new(self.requests.len());
+        proof {
+            self.requests.lemma_wf_facts();
+        }
         let n = batches.len();
         let mut bi: usize = 0;
         while bi < n
@@ -219,38 +227,35 @@ impl Scheduler {
                 self.inv(),
                 bi <= n,
                 n == batches@.len(),
-                forall|i: int| 0 <= i < bi ==> self.spec_group_free(#[trigger] batches@[i].group),
-                forall|i: int, j: int| 0 <= i < bi && 0 <= j < n && i != j ==>
-                    #[trigger] batches@[i].group != #[trigger] batches@[j].group,
-                forall|i: int, wi: int| 0 <= i < bi && 0 <= wi < batches@[i].work@.len() ==> {
-                    let w = #[trigger] batches@[i].work@[wi];
-                    &&& self.spec_requests_map().dom().contains(w.request)
-                    &&& self.spec_requests_map()[w.request].2 < self.spec_budget().call_window
-                    &&& w.tokens >= 1
+                seen_groups.wf(),
+                seen_groups.len_spec() == self.running@.len(),
+                seen_requests.wf(),
+                seen_requests.len_spec() == self.requests.keys_spec().len(),
+                forall|a: int, b: int|
+                    0 <= a < self.requests.keys_spec().len() && 0 <= b < self.requests.keys_spec().len()
+                    && a != b ==> self.requests.keys_spec()[a] != self.requests.keys_spec()[b],
+                forall|i: int| 0 <= i < bi ==> {
+                    &&& self.spec_group_free(#[trigger] batches@[i].group)
+                    &&& seen_groups.has(batches@[i].group as int)
                 },
-                forall|i: int, wi: int, j: int, wj: int|
-                    0 <= i < bi && 0 <= wi < batches@[i].work@.len()
-                    && 0 <= j < n && 0 <= wj < batches@[j].work@.len() && (i != j || wi != wj) ==>
-                        #[trigger] batches@[i].work@[wi].request != #[trigger] batches@[j].work@[wj].request,
+                forall|i: int, j: int| 0 <= i < bi && 0 <= j < bi && i != j ==>
+                    #[trigger] batches@[i].group != #[trigger] batches@[j].group,
+                spec_work_seen(*self, batches@, bi as int, 0, seen_requests),
             decreases n - bi,
         {
             let group = batches[bi].group;
             if !self.is_group_free(group) {
                 return false;
             }
-            let mut bj: usize = 0;
-            while bj < n
-                invariant
-                    bj <= n,
-                    n == batches@.len(),
-                    group == batches@[bi as int].group,
-                    forall|j: int| 0 <= j < bj && j != bi ==> batches@[j].group != group,
-                decreases n - bj,
-            {
-                if bj != bi && batches[bj].group == group {
-                    return false;
-                }
-                bj += 1;
+            let ghost groups_before = seen_groups;
+            if !seen_groups.insert(group as usize) {
+                return false;
+            }
+            proof {
+                // A group seen before is marked: this one is named by no earlier batch.
+                assert forall|i: int| 0 <= i < bi implies batches@[i].group != group by {
+                    assert(groups_before.has(batches@[i].group as int));
+                };
             }
 
             let work = &batches[bi].work;
@@ -259,160 +264,47 @@ impl Scheduler {
             while wi < m
                 invariant
                     self.inv(),
-                    wi <= m,
                     bi < n,
                     n == batches@.len(),
+                    wi <= m,
                     *work == batches@[bi as int].work,
                     m == work@.len(),
-                    forall|k: int| 0 <= k < wi ==> {
-                        let w = #[trigger] work@[k];
-                        &&& self.spec_requests_map().dom().contains(w.request)
-                        &&& self.spec_requests_map()[w.request].2 < self.spec_budget().call_window
-                        &&& w.tokens >= 1
-                    },
-                    forall|k: int, j: int, wj: int|
-                        0 <= k < wi && 0 <= j < n && 0 <= wj < batches@[j].work@.len()
-                        && (bi as int != j || k != wj) ==>
-                            #[trigger] work@[k].request != #[trigger] batches@[j].work@[wj].request,
+                    seen_requests.wf(),
+                    seen_requests.len_spec() == self.requests.keys_spec().len(),
+                    forall|a: int, b: int|
+                        0 <= a < self.requests.keys_spec().len() && 0 <= b < self.requests.keys_spec().len()
+                        && a != b ==> self.requests.keys_spec()[a] != self.requests.keys_spec()[b],
+                    spec_work_seen(*self, batches@, bi as int, wi as int, seen_requests),
                 decreases m - wi,
             {
                 let request = work[wi].request;
-                if work[wi].tokens == 0 || self.pending(request).is_none()
-                    || self.request_in_flight(request) >= self.budget.call_window
-                {
+                let idx = match self.index_of(request) {
+                    Some(idx) => idx,
+                    None => {
+                        return false;
+                    },
+                };
+                let in_flight = self.requests.val_at(idx).in_flight;
+                if work[wi].tokens == 0 || in_flight >= self.budget.call_window {
                     return false;
                 }
-
-                // No other piece of work of the answer names the request.
-                let mut bj: usize = 0;
-                while bj < n
-                    invariant
-                        bj <= n,
-                        bi < n,
-                        wi < m,
-                        n == batches@.len(),
-                        *work == batches@[bi as int].work,
-                        m == work@.len(),
-                        request == work@[wi as int].request,
-                        forall|j: int, wj: int| 0 <= j < bj && 0 <= wj < batches@[j].work@.len()
-                            && (bi as int != j || wi as int != wj) ==>
-                                #[trigger] batches@[j].work@[wj].request != request,
-                    decreases n - bj,
-                {
-                    let other = &batches[bj].work;
-                    let mut wj: usize = 0;
-                    while wj < other.len()
-                        invariant
-                            bj < n,
-                            wi < m,
-                            n == batches@.len(),
-                            *other == batches@[bj as int].work,
-                            *work == batches@[bi as int].work,
-                            m == work@.len(),
-                            request == work@[wi as int].request,
-                            forall|j: int, wj2: int| 0 <= j < bj && 0 <= wj2 < batches@[j].work@.len()
-                                && (bi as int != j || wi as int != wj2) ==>
-                                    #[trigger] batches@[j].work@[wj2].request != request,
-                            forall|wj2: int| 0 <= wj2 < wj && (bi != bj || wi as int != wj2) ==>
-                                #[trigger] other@[wj2].request != request,
-                        decreases other@.len() - wj,
-                    {
-                        if (bj != bi || wj != wi) && other[wj].request == request {
-                            return false;
-                        }
-                        wj += 1;
-                    }
-                    bj += 1;
+                let ghost requests_before = seen_requests;
+                if !seen_requests.insert(idx) {
+                    return false;
+                }
+                proof {
+                    lemma_work_seen_step(*self, batches@, bi as int, wi as int, requests_before, seen_requests, idx as int);
                 }
                 wi += 1;
+            }
+            proof {
+                assert forall|i: int, w: int|
+                    spec_before(batches@, i, w, bi + 1, 0) == spec_before(batches@, i, w, bi as int, m as int)
+                by {};
             }
             bi += 1;
         }
         true
-    }
-
-    /// Binary search over sorted `self.requests` returning either `Ok(idx)` where
-    /// `requests[idx].0 == id` or `Err(pos)` where `id` should be inserted to preserve sortedness.
-    pub(super) fn search_request(&self, id: RequestId) -> (res: Result<usize, usize>)
-        requires
-            reqs_sorted(self.requests@),
-        ensures
-            match res {
-                Ok(idx) => {
-                    &&& idx < self.requests@.len()
-                    &&& self.requests@[idx as int].0 == id
-                    &&& self.spec_requests_map().dom().contains(id)
-                    &&& self.spec_req_map()[id] == self.requests@[idx as int].1
-                }
-                Err(pos) => {
-                    &&& pos <= self.requests@.len()
-                    &&& forall|i: int| 0 <= i < pos ==> self.requests@[i].0 < id
-                    &&& forall|i: int| pos <= i < self.requests@.len() ==> id < self.requests@[i].0
-                    &&& !self.spec_requests_map().dom().contains(id)
-                }
-            }
-    {
-        let mut lo: usize = 0;
-        let mut hi: usize = self.requests.len();
-        while lo < hi
-            invariant
-                lo <= hi <= self.requests@.len(),
-                reqs_sorted(self.requests@),
-                forall|i: int| 0 <= i < lo ==> self.requests@[i].0 < id,
-                forall|i: int| hi <= i < self.requests@.len() ==> id < self.requests@[i].0,
-            decreases hi - lo,
-        {
-            let mid = lo + (hi - lo) / 2;
-            let key = self.requests[mid].0;
-            if key < id {
-                lo = mid + 1;
-            } else if key > id {
-                hi = mid;
-            } else {
-                proof {
-                    lemma_reqs_map_at(self.requests@, mid as int);
-                }
-                return Ok(mid);
-            }
-        }
-        proof {
-            assert forall|i: int| 0 <= i < self.requests@.len() implies self.requests@[i].0 != id by {
-                if i < lo {
-                    assert(self.requests@[i].0 < id);
-                } else {
-                    assert(id < self.requests@[i].0);
-                }
-            };
-            lemma_reqs_map_absent(self.requests@, id);
-        }
-        Err(lo)
-    }
-
-    /// O(1) hinted lookup with O(log N) binary-search fallback.
-    pub(super) fn find_request_hint(&self, id: RequestId, hint: usize) -> (res: Option<usize>)
-        requires
-            reqs_sorted(self.requests@),
-        ensures
-            match res {
-                Some(idx) => {
-                    &&& idx < self.requests@.len()
-                    &&& self.requests@[idx as int].0 == id
-                    &&& self.spec_requests_map().dom().contains(id)
-                    &&& self.spec_req_map()[id] == self.requests@[idx as int].1
-                }
-                None => !self.spec_requests_map().dom().contains(id),
-            }
-    {
-        if hint < self.requests.len() && self.requests[hint].0 == id {
-            proof {
-                lemma_reqs_map_at(self.requests@, hint as int);
-            }
-            return Some(hint);
-        }
-        match self.search_request(id) {
-            Ok(idx) => Some(idx),
-            Err(_) => None,
-        }
     }
 
     /// Remaining pending tokens for `request`, if present.
@@ -426,9 +318,9 @@ impl Scheduler {
                 None => !self.spec_requests_map().dom().contains(request),
             }
     {
-        match self.search_request(request) {
-            Ok(idx) => Some(self.requests[idx].1.pending),
-            Err(_) => None,
+        match self.record(request) {
+            Some(r) => Some(r.pending),
+            None => None,
         }
     }
 
@@ -454,79 +346,79 @@ impl Scheduler {
         ensures
             res <==> self.spec_ready(request),
     {
-        match self.search_request(request) {
-            Ok(idx) => {
-                let r = &self.requests[idx].1;
-                r.pending > 0 && r.in_flight < self.budget.call_window && self.has_room(r.group)
-            }
-            Err(_) => false,
+        match self.record(request) {
+            Some(r) => r.pending > 0 && r.in_flight < self.budget.call_window && self.has_room(r.group),
+            None => false,
         }
     }
 
-    /// The candidates of the step's decision, each ascending: the ready requests (stated positions
-    /// waiting, a step to spare in their window, room on the group their next step may run on)
-    /// and the groups with room for a batch. Which of them compute, and how much, is the
-    /// schedule's answer ([`Scheduler::dispatch`]).
-    pub fn runnable(&self) -> (res: (Vec<RequestId>, Vec<GroupId>))
+    /// The candidates of the step's decision: the ready requests (stated positions waiting, a step
+    /// to spare in their window, room on the group their next step may run on), each once, in the
+    /// table's order, and the groups with room for a batch, ascending. [`Scheduler::runnable`]
+    /// lends them in id order.
+    pub(super) fn candidates(&self) -> (res: (Vec<RequestId>, Vec<GroupId>))
         requires
             self.inv(),
         ensures
             forall|i: int| 0 <= i < res.0@.len() ==> self.spec_ready(#[trigger] res.0@[i]),
-            forall|i: int, j: int| 0 <= i < j < res.0@.len() ==> res.0@[i] < res.0@[j],
+            forall|i: int, j: int| 0 <= i < res.0@.len() && 0 <= j < res.0@.len() && i != j ==>
+                res.0@[i] != res.0@[j],
             forall|i: int| 0 <= i < res.1@.len() ==> self.spec_group_free(#[trigger] res.1@[i]),
             forall|i: int, j: int| 0 <= i < j < res.1@.len() ==> res.1@[i] < res.1@[j],
     {
         let free = self.has_free_group();
         let n = self.requests.len();
-        let mut requests: Vec<RequestId> = Vec::new();
+        let mut requests: Vec<RequestId> = Vec::with_capacity(n);
+        // The table index each lent request was read at, ascending: distinct indices hold
+        // distinct requests.
+        let ghost mut at: Seq<int> = Seq::empty();
+        proof {
+            self.requests.lemma_wf_facts();
+        }
         let mut i: usize = 0;
         while i < n
             invariant
                 self.inv(),
                 i <= n,
-                n == self.requests@.len(),
+                n == self.requests.keys_spec().len(),
                 free <==> self.spec_any_group_free(),
+                at.len() == requests@.len(),
                 forall|k: int| 0 <= k < requests@.len() ==> self.spec_ready(#[trigger] requests@[k]),
-                forall|k: int, l: int| 0 <= k < l < requests@.len() ==> requests@[k] < requests@[l],
-                forall|k: int| 0 <= k < requests@.len() ==>
-                    exists|m: int| 0 <= m < i && self.requests@[m].0 == #[trigger] requests@[k],
+                forall|k: int| 0 <= k < at.len() ==>
+                    0 <= #[trigger] at[k] < i && requests@[k] == self.requests.keys_spec()[at[k]],
+                forall|k: int, l: int| 0 <= k < l < at.len() ==> at[k] < at[l],
             decreases n - i,
         {
+            let id = *self.requests.key_at(i);
+            let r = *self.requests.val_at(i);
             proof {
-                lemma_reqs_map_at(self.requests@, i as int);
+                self.lemma_record_at(i as int);
             }
-            let id = self.requests[i].0;
-            let r = &self.requests[i].1;
             let room = match r.group {
                 None => free,
                 Some(g) => (g as usize) < self.running.len() && self.running[g as usize] < self.budget.queue_depth,
             };
             if r.pending > 0 && r.in_flight < self.budget.call_window && room {
-                proof {
-                    assert(self.spec_ready(id));
-                    assert forall|k: int| 0 <= k < requests@.len() implies requests@[k] < id by {
-                        let m = choose|m: int| 0 <= m < i && self.requests@[m].0 == requests@[k];
-                        assert(self.requests@[m].0 < self.requests@[i as int].0);
-                    };
-                }
                 requests.push(id);
                 proof {
-                    assert forall|k: int| 0 <= k < requests@.len() implies
-                        exists|m: int| 0 <= m < i + 1 && self.requests@[m].0 == #[trigger] requests@[k]
-                    by {
-                        if k == requests@.len() - 1 {
-                            assert(self.requests@[i as int].0 == requests@[k]);
-                        } else {
-                            let m = choose|m: int| 0 <= m < i && self.requests@[m].0 == requests@[k];
-                            assert(self.requests@[m].0 == requests@[k]);
-                        }
-                    };
+                    at = at.push(i as int);
                 }
             }
             i += 1;
         }
+        proof {
+            assert forall|k: int, l: int| 0 <= k < requests@.len() && 0 <= l < requests@.len() && k != l implies
+                requests@[k] != requests@[l]
+            by {
+                if k < l {
+                    assert(at[k] < at[l]);
+                } else {
+                    assert(at[l] < at[k]);
+                }
+            };
+        }
 
-        let mut groups: Vec<GroupId> = Vec::new();
+        let mut groups: Vec<GroupId> = Vec::with_capacity(self.running.len());
         let mut g: usize = 0;
         while g < self.running.len()
             invariant
@@ -546,6 +438,104 @@ impl Scheduler {
 
         (requests, groups)
     }
+}
+
+/// Whether piece `w` of batch `i` comes before piece `wn` of batch `bn` in the answer's order.
+spec fn spec_before(batches: Seq<Batch>, i: int, w: int, bn: int, wn: int) -> bool {
+    &&& 0 <= i
+    &&& 0 <= w
+    &&& (i < bn && w < batches[i].work@.len()) || (i == bn && w < wn)
+}
+
+/// What [`Scheduler::formed`] knows of the work before piece `wn` of batch `bn`: each piece names a
+/// held request with a step to spare and computes a token, the request's table index is marked
+/// in `seen`, and no two pieces name the same request.
+spec fn spec_work_seen(s: Scheduler, batches: Seq<Batch>, bn: int, wn: int, seen: IndexSet) -> bool {
+    &&& forall|i: int, w: int| spec_before(batches, i, w, bn, wn) ==> {
+        let x = #[trigger] batches[i].work@[w];
+        &&& s.spec_requests_map().dom().contains(x.request)
+        &&& s.spec_requests_map()[x.request].2 < s.spec_budget().call_window
+        &&& x.tokens >= 1
+        &&& forall|k: int| 0 <= k < s.requests.keys_spec().len() && s.requests.keys_spec()[k] == x.request
+            ==> #[trigger] seen.has(k)
+    }
+    &&& forall|i: int, w: int, j: int, v: int|
+        spec_before(batches, i, w, bn, wn) && spec_before(batches, j, v, bn, wn) && (i != j || w != v) ==>
+            #[trigger] batches[i].work@[w].request != #[trigger] batches[j].work@[v].request
+}
+
+/// Marking the table index `idx` of the request of piece `wn` of batch `bn`, unmarked before,
+/// extends what [`Scheduler::formed`] knows by that piece.
+proof fn lemma_work_seen_step(s: Scheduler, batches: Seq<Batch>, bn: int, wn: int, before: IndexSet, after: IndexSet, idx: int)
+    requires
+        s.inv(),
+        0 <= bn < batches.len(),
+        0 <= wn < batches[bn].work@.len(),
+        spec_work_seen(s, batches, bn, wn, before),
+        before.wf(),
+        before.len_spec() == s.requests.keys_spec().len(),
+        0 <= idx < s.requests.keys_spec().len(),
+        s.requests.keys_spec()[idx] == batches[bn].work@[wn].request,
+        s.spec_req_map().dom().contains(batches[bn].work@[wn].request),
+        s.spec_req_map()[batches[bn].work@[wn].request].in_flight < s.budget.call_window,
+        batches[bn].work@[wn].tokens >= 1,
+        forall|a: int, b: int|
+            0 <= a < s.requests.keys_spec().len() && 0 <= b < s.requests.keys_spec().len() && a != b
+                ==> s.requests.keys_spec()[a] != s.requests.keys_spec()[b],
+        !before.has(idx),
+        after.has(idx),
+        forall|j: int| 0 <= j < before.len_spec() && j != idx ==> #[trigger] after.has(j) == before.has(j),
+    ensures
+        spec_work_seen(s, batches, bn, wn + 1, after),
+{
+    let r = batches[bn].work@[wn].request;
+    // No piece before names the request: its index would be marked.
+    assert forall|i: int, w: int| spec_before(batches, i, w, bn, wn) implies batches[i].work@[w].request != r by {
+        let _ = batches[i].work@[w];
+        if batches[i].work@[w].request == r {
+            assert(before.has(idx));
+        }
+    };
+    assert forall|i: int, w: int| spec_before(batches, i, w, bn, wn + 1) implies {
+        let x = #[trigger] batches[i].work@[w];
+        &&& s.spec_requests_map().dom().contains(x.request)
+        &&& s.spec_requests_map()[x.request].2 < s.spec_budget().call_window
+        &&& x.tokens >= 1
+        &&& forall|k: int| 0 <= k < s.requests.keys_spec().len() && s.requests.keys_spec()[k] == x.request
+            ==> #[trigger] after.has(k)
+    } by {
+        let x = batches[i].work@[w];
+        if i == bn && w == wn {
+            assert forall|k: int| 0 <= k < s.requests.keys_spec().len() && s.requests.keys_spec()[k] == x.request
+                implies #[trigger] after.has(k)
+            by {
+                assert(k == idx);
+            };
+        } else {
+            assert(spec_before(batches, i, w, bn, wn));
+            assert forall|k: int| 0 <= k < s.requests.keys_spec().len() && s.requests.keys_spec()[k] == x.request
+                implies #[trigger] after.has(k)
+            by {
+                assert(before.has(k));
+                if k != idx {
+                    assert(after.has(k) == before.has(k));
+                }
+            };
+        }
+    };
+    assert forall|i: int, w: int, j: int, v: int|
+        spec_before(batches, i, w, bn, wn + 1) && spec_before(batches, j, v, bn, wn + 1) && (i != j || w != v)
+        implies #[trigger] batches[i].work@[w].request != #[trigger] batches[j].work@[v].request
+    by {
+        if i == bn && w == wn {
+            assert(spec_before(batches, j, v, bn, wn));
+        } else if j == bn && v == wn {
+            assert(spec_before(batches, i, w, bn, wn));
+        } else {
+            assert(spec_before(batches, i, w, bn, wn));
+            assert(spec_before(batches, j, v, bn, wn));
+        }
+    };
 }
 
 } // verus!

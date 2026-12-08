@@ -105,7 +105,13 @@ impl Serving {
         let reserved = e.reserved;
         e.reserved = false;
         e.ended = Some(cause);
-        e.question = None;
+        e.restart();
+        // The pool's late answer to a withdrawn reservation of the ended request is refused,
+        // and the cells it or a commit left to such an answer are forgotten with the request:
+        // its owner's detachment ([`Forget`]) frees them once no row of it runs, so nothing is
+        // released while a launched row of it still reads its cells.
+        e.unanswered = None;
+        e.held = Vec::new();
         let idle = e.rows == 0 && e.handoff.is_none();
         let ghost before = *self;
         self.put_entry(slot, Some(e));
@@ -179,7 +185,9 @@ impl Serving {
             Some(e) => e,
             None => return,
         };
-        let Entry { id, group, deferred, .. } = e;
+        let id = e.id;
+        let group = e.group;
+        let deferred = e.deferred;
         if deferred.len() > 0 {
             self.emit(Output::Release(Release { request: id, slot, group, cells: deferred }));
         }
@@ -211,9 +219,10 @@ impl Serving {
         self.drop_aside(request)
     }
 
-    /// Takes the row of `request` out of the pending answer: its work leaves its batch (a batch
-    /// left with no work leaves the answer), and its row leaves the answer's rows; an answer left
-    /// with no row is no longer open. Returns the work and the row taken, if the answer held them.
+    /// Takes the row of `request` out of the pending answer in place (zero extra heap
+    /// allocation): its work leaves its batch (a batch left with no work leaves the answer), and
+    /// its row leaves the answer's rows; an answer left with no row is no longer open. Returns
+    /// the work and the row taken, if the answer held them.
     pub(super) fn take_planned(&mut self, request: RequestId) -> (res: Option<(Work, Planned)>)
         requires
             old(self).wf(),
@@ -223,66 +232,79 @@ impl Serving {
             final(self).aside@ == old(self).aside@,
             res matches Some((w, p)) ==> w.request == request && p.row.request == request,
     {
-        let (batches, planned) = match self.pending.take() {
+        let (mut batches, mut planned) = match self.pending.take() {
             Some(p) => p,
             None => return None,
         };
         let mut taken_work: Option<Work> = None;
-        let mut kept_batches: Vec<Batch> = Vec::new();
-        let mut batches = reversed(batches);
-        while batches.len() > 0
+        let mut bi: usize = 0;
+        while bi < batches.len()
             invariant
+                bi <= batches@.len(),
                 taken_work matches Some(w) ==> w.request == request,
-            decreases batches@.len(),
+            decreases batches@.len() - bi,
         {
-            let batch = match batches.pop() {
-                Some(b) => b,
-                None => break,
-            };
-            let group = batch.group;
-            let mut rest = reversed(batch.work);
-            let mut work: Vec<Work> = Vec::new();
-            while rest.len() > 0
+            let mut hit = false;
+            let mut wi: usize = 0;
+            while wi < batches[bi].work.len()
                 invariant
-                    taken_work matches Some(w) ==> w.request == request,
-                decreases rest@.len(),
+                    bi < batches@.len(),
+                    wi <= batches@[bi as int].work@.len(),
+                decreases batches@[bi as int].work@.len() - wi,
             {
-                match rest.pop() {
-                    Some(w) => {
-                        if w.request != request {
-                            work.push(w);
-                        } else if taken_work.is_none() {
+                if batches[bi].work[wi].request == request {
+                    hit = true;
+                    break;
+                }
+                wi += 1;
+            }
+            if hit {
+                let mut batch = vec_replace(&mut batches, bi, Batch { group: 0, work: Vec::new() });
+                let mut j: usize = 0;
+                while j < batch.work.len()
+                    invariant
+                        j <= batch.work@.len(),
+                        taken_work matches Some(w) ==> w.request == request,
+                    decreases batch.work@.len() - j,
+                {
+                    if batch.work[j].request == request {
+                        let w = batch.work.remove(j);
+                        if taken_work.is_none() {
                             taken_work = Some(w);
                         }
-                    },
-                    None => {},
+                    } else {
+                        j += 1;
+                    }
                 }
-            }
-            if work.len() > 0 {
-                kept_batches.push(Batch { group, work });
+                if batch.work.len() == 0 {
+                    let _ = batches.remove(bi);
+                } else {
+                    let _ = vec_replace(&mut batches, bi, batch);
+                    bi += 1;
+                }
+            } else {
+                bi += 1;
             }
         }
         let mut taken_row: Option<Planned> = None;
-        let mut kept: Vec<Planned> = Vec::new();
-        let mut planned = reversed(planned);
-        while planned.len() > 0
+        let mut pi: usize = 0;
+        while pi < planned.len()
             invariant
+                pi <= planned@.len(),
                 taken_row matches Some(p) ==> p.row.request == request,
-            decreases planned@.len(),
+            decreases planned@.len() - pi,
         {
-            match planned.pop() {
-                Some(p) => {
-                    if p.row.request != request {
-                        kept.push(p);
-                    } else if taken_row.is_none() {
-                        taken_row = Some(p);
-                    }
-                },
-                None => {},
+            if planned[pi].row.request == request {
+                let p = planned.remove(pi);
+                if taken_row.is_none() {
+                    taken_row = Some(p);
+                }
+            } else {
+                pi += 1;
             }
         }
-        if kept.len() > 0 {
-            self.pending = Some((kept_batches, kept));
+        if planned.len() > 0 {
+            self.pending = Some((batches, planned));
         }
         match (taken_work, taken_row) {
             (Some(w), Some(p)) => Some((w, p)),
@@ -290,8 +312,8 @@ impl Serving {
         }
     }
 
-    /// The rows set aside forget the row of `request`, if they hold it; returns the positions
-    /// the model stated for the request's next step when it was set aside.
+    /// The rows set aside forget the row of `request` in place, if they hold it; returns the
+    /// positions the model stated for the request's next step when it was set aside.
     pub(super) fn drop_aside(&mut self, request: RequestId) -> (stated: Option<u32>)
         requires
             old(self).wf(),
@@ -301,25 +323,22 @@ impl Serving {
             final(self).pending == old(self).pending,
     {
         let mut stated: Option<u32> = None;
-        let mut kept: Vec<(Work, Planned, u32)> = Vec::new();
-        let mut held: Vec<(Work, Planned, u32)> = Vec::new();
-        core::mem::swap(&mut held, &mut self.aside);
-        let mut aside = reversed(held);
-        while aside.len() > 0
-            decreases aside@.len(),
+        let mut i: usize = 0;
+        while i < self.aside.len()
+            invariant
+                self.wf(),
+                spec_same_links(*old(self), *self),
+                self.pending == old(self).pending,
+                i <= self.aside@.len(),
+            decreases self.aside@.len() - i,
         {
-            match aside.pop() {
-                Some(row) => {
-                    if row.1.row.request != request {
-                        kept.push(row);
-                    } else {
-                        stated = Some(row.2);
-                    }
-                },
-                None => {},
+            if self.aside[i].1.row.request == request {
+                let row = self.aside.remove(i);
+                stated = Some(row.2);
+            } else {
+                i += 1;
             }
         }
-        self.aside = kept;
         stated
     }
 

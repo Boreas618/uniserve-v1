@@ -18,6 +18,10 @@ use vstd::prelude::*;
 use super::keys::spec_block_digest;
 use super::ops_basic::vacant_request;
 #[cfg(verus_keep_ghost)]
+use super::ops_fault::{
+    lemma_content_inv, lemma_req_inv, lemma_retained_inv, lemma_step_inv, req_body,
+};
+#[cfg(verus_keep_ghost)]
 use super::safety::*;
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -29,161 +33,24 @@ verus! {
 // The invariant, one request at a time
 // ---------------------------------------------------------------------------
 
-/// `Contexts::req_inv` for one request `req` of `s`.
-spec fn req_body(s: Contexts, req: Request) -> bool {
-    let b = s.block_size as int;
-    &&& (req.state == RequestState::Waiting || req.state == RequestState::Running)
-        ==> req.rec@.len() < s.max_len as int
-    &&& req.state != RequestState::Running ==> {
-        &&& req.n == 0
-        &&& req.steps@.len() == 0
-        &&& spec_cells_released(req, s.block_size as nat)
-    }
-    &&& req.state == RequestState::Running ==> {
-        &&& (req.n as int) < req.rec@.len()
-        &&& (req.n as int) < s.max_len as int
-        &&& req.steps@.len() <= s.max_in_flight as nat
-        &&& spec_upper(req) <= s.max_len as int
-        &&& forall|c: int| 0 <= c < s.decls@.len() ==> {
-            let d = #[trigger] s.decls@[c];
-            &&& d.kind == Kind::Append ==> !req.live@[c] && req.lval@[c].is_none()
-            &&& d.kind == Kind::Overwrite ==> req.live@[c] && req.lval@[c].is_some()
-        }
-        &&& forall|c: int, k: int| 0 <= c < s.decls@.len() && 0 <= k < s.num_indices as int ==>
-            match #[trigger] req.tab@[c]@[k] {
-                Cell::Empty => true,
-                Cell::Own => s.decls@[c].kind == Kind::Append
-                    && k * b < spec_upper_c(req, s.decls@[c].ahead as nat)
-                    && spec_filled_cell(s, req, c, k),
-                Cell::Shared(d) => s.has(req.group as int, d)
-                    && (s.decls@[c].kind == Kind::Append ==> {
-                        &&& (k + 1) * b <= req.n as int
-                        &&& s.decls@[c].window == 0
-                            || (k + 1) * b + (s.decls@[c].window as int) > req.n as int
-                    }),
-            }
-        &&& forall|c: int, k: int| 0 <= c < s.decls@.len() && 0 <= k < s.num_indices as int
-            && #[trigger] req.tab@[c]@[k] != Cell::Own ==> req.pval@[c][k] =~= blank_val(s.block_size as nat)
-    }
-}
-
 /// What `Contexts::step_inv` states of step `j` of the running request `req` of `s`.
 spec fn step_entry(s: Contexts, req: Request, j: int) -> bool {
-    let st = req.steps@[j];
-    let prev_rec = spec_prev_record(req, j);
-    &&& 1 <= st.bound <= s.max_len
-    &&& !st.placed ==> st.bound <= st.asked && st.asked <= s.max_len
-    &&& st.forwarded ==> st.placed
-    &&& !st.forwarded ==> st.out@.len() == 0
-    &&& st.forwarded ==> {
-        &&& st.base as int == spec_prev_n(req, j)
-        &&& st.top as int == st.base as int + st.bound as int
-        &&& st.base < st.committed_pos
-        &&& st.committed_pos <= st.top
-        &&& st.inputs@.len() == st.top as int + 1
-        &&& st.record@ =~= prev_rec + st.out@
-        &&& (st.committed_pos as int) < st.record@.len()
-        &&& st.record@.subrange(0, st.committed_pos as int) =~= st.inputs@.subrange(0, st.committed_pos as int)
-    }
+    super::ops_fault::step_entry(s.max_len, req, j)
 }
 
 /// `Contexts::step_inv` for one running request `req` of `s`.
 spec fn step_body(s: Contexts, req: Request) -> bool {
-    let b = s.block_size as int;
-    &&& forall|c: int, k: int|
-        0 <= c < s.decls@.len()
-        && s.decls@[c].kind == Kind::Append
-        && 0 <= k < s.num_indices as int
-        && step_index(k, req.n as int, spec_upper_c(req, s.decls@[c].ahead as nat), b) ==>
-        #[trigger] req.tab@[c]@[k] == Cell::Own
-    &&& forall|i: int, j: int|
-        0 <= j < i < req.steps@.len() && req.steps@[i].forwarded ==> req.steps@[j].forwarded
-    &&& forall|i: int, j: int|
-        0 <= j < i < req.steps@.len() && req.steps@[i].placed ==> req.steps@[j].placed
-    &&& forall|j: int| #![trigger req.steps@[j]] 0 <= j < req.steps@.len() ==> step_entry(s, req, j)
+    super::ops_fault::step_body(s.decls@, s.num_indices, s.block_size, s.max_len, req)
 }
 
 /// `Contexts::content_inv` for one running request `req` of `s`.
 spec fn content_body(s: Contexts, req: Request) -> bool {
-    let dn = spec_dev_n(req);
-    let drec = spec_dev_rec(req);
-    let b = s.block_size as int;
-    &&& forall|c: int, i: int|
-        0 <= c < s.decls@.len()
-        && s.decls@[c].kind == Kind::Append
-        && 0 <= i < dn
-        && #[trigger] req.tab@[c]@[block_of(i, b)] == Cell::Own ==>
-        req.pval@[c][block_of(i, b)][slot_of(i, b)] == Some(pos_content(
-            s.ver as nat,
-            c as nat,
-            s.decls@[c].by_content,
-            s.decls@[c].after as nat,
-            drec,
-            i,
-        ))
-    &&& forall|c: int, k: int|
-        0 <= c < s.decls@.len()
-        && s.decls@[c].kind == Kind::Append
-        && 0 <= k < s.num_indices as int ==>
-        match #[trigger] req.tab@[c]@[k] {
-            Cell::Shared(d) => d.0@ == spec_block_digest(
-                s.ver as nat,
-                c as nat,
-                s.decls@[c].by_content,
-                s.decls@[c].after as nat,
-                req.salt@,
-                req.rec@, req.inputs@,
-                k,
-                s.block_size as nat,
-            ),
-            _ => true,
-        }
-    &&& forall|c: int|
-        0 <= c < s.decls@.len() && s.decls@[c].kind == Kind::Overwrite ==>
-        #[trigger] req.lval@[c] == Some(state_at(s.ver as nat, c as nat, drec, dn))
+    super::ops_fault::content_body(s.decls@, s.num_indices, s.block_size, s.ver, req)
 }
 
 /// `Contexts::retained_inv` for one running request `req` of `s`.
 spec fn retained_body(s: Contexts, req: Request) -> bool {
-    forall|c: int, i: int|
-        0 <= c < s.decls@.len()
-        && s.decls@[c].kind == Kind::Append
-        && 0 <= i < req.n as int
-        && reads_pos(s.decls@[c].window as nat, req.n as nat, i as nat) ==>
-        #[trigger] req.tab@[c]@[block_of(i, s.block_size as int)] != Cell::Empty
-}
-
-proof fn lemma_req_inv(s: Contexts)
-    ensures
-        s.req_inv() <==> forall|r: int| 0 <= r < s.reqs@.len() ==> req_body(s, #[trigger] s.reqs@[r]),
-{
-}
-
-proof fn lemma_step_inv(s: Contexts)
-    ensures
-        s.step_inv() <==> forall|r: int|
-            0 <= r < s.reqs@.len() && (#[trigger] s.reqs@[r]).state == RequestState::Running ==>
-            step_body(s, s.reqs@[r]),
-{
-    reveal(Contexts::step_inv);
-}
-
-proof fn lemma_content_inv(s: Contexts)
-    ensures
-        s.content_inv() <==> forall|r: int|
-            0 <= r < s.reqs@.len() && (#[trigger] s.reqs@[r]).state == RequestState::Running ==>
-            content_body(s, s.reqs@[r]),
-{
-    reveal(Contexts::content_inv);
-}
-
-proof fn lemma_retained_inv(s: Contexts)
-    ensures
-        s.retained_inv() <==> forall|r: int|
-            0 <= r < s.reqs@.len() && (#[trigger] s.reqs@[r]).state == RequestState::Running ==>
-            retained_body(s, s.reqs@[r]),
-{
-    reveal(Contexts::retained_inv);
+    super::ops_fault::retained_body(s.decls@, s.block_size, req)
 }
 
 /// `post` differs from `pre` in running request `r` alone (the frame every reservation keeps).
@@ -324,22 +191,6 @@ proof fn lemma_reserve_frame(pre: Contexts, post: Contexts, r: int)
 // Arithmetic of blocks and steps
 // ---------------------------------------------------------------------------
 
-/// Block `n / b` starts at or before position `n`.
-proof fn lemma_floor(n: int, b: int)
-    requires
-        b >= 1,
-        n >= 0,
-    ensures
-        0 <= n / b,
-        (n / b) * b <= n,
-{
-    assert(n == (n / b) * b + n % b && 0 <= n % b && 0 <= n / b) by (nonlinear_arith)
-        requires
-            b >= 1,
-            n >= 0,
-    ;
-}
-
 /// A block before block `n / b` ends at or before position `n`.
 proof fn lemma_before(k: int, n: int, b: int)
     requires
@@ -350,7 +201,7 @@ proof fn lemma_before(k: int, n: int, b: int)
         (k + 1) * b <= n,
         k * b < n,
 {
-    lemma_floor(n, b);
+    lemma_div_floor(n, b);
     assert((k + 1) * b <= (n / b) * b) by (nonlinear_arith)
         requires
             b >= 1,
@@ -359,21 +210,6 @@ proof fn lemma_before(k: int, n: int, b: int)
     assert(k * b < (k + 1) * b) by (nonlinear_arith)
         requires
             b >= 1,
-    ;
-}
-
-/// Block `k2` starts no earlier than block `k`.
-proof fn lemma_mul_le(k: int, k2: int, b: int)
-    requires
-        0 <= k <= k2,
-        b >= 0,
-    ensures
-        k * b <= k2 * b,
-{
-    assert(k * b <= k2 * b) by (nonlinear_arith)
-        requires
-            0 <= k <= k2,
-            b >= 0,
     ;
 }
 
@@ -1275,40 +1111,56 @@ pub(crate) proof fn lemma_withdraw_preserves(pre: Contexts, post: Contexts, r: u
 // Executable helpers
 // ---------------------------------------------------------------------------
 
+/// The sum of the bounds of the first `count` entries of `steps`, at most `cap`.
+pub(super) fn sum_step_bounds(steps: &Vec<Step>, count: usize, Ghost(cap): Ghost<nat>) -> (res: usize)
+    requires
+        count <= steps@.len(),
+        spec_sum_bounds(steps@) <= cap,
+        cap <= usize::MAX,
+    ensures
+        res as int == spec_sum_bounds(steps@.subrange(0, count as int)) as int,
+{
+    let mut sum: usize = 0;
+    let mut j: usize = 0;
+    proof {
+        assert(steps@.subrange(0, 0).len() == 0);
+    }
+    while j < count
+        invariant
+            count <= steps@.len(),
+            0 <= j <= count,
+            spec_sum_bounds(steps@) <= cap,
+            cap <= usize::MAX,
+            sum as int == spec_sum_bounds(steps@.subrange(0, j as int)) as int,
+        decreases count - j,
+    {
+        proof {
+            lemma_sum_bounds_subrange_mono(steps@, j as int + 1, steps@.len() as int);
+            assert(steps@.subrange(0, steps@.len() as int) =~= steps@);
+            assert(steps@.subrange(0, j as int + 1).drop_last() =~= steps@.subrange(0, j as int));
+        }
+        sum = sum + steps[j].bound;
+        j = j + 1;
+    }
+    sum
+}
+
 /// `req`'s committed positions and the bound of its first `count` steps (`Upper(r)` when `count`
 /// is every step).
-fn upper_through(req: &Request, count: usize) -> (upper: usize)
+pub(super) fn upper_through(req: &Request, count: usize) -> (upper: usize)
     requires
         count <= req.steps@.len(),
         spec_upper(*req) <= usize::MAX as int,
     ensures
         upper as int == req.n as int + spec_sum_bounds(req.steps@.subrange(0, count as int)) as int,
 {
-    let ghost steps = req.steps@;
-    let mut upper = req.n;
-    let mut j: usize = 0;
+    let cap: Ghost<nat> = Ghost((usize::MAX - req.n) as nat);
+    let sum = sum_step_bounds(&req.steps, count, cap);
     proof {
-        assert(steps.subrange(0, 0).len() == 0);
+        lemma_sum_bounds_subrange_mono(req.steps@, count as int, req.steps@.len() as int);
+        assert(req.steps@.subrange(0, req.steps@.len() as int) =~= req.steps@);
     }
-    while j < count
-        invariant
-            steps == req.steps@,
-            count <= steps.len(),
-            0 <= j <= count,
-            upper as int == req.n as int + spec_sum_bounds(steps.subrange(0, j as int)) as int,
-            spec_upper(*req) <= usize::MAX as int,
-        decreases count - j,
-    {
-        // Every partial sum lies within `Upper(r)`, so adding the next bound does not overflow.
-        proof {
-            lemma_sum_bounds_subrange_mono(steps, j as int + 1, steps.len() as int);
-            assert(steps.subrange(0, j as int + 1).drop_last() =~= steps.subrange(0, j as int));
-            assert(steps.subrange(0, steps.len() as int) =~= steps);
-        }
-        upper = upper + req.steps[j].bound;
-        j = j + 1;
-    }
-    upper
+    req.n + sum
 }
 
 /// The number of `steps` the pool placed (`spec_placed_count`): the placed steps form a prefix.
@@ -1363,7 +1215,7 @@ fn reserve_row(row: &mut Vec<Cell>, b: usize, ni: usize, from: usize, reach: usi
     // The blocks before the one holding `from` hold no position from it on.
     let mut k: usize = from / b;
     proof {
-        lemma_floor(from as int, b as int);
+        lemma_div_floor(from as int, b as int);
         assert forall|k2: int| 0 <= k2 < k implies !step_index(k2, from as int, reach as int, b as int) by {
             lemma_before(k2, from as int, b as int);
         };
@@ -1818,7 +1670,7 @@ fn release_row(
     // The blocks before the one holding `end` start before it.
     let mut k: usize = end / b;
     proof {
-        lemma_floor(end as int, b as int);
+        lemma_div_floor(end as int, b as int);
         assert forall|k2: int| 0 <= k2 < k && k2 < ni implies
             #[trigger] row@[k2] == release_at(before[k2], k2, b as int, end as int, limit as int)
         by {
@@ -2100,6 +1952,7 @@ fn trim_request(
     ensures
         spec_trim(s, *old(req), *final(req), keep as int),
         final(req).snap_slot@ == old(req).snap_slot@,
+        final(req).digests == old(req).digests,
         forall|x: (usize, usize)| #[trigger] res.0@.contains(x) <==> {
             &&& (x.0 as int) < s.decls@.len()
             &&& (x.1 as int) < ni
@@ -2420,6 +2273,28 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
+            lemma_tail_count_same_shared(pre, *self);
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != request as int {
+                    assert(self.reqs@[i] == pre.reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Picked { request, base: upper, top, reserve });
@@ -2525,6 +2400,28 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
+            lemma_tail_count_same_shared(pre, *self);
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != request as int {
+                    assert(self.reqs@[i] == pre.reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Placed { request, through });
@@ -2660,6 +2557,28 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
+            lemma_tail_count_same_shared(pre, *self);
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != request as int {
+                    assert(self.reqs@[i] == pre.reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Withdrawn { request, steps: count - keep, released, dropped });
@@ -2811,6 +2730,28 @@ impl Contexts {
                 }
             };
             lemma_snap_slot_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                if rr != request as int {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
+            };
+            lemma_digests_frame(pre, *self);
+            lemma_tail_count_same_shared(pre, *self);
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                if i != request as int {
+                    assert(self.reqs@[i] == pre.reqs@[i]);
+                }
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::Withdrawn { request, steps: 1, released, dropped });

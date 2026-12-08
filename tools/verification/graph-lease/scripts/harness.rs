@@ -28,7 +28,7 @@ fn check_lease_safety(lc: &GraphLifecycle, ctx: &str) {
             }
         }
     }
-    for item in &lc.stream_queue {
+    for item in lc.stream_queue.iter() {
         if item.kind == StreamItemKind::Replay {
             let gid = item.graph;
             for (&(g, r), &ep) in lc.graph_names.iter() {

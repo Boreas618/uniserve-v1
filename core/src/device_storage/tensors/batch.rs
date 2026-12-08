@@ -5,6 +5,8 @@
 use vstd::prelude::*;
 
 use crate::collections::DenseMap;
+#[cfg(verus_keep_ghost)]
+use crate::collections::seq_sum;
 
 #[cfg(verus_keep_ghost)]
 use super::super::actions::*;
@@ -25,15 +27,31 @@ broadcast use {
     vstd::seq_lib::group_seq_properties,
 };
 
-/// Sum of the first `n` byte lengths of `sizes`.
-pub(crate) open spec fn seq_u64_sum(sizes: Seq<u64>, n: int) -> nat
-    decreases n,
+/// Sum of the first `n` byte lengths of `sizes`, delegating to [`crate::collections::seq_sum`].
+#[verifier::opaque]
+pub(crate) open spec fn seq_u64_sum(sizes: Seq<u64>, n: int) -> nat {
+    seq_sum(sizes.take(n), |b: u64| b as nat)
+}
+
+/// Zero-length unfolding of `seq_u64_sum`.
+proof fn lemma_seq_u64_sum_zero(sizes: Seq<u64>)
+    ensures
+        seq_u64_sum(sizes, 0) == 0,
 {
-    if n <= 0 {
-        0
-    } else {
-        seq_u64_sum(sizes, n - 1) + sizes[n - 1] as nat
-    }
+    reveal(seq_u64_sum);
+    assert(sizes.take(0).len() == 0);
+}
+
+/// Step unfolding of `seq_u64_sum` via `seq_sum`.
+proof fn lemma_seq_u64_sum_step(sizes: Seq<u64>, i: int)
+    requires
+        0 <= i < sizes.len(),
+    ensures
+        seq_u64_sum(sizes, i + 1) == seq_u64_sum(sizes, i) + sizes[i] as nat,
+{
+    reveal(seq_u64_sum);
+    assert(sizes.take(i + 1).drop_last() =~= sizes.take(i));
+    assert(sizes.take(i + 1).last() == sizes[i]);
 }
 
 /// Monotonicity of prefix sums of byte lengths.
@@ -46,18 +64,35 @@ pub(crate) proof fn lemma_seq_u64_sum_mono(sizes: Seq<u64>, m: int, n: int)
 {
     if m < n {
         lemma_seq_u64_sum_mono(sizes, m, n - 1);
+        lemma_seq_u64_sum_step(sizes, n - 1);
     }
 }
 
 /// Sum of the asked sizes of the first `n` storages of `ids` in `pre`.
-pub(crate) open spec fn batch_asked_sum(pre: DeviceStorageSpec, ids: Seq<StorageId>, n: int) -> nat
-    decreases n,
+#[verifier::opaque]
+pub(crate) open spec fn batch_asked_sum(pre: DeviceStorageSpec, ids: Seq<StorageId>, n: int) -> nat {
+    seq_sum(ids.take(n), |s: StorageId| pre.storages[s].size)
+}
+
+/// Zero-length unfolding of `batch_asked_sum`.
+proof fn lemma_batch_asked_sum_zero(pre: DeviceStorageSpec, ids: Seq<StorageId>)
+    ensures
+        batch_asked_sum(pre, ids, 0) == 0,
 {
-    if n <= 0 {
-        0
-    } else {
-        batch_asked_sum(pre, ids, n - 1) + pre.storages[ids[n - 1]].size
-    }
+    reveal(batch_asked_sum);
+    assert(ids.take(0).len() == 0);
+}
+
+/// Step unfolding of `batch_asked_sum` via `seq_sum`.
+proof fn lemma_batch_asked_sum_step(pre: DeviceStorageSpec, ids: Seq<StorageId>, i: int)
+    requires
+        0 <= i < ids.len(),
+    ensures
+        batch_asked_sum(pre, ids, i + 1) == batch_asked_sum(pre, ids, i) + pre.storages[ids[i]].size,
+{
+    reveal(batch_asked_sum);
+    assert(ids.take(i + 1).drop_last() =~= ids.take(i));
+    assert(ids.take(i + 1).last() == ids[i]);
 }
 
 /// When every observed size is at least the asked size, prefix asked sum <= prefix observed sum.
@@ -80,7 +115,12 @@ pub(crate) proof fn lemma_batch_asked_le_obs(
 {
     if n > 0 {
         lemma_batch_asked_le_obs(pre, ids, obs, n - 1);
+        lemma_batch_asked_sum_step(pre, ids, n - 1);
+        lemma_seq_u64_sum_step(obs, n - 1);
         assert(ids[n - 1] == ids[n - 1]);
+    } else {
+        lemma_batch_asked_sum_zero(pre, ids);
+        lemma_seq_u64_sum_zero(obs);
     }
 }
 
@@ -110,6 +150,8 @@ pub(crate) proof fn lemma_batch_delta_mono(
     lemma_batch_asked_le_obs(pre, ids, obs, n);
     if m < n {
         lemma_batch_delta_mono(pre, ids, obs, m, n - 1);
+        lemma_batch_asked_sum_step(pre, ids, n - 1);
+        lemma_seq_u64_sum_step(obs, n - 1);
         assert(ids[n - 1] == ids[n - 1]);
     }
 }
@@ -126,7 +168,6 @@ pub(crate) proof fn lemma_storage_bytes_le_device_usage(pre: DeviceStorageSpec, 
 {
     let d = pre.storages[s0].owner;
     let g = pre.storages[s0].location;
-    lemma_holders_finite(pre);
     assert(pre.storages.dom().map(|t: StorageId| pre.storages[t].owner).contains(d));
     assert(pre.holders().contains(d));
     lemma_set_sum_remove(pre.holders(), d, |dd: DeploymentId| pre.device_part(dd, g));
@@ -160,10 +201,12 @@ pub(crate) proof fn lemma_batch_asked_le_storage_bytes(
 {
     let f = |t: StorageId| pre.storages[t].size;
     if n == 0 {
+        lemma_batch_asked_sum_zero(pre, ids);
         assert(ids.subrange(0, 0).to_set() =~= Set::<StorageId>::empty());
         lemma_set_sum_empty(f);
     } else {
         lemma_batch_asked_le_storage_bytes(pre, ids, n - 1, d, g);
+        lemma_batch_asked_sum_step(pre, ids, n - 1);
         let prev = ids.subrange(0, n - 1).to_set();
         let x = ids[n - 1];
         assert(ids.subrange(0, n) =~= ids.subrange(0, n - 1).push(x));
@@ -900,6 +943,7 @@ proof fn lemma_alloc_batch_step(
         derive: None,
     };
     lemma_seq_u64_sum_mono(sizes, i + 1, sizes.len() as int);
+    lemma_seq_u64_sum_step(sizes, i);
     assert(seq_u64_sum(sizes, i + 1) == seq_u64_sum(sizes, i) + b as nat);
     assert(next_sv.storages =~= allocating_storages(pre, d, proc_id, location, first, sizes, i + 1));
     assert(next_sv == (DeviceStorageSpec {
@@ -995,6 +1039,8 @@ proof fn lemma_grant_batch_step(
         ..cur.storages[s]
     };
     lemma_batch_delta_mono(pre, storages, obs, i + 1, storages.len() as int);
+    lemma_batch_asked_sum_step(pre, storages, i);
+    lemma_seq_u64_sum_step(obs, i);
     assert(batch_asked_sum(pre, storages, i + 1) == batch_asked_sum(pre, storages, i) + old_sz);
     assert(seq_u64_sum(obs, i + 1) == seq_u64_sum(obs, i) + b as nat);
     assert(next_sv.storages =~= granted_storages(pre, holder, storages, obs, i + 1));
@@ -1034,6 +1080,7 @@ proof fn lemma_allocating_storage_bytes(
         ..pre
     };
     if i == 0 {
+        lemma_seq_u64_sum_zero(sizes);
         assert(sv_i.storages =~= pre.storages);
         assert(sv_i.storages_of(d, location) =~= pre.storages_of(d, location));
         lemma_set_sum_eq(
@@ -1062,6 +1109,7 @@ proof fn lemma_allocating_storage_bytes(
         assert(sv_prev.storages_of(d, location) =~= owned(sv_prev.storages, d, location));
         assert(sv_i.storages_of(d, location) =~= owned(sv_i.storages, d, location));
         lemma_owned_bytes_insert(sv_prev.storages, s, st, d, location);
+        lemma_seq_u64_sum_step(sizes, i - 1);
     }
 }
 
@@ -1098,6 +1146,8 @@ proof fn lemma_granted_storage_bytes(
         ..pre
     };
     if i == 0 {
+        lemma_batch_asked_sum_zero(pre, storages);
+        lemma_seq_u64_sum_zero(obs);
         assert(sv_i.storages =~= pre.storages);
         assert(sv_i.storages_of(owner, location) =~= pre.storages_of(owner, location));
         lemma_set_sum_eq(
@@ -1133,6 +1183,8 @@ proof fn lemma_granted_storage_bytes(
         assert(sv_i.storages_of(owner, location) =~= owned(sv_i.storages, owner, location));
         lemma_owned_bytes_remove(sv_prev.storages, s, owner, location);
         lemma_owned_bytes_insert(removed, s, st, owner, location);
+        lemma_batch_asked_sum_step(pre, storages, i - 1);
+        lemma_seq_u64_sum_step(obs, i - 1);
     }
 }
 
@@ -1182,6 +1234,7 @@ proof fn lemma_alloc_batch_preserves_inv(
     decreases i,
 {
     if i == 0 {
+        lemma_seq_u64_sum_zero(sizes);
         let sv0 = DeviceStorageSpec {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, 0),
             ..pre
@@ -1261,6 +1314,8 @@ proof fn lemma_grant_batch_preserves_inv(
     decreases i,
 {
     if i == 0 {
+        lemma_batch_asked_sum_zero(pre, storages);
+        lemma_seq_u64_sum_zero(obs);
         let sv0 = DeviceStorageSpec {
             storages: granted_storages(pre, holder, storages, obs, 0),
             ..pre
@@ -1303,6 +1358,9 @@ impl DeviceStorage {
         }
         let mut total: u64 = 0;
         let mut i: usize = 0;
+        proof {
+            lemma_seq_u64_sum_zero(sizes@);
+        }
         while i < sizes.len()
             invariant
                 0 <= i <= sizes@.len(),
@@ -1314,6 +1372,9 @@ impl DeviceStorage {
                 return None;
             }
             total = total + b;
+            proof {
+                lemma_seq_u64_sum_step(sizes@, i as int);
+            }
             i += 1;
         }
         Some(total)
@@ -1404,6 +1465,7 @@ impl DeviceStorage {
             proof {
                 lemma_allocating_storage_bytes(pre, d, proc_id, location, first, sizes@, i as int);
                 lemma_seq_u64_sum_mono(sizes@, i as int + 1, n as int);
+                lemma_seq_u64_sum_step(sizes@, i as int);
                 assert(seq_u64_sum(sizes@, i as int + 1) == seq_u64_sum(sizes@, i as int) + b as nat);
                 assert(cur.storage_bytes(d, location) + b <= u64::MAX);
                 lemma_allocating_storages_upper(pre, d, proc_id, location, first, sizes@, i as int, s);
@@ -1601,6 +1663,9 @@ impl DeviceStorage {
         let mut seen: DenseMap<StorageId, ()> = DenseMap::new();
         let mut asked_total: u64 = 0;
         let mut i: usize = 0;
+        proof {
+            lemma_batch_asked_sum_zero(sv, storages@);
+        }
         while i < storages.len()
             invariant
                 self.wf_struct(),
@@ -1642,6 +1707,7 @@ impl DeviceStorage {
             seen.insert(s, ());
             asked_total = asked_total + size;
             proof {
+                lemma_batch_asked_sum_step(sv, storages@, i as int);
                 assert(storages@.subrange(0, i as int + 1) =~= storages@.subrange(0, i as int).push(s));
                 assert(!storages@.subrange(0, i as int).contains(s));
                 assert(seen.dom_spec() =~= storages@.subrange(0, i as int + 1).to_set());
@@ -1729,6 +1795,9 @@ impl DeviceStorage {
         }
         let mut obs_total: u64 = 0;
         let mut i: usize = 0;
+        proof {
+            lemma_seq_u64_sum_zero(obs@);
+        }
         while i < storages.len()
             invariant
                 self.wf_struct(),
@@ -1757,6 +1826,9 @@ impl DeviceStorage {
                 return Some(Refusal::QuotaExceeded);
             }
             obs_total = obs_total + b;
+            proof {
+                lemma_seq_u64_sum_step(obs@, i as int);
+            }
             i += 1;
         }
         if !self.admits(owner, location, asked_total, obs_total) {
@@ -1951,6 +2023,8 @@ impl DeviceStorage {
                 assert(cur.storages[s] == pre.storages[s]);
                 lemma_granted_storage_bytes(pre, holder, _owner, _location, storages@, obs@, i as int);
                 lemma_batch_delta_mono(pre, storages@, obs@, i as int + 1, n as int);
+                lemma_batch_asked_sum_step(pre, storages@, i as int);
+                lemma_seq_u64_sum_step(obs@, i as int);
                 assert(batch_asked_sum(pre, storages@, i as int + 1)
                     == batch_asked_sum(pre, storages@, i as int) + old_sz);
                 assert(seq_u64_sum(obs@, i as int + 1)

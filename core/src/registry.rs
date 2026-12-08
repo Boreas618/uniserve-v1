@@ -12,13 +12,8 @@
 //! Verified in place with Verus (zero `assume`, `admit`, `external_body`, or `unsafe`) against
 //! the 1-to-1 TLA+ specification of `Registry.tla` and safety properties R3, R4, and R5.
 
-// Verus does not support `?`, specifies `str::as_bytes` rather than `String::as_bytes`, and
-// models `Vec::new()` + `push` without `vec![]` macro overhead.
-#![allow(
-    clippy::question_mark,
-    clippy::redundant_as_str,
-    clippy::vec_init_then_push
-)]
+// Verus specifies `str::as_bytes` rather than `String::as_bytes`.
+#![allow(clippy::redundant_as_str)]
 
 use core::cmp::Ordering;
 use vstd::prelude::*;
@@ -201,30 +196,6 @@ fn bytes_cmp(a: &[u8], b: &[u8]) -> (res: Ordering)
         lemma_bytes_cmp_total_order(b@, a@, a@);
     }
     res
-}
-
-fn bytes_eq(a: &[u8], b: &[u8]) -> (res: bool)
-    ensures
-        res <==> (a@ =~= b@),
-{
-    if a.len() != b.len() {
-        return false;
-    }
-    let n = a.len();
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            0 <= i <= n,
-            n == a@.len() && n == b@.len(),
-            forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
-        decreases n - i,
-    {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 /// Path coverage (`Registry.tla` `k \in Covers[p]`): `p` equals `k`, or `p` is a proper
@@ -727,22 +698,42 @@ impl<I> Registry<I> {
                     !(self.table@[i].iface_bytes() =~= interface@),
             },
     {
-        let n = self.table.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.wf(),
-                0 <= i <= n,
-                n == self.table@.len(),
-                forall|k: int| 0 <= k < i ==> !(self.table@[k].iface_bytes() =~= interface@),
-            decreases n - i,
-        {
-            if bytes_eq(self.table[i].interface.as_str().as_bytes(), interface) {
-                return Some(i);
+        let (idx, found) = self.find_interface_pos(interface);
+        if found {
+            Some(idx)
+        } else {
+            proof {
+                assert forall|i: int| 0 <= i < self.table@.len() implies
+                    !(self.table@[i].iface_bytes() =~= interface@)
+                by {
+                    if i < idx {
+                        lemma_bytes_cmp_total_order(
+                            self.table@[i].iface_bytes(),
+                            interface@,
+                            interface@,
+                        );
+                    } else if i == idx {
+                        lemma_bytes_cmp_total_order(
+                            interface@,
+                            self.table@[idx as int].iface_bytes(),
+                            self.table@[idx as int].iface_bytes(),
+                        );
+                    } else {
+                        lemma_bytes_cmp_total_order(
+                            interface@,
+                            self.table@[idx as int].iface_bytes(),
+                            self.table@[i].iface_bytes(),
+                        );
+                        lemma_bytes_cmp_total_order(
+                            interface@,
+                            self.table@[i].iface_bytes(),
+                            self.table@[i].iface_bytes(),
+                        );
+                    }
+                };
             }
-            i += 1;
+            None
         }
-        None
     }
 
     fn find_best_path_in(paths: &[PathEntry<I>], key: &[u8]) -> (res: Option<usize>)
@@ -811,30 +802,65 @@ impl<I> Registry<I> {
             !res.1 && (res.0 as int) < self.table@.len() ==>
                 bytes_lt_spec(iface_bytes@, self.table@[res.0 as int].iface_bytes()),
     {
-        let n = self.table.len();
-        let mut ii: usize = 0;
-        while ii < n
+        let mut lo: usize = 0;
+        let mut hi: usize = self.table.len();
+        while lo < hi
             invariant
                 self.wf(),
-                0 <= ii <= n,
-                n == self.table@.len(),
-                forall|k: int| 0 <= k < ii ==>
+                0 <= lo <= hi <= self.table@.len(),
+                forall|k: int| 0 <= k < lo ==>
                     bytes_lt_spec(self.table@[k].iface_bytes(), iface_bytes@),
-            decreases n - ii,
+                forall|k: int| hi <= k < self.table@.len() ==>
+                    bytes_lt_spec(iface_bytes@, self.table@[k].iface_bytes()),
+            decreases hi - lo,
         {
-            match bytes_cmp(self.table[ii].interface.as_str().as_bytes(), iface_bytes) {
+            let mid = lo + (hi - lo) / 2;
+            match bytes_cmp(self.table[mid].interface.as_str().as_bytes(), iface_bytes) {
                 Ordering::Less => {
-                    ii += 1;
+                    proof {
+                        assert forall|k: int| 0 <= k < mid + 1 implies
+                            bytes_lt_spec(self.table@[k].iface_bytes(), iface_bytes@)
+                        by {
+                            if k < mid {
+                                lemma_bytes_cmp_total_order(
+                                    self.table@[k].iface_bytes(),
+                                    self.table@[mid as int].iface_bytes(),
+                                    iface_bytes@,
+                                );
+                            }
+                        };
+                    }
+                    lo = mid + 1;
                 }
                 Ordering::Equal => {
-                    return (ii, true);
+                    proof {
+                        assert forall|k: int| 0 <= k < mid implies
+                            bytes_lt_spec(self.table@[k].iface_bytes(), iface_bytes@)
+                        by {
+                            assert(self.table@[mid as int].iface_bytes() =~= iface_bytes@);
+                        };
+                    }
+                    return (mid, true);
                 }
                 Ordering::Greater => {
-                    return (ii, false);
+                    proof {
+                        assert forall|k: int| mid <= k < self.table@.len() implies
+                            bytes_lt_spec(iface_bytes@, self.table@[k].iface_bytes())
+                        by {
+                            if k > mid {
+                                lemma_bytes_cmp_total_order(
+                                    iface_bytes@,
+                                    self.table@[mid as int].iface_bytes(),
+                                    self.table@[k].iface_bytes(),
+                                );
+                            }
+                        };
+                    }
+                    hi = mid;
                 }
             }
         }
-        (ii, false)
+        (lo, false)
     }
 
     fn find_path_pos(paths: &[PathEntry<I>], key_bytes: &[u8]) -> (res: (usize, bool))
@@ -849,30 +875,65 @@ impl<I> Registry<I> {
             !res.1 && (res.0 as int) < paths@.len() ==>
                 bytes_lt_spec(key_bytes@, paths@[res.0 as int].path_bytes()),
     {
-        let plen = paths.len();
-        let mut pi: usize = 0;
-        while pi < plen
+        let mut lo: usize = 0;
+        let mut hi: usize = paths.len();
+        while lo < hi
             invariant
                 Self::paths_wf(paths@),
-                0 <= pi <= plen,
-                plen == paths@.len(),
-                forall|k: int| 0 <= k < pi ==>
+                0 <= lo <= hi <= paths@.len(),
+                forall|k: int| 0 <= k < lo ==>
                     bytes_lt_spec(paths@[k].path_bytes(), key_bytes@),
-            decreases plen - pi,
+                forall|k: int| hi <= k < paths@.len() ==>
+                    bytes_lt_spec(key_bytes@, paths@[k].path_bytes()),
+            decreases hi - lo,
         {
-            match bytes_cmp(paths[pi].path.as_str().as_bytes(), key_bytes) {
+            let mid = lo + (hi - lo) / 2;
+            match bytes_cmp(paths[mid].path.as_str().as_bytes(), key_bytes) {
                 Ordering::Less => {
-                    pi += 1;
+                    proof {
+                        assert forall|k: int| 0 <= k < mid + 1 implies
+                            bytes_lt_spec(paths@[k].path_bytes(), key_bytes@)
+                        by {
+                            if k < mid {
+                                lemma_bytes_cmp_total_order(
+                                    paths@[k].path_bytes(),
+                                    paths@[mid as int].path_bytes(),
+                                    key_bytes@,
+                                );
+                            }
+                        };
+                    }
+                    lo = mid + 1;
                 }
                 Ordering::Equal => {
-                    return (pi, true);
+                    proof {
+                        assert forall|k: int| 0 <= k < mid implies
+                            bytes_lt_spec(paths@[k].path_bytes(), key_bytes@)
+                        by {
+                            assert(paths@[mid as int].path_bytes() =~= key_bytes@);
+                        };
+                    }
+                    return (mid, true);
                 }
                 Ordering::Greater => {
-                    return (pi, false);
+                    proof {
+                        assert forall|k: int| mid <= k < paths@.len() implies
+                            bytes_lt_spec(key_bytes@, paths@[k].path_bytes())
+                        by {
+                            if k > mid {
+                                lemma_bytes_cmp_total_order(
+                                    key_bytes@,
+                                    paths@[mid as int].path_bytes(),
+                                    paths@[k].path_bytes(),
+                                );
+                            }
+                        };
+                    }
+                    hi = mid;
                 }
             }
         }
-        (pi, false)
+        (lo, false)
     }
 
     /// Seals the table once `main` has finished registering implementations.
@@ -1234,6 +1295,15 @@ pub proof fn lemma_pop_table_r5<I>(
 // `Binding<T>`: step-boundary prepare -> switch -> trial -> commit / rollback
 // ===========================================================================
 
+/// Exclusive update phase beside `Binding::serving`: structurally prevents a binding from
+/// holding both a prepared candidate and a trial-kept fallback simultaneously.
+#[derive(Debug)]
+enum BindingPhase<T> {
+    Idle,
+    Prepared(T),
+    Trial { kept: T },
+}
+
 /// What a key is bound to over an update: the side that serves, the side prepared beside it,
 /// and, during a trial, the earlier side kept for a rollback.
 ///
@@ -1245,8 +1315,7 @@ pub proof fn lemma_pop_table_r5<I>(
 #[derive(Debug)]
 pub struct Binding<T> {
     serving: T,
-    prepared: Option<T>,
-    kept: Option<T>,
+    phase: BindingPhase<T>,
 }
 
 impl<T> Binding<T> {
@@ -1257,12 +1326,18 @@ impl<T> Binding<T> {
 
     /// Spec view of the prepared side.
     pub closed spec fn prepared_spec(&self) -> Option<T> {
-        self.prepared
+        match self.phase {
+            BindingPhase::Prepared(p) => Some(p),
+            _ => None,
+        }
     }
 
     /// Spec view of the kept side (present while on trial).
     pub closed spec fn kept_spec(&self) -> Option<T> {
-        self.kept
+        match self.phase {
+            BindingPhase::Trial { kept } => Some(kept),
+            _ => None,
+        }
     }
 
     /// A binding that serves `serving`.
@@ -1274,8 +1349,7 @@ impl<T> Binding<T> {
     {
         Self {
             serving,
-            prepared: None,
-            kept: None,
+            phase: BindingPhase::Idle,
         }
     }
 
@@ -1306,7 +1380,10 @@ impl<T> Binding<T> {
                 None => self.prepared_spec().is_none(),
             },
     {
-        self.prepared.as_ref()
+        match &self.phase {
+            BindingPhase::Prepared(p) => Some(p),
+            _ => None,
+        }
     }
 
     /// The prepared side, to call it while it prepares.
@@ -1321,7 +1398,10 @@ impl<T> Binding<T> {
                     && final(self).prepared_spec() == Some(*final(res.unwrap())),
             },
     {
-        self.prepared.as_mut()
+        match &mut self.phase {
+            BindingPhase::Prepared(p) => Some(p),
+            _ => None,
+        }
     }
 
     /// The side a trial keeps for its rollback, if one is on trial.
@@ -1332,7 +1412,10 @@ impl<T> Binding<T> {
                 None => self.kept_spec().is_none(),
             },
     {
-        self.kept.as_ref()
+        match &self.phase {
+            BindingPhase::Trial { kept } => Some(kept),
+            _ => None,
+        }
     }
 
     /// Whether a side is on trial.
@@ -1340,21 +1423,31 @@ impl<T> Binding<T> {
         ensures
             res == self.kept_spec().is_some(),
     {
-        self.kept.is_some()
+        matches!(self.phase, BindingPhase::Trial { .. })
     }
 
     /// Prepares `next` beside the serving side; a side prepared earlier and never switched to is
-    /// dropped and returned.
+    /// dropped and returned. While on trial, a new candidate is refused and `Some(next)` is
+    /// returned without changing the binding.
     pub fn prepare(&mut self, next: T) -> (res: Option<T>)
         ensures
-            res == old(self).prepared_spec(),
             final(self).serving_spec() == old(self).serving_spec(),
-            final(self).prepared_spec() == Some(next),
             final(self).kept_spec() == old(self).kept_spec(),
+            if old(self).kept_spec().is_some() {
+                res == Some(next) && final(self).prepared_spec().is_none()
+            } else {
+                res == old(self).prepared_spec() && final(self).prepared_spec() == Some(next)
+            },
     {
-        let mut slot = Some(next);
-        core::mem::swap(&mut self.prepared, &mut slot);
-        slot
+        if matches!(self.phase, BindingPhase::Trial { .. }) {
+            return Some(next);
+        }
+        let mut slot = BindingPhase::Prepared(next);
+        core::mem::swap(&mut self.phase, &mut slot);
+        match slot {
+            BindingPhase::Prepared(prev) => Some(prev),
+            _ => None,
+        }
     }
 
     /// At a step boundary: the prepared side serves, and the side that served is kept until the
@@ -1373,16 +1466,19 @@ impl<T> Binding<T> {
                 &&& final(self).kept_spec() == old(self).kept_spec()
             },
     {
-        if self.kept.is_some() {
+        if !matches!(self.phase, BindingPhase::Prepared(_)) {
             return false;
         }
-        let mut prepared = match self.prepared.take() {
-            Some(p) => p,
-            None => return false,
-        };
-        core::mem::swap(&mut self.serving, &mut prepared);
-        self.kept = Some(prepared);
-        true
+        let mut slot = BindingPhase::Idle;
+        core::mem::swap(&mut self.phase, &mut slot);
+        match slot {
+            BindingPhase::Prepared(mut prepared) => {
+                core::mem::swap(&mut self.serving, &mut prepared);
+                self.phase = BindingPhase::Trial { kept: prepared };
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Ends the trial in favour of the serving side: the kept side is released and returned.
@@ -1393,7 +1489,15 @@ impl<T> Binding<T> {
             final(self).prepared_spec() == old(self).prepared_spec(),
             final(self).kept_spec().is_none(),
     {
-        self.kept.take()
+        if !matches!(self.phase, BindingPhase::Trial { .. }) {
+            return None;
+        }
+        let mut slot = BindingPhase::Idle;
+        core::mem::swap(&mut self.phase, &mut slot);
+        match slot {
+            BindingPhase::Trial { kept } => Some(kept),
+            _ => None,
+        }
     }
 
     /// At a step boundary: the kept side serves again and the side on trial is returned; a
@@ -1415,12 +1519,15 @@ impl<T> Binding<T> {
                 }
             },
     {
-        match self.kept.take() {
-            Some(mut kept) => {
+        let mut slot = BindingPhase::Idle;
+        core::mem::swap(&mut self.phase, &mut slot);
+        match slot {
+            BindingPhase::Trial { mut kept } => {
                 core::mem::swap(&mut self.serving, &mut kept);
                 Some(kept)
             }
-            None => self.prepared.take(),
+            BindingPhase::Prepared(prepared) => Some(prepared),
+            BindingPhase::Idle => None,
         }
     }
 }

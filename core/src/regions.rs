@@ -38,6 +38,7 @@
 
 use vstd::prelude::*;
 
+use crate::collections::FifoQueue;
 // The device interface's model is named only by the proofs, which ordinary builds erase.
 #[cfg(verus_keep_ghost)]
 use crate::device::{DeviceModel, Mapping};
@@ -126,7 +127,7 @@ pub struct PermissionMap {
     regions: Vec<Region>,
     /// The number the next mapping is given; every region's number is below it.
     next_id: u64,
-    outputs: Vec<RegionOutput>,
+    outputs: FifoQueue<RegionOutput>,
 }
 
 /// Whether two address ranges share no byte.
@@ -190,7 +191,11 @@ impl PermissionMap {
     }
 
     pub closed spec fn spec_outputs(&self) -> Seq<RegionOutput> {
-        self.outputs@
+        self.outputs.view()
+    }
+
+    pub closed spec fn spec_outputs_wf(&self) -> bool {
+        self.outputs.wf()
     }
 
     /// A refused operation: nothing changes but the refusal it answers.
@@ -276,7 +281,7 @@ impl PermissionMap {
             res.spec_regions().len() == 0,
             res.spec_outputs().len() == 0,
     {
-        PermissionMap { regions: Vec::new(), next_id: 0, outputs: Vec::new() }
+        PermissionMap { regions: Vec::new(), next_id: 0, outputs: FifoQueue::new() }
     }
 
     /// The position of region `id`, when the map holds it.
@@ -335,16 +340,16 @@ impl PermissionMap {
             Self::spec_map(*old(self), *final(self), start, bytes),
     {
         if bytes == 0 || start > u64::MAX - bytes {
-            self.outputs.push(RegionOutput::Refused { rule: RegionRule::Empty });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Empty });
             return;
         }
         if self.next_id == u64::MAX {
-            self.outputs.push(RegionOutput::Refused { rule: RegionRule::Capacity });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Capacity });
             return;
         }
         let fresh = Region { id: self.next_id, start, end: start + bytes, state: RegionState::Mapped };
         if !self.meets_none(fresh) {
-            self.outputs.push(RegionOutput::Refused { rule: RegionRule::Overlap });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Overlap });
             return;
         }
 
@@ -356,7 +361,7 @@ impl PermissionMap {
         }
         self.regions.push(fresh);
         self.next_id = self.next_id + 1;
-        self.outputs.push(RegionOutput::Granted { region: fresh.id });
+        self.outputs.push_back(RegionOutput::Granted { region: fresh.id });
 
         proof {
             let after = self.regions@;
@@ -399,7 +404,7 @@ impl PermissionMap {
             Self::spec_change(*old(self), *final(self), input, id),
     {
         let Some(i) = self.position(id) else {
-            self.outputs.push(RegionOutput::Refused { rule: RegionRule::Unknown });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Unknown });
             return;
         };
         let region = self.regions[i];
@@ -423,7 +428,7 @@ impl PermissionMap {
         assert(permitted == permits(input, region.state));
         assert(!absent(pre.spec_regions(), id));
         if !permitted {
-            self.outputs.push(RegionOutput::Refused { rule: RegionRule::State });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::State });
             assert(Self::spec_refused(pre, *self, RegionRule::State));
             assert(0 <= i < pre.spec_regions().len() && pre.spec_regions()[i as int].id == id && !permits(input, pre.spec_regions()[i as int].state));
             return;
@@ -491,7 +496,7 @@ impl PermissionMap {
                 }
             },
         }
-        self.outputs.push(RegionOutput::Granted { region: id });
+        self.outputs.push_back(RegionOutput::Granted { region: id });
         proof {
             assert(self.spec_next_id() == pre.spec_next_id());
             assert(self.spec_outputs() == pre.spec_outputs().push(RegionOutput::Granted { region: id }));
@@ -539,7 +544,7 @@ impl Machine for PermissionMap {
     type Output = RegionOutput;
 
     open spec fn inv(&self) -> bool {
-        well_formed(self.spec_regions(), self.spec_next_id())
+        well_formed(self.spec_regions(), self.spec_next_id()) && self.spec_outputs_wf()
     }
 
     open spec fn spec_step(pre: PermissionMap, post: PermissionMap, input: RegionInput) -> bool {
@@ -567,11 +572,7 @@ impl Machine for PermissionMap {
     }
 
     fn next(&mut self) -> Option<RegionOutput> {
-        if self.outputs.len() == 0 {
-            None
-        } else {
-            Some(self.outputs.remove(0))
-        }
+        self.outputs.pop_front()
     }
 }
 

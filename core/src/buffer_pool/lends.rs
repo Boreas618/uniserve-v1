@@ -216,6 +216,19 @@ pub struct Revoked {
     owner: OwnerId,
 }
 
+/// Opaque predicate asserting every `BlockId` in a lent-blocks lookup map is live in `blocks`.
+#[verifier::opaque]
+pub(crate) open spec fn reads_index_live(
+    index: crate::collections::DenseMap<u64, (BlockId, bool)>,
+    blocks: Seq<Option<super::Block>>,
+) -> bool {
+    &&& index.wf()
+    &&& forall|k: u64| #[trigger] index.dom_spec().contains(k) ==> (
+        (index.map_view()[k].0 as int) < blocks.len()
+        && blocks[index.map_view()[k].0 as int].is_some()
+    )
+}
+
 impl BufferPool {
     /// A block's places as pages by the names of their regions.
     fn named_pages(&self, block_id: BlockId) -> Vec<NamedPage>
@@ -1613,26 +1626,71 @@ impl BufferPool {
         (memories, pages)
     }
 
-    /// Looks up `(class, pos)` in a lent-blocks slice, returning `(block_id, shareable)`.
-    fn find_lent_block(reads: &[LentBlock], class: u8, pos: u32) -> (res: Option<(BlockId, bool)>)
+    /// Packs `(class, pos)` into a unique `u64` lookup key for O(1) lent-block indexing.
+    fn lent_block_key(class: u8, pos: u32) -> (k: u64)
         ensures
-            match res {
-                Some((bid, _)) => exists|i: int| 0 <= i < reads@.len() && reads@[i].2 == bid,
-                None => true,
-            },
+            k == (((class as u64) << 32u64) | (pos as u64)),
     {
+        ((class as u64) << 32u64) | (pos as u64)
+    }
+
+    /// Indexes a lent-blocks slice by `(class, pos)` into an O(1) [`DenseMap`] preserving first-hit
+    /// semantics and live-block membership.
+    fn index_lent_blocks(
+        reads: &Vec<LentBlock>,
+        Ghost(blocks): Ghost<Seq<Option<super::Block>>>,
+    ) -> (index: crate::collections::DenseMap<u64, (BlockId, bool)>)
+        requires
+            forall|i: int| 0 <= i < reads@.len() ==> (
+                (#[trigger] reads@[i].2 as int) < blocks.len()
+                && blocks[reads@[i].2 as int].is_some()
+            ),
+        ensures
+            index.wf(),
+            reads_index_live(index, blocks),
+    {
+        let mut index: crate::collections::DenseMap<u64, (BlockId, bool)> =
+            crate::collections::DenseMap::new();
         let mut i: usize = 0;
         while i < reads.len()
             invariant
                 0 <= i <= reads@.len(),
+                index.wf(),
+                forall|j: int| 0 <= j < reads@.len() ==> (
+                    (#[trigger] reads@[j].2 as int) < blocks.len()
+                    && blocks[reads@[j].2 as int].is_some()
+                ),
+                forall|k: u64|
+                    #[trigger] index.dom_spec().contains(k) ==> (
+                        (index.map_view()[k].0 as int) < blocks.len()
+                        && blocks[index.map_view()[k].0 as int].is_some()
+                    ),
             decreases reads@.len() - i,
         {
-            if reads[i].0 == class && reads[i].1 == pos {
-                return Some((reads[i].2, reads[i].3));
+            let key = Self::lent_block_key(reads[i].0, reads[i].1);
+            if !index.contains_key(&key) {
+                let ghost before = index.map_view();
+                let val = (reads[i].2, reads[i].3);
+                let _ = index.insert(key, val);
+                proof {
+                    assert forall|k: u64| #[trigger] index.dom_spec().contains(k) implies (
+                        (index.map_view()[k].0 as int) < blocks.len()
+                        && blocks[index.map_view()[k].0 as int].is_some()
+                    ) by {
+                        if k == key {
+                            assert(reads@[i as int].2 == val.0);
+                        } else {
+                            assert(before.dom().contains(k));
+                        }
+                    };
+                }
             }
             i = i + 1;
         }
-        None
+        proof {
+            reveal(reads_index_live);
+        }
+        index
     }
 
     /// Zero-copy fast path for `import`: every requested position already has an entry in
@@ -1836,7 +1894,11 @@ impl BufferPool {
         // A lender of this pool lends the blocks the copies read, or, running, reads none but
         // its shared ones: an update's target copies a running request's committed blocks while
         // its predecessor still computes the request.
-        let mut reads: Vec<LentBlock> = Vec::new();
+        let mut reads_index: crate::collections::DenseMap<u64, (BlockId, bool)> =
+            crate::collections::DenseMap::new();
+        proof {
+            reveal(reads_index_live);
+        }
         let mut live = false;
         if lender.endpoint.is_none() {
             let lent = match self.lent_blocks(lender.session, lender.owner) {
@@ -1849,11 +1911,13 @@ impl BufferPool {
                     None => return Ok(Some(Completion::Failed)),
                 },
             };
-            reads = lent;
+            reads_index = Self::index_lent_blocks(&lent, Ghost(old(self).blocks@));
             let mut wi: usize = 0;
             while wi < wanted.len()
                 invariant
                     self.inv(),
+                    reads_index.wf(),
+                    reads_index_live(reads_index, old(self).blocks@),
                     self.ghost_held@ == old(self).ghost_held@,
                     self.ghost_priv@ == old(self).ghost_priv@,
                     self.ghost_commit@ == old(self).ghost_commit@,
@@ -1870,6 +1934,8 @@ impl BufferPool {
                 while offset < count
                     invariant
                         self.inv(),
+                        reads_index.wf(),
+                        reads_index_live(reads_index, old(self).blocks@),
                         self.ghost_held@ == old(self).ghost_held@,
                         self.ghost_priv@ == old(self).ghost_priv@,
                         self.ghost_commit@ == old(self).ghost_commit@,
@@ -1882,7 +1948,8 @@ impl BufferPool {
                     decreases count - offset,
                 {
                     let pos = sat_add_u32(at, offset);
-                    if Self::find_lent_block(reads.as_slice(), class, pos).is_none() {
+                    let rkey = Self::lent_block_key(class, pos);
+                    if !reads_index.contains_key(&rkey) {
                         return Ok(Some(Completion::Failed));
                     }
                     offset = offset + 1;
@@ -1901,6 +1968,8 @@ impl BufferPool {
         while swi < wanted.len()
             invariant
                 self.inv(),
+                reads_index.wf(),
+                reads_index_live(reads_index, old(self).blocks@),
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
                 self.ghost_commit@ == old(self).ghost_commit@,
@@ -1940,6 +2009,8 @@ impl BufferPool {
             while offset < count
                 invariant
                     self.inv(),
+                    reads_index.wf(),
+                    reads_index_live(reads_index, old(self).blocks@),
                     self.ghost_held@ == old(self).ghost_held@,
                     self.ghost_priv@ == old(self).ghost_priv@,
                     self.ghost_commit@ == old(self).ghost_commit@,
@@ -1962,8 +2033,9 @@ impl BufferPool {
             {
                 let pos = sat_add_u32(at, offset);
                 let dedup_key: Option<ImportSourceKey> = if cross_repr {
-                    match Self::find_lent_block(reads.as_slice(), class, pos) {
-                        Some((src_bid, true)) => {
+                    let rkey = Self::lent_block_key(class, pos);
+                    match reads_index.get(&rkey) {
+                        Some(&(src_bid, true)) => {
                             let src_uid = self.block_uid(src_bid);
                             if src_uid != 0 {
                                 Some(ImportSourceKey {
@@ -2191,10 +2263,11 @@ impl BufferPool {
                         };
                     }
                     let mut rest = asked;
-                    while rest.len() > 0
+                    super::util::vec_reverse(&mut rest);
+                    while let Some(eff) = rest.pop()
                         decreases rest@.len(),
                     {
-                        effects.push(rest.remove(0));
+                        effects.push(eff);
                     }
                     waits = true;
                 }
@@ -2219,9 +2292,8 @@ impl BufferPool {
                 self.blocks@.len() >= old(self).blocks@.len(),
                 forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                     ==> self.blocks@[b].is_some(),
-                forall|j: int| 0 <= j < reads@.len() ==>
-                    (#[trigger] reads@[j].2 as int) < old(self).blocks@.len()
-                    && old(self).blocks@[reads@[j].2 as int].is_some(),
+                reads_index.wf(),
+                reads_index_live(reads_index, old(self).blocks@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -2266,9 +2338,8 @@ impl BufferPool {
                     self.blocks@.len() >= old(self).blocks@.len(),
                     forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                         ==> self.blocks@[b].is_some(),
-                    forall|j: int| 0 <= j < reads@.len() ==>
-                        (#[trigger] reads@[j].2 as int) < old(self).blocks@.len()
-                        && old(self).blocks@[reads@[j].2 as int].is_some(),
+                    reads_index.wf(),
+                    reads_index_live(reads_index, old(self).blocks@),
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
@@ -2308,12 +2379,18 @@ impl BufferPool {
                 let position = sat_add_u32(at, bi as u32);
                 let write_id = taken[wi2][bi];
                 let mut copy_reads: Vec<BlockId> = Vec::new();
-                let found_read = Self::find_lent_block(reads.as_slice(), class, position);
+                let rkey = Self::lent_block_key(class, position);
+                let found_read: Option<(BlockId, bool)> = match reads_index.get(&rkey) {
+                    Some(&(read_id, shared)) => Some((read_id, shared)),
+                    None => None,
+                };
                 if let Some((read_id, _)) = found_read {
                     proof {
-                        let ri = choose|ri: int| 0 <= ri < reads@.len() && reads@[ri].2 == read_id;
-                        assert((reads@[ri].2 as int) < old(self).blocks@.len()
-                            && old(self).blocks@[reads@[ri].2 as int].is_some());
+                        reveal(reads_index_live);
+                        assert(reads_index.dom_spec().contains(rkey));
+                        assert(reads_index.map_view()[rkey].0 == read_id);
+                        assert((read_id as int) < old(self).blocks@.len()
+                            && old(self).blocks@[read_id as int].is_some());
                         assert((read_id as int) < self.blocks@.len()
                             && self.blocks@[read_id as int].is_some());
                     }

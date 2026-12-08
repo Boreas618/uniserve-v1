@@ -3,8 +3,7 @@
 //! `fault` drops every step in flight. A request whose overwritten value a lost step already
 //! settled in place starts again from what it can map (its cells are released); every other
 //! request that lost steps keeps running at its committed positions and gives up the positions
-//! past them. `move_group` changes a request's group at a step boundary, copying to the new
-//! group every shared block the request holds that the group does not know.
+//! past them.
 
 use vstd::prelude::*;
 
@@ -14,9 +13,14 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use super::keys::spec_block_digest;
 #[cfg(verus_keep_ghost)]
+use super::ops_basic::lemma_wf_active_bounds;
+use super::ops_reserve::upper_through;
+#[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_held_inv_frame, lemma_id_index_frame, lemma_snap_frame,
-    lemma_snap_slot_frame, spec_snaps_kept,
+    has_holder, lemma_block_in_range, lemma_digests_frame, lemma_free_hint_frame,
+    lemma_held_inv_frame, lemma_id_index_frame, lemma_mul_le, lemma_shared_inv_same,
+    lemma_shared_same_views, lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_same_shared,
+    spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -66,6 +70,27 @@ pub(super) open spec fn req_body(s: Contexts, req: Request) -> bool {
     }
 }
 
+/// What `Contexts::step_inv` states of step `j` of the running request `req`, under length limit
+/// `max_len`.
+pub(super) open spec fn step_entry(max_len: usize, req: Request, j: int) -> bool {
+    let s = req.steps@[j];
+    let prev_rec = spec_prev_record(req, j);
+    &&& 1 <= s.bound <= max_len
+    &&& !s.placed ==> s.bound <= s.asked && s.asked <= max_len
+    &&& s.forwarded ==> s.placed
+    &&& !s.forwarded ==> s.out@.len() == 0
+    &&& s.forwarded ==> {
+        &&& s.base as int == spec_prev_n(req, j)
+        &&& s.top as int == s.base as int + s.bound as int
+        &&& s.base < s.committed_pos
+        &&& s.committed_pos <= s.top
+        &&& s.inputs@.len() == s.top as int + 1
+        &&& s.record@ =~= prev_rec + s.out@
+        &&& (s.committed_pos as int) < s.record@.len()
+        &&& s.record@.subrange(0, s.committed_pos as int) =~= s.inputs@.subrange(0, s.committed_pos as int)
+    }
+}
+
 /// `Contexts::step_inv` for one running request `req`, under the declarations `decls`, `ni`
 /// block indices of `b` positions and the length limit `max_len`.
 pub(super) open spec fn step_body(decls: Seq<ContextDecl>, ni: usize, b: usize, max_len: usize, req: Request) -> bool {
@@ -79,24 +104,7 @@ pub(super) open spec fn step_body(decls: Seq<ContextDecl>, ni: usize, b: usize, 
         0 <= j < i < req.steps@.len() && req.steps@[i].forwarded ==> req.steps@[j].forwarded
     &&& forall|i: int, j: int|
         0 <= j < i < req.steps@.len() && req.steps@[i].placed ==> req.steps@[j].placed
-    &&& forall|j: int| 0 <= j < req.steps@.len() ==> {
-        let s = #[trigger] req.steps@[j];
-        let prev_rec = spec_prev_record(req, j);
-        &&& 1 <= s.bound <= max_len
-        &&& !s.placed ==> s.bound <= s.asked && s.asked <= max_len
-        &&& s.forwarded ==> s.placed
-        &&& !s.forwarded ==> s.out@.len() == 0
-        &&& s.forwarded ==> {
-            &&& s.base as int == spec_prev_n(req, j)
-            &&& s.top as int == s.base as int + s.bound as int
-            &&& s.base < s.committed_pos
-            &&& s.committed_pos <= s.top
-            &&& s.inputs@.len() == s.top as int + 1
-            &&& s.record@ =~= prev_rec + s.out@
-            &&& (s.committed_pos as int) < s.record@.len()
-            &&& s.record@.subrange(0, s.committed_pos as int) =~= s.inputs@.subrange(0, s.committed_pos as int)
-        }
-    }
+    &&& forall|j: int| #![trigger req.steps@[j]] 0 <= j < req.steps@.len() ==> step_entry(max_len, req, j)
 }
 
 /// `Contexts::content_inv` for one running request `req`, under the declarations `decls` of
@@ -213,33 +221,6 @@ pub(super) proof fn lemma_config_wf(pre: Contexts, post: Contexts)
 // Arithmetic of blocks
 // ---------------------------------------------------------------------------
 
-/// Position `i` below `ni` blocks of `b` lies in block `i / b`, at slot `i % b`.
-proof fn lemma_block_of(i: int, b: int, ni: int)
-    requires
-        b >= 1,
-        0 <= i,
-        i < ni * b,
-    ensures
-        0 <= block_of(i, b) < ni,
-        0 <= slot_of(i, b) < b,
-        block_of(i, b) * b + slot_of(i, b) == i,
-        block_of(i, b) * b <= i,
-{
-    assert(i == (i / b) * b + (i % b) && 0 <= i % b < b && 0 <= i / b) by (nonlinear_arith)
-        requires
-            b >= 1,
-            i >= 0,
-    ;
-    assert(i / b < ni) by (nonlinear_arith)
-        requires
-            b >= 1,
-            i >= 0,
-            i < ni * b,
-            i == (i / b) * b + (i % b),
-            0 <= i % b < b,
-    ;
-}
-
 /// Block `k` ends at or before position `n` exactly when `k < n / b`; block `n / b` starts at
 /// `n - n % b`.
 pub(super) proof fn lemma_below(k: int, n: int, b: int)
@@ -276,21 +257,6 @@ pub(super) proof fn lemma_below(k: int, n: int, b: int)
         ;
         assert((q + 1) * b == q * b + b) by (nonlinear_arith);
     }
-}
-
-/// Block `k2` starts no earlier than block `k`.
-proof fn lemma_block_order(k: int, k2: int, b: int)
-    requires
-        0 <= k <= k2,
-        b >= 0,
-    ensures
-        k * b <= k2 * b,
-{
-    assert(k * b <= k2 * b) by (nonlinear_arith)
-        requires
-            0 <= k <= k2,
-            b >= 0,
-    ;
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +381,8 @@ spec fn fault_frame(pre: Contexts, cur: Contexts) -> bool {
     &&& cur.decls@ == pre.decls@
     &&& cur.shared@ == pre.shared@
     &&& cur.by_id == pre.by_id
+    &&& cur.tail_count@ == pre.tail_count@
+    &&& cur.free_hint == pre.free_hint
     &&& cur.held_inv()
     &&& cur.snap_slot_inv()
     &&& cur.tier == pre.tier
@@ -433,6 +401,7 @@ spec fn fault_keep_upto(pre: Contexts, p: Request, q: Request, c: int, k: int) -
     &&& q.state == p.state
     &&& q.n == p.n
     &&& q.steps@.len() == 0
+    &&& q.digests == p.digests
     &&& spec_same_record(q, p)
     &&& q.live@ == p.live@
     &&& q.pval@ == p.pval@
@@ -482,57 +451,6 @@ proof fn lemma_fault_ran(pre: Contexts, r: int)
 {
     lemma_step_inv(pre);
     lemma_ran_count_props(pre.reqs@[r].steps@);
-}
-
-/// Groups of `post` know exactly the shared blocks of `pre`'s.
-proof fn lemma_has_same(pre: Contexts, post: Contexts)
-    requires
-        spec_same_config(pre, post),
-        spec_shared_same(pre, post),
-    ensures
-        forall|g: int, d: Key| #[trigger] post.has(g, d) == pre.has(g, d),
-        forall|g: int, d: Key| post.has(g, d) ==> #[trigger] post.entry(g, d) == pre.entry(g, d),
-{
-    assert forall|g: int, d: Key| #[trigger] post.has(g, d) == pre.has(g, d) by {
-        if 0 <= g < pre.shared@.len() {
-            assert(spec_group_same(pre, post, g));
-        }
-    };
-    assert forall|g: int, d: Key| post.has(g, d) implies #[trigger] post.entry(g, d) == pre.entry(g, d) by {
-        assert(spec_group_same(pre, post, g));
-    };
-}
-
-/// `shared_inv` holds of a state whose groups know what `pre`'s know, with `pre`'s history.
-proof fn lemma_shared_same_inv(pre: Contexts, post: Contexts)
-    requires
-        pre.shared_inv(),
-        post.block_size == pre.block_size,
-        post.ever@ == pre.ever@,
-        post.pubs@ == pre.pubs@,
-        forall|g: int, d: Key| #[trigger] post.has(g, d) == pre.has(g, d),
-        forall|g: int, d: Key| post.has(g, d) ==> #[trigger] post.entry(g, d) == pre.entry(g, d),
-    ensures
-        post.shared_inv(),
-{
-    assert forall|g: int, d: Key| #[trigger] post.has(g, d) implies {
-        let e = post.entry(g, d);
-        &&& e.val@.len() == post.block_size as int
-        &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
-        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
-    } by {
-        assert(pre.has(g, d));
-        assert(post.entry(g, d) == pre.entry(g, d));
-    };
-    assert forall|g1: int, d1: Key, g2: int, d2: Key|
-        #[trigger] post.has(g1, d1) && #[trigger] post.has(g2, d2)
-        && post.entry(g1, d1).id.is_some()
-        && post.entry(g1, d1).id == post.entry(g2, d2).id implies g1 == g2 && d1 == d2
-    by {
-        assert(pre.has(g1, d1) && pre.has(g2, d2));
-        assert(post.entry(g1, d1) == pre.entry(g1, d1));
-        assert(post.entry(g2, d2) == pre.entry(g2, d2));
-    };
 }
 
 /// The device's progress of a running request extends its own: the record of every step that
@@ -726,7 +644,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
             i,
         ))
     by {
-        lemma_block_of(i, b, ni);
+        lemma_block_in_range(i, b, ni);
         let k = block_of(i, b);
         let j = slot_of(i, b);
         assert(q.tab@[c]@[k] == fault_cell(pre, p, c, k));
@@ -781,7 +699,7 @@ proof fn lemma_fault_kept(pre: Contexts, post: Contexts, r: int)
         && reads_pos(post.decls@[c].window as nat, q.n as nat, i as nat) implies
         #[trigger] q.tab@[c]@[block_of(i, b)] != Cell::Empty
     by {
-        lemma_block_of(i, b, ni);
+        lemma_block_in_range(i, b, ni);
         let k = block_of(i, b);
         assert(q.tab@[c]@[k] == fault_cell(pre, p, c, k));
         assert(!fault_past(pre, p, c, k));
@@ -816,8 +734,8 @@ proof fn lemma_fault_preserves(pre: Contexts, post: Contexts, group: usize)
         }
     };
     lemma_snap_frame(pre, post);
-    lemma_has_same(pre, post);
-    lemma_shared_same_inv(pre, post);
+    lemma_shared_same_views(pre, post);
+    lemma_shared_inv_same(pre, post);
     lemma_req_inv(pre);
     lemma_req_inv(post);
     lemma_step_inv(pre);
@@ -890,11 +808,6 @@ impl Contexts {
             spec_fault(*old(self), *final(self), group) || spec_stutter(*old(self), *final(self)),
             spec_fault_enabled(*old(self), group) ==> spec_fault(*old(self), *final(self), group),
     {
-        if !self.fault_any_lost(group) {
-            self.emit(Output::Rejected { reason: "no step in flight on the group" });
-            return;
-        }
-
         let overwritten = self.fault_overwritten();
         let ghost pre = *self;
         let nr = self.reqs.len();
@@ -911,7 +824,13 @@ impl Contexts {
                 0 <= r <= nr,
                 overwritten == pre.has_overwritten_spec(),
                 forall|rr: int| 0 <= rr < r ==> fault_req(pre, pre.reqs@[rr], #[trigger] self.reqs@[rr], group),
+                forall|rr: int| 0 <= rr < r ==> (#[trigger] self.reqs@[rr]).digests == pre.reqs@[rr].digests,
                 forall|rr: int| r <= rr < nr ==> #[trigger] self.reqs@[rr] == pre.reqs@[rr],
+                (reset@.len() == 0 && kept@.len() == 0) <==>
+                    forall|rr: int| 0 <= rr < r ==> !fault_hit(#[trigger] pre.reqs@[rr], group),
+                (reset@.len() == 0 && kept@.len() == 0) ==> *self == pre,
+                (reset@.len() > 0 || kept@.len() > 0) ==>
+                    exists|rr: int| 0 <= rr < r && fault_hit(#[trigger] pre.reqs@[rr], group),
             decreases nr - r,
         {
             let lost = matches!(self.reqs[r].state, RequestState::Running) && self.reqs[r].steps.len() > 0
@@ -932,42 +851,47 @@ impl Contexts {
             r = r + 1;
         }
 
+        if reset.is_empty() && kept.is_empty() {
+            self.emit(Output::Rejected { reason: "fault: no step in flight on the group" });
+            return;
+        }
+
         proof {
             assert forall|g: int| 0 <= g < pre.shared@.len() implies #[trigger] spec_group_same(pre, *self, g) by {};
             assert(fault_post(pre, *self, group));
             lemma_fault_spec(pre, *self, group);
             lemma_fault_preserves(pre, *self, group);
             lemma_id_index_frame(pre, *self);
+            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
+                &&& rr < pre.reqs@.len()
+                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
+                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
+                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
+                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
+            } by {
+                assert(fault_req(pre, pre.reqs@[rr], self.reqs@[rr], group));
+                if fault_hit(pre.reqs@[rr], group) {
+                    assert(pre.reqs@[rr].digests.is_none()) by {
+                        reveal(Contexts::digests_inv);
+                        assert(pre.reqs@[rr].state == RequestState::Running);
+                    };
+                }
+            };
+            lemma_digests_frame(pre, *self);
+            lemma_tail_count_same_shared(pre, *self);
+            assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
+                self.reqs@[i].state != RequestState::Free
+            by {
+                assert(fault_req(pre, pre.reqs@[i], self.reqs@[i], group));
+            };
+            lemma_free_hint_frame(pre, *self);
         }
         let ghost mid = *self;
         self.emit(Output::FaultRecovered { reset, kept, released });
         proof {
             lemma_fault_stutter(pre, mid, *self, group);
         }
-    }
-
-    /// Whether some running request has steps in flight on `group`.
-    fn fault_any_lost(&self, group: usize) -> (res: bool)
-        ensures
-            res <==> exists|r: int| 0 <= r < self.reqs@.len() && fault_hit(#[trigger] self.reqs@[r], group),
-    {
-        let nr = self.reqs.len();
-        let mut r: usize = 0;
-        while r < nr
-            invariant
-                0 <= r <= nr,
-                nr == self.reqs@.len(),
-                forall|rr: int| 0 <= rr < r ==> !fault_hit(#[trigger] self.reqs@[rr], group),
-            decreases nr - r,
-        {
-            if matches!(self.reqs[r].state, RequestState::Running) && self.reqs[r].steps.len() > 0
-                && self.reqs[r].group == group
-            {
-                return true;
-            }
-            r = r + 1;
-        }
-        false
     }
 
     /// Whether some declared context is overwritten in place (`Overwritten # {}`).
@@ -992,42 +916,6 @@ impl Contexts {
         false
     }
 
-    /// `Upper(r)`: request `r`'s committed positions and the bound of every step in flight.
-    fn fault_upper(&self, r: usize) -> (upper: usize)
-        requires
-            (r as int) < self.reqs@.len(),
-            spec_upper(self.reqs@[r as int]) <= usize::MAX as int,
-        ensures
-            upper as int == spec_upper(self.reqs@[r as int]),
-    {
-        let ghost steps = self.reqs@[r as int].steps@;
-        let ns = self.reqs[r].steps.len();
-        let mut upper = self.reqs[r].n;
-        let mut j: usize = 0;
-        while j < ns
-            invariant
-                (r as int) < self.reqs@.len(),
-                steps == self.reqs@[r as int].steps@,
-                ns == steps.len(),
-                0 <= j <= ns,
-                upper as int == self.reqs@[r as int].n as int + spec_sum_bounds(steps.subrange(0, j as int)) as int,
-                spec_upper(self.reqs@[r as int]) <= usize::MAX as int,
-            decreases ns - j,
-        {
-            proof {
-                lemma_sum_bounds_subrange_mono(steps, j as int + 1, ns as int);
-                assert(steps.subrange(0, j as int + 1).drop_last() =~= steps.subrange(0, j as int));
-                assert(steps.subrange(0, ns as int) =~= steps);
-            }
-            upper = upper + self.reqs[r].steps[j].bound;
-            j = j + 1;
-        }
-        proof {
-            assert(steps.subrange(0, ns as int) =~= steps);
-        }
-        upper
-    }
-
     /// Restarts lost request `r`: it waits with its record and releases every cell, each added
     /// to `released` as `(r, context, index)`.
     fn fault_reset_request(
@@ -1037,16 +925,21 @@ impl Contexts {
         Ghost(pre): Ghost<Contexts>,
     )
         requires
-            pre.state_wf(),
+            pre.wf(),
             fault_frame(pre, *old(self)),
             (r as int) < pre.reqs@.len(),
             old(self).reqs@[r as int] == pre.reqs@[r as int],
+            pre.reqs@[r as int].state == RequestState::Running,
         ensures
             fault_frame(pre, *final(self)),
             forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r as int ==>
                 #[trigger] final(self).reqs@[rr] == old(self).reqs@[rr],
+            final(self).reqs@[r as int].digests == old(self).reqs@[r as int].digests,
             fault_reset_req(pre, pre.reqs@[r as int], final(self).reqs@[r as int]),
     {
+        proof {
+            lemma_wf_active_bounds(pre, r as int);
+        }
         let cells = self.release_cells(r);
         let ghost after_rel = *self;
         self.reqs[r].state = RequestState::Waiting;
@@ -1126,6 +1019,7 @@ impl Contexts {
             fault_frame(pre, *final(self)),
             forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r as int ==>
                 #[trigger] final(self).reqs@[rr] == old(self).reqs@[rr],
+            final(self).reqs@[r as int].digests == old(self).reqs@[r as int].digests,
             fault_kept_req(pre, pre.reqs@[r as int], final(self).reqs@[r as int]),
     {
         let ghost p = pre.reqs@[r as int];
@@ -1141,7 +1035,10 @@ impl Contexts {
 
         // The lost steps reserved each appended context through `Upper(r)` and its `ahead`:
         // the request holds no private block from there on.
-        let upper = self.fault_upper(r);
+        let upper = upper_through(&self.reqs[r], self.reqs[r].steps.len());
+        proof {
+            assert(p.steps@.subrange(0, p.steps@.len() as int) =~= p.steps@);
+        }
         let ghost before_steps = *self;
         self.reqs[r].steps.clear();
         proof {
@@ -1333,7 +1230,7 @@ impl Contexts {
                         fault_cell(pre, p, c as int, k2) == p.tab@[c as int]@[k2]
                     by {
                         if fault_past(pre, p, c as int, k2) {
-                            lemma_block_order(k as int, k2, b as int);
+                            lemma_mul_le(k as int, k2, b as int);
                             lemma_below(k2, n as int, b as int);
                             let cell = p.tab@[c as int]@[k2];
                             assert(!(cell is Shared));

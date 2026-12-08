@@ -194,5 +194,25 @@ mod tests {
             }),
             GateOutput::Refused(GateError::TierOrderInversion)
         );
+        // Exiting thread 3's DriverOp prunes its zero-depth entry from `gate.threads`.
+        assert!(gate.threads.contains_key(&3));
+        assert_eq!(
+            gate.step(GateInput::ExitDriverOp { thread: 3 }),
+            GateOutput::Exited { notify: false }
+        );
+        assert!(!gate.threads.contains_key(&3));
+    }
+
+    #[test]
+    fn on_demand_capture_now_does_not_prematurely_mark_readiness() {
+        let mut cc = CaptureCoordinator::new();
+        cc.begin_readiness(2, vec![(0, 7)], 1, 1);
+        assert_eq!(
+            cc.on_demand_capture(2, (0, 7)),
+            OnDemandDecision::CaptureNow
+        );
+        assert_eq!(cc.readiness_settled(2, None), None);
+        cc.mark_ready(2, (0, 7));
+        assert_eq!(cc.readiness_settled(2, None), Some(Ok(())));
     }
 }

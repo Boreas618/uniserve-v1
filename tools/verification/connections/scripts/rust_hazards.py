@@ -94,24 +94,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
                 shared_rust_hazards.Mutation(
                     rel_path="core/src/connections/handlers.rs",
                     old="""        // C2: never silently drop unwritten outbound bytes; close and evict the connection instead.
-        proof {
-            self.lemma_inv_conn_at(c_idx as int);
-        }
-        let ghost old_del = self.ghost_rx_delivered@[connection];
-        let ghost old_wr = self.ghost_tx_written@[connection];
-        let (_, _old_rec) = conn_remove_at(&mut self.connections, c_idx);
-        let ghost closed_hist = GhostClosedRecord {
-            rx_buf: old_del + _old_rec.rx_buf@,
-            rx_off: _old_rec.rx_off,
-            tx_buf: old_wr + _old_rec.tx_buf@,
-            tx_off: _old_rec.tx_off,
-        };
-        range_insert(&mut self.closed_ranges, connection);
-        self.ghost_rx_delivered = Ghost(self.ghost_rx_delivered@.remove(connection));
-        self.ghost_tx_written = Ghost(self.ghost_tx_written@.remove(connection));
-        self.ghost_closed = Ghost(self.ghost_closed@.insert(connection, closed_hist));
-        flight_remove(&mut self.accept_flight, connection);
-        self.outputs.push_back(Output::Close(Close { connection }));""",
+        self.close_open_at(c_idx, connection);""",
                     new="""        // C2: mutated (SilentWriteDrop) — silently drop pending tx_buf and advance tx_off instead of closing.
         let mut entry = vec_replace(&mut self.connections, c_idx, (0u64, ConnectionRecord::default()));
         let dropped = entry.1.tx_buf.len();
@@ -241,11 +224,11 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             });
             return;
         }
-        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+        let Ok(c_idx) = entries_search(&self.connections, connection) else {
             self.fault(ConnectionFault::ConnectionNotOpen(connection));
             return;
         };
-        let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {""",
+        let Ok(f_idx) = entries_search(&self.accept_flight, connection) else {""",
                     new="""        if false && generation != self.engine_gen {
             self.fault(ConnectionFault::StaleGeneration {
                 connection,
@@ -254,11 +237,11 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             });
             return;
         }
-        let Ok(c_idx) = conn_search(&self.connections, connection) else {
+        let Ok(c_idx) = entries_search(&self.connections, connection) else {
             self.fault(ConnectionFault::ConnectionNotOpen(connection));
             return;
         };
-        let Ok(f_idx) = flight_search(&self.accept_flight, connection) else {""",
+        let Ok(f_idx) = entries_search(&self.accept_flight, connection) else {""",
                 ),
             ),
         ),
@@ -298,14 +281,14 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
             mutations=(
                 shared_rust_hazards.Mutation(
                     rel_path="core/src/connections/handlers.rs",
-                    old="""        flight_remove(&mut self.accept_flight, connection);
+                    old="""        let _ = entries_remove_at(&mut self.accept_flight, f_idx);
         let ghost old_rec = self.connections@[c_idx as int].1;""",
-                    new="""        flight_upsert(&mut self.accept_flight, connection, AcceptFlight {
+                    new="""        self.accept_flight.set(f_idx, (connection, AcceptFlight {
             generation: flight.generation,
             off: flight.off,
             peek_off: flight.len,
             len: flight.len,
-        });
+        }));
         let ghost old_rec = self.connections@[c_idx as int].1;""",
                 ),
             ),

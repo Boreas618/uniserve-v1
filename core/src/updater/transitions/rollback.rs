@@ -5,12 +5,12 @@ use super::*;
 
 verus! {
 
-impl Phases {
+impl Updater {
     pub(super) fn handle_commit(&mut self, now_ns: u64)
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             !old(self).spec_recovering() ==> spec_updater_commit(old(self).spec_view(), final(self).spec_view()),
             old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {
@@ -42,7 +42,7 @@ impl Phases {
         requires
             old(self).wf(),
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             !old(self).spec_recovering() ==> spec_updater_rollback(old(self).spec_view(), final(self).spec_view()),
             old(self).spec_recovering() ==> final(self).spec_view() == old(self).spec_view(),
     {
@@ -94,13 +94,14 @@ impl Phases {
             !old(self).active.unwrap().back,
             old(self).active.unwrap().stage == Stage::Preparing,
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_abandon(old(self).spec_view(), final(self).spec_view()),
+        decreases 0nat, 5nat,
     {
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
-                ActiveForm::Epoch(_) => false,
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(_) | ActiveForm::Recovery(_) => false,
             },
             None => {
                 proof { self.lemma_wf_implies_spec_inv(); }
@@ -130,6 +131,8 @@ impl Phases {
                 invariant
                     0 <= i <= nodes@.len(),
                     self.queue_wf(),
+                    self.ghost_step_prefix == old(self).ghost_step_prefix,
+                    self.refused == old(self).refused,
                     self.records == old(self).records,
                     self.continuation == old(self).continuation,
                     self.trial_observing == old(self).trial_observing,
@@ -209,6 +212,8 @@ impl Phases {
             invariant
                 0 <= li <= target_launches@.len(),
                 self.queue_wf(),
+                self.ghost_step_prefix == old(self).ghost_step_prefix,
+                self.refused == old(self).refused,
                 records_wf(self.records@),
                 records_dom(self.records@).contains(epoch),
                 unavail_wf(self.unavailable@),
@@ -257,7 +262,7 @@ impl Phases {
                 _ => true,
             },
         ensures
-            final(self).wf(),
+            Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
             match &old(self).active {
                 Some(u) if !(u.stage == Stage::Switching && u.back) => {
@@ -292,8 +297,8 @@ impl Phases {
             Some(u) => u.program.is_some()
                 && stage_eq(u.stage, Stage::Switching)
                 && match &u.form {
-                    ActiveForm::Generation | ActiveForm::Recovery(_) => true,
-                    ActiveForm::Epoch(_) => false,
+                    ActiveForm::Generation => true,
+                    ActiveForm::Epoch(_) | ActiveForm::Recovery(_) => false,
                 },
             None => false,
         };
@@ -307,8 +312,8 @@ impl Phases {
         }
         let is_gen = match &self.active {
             Some(u) => match &u.form {
-                ActiveForm::Generation | ActiveForm::Recovery(_) => true,
-                ActiveForm::Epoch(_) => false,
+                ActiveForm::Generation => true,
+                ActiveForm::Epoch(_) | ActiveForm::Recovery(_) => false,
             },
             None => return,
         };
@@ -334,7 +339,7 @@ impl Phases {
             while index < nodes.len()
                 invariant
                     0 <= index <= nodes@.len(),
-                    self.wf(),
+                    Self::step_wf(*old(self), *self),
                     self.continuation.is_none(),
                     self.active.is_some(),
                     self.active.unwrap().number == old(self).active.unwrap().number,
@@ -369,7 +374,7 @@ impl Phases {
             }
         } else {
             let mut still_serving: Vec<usize> = Vec::new();
-            let mut promotes: Vec<(String, u64, EngineCommand)> = Vec::new();
+            let mut promotes: Vec<(String, u64, bool, bool)> = Vec::new();
             let mut stop_failed: Option<(String, u64)> = None;
             let mut record_released: Option<(u64, Option<u64>, Option<String>)> = None;
             // The previous epoch's engines that exited start again, each by an output of its own
@@ -422,10 +427,8 @@ impl Phases {
                             promotes.push((
                                 clone_string(&node.host),
                                 node.launch,
-                                EngineCommand::Promote {
-                                    recompute: t.plan.recompute,
-                                    grow: drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice()),
-                                },
+                                t.plan.recompute,
+                                drains_across(node, t.targets.as_slice(), t.plan.target_layouts.as_slice()),
                             ));
                         }
                         index = index + 1;
@@ -455,7 +458,7 @@ impl Phases {
             while ri < relaunches.len()
                 invariant
                     0 <= ri <= relaunches@.len(),
-                    self.wf(),
+                    Self::step_wf(*old(self), *self),
                     self.continuation.is_none(),
                     self.active.is_some(),
                     self.active.unwrap().number == old(self).active.unwrap().number,
@@ -482,7 +485,7 @@ impl Phases {
             while pi < promotes.len()
                 invariant
                     0 <= pi <= promotes@.len(),
-                    self.wf(),
+                    Self::step_wf(*old(self), *self),
                     self.continuation.is_none(),
                     self.active.is_some(),
                     self.active.unwrap().number == old(self).active.unwrap().number,
@@ -496,21 +499,11 @@ impl Phases {
                     self.ended@ == old(self).ended@,
                 decreases promotes@.len() - pi,
             {
-                let (h, l, cmd) = match &promotes[pi] {
-                    (host, launch, EngineCommand::Promote { recompute, grow }) => (
-                        clone_string(host),
-                        *launch,
-                        EngineCommand::Promote {
-                            recompute: *recompute,
-                            grow: *grow,
-                        },
-                    ),
-                    (host, launch, _) => (clone_string(host), *launch, EngineCommand::Grow { update: 0 }),
-                };
+                let (ref host, launch, recompute, grow) = promotes[pi];
                 self.emit(Output::Command(Command {
-                    host: h,
-                    launch: l,
-                    command: cmd,
+                    host: clone_string(host),
+                    launch,
+                    command: EngineCommand::Promote { recompute, grow },
                 }));
                 pi = pi + 1;
             }
@@ -518,7 +511,7 @@ impl Phases {
             while si < still_serving.len()
                 invariant
                     0 <= si <= still_serving@.len(),
-                    self.wf(),
+                    Self::step_wf(*old(self), *self),
                     self.continuation.is_none(),
                     self.active.is_some(),
                     self.active.unwrap().number == old(self).active.unwrap().number,

@@ -170,12 +170,12 @@
 //! assert_eq!(machine.refusals(), 0);
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use vstd::prelude::*;
 
-use crate::collections::FifoQueue;
+use crate::collections::{FifoQueue, vec_replace};
 use crate::machine::Machine;
 
 mod actions;
@@ -183,12 +183,14 @@ mod handlers;
 mod handoff;
 mod observers;
 mod ranges;
+#[cfg(verus_keep_ghost)]
 mod safety;
 mod sorted;
 
 pub use handoff::HandoffSnapshot;
 // Globs: the specification items are erased outside Verus.
 use ranges::*;
+#[cfg(verus_keep_ghost)]
 pub use safety::*;
 use sorted::*;
 
@@ -319,7 +321,8 @@ pub enum ConnectionFault {
 /// other inputs are what the OS backend and the engine observe (bytes read, a peer that closed,
 /// response bytes a handler returned, an engine that was lost or attached) and what the daemon
 /// asks (a take, an accept call, an exec), each checked against the machine's state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub enum Input {
     /// The OS backend asks to take one connection from listener `l`'s backlog (`Take(l)`): it
     /// takes it only once the machine answers with a [`Grant`], which settles with the
@@ -397,39 +400,45 @@ pub enum Input {
 }
 
 /// A granted take's settlement without a connection; only [`Grant::untaken`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Untaken {
     listener: ListenerId,
 }
 
 /// A connection taken under a granted take; only [`Grant::accepted`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Accepting {
     listener: ListenerId,
     connection: ConnId,
 }
 
 /// A dialed connection that reached its peer; only [`Dial::established`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Establishing {
     connection: ConnId,
 }
 
 /// A dial that failed; only [`Dial::failed`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct DialFailure {
     address: String,
 }
 
 /// A handler call that needs more bytes; only [`Call::need_more`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct NeedMore {
     connection: ConnId,
     generation: EngineGen,
 }
 
 /// A handler call that consumed `consumed` bytes; only [`Call::commit`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Commit {
     connection: ConnId,
     generation: EngineGen,
@@ -437,7 +446,8 @@ pub struct Commit {
 }
 
 /// Bytes a socket wrote from a [`Write`]; only [`Write::wrote`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Written {
     connection: ConnId,
     offset: usize,
@@ -445,19 +455,22 @@ pub struct Written {
 }
 
 /// A [`Write`] the socket failed; only [`Write::failed`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct WriteFailed {
     connection: ConnId,
 }
 
 /// The next image adopted a handover; only [`Resumed::finished`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Finishing {
     exec_count: u64,
 }
 
 /// A handover whose exec did not happen; only [`Handover::failed`] makes one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Cancelled {
     exec_count: u64,
 }
@@ -472,6 +485,7 @@ pub struct Cancelled {
 /// for a [`Close`], and hands the machine to a next image only under a [`Handover`]. Records
 /// (`Flushed`, `ExecFinished`, `ExecCancelled`, `EngineLost`, `EngineRestarted`, `Fault`) permit
 /// nothing.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
     /// A take from a listener's backlog the machine granted.
@@ -520,6 +534,7 @@ pub enum Output {
 }
 
 /// A take of one connection from a listener's backlog; settling it consumes it.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Grant {
     listener: ListenerId,
@@ -533,6 +548,7 @@ pub struct Accepted {
 }
 
 /// A dial the machine asks of the OS backend; settling it consumes it.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Dial {
     address: String,
@@ -551,6 +567,7 @@ pub struct Established {
 /// answered `NeedMore`, and `bytes` is the segment that follows them, every byte of it new to
 /// the handler. So a request that arrives in many small reads is copied once in all, not once a
 /// read.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {
     connection: ConnId,
@@ -569,10 +586,14 @@ pub struct Delivered {
 }
 
 /// Bytes the OS backend writes to a connection's socket; reporting progress consumes it.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// Tracks an internal read cursor `pos` so repeated partial [`Write::wrote`] calls advance in
+/// O(1) without reallocating or copying the unwritten tail.
+#[must_use]
 pub struct Write {
     connection: ConnId,
     offset: usize,
+    pos: usize,
     bytes: Vec<u8>,
 }
 
@@ -583,6 +604,7 @@ pub struct Close {
 }
 
 /// The machine held for an exec's handover; reporting the exec's failure consumes it.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Handover {
     exec_count: u64,
@@ -590,6 +612,7 @@ pub struct Handover {
 
 /// A machine the next image restored from a handover ([`Connections::restore`]); reporting its
 /// adoption consumes it.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Resumed {
     exec_count: u64,
@@ -682,11 +705,11 @@ impl Write {
     }
 
     pub closed spec fn spec_offset(&self) -> usize {
-        self.offset
+        (self.offset + self.pos) as usize
     }
 
     pub closed spec fn spec_bytes(&self) -> Seq<u8> {
-        self.bytes@
+        self.bytes@.subrange(self.pos as int, self.bytes@.len() as int)
     }
 }
 
@@ -722,7 +745,7 @@ impl Output {
     }
 
     pub closed spec fn spec_write(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
-        Output::Write(Write { connection, offset, bytes })
+        Output::Write(Write { connection, offset, pos: 0, bytes })
     }
 
     pub closed spec fn spec_close(connection: ConnId) -> Output {
@@ -798,19 +821,6 @@ impl ListenerSet {
     {
         self.items.as_slice()
     }
-}
-
-/// O(1) in-place verified element extraction/replacement in a `Vec<T>` without reallocation.
-fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
-    requires
-        idx < old(v)@.len(),
-    ensures
-        old_val == old(v)@[idx as int],
-        final(v)@ =~= old(v)@.update(idx as int, val),
-{
-    let mut slot = val;
-    v.set_and_swap(idx, &mut slot);
-    slot
 }
 
 /// Appends an owned byte vector into `dst` without byte-by-byte looping:
@@ -942,7 +952,7 @@ impl Connections {
 
     /// Lifecycle state of `connection` (`cstate[c]` in `Connections.tla`).
     pub closed spec fn spec_cstate(&self, c: ConnId) -> ConnState {
-        if conns_to_map(self.connections@).dom().contains(c) {
+        if entries_to_map(self.connections@).dom().contains(c) {
             ConnState::Open
         } else if ranges_contains(self.closed_ranges@, c) {
             ConnState::Closed
@@ -954,8 +964,8 @@ impl Connections {
     /// Cumulative receive history of `connection` (`rxBuf[c]` in `Connections.tla`).
     /// For live connections, concatenates ghost committed prefix with runtime unread `rx_buf`.
     pub closed spec fn spec_rx_buf(&self, c: ConnId) -> Seq<u8> {
-        if conns_to_map(self.connections@).dom().contains(c) {
-            spec_stream(self.ghost_rx_delivered@, c) + conns_to_map(self.connections@)[c].rx_buf@
+        if entries_to_map(self.connections@).dom().contains(c) {
+            spec_stream(self.ghost_rx_delivered@, c) + entries_to_map(self.connections@)[c].rx_buf@
         } else if self.ghost_closed@.dom().contains(c) {
             self.ghost_closed@[c].rx_buf
         } else {
@@ -965,8 +975,8 @@ impl Connections {
 
     /// Committed `Handler::accept` offset (`rxOff[c]` in `Connections.tla`).
     pub closed spec fn spec_rx_off(&self, c: ConnId) -> usize {
-        if conns_to_map(self.connections@).dom().contains(c) {
-            conns_to_map(self.connections@)[c].rx_off
+        if entries_to_map(self.connections@).dom().contains(c) {
+            entries_to_map(self.connections@)[c].rx_off
         } else if self.ghost_closed@.dom().contains(c) {
             self.ghost_closed@[c].rx_off
         } else {
@@ -982,8 +992,8 @@ impl Connections {
     /// Cumulative send history of `connection` (`txBuf[c]` in `Connections.tla`).
     /// For live connections, concatenates ghost written prefix with runtime pending `tx_buf`.
     pub closed spec fn spec_tx_buf(&self, c: ConnId) -> Seq<u8> {
-        if conns_to_map(self.connections@).dom().contains(c) {
-            spec_stream(self.ghost_tx_written@, c) + conns_to_map(self.connections@)[c].tx_buf@
+        if entries_to_map(self.connections@).dom().contains(c) {
+            spec_stream(self.ghost_tx_written@, c) + entries_to_map(self.connections@)[c].tx_buf@
         } else if self.ghost_closed@.dom().contains(c) {
             self.ghost_closed@[c].tx_buf
         } else {
@@ -993,8 +1003,8 @@ impl Connections {
 
     /// Committed OS socket write offset (`txOff[c]` in `Connections.tla`).
     pub closed spec fn spec_tx_off(&self, c: ConnId) -> usize {
-        if conns_to_map(self.connections@).dom().contains(c) {
-            conns_to_map(self.connections@)[c].tx_off
+        if entries_to_map(self.connections@).dom().contains(c) {
+            entries_to_map(self.connections@)[c].tx_off
         } else if self.ghost_closed@.dom().contains(c) {
             self.ghost_closed@[c].tx_off
         } else {
@@ -1047,9 +1057,9 @@ impl Connections {
     /// Active in-flight `Handler::accept` record (`acceptFlight[c]` in `Connections.tla`): an
     /// entry of the table whose handler has not yet peeked all its bytes.
     pub closed spec fn spec_flight(&self, c: ConnId) -> Option<AcceptFlight> {
-        if flights_to_map(self.accept_flight@).dom().contains(c)
-            && flights_to_map(self.accept_flight@)[c].peek_off < flights_to_map(self.accept_flight@)[c].len {
-            Some(flights_to_map(self.accept_flight@)[c])
+        if entries_to_map(self.accept_flight@).dom().contains(c)
+            && entries_to_map(self.accept_flight@)[c].peek_off < entries_to_map(self.accept_flight@)[c].len {
+            Some(entries_to_map(self.accept_flight@)[c])
         } else {
             None
         }
@@ -1058,8 +1068,8 @@ impl Connections {
     /// Unread bytes of `c` the current engine generation's handler peeked in calls that
     /// answered `NeedMore` (`peekOff[c]` in `Connections.tla`); 0 without an entry.
     pub closed spec fn spec_peek_off(&self, c: ConnId) -> usize {
-        if flights_to_map(self.accept_flight@).dom().contains(c) {
-            flights_to_map(self.accept_flight@)[c].peek_off
+        if entries_to_map(self.accept_flight@).dom().contains(c) {
+            entries_to_map(self.accept_flight@)[c].peek_off
         } else {
             0
         }
@@ -1085,11 +1095,11 @@ impl Connections {
         // every dial settled.
         &&& (self.execing ==> (!self.intake_open && self.taking == 0 && self.dialing == 0))
         &&& listeners_sorted(self.listeners@)
-        &&& conns_sorted(self.connections@)
+        &&& entries_sorted(self.connections@)
         &&& ranges_wf(self.closed_ranges@)
-        &&& flights_sorted(self.accept_flight@)
+        &&& entries_sorted(self.accept_flight@)
         &&& forall|c: ConnId|
-            !(conns_to_map(self.connections@).dom().contains(c)
+            !(entries_to_map(self.connections@).dom().contains(c)
                 && #[trigger] ranges_contains(self.closed_ranges@, c))
         // A closed connection's ghost history, when its image kept one (one restored from a
         // handover has none: its bytes left the handed-over image with it).
@@ -1100,8 +1110,8 @@ impl Connections {
             let g = #[trigger] self.ghost_closed@[c];
             (g.rx_off as int) <= g.rx_buf.len() && (g.tx_off as int) <= g.tx_buf.len()
         }
-        &&& self.ghost_rx_delivered@.dom() =~= conns_to_map(self.connections@).dom()
-        &&& self.ghost_tx_written@.dom() =~= conns_to_map(self.connections@).dom()
+        &&& self.ghost_rx_delivered@.dom() =~= entries_to_map(self.connections@).dom()
+        &&& self.ghost_tx_written@.dom() =~= entries_to_map(self.connections@).dom()
         &&& forall|i: int| 0 <= i < self.connections@.len() ==> {
             let cid = (#[trigger] self.connections@[i]).0;
             let r = self.connections@[i].1;
@@ -1117,14 +1127,25 @@ impl Connections {
             let cid = (#[trigger] self.accept_flight@[i]).0;
             let fl = self.accept_flight@[i].1;
             &&& self.engine_alive
-            &&& conns_to_map(self.connections@).dom().contains(cid)
-            &&& conns_to_map(self.connections@)[cid].state == ConnState::Open
+            &&& entries_to_map(self.connections@).dom().contains(cid)
+            &&& entries_to_map(self.connections@)[cid].state == ConnState::Open
             &&& fl.generation == self.engine_gen
-            &&& fl.off == conns_to_map(self.connections@)[cid].rx_off
+            &&& fl.off == entries_to_map(self.connections@)[cid].rx_off
             &&& fl.len >= 1
             &&& fl.peek_off <= fl.len
-            &&& (fl.len as int) <= conns_to_map(self.connections@)[cid].rx_buf@.len()
+            &&& (fl.len as int) <= entries_to_map(self.connections@)[cid].rx_buf@.len()
         }
+    }
+
+    pub(super) proof fn lemma_inv_c4(&self)
+        requires
+            self.spec_inv(),
+        ensures
+            self.spec_execing()
+                ==> (!self.spec_intake_open()
+                    && self.spec_taking() == 0
+                    && self.spec_dialing() == 0),
+    {
     }
 
     /// Helper: daemon durable connection/buffer state of connection `c` is identical.
@@ -1263,44 +1284,7 @@ impl Connections {
         proof {
             reveal(ranges_wf);
         }
-        let mut sorted: Vec<ListenerId> = Vec::with_capacity(listeners.len());
-        let mut i: usize = 0;
-        while i < listeners.len()
-            invariant
-                i <= listeners@.len(),
-                listeners_sorted(sorted@),
-                sorted@.to_set() =~= listeners@.subrange(0, i as int).to_set(),
-            decreases listeners@.len() - i,
-        {
-            let lid = listeners[i];
-            listener_insert_sorted(&mut sorted, lid);
-            proof {
-                let next_sub = listeners@.subrange(0, (i + 1) as int);
-                let prev_sub = listeners@.subrange(0, i as int);
-                assert(next_sub =~= prev_sub.push(lid));
-                assert forall|x: ListenerId|
-                    next_sub.to_set().contains(x) <==> prev_sub.to_set().insert(lid).contains(x)
-                by {
-                    if next_sub.to_set().contains(x) {
-                        let k = choose|k: int| 0 <= k < next_sub.len() && next_sub[k] == x;
-                        if k < i as int {
-                            assert(prev_sub[k] == x);
-                        }
-                    }
-                    if prev_sub.to_set().contains(x) {
-                        let k = choose|k: int| 0 <= k < prev_sub.len() && prev_sub[k] == x;
-                        assert(next_sub[k] == x);
-                    }
-                    if x == lid {
-                        assert(next_sub[i as int] == lid);
-                    }
-                };
-            }
-            i += 1;
-        }
-        proof {
-            assert(listeners@.subrange(0, listeners@.len() as int) =~= listeners@);
-        }
+        let sorted = sort_listeners(listeners);
         let res = Self {
             listeners: sorted,
             connections: Vec::new(),
@@ -1321,17 +1305,17 @@ impl Connections {
             ghost_closed: Ghost(Map::empty()),
         };
         proof {
-            assert forall|c: ConnId| !conns_to_map(res.connections@).dom().contains(c) by {
-                lemma_conns_map_absent(res.connections@, c);
+            assert forall|c: ConnId| !entries_to_map(res.connections@).dom().contains(c) by {
+                lemma_entries_map_absent(res.connections@, c);
             };
             assert forall|c: ConnId| !#[trigger] ranges_contains(res.closed_ranges@, c) by {
                 lemma_ranges_empty_absent(res.closed_ranges@, c);
             };
-            assert forall|c: ConnId| !flights_to_map(res.accept_flight@).dom().contains(c) by {
-                lemma_flights_map_absent(res.accept_flight@, c);
+            assert forall|c: ConnId| !entries_to_map(res.accept_flight@).dom().contains(c) by {
+                lemma_entries_map_absent(res.accept_flight@, c);
             };
-            assert(res.ghost_rx_delivered@.dom() =~= conns_to_map(res.connections@).dom());
-            assert(res.ghost_tx_written@.dom() =~= conns_to_map(res.connections@).dom());
+            assert(res.ghost_rx_delivered@.dom() =~= entries_to_map(res.connections@).dom());
+            assert(res.ghost_tx_written@.dom() =~= entries_to_map(res.connections@).dom());
         }
         res
     }
@@ -1399,37 +1383,101 @@ impl Machine for Connections {
 // HandoffSnapshot boundary (outside `verus!`, zero `external_body`)
 // ---------------------------------------------------------------------------
 
+impl fmt::Debug for Write {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Write")
+            .field("connection", &self.connection)
+            .field("offset", &self.offset())
+            .field("bytes", &self.bytes())
+            .finish()
+    }
+}
+
+impl PartialEq for Write {
+    fn eq(&self, other: &Self) -> bool {
+        self.connection == other.connection
+            && self.offset() == other.offset()
+            && self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for Write {}
+
 impl fmt::Debug for Connections {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            listeners,
+            connections,
+            closed_ranges,
+            execing,
+            exec_count,
+            intake_open,
+            taking,
+            dialing,
+            engine_alive,
+            engine_gen,
+            loss_count,
+            accept_flight,
+            outputs,
+            refused,
+            ghost_rx_delivered: _,
+            ghost_tx_written: _,
+            ghost_closed: _,
+        } = self;
         f.debug_struct("Connections")
-            .field("listeners", &self.listeners)
-            .field("connections", &self.connections)
-            .field("closed_ranges", &self.closed_ranges)
-            .field("execing", &self.execing)
-            .field("exec_count", &self.exec_count)
-            .field("engine_alive", &self.engine_alive)
-            .field("engine_gen", &self.engine_gen)
-            .field("loss_count", &self.loss_count)
-            .field("accept_flight", &self.accept_flight)
-            .field("outputs", &self.outputs)
-            .field("refused", &self.refused)
+            .field("listeners", listeners)
+            .field("connections", connections)
+            .field("closed_ranges", closed_ranges)
+            .field("execing", execing)
+            .field("exec_count", exec_count)
+            .field("intake_open", intake_open)
+            .field("taking", taking)
+            .field("dialing", dialing)
+            .field("engine_alive", engine_alive)
+            .field("engine_gen", engine_gen)
+            .field("loss_count", loss_count)
+            .field("accept_flight", accept_flight)
+            .field("outputs", outputs)
+            .field("refused", refused)
             .finish()
     }
 }
 
 impl PartialEq for Connections {
     fn eq(&self, other: &Self) -> bool {
-        self.listeners == other.listeners
-            && self.connections == other.connections
-            && self.closed_ranges == other.closed_ranges
-            && self.execing == other.execing
-            && self.exec_count == other.exec_count
-            && self.engine_alive == other.engine_alive
-            && self.engine_gen == other.engine_gen
-            && self.loss_count == other.loss_count
-            && self.accept_flight == other.accept_flight
-            && self.outputs == other.outputs
-            && self.refused == other.refused
+        let Self {
+            listeners,
+            connections,
+            closed_ranges,
+            execing,
+            exec_count,
+            intake_open,
+            taking,
+            dialing,
+            engine_alive,
+            engine_gen,
+            loss_count,
+            accept_flight,
+            outputs,
+            refused,
+            ghost_rx_delivered: _,
+            ghost_tx_written: _,
+            ghost_closed: _,
+        } = self;
+        *listeners == other.listeners
+            && *connections == other.connections
+            && *closed_ranges == other.closed_ranges
+            && *execing == other.execing
+            && *exec_count == other.exec_count
+            && *intake_open == other.intake_open
+            && *taking == other.taking
+            && *dialing == other.dialing
+            && *engine_alive == other.engine_alive
+            && *engine_gen == other.engine_gen
+            && *loss_count == other.loss_count
+            && *accept_flight == other.accept_flight
+            && *outputs == other.outputs
+            && *refused == other.refused
     }
 }
 
@@ -1446,7 +1494,7 @@ impl fmt::Display for ConnectionFault {
             Self::AcceptAlreadyInFlight(id) => {
                 write!(f, "connection {id} already has an accept in flight")
             }
-            Self::EmptyAccept(id) => write!(f, "connection {id} accept requested zero bytes"),
+            Self::EmptyAccept(id) => write!(f, "connection {id} accept requested no new bytes"),
             Self::NoAcceptInFlight(id) => write!(f, "connection {id} has no accept in flight"),
             Self::StaleGeneration {
                 connection,
@@ -1702,29 +1750,33 @@ impl Write {
         self.connection
     }
 
-    /// The cumulative offset of the write's first byte in the connection's send stream.
+    /// The cumulative offset of the write's first remaining byte in the connection's send stream.
     pub fn offset(&self) -> usize {
-        self.offset
+        self.offset + self.pos
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        &self.bytes[self.pos..]
     }
 
-    /// The socket wrote the first `count` bytes of this write (at most its bytes): the report of
-    /// them, and the write of the bytes it left, if any, which the OS backend goes on with.
-    pub fn wrote(self, count: usize) -> (Input, Option<Write>) {
-        let count = count.min(self.bytes.len());
+    /// The socket wrote the first `count` bytes of this write (`count <= self.bytes().len()`):
+    /// the report of them, and the write of the bytes it left, if any, advancing the cursor in
+    /// O(1) without reallocating.
+    pub fn wrote(mut self, count: usize) -> (Input, Option<Write>) {
+        let remaining = self.bytes.len() - self.pos;
+        assert!(
+            count <= remaining,
+            "wrote {count} bytes on connection {} with only {remaining} remaining",
+            self.connection
+        );
+        let offset = self.offset();
         let written = Input::Written(Written {
             connection: self.connection,
-            offset: self.offset,
+            offset,
             count,
         });
-        let rest = (count < self.bytes.len()).then(|| Write {
-            connection: self.connection,
-            offset: self.offset + count,
-            bytes: self.bytes[count..].to_vec(),
-        });
+        self.pos += count;
+        let rest = (self.pos < self.bytes.len()).then_some(self);
         (written, rest)
     }
 

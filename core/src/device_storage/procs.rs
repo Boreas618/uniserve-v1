@@ -3,6 +3,7 @@
 
 use vstd::prelude::*;
 
+use crate::collections::{DenseMap, vec_replace};
 #[cfg(verus_keep_ghost)]
 use crate::machine::Machine;
 
@@ -31,26 +32,6 @@ pub(crate) open spec fn unfence(t: SpecTensor, p: ProcId) -> SpecTensor {
         wrote: t.wrote.remove(p),
         ..t
     }
-}
-
-/// Copies a reservation's items.
-pub(crate) fn clone_items(src: &Vec<(ItemId, u64)>) -> (res: Vec<(ItemId, u64)>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<(ItemId, u64)> = Vec::new();
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i,
-            forall|j: int| 0 <= j < i ==> out@[j] == src@[j],
-        decreases src@.len() - i,
-    {
-        out.push(src[i]);
-        i += 1;
-    }
-    out
 }
 
 impl DeviceStorage {
@@ -268,7 +249,7 @@ impl DeviceStorage {
         let st_id = self.procs[p_idx].1.identity;
         let st_ep = self.procs[p_idx].1.epoch;
         let retainer: Retainer = (st_id.deployment, st_id.scope, st_ep);
-        let old_res = clone_slot_map(&self.procs[p_idx].1.reservations);
+        let old_res = copy_vec(&self.procs[p_idx].1.reservations);
         self.procs[p_idx].1.lifecycle = ProcLifecycle::Closed;
         self.procs[p_idx].1.reservations = Vec::new();
         proof {
@@ -279,14 +260,14 @@ impl DeviceStorage {
         }
 
         let dep_holds_ep = match self.find_dep(retainer.0) {
-            Some(d_idx) => set_u64_contains(&self.deployments[d_idx].1.epochs, retainer.2),
+            Some(d_idx) => vec_set_contains(&self.deployments[d_idx].1.epochs, retainer.2),
             None => false,
         };
-        let keep = dep_holds_ep && !set_de_contains(&self.weights_only, (retainer.0, retainer.2));
+        let keep = dep_holds_ep && !vec_set_contains(&self.weights_only, (retainer.0, retainer.2));
         let ghost mut final_lost_seq: Seq<((LocationId, ItemId), u64)> = Seq::empty();
         if keep {
             let init_lost: Vec<((LocationId, ItemId), u64)> = match self.find_lost(retainer) {
-                Some(l_idx) => clone_slot_map(&self.lost[l_idx].1),
+                Some(l_idx) => copy_vec(&self.lost[l_idx].1),
                 None => Vec::new(),
             };
             proof {
@@ -418,7 +399,7 @@ impl DeviceStorage {
             slot_map_wf(res@),
             slot_map_view(res@) =~= apply_slot_updates(slot_map_view(base@), gpu, item_map_nat_view(items@)),
     {
-        let mut out = clone_slot_map(base);
+        let mut out = copy_vec(base);
         let mut i: usize = 0;
         while i < items.len()
             invariant
@@ -496,380 +477,163 @@ impl DeviceStorage {
         out
     }
 
-    pub(crate) open spec fn spec_procs_map(procs: Seq<(ProcId, ProcState)>) -> Map<ProcId, SpecProc> {
-        Map::new(kv_map(procs).dom(), |p: ProcId| kv_map(procs)[p].spec_view())
-    }
-
-    pub(crate) open spec fn spec_limits_map(
-        limits: Seq<((DeploymentId, LocationId, EpochId), u64)>,
-    ) -> Map<(DeploymentId, LocationId, EpochId), nat> {
-        Map::new(kv_map(limits).dom(), |k: (DeploymentId, LocationId, EpochId)| kv_map(limits)[k] as nat)
-    }
-
-    pub(crate) open spec fn spec_lost_map(
-        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
-    ) -> Map<Retainer, Map<(LocationId, ItemId), nat>> {
-        Map::new(kv_map(lost).dom(), |r: Retainer| slot_map_view(kv_map(lost)[r]@))
-    }
-
-    pub(crate) fn clone_procs_with_res(
-        procs: &Vec<(ProcId, ProcState)>,
-        p_idx: usize,
-        new_res: Vec<((LocationId, ItemId), u64)>,
-    ) -> (res: Vec<(ProcId, ProcState)>)
-        requires
-            kv_unique(procs@),
-            forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
-            (p_idx as int) < procs@.len(),
-            slot_map_wf(new_res@),
-        ensures
-            kv_unique(res@),
-            forall|i: int| 0 <= i < res@.len() ==> res@[i].1.wf(),
-            Self::spec_procs_map(res@) == Self::spec_procs_map(procs@).insert(
-                procs@[p_idx as int].0,
-                SpecProc {
-                    reservations: slot_map_view(new_res@),
-                    ..procs@[p_idx as int].1.spec_view()
-                },
-            ),
-            slot_map_view(new_res@).dom().finite(),
-    {
-        let mut out: Vec<(ProcId, ProcState)> = Vec::new();
-        let mut i: usize = 0;
-        let mut opt_res = Some(new_res);
-        while i < procs.len()
-            invariant
-                0 <= i <= procs@.len(),
-                kv_unique(procs@),
-                forall|j: int| 0 <= j < procs@.len() ==> procs@[j].1.wf(),
-                (p_idx as int) < procs@.len(),
-                i <= p_idx ==> opt_res.is_some() && slot_map_wf(opt_res.unwrap()@) && opt_res.unwrap()@ == new_res@,
-                out@.len() == i,
-                forall|j: int| 0 <= j < i ==> out@[j].0 == procs@[j].0,
-                forall|j: int| 0 <= j < i && j != p_idx as int ==>
-                    out@[j].1.spec_view() == procs@[j].1.spec_view(),
-                i > p_idx ==> out@[p_idx as int].1.spec_view() == (SpecProc {
-                    reservations: slot_map_view(new_res@),
-                    ..procs@[p_idx as int].1.spec_view()
-                }),
-                forall|j: int| 0 <= j < i ==> out@[j].1.wf(),
-            decreases procs@.len() - i,
-        {
-            let pid = procs[i].0;
-            let st = &procs[i].1;
-            let r_map = if i == p_idx {
-                match opt_res.take() {
-                    Some(v) => v,
-                    None => {
-                        proof { assert(false); }
-                        Vec::new()
-                    }
-                }
-            } else {
-                clone_slot_map(&st.reservations)
-            };
-            out.push((pid, ProcState {
-                identity: st.identity,
-                lifecycle: st.lifecycle,
-                epoch: st.epoch,
-                claim: st.claim,
-                alive: st.alive,
-                shoot: st.shoot,
-                reservations: r_map,
-            }));
-            i += 1;
-        }
-        proof {
-            lemma_kv_dom_finite(procs@);
-            lemma_kv_dom_finite(out@);
-            lemma_kv_dom_finite(new_res@);
-            let pre_m = Self::spec_procs_map(procs@);
-            let post_m = Self::spec_procs_map(out@);
-            let pid0 = procs@[p_idx as int].0;
-            let exp_m = pre_m.insert(
-                pid0,
-                SpecProc {
-                    reservations: slot_map_view(new_res@),
-                    ..procs@[p_idx as int].1.spec_view()
-                },
-            );
-            assert(post_m =~= exp_m) by {
-                assert forall|p: ProcId| post_m.contains_key(p) <==> exp_m.contains_key(p) by {
-                    if post_m.contains_key(p) {
-                        let j = choose|j: int| 0 <= j < out@.len() && out@[j].0 == p;
-                        assert(procs@[j].0 == p);
-                    }
-                    if exp_m.contains_key(p) {
-                        if p == pid0 {
-                            assert(out@[p_idx as int].0 == p);
-                        } else {
-                            let j = choose|j: int| 0 <= j < procs@.len() && procs@[j].0 == p;
-                            assert(out@[j].0 == p);
-                        }
-                    }
-                };
-                assert forall|p: ProcId| post_m.contains_key(p) implies post_m[p] == exp_m[p] by {
-                    let j = choose|j: int| 0 <= j < out@.len() && out@[j].0 == p;
-                    assert(kv_map(out@)[p] == out@[j].1);
-                    assert(kv_map(procs@)[p] == procs@[j].1);
-                    if p == pid0 {
-                        assert(j == p_idx as int);
-                    } else {
-                        assert(j != p_idx as int);
-                    }
-                };
-            };
-        }
-        out
-    }
-
-    pub(crate) fn build_reserve_limits(
-        limits: &Vec<((DeploymentId, LocationId, EpochId), u64)>,
-        d: DeploymentId,
-        gpu: LocationId,
-        ep: EpochId,
-        limit: Option<u64>,
-    ) -> (res: Vec<((DeploymentId, LocationId, EpochId), u64)>)
-        requires
-            kv_unique(limits@),
-            forall|j: int| 0 <= j < limits@.len() ==> limits@[j].1 > 0,
-        ensures
-            kv_unique(res@),
-            forall|j: int| 0 <= j < res@.len() ==> res@[j].1 > 0,
-            Self::spec_limits_map(res@) == match limit {
-                Some(nv) if nv > 0 => Self::spec_limits_map(limits@).insert((d, gpu, ep), nv as nat),
-                _ => Self::spec_limits_map(limits@),
-            },
-    {
-        let mut limits1: Vec<((DeploymentId, LocationId, EpochId), u64)> = Vec::new();
-        let mut li: usize = 0;
-        let mut lim_found = false;
-        while li < limits.len()
-            invariant
-                0 <= li <= limits@.len(),
-                kv_unique(limits@),
-                forall|j: int| 0 <= j < limits@.len() ==> limits@[j].1 > 0,
-                kv_unique(limits1@),
-                forall|j: int| 0 <= j < limits1@.len() ==> limits1@[j].1 > 0,
-                lim_found <==> exists|j: int| 0 <= j < li && limits@[j].0 == (d, gpu, ep),
-                forall|k: (DeploymentId, LocationId, EpochId)| kv_dom(limits1@).contains(k) <==>
-                    exists|j: int| 0 <= j < li && limits@[j].0 == k,
-                forall|k: (DeploymentId, LocationId, EpochId)| kv_dom(limits1@).contains(k) ==>
-                    kv_map(limits1@)[k] == (
-                        if k == (d, gpu, ep) && matches!(limit, Some(v) if v > 0) {
-                            limit.unwrap()
-                        } else {
-                            kv_map(limits@)[k]
-                        }),
-            decreases limits@.len() - li,
-        {
-            let (k, v) = limits[li];
-            let next_v = if k.0 == d && k.1 == gpu && k.2 == ep {
-                lim_found = true;
-                match limit {
-                    Some(nv) if nv > 0 => nv,
-                    _ => v,
-                }
-            } else {
-                v
-            };
-            proof {
-                lemma_kv_dom_finite(limits1@);
-                lemma_kv_dom_finite(limits@);
-                assert(!kv_dom(limits1@).contains(k));
-            }
-            let ghost pre_l = limits1@;
-            limits1.push((k, next_v));
-            proof { lemma_kv_push_fresh(pre_l, k, next_v); }
-            li += 1;
-        }
-        if !lim_found {
-            if let Some(nv) = limit {
-                if nv > 0 {
-                    proof { lemma_kv_dom_finite(limits1@); }
-                    let ghost pre_l = limits1@;
-                    limits1.push(((d, gpu, ep), nv));
-                    proof { lemma_kv_push_fresh(pre_l, (d, gpu, ep), nv); }
-                }
-            }
-        }
-        proof {
-            lemma_kv_dom_finite(limits@);
-            lemma_kv_dom_finite(limits1@);
-            assert(Self::spec_limits_map(limits1@) =~= match limit {
-                Some(nv) if nv > 0 => Self::spec_limits_map(limits@).insert((d, gpu, ep), nv as nat),
-                _ => Self::spec_limits_map(limits@),
-            });
-        }
-        limits1
-    }
-
-    pub(crate) fn build_reserve_lost(
-        lost: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
-        retainer: Retainer,
+    /// Filters `src` to keep only slots not updated on `gpu` by `items`.
+    fn filter_lost_slots(
+        src: &Vec<((LocationId, ItemId), u64)>,
         gpu: LocationId,
         items: &Vec<(ItemId, u64)>,
-    ) -> (res: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>)
+    ) -> (res: Vec<((LocationId, ItemId), u64)>)
         requires
-            kv_unique(lost@),
-            forall|j: int| 0 <= j < lost@.len() ==> slot_map_wf(lost@[j].1@) && lost@[j].1@.len() > 0,
+            slot_map_wf(src@),
             kv_unique(items@),
         ensures
-            kv_unique(res@),
-            forall|j: int| 0 <= j < res@.len() ==> slot_map_wf(res@[j].1@) && res@[j].1@.len() > 0,
-            Self::spec_lost_map(res@) == {
-                let pre_m = Self::spec_lost_map(lost@);
-                if pre_m.contains_key(retainer) {
-                    let kept = spec_reserve_lost_kept(pre_m[retainer], gpu, item_map_nat_view(items@));
-                    if kept.dom().is_empty() { pre_m.remove(retainer) } else { pre_m.insert(retainer, kept) }
-                } else {
-                    pre_m
-                }
-            },
-            forall|r: Retainer| #[trigger] Self::spec_lost_map(res@).contains_key(r) ==> {
-                &&& Self::spec_lost_map(res@)[r].dom().finite()
-                &&& forall|slot: (LocationId, ItemId)|
-                    #[trigger] Self::spec_lost_map(res@)[r].contains_key(slot)
-                        ==> Self::spec_lost_map(res@)[r][slot] > 0
-            },
+            slot_map_wf(res@),
+            slot_map_view(res@) =~= spec_reserve_lost_kept(slot_map_view(src@), gpu, item_map_nat_view(items@)),
     {
-        let mut lost1: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)> = Vec::new();
-        let mut oi: usize = 0;
-        while oi < lost.len()
+        let mut kept: Vec<((LocationId, ItemId), u64)> = Vec::new();
+        let mut si: usize = 0;
+        while si < src.len()
             invariant
-                0 <= oi <= lost@.len(),
-                kv_unique(lost@),
-                forall|j: int| 0 <= j < lost@.len() ==> slot_map_wf(lost@[j].1@) && lost@[j].1@.len() > 0,
+                0 <= si <= src@.len(),
+                slot_map_wf(src@),
                 kv_unique(items@),
-                kv_unique(lost1@),
-                forall|j: int| 0 <= j < lost1@.len() ==> slot_map_wf(lost1@[j].1@) && lost1@[j].1@.len() > 0,
-                forall|r: Retainer| kv_dom(lost1@).contains(r) <==> (
-                    exists|j: int| 0 <= j < oi && lost@[j].0 == r && (
-                        r != retainer
-                        || !spec_reserve_lost_kept(slot_map_view(lost@[j].1@), gpu, item_map_nat_view(items@)).dom().is_empty()
-                    )
+                slot_map_wf(kept@),
+                forall|slot: (LocationId, ItemId)| kv_dom(kept@).contains(slot) <==> (
+                    exists|m: int| 0 <= m < si && src@[m].0 == slot
+                        && !(slot.0 == gpu && item_map_nat_view(items@).contains_key(slot.1))
                 ),
-                forall|r: Retainer| kv_dom(lost1@).contains(r) ==>
-                    slot_map_view(kv_map(lost1@)[r]@) =~= (
-                        if r == retainer {
-                            spec_reserve_lost_kept(slot_map_view(kv_map(lost@)[r]@), gpu, item_map_nat_view(items@))
-                        } else {
-                            slot_map_view(kv_map(lost@)[r]@)
-                        }),
-            decreases lost@.len() - oi,
+                forall|slot: (LocationId, ItemId)| kv_dom(kept@).contains(slot) ==>
+                    kv_map(kept@)[slot] == kv_map(src@)[slot],
+            decreases src@.len() - si,
         {
-            let r = lost[oi].0;
-            if r.0 == retainer.0 && r.1 == retainer.1 && r.2 == retainer.2 {
-                let src = &lost[oi].1;
-                let mut kept_slots: Vec<((LocationId, ItemId), u64)> = Vec::new();
-                let mut si: usize = 0;
-                while si < src.len()
-                    invariant
-                        0 <= si <= src@.len(),
-                        slot_map_wf(src@),
-                        kv_unique(items@),
-                        slot_map_wf(kept_slots@),
-                        forall|slot: (LocationId, ItemId)| kv_dom(kept_slots@).contains(slot) <==> (
-                            exists|m: int| 0 <= m < si && src@[m].0 == slot
-                                && !(slot.0 == gpu && item_map_nat_view(items@).contains_key(slot.1))
-                        ),
-                        forall|slot: (LocationId, ItemId)| kv_dom(kept_slots@).contains(slot) ==>
-                            kv_map(kept_slots@)[slot] == kv_map(src@)[slot],
-                    decreases src@.len() - si,
-                {
-                    let (slot, b) = src[si];
-                    let mut in_items = false;
-                    let mut ii: usize = 0;
-                    while ii < items.len()
-                        invariant
-                            0 <= ii <= items@.len(),
-                            in_items <==> exists|m: int| 0 <= m < ii && items@[m].0 == slot.1,
-                        decreases items@.len() - ii,
-                    {
-                        if items[ii].0 == slot.1 {
-                            in_items = true;
-                        }
-                        ii += 1;
-                    }
-                    proof {
-                        lemma_kv_dom_finite(items@);
-                        if in_items {
-                            let m = choose|m: int| 0 <= m < items@.len() && items@[m].0 == slot.1;
-                            assert(kv_dom(items@).contains(slot.1));
-                        }
-                        if item_map_nat_view(items@).contains_key(slot.1) {
-                            let m = choose|m: int| 0 <= m < items@.len() && items@[m].0 == slot.1;
-                            assert(in_items);
-                        }
-                        assert(in_items <==> item_map_nat_view(items@).contains_key(slot.1));
-                    }
-                    if !(slot.0 == gpu && in_items) {
-                        proof {
-                            lemma_kv_dom_finite(kept_slots@);
-                            lemma_kv_dom_finite(src@);
-                            assert(!kv_dom(kept_slots@).contains(slot));
-                        }
-                        let ghost pre_ks = kept_slots@;
-                        kept_slots.push((slot, b));
-                        proof { lemma_kv_push_fresh(pre_ks, slot, b); }
-                    }
-                    si += 1;
+            let (slot, b) = src[si];
+            let mut in_items = false;
+            let mut ii: usize = 0;
+            while ii < items.len() && !in_items
+                invariant
+                    0 <= ii <= items@.len(),
+                    !in_items ==> forall|m: int| 0 <= m < ii ==> items@[m].0 != slot.1,
+                    in_items ==> exists|m: int| 0 <= m < items@.len() && items@[m].0 == slot.1,
+                decreases items@.len() - ii,
+            {
+                if items[ii].0 == slot.1 {
+                    in_items = true;
                 }
-                proof {
-                    lemma_kv_dom_finite(src@);
-                    lemma_kv_dom_finite(kept_slots@);
-                    lemma_kv_dom_finite(lost@);
-                    lemma_kv_dom_finite(lost1@);
-                    assert(slot_map_view(kept_slots@) =~= spec_reserve_lost_kept(slot_map_view(src@), gpu, item_map_nat_view(items@)));
-                }
-                if !kept_slots.is_empty() {
-                    proof {
-                        lemma_kv_dom_finite(kept_slots@);
-                        assert(slot_map_view(kept_slots@).contains_key(kept_slots@[0].0));
-                    }
-                    let ghost pre_l = lost1@;
-                    lost1.push((r, kept_slots));
-                    proof { lemma_kv_push_fresh(pre_l, r, kept_slots); }
-                } else {
-                    proof {
-                        assert(slot_map_view(kept_slots@).dom() =~= Set::empty());
-                    }
-                }
-            } else {
-                let copy = clone_slot_map(&lost[oi].1);
-                proof {
-                    lemma_kv_dom_finite(lost@);
-                    lemma_kv_dom_finite(lost1@);
-                    assert(!kv_dom(lost1@).contains(r));
-                }
-                let ghost pre_l = lost1@;
-                lost1.push((r, copy));
-                proof { lemma_kv_push_fresh(pre_l, r, copy); }
+                ii += 1;
             }
-            oi += 1;
+            proof {
+                lemma_kv_dom_finite(items@);
+                if in_items {
+                    let m = choose|m: int| 0 <= m < items@.len() && items@[m].0 == slot.1;
+                    assert(kv_dom(items@).contains(slot.1));
+                }
+                if item_map_nat_view(items@).contains_key(slot.1) {
+                    let m = choose|m: int| 0 <= m < items@.len() && items@[m].0 == slot.1;
+                    assert(in_items);
+                }
+                assert(in_items <==> item_map_nat_view(items@).contains_key(slot.1));
+            }
+            if !(slot.0 == gpu && in_items) {
+                proof {
+                    lemma_kv_dom_finite(kept@);
+                    lemma_kv_dom_finite(src@);
+                    assert(!kv_dom(kept@).contains(slot));
+                }
+                let ghost pre_ks = kept@;
+                kept.push((slot, b));
+                proof { lemma_kv_push_fresh(pre_ks, slot, b); }
+            }
+            si += 1;
         }
         proof {
-            lemma_kv_dom_finite(lost@);
-            lemma_kv_dom_finite(lost1@);
-            let pre_m = Self::spec_lost_map(lost@);
-            let exp_m = if pre_m.contains_key(retainer) {
-                let kept = spec_reserve_lost_kept(pre_m[retainer], gpu, item_map_nat_view(items@));
-                if kept.dom().is_empty() { pre_m.remove(retainer) } else { pre_m.insert(retainer, kept) }
-            } else {
-                pre_m
-            };
-            assert(Self::spec_lost_map(lost1@) =~= exp_m);
-            assert forall|r: Retainer| #[trigger] Self::spec_lost_map(lost1@).contains_key(r) implies {
-                &&& Self::spec_lost_map(lost1@)[r].dom().finite()
-                &&& forall|slot: (LocationId, ItemId)|
-                    #[trigger] Self::spec_lost_map(lost1@)[r].contains_key(slot)
-                        ==> Self::spec_lost_map(lost1@)[r][slot] > 0
-            } by {
-                let j = choose|j: int| 0 <= j < lost1@.len() && lost1@[j].0 == r;
-                lemma_kv_dom_finite(lost1@[j].1@);
+            lemma_kv_dom_finite(src@);
+            lemma_kv_dom_finite(kept@);
+            let target = spec_reserve_lost_kept(slot_map_view(src@), gpu, item_map_nat_view(items@));
+            assert(slot_map_view(kept@) =~= target) by {
+                assert forall|slot: (LocationId, ItemId)|
+                    slot_map_view(kept@).contains_key(slot) <==> target.contains_key(slot)
+                by {
+                    if slot_map_view(kept@).contains_key(slot) {
+                        assert(kv_dom(kept@).contains(slot));
+                        let m = choose|m: int| 0 <= m < src@.len() && src@[m].0 == slot
+                            && !(slot.0 == gpu && item_map_nat_view(items@).contains_key(slot.1));
+                        assert(kv_dom(src@).contains(slot));
+                    }
+                    if target.contains_key(slot) {
+                        assert(kv_dom(src@).contains(slot));
+                        let m = choose|m: int| 0 <= m < src@.len() && src@[m].0 == slot;
+                        assert(kv_dom(kept@).contains(slot));
+                    }
+                };
             };
         }
-        lost1
+        kept
+    }
+
+    /// Sets or updates `(d, gpu, ep) -> nv` in `self.limits` in place without cloning the vector.
+    fn set_limit_in_place(&mut self, d: DeploymentId, gpu: LocationId, ep: EpochId, nv: u64)
+        requires
+            old(self).wf_struct(),
+            nv > 0,
+        ensures
+            final(self).wf_struct(),
+            final(self).spec_view() == (DeviceStorageSpec {
+                limits: old(self).spec_view().limits.insert((d, gpu, ep), nv as nat),
+                ..old(self).spec_view()
+            }),
+            final(self).queued() == old(self).queued(),
+            final(self).procs@ == old(self).procs@,
+            final(self).lost@ == old(self).lost@,
+            final(self).weights_only@ == old(self).weights_only@,
+    {
+        let mut found: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < self.limits.len() && found.is_none()
+            invariant
+                0 <= i <= self.limits@.len(),
+                found is None ==> forall|j: int| 0 <= j < i ==> self.limits@[j].0 != (d, gpu, ep),
+                found is Some ==> {
+                    let idx = found.unwrap() as int;
+                    0 <= idx < self.limits@.len() && self.limits@[idx].0 == (d, gpu, ep)
+                },
+            decreases self.limits@.len() - i,
+        {
+            let k = self.limits[i].0;
+            if k.0 == d && k.1 == gpu && k.2 == ep {
+                found = Some(i);
+            }
+            i += 1;
+        }
+        let ghost pre_l = self.limits@;
+        match found {
+            Some(idx) => {
+                let _ = vec_replace(&mut self.limits, idx, ((d, gpu, ep), nv));
+                proof {
+                    lemma_kv_update_at(pre_l, idx as int, nv);
+                    lemma_kv_dom_finite(pre_l);
+                    lemma_kv_dom_finite(self.limits@);
+                    assert forall|j: int| 0 <= j < self.limits@.len() implies self.limits@[j].1 > 0 by {
+                        if j != idx as int {
+                            assert(self.limits@[j] == old(self).limits@[j]);
+                            assert(old(self).limits@[j].1 > 0);
+                        } else {
+                            assert(self.limits@[j] == ((d, gpu, ep), nv));
+                            assert(nv > 0);
+                        }
+                    };
+                    assert(self.spec_view().limits =~= old(self).spec_view().limits.insert((d, gpu, ep), nv as nat));
+                }
+            }
+            None => {
+                proof { lemma_kv_dom_finite(pre_l); }
+                self.limits.push(((d, gpu, ep), nv));
+                proof {
+                    lemma_kv_push_fresh(pre_l, (d, gpu, ep), nv);
+                    lemma_kv_dom_finite(self.limits@);
+                    assert(self.spec_view().limits =~= old(self).spec_view().limits.insert((d, gpu, ep), nv as nat));
+                }
+            }
+        }
     }
 
     pub(crate) fn has_positive_item(items: &Vec<(ItemId, u64)>) -> (res: bool)
@@ -879,7 +643,6 @@ impl DeviceStorage {
             res <==> exists|it: ItemId|
                 #[trigger] item_map_nat_view(items@).contains_key(it)
                 && item_map_nat_view(items@)[it] > 0,
-            item_map_nat_view(items@).dom().finite(),
     {
         let mut any_pos = false;
         let mut ii: usize = 0;
@@ -928,7 +691,6 @@ impl DeviceStorage {
             pre_s.is_connected(proc_id),
             pre_s.is_current(proc_id),
             pre_s.procs[proc_id].identity.deployment == d,
-            g_items.dom().finite(),
             cand_spec.proc_inv(),
             cand_spec.dep_and_quota_inv(),
             cand_spec.storages == pre_s.storages,
@@ -995,29 +757,33 @@ impl DeviceStorage {
         lemma_effects_quiet(pre_s, post_s, out);
     }
 
-    /// Checks the deployment quota and calibrated GPU room for a candidate worker reservation.
+    /// Checks the deployment quota and calibrated GPU room for a candidate worker reservation
+    /// using read-only overrides without cloning `limits`, `procs`, or `lost`.
     fn reserve_admits(
         &self,
         d: DeploymentId,
         gpu: LocationId,
-        limits1: &Vec<((DeploymentId, LocationId, EpochId), u64)>,
-        procs1: &Vec<(ProcId, ProcState)>,
-        lost1: &Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        lim_ov: Option<(EpochId, u64)>,
+        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
+        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
         cand_spec: Ghost<DeviceStorageSpec>,
     ) -> (res: Option<Refusal>)
         requires
             self.wf_struct(),
             self.spec_view().spec_inv(),
-            kv_unique(limits1@),
-            forall|i: int| 0 <= i < limits1@.len() ==> limits1@[i].1 > 0,
-            kv_unique(procs1@),
-            forall|i: int| 0 <= i < procs1@.len() ==> procs1@[i].1.wf(),
-            kv_unique(lost1@),
-            forall|i: int| 0 <= i < lost1@.len() ==> slot_map_wf(lost1@[i].1@) && lost1@[i].1@.len() > 0,
+            match lim_ov {
+                Some((_, nv)) => nv > 0,
+                None => true,
+            },
+            Self::proc_ov_wf(self.procs@, Self::ov_view(proc_ov)),
+            Self::lost_ov_wf(self.lost@, Self::ov_view(lost_ov)),
             cand_spec@ == (DeviceStorageSpec {
-                limits: Self::spec_limits_map(limits1@),
-                procs: Self::spec_procs_map(procs1@),
-                lost: Self::spec_lost_map(lost1@),
+                limits: match lim_ov {
+                    Some((ep, nv)) => self.spec_view().limits.insert((d, gpu, ep), nv as nat),
+                    None => self.spec_view().limits,
+                },
+                procs: Self::spec_procs_with_ov(self.procs@, Self::ov_view(proc_ov)),
+                lost: Self::spec_lost_with_ov(self.lost@, Self::ov_view(lost_ov)),
                 ..self.spec_view()
             }),
             cand_spec@.proc_inv(),
@@ -1025,25 +791,142 @@ impl DeviceStorage {
         ensures
             res is None ==> cand_spec@.fits(d, gpu) && cand_spec@.outside_fits(d, gpu) && cand_spec@.device_fits(gpu),
     {
-        if let Some(lim) = Self::limit_in(limits1, d, gpu) {
-            match self.usage_checked_with(d, gpu, procs1, lost1, &self.ts_reservations, cand_spec) {
+        if let Some(lim) = Self::limit_with_override(&self.limits, d, gpu, lim_ov) {
+            match self.usage_checked_with(d, gpu, proc_ov, lost_ov, &self.ts_reservations, cand_spec) {
                 Some(u1) if u1 <= lim => {}
                 _ => return Some(Refusal::QuotaExceeded),
             }
         }
         if let Some(out_lim) = self.outside_limit_of(d, gpu) {
-            match Self::worker_outside_bytes_checked(procs1, lost1, cand_spec, d, gpu) {
+            match self.worker_outside_bytes_checked(proc_ov, lost_ov, cand_spec, d, gpu) {
                 Some(out1) if out1 <= out_lim => {}
                 _ => return Some(Refusal::OutsideExceeded),
             }
         }
         if let Some(room) = self.room_of(gpu) {
-            match self.device_usage_checked_with(gpu, procs1, lost1, &self.ts_reservations, cand_spec) {
+            match self.device_usage_checked_with(gpu, proc_ov, lost_ov, &self.ts_reservations, cand_spec) {
                 Some(du1) if du1 <= room => {}
                 _ => return Some(Refusal::DeviceExceeded),
             }
         }
+        proof {
+            lemma_kv_dom_finite(self.limits@);
+            let lm = Self::spec_limits_with_ov(self.limits@, d, gpu, lim_ov);
+            assert(cand_spec@.fits(d, gpu)) by {
+                assert forall|e: EpochId|
+                    #[trigger] cand_spec@.limits.contains_key((d, gpu, e))
+                    && cand_spec@.limits[(d, gpu, e)] > 0
+                implies cand_spec@.usage(d, gpu) <= cand_spec@.limits[(d, gpu, e)] by {
+                    assert(lm.contains_key((d, gpu, e)));
+                    assert(lm[(d, gpu, e)] as nat == cand_spec@.limits[(d, gpu, e)]);
+                };
+            };
+        }
         None
+    }
+
+    /// Commits an already-admitted worker reservation to `limits`, `procs`, `lost`, and
+    /// `weights_only` in place without cloning the tables.
+    fn commit_reserve_in_place(
+        &mut self,
+        p_idx: usize,
+        d: DeploymentId,
+        gpu: LocationId,
+        ep: EpochId,
+        retainer: Retainer,
+        lim_ov: Option<(EpochId, u64)>,
+        new_res: Vec<((LocationId, ItemId), u64)>,
+        lost_ov: Option<(usize, Vec<((LocationId, ItemId), u64)>)>,
+        any_pos: bool,
+    )
+        requires
+            old(self).wf_struct(),
+            (p_idx as int) < old(self).procs@.len(),
+            slot_map_wf(new_res@),
+            match lim_ov {
+                Some((_, nv)) => nv > 0,
+                None => true,
+            },
+            match lost_ov {
+                Some((li, slots)) => (li as int) < old(self).lost@.len()
+                    && old(self).lost@[li as int].0 == retainer
+                    && slot_map_wf(slots@),
+                None => true,
+            },
+        ensures
+            final(self).wf_struct(),
+            final(self).queued() == old(self).queued(),
+            final(self).spec_view() == (DeviceStorageSpec {
+                limits: match lim_ov {
+                    Some((ov_ep, nv)) => old(self).spec_view().limits.insert((d, gpu, ov_ep), nv as nat),
+                    None => old(self).spec_view().limits,
+                },
+                procs: Self::spec_procs_with_ov(old(self).procs@, Some((p_idx, new_res@))),
+                lost: Self::spec_lost_with_ov(
+                    old(self).lost@,
+                    match lost_ov {
+                        Some((li, slots)) => Some((li, slots@)),
+                        None => None,
+                    },
+                ),
+                weights_only: if any_pos {
+                    old(self).spec_view().weights_only.remove((d, ep))
+                } else {
+                    old(self).spec_view().weights_only
+                },
+                ..old(self).spec_view()
+            }),
+    {
+        if let Some((ov_ep, nv)) = lim_ov {
+            self.set_limit_in_place(d, gpu, ov_ep, nv);
+        }
+        let ghost pre_procs = self.procs@;
+        self.procs[p_idx].1.reservations = new_res;
+        proof {
+            lemma_kv_field_update(pre_procs, self.procs@, p_idx as int);
+            lemma_kv_dom_finite(pre_procs);
+            lemma_kv_dom_finite(self.procs@);
+            assert(self.spec_view().procs =~= Self::spec_procs_with_ov(old(self).procs@, Some((p_idx, new_res@))));
+        }
+        if let Some((li, kept_slots)) = lost_ov {
+            let ghost pre_l = self.lost@;
+            if kept_slots.is_empty() {
+                self.lost.remove(li);
+                proof {
+                    lemma_kv_remove_at(pre_l, li as int);
+                    lemma_kv_dom_finite(pre_l);
+                    lemma_kv_dom_finite(self.lost@);
+                    assert(self.spec_view().lost =~= Self::spec_lost_with_ov(old(self).lost@, Some((li, kept_slots@))));
+                }
+            } else {
+                let _ = vec_replace(&mut self.lost, li, (retainer, kept_slots));
+                proof {
+                    lemma_kv_update_at(pre_l, li as int, kept_slots);
+                    lemma_kv_dom_finite(pre_l);
+                    lemma_kv_dom_finite(self.lost@);
+                    assert forall|j: int| 0 <= j < self.lost@.len() implies
+                        slot_map_wf(self.lost@[j].1@) && self.lost@[j].1@.len() > 0
+                    by {
+                        if j != li as int {
+                            assert(self.lost@[j] == pre_l[j]);
+                        }
+                    };
+                    assert(self.spec_view().lost =~= Self::spec_lost_with_ov(old(self).lost@, Some((li, kept_slots@))));
+                }
+            }
+        }
+        if any_pos {
+            vec_set_remove(&mut self.weights_only, (d, ep));
+        }
+        proof {
+            assert(self.spec_view() =~~= DeviceStorageSpec {
+                limits: self.spec_view().limits,
+                procs: self.spec_view().procs,
+                lost: self.spec_view().lost,
+                weights_only: self.spec_view().weights_only,
+                ..old(self).spec_view()
+            });
+        }
     }
 
     pub(crate) fn do_reserve(
@@ -1059,12 +942,11 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::Reserve { proc_id, gpu, limit, items: *items_in }),
     {
-        if items_repeat(items_in) {
+        if !keys_unique(items_in) {
             self.refuse(Refusal::Repeated);
             return;
         }
-        let items = clone_items(items_in);
-        let ghost g_items = item_map_nat_view(items@);
+        let ghost g_items = item_map_nat_view(items_in@);
         let ghost g_lim = match limit { Some(v) => Some(v as nat), None => None };
 
         if !self.is_connected(proc_id) {
@@ -1087,22 +969,60 @@ impl DeviceStorage {
         let ep = self.procs[p_idx].1.epoch;
         let retainer: Retainer = (d, scope, ep);
 
-        let limits1 = Self::build_reserve_limits(&self.limits, d, gpu, ep, limit);
-        let new_res = Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, &items);
-        let procs1 = Self::clone_procs_with_res(&self.procs, p_idx, new_res);
-        let lost1 = Self::build_reserve_lost(&self.lost, retainer, gpu, &items);
+        let lim_ov: Option<(EpochId, u64)> = match limit {
+            Some(nv) if nv > 0 => Some((ep, nv)),
+            _ => None,
+        };
+        let proc_ov = (p_idx, Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, items_in));
+        let l_idx = self.find_lost(retainer);
+        let lost_ov: Option<(usize, Vec<((LocationId, ItemId), u64)>)> = match l_idx {
+            Some(li) => Some((li, Self::filter_lost_slots(&self.lost[li].1, gpu, items_in))),
+            None => None,
+        };
+        let lost_ref = match &lost_ov {
+            Some(p) => Some(p),
+            None => None,
+        };
 
         let ghost cand_spec = DeviceStorageSpec {
-            limits: Self::spec_limits_map(limits1@),
-            procs: Self::spec_procs_map(procs1@),
-            lost: Self::spec_lost_map(lost1@),
+            limits: match lim_ov {
+                Some((ov_ep, nv)) => self.spec_view().limits.insert((d, gpu, ov_ep), nv as nat),
+                None => self.spec_view().limits,
+            },
+            procs: Self::spec_procs_with_ov(self.procs@, Self::ov_view(Some(&proc_ov))),
+            lost: Self::spec_lost_with_ov(self.lost@, Self::ov_view(lost_ref)),
             ..self.spec_view()
         };
         proof {
             let pre_s = self.spec_view();
-            assert(Self::spec_limits_map(self.limits@) =~= pre_s.limits);
-            assert(Self::spec_procs_map(self.procs@) =~= pre_s.procs);
-            assert(Self::spec_lost_map(self.lost@) =~= pre_s.lost);
+            lemma_kv_dom_finite(self.procs@);
+            lemma_kv_dom_finite(self.lost@);
+            assert(cand_spec.procs =~= pre_s.procs.insert(
+                proc_id,
+                SpecProc {
+                    reservations: apply_slot_updates(pre_s.procs[proc_id].reservations, gpu, g_items),
+                    ..pre_s.procs[proc_id]
+                },
+            ));
+            let exp_lost = if pre_s.lost.contains_key(retainer) {
+                let kept = spec_reserve_lost_kept(pre_s.lost[retainer], gpu, g_items);
+                if kept.dom().is_empty() { pre_s.lost.remove(retainer) } else { pre_s.lost.insert(retainer, kept) }
+            } else {
+                pre_s.lost
+            };
+            assert(cand_spec.lost =~= exp_lost) by {
+                match &lost_ov {
+                    Some(p) => {
+                        lemma_kv_dom_finite(p.1@);
+                        assert(p.1@.len() == 0 <==> slot_map_view(p.1@).dom().is_empty()) by {
+                            if p.1@.len() > 0 {
+                                assert(slot_map_view(p.1@).contains_key(p.1@[0].0));
+                            }
+                        };
+                    }
+                    None => {}
+                }
+            };
             assert(pre_s.deployments.contains_key(d)) by {
                 if !pre_s.deployments.contains_key(d) {
                     assert(pre_s.dep_of(d).claim == 0);
@@ -1112,32 +1032,18 @@ impl DeviceStorage {
             assert(cand_spec.dep_and_quota_inv());
         }
 
-        if let Some(reason) = self.reserve_admits(d, gpu, &limits1, &procs1, &lost1, Ghost(cand_spec)) {
+        if let Some(reason) = self.reserve_admits(d, gpu, lim_ov, Some(&proc_ov), lost_ref, Ghost(cand_spec)) {
             self.refuse(reason);
             return;
         }
 
-        self.limits = limits1;
-        self.procs = procs1;
-        self.lost = lost1;
-        let any_pos = Self::has_positive_item(&items);
-        if any_pos {
-            set_de_remove(&mut self.weights_only, (d, ep));
-        }
+        let any_pos = Self::has_positive_item(items_in);
+        let (_, new_res) = proc_ov;
+        self.commit_reserve_in_place(p_idx, d, gpu, ep, retainer, lim_ov, new_res, lost_ov, any_pos);
         self.respond(Done::Reserved { gpu, deployment: Some(d) });
         proof {
             let pre_s = old(self).spec_view();
             let post_s = self.spec_view();
-            assert(post_s.limits =~= cand_spec.limits);
-            assert(post_s.procs =~= cand_spec.procs);
-            assert(post_s.lost =~= cand_spec.lost);
-            assert(post_s =~~= DeviceStorageSpec {
-                limits: cand_spec.limits,
-                procs: cand_spec.procs,
-                lost: cand_spec.lost,
-                weights_only: post_s.weights_only,
-                ..pre_s
-            });
             Self::lemma_do_reserve_step(
                 pre_s,
                 cand_spec,
@@ -1173,10 +1079,9 @@ impl DeviceStorage {
         proof {
             self.lemma_inv();
         }
-        if items_repeat(items_in) {
+        if !keys_unique(items_in) {
             return None;
         }
-        let items = clone_items(items_in);
         if !self.is_connected(proc_id) || !self.is_current(proc_id) {
             return None;
         }
@@ -1189,23 +1094,33 @@ impl DeviceStorage {
         let ep = self.procs[p_idx].1.epoch;
         let retainer: Retainer = (d, scope, ep);
 
-        // The same candidate state `do_reserve` weighs, built by the same functions.
-        let limits1 = Self::build_reserve_limits(&self.limits, d, gpu, ep, limit);
-        let new_res = Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, &items);
-        let procs1 = Self::clone_procs_with_res(&self.procs, p_idx, new_res);
-        let lost1 = Self::build_reserve_lost(&self.lost, retainer, gpu, &items);
+        let lim_ov: Option<(EpochId, u64)> = match limit {
+            Some(nv) if nv > 0 => Some((ep, nv)),
+            _ => None,
+        };
+        let proc_ov = (p_idx, Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, items_in));
+        let lost_ov: Option<(usize, Vec<((LocationId, ItemId), u64)>)> = match self.find_lost(retainer) {
+            Some(li) => Some((li, Self::filter_lost_slots(&self.lost[li].1, gpu, items_in))),
+            None => None,
+        };
+        let lost_ref = match &lost_ov {
+            Some(p) => Some(p),
+            None => None,
+        };
 
         let ghost cand_spec = DeviceStorageSpec {
-            limits: Self::spec_limits_map(limits1@),
-            procs: Self::spec_procs_map(procs1@),
-            lost: Self::spec_lost_map(lost1@),
+            limits: match lim_ov {
+                Some((ov_ep, nv)) => self.spec_view().limits.insert((d, gpu, ov_ep), nv as nat),
+                None => self.spec_view().limits,
+            },
+            procs: Self::spec_procs_with_ov(self.procs@, Self::ov_view(Some(&proc_ov))),
+            lost: Self::spec_lost_with_ov(self.lost@, Self::ov_view(lost_ref)),
             ..self.spec_view()
         };
         proof {
             let pre_s = self.spec_view();
-            assert(Self::spec_limits_map(self.limits@) =~= pre_s.limits);
-            assert(Self::spec_procs_map(self.procs@) =~= pre_s.procs);
-            assert(Self::spec_lost_map(self.lost@) =~= pre_s.lost);
+            lemma_kv_dom_finite(self.procs@);
+            lemma_kv_dom_finite(self.lost@);
             assert(pre_s.deployments.contains_key(d)) by {
                 if !pre_s.deployments.contains_key(d) {
                     assert(pre_s.dep_of(d).claim == 0);
@@ -1216,9 +1131,9 @@ impl DeviceStorage {
         }
 
         Some((d, Quota {
-            limit: Self::limit_in(&limits1, d, gpu),
+            limit: Self::limit_with_override(&self.limits, d, gpu, lim_ov),
             storages: self.storage_bytes_of(d, gpu),
-            reservations: Self::worker_bytes_checked(&procs1, &lost1, Ghost(cand_spec), d, gpu, false),
+            reservations: self.worker_bytes_checked(Some(&proc_ov), lost_ref, Ghost(cand_spec), d, gpu, false),
             transfer: Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), gpu),
         }))
     }
@@ -1234,7 +1149,6 @@ impl DeviceStorage {
         requires
             pre_s.spec_inv(),
             pre_s.tasks == Map::<u64, SpecTask>::empty(),
-            g_items.dom().finite(),
             post_s.ts.res == apply_slot_updates(pre_s.ts.res, gpu, g_items),
             !post_s.ts.res.dom().is_empty() ==> post_s.ts.conn,
             post_s.ts.alive ==> post_s.ts.up,
@@ -1252,8 +1166,336 @@ impl DeviceStorage {
         lemma_effects_quiet(pre_s, post_s, out);
     }
 
+    #[verifier::opaque]
+    spec fn dep_inside_keys_of(
+        s: Set<(DeploymentId, (ScopeId, EpochId, ItemId))>,
+        d: DeploymentId,
+    ) -> Set<(ScopeId, EpochId, ItemId)> {
+        s.map(|p: (DeploymentId, (ScopeId, EpochId, ItemId))| p.1)
+            .filter(|k: (ScopeId, EpochId, ItemId)| s.contains((d, k)) && !item_outside(k.2))
+    }
+
+    proof fn lemma_dep_inside_keys_mem(
+        s: Set<(DeploymentId, (ScopeId, EpochId, ItemId))>,
+        d: DeploymentId,
+        k: (ScopeId, EpochId, ItemId),
+    )
+        ensures
+            Self::dep_inside_keys_of(s, d).contains(k) <==> (s.contains((d, k)) && !item_outside(k.2)),
+    {
+        reveal(DeviceStorage::dep_inside_keys_of);
+        if s.contains((d, k)) && !item_outside(k.2) {
+            let p = (d, k);
+            assert(s.contains(p) && p.1 == k);
+            assert(s.map(|p: (DeploymentId, (ScopeId, EpochId, ItemId))| p.1).contains(k));
+        }
+    }
+
+    proof fn lemma_dep_inside_keys_insert(
+        s: Set<(DeploymentId, (ScopeId, EpochId, ItemId))>,
+        d0: DeploymentId,
+        k0: (ScopeId, EpochId, ItemId),
+        d: DeploymentId,
+    )
+        requires
+            !s.contains((d0, k0)),
+        ensures
+            d == d0 && !item_outside(k0.2) ==>
+                !Self::dep_inside_keys_of(s, d).contains(k0)
+                && Self::dep_inside_keys_of(s.insert((d0, k0)), d) =~= Self::dep_inside_keys_of(s, d).insert(k0),
+            !(d == d0 && !item_outside(k0.2)) ==>
+                Self::dep_inside_keys_of(s.insert((d0, k0)), d) =~= Self::dep_inside_keys_of(s, d),
+    {
+        let next = s.insert((d0, k0));
+        Self::lemma_dep_inside_keys_mem(s, d, k0);
+        if d == d0 && !item_outside(k0.2) {
+            assert forall|k: (ScopeId, EpochId, ItemId)|
+                Self::dep_inside_keys_of(next, d).contains(k)
+                    <==> Self::dep_inside_keys_of(s, d).insert(k0).contains(k)
+            by {
+                Self::lemma_dep_inside_keys_mem(next, d, k);
+                Self::lemma_dep_inside_keys_mem(s, d, k);
+            };
+        } else {
+            assert forall|k: (ScopeId, EpochId, ItemId)|
+                Self::dep_inside_keys_of(next, d).contains(k)
+                    <==> Self::dep_inside_keys_of(s, d).contains(k)
+            by {
+                Self::lemma_dep_inside_keys_mem(next, d, k);
+                Self::lemma_dep_inside_keys_mem(s, d, k);
+            };
+        }
+    }
+
+    /// Aggregates per-deployment inside-quota worker bytes and whole-device all-item worker bytes
+    /// in a single pass over `dev_map`.
+    fn aggregate_gpu_workers(
+        dev_map: &DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
+        _cand_spec: Ghost<DeviceStorageSpec>,
+        _gpu: LocationId,
+    ) -> (res: (DenseMap<DeploymentId, Option<u64>>, Option<u64>))
+        requires
+            dev_map.wf(),
+            forall|p: (DeploymentId, (ScopeId, EpochId, ItemId))|
+                #[trigger] dev_map.dom_spec().contains(p) <==> _cand_spec@.worker_keys(p.0, _gpu).contains(p.1),
+            forall|p: (DeploymentId, (ScopeId, EpochId, ItemId))|
+                #[trigger] dev_map.dom_spec().contains(p) ==>
+                    dev_map.map_view()[p] as nat == _cand_spec@.worker_res(p.0, _gpu, p.1.0, p.1.1, p.1.2),
+            forall|p: (DeploymentId, (ScopeId, EpochId, ItemId))|
+                #[trigger] dev_map.dom_spec().contains(p) ==> _cand_spec@.holders().contains(p.0),
+        ensures
+            res.0.wf(),
+            match res.1 {
+                Some(v) => v as nat == set_sum(_cand_spec@.holders(), |d: DeploymentId| _cand_spec@.worker_all_bytes(d, _gpu)),
+                None => set_sum(_cand_spec@.holders(), |d: DeploymentId| _cand_spec@.worker_all_bytes(d, _gpu)) > u64::MAX as nat,
+            },
+            forall|d: DeploymentId|
+                if #[trigger] res.0.dom_spec().contains(d) {
+                    match res.0.map_view()[d] {
+                        Some(v) => v as nat == _cand_spec@.worker_bytes(d, _gpu),
+                        None => _cand_spec@.worker_bytes(d, _gpu) > u64::MAX as nat,
+                    }
+                } else {
+                    _cand_spec@.inside_keys(d, _gpu).is_empty()
+                },
+    {
+        let ghost f_all = |p: (DeploymentId, (ScopeId, EpochId, ItemId))|
+            _cand_spec@.worker_res(p.0, _gpu, p.1.0, p.1.1, p.1.2);
+        let mut dep_inside: DenseMap<DeploymentId, Option<u64>> = DenseMap::new();
+        let mut all_worker: Option<u64> = Some(0u64);
+        let mut idx: usize = 0;
+        proof {
+            dev_map.lemma_wf_facts();
+            Self::lemma_device_worker_map_sum(*dev_map, _cand_spec@, _gpu);
+            assert(dev_map.keys_spec().take(0).to_set() =~= Set::<(DeploymentId, (ScopeId, EpochId, ItemId))>::empty());
+            lemma_set_sum_empty(f_all);
+            assert forall|d: DeploymentId|
+                Self::dep_inside_keys_of(dev_map.keys_spec().take(0).to_set(), d).is_empty()
+            by {
+                assert forall|k: (ScopeId, EpochId, ItemId)|
+                    !Self::dep_inside_keys_of(dev_map.keys_spec().take(0).to_set(), d).contains(k)
+                by {
+                    Self::lemma_dep_inside_keys_mem(dev_map.keys_spec().take(0).to_set(), d, k);
+                };
+                assert(Self::dep_inside_keys_of(dev_map.keys_spec().take(0).to_set(), d)
+                    =~= Set::<(ScopeId, EpochId, ItemId)>::empty());
+            };
+        }
+        while idx < dev_map.len()
+            invariant
+                0 <= idx <= dev_map.keys_spec().len(),
+                dev_map.wf(),
+                dep_inside.wf(),
+                forall|p: (DeploymentId, (ScopeId, EpochId, ItemId))|
+                    #[trigger] f_all(p) == _cand_spec@.worker_res(p.0, _gpu, p.1.0, p.1.1, p.1.2),
+                forall|p: (DeploymentId, (ScopeId, EpochId, ItemId))|
+                    #[trigger] dev_map.dom_spec().contains(p) <==> _cand_spec@.worker_keys(p.0, _gpu).contains(p.1),
+                forall|p: (DeploymentId, (ScopeId, EpochId, ItemId))|
+                    #[trigger] dev_map.dom_spec().contains(p) ==> dev_map.map_view()[p] as nat == f_all(p),
+                set_sum(dev_map.dom_spec(), f_all)
+                    == set_sum(_cand_spec@.holders(), |d: DeploymentId| _cand_spec@.worker_all_bytes(d, _gpu)),
+                match all_worker {
+                    Some(v) => v as nat == set_sum(dev_map.keys_spec().take(idx as int).to_set(), f_all),
+                    None => set_sum(dev_map.keys_spec().take(idx as int).to_set(), f_all) > u64::MAX as nat,
+                },
+                forall|d: DeploymentId| {
+                    let s_d = Self::dep_inside_keys_of(dev_map.keys_spec().take(idx as int).to_set(), d);
+                    let f_d = |k: (ScopeId, EpochId, ItemId)| _cand_spec@.worker_res(d, _gpu, k.0, k.1, k.2);
+                    if #[trigger] dep_inside.dom_spec().contains(d) {
+                        match dep_inside.map_view()[d] {
+                            Some(v) => v as nat == set_sum(s_d, f_d),
+                            None => set_sum(s_d, f_d) > u64::MAX as nat,
+                        }
+                    } else {
+                        s_d.is_empty()
+                    }
+                },
+            decreases dev_map.keys_spec().len() - idx,
+        {
+            let (d0, k0) = *dev_map.key_at(idx);
+            let b0 = *dev_map.val_at(idx);
+            let ghost prev_dom = dev_map.keys_spec().take(idx as int).to_set();
+            let ghost next_dom = dev_map.keys_spec().take(idx as int + 1).to_set();
+            proof {
+                dev_map.lemma_wf_facts();
+                dev_map.lemma_map_view_at(idx as int);
+                assert(!prev_dom.contains((d0, k0))) by {
+                    if prev_dom.contains((d0, k0)) {
+                        let m = choose|m: int| 0 <= m < idx && dev_map.keys_spec()[m] == (d0, k0);
+                        assert(dev_map.keys_spec()[m] == dev_map.keys_spec()[idx as int]);
+                    }
+                };
+                assert(dev_map.keys_spec().take(idx as int + 1)
+                    =~= dev_map.keys_spec().take(idx as int).push((d0, k0)));
+                assert(next_dom =~= prev_dom.insert((d0, k0)));
+                assert(b0 as nat == f_all((d0, k0)));
+                lemma_set_sum_insert(prev_dom, (d0, k0), f_all);
+            }
+            all_worker = match all_worker {
+                Some(cur) => cur.checked_add(b0),
+                None => None,
+            };
+            let ghost pre_inside_dom = dep_inside.dom_spec();
+            let ghost pre_inside_map = dep_inside.map_view();
+            if !item_outside_exec(k0.2) {
+                match dep_inside.find(&d0) {
+                    Some(pos) => {
+                        let cur = *dep_inside.val_at(pos);
+                        proof {
+                            dep_inside.lemma_wf_facts();
+                            dep_inside.lemma_map_view_at(pos as int);
+                        }
+                        let next_v = match cur {
+                            Some(v) => v.checked_add(b0),
+                            None => None,
+                        };
+                        dep_inside.set_val(pos, next_v);
+                    }
+                    None => {
+                        let _ = dep_inside.insert(d0, Some(b0));
+                    }
+                }
+            }
+            proof {
+                dep_inside.lemma_wf_facts();
+                assert forall|d: DeploymentId| {
+                    let s_d = Self::dep_inside_keys_of(next_dom, d);
+                    let f_d = |k: (ScopeId, EpochId, ItemId)| _cand_spec@.worker_res(d, _gpu, k.0, k.1, k.2);
+                    if #[trigger] dep_inside.dom_spec().contains(d) {
+                        match dep_inside.map_view()[d] {
+                            Some(v) => v as nat == set_sum(s_d, f_d),
+                            None => set_sum(s_d, f_d) > u64::MAX as nat,
+                        }
+                    } else {
+                        s_d.is_empty()
+                    }
+                } by {
+                    Self::lemma_dep_inside_keys_insert(prev_dom, d0, k0, d);
+                    let prev_sd = Self::dep_inside_keys_of(prev_dom, d);
+                    let f_d = |k: (ScopeId, EpochId, ItemId)| _cand_spec@.worker_res(d, _gpu, k.0, k.1, k.2);
+                    if d == d0 && !item_outside(k0.2) {
+                        lemma_set_sum_insert(prev_sd, k0, f_d);
+                        if !pre_inside_dom.contains(d0) {
+                            assert(prev_sd =~= Set::<(ScopeId, EpochId, ItemId)>::empty());
+                            lemma_set_sum_empty(f_d);
+                        }
+                    } else {
+                        assert(dep_inside.dom_spec().contains(d) <==> pre_inside_dom.contains(d));
+                        if pre_inside_dom.contains(d) {
+                            assert(dep_inside.map_view()[d] == pre_inside_map[d]);
+                        }
+                    }
+                };
+            }
+            idx += 1;
+        }
+        proof {
+            dev_map.lemma_wf_facts();
+            dep_inside.lemma_wf_facts();
+            assert(dev_map.keys_spec().take(dev_map.keys_spec().len() as int) =~= dev_map.keys_spec());
+            assert(dev_map.keys_spec().to_set() =~= dev_map.dom_spec());
+            assert forall|d: DeploymentId|
+                if #[trigger] dep_inside.dom_spec().contains(d) {
+                    match dep_inside.map_view()[d] {
+                        Some(v) => v as nat == _cand_spec@.worker_bytes(d, _gpu),
+                        None => _cand_spec@.worker_bytes(d, _gpu) > u64::MAX as nat,
+                    }
+                } else {
+                    _cand_spec@.inside_keys(d, _gpu).is_empty()
+                }
+            by {
+                let s_d = Self::dep_inside_keys_of(dev_map.dom_spec(), d);
+                assert(s_d =~= _cand_spec@.inside_keys(d, _gpu)) by {
+                    assert forall|k: (ScopeId, EpochId, ItemId)|
+                        s_d.contains(k) <==> _cand_spec@.inside_keys(d, _gpu).contains(k)
+                    by {
+                        Self::lemma_dep_inside_keys_mem(dev_map.dom_spec(), d, k);
+                        assert(dev_map.dom_spec().contains((d, k)) <==> _cand_spec@.worker_keys(d, _gpu).contains(k));
+                    };
+                };
+                lemma_set_sum_eq(
+                    s_d,
+                    _cand_spec@.inside_keys(d, _gpu),
+                    |k: (ScopeId, EpochId, ItemId)| _cand_spec@.worker_res(d, _gpu, k.0, k.1, k.2),
+                    |k: (ScopeId, EpochId, ItemId)| _cand_spec@.worker_res(d, _gpu, k.0, k.1, k.2),
+                );
+            };
+        }
+        (dep_inside, all_worker)
+    }
+
+    proof fn lemma_ts_dep_fits_from_parts(
+        pre_s: DeviceStorageSpec,
+        cand_spec: DeviceStorageSpec,
+        d: DeploymentId,
+        gpu: LocationId,
+        sb: u64,
+        wb: u64,
+        tb: u64,
+        u1: u64,
+        lim: u64,
+    )
+        requires
+            cand_spec.storages == pre_s.storages,
+            cand_spec.limits == pre_s.limits,
+            sb as nat == pre_s.storage_bytes(d, gpu),
+            wb as nat == cand_spec.worker_bytes(d, gpu),
+            tb as nat == cand_spec.ts_bytes(gpu),
+            u1 as nat == sb as nat + wb as nat + tb as nat,
+            u1 <= lim,
+            forall|e: EpochId|
+                #[trigger] pre_s.limits.contains_key((d, gpu, e)) && pre_s.limits[(d, gpu, e)] > 0
+                    ==> lim as nat <= pre_s.limits[(d, gpu, e)],
+        ensures
+            cand_spec.fits(d, gpu),
+    {
+        assert(cand_spec.storages_of(d, gpu) =~= pre_s.storages_of(d, gpu));
+        lemma_set_sum_eq(
+            cand_spec.storages_of(d, gpu),
+            pre_s.storages_of(d, gpu),
+            |s: StorageId| cand_spec.storages[s].size,
+            |s: StorageId| pre_s.storages[s].size,
+        );
+        assert(cand_spec.storage_bytes(d, gpu) == sb as nat);
+        assert(cand_spec.usage(d, gpu) == u1 as nat);
+        assert forall|e: EpochId|
+            #[trigger] cand_spec.limits.contains_key((d, gpu, e)) && cand_spec.limits[(d, gpu, e)] > 0
+        implies cand_spec.usage(d, gpu) <= cand_spec.limits[(d, gpu, e)] by {
+            assert(pre_s.limits.contains_key((d, gpu, e)));
+        };
+    }
+
+    proof fn lemma_ts_all_deps_fit(
+        deps: Seq<(DeploymentId, DeploymentState)>,
+        pre_s: DeviceStorageSpec,
+        cand_spec: DeviceStorageSpec,
+        gpu: LocationId,
+    )
+        requires
+            kv_unique(deps),
+            pre_s.deployments.dom() == kv_map(deps).dom(),
+            cand_spec.limits == pre_s.limits,
+            cand_spec.deployments == pre_s.deployments,
+            cand_spec.dep_and_quota_inv(),
+            forall|j: int| 0 <= j < deps.len() ==> cand_spec.fits(deps[j].0, gpu),
+        ensures
+            forall|d: DeploymentId| cand_spec.fits(d, gpu),
+    {
+        assert forall|d: DeploymentId| cand_spec.fits(d, gpu) by {
+            assert forall|e: EpochId|
+                #[trigger] cand_spec.limits.contains_key((d, gpu, e))
+                && cand_spec.limits[(d, gpu, e)] > 0
+            implies cand_spec.usage(d, gpu) <= cand_spec.limits[(d, gpu, e)] by {
+                assert(cand_spec.deployments.contains_key(d));
+                assert(kv_map(deps).dom().contains(d));
+                let j = choose|j: int| 0 <= j < deps.len() && deps[j].0 == d;
+                assert(cand_spec.fits(deps[j].0, gpu));
+            };
+        };
+    }
+
     /// Checks every deployment's quota and the calibrated GPU room for a candidate Transfer Server
-    /// reservation.
+    /// reservation in a single worker-reservation pass.
     fn ts_reserve_admits(
         &self,
         gpu: LocationId,
@@ -1278,53 +1520,94 @@ impl DeviceStorage {
         ensures
             res is None ==> (forall|d: DeploymentId| cand_spec@.fits(d, gpu)) && cand_spec@.device_fits(gpu),
     {
+        let tb = Self::ts_bytes_checked(ts1, cand_spec, gpu);
+        let dev_map = self.collect_worker_max_entries(None, None, cand_spec, None, gpu);
+        let (dep_inside, all_worker) = Self::aggregate_gpu_workers(&dev_map, cand_spec, gpu);
+
         let mut di: usize = 0;
         while di < self.deployments.len()
             invariant
                 0 <= di <= self.deployments@.len(),
                 self.wf_struct(),
-                self.spec_view().spec_inv(),
-                slot_map_wf(ts1@),
-                cand_spec@ == (DeviceStorageSpec {
-                    ts: SpecTs {
-                        up: ts1@.len() > 0,
-                        conn: ts1@.len() > 0,
-                        alive: ts1@.len() > 0,
-                        res: slot_map_view(ts1@),
-                    },
-                    ..self.spec_view()
-                }),
-                cand_spec@.proc_inv(),
+                cand_spec@.storages == self.spec_view().storages,
+                cand_spec@.limits == self.spec_view().limits,
+                cand_spec@.deployments == self.spec_view().deployments,
                 cand_spec@.dep_and_quota_inv(),
+                dep_inside.wf(),
+                match tb {
+                    Some(b) => b as nat == cand_spec@.ts_bytes(gpu),
+                    None => cand_spec@.ts_bytes(gpu) > u64::MAX as nat,
+                },
+                forall|d: DeploymentId|
+                    if #[trigger] dep_inside.dom_spec().contains(d) {
+                        match dep_inside.map_view()[d] {
+                            Some(v) => v as nat == cand_spec@.worker_bytes(d, gpu),
+                            None => cand_spec@.worker_bytes(d, gpu) > u64::MAX as nat,
+                        }
+                    } else {
+                        cand_spec@.inside_keys(d, gpu).is_empty()
+                    },
                 forall|j: int| 0 <= j < di ==> cand_spec@.fits(self.deployments@[j].0, gpu),
             decreases self.deployments@.len() - di,
         {
             let d = self.deployments[di].0;
             if let Some(lim) = self.limit(d, gpu) {
-                match self.usage_checked_with(d, gpu, &self.procs, &self.lost, ts1, cand_spec) {
+                let sb = self.storage_bytes_of(d, gpu);
+                let wb: Option<u64> = match dep_inside.get(&d) {
+                    Some(v) => *v,
+                    None => Some(0u64),
+                };
+                let usage = match (wb, tb) {
+                    (Some(w), Some(t)) => match sb.checked_add(w) {
+                        Some(sw) => sw.checked_add(t),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                match usage {
                     Some(u1) if u1 <= lim => {}
                     _ => return Some(Refusal::QuotaExceeded),
+                }
+                proof {
+                    dep_inside.lemma_wf_facts();
+                    if !dep_inside.dom_spec().contains(d) {
+                        assert(cand_spec@.inside_keys(d, gpu) =~= Set::<(ScopeId, EpochId, ItemId)>::empty());
+                        lemma_set_sum_empty(|k: (ScopeId, EpochId, ItemId)| cand_spec@.worker_res(d, gpu, k.0, k.1, k.2));
+                    }
+                    Self::lemma_ts_dep_fits_from_parts(
+                        self.spec_view(),
+                        cand_spec@,
+                        d,
+                        gpu,
+                        sb,
+                        wb.unwrap(),
+                        tb.unwrap(),
+                        usage.unwrap(),
+                        lim,
+                    );
                 }
             }
             di += 1;
         }
         if let Some(room) = self.room_of(gpu) {
-            match self.device_usage_checked_with(gpu, &self.procs, &self.lost, ts1, cand_spec) {
+            let dsb = self.device_storage_bytes_checked(gpu, cand_spec);
+            let du = match (dsb, all_worker, tb) {
+                (Some(s), Some(w), Some(t)) => match s.checked_add(w) {
+                    Some(sw) => sw.checked_add(t),
+                    None => None,
+                },
+                _ => None,
+            };
+            proof {
+                Self::lemma_device_usage_split(cand_spec@, gpu);
+            }
+            match du {
                 Some(du1) if du1 <= room => {}
                 _ => return Some(Refusal::DeviceExceeded),
             }
         }
         proof {
-            assert forall|d: DeploymentId| cand_spec@.fits(d, gpu) by {
-                assert forall|e: EpochId|
-                    #[trigger] cand_spec@.limits.contains_key((d, gpu, e))
-                    && cand_spec@.limits[(d, gpu, e)] > 0
-                implies cand_spec@.usage(d, gpu) <= cand_spec@.limits[(d, gpu, e)] by {
-                    assert(self.spec_view().deployments.contains_key(d));
-                    let j = choose|j: int| 0 <= j < self.deployments@.len() && self.deployments@[j].0 == d;
-                    assert(cand_spec@.fits(self.deployments@[j].0, gpu));
-                };
-            };
+            Self::lemma_ts_all_deps_fit(self.deployments@, self.spec_view(), cand_spec@, gpu);
         }
         None
     }
@@ -1336,11 +1619,11 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::TransferServerReserve { gpu, items: *items_in }),
     {
-        if items_repeat(items_in) {
+        if !keys_unique(items_in) {
             self.refuse(Refusal::Repeated);
             return;
         }
-        let items = clone_items(items_in);
+        let items = copy_vec(items_in);
         let ghost g_items = item_map_nat_view(items@);
         let ts1 = Self::apply_slot_vec(&self.ts_reservations, gpu, &items);
 
@@ -1423,7 +1706,7 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::Calibrate { gpu, bytes }),
     {
-        if !set_u32_contains(&self.gpu_locations, gpu) {
+        if !vec_set_contains(&self.gpu_locations, gpu) {
             self.refuse(Refusal::NotAllocated);
             return;
         }
@@ -1433,8 +1716,8 @@ impl DeviceStorage {
         }
         match self.device_usage_checked_with(
             gpu,
-            &self.procs,
-            &self.lost,
+            None,
+            None,
             &self.ts_reservations,
             Ghost(self.spec_view()),
         ) {
@@ -1471,13 +1754,13 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::SetOutsideLimit { deployment, gpu, bytes }),
     {
-        if !set_u32_contains(&self.gpu_locations, gpu) {
+        if !vec_set_contains(&self.gpu_locations, gpu) {
             self.refuse(Refusal::NotAllocated);
             return;
         }
         let ghost pre_s = self.spec_view();
         if bytes > 0 {
-            match Self::worker_outside_bytes_checked(&self.procs, &self.lost, Ghost(pre_s), deployment, gpu) {
+            match self.worker_outside_bytes_checked(None, None, Ghost(pre_s), deployment, gpu) {
                 Some(u) if u <= bytes => {}
                 _ => {
                     self.refuse(Refusal::OutsideExceeded);
@@ -1927,8 +2210,8 @@ impl DeviceStorage {
             if t.writer == Some(p) {
                 t.writer = None;
             }
-            set_u64_remove(&mut t.standby, p);
-            set_u64_remove(&mut t.wrote, p);
+            vec_set_remove(&mut t.standby, p);
+            vec_set_remove(&mut t.wrote, p);
             proof {
                 assert(self.storages.map_view().dom() =~= self.storages.dom_spec());
                 assert(t.spec_view() == unfence(after_procs.tensors[x], p));
@@ -2050,7 +2333,7 @@ impl DeviceStorage {
                     claim: src.claim,
                     alive: src.alive,
                     shoot: src.shoot,
-                    reservations: clone_slot_map(&src.reservations),
+                    reservations: copy_vec(&src.reservations),
                 };
                 proof {
                     lemma_kv_dom_finite(kept@);

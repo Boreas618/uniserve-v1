@@ -1,5 +1,5 @@
 //! Specification of the context layer: contents and keys, steps in flight, the inductive
-//! invariant, the safety properties C1–C12, and one `spec fn` per `Contexts.tla` action.
+//! invariant, the safety properties C1–C16, and one `spec fn` per `Contexts.tla` action.
 //!
 //! The layer speaks positions only. A request's cell of a block is `Empty`, `Own` (positions
 //! private to the request, whose pages the buffer pool places) or `Shared(digest)` (the shared
@@ -647,7 +647,7 @@ pub(crate) proof fn lemma_block_slot_roundtrip(k: int, j: int, b: int)
 }
 
 // ---------------------------------------------------------------------------
-// The state's invariant and the safety properties C1–C12
+// The state's invariant and the safety properties C1–C16
 // ---------------------------------------------------------------------------
 
 /// Every private position, value and shared reference of `req` is gone (`Empty`, `NoLive`).
@@ -736,6 +736,11 @@ impl Contexts {
     /// Whether group `g` knows a shared block under the digest `bytes` (`Found`).
     pub open(crate) spec fn found(&self, g: int, bytes: Seq<u8>) -> bool {
         exists|d: Key| d.0@ == bytes && #[trigger] self.has(g, d)
+    }
+
+    /// Whether group `g` knows a tail shared block (`KeyForm::Tail`) under the digest `bytes`.
+    pub open(crate) spec fn found_tail(&self, g: int, bytes: Seq<u8>) -> bool {
+        exists|d: Key| d.0@ == bytes && #[trigger] self.has(g, d) && self.entry(g, d).form == KeyForm::Tail
     }
 
     /// Whether request `r` holds the shared block under digest `d` (`Holds`).
@@ -1024,22 +1029,75 @@ impl Contexts {
     }
 
     /// Per-group holder refcount invariant tying `held` (exec counts) to `holders` (ghost sets).
+    /// Every recorded cell lies inside `0..reqs × 0..decls × 0..indices`, whose product stays
+    /// below `u128::MAX` under `cells_fit(reqs, decls)` and `indices <= usize::MAX`, so a holder
+    /// count never saturates.
+    #[verifier::opaque]
     pub open(crate) spec fn group_held_ok(
-        held: DenseMap<Key, usize>,
+        held: DenseMap<Key, u128>,
         holders: Map<Key, Set<(int, int, int)>>,
+        reqs: int,
+        decls: int,
+        indices: int,
     ) -> bool {
         &&& held.wf()
+        &&& 0 <= indices <= usize::MAX as int
+        &&& Self::cells_fit(reqs, decls)
         &&& forall|d: Key| #[trigger] holders.dom().contains(d) ==> {
             let s = holders[d];
             &&& s.finite()
             &&& held.map_view().contains_key(d)
-            &&& {
-                let cnt = held.map_view()[d];
-                &&& cnt >= 1
-                &&& (cnt < usize::MAX ==> s.len() > 0 && cnt as nat == s.len())
-            }
+            &&& held.map_view()[d] >= 1
+            &&& held.map_view()[d] as nat == s.len()
+            &&& forall|cell: (int, int, int)| #[trigger] s.contains(cell) ==>
+                0 <= cell.0 < reqs && 0 <= cell.1 < decls && 0 <= cell.2 < indices
         }
         &&& forall|d: Key| #[trigger] held.map_view().contains_key(d) ==> holders.dom().contains(d)
+    }
+
+    /// The `(version, context)` the named shared block under `d` counts under in `unheld_named`;
+    /// `None` for a digest the group does not know or knows without a pool identity.
+    pub open(crate) spec fn named_at(shared: Map<Key, Shared>, d: Key) -> Option<(usize, usize)> {
+        if shared.contains_key(d) && shared[d].id.is_some() {
+            Some((shared[d].ver, shared[d].ctx))
+        } else {
+            None
+        }
+    }
+
+    /// The named shared blocks of a group under `(version, context)` `at` that no running
+    /// request's cell holds (`held` counts no holder of them).
+    pub open(crate) spec fn unheld_of(
+        shared: Map<Key, Shared>,
+        held: Map<Key, u128>,
+        at: (usize, usize),
+    ) -> Set<Key> {
+        shared.dom().filter(|d: Key| Self::named_at(shared, d) == Some(at) && !held.contains_key(d))
+    }
+
+    /// The count `unheld` keeps for `at`, zero when it keeps none.
+    pub open(crate) spec fn count_at(unheld: Map<(usize, usize), usize>, at: (usize, usize)) -> nat {
+        if unheld.contains_key(at) { unheld[at] as nat } else { 0 }
+    }
+
+    /// Per-group invariant of `unheld_named`: it counts, per `(version, context)`, exactly the
+    /// named shared blocks no running request holds (`unheld_of`), and keeps no zero count.
+    #[verifier::opaque]
+    pub open(crate) spec fn group_unheld_ok(
+        unheld: DenseMap<(usize, usize), usize>,
+        shared: Map<Key, Shared>,
+        held: Map<Key, u128>,
+    ) -> bool {
+        &&& unheld.wf()
+        &&& forall|at: (usize, usize)|
+            #[trigger] Self::unheld_of(shared, held, at).len() == Self::count_at(unheld.map_view(), at)
+        &&& forall|at: (usize, usize)| #[trigger] unheld.map_view().contains_key(at) ==> unheld.map_view()[at] >= 1
+    }
+
+    /// `requests * contexts <= usize::MAX`, so across `indices <= usize::MAX` blocks every shared
+    /// block's holder count stays strictly below `u128::MAX` and never saturates.
+    pub open(crate) spec fn cells_fit(requests: int, contexts: int) -> bool {
+        requests * contexts <= usize::MAX as int
     }
 
     /// Per-group agreement between the ghost holder sets and running requests' tables.
@@ -1066,10 +1124,21 @@ impl Contexts {
         &&& self.holders@.len() == self.shared@.len()
         &&& self.unheld_named@.len() == self.shared@.len()
         &&& forall|g: int| 0 <= g < self.shared@.len() ==> {
-            &&& Self::group_held_ok(#[trigger] self.held@[g], self.holders@[g])
+            &&& Self::group_held_ok(
+                #[trigger] self.held@[g],
+                self.holders@[g],
+                self.reqs@.len() as int,
+                self.decls@.len() as int,
+                self.num_indices as int,
+            )
             &&& self.group_holders_match(g, self.holders@[g])
         }
-        &&& forall|g: int| 0 <= g < self.shared@.len() ==> (#[trigger] self.unheld_named@[g]).wf()
+        &&& forall|g: int| 0 <= g < self.shared@.len() ==> Self::group_unheld_ok(
+            #[trigger] self.unheld_named@[g],
+            self.shared@[g].map_view(),
+            self.held@[g].map_view(),
+        )
+        &&& Self::cells_fit(self.reqs@.len() as int, self.decls@.len() as int)
     }
 
     /// O(1) active-snapshot index invariant: for every running request and overwritten context
@@ -1088,11 +1157,95 @@ impl Contexts {
         }
     }
 
+    /// Precomputed-digest invariant: any `Digests` carried by a request belongs to a waiting
+    /// request and matches its isolation key, record, placeholders, and block size.
+    #[verifier::opaque]
+    pub open(crate) spec fn digests_inv(&self) -> bool {
+        forall|r: int| 0 <= r < self.reqs@.len() ==> match (#[trigger] self.reqs@[r]).digests {
+            Some(d) => {
+                &&& self.reqs@[r].state == RequestState::Waiting
+                &&& d.spec_for(
+                    self.reqs@[r].salt@,
+                    self.reqs@[r].rec@,
+                    self.reqs@[r].inputs@,
+                    self.block_size as nat,
+                )
+            },
+            None => true,
+        }
+    }
+
+    /// Postcondition of [`Contexts::tier_hits`]: empty on invalid/non-waiting/skip-cache/empty-tier
+    /// requests, and every returned `(c, idx, x)` is a valid cell missing from the request's group,
+    /// present in `self.tier`, and carrying the exact cryptographic digest of its block or snapshot.
+    pub open(crate) spec fn spec_tier_hits_ok(&self, request: usize, hits: Seq<(usize, usize, Key)>) -> bool {
+        &&& (request >= self.reqs@.len()
+            || self.tier.keys_spec().len() == 0
+            || self.reqs@[request as int].state != RequestState::Waiting
+            || self.reqs@[request as int].skip_reading_prefix_cache)
+            ==> hits.len() == 0
+        &&& forall|i: int| 0 <= i < hits.len() ==> {
+            let (c, idx, x) = #[trigger] hits[i];
+            &&& (request as int) < self.reqs@.len()
+            &&& self.reqs@[request as int].state == RequestState::Waiting
+            &&& !self.reqs@[request as int].skip_reading_prefix_cache
+            &&& 0 <= c < self.decls@.len()
+            &&& (idx as int) < self.num_indices as int
+            &&& !self.has(self.reqs@[request as int].group as int, x)
+            &&& self.tier.map_view().contains_key(x)
+            &&& (self.decls@[c as int].kind == Kind::Append ==>
+                x.0@ == spec_block_digest(
+                    self.ver as nat,
+                    c as nat,
+                    self.decls@[c as int].by_content,
+                    self.decls@[c as int].after as nat,
+                    self.reqs@[request as int].salt@,
+                    self.reqs@[request as int].rec@,
+                    self.reqs@[request as int].inputs@,
+                    idx as int,
+                    self.block_size as nat,
+                ))
+            &&& (self.decls@[c as int].kind == Kind::Overwrite ==>
+                x.0@ == spec_snap_digest(
+                    self.ver as nat,
+                    c as nat,
+                    self.reqs@[request as int].salt@,
+                    self.reqs@[request as int].rec@,
+                    self.reqs@[request as int].inputs@,
+                    (idx as int + 1) * (self.block_size as int),
+                    self.block_size as nat,
+                ))
+        }
+    }
+
+    /// Exact set of `KeyForm::Tail` digests in one group's shared catalogue.
+    pub open(crate) spec fn group_tails_of(shared: Map<Key, Shared>) -> Set<Key> {
+        shared.dom().filter(|d: Key| shared[d].form == KeyForm::Tail)
+    }
+
+    /// O(1) per-group tail count invariant (`tail_count[g] == |group_tails_of(shared[g])|`).
+    #[verifier::opaque]
+    pub open(crate) spec fn tail_count_inv(&self) -> bool {
+        &&& self.tail_count@.len() == self.shared@.len()
+        &&& forall|g: int| 0 <= g < self.shared@.len() ==>
+            #[trigger] self.tail_count@[g] as nat == Self::group_tails_of(self.shared@[g].map_view()).len()
+    }
+
+    /// O(1) free-slot lower-bound invariant: no slot below `free_hint` is `Free`.
+    #[verifier::opaque]
+    pub open(crate) spec fn free_hint_inv(&self) -> bool {
+        &&& self.free_hint <= self.reqs@.len()
+        &&& forall|i: int| 0 <= i < self.free_hint as int ==> (#[trigger] self.reqs@[i]).state != RequestState::Free
+    }
+
     /// Combined O(1) index invariants kept alongside `state_wf`.
     pub open(crate) spec fn index_wf(&self) -> bool {
         &&& self.id_index_inv()
         &&& self.held_inv()
         &&& self.snap_slot_inv()
+        &&& self.digests_inv()
+        &&& self.tail_count_inv()
+        &&& self.free_hint_inv()
     }
 
     pub open(crate) spec fn wf(&self) -> bool {
@@ -1238,6 +1391,23 @@ impl Contexts {
             #[trigger] self.has(g, d)
             && self.entry(g, d).form != KeyForm::Content ==>
             self.ever@.contains(self.entry(g, d).tokens@)
+    }
+
+    /// C14 (`Windowed`): a running request holds no shared block of a windowed appended context
+    /// whose positions have all left its window.
+    pub open(crate) spec fn windowed(&self) -> bool {
+        let b = self.block_size as int;
+        forall|r: int, c: int, k: int|
+            0 <= r < self.reqs@.len()
+            && (#[trigger] self.reqs@[r]).state == RequestState::Running
+            && 0 <= c < self.decls@.len()
+            && self.decls@[c].kind == Kind::Append
+            && self.decls@[c].window > 0
+            && 0 <= k < self.num_indices as int
+            ==> match #[trigger] self.reqs@[r].tab@[c]@[k] {
+                Cell::Shared(_) => (k + 1) * b + (self.decls@[c].window as int) > self.reqs@[r].n as int,
+                _ => true,
+            }
     }
 
     /// C15 (`SaltIsolated`): every shared block a running request holds is named by the digest
@@ -1417,7 +1587,9 @@ pub open(crate) spec fn spec_add_request(
     &&& if r < pre.reqs@.len() {
         post.reqs@.len() == pre.reqs@.len()
     } else {
-        pre.reqs@.len() < usize::MAX as int && post.reqs@.len() == pre.reqs@.len() + 1
+        &&& pre.reqs@.len() < usize::MAX as int
+        &&& Contexts::cells_fit((pre.reqs@.len() + 1) as int, pre.decls@.len() as int)
+        &&& post.reqs@.len() == pre.reqs@.len() + 1
     }
     &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && rr != r ==> (#[trigger] post.reqs@[rr]) == pre.reqs@[rr]
     &&& ({
@@ -1475,7 +1647,7 @@ pub open(crate) spec fn spec_tail_hit(s: Contexts, r: int, g: int, e: int) -> bo
     &&& spec_tail_capable(s)
     &&& !p.skip_reading_prefix_cache
     &&& forall|c: int| 0 <= c < s.decls@.len() ==>
-        s.found(g, #[trigger] spec_tail_digest(s.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
+        s.found_tail(g, #[trigger] spec_tail_digest(s.ver as nat, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
 }
 
 /// `Contexts.tla` `Admit(r)`: maps the deepest block-aligned prefix `d` every context reaches,
@@ -1759,6 +1931,7 @@ pub open(crate) spec fn spec_placed(pre: Contexts, post: Contexts, r: usize, thr
             &&& t.placed
             &&& t.bound == s.bound
             &&& t.asked == s.asked
+            &&& t.pipelined == s.pipelined
             &&& t.forwarded == s.forwarded
             &&& t.base == s.base
             &&& t.top == s.top
@@ -1903,6 +2076,7 @@ pub open(crate) spec fn spec_forward(pre: Contexts, post: Contexts, r: usize, to
             &&& forall|j: int| 0 <= j < p.steps@.len() && j != i ==> #[trigger] q.steps@[j] == p.steps@[j]
             &&& t.bound == s.bound
             &&& t.asked == s.asked
+            &&& t.pipelined == s.pipelined
             &&& t.placed
             &&& t.forwarded
             &&& t.base as int == base
@@ -2290,6 +2464,7 @@ pub open(crate) spec fn spec_commit(pre: Contexts, post: Contexts, r: usize, sna
         &&& q.rec@ == r2
         &&& q.inputs@ == p.inputs@
         &&& q.salt@ == p.salt@
+        &&& q.skip_reading_prefix_cache == p.skip_reading_prefix_cache
         &&& q.no_write == p.no_write
         &&& q.group == p.group
         &&& spec_chain_ok(q, pre.block_size as nat)
@@ -2648,6 +2823,7 @@ pub open(crate) spec fn spec_replace(pre: Contexts, post: Contexts, decls: Optio
     &&& forall|g: int| 0 <= g < post.shared@.len() ==> (#[trigger] post.shared@[g]).wf()
     &&& post.decls@ == nd
     &&& forall|c: int| 0 <= c < post.decls@.len() ==> pre.decl_ok(#[trigger] post.decls@[c])
+    &&& Contexts::cells_fit(pre.reqs@.len() as int, nd.len() as int)
     &&& (pre.ver as int) < usize::MAX as int
     &&& post.ver == pre.ver + 1
     &&& post.ever@ == pre.ever@
@@ -2681,7 +2857,8 @@ pub open(crate) spec fn spec_replace_enabled(pre: Contexts, decls: Option<Seq<Co
     &&& (pre.ver as int) < usize::MAX as int
     &&& forall|r: int| 0 <= r < pre.reqs@.len() ==> (#[trigger] pre.reqs@[r]).steps@.len() == 0
     &&& match decls {
-        Some(ds) => spec_decls_ok(pre, ds),
+        Some(ds) => spec_decls_ok(pre, ds)
+            && Contexts::cells_fit(pre.reqs@.len() as int, ds.len() as int),
         None => true,
     }
 }
@@ -2716,6 +2893,7 @@ pub open(crate) spec fn spec_move(pre: Contexts, post: Contexts, r: usize, group
         &&& q.rec@ == p.rec@
         &&& q.inputs@ == p.inputs@
         &&& q.salt@ == p.salt@
+        &&& q.skip_reading_prefix_cache == p.skip_reading_prefix_cache
         &&& q.no_write == p.no_write
         &&& q.chain@ == p.chain@
         &&& q.steps@.len() == 0
@@ -2783,6 +2961,8 @@ pub open(crate) spec fn spec_forget(pre: Contexts, post: Contexts, r: usize) -> 
         &&& q.n == 0
         &&& q.group == p.group
         &&& q.rec@.len() == 0
+        &&& q.inputs@.len() == 0
+        &&& q.salt@.len() == 0
         &&& q.chain@.len() == 0
         &&& q.steps@.len() == 0
         &&& spec_same_cells(q, p)

@@ -202,25 +202,7 @@ impl<I> Registry<I> {
         let new_t = post.view_interface(iface_b);
         assert(old_t.dom().contains(key_b));
         assert(new_t =~= old_t.insert(key_b, old_t[key_b].push(imp)));
-        assert forall|other: SpecPath| !(other =~= iface_b) implies
-            post.view_interface(other) =~= pre.view_interface(other)
-        by {
-            if exists|k: int| 0 <= k < pre.table@.len() && pre.table@[k].iface_bytes() =~= other {
-                let k = choose|k: int| 0 <= k < pre.table@.len() && pre.table@[k].iface_bytes() =~= other;
-                assert(k != ii);
-                pre.lemma_view_interface_at(k);
-                post.lemma_view_interface_at(k);
-                assert(post.table@[k] == pre.table@[k]);
-            } else {
-                assert forall|k: int| 0 <= k < post.table@.len() implies
-                    !(post.table@[k].iface_bytes() =~= other)
-                by {
-                    if k != ii {
-                        assert(post.table@[k] == pre.table@[k]);
-                    }
-                };
-            }
-        };
+        Self::lemma_other_ifaces_same_slot(pre, post, ii);
     }
 
     pub(super) proof fn lemma_other_ifaces_same_slot(

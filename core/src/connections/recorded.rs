@@ -102,6 +102,7 @@ pub fn write(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
     Output::Write(Write {
         connection,
         offset,
+        pos: 0,
         bytes,
     })
 }

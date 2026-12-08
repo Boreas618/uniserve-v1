@@ -26,11 +26,11 @@ use super::arena::{Arenas, LedgerState};
 use super::blocks_disjoint;
 use super::lends::Import;
 use super::machine::{Output, SpanEvent};
-use super::pages::{Continuation, PageTable, Placing};
+use super::pages::{Continuation, PageTable, Placing, UnpublishedItem, UnpublishedKey};
 use super::region::{Region, Run, runs_overlap};
 #[cfg(verus_keep_ghost)]
 use super::table_sorted;
-use super::util::{Queue, push_u64};
+use super::util::push_u64;
 #[cfg(verus_keep_ghost)]
 use super::util::{range_end_spec, ranges_wf};
 use super::{
@@ -89,6 +89,10 @@ pub struct Snapshot {
     pub(crate) dual_borrowed: Vec<(u8, u8, u64, u64)>,
     /// Units past `reserved` mapped by each open session `(client, region)` for device regions.
     pub(crate) mapped: Vec<((ClientId, u8), u32)>,
+    /// Deferred dual-arena publish retry entries `(key, item)` (`S9-008`), defaulting to empty for
+    /// older v16 snapshots.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub(crate) unpublished: Vec<(UnpublishedKey, UnpublishedItem)>,
 }
 
 // -------------------------------------------------------------------------
@@ -167,6 +171,7 @@ pub ghost struct PoolState {
     pub(crate) next_set: usize,
     pub(crate) dual_borrowed: Seq<(u8, u8, u64, u64)>,
     pub(crate) mapped: Map<(ClientId, u8), u32>,
+    pub(crate) unpublished: Map<UnpublishedKey, UnpublishedItem>,
 }
 
 /// The map a list of pairs states: a later pair of a key replaces an earlier one.
@@ -306,6 +311,7 @@ impl Snapshot {
             next_set: self.next_set,
             dual_borrowed: self.dual_borrowed@,
             mapped: pairs_map(self.mapped@),
+            unpublished: pairs_map(self.unpublished@),
         }
     }
 }
@@ -349,6 +355,7 @@ impl BufferPool {
             next_set: self.next_set,
             dual_borrowed: self.dual_borrowed@,
             mapped: self.mapped.map_view(),
+            unpublished: self.unpublished.map_view(),
         }
     }
 
@@ -396,6 +403,7 @@ impl BufferPool {
         &&& self.next_set == other.next_set
         &&& self.dual_borrowed == other.dual_borrowed
         &&& self.mapped == other.mapped
+        &&& self.unpublished == other.unpublished
     }
 }
 
@@ -481,15 +489,15 @@ fn pairs_into_map<K: TableKey, V>(pairs: Vec<(K, V)>) -> (res: DenseMap<K, V>)
     map
 }
 
-/// Moves a vector of items into a fresh [`Queue`] in original order.
-fn vec_into_queue<T>(items: Vec<T>) -> (res: Queue<T>)
+/// Moves a vector of items into a fresh [`FifoQueue`] in original order.
+fn vec_into_queue<T>(items: Vec<T>) -> (res: FifoQueue<T>)
     ensures
         res.wf(),
         res.view() == items@,
 {
     let ghost orig = items@;
     let mut rev = vec_reverse(items);
-    let mut q: Queue<T> = Queue::new();
+    let mut q: FifoQueue<T> = FifoQueue::new();
     let mut i: usize = 0;
     while rev.len() > 0
         invariant
@@ -1111,25 +1119,199 @@ pub(crate) open spec fn run_fits(regions: Seq<Region>, run: Run) -> bool {
     &&& regions[run.region as int].outside_set().disjoint(run.unit_set())
 }
 
-/// The units of the runs before `(b, k)`, by region.
-pub(crate) open spec fn units_before(
-    blocks: Seq<Option<Block>>,
-    b: int,
-    k: int,
-    r: u8,
-    u: u32,
-) -> bool {
-    exists|b1: int, k1: int|
-        #![trigger run_of(blocks, b1, k1)]
-        has_run(blocks, b1, k1)
-            && run_before(b1, k1, b, k)
-            && run_of(blocks, b1, k1).region == r
-            && run_of(blocks, b1, k1).first as int <= u as int
-            && (u as int) < run_of(blocks, b1, k1).end_spec()
+/// Spec predicate: whether entry `e` appears in `s`.
+pub(crate) open spec fn run_entry_in_seq(s: Seq<(Run, usize, usize)>, e: (Run, usize, usize)) -> bool {
+    exists|j: int| 0 <= j < s.len() && s[j] == e
+}
+
+/// Bottom-up O(R log R) merge sort of `(Run, block_idx, run_idx)` by `(run.region, run.first)`,
+/// preserving exact membership in both directions (`S9-011`).
+fn sort_run_entries(items: &mut Vec<(Run, usize, usize)>)
+    ensures
+        final(items)@.len() == old(items)@.len(),
+        forall|k: int| 0 <= k < old(items)@.len()
+            ==> run_entry_in_seq(final(items)@, #[trigger] old(items)@[k]),
+        forall|k: int| 0 <= k < final(items)@.len()
+            ==> run_entry_in_seq(old(items)@, #[trigger] final(items)@[k]),
+{
+    let n = items.len();
+    if n <= 1 {
+        proof {
+            assert forall|k: int| 0 <= k < items@.len() implies run_entry_in_seq(items@, #[trigger] old(items)@[k]) by {
+                assert(items@[k] == old(items)@[k]);
+            };
+            assert forall|k: int| 0 <= k < items@.len() implies run_entry_in_seq(old(items)@, #[trigger] items@[k]) by {
+                assert(old(items)@[k] == items@[k]);
+            };
+        }
+        return;
+    }
+    proof {
+        assert forall|k: int| 0 <= k < items@.len() implies run_entry_in_seq(items@, #[trigger] old(items)@[k]) by {
+            assert(items@[k] == old(items)@[k]);
+        };
+        assert forall|k: int| 0 <= k < items@.len() implies run_entry_in_seq(old(items)@, #[trigger] items@[k]) by {
+            assert(old(items)@[k] == items@[k]);
+        };
+    }
+    let mut width: usize = 1;
+    while width < n
+        invariant
+            items@.len() == n,
+            n == old(items)@.len(),
+            width >= 1,
+            forall|k: int| 0 <= k < n ==> run_entry_in_seq(items@, #[trigger] old(items)@[k]),
+            forall|k: int| 0 <= k < n ==> run_entry_in_seq(old(items)@, #[trigger] items@[k]),
+        decreases if n > width { n - width } else { 0 },
+    {
+        let mut out: Vec<(Run, usize, usize)> = Vec::with_capacity(n);
+        let mut left: usize = 0;
+        while left < n
+            invariant
+                items@.len() == n,
+                n == old(items)@.len(),
+                out@.len() == left,
+                0 <= left <= n,
+                width >= 1,
+                forall|k: int| 0 <= k < n ==> run_entry_in_seq(items@, #[trigger] old(items)@[k]),
+                forall|k: int| 0 <= k < n ==> run_entry_in_seq(old(items)@, #[trigger] items@[k]),
+                forall|k: int| 0 <= k < left ==> run_entry_in_seq(out@, #[trigger] items@[k]),
+                forall|k: int| 0 <= k < out@.len() ==> run_entry_in_seq(old(items)@, #[trigger] out@[k]),
+            decreases n - left,
+        {
+            let mid = if width < n - left { left + width } else { n };
+            let right = if width < n - mid { mid + width } else { n };
+            let mut a = left;
+            let mut b = mid;
+            while a < mid && b < right
+                invariant
+                    items@.len() == n,
+                    n == old(items)@.len(),
+                    left <= a <= mid <= b <= right <= n,
+                    out@.len() == left + (a - left) + (b - mid),
+                    forall|k: int| 0 <= k < n ==> run_entry_in_seq(items@, #[trigger] old(items)@[k]),
+                    forall|k: int| 0 <= k < n ==> run_entry_in_seq(old(items)@, #[trigger] items@[k]),
+                    forall|k: int| (0 <= k < a || (mid <= k < b)) ==> run_entry_in_seq(out@, #[trigger] items@[k]),
+                    forall|k: int| 0 <= k < out@.len() ==> run_entry_in_seq(old(items)@, #[trigger] out@[k]),
+                decreases (mid - a) + (right - b),
+            {
+                let x = items[a];
+                let y = items[b];
+                if x.0.region > y.0.region || (x.0.region == y.0.region && x.0.first > y.0.first) {
+                    let ghost prev_out = out@;
+                    out.push(y);
+                    proof {
+                        assert forall|k: int| (0 <= k < a || (mid <= k < b + 1))
+                            implies run_entry_in_seq(out@, #[trigger] items@[k])
+                        by {
+                            if k == b as int {
+                                assert(out@[prev_out.len() as int] == items@[b as int]);
+                            } else {
+                                assert(run_entry_in_seq(prev_out, items@[k]));
+                                let j = choose|j: int| 0 <= j < prev_out.len() && prev_out[j] == items@[k];
+                                assert(out@[j] == items@[k]);
+                            }
+                        };
+                    }
+                    b = b + 1;
+                } else {
+                    let ghost prev_out = out@;
+                    out.push(x);
+                    proof {
+                        assert forall|k: int| (0 <= k < a + 1 || (mid <= k < b))
+                            implies run_entry_in_seq(out@, #[trigger] items@[k])
+                        by {
+                            if k == a as int {
+                                assert(out@[prev_out.len() as int] == items@[a as int]);
+                            } else {
+                                assert(run_entry_in_seq(prev_out, items@[k]));
+                                let j = choose|j: int| 0 <= j < prev_out.len() && prev_out[j] == items@[k];
+                                assert(out@[j] == items@[k]);
+                            }
+                        };
+                    }
+                    a = a + 1;
+                }
+            }
+            while a < mid
+                invariant
+                    items@.len() == n,
+                    n == old(items)@.len(),
+                    left <= a <= mid <= b <= right <= n,
+                    out@.len() == left + (a - left) + (b - mid),
+                    forall|k: int| 0 <= k < n ==> run_entry_in_seq(items@, #[trigger] old(items)@[k]),
+                    forall|k: int| 0 <= k < n ==> run_entry_in_seq(old(items)@, #[trigger] items@[k]),
+                    forall|k: int| (0 <= k < a || (mid <= k < b)) ==> run_entry_in_seq(out@, #[trigger] items@[k]),
+                    forall|k: int| 0 <= k < out@.len() ==> run_entry_in_seq(old(items)@, #[trigger] out@[k]),
+                decreases mid - a,
+            {
+                let ghost prev_out = out@;
+                out.push(items[a]);
+                proof {
+                    assert forall|k: int| (0 <= k < a + 1 || (mid <= k < b))
+                        implies run_entry_in_seq(out@, #[trigger] items@[k])
+                    by {
+                        if k == a as int {
+                            assert(out@[prev_out.len() as int] == items@[a as int]);
+                        } else {
+                            assert(run_entry_in_seq(prev_out, items@[k]));
+                            let j = choose|j: int| 0 <= j < prev_out.len() && prev_out[j] == items@[k];
+                            assert(out@[j] == items@[k]);
+                        }
+                    };
+                }
+                a = a + 1;
+            }
+            while b < right
+                invariant
+                    items@.len() == n,
+                    n == old(items)@.len(),
+                    left <= a == mid <= b <= right <= n,
+                    out@.len() == left + (a - left) + (b - mid),
+                    forall|k: int| 0 <= k < n ==> run_entry_in_seq(items@, #[trigger] old(items)@[k]),
+                    forall|k: int| 0 <= k < n ==> run_entry_in_seq(old(items)@, #[trigger] items@[k]),
+                    forall|k: int| 0 <= k < b ==> run_entry_in_seq(out@, #[trigger] items@[k]),
+                    forall|k: int| 0 <= k < out@.len() ==> run_entry_in_seq(old(items)@, #[trigger] out@[k]),
+                decreases right - b,
+            {
+                let ghost prev_out = out@;
+                out.push(items[b]);
+                proof {
+                    assert forall|k: int| 0 <= k < b + 1
+                        implies run_entry_in_seq(out@, #[trigger] items@[k])
+                    by {
+                        if k == b as int {
+                            assert(out@[prev_out.len() as int] == items@[b as int]);
+                        } else {
+                            assert(run_entry_in_seq(prev_out, items@[k]));
+                            let j = choose|j: int| 0 <= j < prev_out.len() && prev_out[j] == items@[k];
+                            assert(out@[j] == items@[k]);
+                        }
+                    };
+                }
+                b = b + 1;
+            }
+            left = right;
+        }
+        proof {
+            let ghost prev_items = items@;
+            assert forall|k: int| 0 <= k < n implies run_entry_in_seq(out@, #[trigger] old(items)@[k]) by {
+                assert(run_entry_in_seq(prev_items, old(items)@[k]));
+                let j = choose|j: int| 0 <= j < n && prev_items[j] == old(items)@[k];
+                assert(run_entry_in_seq(out@, prev_items[j]));
+            };
+        }
+        *items = out;
+        if width > n - width {
+            break;
+        }
+        width = width + width;
+    }
 }
 
 /// Whether every block's runs lie in their regions' spans apart from the regions' free and
-/// outside runs, and no two runs of the blocks share a unit; every region is well formed.
+/// outside runs, and no two runs of the blocks share a unit; runs in O(|runs| log |runs|) time
+/// and O(|runs|) memory via sorted interval sweep (`S9-011`).
 fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
     requires
         regions@.len() <= 255,
@@ -1143,66 +1325,47 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
         },
         ok ==> blocks_disjoint(blocks@),
 {
-    let mut seen: DenseMap<(u8, u32), bool> = DenseMap::new();
+    let mut entries: Vec<(Run, usize, usize)> = Vec::new();
     let mut b: usize = 0;
     while b < blocks.len()
         invariant
             regions@.len() <= 255,
             forall|i: int| 0 <= i < regions@.len() ==> (#[trigger] regions@[i]).wf(i as u8),
             forall|x: int| 0 <= x < blocks@.len() ==> (#[trigger] blocks@[x]).is_some(),
+            forall|x: int| 0 <= x < b ==> (#[trigger] blocks@[x]).unwrap().runs@.len() <= usize::MAX,
             0 <= b <= blocks@.len(),
-            seen.wf(),
-            forall|r: u8, u: u32|
-                seen.dom_spec().contains((r, u)) <==> units_before(blocks@, b as int, 0, r, u),
             forall|b1: int, k1: int|
                 #![trigger run_of(blocks@, b1, k1)]
-                has_run(blocks@, b1, k1) && run_before(b1, k1, b as int, 0)
-                    ==> run_fits(regions@, run_of(blocks@, b1, k1)),
-            forall|b1: int, k1: int, b2: int, k2: int|
-                #![trigger run_of(blocks@, b1, k1), run_of(blocks@, b2, k2)]
-                has_run(blocks@, b1, k1)
-                    && has_run(blocks@, b2, k2)
-                    && run_before(b1, k1, b as int, 0)
-                    && run_before(b2, k2, b as int, 0)
-                    && (b1 != b2 || k1 != k2)
-                    && run_of(blocks@, b1, k1).region == run_of(blocks@, b2, k2).region
-                    ==> run_of(blocks@, b1, k1)
-                        .unit_set()
-                        .disjoint(run_of(blocks@, b2, k2).unit_set()),
+                has_run(blocks@, b1, k1) && run_before(b1, k1, b as int, 0) ==> {
+                    &&& run_fits(regions@, run_of(blocks@, b1, k1))
+                    &&& run_entry_in_seq(entries@, (run_of(blocks@, b1, k1), b1 as usize, k1 as usize))
+                },
+            forall|p: int| 0 <= p < entries@.len() ==> run_fits(regions@, (#[trigger] entries@[p]).0),
         decreases blocks@.len() - b,
     {
         let block = match &blocks[b] {
             Some(block) => block,
             None => return false,
         };
+        let _block_runs_len = block.runs.len();
         let mut k: usize = 0;
         while k < block.runs.len()
             invariant
                 regions@.len() <= 255,
                 forall|i: int| 0 <= i < regions@.len() ==> (#[trigger] regions@[i]).wf(i as u8),
                 forall|x: int| 0 <= x < blocks@.len() ==> (#[trigger] blocks@[x]).is_some(),
+                forall|x: int| 0 <= x < b ==> (#[trigger] blocks@[x]).unwrap().runs@.len() <= usize::MAX,
                 0 <= b < blocks@.len(),
                 blocks@[b as int] == Some(*block),
+                block.runs@.len() <= usize::MAX,
                 0 <= k <= block.runs@.len(),
-                seen.wf(),
-                forall|r: u8, u: u32|
-                    seen.dom_spec().contains((r, u))
-                        <==> units_before(blocks@, b as int, k as int, r, u),
                 forall|b1: int, k1: int|
                     #![trigger run_of(blocks@, b1, k1)]
-                    has_run(blocks@, b1, k1) && run_before(b1, k1, b as int, k as int)
-                        ==> run_fits(regions@, run_of(blocks@, b1, k1)),
-                forall|b1: int, k1: int, b2: int, k2: int|
-                    #![trigger run_of(blocks@, b1, k1), run_of(blocks@, b2, k2)]
-                    has_run(blocks@, b1, k1)
-                        && has_run(blocks@, b2, k2)
-                        && run_before(b1, k1, b as int, k as int)
-                        && run_before(b2, k2, b as int, k as int)
-                        && (b1 != b2 || k1 != k2)
-                        && run_of(blocks@, b1, k1).region == run_of(blocks@, b2, k2).region
-                        ==> run_of(blocks@, b1, k1)
-                            .unit_set()
-                            .disjoint(run_of(blocks@, b2, k2).unit_set()),
+                    has_run(blocks@, b1, k1) && run_before(b1, k1, b as int, k as int) ==> {
+                        &&& run_fits(regions@, run_of(blocks@, b1, k1))
+                        &&& run_entry_in_seq(entries@, (run_of(blocks@, b1, k1), b1 as usize, k1 as usize))
+                    },
+                forall|p: int| 0 <= p < entries@.len() ==> run_fits(regions@, (#[trigger] entries@[p]).0),
             decreases block.runs@.len() - k,
         {
             let run = block.runs[k];
@@ -1224,123 +1387,123 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
             {
                 return false;
             }
-            let end = run.first + run.count;
-            let mut u: u32 = run.first;
-            while u < end
-                invariant
-                    run.first <= u <= end,
-                    end as int == run.end_spec(),
-                    seen.wf(),
-                    forall|r: u8, x: u32|
-                        seen.dom_spec().contains((r, x)) <==> (units_before(
-                            blocks@,
-                            b as int,
-                            k as int,
-                            r,
-                            x,
-                        ) || (r == run.region && run.first <= x && x < u)),
-                    forall|x: u32|
-                        run.first <= x < u ==> !units_before(
-                            blocks@,
-                            b as int,
-                            k as int,
-                            run.region,
-                            x,
-                        ),
-                decreases end - u,
-            {
-                if seen.contains_key(&(run.region, u)) {
-                    return false;
-                }
-                let ghost pre_seen = seen.dom_spec();
-                let _ = seen.insert((run.region, u), true);
-                proof {
-                    assert(seen.dom_spec() =~= pre_seen.insert((run.region, u)));
-                }
-                u = u + 1;
-            }
+            let ghost prev_entries = entries@;
+            entries.push((run, b, k));
             proof {
-                let rk = run_of(blocks@, b as int, k as int);
                 assert forall|b1: int, k1: int|
                     #![trigger run_of(blocks@, b1, k1)]
-                    has_run(blocks@, b1, k1)
-                        && run_before(b1, k1, b as int, k as int)
-                        && run_of(blocks@, b1, k1).region == rk.region
-                    implies run_of(blocks@, b1, k1).unit_set().disjoint(rk.unit_set())
+                    has_run(blocks@, b1, k1) && run_before(b1, k1, b as int, (k + 1) as int)
+                    implies (
+                        run_fits(regions@, run_of(blocks@, b1, k1))
+                        && run_entry_in_seq(entries@, (run_of(blocks@, b1, k1), b1 as usize, k1 as usize))
+                    )
                 by {
-                    let r1 = run_of(blocks@, b1, k1);
-                    assert forall|x: int| !(r1.unit_set().contains(x) && rk.unit_set().contains(x))
-                    by {
-                        if r1.unit_set().contains(x) && rk.unit_set().contains(x) {
-                            let xu = x as u32;
-                            assert(units_before(blocks@, b as int, k as int, rk.region, xu));
-                        }
-                    };
-                };
-                assert forall|r: u8, x: u32|
-                    seen.dom_spec().contains((r, x))
-                        <==> units_before(blocks@, b as int, (k + 1) as int, r, x)
-                by {
-                    if units_before(blocks@, b as int, (k + 1) as int, r, x) {
-                        let (b1, k1) = choose|b1: int, k1: int|
-                            #![trigger run_of(blocks@, b1, k1)]
-                            has_run(blocks@, b1, k1)
-                                && run_before(b1, k1, b as int, (k + 1) as int)
-                                && run_of(blocks@, b1, k1).region == r
-                                && run_of(blocks@, b1, k1).first as int <= x as int
-                                && (x as int) < run_of(blocks@, b1, k1).end_spec();
-                        if !(b1 == b as int && k1 == k as int) {
-                            assert(units_before(blocks@, b as int, k as int, r, x));
-                        }
-                    }
-                    if units_before(blocks@, b as int, k as int, r, x) {
-                        let (b1, k1) = choose|b1: int, k1: int|
-                            #![trigger run_of(blocks@, b1, k1)]
-                            has_run(blocks@, b1, k1)
-                                && run_before(b1, k1, b as int, k as int)
-                                && run_of(blocks@, b1, k1).region == r
-                                && run_of(blocks@, b1, k1).first as int <= x as int
-                                && (x as int) < run_of(blocks@, b1, k1).end_spec();
-                        assert(run_before(b1, k1, b as int, (k + 1) as int));
-                    }
-                    if r == run.region && run.first <= x && x < end {
-                        assert(has_run(blocks@, b as int, k as int));
-                        assert(run_before(b as int, k as int, b as int, (k + 1) as int));
+                    if b1 == b as int && k1 == k as int {
+                        assert(entries@[prev_entries.len() as int] == (run, b, k));
+                    } else {
+                        assert(run_before(b1, k1, b as int, k as int));
+                        let j = choose|j: int| 0 <= j < prev_entries.len()
+                            && prev_entries[j] == (run_of(blocks@, b1, k1), b1 as usize, k1 as usize);
+                        assert(entries@[j] == prev_entries[j]);
                     }
                 };
             }
             k = k + 1;
         }
+        b = b + 1;
+    }
+
+    let ghost unsorted = entries@;
+    sort_run_entries(&mut entries);
+    proof {
+        assert forall|p: int| 0 <= p < entries@.len() implies run_fits(regions@, (#[trigger] entries@[p]).0) by {
+            assert(run_entry_in_seq(unsorted, entries@[p]));
+            let q = choose|q: int| 0 <= q < unsorted.len() && unsorted[q] == entries@[p];
+            assert(run_fits(regions@, unsorted[q].0));
+        };
+        assert forall|b1: int, k1: int|
+            #![trigger run_of(blocks@, b1, k1)]
+            has_run(blocks@, b1, k1)
+            implies (
+                run_fits(regions@, run_of(blocks@, b1, k1))
+                && run_entry_in_seq(entries@, (run_of(blocks@, b1, k1), b1 as usize, k1 as usize))
+            )
+        by {
+            assert(run_before(b1, k1, blocks@.len() as int, 0));
+            let target = (run_of(blocks@, b1, k1), b1 as usize, k1 as usize);
+            assert(run_entry_in_seq(unsorted, target));
+            let q = choose|q: int| 0 <= q < unsorted.len() && unsorted[q] == target;
+            assert(run_entry_in_seq(entries@, unsorted[q]));
+        };
+    }
+
+    let mut i: usize = 1;
+    while i < entries.len()
+        invariant
+            1 <= i <= entries@.len() || entries@.len() == 0,
+            forall|p: int| 0 <= p < entries@.len() ==> run_fits(regions@, (#[trigger] entries@[p]).0),
+            forall|x: int, y: int|
+                0 <= x < y < i && y < entries@.len() ==> (
+                    (#[trigger] entries@[x]).0.region < (#[trigger] entries@[y]).0.region
+                    || (entries@[x].0.region == entries@[y].0.region
+                        && entries@[x].0.end_spec() <= entries@[y].0.first as int)
+                ),
+        decreases if entries@.len() > i { entries@.len() - i } else { 0 },
+    {
+        let prev = entries[i - 1].0;
+        let cur = entries[i].0;
+        if prev.region > cur.region {
+            return false;
+        }
+        if prev.region == cur.region && prev.first + prev.count > cur.first {
+            return false;
+        }
         proof {
-            assert forall|r: u8, x: u32|
-                seen.dom_spec().contains((r, x))
-                    <==> units_before(blocks@, (b + 1) as int, 0, r, x)
+            assert(prev.count > 0 && cur.count > 0);
+            assert forall|x: int, y: int|
+                0 <= x < y < i + 1 && y < entries@.len() implies (
+                    (#[trigger] entries@[x]).0.region < (#[trigger] entries@[y]).0.region
+                    || (entries@[x].0.region == entries@[y].0.region
+                        && entries@[x].0.end_spec() <= entries@[y].0.first as int)
+                )
             by {
-                if units_before(blocks@, (b + 1) as int, 0, r, x) {
-                    let (b1, k1) = choose|b1: int, k1: int|
-                        #![trigger run_of(blocks@, b1, k1)]
-                        has_run(blocks@, b1, k1)
-                            && run_before(b1, k1, (b + 1) as int, 0)
-                            && run_of(blocks@, b1, k1).region == r
-                            && run_of(blocks@, b1, k1).first as int <= x as int
-                            && (x as int) < run_of(blocks@, b1, k1).end_spec();
-                    assert(run_before(b1, k1, b as int, block.runs@.len() as int));
-                }
-                if units_before(blocks@, b as int, block.runs@.len() as int, r, x) {
-                    let (b1, k1) = choose|b1: int, k1: int|
-                        #![trigger run_of(blocks@, b1, k1)]
-                        has_run(blocks@, b1, k1)
-                            && run_before(b1, k1, b as int, block.runs@.len() as int)
-                            && run_of(blocks@, b1, k1).region == r
-                            && run_of(blocks@, b1, k1).first as int <= x as int
-                            && (x as int) < run_of(blocks@, b1, k1).end_spec();
-                    assert(run_before(b1, k1, (b + 1) as int, 0));
+                if y == i as int && x < (i - 1) as int {
+                    assert(entries@[x].0.region < prev.region
+                        || (entries@[x].0.region == prev.region && entries@[x].0.end_spec() <= prev.first as int));
+                    assert(prev.first < prev.end_spec());
                 }
             };
         }
-        b = b + 1;
+        i = i + 1;
     }
+
     proof {
+        assert forall|b1: int, k1: int, b2: int, k2: int|
+            #![trigger run_of(blocks@, b1, k1), run_of(blocks@, b2, k2)]
+            has_run(blocks@, b1, k1)
+                && has_run(blocks@, b2, k2)
+                && (b1 != b2 || k1 != k2)
+                && run_of(blocks@, b1, k1).region == run_of(blocks@, b2, k2).region
+            implies run_of(blocks@, b1, k1).unit_set().disjoint(run_of(blocks@, b2, k2).unit_set())
+        by {
+            let e1 = (run_of(blocks@, b1, k1), b1 as usize, k1 as usize);
+            let e2 = (run_of(blocks@, b2, k2), b2 as usize, k2 as usize);
+            assert(0 <= b1 < blocks@.len() <= usize::MAX);
+            assert(0 <= b2 < blocks@.len() <= usize::MAX);
+            assert(0 <= k1 < blocks@[b1].unwrap().runs@.len() <= usize::MAX);
+            assert(0 <= k2 < blocks@[b2].unwrap().runs@.len() <= usize::MAX);
+            assert(e1.1 as int == b1 && e1.2 as int == k1);
+            assert(e2.1 as int == b2 && e2.2 as int == k2);
+            assert(e1 != e2);
+            let p1 = choose|p: int| 0 <= p < entries@.len() && entries@[p] == e1;
+            let p2 = choose|p: int| 0 <= p < entries@.len() && entries@[p] == e2;
+            assert(p1 != p2);
+            if p1 < p2 {
+                assert(entries@[p1].0.end_spec() <= entries@[p2].0.first as int);
+            } else {
+                assert(entries@[p2].0.end_spec() <= entries@[p1].0.first as int);
+            }
+        };
         assert forall|x: int| 0 <= x < blocks@.len() implies match #[trigger] blocks@[x] {
             None => true,
             Some(block) => block.wf(regions@),
@@ -1350,17 +1513,17 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
                 regions@,
                 #[trigger] block.runs@[k],
             ) by {
-                assert(has_run(blocks@, x, k) && run_before(x, k, blocks@.len() as int, 0));
+                assert(has_run(blocks@, x, k));
                 assert(run_of(blocks@, x, k) == block.runs@[k]);
             };
-            assert forall|i: int, j: int|
-                #![trigger block.runs@[i], block.runs@[j]]
-                0 <= i < j < block.runs@.len()
-                    && block.runs@[i].region == block.runs@[j].region
-                implies block.runs@[i].unit_set().disjoint(block.runs@[j].unit_set())
+            assert forall|ia: int, ib: int|
+                #![trigger block.runs@[ia], block.runs@[ib]]
+                0 <= ia < ib < block.runs@.len()
+                    && block.runs@[ia].region == block.runs@[ib].region
+                implies block.runs@[ia].unit_set().disjoint(block.runs@[ib].unit_set())
             by {
-                assert(run_of(blocks@, x, i) == block.runs@[i] && run_of(blocks@, x, j) == block.runs@[j]);
-                assert(has_run(blocks@, x, i) && has_run(blocks@, x, j));
+                assert(run_of(blocks@, x, ia) == block.runs@[ia] && run_of(blocks@, x, ib) == block.runs@[ib]);
+                assert(has_run(blocks@, x, ia) && has_run(blocks@, x, ib));
             };
         };
         assert forall|b1: int, b2: int, k1: int, k2: int|
@@ -1385,6 +1548,26 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
         };
     }
     true
+}
+
+/// Validates that every persisted unpublished publish-retry entry names a valid block index.
+fn check_unpublished(
+    entries: &Vec<(UnpublishedKey, UnpublishedItem)>,
+    num_blocks: usize,
+) -> Result<(), String> {
+    let mut i: usize = 0;
+    while i < entries.len()
+        invariant
+            0 <= i <= entries@.len(),
+        decreases entries@.len() - i,
+    {
+        let ((k_bid, _, _), item) = entries[i];
+        if k_bid >= num_blocks || item.block >= num_blocks {
+            return Err("the snapshot's unpublished retry names an unknown block".to_owned());
+        }
+        i = i + 1;
+    }
+    Ok(())
 }
 
 // -------------------------------------------------------------------------
@@ -1647,6 +1830,7 @@ impl BufferPool {
             next_set: raw_next_set,
             dual_borrowed: raw_dual_borrowed,
             mapped: raw_mapped,
+            unpublished: raw_unpublished,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -1799,11 +1983,23 @@ impl BufferPool {
         check_block_list_pairs(&raw_borrows, num_blocks)?;
         check_placing(&raw_placing, num_blocks)?;
         check_places(&raw_places, num_blocks)?;
+        check_unpublished(&raw_unpublished, num_blocks)?;
 
         let classes = pairs_into_map(raw_classes);
         let cache = pairs_into_map(raw_cache);
         let owners = owners_into_map(raw_owners, num_blocks)?;
         let groups = pairs_into_map(raw_groups);
+        let ghost pre_sync_regions = regions@;
+        super::sync_immutable_partners(&mut regions, &groups);
+        proof {
+            super::lemma_regions_partner_only_preserves(
+                pre_sync_regions,
+                regions@,
+                blocks@,
+                groups.vals_spec(),
+            );
+            assert(regions_state(regions@) =~= regions_state(pre_sync_regions));
+        }
         let copies = pairs_into_map(raw_copies);
         if !copies_fill_disjoint_check(&copies) {
             return Err("the snapshot's fill copies overlap on a block and memory".to_owned());
@@ -1819,9 +2015,24 @@ impl BufferPool {
         let imported_by_block = build_imported_by_block(&imported_sources)?;
         let borrows = pairs_into_map(raw_borrows);
         let ledgers = ledgers_from_snapshot(&raw_ledgers)?;
+        let mut dirty_ledgers: DenseMap<LedgerId, ()> = DenseMap::new();
+        let mut dl_i: usize = 0;
+        while dl_i < ledgers.len()
+            invariant
+                ledgers.wf(),
+                dirty_ledgers.wf(),
+                0 <= dl_i <= ledgers.keys_spec().len(),
+            decreases ledgers.keys_spec().len() - dl_i,
+        {
+            if ledgers.val_at(dl_i).has_retirements() {
+                let _ = dirty_ledgers.insert(*ledgers.key_at(dl_i), ());
+            }
+            dl_i = dl_i + 1;
+        }
         let placing = pairs_into_map(raw_placing);
         let places = pairs_into_map(raw_places);
         let mapped = pairs_into_map(raw_mapped);
+        let unpublished = pairs_into_map(raw_unpublished);
 
         let completions = vec_into_queue(raw_completions);
         let started = vec_into_queue(raw_started);
@@ -1857,12 +2068,13 @@ impl BufferPool {
             next_block_uid: raw_next_block_uid,
             borrows,
             ledgers,
+            dirty_ledgers,
             placing,
             places,
             next_set: raw_next_set,
             dual_borrowed: raw_dual_borrowed,
             mapped,
-            unpublished: DenseMap::new(),
+            unpublished,
             asked: FifoQueue::new(),
             active_maintenance: None,
             pending_maintenance: FifoQueue::new(),
@@ -1876,6 +2088,7 @@ impl BufferPool {
         };
         proof {
             reveal(super::pending_maintenance_wf);
+            reveal(super::dirty_ledgers_wf);
             assert(pool.state() == snap_state);
             assert(pool.struct_inv());
             assert(super::ghost_held_empty_map(pool.ghost_held@));
@@ -1987,6 +2200,7 @@ impl BufferPool {
                 },
             ));
         }
+        owners.sort_unstable_by_key(|&(k, _)| k);
 
         let mut groups = Vec::with_capacity(self.groups.len());
         for (&key, found) in self.groups.iter() {
@@ -2084,6 +2298,7 @@ impl BufferPool {
                 },
             ));
         }
+        groups.sort_unstable_by_key(|&(k, _)| k);
 
         let mut copies = Vec::with_capacity(self.copies.len());
         for (&key, found) in self.copies.iter() {
@@ -2104,6 +2319,7 @@ impl BufferPool {
             }
             copies.push((key, mapped));
         }
+        copies.sort_unstable_by_key(|&(k, _)| k);
 
         let mut holds = Vec::with_capacity(self.holds.len());
         for (&holder, blks) in self.holds.iter() {
@@ -2113,6 +2329,7 @@ impl BufferPool {
             }
             holds.push((holder, mapped));
         }
+        holds.sort_unstable_by_key(|&(h, _)| h);
 
         let mut borrows = Vec::with_capacity(self.borrows.len());
         for (&key, blks) in self.borrows.iter() {
@@ -2122,6 +2339,7 @@ impl BufferPool {
             }
             borrows.push((key, mapped));
         }
+        borrows.sort_unstable_by_key(|&(k, _)| k);
 
         // The allocators' questions and moves are tokens the backend takes as they leave: a
         // snapshot is made once it took them, and states the questions and moves open in the
@@ -2129,17 +2347,23 @@ impl BufferPool {
         if self.asked.iter().next().is_some() {
             return Err("outputs for the backend wait to be taken".to_owned());
         }
+        if self.responses_out.iter().next().is_some() {
+            return Err("control responses wait to be taken".to_owned());
+        }
+        if self.spans.iter().next().is_some() {
+            return Err("span events wait to be taken".to_owned());
+        }
         if self.has_pending_maintenance() {
             return Err("maintenance work waits to finish".to_owned());
         }
         let mut ledgers = Vec::with_capacity(self.ledgers.len());
         for (name, ledger) in self.ledgers.iter() {
-            let mut snap = ledger
-                .stated()
+            let snap = ledger
+                .stated(name.1)
                 .ok_or_else(|| "a ledger's outputs wait to be taken".to_owned())?;
-            snap.tag = name.1;
             ledgers.push(snap);
         }
+        ledgers.sort_unstable_by_key(|l| (l.owner, l.tag));
 
         let mut placing = Vec::with_capacity(self.placing.len());
         for (&set, waiting) in self.placing.iter() {
@@ -2183,12 +2407,55 @@ impl BufferPool {
         }
         imported_sources.sort_unstable_by_key(|&(k, _)| (k.0, k.1.0, k.2, k.3, k.4));
 
+        let mut classes: Vec<(ClientId, (Vec<Class>, u8))> = self
+            .classes
+            .iter()
+            .map(|(&client, (classes, traj))| (client, (classes.clone(), *traj)))
+            .collect();
+        classes.sort_unstable_by_key(|(c, _)| *c);
+
+        let mut responses: Vec<((QueueId, RequestId), Vec<Key>)> = self
+            .responses
+            .iter()
+            .map(|(&key, ks)| (key, ks.clone()))
+            .collect();
+        responses.sort_unstable_by_key(|&(k, _)| k);
+
+        let mut sessions: Vec<(ClientId, u64)> =
+            self.sessions.iter().map(|(&c, &e)| (c, e)).collect();
+        sessions.sort_unstable_by_key(|&(c, _)| c);
+
+        let mut trial: Vec<(u64, bool)> = self.trial.iter().map(|(&e, &t)| (e, t)).collect();
+        trial.sort_unstable_by_key(|&(e, _)| e);
+
+        let mut numbers: Vec<(QueueId, (u64, u64))> =
+            self.numbers.iter().map(|(&q, &n)| (q, n)).collect();
+        numbers.sort_unstable_by_key(|&(q, _)| q);
+
+        let mut imports: Vec<((QueueId, RequestId), Import)> = self
+            .imports
+            .iter()
+            .map(|(&key, imp)| (key, imp.clone()))
+            .collect();
+        imports.sort_unstable_by_key(|&(k, _)| k);
+
+        let mut mapped: Vec<((ClientId, u8), u32)> =
+            self.mapped.iter().map(|(&k, &v)| (k, v)).collect();
+        mapped.sort_unstable_by_key(|&(k, _)| k);
+
+        let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
+            Vec::with_capacity(self.unpublished.len());
+        for (&(bid, page_index, arena), item) in self.unpublished.iter() {
+            if let Some(&new_bid) = index.get(&bid) {
+                let mut remapped = *item;
+                remapped.block = new_bid;
+                unpublished.push(((new_bid, page_index, arena), remapped));
+            }
+        }
+        unpublished.sort_unstable_by_key(|&(k, _)| k);
+
         Ok(Snapshot {
-            classes: self
-                .classes
-                .iter()
-                .map(|(&client, (classes, traj))| (client, (classes.clone(), *traj)))
-                .collect(),
+            classes,
             regions: self
                 .regions
                 .iter()
@@ -2207,6 +2474,7 @@ impl BufferPool {
                     span: r.span,
                     returned: r.returned.clone(),
                     free_units: r.free_units,
+                    immutable_partner: r.immutable_partner,
                 })
                 .collect(),
             spaces: self.spaces.clone(),
@@ -2218,14 +2486,10 @@ impl BufferPool {
             owners,
             groups,
             copies,
-            responses: self
-                .responses
-                .iter()
-                .map(|(&key, ks)| (key, ks.clone()))
-                .collect(),
-            sessions: self.sessions.iter().map(|(&c, &e)| (c, e)).collect(),
-            trial: self.trial.iter().map(|(&e, &t)| (e, t)).collect(),
-            numbers: self.numbers.iter().map(|(&q, &n)| (q, n)).collect(),
+            responses,
+            sessions,
+            trial,
+            numbers,
             limits: self.limits,
             now: self.now,
             completions: self
@@ -2248,11 +2512,7 @@ impl BufferPool {
                 .collect(),
             holds,
             lends,
-            imports: self
-                .imports
-                .iter()
-                .map(|(&key, imp)| (key, imp.clone()))
-                .collect(),
+            imports,
             imported_sources,
             next_block_uid: self.next_block_uid,
             borrows,
@@ -2261,7 +2521,8 @@ impl BufferPool {
             places,
             next_set: self.next_set,
             dual_borrowed: self.dual_borrowed.clone(),
-            mapped: self.mapped.iter().map(|(&k, &v)| (k, v)).collect(),
+            mapped,
+            unpublished,
         })
     }
 

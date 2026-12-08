@@ -2035,3 +2035,241 @@ fn shared_blocks_and_tier_blocks_iterators_report_exact_len_and_slice() {
     assert_eq!(tier_iter.len(), 4);
     assert_eq!(tier_iter.skip(1).take(2).count(), 2);
 }
+
+#[test]
+fn unheld_named_count_is_version_isolated_across_replace() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    for id in 1..=3usize {
+        let k = BlockKey::stated(1, 0, KeyForm::Prefix, Key([id as u8; 32]));
+        let _ = take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block: id,
+                key: k,
+            },
+        );
+    }
+    assert_eq!(m.unheld_named_count(0, 0), 3);
+    m.check().unwrap();
+
+    // Advance declaration version via Replace: old-version blocks stay in the group catalogue until
+    // reclaimed, but must not inflate the new version's unheld_named_count.
+    let _ = take(&mut m, Input::Replace { decls: None });
+    assert_eq!(m.ver, 2);
+    assert_eq!(m.unheld_named_count(0, 0), 0);
+    m.check().unwrap();
+
+    // New-version named blocks count cleanly and reclaiming old-version blocks keeps accounting
+    // consistent without touching the new version's count.
+    let k_v2 = BlockKey::stated(2, 0, KeyForm::Prefix, Key([42u8; 32]));
+    let _ = take(
+        &mut m,
+        Input::Learned {
+            group: 0,
+            block: 100,
+            key: k_v2,
+        },
+    );
+    assert_eq!(m.unheld_named_count(0, 0), 1);
+    let _ = take(&mut m, Input::Reclaim { block: 1 });
+    assert_eq!(m.unheld_named_count(0, 0), 1);
+    m.check().unwrap();
+}
+
+#[test]
+fn sliding_window_commit_two_interval_walk_tracks_window_edges_across_steps() {
+    // Block size 2, sliding window 6 (3 blocks): decode across n < w and n >= w boundaries.
+    let decls = vec![kv(), ContextDecl::new("swa", Kind::Append, 6, false)];
+    let mut m = Contexts::new(2, 24, 4, 2, decls, 1);
+    let r = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(admit_request(&mut m, r).0, 0);
+
+    // Prefill through 4 (n: 0 -> 4 < w=6): publishes blocks 0, 1; nothing slides out.
+    let t1 = pick(&mut m, r, 4);
+    place(&mut m, r, t1);
+    forward(&mut m, r, Vec::new());
+    let l1 = commit(&mut m, r, Vec::new());
+    assert!(l1.released.is_empty());
+    m.check().unwrap();
+
+    // Advance 4 -> 7 (n: 4 -> 7 >= w=6, kept - w = 1 < b=2): still no block slid out yet.
+    let t2 = pick(&mut m, r, 3);
+    place(&mut m, r, t2);
+    forward(&mut m, r, vec![8]);
+    let l2 = commit(&mut m, r, Vec::new());
+    assert!(l2.released.is_empty());
+    m.check().unwrap();
+
+    // Decode 7 -> 8 (kept - w = 2 == b): block 0 of sliding context 1 slides out and is released,
+    // while middle blocks 1..3 remain mapped untouched.
+    let t3 = pick(&mut m, r, 1);
+    place(&mut m, r, t3);
+    forward(&mut m, r, vec![9]);
+    let l3 = commit(&mut m, r, Vec::new());
+    assert!(l3.released.contains(&(1, 0)));
+    assert!(matches!(m.requests()[r].tab[1][0], Cell::Empty));
+    assert!(matches!(m.requests()[r].tab[1][1], Cell::Shared(_)));
+    assert!(matches!(m.requests()[r].tab[1][2], Cell::Shared(_)));
+    assert!(matches!(m.requests()[r].tab[1][3], Cell::Shared(_)));
+    m.check().unwrap();
+
+    // Decode 8 -> 10 (kept - w = 4 == 2*b): block 1 slides out; blocks 2..4 remain mapped.
+    let t4 = pick(&mut m, r, 2);
+    place(&mut m, r, t4);
+    forward(&mut m, r, vec![10, 11]);
+    let l4 = commit(&mut m, r, Vec::new());
+    assert!(l4.released.contains(&(1, 1)));
+    assert!(matches!(m.requests()[r].tab[1][1], Cell::Empty));
+    assert!(matches!(m.requests()[r].tab[1][2], Cell::Shared(_)));
+    assert!(matches!(m.requests()[r].tab[1][3], Cell::Shared(_)));
+    assert!(matches!(m.requests()[r].tab[1][4], Cell::Shared(_)));
+    m.check().unwrap();
+}
+
+#[test]
+fn tier_hits_reuses_chained_digests_truncates_miss_and_clears_digests() {
+    let decls = vec![kv(), recurrent()];
+    let mut m = Contexts::new(2, 16, 4, 2, decls.clone(), 1);
+    let prompt = vec![10, 11, 12, 13, 14];
+
+    // Publish blocks 0, 1 of KV and snapshot at depth 4 of recurrent, then demote all to tier.
+    let r0 = add(&mut m, 0, prompt.clone());
+    assert_eq!(admit_request(&mut m, r0).0, 0);
+    let top = pick(&mut m, r0, 4);
+    place(&mut m, r0, top);
+    forward(&mut m, r0, Vec::new());
+    let landed = commit(&mut m, r0, vec![1]);
+    let mut ids = Vec::new();
+    for (i, (_, _, key)) in landed.published.into_iter().enumerate() {
+        let block = 10 + i;
+        let _ = take(
+            &mut m,
+            Input::Learned {
+                group: 0,
+                block,
+                key,
+            },
+        );
+        ids.push(block);
+    }
+    let _ = take(&mut m, Input::Discard { request: r0 });
+    for block in ids {
+        let _ = take(&mut m, Input::Demote { block });
+    }
+
+    // Waiting request with precomputed Chained: tier_hits borrows digests in place and returns all
+    // 3 tier blocks (KV blocks 0, 1 + recurrent snapshot at index 1).
+    let ch = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, m.ver, &decls);
+    let r1 = add_chained(&mut m, prompt.clone(), ch);
+    assert!(m.requests()[r1].digests.is_some());
+    let hits = m.tier_hits(r1);
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().any(|(c, idx, _)| *c == 0 && *idx == 0));
+    assert!(hits.iter().any(|(c, idx, _)| *c == 0 && *idx == 1));
+    assert!(hits.iter().any(|(c, idx, _)| *c == 1 && *idx == 1));
+    // tier_hits did not consume req.digests; admit moves them out leaving None.
+    assert!(m.requests()[r1].digests.is_some());
+    assert_eq!(admit_request(&mut m, r1).0, 0);
+    assert!(m.requests()[r1].digests.is_none());
+
+    // Cold-miss waiting request on unbounded KV stops immediately and returns no tier hits.
+    let cold_prompt = vec![99, 98, 97, 96, 95];
+    let cold_ch = Chained::new(
+        Vec::new(),
+        cold_prompt.clone(),
+        Vec::new(),
+        2,
+        m.ver,
+        &decls,
+    );
+    let r2 = add_chained(&mut m, cold_prompt, cold_ch);
+    assert!(m.tier_hits(r2).is_empty());
+
+    // Replace bumps version and clears stale waiting digests.
+    let _ = take(&mut m, Input::Discard { request: r1 });
+    let _ = take(&mut m, Input::Replace { decls: None });
+    assert!(m.requests()[r2].digests.is_none());
+    m.check().unwrap();
+}
+
+#[test]
+fn tail_count_tracks_keep_tail_and_reclaim_and_narrow_stops_on_unbounded_miss() {
+    let mut m = Contexts::new(2, 16, 8, 2, vec![kv()], 2);
+
+    // Group 0 starts with no tail blocks; a multi-block prompt misses block 0 and starts at 0.
+    let r0 = add(&mut m, 0, vec![10, 11, 12, 13, 14]);
+    assert_eq!(admit_request(&mut m, r0).0, 0);
+    let landed = step(&mut m, r0, 5, vec![15]);
+    assert_eq!(landed.committed_pos, 5);
+
+    // Publish the 1-token tail at block 2 into group 0 and learn its pool identity.
+    let tail_key = match take(&mut m, Input::KeepTail { request: r0 }).as_slice() {
+        [Output::TailKept { published, .. }] => match published.as_slice() {
+            [(0, 2, key)] => {
+                assert_eq!(key.form, KeyForm::Tail);
+                key.clone()
+            }
+            other => panic!("expected one tail key, got {other:?}"),
+        },
+        other => panic!("expected TailKept, got {other:?}"),
+    };
+    let tail_id = 77;
+    let _ = take(
+        &mut m,
+        Input::Learned {
+            group: 0,
+            block: tail_id,
+            key: tail_key,
+        },
+    );
+    let _ = take(&mut m, Input::Discard { request: r0 });
+
+    // Group 0 hits the tail (prefix 5), while group 1 has zero tails and starts at 0.
+    let cont = vec![10, 11, 12, 13, 14, 15];
+    let r1 = add(&mut m, 0, cont.clone());
+    assert_eq!(admit_request(&mut m, r1).0, 5);
+    let r2 = add(&mut m, 1, cont.clone());
+    assert_eq!(admit_request(&mut m, r2).0, 0);
+    let _ = take(&mut m, Input::Discard { request: r1 });
+    let _ = take(&mut m, Input::Discard { request: r2 });
+
+    // Reclaiming the tail drops group 0's tail count back to 0: the next continuation falls back
+    // to the 2 whole prefix blocks (depth 4), and a cold prompt stops at block 0 (depth 0).
+    let _ = take(&mut m, Input::Reclaim { block: tail_id });
+    let r3 = add(&mut m, 0, cont);
+    assert_eq!(admit_request(&mut m, r3).0, 4);
+    let r4 = add(&mut m, 0, vec![99, 98, 97, 96, 95, 94, 93]);
+    assert_eq!(admit_request(&mut m, r4).0, 0);
+    m.check().unwrap();
+}
+
+#[test]
+fn free_slot_hint_reuses_lowest_forgotten_slot_and_skips_done() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+
+    let r0 = add(&mut m, 0, vec![1, 2]);
+    let r1 = add(&mut m, 0, vec![3, 4]);
+    let r2 = add(&mut m, 0, vec![5, 6]);
+    assert_eq!((r0, r1, r2), (0, 1, 2));
+
+    // Discarding r1 leaves it Done (not Free), so a new request must allocate slot 3.
+    let _ = take(&mut m, Input::Discard { request: r1 });
+    let r3 = add(&mut m, 0, vec![7, 8]);
+    assert_eq!(r3, 3);
+
+    // Forgetting r1 frees slot 1, so the next request reuses slot 1.
+    let _ = take(&mut m, Input::Forget { request: r1 });
+    let r4 = add(&mut m, 0, vec![9, 10]);
+    assert_eq!(r4, 1);
+
+    // Out-of-order forgets (slot 2, then slot 0) still allocate lowest free slot first (0, then 2).
+    let _ = take(&mut m, Input::Discard { request: r2 });
+    let _ = take(&mut m, Input::Forget { request: r2 });
+    let _ = take(&mut m, Input::Discard { request: r0 });
+    let _ = take(&mut m, Input::Forget { request: r0 });
+    assert_eq!(add(&mut m, 0, vec![11, 12]), 0);
+    assert_eq!(add(&mut m, 0, vec![13, 14]), 2);
+    assert_eq!(add(&mut m, 0, vec![15, 16]), 4);
+    m.check().unwrap();
+}

@@ -70,7 +70,7 @@ impl DeviceStorage {
             return;
         }
         let held = match self.find_dep(d) {
-            Some(idx) => set_u64_contains(&self.deployments[idx].1.epochs, epoch),
+            Some(idx) => vec_set_contains(&self.deployments[idx].1.epochs, epoch),
             None => false,
         };
         if !held {

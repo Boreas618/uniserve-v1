@@ -64,7 +64,9 @@
 
 use vstd::prelude::*;
 
-use crate::collections::DenseMap;
+#[cfg(verus_keep_ghost)]
+use crate::collections::spec_mix64;
+use crate::collections::{DenseMap, TableKey, mix64};
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
     lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_swap_remove,
@@ -151,6 +153,8 @@ pub(crate) type UnpublishedKey = (BlockId, usize, u32);
 
 /// A publish relocation demand waiting for its destination arena to grow or free pages.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct UnpublishedItem {
     pub(crate) ledger: LedgerId,
     pub(crate) block: BlockId,
@@ -249,21 +253,6 @@ fn at_place(location: Location, page: Page) -> bool {
         Location::Page(p) => p.arena == page.arena && p.offset == page.offset && p.bytes == page.bytes,
         Location::Tier(_) => false,
     }
-}
-
-/// A copy of a list of page shapes.
-fn copy_shapes(pages: &Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(pages.len());
-    let mut i: usize = 0;
-    while i < pages.len()
-        invariant
-            0 <= i <= pages@.len(),
-        decreases pages@.len() - i,
-    {
-        out.push(pages[i]);
-        i = i + 1;
-    }
-    out
 }
 
 /// The position a `Grow` item reaches in context class `class`: its reach of the class, `None`
@@ -886,7 +875,7 @@ impl BufferPool {
             final(self).trial == old(self).trial,
             final(self).blocks@ == old(self).blocks@,
     {
-        let mut effects: Vec<Effect> = Vec::new();
+        let effects: Vec<Effect> = Vec::new();
         if self.ledger_find(queue).is_none() {
             return effects;
         }
@@ -899,11 +888,75 @@ impl BufferPool {
             assert(old(self).ledgers.dom_spec().contains(queue));
             assert(taken == old(self).ledgers.map_view()[queue]);
         }
+        let may_retire = match &input {
+            arena::Input::Release { .. } | arena::Input::Finished(_) => true,
+            _ => false,
+        };
         ledger.take(input);
-        let mut outputs = ledger.drain();
+        let has_ret = ledger.has_retirements();
+        let outputs = ledger.drain();
         // Questions and free places go to the lessee, whose allocator answers; a move goes to the
         // lessee whose allocator named it (`arena::Move::owner`), whose workers carry it out and
         // repoint their tables. Answers and ends come back to this ledger by its name.
+        let lessee = ledger.lessee();
+        let first_arena = ledger.first_arena();
+        let _ = self.ledgers.insert(queue, ledger);
+        proof {
+            reveal(super::dirty_ledgers_wf);
+        }
+        if may_retire && has_ret {
+            let _ = self.dirty_ledgers.insert(queue, ());
+        } else if !has_ret {
+            let _ = self.dirty_ledgers.remove(&queue);
+        }
+        proof {
+            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                if q != queue {
+                    assert(old(self).ledgers.dom_spec().contains(q));
+                }
+            };
+        }
+        self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
+    }
+
+    /// Flushes any due retirements on ledger `queue` without advancing its `completed` words or
+    /// triggering a step-end `Migrate`, draining and forwarding resulting outputs (`S9-006`).
+    pub(crate) fn ledger_flush_retired(&mut self, queue: LedgerId) -> (effects: Vec<Effect>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        if self.ledger_find(queue).is_none() {
+            return Vec::new();
+        }
+        let mut ledger = match self.ledgers.remove(&queue) {
+            Some(l) => l,
+            None => return Vec::new(),
+        };
+        let ghost taken = ledger;
+        proof {
+            assert(old(self).ledgers.dom_spec().contains(queue));
+            assert(taken == old(self).ledgers.map_view()[queue]);
+        }
+        ledger.flush_retired();
+        let outputs = ledger.drain();
         let lessee = ledger.lessee();
         let first_arena = ledger.first_arena();
         let _ = self.ledgers.insert(queue, ledger);
@@ -914,14 +967,53 @@ impl BufferPool {
                 }
             };
         }
+        self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
+    }
+
+    /// Translates `outputs` drained from ledger `queue` into backend [`Output`]s (queued via
+    /// [`Self::ask`]) and internal pool [`Effect`]s in original FIFO order in O(N) time.
+    fn drain_ledger_outputs(
+        &mut self,
+        queue: LedgerId,
+        lessee: QueueId,
+        first_arena: Option<u32>,
+        mut outputs: Vec<arena::Output>,
+    ) -> (effects: Vec<Effect>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).imported_sources == old(self).imported_sources,
+            final(self).owners == old(self).owners,
+            final(self).cache == old(self).cache,
+            final(self).classes == old(self).classes,
+            final(self).trial == old(self).trial,
+            final(self).blocks@ == old(self).blocks@,
+    {
+        let mut effects: Vec<Effect> = Vec::new();
         let tag_arena = self.upcall_arena(queue, lessee, first_arena);
         let mut forward: Vec<Output> = Vec::new();
+        super::util::vec_reverse(&mut outputs);
         while outputs.len() > 0
             invariant
                 self.sessions.wf(),
             decreases outputs@.len(),
         {
-            match outputs.remove(0) {
+            let item = match outputs.pop() {
+                Some(o) => o,
+                None => break,
+            };
+            match item {
                 arena::Output::Allocate(q) => forward.push(Output::Allocate(Allocate {
                     ledger: queue,
                     arena: tag_arena,
@@ -966,7 +1058,7 @@ impl BufferPool {
                         },
                     }
                 }
-                arena::Output::Refused(r) => forward.push(Output::Refused { queue: lessee, count: r.counted() }),
+                arena::Output::Refused(r) => forward.push(Output::Refused { queue: lessee, count: r.count() }),
                 arena::Output::Fixed(f) => {
                     let (pages, fixed) = f.into_parts();
                     forward.push(Output::Fixed { queue: lessee, pages, fixed });
@@ -1017,6 +1109,7 @@ impl BufferPool {
             final(self).blocks@ == old(self).blocks@,
     {
         let mut rest = outputs;
+        super::util::vec_reverse(&mut rest);
         while rest.len() > 0
             invariant
                 self.inv(),
@@ -1035,8 +1128,9 @@ impl BufferPool {
                 self.blocks@ == old(self).blocks@,
             decreases rest@.len(),
         {
-            let output = rest.remove(0);
-            self.asked.push_back(output);
+            if let Some(output) = rest.pop() {
+                self.asked.push_back(output);
+            }
         }
     }
 
@@ -1064,6 +1158,7 @@ impl BufferPool {
             ),
     {
         let mut rest = effects;
+        super::util::vec_reverse(&mut rest);
         while rest.len() > 0
             invariant
                 self.inv(),
@@ -1085,7 +1180,11 @@ impl BufferPool {
                 ),
             decreases rest@.len(),
         {
-            match rest.remove(0) {
+            let effect = match rest.pop() {
+                Some(e) => e,
+                None => break,
+            };
+            match effect {
                 Effect::Placed { ledger, set, pages } => self.placed(ledger, set, pages),
                 Effect::Repointed { ledger, set, from, to, after } => {
                     self.repointed(ledger, set, from, to, after);
@@ -2093,6 +2192,12 @@ impl BufferPool {
                     if let Some(copies) = self.copies_remove(task) {
                         answered = true;
                         let mut rest = copies;
+                        let ghost orig_copies = rest@;
+                        super::util::vec_reverse(&mut rest);
+                        proof {
+                            super::lemma_copy_list_refs_reverse(orig_copies, rest@);
+                            super::lemma_copy_list_write_refs_reverse(orig_copies, rest@);
+                        }
                         while rest.len() > 0
                             invariant
                                 self.inv(),
@@ -2121,25 +2226,26 @@ impl BufferPool {
                             decreases rest@.len(),
                         {
                             let ghost pre_rest = rest@;
-                            let copy = rest.remove(0);
-                            proof {
-                                assert forall|b: BlockId|
-                                    copy_list_refs(pre_rest, b)
-                                        == copy_list_refs(rest@, b) + super::copy_refs(copy, b)
-                                    && copy_list_priv_write_refs(pre_rest, b)
-                                        == copy_list_priv_write_refs(rest@, b) + copy_priv_write_refs(copy, b)
-                                    && copy_list_priv_write_refs(rest@, b) <= copy_list_refs(rest@, b)
-                                by {
-                                    lemma_seq_sum_remove(pre_rest, 0, f_copy_refs(b));
-                                    lemma_seq_sum_remove(pre_rest, 0, f_copy_priv_write_refs(b));
-                                    crate::collections::lemma_seq_sum_le(
-                                        rest@,
-                                        f_copy_priv_write_refs(b),
-                                        f_copy_refs(b),
-                                    );
-                                };
+                            if let Some(copy) = rest.pop() {
+                                proof {
+                                    assert(pre_rest.drop_last() =~= rest@);
+                                    assert(pre_rest.last() == copy);
+                                    assert forall|b: BlockId|
+                                        copy_list_refs(pre_rest, b)
+                                            == copy_list_refs(rest@, b) + super::copy_refs(copy, b)
+                                        && copy_list_priv_write_refs(pre_rest, b)
+                                            == copy_list_priv_write_refs(rest@, b) + copy_priv_write_refs(copy, b)
+                                        && copy_list_priv_write_refs(rest@, b) <= copy_list_refs(rest@, b)
+                                    by {
+                                        crate::collections::lemma_seq_sum_le(
+                                            rest@,
+                                            f_copy_priv_write_refs(b),
+                                            f_copy_refs(b),
+                                        );
+                                    };
+                                }
+                                self.drop_copy(client, copy);
                             }
-                            self.drop_copy(client, copy);
                         }
                     }
                     if self.imports_remove(task).is_some() {
@@ -2565,7 +2671,7 @@ impl BufferPool {
                     return None;
                 }
                 let ledger = *self.ledgers.key_at(lidx);
-                out.push(Shape { ledger, class: c as u8, context, pages: copy_shapes(&classes[c].pages), region });
+                out.push(Shape { ledger, class: c as u8, context, pages: crate::collections::copy_vec(&classes[c].pages), region });
             }
             c = c + 1;
         }
@@ -3786,34 +3892,20 @@ impl BufferPool {
     }
 
     /// The immutable publish destination region paired with mutable region `rw_region` (`[rw, ro]`
-    /// on any open group), or `None` when `rw_region` has no immutable partner.
-    pub(crate) fn immutable_region_for(&self, rw_region: u8) -> Option<u8>
+    /// on any open group), or `None` when `rw_region` has no immutable partner. O(1) lookup via
+    /// [`Region::immutable_partner`], maintained by [`super::immutable_partners_wf`] (`S9-005`).
+    pub(crate) fn immutable_region_for(&self, rw_region: u8) -> (res: Option<u8>)
         requires
             self.inv(),
+        ensures
+            (rw_region as usize) < self.regions@.len()
+                ==> res == self.regions@[rw_region as int].immutable_partner,
     {
-        let mut g: usize = 0;
-        while g < self.groups.len()
-            invariant
-                self.inv(),
-                0 <= g,
-            decreases self.groups.keys_spec().len() - g,
-        {
-            let group = self.groups.val_at(g);
-            let mut c: usize = 0;
-            while c < group.regions.len()
-                invariant
-                    0 <= c <= group.regions@.len(),
-                decreases group.regions@.len() - c,
-            {
-                let regs = &group.regions[c];
-                if regs.len() == 2 && regs[0] == rw_region && regs[1] != rw_region {
-                    return Some(regs[1]);
-                }
-                c = c + 1;
-            }
-            g = g + 1;
+        if (rw_region as usize) < self.regions.len() {
+            self.regions[rw_region as usize].immutable_partner
+        } else {
+            None
         }
-        None
     }
 
     /// Page alignments declared for `class` by an open session that maps `region`.
@@ -3890,8 +3982,9 @@ impl BufferPool {
         if bid >= self.blocks.len() {
             return;
         }
-        let (rw_ledger, rw_region, set, writer, src_pages): (
+        let (rw_ledger, rw_region, dst, set, writer, src_pages): (
             LedgerId,
+            u8,
             u8,
             usize,
             ClientId,
@@ -3899,8 +3992,7 @@ impl BufferPool {
         ) = match &self.blocks[bid] {
             Some(block) => match &block.paged {
                 Some(paged) => {
-                    let dst_opt = self.immutable_region_for(paged.arena);
-                    let dst = match dst_opt {
+                    let dst = match self.immutable_region_for(paged.arena) {
                         Some(d) => d,
                         None => return,
                     };
@@ -3918,7 +4010,7 @@ impl BufferPool {
                         }
                         k = k + 1;
                     }
-                    ((paged.ledger, paged.tag), paged.arena, paged.set, paged.writer, list)
+                    ((paged.ledger, paged.tag), paged.arena, dst, paged.set, paged.writer, list)
                 },
                 None => return,
             },
@@ -3927,10 +4019,6 @@ impl BufferPool {
         if src_pages.len() == 0 {
             return;
         }
-        let dst = match self.immutable_region_for(rw_region) {
-            Some(d) => d,
-            None => return,
-        };
         let ro_lidx = match self.arena_ledger(dst) {
             Some(i) => i,
             None => return,
@@ -5431,17 +5519,14 @@ impl BufferPool {
         self.retire_ledgers(None);
     }
 
-    /// Returns to their allocators the retired bytes no step can read any more: every ledger
-    /// reads the word of the pool's first group again, or with no group one of its own words,
-    /// which raises no word (a word of 0 a ledger does not hold yet is no batch's end) and
-    /// returns each retirement whose readers are all reached.
+    /// Returns to their allocators the retired bytes no step can read any more without issuing
+    /// synthetic `Advance` inputs or scanning clean ledgers (`S9-006`).
     ///
     /// A handler that gives up a block's last reference (a release, an eviction, a detach, a
     /// lend whose lease passes) retires its pages under stamps already reached
-    /// ([`Self::release_pages`]), so they are due at once. A ledger returns them only on an
-    /// `Advance`, and the backend delivers one only when a `completed` word moves: without this
-    /// they would wait for the next batch to end, which a request alone and short of room, whose
-    /// step waits for those very pages, never starts.
+    /// ([`Self::release_pages`]), marking that ledger in [`Self::dirty_ledgers`]. This flushes
+    /// only dirty ledgers via [`Self::ledger_flush_retired`] and retires any flushed closed
+    /// ledger that now holds nothing and is unmapped by open sessions.
     pub(crate) fn return_due(&mut self)
         requires
             old(self).inv(),
@@ -5455,32 +5540,27 @@ impl BufferPool {
             final(self).regions@.len() == old(self).regions@.len(),
             super::regions_units_le(old(self).regions@, final(self).regions@),
     {
-        if self.groups.len() > 0 {
-            let (client, group) = *self.groups.key_at(0);
-            let completed = self.groups.val_at(0).completed;
-            self.advance_ledgers(client, group, completed);
+        proof {
+            reveal(super::dirty_ledgers_wf);
+        }
+        if self.dirty_ledgers.len() == 0 {
             return;
         }
-        // No session is open (a lost engine's import gave up its pages after every session
-        // closed): each ledger reads one of its own words again, which raises none.
-        let mut words: Vec<(LedgerId, arena::Stamp)> = Vec::new();
+        let mut dirty: Vec<LedgerId> = Vec::with_capacity(self.dirty_ledgers.len());
         let mut i: usize = 0;
-        while i < self.ledgers.len()
+        while i < self.dirty_ledgers.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                0 <= i,
-            decreases self.ledgers.keys_spec().len() - i,
+                self.dirty_ledgers.wf(),
+                0 <= i <= self.dirty_ledgers.keys_spec().len(),
+            decreases self.dirty_ledgers.keys_spec().len() - i,
         {
-            if let Some(word) = self.ledgers.val_at(i).first_word() {
-                words.push((*self.ledgers.key_at(i), word));
-            }
+            dirty.push(*self.dirty_ledgers.key_at(i));
             i = i + 1;
         }
+        self.dirty_ledgers = DenseMap::new();
         let mut k: usize = 0;
-        while k < words.len()
+        while k < dirty.len()
             invariant
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
@@ -5490,15 +5570,27 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 super::regions_units_le(old(self).regions@, self.regions@),
-                0 <= k <= words@.len(),
-            decreases words@.len() - k,
+                0 <= k <= dirty@.len(),
+            decreases dirty@.len() - k,
         {
-            let (queue, (client, group, completed)) = words[k];
-            let effects = self.ledger_take(queue, arena::Input::Advance { client, group, completed });
+            let queue = dirty[k];
+            let effects = self.ledger_flush_retired(queue);
             self.apply(effects);
+            if let Some(lidx) = self.ledger_find(queue) {
+                let lessee = self.ledgers.val_at(lidx).lessee();
+                if self.sessions_find(lessee.0).is_none()
+                    && self.ledgers.val_at(lidx).holds_nothing()
+                    && !self.mapped_by_open(lidx, None)
+                {
+                    let _ = self.ledgers.remove(&queue);
+                    proof {
+                        reveal(super::dirty_ledgers_wf);
+                    }
+                    let _ = self.dirty_ledgers.remove(&queue);
+                }
+            }
             k = k + 1;
         }
-        self.retire_ledgers(None);
     }
 
     /// Whether a session open beside `closing` maps an arena of the ledger at `lidx`: it may take
@@ -5644,9 +5736,219 @@ impl BufferPool {
             decreases queues@.len() - r,
         {
             let _ = self.ledgers.remove(&queues[r]);
+            proof {
+                reveal(super::dirty_ledgers_wf);
+            }
+            let _ = self.dirty_ledgers.remove(&queues[r]);
             r = r + 1;
         }
     }
+}
+
+/// Hash key for [`Page`] inside verified move composition (`S9-011`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageKey(u32, u64, u64);
+
+impl TableKey for PageKey {
+    closed spec fn spec_hash(self) -> u64 {
+        let h1 = spec_mix64(self.0 as u64);
+        spec_mix64(h1 ^ spec_mix64(self.1) ^ spec_mix64(self.2))
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        let h1 = mix64(self.0 as u64);
+        mix64(h1 ^ mix64(self.1) ^ mix64(self.2))
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        self.0 == other.0 && self.1 == other.1 && self.2 == other.2
+    }
+}
+
+/// Spec predicate: page `vp` was arrived at by some move `a` and departed from by a later move `b`.
+pub(crate) open spec fn page_vacated_in(moves: Seq<(Page, Location)>, vp: Page) -> bool {
+    exists|a: int, b: int|
+        #![trigger moves[a], moves[b]]
+        0 <= a < b < moves.len()
+            && moves[a].1 == Location::Page(vp)
+            && moves[b].0 == vp
+}
+
+/// The moves of one answer as copies, and the places they vacate on the way: a move of a page
+/// that an earlier move of the answer brings to its place continues that move, so the page is
+/// copied once, from its first place to its last, and a page brought back to its first place is
+/// not copied. Verified inside `verus!` using [`DenseMap`] (`S9-011`).
+pub(crate) fn composed(moves: Vec<(Page, Location)>) -> (res: (Vec<(Page, Location)>, Vec<Page>))
+    ensures
+        res.0@.len() + res.1@.len() <= moves@.len(),
+        forall|vi: int| 0 <= vi < res.1@.len() ==> page_vacated_in(moves@, #[trigger] res.1@[vi]),
+        (forall|i: int, j: int|
+            0 <= i < moves@.len() && 0 <= j < moves@.len() && i != j ==> moves@[i].0 != moves@[j].0)
+            ==> (forall|vi: int, vj: int|
+                0 <= vi < res.1@.len() && 0 <= vj < res.1@.len() && vi != vj
+                    ==> res.1@[vi] != res.1@[vj]),
+        forall|ci: int| 0 <= ci < res.0@.len() ==> {
+            let cp = #[trigger] res.0@[ci];
+            &&& cp.1 != Location::Page(cp.0)
+            &&& exists|a: int, b: int|
+                0 <= a <= b < moves@.len() && moves@[a].0 == cp.0 && moves@[b].1 == cp.1
+        },
+{
+    let n = moves.len();
+    let mut copies: Vec<Option<(Page, Location)>> = Vec::with_capacity(n);
+    let mut vacated: Vec<Page> = Vec::new();
+    let ghost mut vacated_at: Seq<int> = Seq::empty();
+    let mut arriving: DenseMap<PageKey, usize> = DenseMap::new();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            n == moves@.len(),
+            0 <= i <= n,
+            copies@.len() + vacated@.len() == i,
+            vacated_at.len() == vacated@.len(),
+            arriving.wf(),
+            forall|vi: int| 0 <= vi < vacated@.len() ==> {
+                &&& 0 <= #[trigger] vacated_at[vi] < i
+                &&& moves@[vacated_at[vi]].0 == vacated@[vi]
+                &&& exists|a: int| 0 <= a < vacated_at[vi] && moves@[a].1 == Location::Page(vacated@[vi])
+            },
+            forall|a: int, b: int| 0 <= a < b < vacated_at.len() ==> vacated_at[a] < vacated_at[b],
+            forall|k: PageKey| #[trigger] arriving.dom_spec().contains(k) ==> {
+                let idx = arriving.map_view()[k];
+                &&& idx < copies@.len()
+                &&& exists|a: int| 0 <= a < i && moves@[a].1 == Location::Page(Page { arena: k.0, offset: k.1, bytes: k.2 })
+            },
+            forall|ci: int| 0 <= ci < copies@.len() ==> match #[trigger] copies@[ci] {
+                None => true,
+                Some(cp) => cp.1 != Location::Page(cp.0) && exists|a: int, b: int|
+                    0 <= a <= b < i && moves@[a].0 == cp.0 && moves@[b].1 == cp.1,
+            },
+        decreases n - i,
+    {
+        let (page, to) = moves[i];
+        let at = PageKey(page.arena, page.offset, page.bytes);
+        let found: Option<(usize, Page)> = match arriving.remove(&at) {
+            Some(index) => match copies[index] {
+                Some((first, _)) => Some((index, first)),
+                None => None,
+            },
+            None => None,
+        };
+        match found {
+            Some((index, first)) => {
+                proof {
+                    let a = choose|a: int|
+                        0 <= a < i
+                            && moves@[a].1 == Location::Page(Page { arena: at.0, offset: at.1, bytes: at.2 });
+                    assert(Page { arena: at.0, offset: at.1, bytes: at.2 } == page);
+                    assert(moves@[a].1 == Location::Page(page));
+                    vacated_at = vacated_at.push(i as int);
+                }
+                vacated.push(page);
+                let back_to_first = match to {
+                    Location::Page(dst) => {
+                        dst.arena == first.arena
+                            && dst.offset == first.offset
+                            && dst.bytes == first.bytes
+                    }
+                    _ => false,
+                };
+                if back_to_first {
+                    copies.set(index, None);
+                } else {
+                    copies.set(index, Some((first, to)));
+                    if let Location::Page(last) = to {
+                        let lk = PageKey(last.arena, last.offset, last.bytes);
+                        let _ = arriving.insert(lk, index);
+                        proof {
+                            assert(Page { arena: lk.0, offset: lk.1, bytes: lk.2 } == last);
+                            assert(moves@[i as int].1 == Location::Page(last));
+                        }
+                    }
+                }
+                proof {
+                    if !back_to_first {
+                        let old_cp = copies@[index as int];
+                        assert(old_cp == Some((first, to)));
+                    }
+                }
+            }
+            None => {
+                let next_idx = copies.len();
+                let same_place = match to {
+                    Location::Page(dst) => {
+                        dst.arena == page.arena
+                            && dst.offset == page.offset
+                            && dst.bytes == page.bytes
+                    }
+                    _ => false,
+                };
+                if same_place {
+                    copies.push(None);
+                } else {
+                    copies.push(Some((page, to)));
+                    if let Location::Page(last) = to {
+                        let lk = PageKey(last.arena, last.offset, last.bytes);
+                        let _ = arriving.insert(lk, next_idx);
+                        proof {
+                            assert(Page { arena: lk.0, offset: lk.1, bytes: lk.2 } == last);
+                            assert(moves@[i as int].1 == Location::Page(last));
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    let mut out: Vec<(Page, Location)> = Vec::with_capacity(copies.len());
+    let mut j: usize = 0;
+    while j < copies.len()
+        invariant
+            0 <= j <= copies@.len(),
+            out@.len() <= j,
+            forall|ci: int| 0 <= ci < copies@.len() ==> match #[trigger] copies@[ci] {
+                None => true,
+                Some(cp) => cp.1 != Location::Page(cp.0) && exists|a: int, b: int|
+                    0 <= a <= b < moves@.len() && moves@[a].0 == cp.0 && moves@[b].1 == cp.1,
+            },
+            forall|oi: int| 0 <= oi < out@.len() ==> {
+                let cp = #[trigger] out@[oi];
+                &&& cp.1 != Location::Page(cp.0)
+                &&& exists|a: int, b: int|
+                    0 <= a <= b < moves@.len() && moves@[a].0 == cp.0 && moves@[b].1 == cp.1
+            },
+        decreases copies@.len() - j,
+    {
+        if let Some(cp) = copies[j] {
+            out.push(cp);
+        }
+        j = j + 1;
+    }
+    let res = (out, vacated);
+    proof {
+        assert forall|vi: int| 0 <= vi < res.1@.len() implies page_vacated_in(moves@, #[trigger] res.1@[vi]) by {
+            let vp = res.1@[vi];
+            let b = vacated_at[vi];
+            let a = choose|a: int| 0 <= a < b && moves@[a].1 == Location::Page(vp);
+            assert(0 <= a < b < moves@.len() && moves@[a].1 == Location::Page(vp) && moves@[b].0 == vp);
+        };
+        if forall|a: int, b: int|
+            0 <= a < moves@.len() && 0 <= b < moves@.len() && a != b ==> moves@[a].0 != moves@[b].0
+        {
+            assert forall|vi: int, vj: int|
+                0 <= vi < res.1@.len() && 0 <= vj < res.1@.len() && vi != vj
+                implies res.1@[vi] != res.1@[vj]
+            by {
+                if vi < vj {
+                    assert(vacated_at[vi] < vacated_at[vj]);
+                } else {
+                    assert(vacated_at[vj] < vacated_at[vi]);
+                }
+            };
+        }
+    }
+    res
 }
 
 } // verus!
@@ -5745,49 +6047,6 @@ impl Migrate {
             vacated,
         })
     }
-}
-
-/// The moves of one answer as copies, and the places they vacate on the way: a move of a page
-/// that an earlier move of the answer brings to its place continues that move, so the page is
-/// copied once, from its first place to its last, and a page brought back to its first place is
-/// not copied. The allocator states its moves in the order it wants them carried out, each from
-/// where the moves before it left the page; the ledger moves a page in flight no further, so a
-/// later move of a page that is still arriving at its place becomes part of the move that brings
-/// it there. The places the page passes through are never written: the allocator, which takes
-/// back the source of every move it named, takes them back at once.
-fn composed(moves: Vec<(Page, Location)>) -> (Vec<(Page, Location)>, Vec<Page>) {
-    // The moves so far, in order, and the index of the move that brings a page to each place.
-    let mut copies: Vec<Option<(Page, Location)>> = Vec::with_capacity(moves.len());
-    let mut vacated: Vec<Page> = Vec::new();
-    let mut arriving: std::collections::BTreeMap<(u32, u64, u64), usize> =
-        std::collections::BTreeMap::new();
-    for (page, to) in moves {
-        let at = (page.arena, page.offset, page.bytes);
-        // A place arriving names the move that is still bringing its page there.
-        match arriving
-            .remove(&at)
-            .and_then(|index| copies[index].map(|(first, _)| (index, first)))
-        {
-            Some((index, first)) => {
-                vacated.push(page);
-                if to == Location::Page(first) {
-                    copies[index] = None;
-                } else {
-                    copies[index] = Some((first, to));
-                    if let Location::Page(last) = to {
-                        arriving.insert((last.arena, last.offset, last.bytes), index);
-                    }
-                }
-            }
-            None => {
-                if let Location::Page(last) = to {
-                    arriving.insert((last.arena, last.offset, last.bytes), copies.len());
-                }
-                copies.push(Some((page, to)));
-            }
-        }
-    }
-    (copies.into_iter().flatten().collect(), vacated)
 }
 
 impl Move {

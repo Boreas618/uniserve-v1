@@ -367,7 +367,9 @@ impl ThreadLockState {
                     &&& final(self).plan_depth == old(self).plan_depth
                     &&& final(self).driver_op_depth == old(self).driver_op_depth
                 }
-                Err(_) => *final(self) == *old(self),
+                Err(err) => err == GateError::Underflow
+                    && old(self).capture_depth == 0
+                    && *final(self) == *old(self),
             },
     {
         if self.capture_depth == 0 {
@@ -424,7 +426,9 @@ impl ThreadLockState {
                     &&& final(self).capture_depth == old(self).capture_depth
                     &&& final(self).driver_op_depth == old(self).driver_op_depth
                 }
-                Err(_) => *final(self) == *old(self),
+                Err(err) => err == GateError::Underflow
+                    && old(self).plan_depth == 0
+                    && *final(self) == *old(self),
             },
     {
         if self.plan_depth == 0 {
@@ -473,7 +477,9 @@ impl ThreadLockState {
                     &&& final(self).capture_depth == old(self).capture_depth
                     &&& final(self).plan_depth == old(self).plan_depth
                 }
-                Err(_) => *final(self) == *old(self),
+                Err(err) => err == GateError::Underflow
+                    && old(self).driver_op_depth == 0
+                    && *final(self) == *old(self),
             },
     {
         if self.driver_op_depth == 0 {
@@ -554,12 +560,26 @@ impl TwoTierGate {
         }
     }
 
+    /// Logical lock state for `thread`, defaulting to zero depths when absent.
+    pub closed spec fn spec_thread(&self, thread: usize) -> ThreadLockState {
+        if self.threads.dom_spec().contains(thread) {
+            self.threads.map_view()[thread]
+        } else {
+            ThreadLockState {
+                capture_depth: 0,
+                plan_depth: 0,
+                driver_op_depth: 0,
+            }
+        }
+    }
+
     /// Reads the lock state for `thread` (defaulting to zero depths if unseen).
     pub fn thread_state(&self, thread: usize) -> (res: ThreadLockState)
         requires
             self.inv(),
         ensures
             res.inv(),
+            res == self.spec_thread(thread),
     {
         match self.threads.get(&thread) {
             Some(st) => *st,
@@ -584,8 +604,150 @@ impl TwoTierGate {
             final(self).capture_plan == old(self).capture_plan,
             final(self).driver == old(self).driver,
             final(self).outputs == old(self).outputs,
+            final(self).spec_thread(thread) == state,
+            forall|t: usize| t != thread ==> final(self).spec_thread(t) == old(self).spec_thread(t),
+            (state.capture_depth == 0 && state.plan_depth == 0 && state.driver_op_depth == 0)
+                ==> !final(self).threads.dom_spec().contains(thread),
     {
-        let _ = self.threads.insert(thread, state);
+        // Prune zero-depth thread entries so transient threads cannot leak `self.threads`.
+        if state.capture_depth == 0 && state.plan_depth == 0 && state.driver_op_depth == 0 {
+            let _ = self.threads.remove(&thread);
+        } else {
+            let _ = self.threads.insert(thread, state);
+        }
+    }
+
+    /// Behavioral step relation for [`Self::step`] covering every [`GateInput`] variant.
+    pub closed spec fn spec_step_out(pre: Self, post: Self, input: GateInput, out: GateOutput) -> bool {
+        match input {
+            GateInput::EnterCapture { thread, .. } => match out {
+                GateOutput::Entered { reentrant } => {
+                    &&& pre.spec_thread(thread).plan_depth == 0
+                    &&& pre.spec_thread(thread).driver_op_depth == 0
+                    &&& reentrant <==> pre.spec_thread(thread).capture_depth > 0
+                    &&& post.spec_thread(thread).capture_depth == pre.spec_thread(thread).capture_depth + 1
+                    &&& !reentrant ==> (post.capture_plan.active_b == 0
+                        && post.capture_plan.active_a == pre.capture_plan.active_a + 1)
+                    &&& reentrant ==> post.capture_plan == pre.capture_plan
+                    &&& post.driver == pre.driver
+                }
+                GateOutput::Refused(_) => post.capture_plan == pre.capture_plan
+                    && post.driver == pre.driver
+                    && post.spec_thread(thread) == pre.spec_thread(thread),
+                _ => false,
+            },
+            GateInput::WaitCapture => match out {
+                GateOutput::Waiting => post.capture_plan.waiters_a == pre.capture_plan.waiters_a + 1
+                    && post.driver == pre.driver,
+                GateOutput::Refused(GateError::Overflow) => post.capture_plan == pre.capture_plan
+                    && post.driver == pre.driver,
+                _ => false,
+            },
+            GateInput::ExitCapture { thread } => match out {
+                GateOutput::Exited { .. } => {
+                    &&& pre.spec_thread(thread).capture_depth > 0
+                    &&& post.spec_thread(thread).capture_depth + 1 == pre.spec_thread(thread).capture_depth
+                    &&& post.driver == pre.driver
+                }
+                GateOutput::Refused(GateError::Underflow) => pre.spec_thread(thread).capture_depth == 0
+                    && post.capture_plan == pre.capture_plan
+                    && post.driver == pre.driver,
+                _ => false,
+            },
+            GateInput::EnterPlan { thread, .. } => match out {
+                GateOutput::Entered { reentrant } => {
+                    &&& pre.spec_thread(thread).capture_depth == 0
+                    &&& pre.spec_thread(thread).driver_op_depth == 0
+                    &&& reentrant <==> pre.spec_thread(thread).plan_depth > 0
+                    &&& post.spec_thread(thread).plan_depth == pre.spec_thread(thread).plan_depth + 1
+                    &&& !reentrant ==> (post.capture_plan.active_a == 0
+                        && post.capture_plan.active_b == pre.capture_plan.active_b + 1)
+                    &&& reentrant ==> post.capture_plan == pre.capture_plan
+                    &&& post.driver == pre.driver
+                }
+                GateOutput::Refused(_) => post.capture_plan == pre.capture_plan
+                    && post.driver == pre.driver
+                    && post.spec_thread(thread) == pre.spec_thread(thread),
+                _ => false,
+            },
+            GateInput::WaitPlan => match out {
+                GateOutput::Waiting => post.capture_plan.waiters_b == pre.capture_plan.waiters_b + 1
+                    && post.driver == pre.driver,
+                GateOutput::Refused(GateError::Overflow) => post.capture_plan == pre.capture_plan
+                    && post.driver == pre.driver,
+                _ => false,
+            },
+            GateInput::ExitPlan { thread } => match out {
+                GateOutput::Exited { .. } => {
+                    &&& pre.spec_thread(thread).plan_depth > 0
+                    &&& post.spec_thread(thread).plan_depth + 1 == pre.spec_thread(thread).plan_depth
+                    &&& post.driver == pre.driver
+                }
+                GateOutput::Refused(GateError::Underflow) => pre.spec_thread(thread).plan_depth == 0
+                    && post.capture_plan == pre.capture_plan
+                    && post.driver == pre.driver,
+                _ => false,
+            },
+            GateInput::EnterCollectiveSubmit { thread, .. } => match out {
+                GateOutput::Entered { reentrant: false } => {
+                    &&& pre.spec_thread(thread).driver_op_depth == 0
+                    &&& post.driver.active_a == pre.driver.active_a + 1
+                    &&& post.driver.active_b == 0
+                    &&& post.capture_plan == pre.capture_plan
+                }
+                GateOutput::Refused(_) => post.driver == pre.driver
+                    && post.capture_plan == pre.capture_plan,
+                _ => false,
+            },
+            GateInput::WaitCollectiveSubmit => match out {
+                GateOutput::Waiting => post.driver.waiters_a == pre.driver.waiters_a + 1
+                    && post.capture_plan == pre.capture_plan,
+                GateOutput::Refused(GateError::Overflow) => post.driver == pre.driver
+                    && post.capture_plan == pre.capture_plan,
+                _ => false,
+            },
+            GateInput::ExitCollectiveSubmit => match out {
+                GateOutput::Exited { .. } => pre.driver.active_a > 0
+                    && post.driver.active_a + 1 == pre.driver.active_a
+                    && post.capture_plan == pre.capture_plan,
+                GateOutput::Refused(GateError::Underflow) => pre.driver.active_a == 0
+                    && post.driver == pre.driver
+                    && post.capture_plan == pre.capture_plan,
+                _ => false,
+            },
+            GateInput::EnterDriverOp { thread, .. } => match out {
+                GateOutput::Entered { reentrant } => {
+                    &&& reentrant <==> pre.spec_thread(thread).driver_op_depth > 0
+                    &&& post.spec_thread(thread).driver_op_depth == pre.spec_thread(thread).driver_op_depth + 1
+                    &&& !reentrant ==> (post.driver.active_a == 0
+                        && post.driver.active_b == pre.driver.active_b + 1)
+                    &&& reentrant ==> post.driver == pre.driver
+                    &&& post.capture_plan == pre.capture_plan
+                }
+                GateOutput::Refused(_) => post.driver == pre.driver
+                    && post.capture_plan == pre.capture_plan
+                    && post.spec_thread(thread) == pre.spec_thread(thread),
+                _ => false,
+            },
+            GateInput::WaitDriverOp => match out {
+                GateOutput::Waiting => post.driver.waiters_b == pre.driver.waiters_b + 1
+                    && post.capture_plan == pre.capture_plan,
+                GateOutput::Refused(GateError::Overflow) => post.driver == pre.driver
+                    && post.capture_plan == pre.capture_plan,
+                _ => false,
+            },
+            GateInput::ExitDriverOp { thread } => match out {
+                GateOutput::Exited { .. } => {
+                    &&& pre.spec_thread(thread).driver_op_depth > 0
+                    &&& post.spec_thread(thread).driver_op_depth + 1 == pre.spec_thread(thread).driver_op_depth
+                    &&& post.capture_plan == pre.capture_plan
+                }
+                GateOutput::Refused(GateError::Underflow) => pre.spec_thread(thread).driver_op_depth == 0
+                    && post.driver == pre.driver
+                    && post.capture_plan == pre.capture_plan,
+                _ => false,
+            },
+        }
     }
 
     /// Steps one [`GateInput`] synchronously and returns the single [`GateOutput`].
@@ -594,6 +756,8 @@ impl TwoTierGate {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            Self::spec_step_out(*old(self), *final(self), input, out),
     {
         match input {
             GateInput::EnterCapture { thread, waited } => {
@@ -765,13 +929,21 @@ impl Machine for TwoTierGate {
         &&& self.outputs.wf()
     }
 
-    closed spec fn spec_step(pre: Self, post: Self, _input: Self::Input) -> bool {
-        pre.inv() && post.inv()
+    closed spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& pre.inv()
+        &&& post.inv()
+        &&& post.outputs.view().len() == pre.outputs.view().len() + 1
+        &&& post.outputs.view().drop_last() =~= pre.outputs.view()
+        &&& Self::spec_step_out(pre, post, input, post.outputs.view().last())
     }
 
     fn take(&mut self, input: Self::Input) {
         let out = self.step(input);
         self.outputs.push_back(out);
+        proof {
+            assert(self.outputs.view().drop_last() =~= old(self).outputs.view());
+            assert(self.outputs.view().last() == out);
+        }
     }
 
     fn next(&mut self) -> Option<Self::Output> {

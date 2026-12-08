@@ -1333,6 +1333,157 @@ fn a_lost_batch_drops_its_groups_steps_and_its_requests_continue_from_their_comm
     assert_eq!(told(&out), vec![(7, &Event::Tokens(vec![11]))]);
 }
 
+/// A request a shortage parked when a lost batch takes its step continues from its committed
+/// positions: the park goes with the step, so the model is asked its next step again.
+#[test]
+fn a_lost_batch_asks_again_a_request_a_shortage_parked() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(7, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
+    let _ = answer_next(&mut s, out, 1);
+    s.take(Input::DeferShortage { request: 7 });
+    let _ = settled(&mut s);
+    assert!(s.is_shortage_waiting(7));
+
+    s.take(launch.lost());
+    let out = settled(&mut s);
+    assert!(!s.is_shortage_waiting(7));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Next(n) if n.request() == 7)
+    ));
+}
+
+/// A request that ends while a row of it runs and the pool has not answered its withdrawn
+/// reservation releases nothing with that late answer: the cells only the reservation reserved
+/// go with the request once its row ended.
+#[test]
+fn an_ended_request_releases_nothing_with_the_late_answer_to_its_withdrawn_reservation() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4], 8);
+    let _ = answer_next(&mut s, out, 4);
+    let out = decide(&mut s, &[(1, 4)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
+    // The next step, at position 4, reserves a block of its own while the prompt runs.
+    let _ = answer_next(&mut s, out, 1);
+    let grow = decide(&mut s, &[(1, 1)])
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Grow(grow) => Some(grow),
+            _ => None,
+        })
+        .expect("request 1's next reservation");
+    s.take(Input::Withdraw);
+    let _ = settled(&mut s);
+    assert!(s.unanswered(1));
+
+    s.take(Input::Cancelled { request: 1 });
+    let out = settled(&mut s);
+    assert_eq!(told(&out), vec![(1, &Event::End(End::Cancelled))]);
+    let refused = s.refused;
+    s.take(grow.placed());
+    let out = settled(&mut s);
+    assert_eq!(s.refused, refused + 1, "an ended request awaits no answer");
+    assert!(released_of(&out, 1).is_empty());
+
+    let out = finish(&mut s, launch, &[&[10]]);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Forget(f) if f.request() == 1)
+    ));
+}
+
+/// A change of declaration is refused, releasing nothing, while a request's positions are lent
+/// to another host (the pool reads them until the copy ends) or the pool has not answered a
+/// withdrawn reservation (its answer may still change what the pool holds there); once the copy
+/// or the answer ended it preempts the request.
+#[test]
+fn a_replacement_is_refused_while_a_copy_or_a_withdrawn_reservation_is_open() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, 1, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(1, 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out)
+        .pop_front()
+        .expect("the prompt step launches");
+    let _ = finish(&mut s, launch, &[&[10]]);
+    s.take(Input::Lend { request: 1 });
+    let lend = settled(&mut s)
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Lend(lend) => Some(lend),
+            _ => None,
+        })
+        .expect("request 1 lends its positions");
+
+    let refused = s.refused;
+    s.take(Input::Replace {
+        decls: None,
+        snapshots: None,
+    });
+    let out = settled(&mut s);
+    assert_eq!(s.refused, refused + 1, "a lent request's cells are read");
+    assert!(!contains(&out, |o| matches!(o, Output::Release(_))));
+    assert!(s.preempted().is_empty());
+
+    s.take(lend.refused());
+    let _ = settled(&mut s);
+    s.take(Input::Replace {
+        decls: None,
+        snapshots: None,
+    });
+    let out = settled(&mut s);
+    assert_eq!(s.refused, refused + 1);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Release(r) if r.request() == 1)
+    ));
+    assert_eq!(s.preempted(), vec![1]);
+
+    let mut s = serving(2);
+    let out = arrive(&mut s, 2, &[1, 2, 3, 4, 5], 8);
+    let _ = answer_next(&mut s, out, 5);
+    let grow = decide(&mut s, &[(2, 5)])
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Grow(grow) => Some(grow),
+            _ => None,
+        })
+        .expect("request 2's reservation");
+    s.take(Input::Withdraw);
+    let _ = settled(&mut s);
+    assert!(s.unanswered(2));
+
+    let refused = s.refused;
+    s.take(Input::Replace {
+        decls: None,
+        snapshots: None,
+    });
+    let out = settled(&mut s);
+    assert_eq!(s.refused, refused + 1, "the pool's answer is awaited");
+    assert!(!contains(&out, |o| matches!(o, Output::Release(_))));
+    assert!(s.preempted().is_empty());
+
+    s.take(grow.short());
+    let _ = settled(&mut s);
+    s.take(Input::Replace {
+        decls: None,
+        snapshots: None,
+    });
+    let _ = settled(&mut s);
+    assert_eq!(s.refused, refused + 1);
+    assert_eq!(s.preempted(), vec![2]);
+}
+
 /// A lost row may have overwritten a context's value in place: with an overwritten context
 /// declared, a request one of whose rows was on the device is preempted and waits; resumed, it
 /// starts from what it can map.
