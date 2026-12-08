@@ -979,9 +979,6 @@ mod allocator_tests {
 /// it.
 pub type Meet = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
-/// The operator name a graph break has in a launch table.
-pub const BREAK: &str = "graph_break";
-
 /// What execution implements to time a model's modules on the device.
 ///
 /// Which classes carry markers is the deployment's choice, so [`Profiler::enter`] returns `None`
