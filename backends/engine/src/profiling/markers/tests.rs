@@ -360,14 +360,8 @@ fn installed(
     let jobs = jobs(device);
     let keys: std::collections::BTreeSet<builder::Key> = table
         .iter()
-        .flat_map(|(_, entry, _)| {
-            entry
-                .split(' ')
-                .skip(2)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .map(|word| builder::Key::parse(&word).unwrap())
+        .flat_map(|(_, entry, _)| crate::modules::kernels::launch_entry_keys(entry))
+        .map(|word| builder::Key::parse(word).unwrap())
         .collect();
     let requests: Vec<builder::Request> = keys
         .iter()
