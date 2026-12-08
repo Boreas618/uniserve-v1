@@ -99,9 +99,9 @@ const EAGER: &str = "eager";
 ///   dispatch (`cuda_graph_runtime_mode_counts`, `cuda_graph_replays`), and the step's time,
 ///   `step_us`, under the batch's mode (`mode_us`): a replay's when it replayed a graph, the
 ///   eager mode's when it ran its forwards eagerly only;
-/// - the driver calls that made a serving thread wait for the device (`blocking_calls`): the
-///   calling worker's since `blocking`, its count when its last result left, which is advanced
-///   to now, and what other threads added ([`counters::add_blocking`]);
+/// - the driver calls that made this worker thread wait for the device (`blocking_calls`): the
+///   calling worker's own counts since `blocking`, which is advanced to now (attributed strictly
+///   to the calling worker with no process-global accumulation);
 /// - the device time of the process's observed streams (`stream_us`);
 /// - the crossings of the module boundary the worker's forwards made (`module_crossings`);
 ///
@@ -114,6 +114,24 @@ pub(crate) fn forward_stats(
     blocking: &mut Calls,
     forwards: (u64, u64),
     step_us: u64,
+) -> Option<proto::report::ForwardStats> {
+    forward_stats_with_markers(
+        device,
+        blocking,
+        forwards,
+        step_us,
+        markers::Markers::installed().map(std::sync::Arc::as_ref),
+    )
+}
+
+/// Same as [`forward_stats`], reading device stamps from an explicitly owned `markers` handle
+/// rather than the process-global singleton.
+pub(crate) fn forward_stats_with_markers(
+    device: DeviceId,
+    blocking: &mut Calls,
+    forwards: (u64, u64),
+    step_us: u64,
+    markers: Option<&markers::Markers>,
 ) -> Option<proto::report::ForwardStats> {
     let mut stats = proto::report::ForwardStats::default();
 
@@ -137,10 +155,19 @@ pub(crate) fn forward_stats(
     // The forwards ran on this thread, so its crossings since the last result are theirs.
     stats.module_crossings = registry::take_crossings();
 
+    // Attribute blocking driver calls strictly to the calling worker thread instead of funneling
+    // through a process-global map where concurrent workers could steal each other's counts.
     let current = Calls::current();
-    counters::add_blocking("device", &current.since(blocking));
+    for &(call, count) in &current.since(blocking) {
+        if count > 0 {
+            let key = proto::report::BlockingCall {
+                thread: "device".to_owned(),
+                call: call.to_owned(),
+            };
+            *stats.blocking_calls.entry(key).or_default() += count;
+        }
+    }
     *blocking = current;
-    stats.blocking_calls = counters::take_blocking();
 
     let activity = platform::cupti::activity::take();
     if activity.dropped_records > 0 {
@@ -175,7 +202,7 @@ pub(crate) fn forward_stats(
         *stats.stream_us.entry(time).or_default() += copied_us;
     }
 
-    if let Some(markers) = markers::Markers::installed() {
+    if let Some(markers) = markers {
         markers.read_device(device);
     }
 

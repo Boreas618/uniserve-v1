@@ -91,7 +91,6 @@ pub use self::layout::{CacheLayout, Stored};
 pub use self::per_page::PerPageLayout;
 use self::per_page::{PerPage, Taken, push_matching_moves};
 use self::publisher::Publisher;
-pub use self::publisher::{PublishOp, PublishResult};
 pub(crate) use self::segments::PlaneSegment;
 pub use self::step::StepCounts;
 use self::step::StepPages;
@@ -146,7 +145,7 @@ impl KvCacheConfig {
 
     /// The exact device bytes the arena holds beside the region's memory and its per-page state:
     /// the step pages, the table backing (single-slot protected `DualReadOnly` when `"always"`,
-    /// linear tables when `"off"`), the publisher SM copy ring (when `"always"`), and the
+    /// linear tables when `"off"`), the extra mutable per-page state (when `"always"`), and the
     /// attention workspace.
     pub(crate) fn fixed_bytes(&self) -> u64 {
         let step = self.step_pages().bytes();
@@ -163,10 +162,7 @@ impl KvCacheConfig {
         };
         let extra = match self.write_protection {
             WriteProtection::Off => 0,
-            WriteProtection::Always => {
-                publisher::PUBLISHER_RING_BYTES as u64
-                    + self.layout.per_page_bytes(layout::MAX_ALIGN)
-            }
+            WriteProtection::Always => self.layout.per_page_bytes(layout::MAX_ALIGN),
         };
 
         step + tables_bytes + extra + self.workspace_bytes
@@ -582,7 +578,7 @@ impl KvStorage {
     }
 
     /// Non-blocking reclamation of completed GPU fill/state-restore events retained in
-    /// `self.in_flight_work`.
+    /// `self.in_flight_work` and completed [`SmCopier`] descriptor slices.
     fn reclaim_work(&mut self) -> Result<()> {
         while let Some(front) = self.in_flight_work.front_mut() {
             if !front.is_complete()? {
@@ -590,6 +586,7 @@ impl KvStorage {
             }
             self.in_flight_work.pop_front();
         }
+        self.publisher.reclaim_completed()?;
         Ok(())
     }
 
@@ -602,11 +599,11 @@ impl KvStorage {
     }
 
     /// Non-blocking drain poll for an active dual-arena frontier migration (checks both launch
-    /// leases and `Publisher` in-flight batches).
+    /// leases and retained in-flight copy/publish work).
     pub(crate) fn poll_dual_retire_drained(&mut self) -> Result<bool> {
         self.reclaim_work()?;
-        let publish_drained = self.publisher.is_drained()?;
-        self.arena.poll_retire_drained(publish_drained)
+        self.arena
+            .poll_retire_drained(self.in_flight_work.is_empty())
     }
 
     /// Phase 2 of a dual-arena frontier migration: completes the batched VMM range remap.
@@ -628,35 +625,6 @@ impl KvStorage {
     /// GuardPage length in bytes (`2 MiB` on GB200 in `"always"` mode, `0` otherwise).
     pub fn guard_bytes(&self) -> u64 {
         self.arena.guard_bytes()
-    }
-
-    /// Publishes committed blocks from `MutableArena` (`arena_rw`) into hardware read-only
-    /// `ImmutableArena` (`arena_ro`) via `immut_rw` using the shared stream-ordered batched SM
-    /// copy kernel (`pdl = false`), enforcing `E_ready`/`E_published`, `Behind` drain before
-    /// overwriting `immut_rw`, and rejecting any uncommitted trial block.
-    pub fn publish_blocks(
-        &mut self,
-        ops: &[PublishOp],
-        stream: Option<&Stream>,
-    ) -> Result<PublishResult> {
-        self.publisher.publish(
-            ops,
-            &self.arena,
-            &self.config.layout,
-            &self.per_page,
-            stream,
-        )
-    }
-
-    /// Returns whether publication sequence `seq` has completed on the device (safe to free `src`
-    /// pages in `MutableArena`).
-    pub fn poll_published(&mut self, seq: u64) -> Result<bool> {
-        self.publisher.poll_published(seq)
-    }
-
-    /// Waits until publication sequence `seq` has completed on the device.
-    pub fn wait_published(&mut self, seq: u64) -> Result<()> {
-        self.publisher.wait_published(seq)
     }
 
     /// Enters hardware write-protection for kernel trial `generation`:
@@ -1526,7 +1494,7 @@ impl KvStorage {
     /// Enforces the uncommitted-trial isolation barrier: while [`Self::begin_trial`] is active,
     /// any cross-subregion move publishing into `ImmutableArena` is refused before any GPU work is
     /// issued.
-    pub(crate) fn move_pages(
+    pub fn move_pages(
         &mut self,
         moves: &[(Page, Page)],
         stream: Option<&Stream>,
@@ -2017,10 +1985,7 @@ impl KvStorage {
         else {
             return Ok(None);
         };
-        let mut pending: Vec<Event<Pending>> = self.in_flight_work.drain(..).collect();
-        if subregion == ArenaSubregion::Immutable {
-            pending.extend(self.publisher.take_in_flight());
-        }
+        let pending: Vec<Event<Pending>> = self.in_flight_work.drain(..).collect();
         release.with_pending_work(pending);
         Ok(Some(release))
     }
@@ -2858,7 +2823,7 @@ mod tests {
         );
 
         // Trial blocks MUST NOT publish to ImmutableArena before generation::commit — enforced on
-        // BOTH the live `move_pages` path and `publish_blocks`.
+        // the single live `move_pages` publication path.
         cache.begin_trial(7, None).unwrap();
         assert!(
             cache.move_pages(&[(rw_page, ro_page)], None).is_err(),
@@ -2867,22 +2832,10 @@ mod tests {
         // Same-subregion moves remain allowed during an active trial.
         assert!(cache.move_pages(&[(rw_page, rw_page)], None).is_ok());
         assert!(cache.move_pages(&[(ro_page, ro_page)], None).is_ok());
-        let trial_op = super::PublishOp::for_generation(rw_page, ro_page, 7);
-        assert!(
-            cache.publish_blocks(&[trial_op], None).is_err(),
-            "trial generation 7 must be refused from publishing before commit"
-        );
-        // Non-trial blocks remain publishable.
-        let committed_op = super::PublishOp::for_generation(rw_page, ro_page, 6);
-        let res = cache.publish_blocks(&[committed_op], None).unwrap();
-        assert_eq!(res.published, 1);
-        assert_eq!(res.bytes, kv_bytes);
 
-        // Once committed, generation 7 publishes cleanly on both paths.
+        // Once committed, cross-subregion publication succeeds cleanly.
         cache.commit_trial(7, None).unwrap();
         assert!(cache.move_pages(&[(rw_page, ro_page)], None).is_ok());
-        let res = cache.publish_blocks(&[trial_op], None).unwrap();
-        assert_eq!(res.published, 1);
 
         // `rollback_trial` also lifts the trial barrier cleanly.
         cache.begin_trial(8, None).unwrap();
@@ -3242,16 +3195,20 @@ mod tests {
 
         // Trial generation 42 must NOT publish before commit.
         cache.begin_trial(42, Some(&stream)).unwrap();
-        let trial_kv = super::PublishOp::for_generation(kv_src, kv_dst, 42);
-        assert!(cache.publish_blocks(&[trial_kv], Some(&stream)).is_err());
+        assert!(
+            cache
+                .move_pages(&[(kv_src, kv_dst)], Some(&stream))
+                .is_err()
+        );
 
         // Commit generation 42, then publish both KV block and gated-delta checkpoint via SmCopier.
         cache.commit_trial(42, Some(&stream)).unwrap();
-        let ops = [trial_kv, super::PublishOp::new(gdn_src, gdn_dst)];
-        let res = cache.publish_blocks(&ops, Some(&stream)).unwrap();
-        assert_eq!(res.published, 2);
-        assert_eq!(res.bytes, kv_bytes + gdn_bytes);
-        cache.wait_published(res.seq).unwrap();
+        cache
+            .move_pages(&[(kv_src, kv_dst), (gdn_src, gdn_dst)], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
+            .unwrap();
 
         // Bit-exact readback via ImmutableArena kernel-RO VA + PerPage written flag propagated.
         assert_eq!(
@@ -3275,13 +3232,15 @@ mod tests {
         .unwrap();
         assert_eq!(dst_flags, [1, 1]);
 
-        // Second overwrite publish to the same ImmutableArena destination exercises Behind WAW drain.
+        // Second overwrite publish to the same ImmutableArena destination on the compute stream.
         let kv_pat2 = vec![0x3Cu8; kv_bytes as usize];
         write_arena_bytes(&cache, mut_base + kv_src.offset, &kv_pat2, &stream);
-        let res2 = cache
-            .publish_blocks(&[super::PublishOp::new(kv_src, kv_dst)], Some(&stream))
+        cache
+            .move_pages(&[(kv_src, kv_dst)], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
             .unwrap();
-        cache.wait_published(res2.seq).unwrap();
         assert_eq!(
             read_arena_bytes(&cache, kv_dst.offset, kv_bytes as usize, &stream),
             kv_pat2
@@ -3336,10 +3295,12 @@ mod tests {
             offset: 5 * granularity,
             bytes: gdn_bytes,
         };
-        let res3 = cache
-            .publish_blocks(&[super::PublishOp::new(gdn_src, mig_ro_dst)], Some(&stream))
+        cache
+            .move_pages(&[(gdn_src, mig_ro_dst)], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
             .unwrap();
-        cache.wait_published(res3.seq).unwrap();
         assert_eq!(
             read_arena_bytes(&cache, mig_ro_dst.offset, gdn_bytes as usize, &stream),
             gdn_pat

@@ -947,7 +947,7 @@ fn a_placed_page_beside_a_recurrent_state_reads_zeros() {
 #[ignore = "requires a GPU"]
 fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
     use engine::storage::context::{ContextLayout, StateField};
-    use engine::storage::pool::{CacheRegions, PublishOp};
+    use engine::storage::pool::CacheRegions;
     use proto::config::WriteProtection;
     use storage::runtime::Page;
 
@@ -1052,16 +1052,12 @@ fn dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu() {
         &stream,
     );
 
-    let res = worker1
-        .publish_blocks(
-            &[
-                PublishOp::new(kv_src, kv_dst),
-                PublishOp::new(gdn_src, gdn_dst),
-            ],
-            Some(&stream),
-        )
+    worker1
+        .move_pages(&[(kv_src, kv_dst), (gdn_src, gdn_dst)], Some(&stream))
+        .unwrap()
+        .unwrap()
+        .wait()
         .unwrap();
-    worker1.wait_published(res.seq).unwrap();
     assert_eq!(
         read_device(&bytes_of(&keys1, kv_dst.offset, kv_bytes), &stream),
         kv_pat

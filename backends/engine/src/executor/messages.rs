@@ -213,9 +213,9 @@ pub(crate) struct FromPeer {
     pub(crate) response: MainProcessResponse,
 }
 
-/// One operation of the data plane (`crate::process::data_plane::DataPlane`) on a peer's
-/// ranks, with the arguments of the method that runs it there. The response
-/// ([`MainProcessResponse::Operated`]) is the method's value in the link's encoding.
+/// One operation of the data plane (`crate::process::topology::binding::WeightBinding`) on a
+/// peer's ranks, with the arguments of the method that runs it there. The response
+/// ([`MainProcessResponse::Operated`]) is the method's typed [`OperatedReply`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataOperation {
@@ -467,9 +467,10 @@ pub(crate) struct AdapterReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperatedReply {
-    /// Acknowledgement for operations that return no payload (`SetFractions`, `SuspendGraphs`,
-    /// `RestoreGraphs`, `ReserveServing`, `LoadModules`, `Reclaim`,
-    /// `StartSanitizerMember`, `EndSanitizerMember`, `AttachHost`, `DetachHost`).
+    /// Acknowledgement for operations that return no payload (`SetFractions`, `SetDualRwDemand`,
+    /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`, `WarmUpCold`,
+    /// `ServingIdle`, `InstantiateGraphs`, `LoadModules`, `Reclaim`, `StartSanitizerMember`,
+    /// `EndSanitizerMember`, `AttachHost`, `DetachHost`, `ReportReclaimed`).
     Unit,
     /// Boolean reply (`AwaitModules`).
     Bool(bool),
@@ -1223,6 +1224,9 @@ mod link_tests {
             ResponseKind::Placed,
             ResponseKind::Result,
             ResponseKind::Operated,
+            ResponseKind::Reclaim,
+            ResponseKind::LiftReclaim,
+            ResponseKind::Closing,
             ResponseKind::Error,
         ] {
             assert!(
