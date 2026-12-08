@@ -495,6 +495,9 @@ impl MainProcess {
                 head,
                 binding: Arc::clone(&engine.binding),
                 epoch: self.launch.epoch,
+                shares_regions: engine.shares_regions,
+                switch_host: Arc::clone(&self.switch_host),
+                config: self.launch.engine_config.clone(),
             });
         }
         self.park();
@@ -556,6 +559,7 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let head = engine.head.clone();
         let binding = Arc::clone(&engine.binding);
+        let shares_regions = engine.shares_regions;
         // A start readied before it parked is promoted once with what readying did; any later
         // promotion (a rollback's, of the engine a drain parked) does all of it again.
         let readied = self.readied.take().is_some();
@@ -565,6 +569,9 @@ impl MainProcess {
             schedulers,
             head,
             binding,
+            shares_regions,
+            switch_host: Arc::clone(&self.switch_host),
+            config: self.launch.engine_config.clone(),
             readied,
             promoted,
         });
@@ -620,9 +627,10 @@ impl MainProcess {
         // local Storage Server `Grow` notification will fire for its retirement), start deferred
         // background cold bucket captures right away.
         if lock(&self.relist_predecessor).is_some()
-            && let Ok((schedulers, _, binding)) = self.segment_parts()
+            && let Ok((schedulers, head, binding)) = self.segment_parts()
         {
             let relist = Arc::clone(&self.relist_predecessor);
+            let switch_host = Arc::clone(&self.switch_host);
             self.dispatch(SilentJob::serial(move || {
                 let Some(predecessor) = *lock(&relist) else {
                     return;
@@ -633,6 +641,28 @@ impl MainProcess {
                         let _ = scheduler.send(crate::scheduler::Message::Relist);
                     }
                     binding.warm_up_cold();
+                    if lock(&switch_host).ready_to_detach() {
+                        if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "growing KV cache after predecessor retirement failed"
+                            );
+                        }
+                        if lock(&switch_host).ready_to_detach()
+                            && let Err(error) = operations::reclaim::detach_switch_host(
+                                &schedulers,
+                                &head,
+                                &binding,
+                                &switch_host,
+                            )
+                        {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "detaching adopted switch host regions after predecessor exit \
+                                 failed"
+                            );
+                        }
+                    }
                 }
             }));
         }
@@ -1850,6 +1880,9 @@ struct ReadyPromotionJob {
     head: Arc<std::sync::Mutex<crate::storage::client::StorageClient>>,
     binding: Arc<binding::WeightBinding>,
     epoch: u64,
+    shares_regions: Option<bool>,
+    switch_host: Arc<std::sync::Mutex<operations::reclaim::SwitchHostState>>,
+    config: proto::config::EngineConfig,
 }
 
 impl Job for ReadyPromotionJob {
@@ -1860,6 +1893,21 @@ impl Job for ReadyPromotionJob {
     }
 
     fn run(self) -> Self::Output {
+        if self.shares_regions == Some(true)
+            && let Err(error) = operations::reclaim::adopt_existing_switch_host(
+                &self.schedulers,
+                &self.head,
+                &self.binding,
+                &self.switch_host,
+                &self.config,
+            )
+        {
+            tracing::warn!(
+                epoch = self.epoch,
+                error = %format!("{error:#}"),
+                "adopting predecessor temporary switch host regions before parking failed"
+            );
+        }
         epoch::ready_promotion(&self.schedulers, &self.head, &self.binding, self.epoch)
     }
 
@@ -1874,6 +1922,9 @@ struct OpenAdmissionJob {
     schedulers: Vec<Sender<crate::scheduler::Message>>,
     head: Option<Arc<std::sync::Mutex<crate::storage::client::StorageClient>>>,
     binding: Arc<binding::WeightBinding>,
+    shares_regions: Option<bool>,
+    switch_host: Arc<std::sync::Mutex<operations::reclaim::SwitchHostState>>,
+    config: proto::config::EngineConfig,
     readied: bool,
     promoted: Instant,
 }
@@ -1888,6 +1939,21 @@ impl Job for OpenAdmissionJob {
     fn run(self) -> Self::Output {
         // The operations thread takes the opening after the jobs queued before it.
         let queued_ms = self.promoted.elapsed().as_secs_f64() * 1e3;
+        if self.shares_regions == Some(true)
+            && let Some(head) = self.head.as_ref()
+            && let Err(error) = operations::reclaim::adopt_existing_switch_host(
+                &self.schedulers,
+                head,
+                &self.binding,
+                &self.switch_host,
+                &self.config,
+            )
+        {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "adopting predecessor temporary switch host regions before promotion failed"
+            );
+        }
         let opened = epoch::promote(
             &self.schedulers,
             self.head.as_deref(),
@@ -2520,56 +2586,8 @@ struct GrowRoundJob {
 }
 
 enum GrowRoundOutcome {
-    Continue {
-        next: Box<GrowRoundJob>,
-        pause: Duration,
-    },
+    Continue(Box<GrowRoundJob>),
     Done,
-}
-
-/// Asynchronous detached timer job carrying a [`GrowRoundJob`] across its closed-loop `4 * dt`
-/// inter-round quiet window completely off `Lane::Serial`, so `ExpandArena`, `Reclaim`, `Drain`,
-/// and `Promote` never queue behind live grow pacing.
-struct GrowPaceJob {
-    next: Box<GrowRoundJob>,
-    pause: Duration,
-}
-
-impl Job for GrowPaceJob {
-    type Output = Box<GrowRoundJob>;
-
-    fn lane(&self) -> Lane {
-        Lane::Detached("grow-pace")
-    }
-
-    fn run(self) -> Self::Output {
-        if !self.pause.is_zero() {
-            std::thread::sleep(self.pause);
-        }
-        self.next
-    }
-
-    fn finish(next: Self::Output, proc: &mut MainProcess) {
-        let update_steady = matches!(proc.update, Update::Steady);
-        if proc.lifecycle == Lifecycle::Serving
-            && update_steady
-            && !lock(&proc.switch_host).has_active_reclaim()
-        {
-            proc.dispatch(*next);
-            return;
-        }
-        let schedulers = next.schedulers;
-        let head = next.head;
-        let binding = next.binding;
-        proc.dispatch(SilentJob::serial(move || {
-            let _ = epoch::state_growth(&schedulers, &head, &binding, false);
-        }));
-        proc.grow_in_flight = false;
-        proc.grow_retrigger = false;
-        if proc.lifecycle == Lifecycle::Serving && !update_steady {
-            proc.grow = true;
-        }
-    }
 }
 
 impl Job for GrowRoundJob {
@@ -2644,7 +2662,11 @@ impl Job for GrowRoundJob {
                 {
                     tracing::warn!(error = %format!("{error:#}"), "clearing cache growth failed");
                 }
-                if lock(&self.switch_host).ready_to_detach()
+                // Only detach temporary switch host regions once any predecessor's storage has
+                // retired (`self.relist` cleared) and `kv_ro` has regrown into the freed room so
+                // adopted host prefixes are reloaded onto GPU instead of dropped early.
+                if lock(&self.relist).is_none()
+                    && lock(&self.switch_host).ready_to_detach()
                     && let Err(error) = operations::reclaim::detach_switch_host(
                         &self.schedulers,
                         &self.head,
@@ -2661,10 +2683,7 @@ impl Job for GrowRoundJob {
             }
             Ok((_, _)) => {
                 self.round = self.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
-                GrowRoundOutcome::Continue {
-                    next: Box::new(self),
-                    pause: Duration::from_millis(10),
-                }
+                GrowRoundOutcome::Continue(Box::new(self))
             }
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
@@ -2676,13 +2695,13 @@ impl Job for GrowRoundJob {
 
     fn finish(outcome: Self::Output, proc: &mut MainProcess) {
         match outcome {
-            GrowRoundOutcome::Continue { next, pause } => {
+            GrowRoundOutcome::Continue(next) => {
                 let update_steady = matches!(proc.update, Update::Steady);
                 if proc.lifecycle == Lifecycle::Serving
                     && update_steady
                     && !lock(&proc.switch_host).has_active_reclaim()
                 {
-                    proc.dispatch(GrowPaceJob { next, pause });
+                    proc.dispatch(*next);
                     return;
                 }
                 let schedulers = next.schedulers;

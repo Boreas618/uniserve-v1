@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use hlse_core::graph_lease::{BucketId, GraphLifecycle, InstallOutcome, LifecycleError, Phase};
 use ops::allocator::ALIGNMENT;
@@ -1157,51 +1156,31 @@ impl Graphs {
     /// device bytes its instantiation takes ([`Costs::bytes`]): what a worker does at the end of
     /// its warm-up, before it serves (`Worker::instantiate`). No replay then instantiates a
     /// graph on the serving thread, and the bytes of every serving graph are known when the rank
-    /// reserves its standing update room. A graph's executable costs about three times its
-    /// template's host memory (6.2 against 1.9 KiB a kernel node on GB200), for every bucket
-    /// whether a workload replays it or not. Graphs that hold no device instantiate nothing.
+    /// reserves its standing update room. Each graph acquires the process-wide serving-priority
+    /// background driver lane (`platform::driver_gate::enter_background`) so co-resident serving
+    /// collectives retain strict priority without blind sleeps. Graphs that hold no device
+    /// instantiate nothing.
     ///
     /// # Errors
     ///
     /// When the driver refuses an instantiation or the device's memory cannot be read.
     pub fn instantiate(&self) -> Result<()> {
-        self.instantiate_paced(false)
-    }
-
-    /// Like [`Self::instantiate`], with optional closed-loop `<= 14%` duty-cycle pacing (`6 * dt`,
-    /// capped at `200 ms`) between individual `cuGraphInstantiate` calls when `pace` is `true`
-    /// (co-resident replacement beside a live predecessor). Cold starts pass `pace = false` for
-    /// zero pacing overhead.
-    ///
-    /// # Errors
-    ///
-    /// When the driver refuses an instantiation or the device's memory cannot be read.
-    pub fn instantiate_paced(&self, pace: bool) -> Result<()> {
         let Some(cuda) = &self.device else {
             return Ok(());
         };
         let device = cuda.stream.device();
 
         let mut state = self.state.borrow_mut();
-        // Each graph is instantiated once in a measured per-GPU device window; no second
-        // throwaway executable pass is constructed.
+        // Each graph is instantiated once in a measured per-GPU device window behind the
+        // serving-priority background lane; no second throwaway executable pass is constructed.
         for graph in state
             .graphs
             .values_mut()
             .filter(|graph| !graph.at_first_replay)
         {
             if let Some(executable) = graph.executable.as_mut() {
-                let began = Instant::now();
+                let _bg = platform::driver_gate::enter_background();
                 executable.refresh_costs(device, &mut graph.costs)?;
-                if pace {
-                    let sleep = began
-                        .elapsed()
-                        .saturating_mul(6)
-                        .min(Duration::from_millis(200));
-                    if !sleep.is_zero() {
-                        std::thread::sleep(sleep);
-                    }
-                }
             }
         }
         Ok(())

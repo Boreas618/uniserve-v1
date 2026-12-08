@@ -70,6 +70,7 @@ pub(super) use adoption::Adoptions;
 pub(super) use blocks::{Moving, Pinning, Publishing};
 pub(super) use bounds::Bound;
 pub(super) use precopy::{Holders, Precopy};
+pub(super) use tier::SwitchHostDetach;
 
 use super::entry::Launched;
 use super::package::Fault;
@@ -1842,6 +1843,7 @@ impl Scheduler {
                     self.wake_short_imports();
                     self.asked_idle.clear();
                     self.evict_kept();
+                    self.advance_switch_host_detach();
                 }
                 self.retry_drain_shrink(!pages.is_empty());
                 self.respond_to_drain();

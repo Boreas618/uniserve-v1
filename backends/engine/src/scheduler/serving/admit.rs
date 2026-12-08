@@ -457,7 +457,7 @@ impl Scheduler {
             || prompt_logprobs
             || adopted
             || lent_here
-            || self.bounded(home);
+            || self.bound_skips_prefix_read(home);
         let arrival = Arrival {
             request: id.0,
             prompt,

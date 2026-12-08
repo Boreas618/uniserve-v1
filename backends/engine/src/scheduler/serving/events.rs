@@ -31,9 +31,11 @@ impl Scheduler {
             self.retire(index);
             self.submit_queued(index);
         }
-        // A batch that completed may be the stamp a kept block's release waited for.
+        // A batch that completed may be the stamp a kept block's release waited for or a carrier
+        // batch that finished moving pre-detach reloaded blocks out of `kv_rw`.
         self.asked_idle.clear();
         self.evict_kept();
+        self.advance_switch_host_detach();
         if self.draining.is_some() && self.groups.iter().all(|group| group.in_flight == 0) {
             self.give_back();
             self.retry_drain_shrink(true);
