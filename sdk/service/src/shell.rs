@@ -1356,7 +1356,7 @@ pub fn end_like(status: ExitStatus) -> ! {
 }
 
 /// A shell for a test process: a test binary runs one by executing itself with a test of its own
-/// that serves as the shell ([`entry`]), the way a test forks a process of its own binary.
+/// that serves as the shell ([`testing::entry`]), the way a test forks a process of its own binary.
 pub mod testing {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
