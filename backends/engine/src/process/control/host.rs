@@ -831,29 +831,32 @@ where
     Ok(())
 }
 
-/// Runs the production resident `EngineHost` for `initial_launch` and optional `--host-control`
-/// Unix socketpair `host_control`.
+/// Runs the production resident `EngineHost` session for `initial_launch` and optional
+/// `--host-control` Unix socketpair `host_control`, returning the terminal outcome without
+/// terminating the OS process.
 ///
-/// # Errors
-///
-/// Returns an error when runtime initialization fails or the final slot fails cleanly before
-/// starting an `Engine`. On sticky faults or orderly last-slot completion, terminates directly via
-/// `libc::_exit` after flushing logs and resetting/reporting device state so C++/CUDA `atexit`
-/// handlers never stall teardown.
-pub fn run_host(initial_launch: EngineArgs, host_control: Option<Connection>) -> Result<()> {
+/// `command::serve` owns the fast `libc::_exit` boundary so library callers and tests receive a
+/// normal `Result`. On error, the tuple carries `(reason, sticky_fault, wedged_engine)`.
+pub(crate) fn run_host_session(
+    initial_launch: EngineArgs,
+    host_control: Option<Connection>,
+) -> std::result::Result<(), (String, bool, Option<Box<super::Engine>>)> {
     // A deployment that checks its device interface checks every device operation of the
     // process, so the ledger starts before the first one.
-    if initial_launch.engine_config.worker.device_check {
-        platform::trace::check_device_interface()
-            .context("checking the device interface (`worker_config.device_check`)")?;
+    if initial_launch.engine_config.worker.device_check
+        && let Err(error) = platform::trace::check_device_interface()
+            .context("checking the device interface (`worker_config.device_check`)")
+    {
+        return Err((format!("{error:#}"), false, None));
     }
     // Every media probe of the process holds to the deployment's bound, whichever request asks.
     crate::package::media::configure_probes(&initial_launch.engine_config.media);
 
-    let runtime = open_host_runtime(&initial_launch)?;
+    let runtime =
+        open_host_runtime(&initial_launch).map_err(|e| (format!("{e:#}"), false, None))?;
     let _host_guard = HostRuntimeGuard::install(Arc::clone(&runtime));
 
-    let outcome = run_with_runtime(
+    run_with_runtime(
         runtime,
         initial_launch,
         host_control,
@@ -885,33 +888,33 @@ pub fn run_host(initial_launch: EngineArgs, host_control: Option<Connection>) ->
                 thread,
             })
         },
-    );
+    )
+    .map_err(|fault| (fault.reason, fault.sticky_fault, fault._wedged_engine))
+}
 
-    match outcome {
-        Ok(()) => {
-            tracing::info!("EngineHost ends cleanly after last epoch slot retired");
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-            // SAFETY: every slot, worker, communicator, and device context has already been
-            // closed and reset cleanly; `_exit(0)` skips multi-second C++/CUDA `atexit` teardown.
-            unsafe { libc::_exit(0) };
-        }
-        Err(fault) if fault.sticky_fault => {
+/// Runs the production resident `EngineHost` for `initial_launch` and optional `--host-control`
+/// Unix socketpair `host_control`.
+///
+/// # Errors
+///
+/// Returns an error when runtime initialization fails or the host exits on a slot or device fault.
+/// Library callers always receive a normal `Result`; the `hlse engine` binary command owns fast
+/// `libc::_exit` termination in [`crate::command`].
+pub fn run_host(initial_launch: EngineArgs, host_control: Option<Connection>) -> Result<()> {
+    match run_host_session(initial_launch, host_control) {
+        Ok(()) => Ok(()),
+        Err((reason, true, wedged_engine)) => {
             tracing::error!(
-                error = %fault.reason,
-                "EngineHost terminates immediately after sticky device/slot fault"
+                error = %reason,
+                "EngineHost encountered a sticky device/slot fault"
             );
-            service::exit_reason::state(&fault.reason);
+            service::exit_reason::state(&reason);
             state_shared_memory();
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-            // Keep `fault._wedged_engine` alive on the stack across `_exit(1)` so wedged worker
-            // threads are never joined before immediate process termination.
-            let _keep_wedged = fault._wedged_engine;
-            // SAFETY: immediate termination avoids blocking on wedged CUDA/NCCL teardown.
-            unsafe { libc::_exit(1) };
+            // Do not drop potentially wedged worker handles on sticky device faults.
+            let _ = wedged_engine.map(std::mem::ManuallyDrop::new);
+            Err(anyhow::anyhow!(reason))
         }
-        Err(fault) => Err(anyhow::anyhow!(fault.reason)),
+        Err((reason, false, _)) => Err(anyhow::anyhow!(reason)),
     }
 }
 
