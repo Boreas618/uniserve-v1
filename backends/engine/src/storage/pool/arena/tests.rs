@@ -465,33 +465,122 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
 
 #[test]
 fn split_release_chunks_segments_and_preserves_parked_keys() {
-    let indices: Vec<usize> = (10..30).collect(); // 20 mapped segments
-    let mut key_parts: Vec<usize> = vec![1, 2, 3, 4, 5]; // 5 parked-only keys
-    key_parts.extend_from_slice(&indices);
+    // 32 mapped VA slots whose migrated Storage Server keys (`400..432`) are disjoint from the
+    // VA slot indices (`730..762`), plus 12 parked-only keys (`10..22`).
+    let mapped_segments: Vec<(usize, Option<usize>)> =
+        (0..32).map(|i| (730 + i, Some(400 + i))).collect();
+    let parked_keys: Vec<usize> = (10..22).collect();
 
     assert_eq!(RELEASE_CHUNK_SEGMENTS, 8);
-    let chunks = partition_release_chunks(&indices, &key_parts, RELEASE_CHUNK_SEGMENTS);
-    assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks[0].0.len(), 8);
-    assert_eq!(chunks[1].0.len(), 8);
-    assert_eq!(chunks[2].0.len(), 4);
+    let chunks = partition_release_chunks(&mapped_segments, &parked_keys, RELEASE_CHUNK_SEGMENTS);
     assert_eq!(
-        chunks[0].1.len(),
-        13,
-        "first chunk carries parked-only keys"
+        chunks.len(),
+        6,
+        "2 parked key-only chunks + 4 mapped chunks"
     );
-    assert_eq!(chunks[1].1.len(), 8);
-    assert_eq!(chunks[2].1.len(), 4);
 
-    let flat_segs: Vec<usize> = chunks.iter().flat_map(|(s, _)| s.iter().copied()).collect();
-    let flat_keys: Vec<usize> = chunks.iter().flat_map(|(_, k)| k.iter().copied()).collect();
-    assert_eq!(flat_segs, indices);
-    assert_eq!(flat_keys, key_parts);
+    // Every chunk strictly caps BOTH mapped segment count and unretained key count at 8.
+    for (segs, keys) in &chunks {
+        assert!(segs.len() <= RELEASE_CHUNK_SEGMENTS);
+        assert!(keys.len() <= RELEASE_CHUNK_SEGMENTS);
+    }
 
-    // Parked-only release with zero mapped segments still produces one key-only chunk.
-    let parked_only = partition_release_chunks(&[], &[7, 8], RELEASE_CHUNK_SEGMENTS);
-    assert_eq!(parked_only, vec![(Vec::new(), vec![7, 8])]);
+    // Parked-only keys come first in bounded key-only chunks.
+    assert_eq!(chunks[0], (Vec::new(), (10..18).collect()));
+    assert_eq!(chunks[1], (Vec::new(), (18..22).collect()));
+
+    // Each mapped chunk unmaps 8 VA slots paired 1-to-1 with those exact slots' migrated keys.
+    for chunk_idx in 0..4 {
+        let base = chunk_idx * 8;
+        let expected_segs: Vec<usize> = (730 + base..730 + base + 8).collect();
+        let expected_keys: Vec<usize> = (400 + base..400 + base + 8).collect();
+        assert_eq!(chunks[2 + chunk_idx], (expected_segs, expected_keys));
+    }
+
+    // Unretained (`None`) mapped slots are still unmapped without emitting phantom keys.
+    let mixed = partition_release_chunks(
+        &[(5, Some(105)), (6, None), (7, Some(107))],
+        &[],
+        RELEASE_CHUNK_SEGMENTS,
+    );
+    assert_eq!(mixed, vec![(vec![5, 6, 7], vec![105, 107])]);
+
+    // Parked-only release with zero mapped segments still chunks at `RELEASE_CHUNK_SEGMENTS`.
+    let parked_only = partition_release_chunks(&[], &(0..10).collect::<Vec<_>>(), 8);
+    assert_eq!(
+        parked_only,
+        vec![(Vec::new(), (0..8).collect()), (Vec::new(), vec![8, 9])]
+    );
     assert!(partition_release_chunks(&[], &[], RELEASE_CHUNK_SEGMENTS).is_empty());
+}
+
+/// Two concurrent [`execute_release_chunks`] invocations on independent ranks/epochs must execute
+/// `release_chunk` simultaneously without serializing behind any process-wide mutex, drain
+/// `prepare_unmap` strictly before each chunk release, and cap every chunk at
+/// `RELEASE_CHUNK_SEGMENTS` segments and keys with exact 1-to-1 `(slot, key_part)` pairing.
+#[test]
+fn split_release_runs_concurrently_across_ranks_without_global_gate() {
+    use std::cell::RefCell;
+    use std::sync::{Condvar, Mutex};
+
+    use super::split::execute_release_chunks;
+
+    let gate = (Mutex::new(0usize), Condvar::new());
+    let run_rank = |rank_offset: usize| -> Vec<(Vec<usize>, Vec<usize>)> {
+        let mapped_segments: Vec<(usize, Option<usize>)> = (0..16)
+            .map(|i| (100 + rank_offset + i, Some(500 + rank_offset + i)))
+            .collect();
+        let parked_keys = vec![1 + rank_offset, 2 + rank_offset, 3 + rank_offset];
+        let prepared_last: RefCell<Option<Vec<usize>>> = RefCell::new(None);
+        let mut recorded = Vec::new();
+
+        execute_release_chunks(
+            &mapped_segments,
+            &parked_keys,
+            |segs| {
+                *prepared_last.borrow_mut() = Some(segs.to_vec());
+                Ok(())
+            },
+            |segs, keys| {
+                assert_eq!(
+                    prepared_last.borrow_mut().take().as_deref(),
+                    Some(segs),
+                    "prepare_unmap must precede release_chunk for the exact same segment slice"
+                );
+                assert!(segs.len() <= RELEASE_CHUNK_SEGMENTS);
+                assert!(keys.len() <= RELEASE_CHUNK_SEGMENTS);
+                if !segs.is_empty() {
+                    let expected_keys: Vec<usize> = segs.iter().map(|&s| s + 400).collect();
+                    assert_eq!(keys, expected_keys);
+                }
+                recorded.push((segs.to_vec(), keys.to_vec()));
+
+                let (lock, cvar) = &gate;
+                let mut arrived = lock.lock().unwrap();
+                *arrived += 1;
+                cvar.notify_all();
+                let (guard, timeout) = cvar
+                    .wait_timeout_while(arrived, Duration::from_secs(5), |count| *count < 2)
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out() && *guard >= 2,
+                    "concurrent SplitRelease chunk executions serialized behind a global lock"
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        recorded
+    };
+
+    let (r0, r1) = std::thread::scope(|scope| {
+        let t0 = scope.spawn(|| run_rank(0));
+        let t1 = scope.spawn(|| run_rank(50));
+        (t0.join().unwrap(), t1.join().unwrap())
+    });
+
+    assert_eq!(r0.len(), 3, "1 parked key-only chunk + 2 mapped chunks");
+    assert_eq!(r1.len(), 3, "1 parked key-only chunk + 2 mapped chunks");
 }
 
 #[test]

@@ -132,7 +132,7 @@ impl WeightBinding {
         for (index, table, works) in detached {
             tables.push(table);
             if !works.is_empty() {
-                let rank = lock(&self.ranks[index]);
+                let rank = &self.ranks[index];
                 let client = Arc::clone(&rank.client);
                 let cache = rank.cache.as_ref().map(Arc::clone);
                 let gauge = self.kv_gauge(index);
@@ -246,7 +246,6 @@ impl WeightBinding {
     pub(crate) fn places_here(&self, groups: Option<&[GroupId]>) -> Vec<(String, Place)> {
         self.ranks
             .iter()
-            .map(|rank| lock(rank))
             .filter(|rank| groups.is_none_or(|groups| rank.of(groups)))
             .flat_map(|rank| {
                 let Some(cache) = rank.cache.as_ref() else {
@@ -278,7 +277,6 @@ impl WeightBinding {
     fn devices_of(&self, groups: &[GroupId]) -> Vec<Option<u32>> {
         self.ranks
             .iter()
-            .map(|rank| lock(rank))
             .filter(|rank| rank.of(groups))
             .map(|rank| {
                 let worker = rank.worker.upgrade()?;
@@ -381,7 +379,6 @@ impl WeightBinding {
     ) -> Result<Vec<Option<CacheTable>>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
-            let rank = lock(rank);
             if let Some(groups) = groups
                 && !rank.of(groups)
             {
@@ -547,7 +544,6 @@ impl WeightBinding {
     ) -> Result<Vec<Option<CacheTable>>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
-            let rank = lock(rank);
             if let Some(groups) = groups
                 && !rank.of(groups)
             {
@@ -651,7 +647,6 @@ impl WeightBinding {
     ) -> Vec<Option<CacheTable>> {
         self.ranks
             .iter()
-            .map(|rank| lock(rank))
             .filter(|rank| rank.of(groups))
             .map(|rank| {
                 let cache = rank.cache.as_ref()?;
@@ -749,7 +744,6 @@ impl WeightBinding {
     pub(crate) fn holds_storage_of(&self, epoch: u64) -> Result<bool> {
         let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
         for rank in &self.ranks {
-            let rank = lock(rank);
             devices
                 .entry(rank.device)
                 .or_insert_with(|| Arc::clone(&rank.client));
@@ -810,7 +804,7 @@ impl WeightBinding {
         }
         self.ranks
             .iter()
-            .any(|rank| lock(rank).device.uuid().is_ok_and(|uuid| uuid.0 == gpu))
+            .any(|rank| rank.device_uuid().is_ok_and(|uuid| uuid == gpu))
     }
 
     /// Whether this engine's ranks (local or known peers) touch `gpu`, or `true` in rankless CPU
@@ -821,7 +815,7 @@ impl WeightBinding {
         }
         self.ranks
             .iter()
-            .any(|rank| lock(rank).device.uuid().is_ok_and(|uuid| uuid.0 == gpu))
+            .any(|rank| rank.device_uuid().is_ok_and(|uuid| uuid == gpu))
             || self.mesh.knows_peer_gpu(gpu)
     }
 
@@ -888,23 +882,23 @@ impl WeightBinding {
 
     /// What a segment decision reads of each rank of the worker groups `groups` whose memory of
     /// device region `region` is split, in rank order.
+    ///
+    /// Reads rank handles lock-free, snapshots each rank's segment table under a brief cache
+    /// mutex, and drops that mutex BEFORE querying Storage Server quota (`client.usage`) and CUDA
+    /// free memory (`cuMemGetInfo_v2`), coalescing duplicate queries for ranks on the same device.
     fn segment_facts(&self, groups: &[GroupId], region: u8) -> Result<Vec<SegmentFacts>> {
-        let mut facts = Vec::new();
-        for rank in &self.ranks {
-            let rank = lock(rank);
-            if !rank.of(groups) {
-                continue;
-            }
-            let Some(cache) = rank.cache.as_ref() else {
-                continue;
-            };
-            let Some((table, unit_bytes)) = lock(cache).segment_table(region) else {
-                continue;
-            };
-
-            facts.push((rank.device.uuid()?.0, cache_room(&rank)?, table, unit_bytes));
-        }
-        Ok(facts)
+        collect_segment_facts(
+            &self.ranks,
+            |rank| rank.device,
+            |rank| {
+                if !rank.of(groups) {
+                    return None;
+                }
+                let cache = rank.cache.as_ref()?;
+                lock(cache).segment_table(region)
+            },
+            |rank| Ok((rank.device_uuid()?, cache_room(rank)?)),
+        )
     }
 
     /// The ranks' side of a sleep (module documentation): the graph pools are suspended and every
@@ -929,7 +923,6 @@ impl WeightBinding {
     /// `None` for an engine of no rank (such as CPU-only control tests).
     pub(crate) fn cache_layout(&self) -> Option<(Arc<crate::storage::pool::CacheLayout>, u64)> {
         for rank in &self.ranks {
-            let rank = lock(rank);
             if let Some(cache) = rank.cache.as_ref() {
                 let cache = lock(cache);
                 let layout = Arc::clone(cache.layout());
@@ -974,13 +967,11 @@ impl WeightBinding {
         }
         let mut targets = Vec::with_capacity(self.ranks.len());
         for rank in &self.ranks {
-            let rank = lock(rank);
             let Some(cache) = rank.cache.as_ref().map(Arc::clone) else {
                 continue;
             };
             let worker = rank.worker.upgrade();
             let client = Arc::clone(&rank.client);
-            drop(rank);
             let (info, part, placement, all_installed) = {
                 let cache = lock(&cache);
                 let info = cache.temporary_host_attach_info();
@@ -1196,10 +1187,7 @@ impl WeightBinding {
         let mut to_release = Vec::new();
         let mut first_error: Option<Error> = None;
         for rank in &self.ranks {
-            let (cache, worker) = {
-                let rank = lock(rank);
-                (rank.cache.as_ref().map(Arc::clone), rank.worker.upgrade())
-            };
+            let (cache, worker) = (rank.cache.as_ref().map(Arc::clone), rank.worker.upgrade());
             let Some(cache) = cache else {
                 continue;
             };
@@ -1271,7 +1259,6 @@ impl WeightBinding {
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let mut expected: Option<(u32, u32, u32, u32)> = None;
         for rank in &self.ranks {
-            let rank = lock(rank);
             if !rank.of(groups) {
                 continue;
             }
@@ -1480,7 +1467,6 @@ impl WeightBinding {
     ) -> Result<Option<DualReclaimInfo>> {
         let mut expected: Option<DualReclaimInfo> = None;
         for rank in &self.ranks {
-            let rank = lock(rank);
             if !rank.of(groups) {
                 continue;
             }
@@ -1624,7 +1610,6 @@ impl WeightBinding {
         demand_segments: u32,
     ) -> Result<()> {
         for rank in &self.ranks {
-            let rank = lock(rank);
             if !rank.of(groups) {
                 continue;
             }
@@ -1642,7 +1627,6 @@ impl WeightBinding {
     fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
-            let rank = lock(rank);
             if !rank.of(groups) {
                 continue;
             }
@@ -1713,6 +1697,35 @@ impl WeightBinding {
         }
         Ok(first)
     }
+}
+
+/// Collects `(gpu_uuid, room, table, unit_bytes)` for every split rank returned by
+/// `snapshot_table`, guaranteeing any cache lock acquired by `snapshot_table` has dropped BEFORE
+/// `query_room` runs (Storage Server `usage` RPC and CUDA `cuMemGetInfo_v2`), and coalescing
+/// duplicate `query_room` calls for ranks sharing the same `DeviceId` within one sweep.
+pub(super) fn collect_segment_facts<T>(
+    items: &[T],
+    device_of: impl Fn(&T) -> DeviceId,
+    snapshot_table: impl Fn(&T) -> Option<(CacheTable, u64)>,
+    query_room: impl Fn(&T) -> Result<([u8; 16], Room)>,
+) -> Result<Vec<SegmentFacts>> {
+    let mut facts = Vec::new();
+    let mut rooms_by_device: BTreeMap<DeviceId, ([u8; 16], Room)> = BTreeMap::new();
+    for item in items {
+        let Some((table, unit_bytes)) = snapshot_table(item) else {
+            continue;
+        };
+        let device = device_of(item);
+        let (gpu, room) = if let Some(&cached) = rooms_by_device.get(&device) {
+            cached
+        } else {
+            let queried = query_room(item)?;
+            rooms_by_device.insert(device, queried);
+            queried
+        };
+        facts.push((gpu, room, table, unit_bytes));
+    }
+    Ok(facts)
 }
 
 /// Validates the worker-side `detach_host_regions` result before allowing `cuMemHostUnregister`.
