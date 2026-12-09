@@ -447,9 +447,8 @@ pub struct Publish {
 }
 
 /// Keep epoch `epoch`'s weights on `host`, whose engines of the epoch were all proven ended, and
-/// release the rest of the epoch's exclusive storage there, moving the weights to host storage
-/// when `to_host`. Only [`Updater`] constructs one; its result is [`KeepWeights::kept`] or
-/// [`KeepWeights::failed`].
+/// release the rest of the epoch's exclusive storage there. Only [`Updater`] constructs one; its
+/// result is [`KeepWeights::kept`] or [`KeepWeights::failed`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
@@ -457,7 +456,6 @@ pub struct KeepWeights {
     pub(super) ticket: Ticket,
     pub(super) host: String,
     pub(super) epoch: u64,
-    pub(super) to_host: bool,
 }
 
 /// Start the previous epoch's engine of launch `launch` on `host`, of the world whose scheduler

@@ -529,7 +529,8 @@ impl Backend {
                         ("ticket", JsonValue::uint(k.ticket())),
                         ("host", s(k.host())),
                         ("epoch", JsonValue::uint(k.epoch())),
-                        ("toHost", JsonValue::Bool(k.to_host())),
+                        // `Updater.tla` models `keep` with constant `toHost |-> FALSE`.
+                        ("toHost", JsonValue::Bool(false)),
                     ]));
                     self.held.insert(k.ticket(), Held::Keep(k));
                 }

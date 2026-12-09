@@ -320,10 +320,6 @@ impl KeepWeights {
         self.epoch
     }
 
-    pub fn to_host(&self) -> bool {
-        self.to_host
-    }
-
     fn done(self, outcome: Outcome, now_ns: u64) -> Input {
         let effect = Effect::KeepWeights {
             host: self.host,

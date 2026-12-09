@@ -155,7 +155,6 @@ impl Updater {
                     ticket,
                     host: clone_string(&pairs[i].0),
                     epoch: pairs[i].1,
-                    to_host: false,
                 }));
                 retention.keeping.push(ticket);
                 i = i + 1;
