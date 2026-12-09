@@ -68,7 +68,6 @@ pub closed spec fn image_state(image: Image) -> DeviceStorageSpec {
     let pm = kv_map(image.procs@);
     let lm = kv_map(image.limits@);
     let lostm = kv_map(image.lost@);
-    let ts_active = image.ts_reservations@.len() > 0;
     DeviceStorageSpec {
         heads: kv_map(image.heads@),
         deployments: Map::new(dm.dom(), |d: DeploymentId| dm[d].spec_view()),
@@ -78,13 +77,7 @@ pub closed spec fn image_state(image: Image) -> DeviceStorageSpec {
         limits: Map::new(lm.dom(), |k: (DeploymentId, LocationId, EpochId)| lm[k] as nat),
         lost: Map::new(lostm.dom(), |r: Retainer| slot_map_view(lostm[r]@)),
         weights_only: image.weights_only@.to_set(),
-        ts: SpecTs {
-            up: ts_active,
-            conn: ts_active,
-            alive: ts_active,
-            res: slot_map_view(image.ts_reservations@),
-        },
-        tasks: Map::empty(),
+        ts_res: slot_map_view(image.ts_reservations@),
         gpu_locations: image.gpu_locations@.to_set(),
         device_room: room_view(image.device_room@),
         outside_limits: outside_list_view(image.outside_limits@),
@@ -791,7 +784,7 @@ impl DeviceStorage {
                     let m = lemma_kv_index(v, slot);
                 };
             };
-            assert forall|slot: (LocationId, ItemId)| #[trigger] sv.ts.res.contains_key(slot) implies sv.ts.res[slot] > 0 by {
+            assert forall|slot: (LocationId, ItemId)| #[trigger] sv.ts_res.contains_key(slot) implies sv.ts_res[slot] > 0 by {
                 lemma_kv_dom_finite(self.ts_reservations@);
                 let m = lemma_kv_index(self.ts_reservations@, slot);
             };
@@ -866,11 +859,6 @@ impl DeviceStorage {
                 let v = self.procs@[j].1.reservations@;
                 lemma_kv_dom_finite(v);
                 let m = lemma_kv_index(v, slot);
-            };
-            assert forall|slot: (LocationId, ItemId)| #[trigger] sv.ts.res.contains_key(slot) && sv.ts.res[slot] > 0
-                implies sv.ts.conn by {
-                lemma_kv_dom_finite(self.ts_reservations@);
-                let m = lemma_kv_index(self.ts_reservations@, slot);
             };
         }
         true
@@ -1260,7 +1248,7 @@ impl DeviceStorage {
             lemma_dense_list(self.storages, res.storages@, fs, fi);
             assert(is.storages =~= sv.storages);
             assert(is.outside_limits =~= sv.outside_limits);
-            assert(is.ts =~~= sv.ts);
+            assert(is.ts_res =~= sv.ts_res);
             assert(is =~~= sv);
         }
         res
@@ -1615,7 +1603,6 @@ impl DeviceStorage {
         }
         proof {
             let sv = m.spec_view();
-            assert(sv.task_inv());
             assert(sv.spec_inv());
             m.lemma_inv();
             m.lemma_abstract_state();

@@ -324,15 +324,6 @@ impl DeviceStorage {
                 lemma_kv_dom_finite(old(self).deployments@);
                 assert(keep == (pre_s.dep_of(retainer.0).epochs.contains(retainer.2)
                     && !pre_s.weights_only.contains((retainer.0, retainer.2))));
-                assert(post_s.tasks =~= Map::new(
-                    pre_s.tasks.dom(),
-                    |t: u64| if pre_s.tasks[t].owner_proc == Some(proc_id)
-                        && (pre_s.tasks[t].st == SpecTaskState::Run || pre_s.tasks[t].st == SpecTaskState::Lost)
-                    {
-                        SpecTask { cancel: true, ..pre_s.tasks[t] }
-                    } else {
-                        pre_s.tasks[t]
-                    }));
                 let st = pre_s.procs[proc_id];
                 let old_lost = if pre_s.lost.contains_key(retainer) { pre_s.lost[retainer] } else { Map::empty() };
                 let expected = spec_disconnect_lost_entry(pre_s, proc_id);
@@ -694,7 +685,7 @@ impl DeviceStorage {
             cand_spec.proc_inv(),
             cand_spec.dep_and_quota_inv(),
             cand_spec.storages == pre_s.storages,
-            cand_spec.ts == pre_s.ts,
+            cand_spec.ts_res == pre_s.ts_res,
             cand_spec.device_room == pre_s.device_room,
             cand_spec.outside_limits == pre_s.outside_limits,
             cand_spec.fits(d, gpu),
@@ -1148,11 +1139,8 @@ impl DeviceStorage {
     )
         requires
             pre_s.spec_inv(),
-            pre_s.tasks == Map::<u64, SpecTask>::empty(),
-            post_s.ts.res == apply_slot_updates(pre_s.ts.res, gpu, g_items),
-            !post_s.ts.res.dom().is_empty() ==> post_s.ts.conn,
-            post_s.ts.alive ==> post_s.ts.up,
-            post_s == (DeviceStorageSpec { ts: post_s.ts, ..pre_s }),
+            post_s.ts_res == apply_slot_updates(pre_s.ts_res, gpu, g_items),
+            post_s == (DeviceStorageSpec { ts_res: post_s.ts_res, ..pre_s }),
             forall|d: DeploymentId| post_s.fits(d, gpu),
             post_s.device_fits(gpu),
             responses_only(out),
@@ -1507,12 +1495,7 @@ impl DeviceStorage {
             self.spec_view().spec_inv(),
             slot_map_wf(ts1@),
             cand_spec@ == (DeviceStorageSpec {
-                ts: SpecTs {
-                    up: ts1@.len() > 0,
-                    conn: ts1@.len() > 0,
-                    alive: ts1@.len() > 0,
-                    res: slot_map_view(ts1@),
-                },
+                ts_res: slot_map_view(ts1@),
                 ..self.spec_view()
             }),
             cand_spec@.proc_inv(),
@@ -1629,12 +1612,7 @@ impl DeviceStorage {
 
         let ghost res1_map = slot_map_view(ts1@);
         let ghost cand_spec = DeviceStorageSpec {
-            ts: SpecTs {
-                up: ts1@.len() > 0,
-                conn: ts1@.len() > 0,
-                alive: ts1@.len() > 0,
-                res: res1_map,
-            },
+            ts_res: res1_map,
             ..self.spec_view()
         };
         proof {
@@ -1681,18 +1659,6 @@ impl DeviceStorage {
             assert(slot_map_view(self.ts_reservations@) =~= Map::empty());
             let pre_s = old(self).spec_view();
             let post_s = self.spec_view();
-            assert(post_s.tasks =~= Map::new(
-                pre_s.tasks.dom(),
-                |t: u64| SpecTask {
-                    inflight: false,
-                    st: if pre_s.tasks[t].st == SpecTaskState::Run || pre_s.tasks[t].st == SpecTaskState::Lost {
-                        SpecTaskState::Done
-                    } else {
-                        pre_s.tasks[t].st
-                    },
-                    ..pre_s.tasks[t]
-                },
-            ));
             assert(spec_ts_reset(pre_s, post_s));
             lemma_step_ts_reserve_or_reset_preserves(pre_s, post_s);
             lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));

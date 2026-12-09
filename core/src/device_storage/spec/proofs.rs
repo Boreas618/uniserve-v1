@@ -113,7 +113,7 @@ pub(crate) proof fn lemma_usage_monotone(
             post.worker_res(d, g, sc, ep, it) <= pre.worker_res(d, g, sc, ep, it),
         post.ts_keys(g).subset_of(pre.ts_keys(g)),
         forall|it: ItemId| post.ts_keys(g).contains(it) ==>
-            post.ts.res[(g, it)] <= pre.ts.res[(g, it)],
+            post.ts_res[(g, it)] <= pre.ts_res[(g, it)],
     ensures
         post.usage(d, g) <= pre.usage(d, g),
         post.shrinks_at(pre, d, g),
@@ -157,8 +157,8 @@ pub(crate) proof fn lemma_usage_monotone(
     lemma_set_sum_subset_le(
         post.ts_keys(g),
         pre.ts_keys(g),
-        |it: ItemId| post.ts.res[(g, it)],
-        |it: ItemId| pre.ts.res[(g, it)],
+        |it: ItemId| post.ts_res[(g, it)],
+        |it: ItemId| pre.ts_res[(g, it)],
     );
 }
 
@@ -202,7 +202,7 @@ pub(crate) proof fn lemma_same_usage_if_same_res_and_sto(
             post.storages[s].size == pre.storages[s].size,
         forall|sc: ScopeId, ep: EpochId, it: ItemId|
             post.worker_res_values(d, g, sc, ep, it) =~= pre.worker_res_values(d, g, sc, ep, it),
-        post.ts.res == pre.ts.res,
+        post.ts_res == pre.ts_res,
     ensures
         post.usage(d, g) == pre.usage(d, g),
         post.shrinks_at(pre, d, g),
@@ -226,7 +226,7 @@ pub(crate) proof fn lemma_usage_le_frame(
         post.proc_inv(),
         post.dep_and_quota_inv(),
         post.lost == pre.lost,
-        post.ts.res == pre.ts.res,
+        post.ts_res == pre.ts_res,
         forall|s: StorageId| #[trigger] post.storages_of(d, g).contains(s) ==>
             pre.storages_of(d, g).contains(s) && post.storages[s].size <= pre.storages[s].size,
         forall|p: ProcId| #[trigger] post.procs.contains_key(p)
@@ -426,7 +426,7 @@ pub(crate) proof fn lemma_res_unchanged_by_sto(
         assert(post.ts_keys(g) =~= pre.ts_keys(g)) by {
             assert(post.ts_key_slots(g) =~= pre.ts_key_slots(g));
         };
-        lemma_set_sum_eq(post.ts_keys(g), pre.ts_keys(g), |item: ItemId| post.ts.res[(g, item)], |item: ItemId| pre.ts.res[(g, item)]);
+        lemma_set_sum_eq(post.ts_keys(g), pre.ts_keys(g), |item: ItemId| post.ts_res[(g, item)], |item: ItemId| pre.ts_res[(g, item)]);
     };
     assert(post.worker_all_bytes(d, g) == pre.worker_all_bytes(d, g)) by {
         lemma_set_sum_eq(
@@ -527,7 +527,7 @@ pub(crate) proof fn lemma_same_device_usage(
         a.procs == b.procs,
         a.lost == b.lost,
         a.storages == b.storages,
-        a.ts.res == b.ts.res,
+        a.ts_res == b.ts_res,
     ensures
         a.device_usage(g) == b.device_usage(g),
 {
@@ -674,14 +674,12 @@ pub(crate) proof fn lemma_step_set_outside_limit_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     assert(post.dep_and_quota_inv()) by {
         reveal(DeviceStorageSpec::outside_limits_map_inv);
     };
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert(post.no_lost_outside()) by {
         reveal(DeviceStorageSpec::no_lost_outside);
@@ -725,12 +723,10 @@ pub(crate) proof fn lemma_step_calibrate_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     // Nothing any deployment or the Transfer Server holds changes.
     assert forall|d: DeploymentId, g: LocationId| #[trigger] post.shrinks_at(pre, d, g) && post.usage(d, g) == pre.usage(d, g) by {
@@ -780,7 +776,6 @@ pub proof fn lemma_spec_inv_implies_safety(s: DeviceStorageSpec)
         s.no_lost_outside(),
         s.one_writer(),
         s.reserved_live(),
-        s.task_end(),
         forall|d: DeploymentId| #[trigger] s.deployments.contains_key(d) ==>
             s.deployments[d].published.disjoint(s.deployments[d].private_epochs()),
 {
@@ -914,7 +909,6 @@ pub(crate) proof fn lemma_step_claim_preserves(
     vstd::set_lib::lemma_len_subset(post.lost.dom(), pre.lost.dom());
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
 
     assert forall|dd: DeploymentId, g: LocationId|
@@ -1084,7 +1078,6 @@ pub(crate) proof fn lemma_drop_allocated_preserves(pre: DeviceStorageSpec, proc_
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -1143,7 +1136,6 @@ pub(crate) proof fn lemma_step_close_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert(post.no_lost_outside()) by {
         reveal(DeviceStorageSpec::no_lost_outside);
@@ -1341,7 +1333,6 @@ pub(crate) proof fn lemma_step_put_preserves(
         && post.storages[s].size == pre.storages[s].size
     by {};
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
 
     assert forall|dd: DeploymentId, g: LocationId|
@@ -1386,7 +1377,6 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
 {
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
 
     if exists|p: ProcId, ks: Set<(TensorKey, LocationId)>, m: GetMode| spec_get(pre, post, p, ks, m) {
@@ -1550,7 +1540,6 @@ pub(crate) proof fn lemma_step_reserve_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert(post.no_lost_outside()) by {
         reveal(DeviceStorageSpec::no_lost_outside);
@@ -1676,20 +1665,12 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
     if exists|g: LocationId, items: Map<ItemId, nat>| spec_ts_reserve(pre, post, g, items) {
         let (gpu, items) = choose|g: LocationId, items: Map<ItemId, nat>|
             spec_ts_reserve(pre, post, g, items);
-        let u = pre.ts.res.dom().union(items.dom().map(|it: ItemId| (gpu, it)));
-        vstd::set_lib::lemma_len_subset(post.ts.res.dom(), u);
+        let u = pre.ts_res.dom().union(items.dom().map(|it: ItemId| (gpu, it)));
+        vstd::set_lib::lemma_len_subset(post.ts_res.dom(), u);
         assert(post.dep_and_quota_inv());
         assert(post.proc_inv());
         assert(post.tensor_inv());
-        assert(post.task_inv());
-        assert(post.reserved_live()) by {
-            assert forall|slot: (LocationId, ItemId)|
-                #[trigger] post.ts.res.contains_key(slot) && post.ts.res[slot] > 0
-            implies post.ts.conn by {
-                assert(post.ts.res.dom().contains(slot));
-                assert(!post.ts.res.dom().is_empty());
-            };
-        };
+        assert(post.reserved_live());
         assert forall|dd: DeploymentId, g: LocationId|
             #![trigger post.fits(dd, g)]
             #![trigger post.shrinks_at(pre, dd, g)]
@@ -1703,11 +1684,11 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
                     post.worker_res_values(dd, g, sc, ep, it) =~= pre.worker_res_values(dd, g, sc, ep, it)
                 by {};
                 assert(post.ts_keys(g) =~= pre.ts_keys(g)) by {
-                    assert(post.ts.res.dom().filter(|slot: (LocationId, ItemId)| slot.0 == g && post.ts.res[slot] > 0)
-                        =~= pre.ts.res.dom().filter(|slot: (LocationId, ItemId)| slot.0 == g && pre.ts.res[slot] > 0));
+                    assert(post.ts_res.dom().filter(|slot: (LocationId, ItemId)| slot.0 == g && post.ts_res[slot] > 0)
+                        =~= pre.ts_res.dom().filter(|slot: (LocationId, ItemId)| slot.0 == g && pre.ts_res[slot] > 0));
                 };
                 assert forall|it: ItemId| post.ts_keys(g).contains(it) implies
-                    post.ts.res[(g, it)] == pre.ts.res[(g, it)] by {};
+                    post.ts_res[(g, it)] == pre.ts_res[(g, it)] by {};
                 lemma_usage_monotone(pre, post, dd, g);
                 assert(pre.fits(dd, g));
             }
@@ -1718,15 +1699,7 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
         assert(post.dep_and_quota_inv());
         assert(post.proc_inv());
         assert(post.tensor_inv());
-        assert(post.task_inv());
-        assert(post.reserved_live()) by {
-            assert forall|slot: (LocationId, ItemId)|
-                #[trigger] post.ts.res.contains_key(slot) && post.ts.res[slot] > 0
-            implies post.ts.conn by {
-                assert(post.ts.res.dom().contains(slot));
-                assert(!post.ts.res.dom().is_empty());
-            };
-        };
+        assert(post.reserved_live());
         assert forall|dd: DeploymentId, g: LocationId|
             #![trigger post.fits(dd, g)]
             #![trigger post.shrinks_at(pre, dd, g)]
@@ -1751,7 +1724,6 @@ proof fn lemma_step_misc_finish(pre: DeviceStorageSpec, post: DeviceStorageSpec)
         post.dep_and_quota_inv(),
         post.proc_inv(),
         post.tensor_inv(),
-        post.task_inv(),
         post.reserved_live(),
         post.gpu_locations == pre.gpu_locations,
         post.limits == pre.limits,
@@ -1759,7 +1731,7 @@ proof fn lemma_step_misc_finish(pre: DeviceStorageSpec, post: DeviceStorageSpec)
         post.outside_limits == pre.outside_limits,
         post.lost == pre.lost,
         post.storages == pre.storages,
-        post.ts.res == pre.ts.res || post.ts.res == Map::<(LocationId, ItemId), nat>::empty(),
+        post.ts_res == pre.ts_res || post.ts_res == Map::<(LocationId, ItemId), nat>::empty(),
         forall|p: ProcId, slot: (LocationId, ItemId)|
             (post.procs.contains_key(p)
                 && post.procs[p].lifecycle == ProcLifecycle::Connected
@@ -1816,7 +1788,7 @@ proof fn lemma_step_misc_finish(pre: DeviceStorageSpec, post: DeviceStorageSpec)
                     post.procs[p].reservations[slot] == pre.procs[p].reservations[slot] by {};
             };
         };
-        if post.ts.res == pre.ts.res {
+        if post.ts_res == pre.ts_res {
             lemma_same_usage_if_same_res_and_sto(pre, post, dd, g);
         } else {
             assert(post.ts_keys(g) =~= Set::<ItemId>::empty());
@@ -1844,24 +1816,16 @@ pub(crate) proof fn lemma_step_misc_preserves(
         || (exists|p: ProcId| spec_proc_died(pre, post, p))
         || (exists|p: ProcId| spec_shoot_done(pre, post, p))
         || (exists|p: ProcId, ks: Set<(TensorKey, LocationId)>| spec_get_wait(pre, post, p, ks))
-        || (exists|p: ProcId, ids: Set<(TensorKey, LocationId)>| spec_promote_wait(pre, post, p, ids))
-        || (exists|t: u64, op: Option<ProcId>, oh: Option<HeadId>, reg: Set<(TensorKey, LocationId)>, pr: nat, dl: bool, ch: nat|
-            spec_submit_task(pre, post, t, op, oh, reg, pr, dl, ch))
-        || (exists|t: u64| spec_start_chunk(pre, post, t))
-        || (exists|t: u64| spec_end_chunk(pre, post, t))
-        || (exists|t: u64| spec_ts_report(pre, post, t))
-        || spec_handover(pre, post),
+        || (exists|p: ProcId, ids: Set<(TensorKey, LocationId)>| spec_promote_wait(pre, post, p, ids)),
     ensures
         post.spec_inv(),
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     lemma_step_misc_finish(pre, post);
 }
@@ -1881,11 +1845,9 @@ pub proof fn lemma_spec_next_preserves_inv_and_safety(
         post.quota_bound(),
         post.one_writer(),
         post.reserved_live(),
-        post.task_end(),
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
         spec_session_scoped_step(pre, post),
 {
     if exists|h: HeadId, cl: ClaimantId, scopes: Set<ScopeId>, ep: EpochId, ret: Set<EpochId>|

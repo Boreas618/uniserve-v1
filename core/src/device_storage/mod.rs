@@ -115,6 +115,8 @@ mod spec;
 mod tensors;
 #[cfg(test)]
 mod tests;
+#[cfg(verus_keep_ghost)]
+mod transfer_spec;
 mod types;
 
 #[cfg(verus_keep_ghost)]

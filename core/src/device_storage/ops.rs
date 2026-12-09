@@ -329,8 +329,6 @@ impl DeviceStorage {
         let pm = kv_map(self.procs@);
         let lm = kv_map(self.limits@);
         let lostm = kv_map(self.lost@);
-        let ts_res = slot_map_view(self.ts_reservations@);
-        let ts_active = self.ts_reservations@.len() > 0;
         DeviceStorageSpec {
             heads: kv_map(self.heads@),
             deployments: Map::new(dm.dom(), |d: DeploymentId| dm[d].spec_view()),
@@ -340,13 +338,7 @@ impl DeviceStorage {
             limits: Map::new(lm.dom(), |k: (DeploymentId, LocationId, EpochId)| lm[k] as nat),
             lost: Map::new(lostm.dom(), |r: Retainer| slot_map_view(lostm[r]@)),
             weights_only: self.weights_only@.to_set(),
-            ts: SpecTs {
-                up: ts_active,
-                conn: ts_active,
-                alive: ts_active,
-                res: ts_res,
-            },
-            tasks: Map::empty(),
+            ts_res: slot_map_view(self.ts_reservations@),
             gpu_locations: self.gpu_locations@.to_set(),
             device_room: room_view(self.device_room@),
             outside_limits: outside_limits_view(self.outside_limits),
@@ -1816,7 +1808,7 @@ impl DeviceStorage {
     ) -> (res: Option<u64>)
         requires
             slot_map_wf(ts_res@),
-            _spec_s@.ts.res == slot_map_view(ts_res@),
+            _spec_s@.ts_res == slot_map_view(ts_res@),
         ensures
             match res {
                 Some(b) => b as nat == _spec_s@.ts_bytes(gpu),
@@ -1825,14 +1817,14 @@ impl DeviceStorage {
     {
         let mut total: u64 = 0;
         let mut i: usize = 0;
-        let ghost f = |it: ItemId| _spec_s@.ts.res[(gpu, it)];
+        let ghost f = |it: ItemId| _spec_s@.ts_res[(gpu, it)];
         let ghost mut seen: Set<ItemId> = Set::empty();
         while i < ts_res.len()
             invariant
                 0 <= i <= ts_res@.len(),
                 slot_map_wf(ts_res@),
-                _spec_s@.ts.res == slot_map_view(ts_res@),
-                forall|it: ItemId| f(it) == _spec_s@.ts.res[(gpu, it)],
+                _spec_s@.ts_res == slot_map_view(ts_res@),
+                forall|it: ItemId| f(it) == _spec_s@.ts_res[(gpu, it)],
                 forall|it: ItemId| seen.contains(it) <==>
                     exists|j: int| 0 <= j < i && ts_res@[j].0 == (gpu, it),
                 total as nat == set_sum(seen, f),
@@ -1844,7 +1836,7 @@ impl DeviceStorage {
                     lemma_kv_dom_finite(ts_res@);
                     assert(ts_res@[i as int] == ((gpu, _it), b));
                     assert(!seen.contains(_it));
-                    assert(_spec_s@.ts.res.contains_key((gpu, _it)));
+                    assert(_spec_s@.ts_res.contains_key((gpu, _it)));
                     assert(kv_map(ts_res@)[(gpu, _it)] == b);
                     assert(slot_map_view(ts_res@)[(gpu, _it)] == b as nat);
                     assert(f(_it) == b as nat);
@@ -1870,7 +1862,7 @@ impl DeviceStorage {
                                 };
                             };
                             lemma_set_sum_subset(seen.insert(_it), all_ts, f);
-                            lemma_set_sum_eq(all_ts, all_ts, f, |item: ItemId| _spec_s@.ts.res[(gpu, item)]);
+                            lemma_set_sum_eq(all_ts, all_ts, f, |item: ItemId| _spec_s@.ts_res[(gpu, item)]);
                             assert(set_sum(seen.insert(_it), f) == total as nat + b as nat);
                         }
                         return None;
@@ -1896,7 +1888,7 @@ impl DeviceStorage {
                     }
                 };
             };
-            lemma_set_sum_eq(seen, _spec_s@.ts_keys(gpu), f, |item: ItemId| _spec_s@.ts.res[(gpu, item)]);
+            lemma_set_sum_eq(seen, _spec_s@.ts_keys(gpu), f, |item: ItemId| _spec_s@.ts_res[(gpu, item)]);
         }
         Some(total)
     }
@@ -1920,7 +1912,7 @@ impl DeviceStorage {
             spec_s@.storages == self.spec_view().storages,
             spec_s@.procs == Self::spec_procs_with_ov(self.procs@, Self::ov_view(proc_ov)),
             spec_s@.lost == Self::spec_lost_with_ov(self.lost@, Self::ov_view(lost_ov)),
-            spec_s@.ts.res == slot_map_view(ts_res@),
+            spec_s@.ts_res == slot_map_view(ts_res@),
             spec_s@.proc_inv(),
             spec_s@.dep_and_quota_inv(),
         ensures
@@ -2355,7 +2347,7 @@ impl DeviceStorage {
             spec_s@.storages == self.spec_view().storages,
             spec_s@.procs == Self::spec_procs_with_ov(self.procs@, Self::ov_view(proc_ov)),
             spec_s@.lost == Self::spec_lost_with_ov(self.lost@, Self::ov_view(lost_ov)),
-            spec_s@.ts.res == slot_map_view(ts_res@),
+            spec_s@.ts_res == slot_map_view(ts_res@),
             spec_s@.proc_inv(),
             spec_s@.dep_and_quota_inv(),
         ensures
