@@ -157,7 +157,12 @@ impl Scheduler {
                 } else {
                     let next_idle = r.idle.saturating_add(1);
                     self.set_record(i, Request { pending: r.pending, group: r.group, in_flight: r.in_flight, idle: next_idle });
-                    if next_idle > self.stall && stalled.is_none() {
+                    let pick_stalled = match stalled {
+                        None => true,
+                        Some(Fault::Stalled { request: cur, .. }) => id < cur,
+                        Some(_) => false,
+                    };
+                    if next_idle > self.stall && pick_stalled {
                         stalled = Some(Fault::Stalled {
                             request: id,
                             steps: next_idle,

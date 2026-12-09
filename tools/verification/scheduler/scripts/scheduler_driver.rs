@@ -86,9 +86,7 @@ struct SchedulerReplay {
     budget: Budget,
     stall: u32,
     max_refused: u64,
-    max_tokens: u32,
     launches: usize,
-    judged: usize,
 }
 
 impl TraceReplay for SchedulerReplay {
@@ -186,8 +184,6 @@ impl TraceReplay for SchedulerReplay {
         assert_eq!(got, expected, "{ctx}: outputs");
 
         assert_state(s, step.step.get("expect"), self.stall, self.max_refused, &ctx);
-        self.judged +=
-            incremental(s, self.groups, self.max_tokens).unwrap_or_else(|e| panic!("{ctx}: R4: {e}"));
         StepAction::Continue
     }
 }
@@ -206,22 +202,19 @@ fn main() {
         },
         stall: root.get("stall").as_u64() as u32,
         max_refused: root.get("max_refused").as_u64(),
-        max_tokens: root.get("max_pending").as_u64() as u32,
         launches: 0,
-        judged: 0,
     };
     let mut driver = ReplayDriver::new(replay);
     let report = driver.run(&root);
     let state = driver.into_inner();
     let actions: Vec<String> = report.actions.iter().map(|(a, n)| format!("{a} {n}")).collect();
     println!(
-        "ok    tlc->rust scheduler {}: {} traces, {} steps ({}), {} launches, {} accepts judgments, 0 mismatches",
+        "ok    tlc->rust scheduler {}: {} traces, {} steps ({}), {} launches, 0 mismatches",
         report.config,
         report.traces,
         report.steps,
         actions.join(", "),
         state.launches,
-        state.judged,
     );
 }
 

@@ -109,26 +109,10 @@ fn check_run(run: &Run) {
 
 }
 
-/// The largest statement of `run`: the probes of R4 ask up to one token more.
-fn max_tokens(run: &Run) -> u32 {
-    run.events
-        .iter()
-        .filter_map(|e| match e.action {
-            Action::Demand(_, pending) => Some(pending),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(1)
-}
-
-/// Replays the inputs of `run` on a new scheduler, which reaches every state the run recorded,
-/// and checks R4 `Incremental` in each.
-fn replay_probing(run: &Run, max_tokens: u32) {
+/// Replays the inputs of `run` on a new scheduler, which reaches every state the run recorded.
+fn check_replay(run: &Run) {
     let mut s = Scheduler::new(run.groups, run.budget, run.stall);
     for event in &run.events {
-        if let Err(msg) = incremental(&s, run.groups, max_tokens) {
-            fail("Incremental", &format!("{} before {:?}: {msg}", run.name, event.action));
-        }
         match &event.action {
             Action::Demand(request, pending) => s.take(Input::Demand { request: *request, pending: *pending }),
             Action::Dropped(request) => s.take(Input::Dropped { request: *request }),
@@ -145,9 +129,6 @@ fn replay_probing(run: &Run, max_tokens: u32) {
         if snapshot(&s) != event.post {
             fail("Replay", &format!("{}: replaying {:?} reached another state", run.name, event.action));
         }
-    }
-    if let Err(msg) = incremental(&s, run.groups, max_tokens) {
-        fail("Incremental", &format!("{} at its end: {msg}", run.name));
     }
 }
 
@@ -302,13 +283,13 @@ fn executor_checks() {
 }
 
 fn main() {
-    // The properties of every input first, then R4 of every state the runs reached.
+    // Check properties of every input, then deterministic replay of every run.
     let runs = workloads();
     for run in &runs {
         check_run(run);
     }
     for run in &runs {
-        replay_probing(run, max_tokens(run));
+        check_replay(run);
     }
     executor_checks();
 }

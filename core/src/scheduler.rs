@@ -169,14 +169,6 @@
 //! assert_eq!(scheduler.refusals(), 0);
 //! ```
 //!
-//! A base that forms a step call by call, and must refuse a call before it changes anything of its
-//! own, asks [`Scheduler::accepts`] of each call beside the calls it accepted so far, held in a
-//! [`Proposal`] with their totals and the requests they name. The answer is the step's decision of
-//! the step with the call added, relative to the calls before it (verified as
-//! `Scheduler::spec_accepted`), in time independent of the step's size and logarithmic in the
-//! requests the scheduler holds; the step itself still reaches the scheduler only through
-//! [`Scheduler::dispatch`].
-//!
 //! The executor (`scheduler/executor.rs`) runs the group job/stamp/completed-word protocol of
 //! `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool) as its parties: [`Sequencer`],
 //! one [`Rank`] per rank, [`merge`] and the [`Word`], each where it runs on the serving path, and
@@ -203,11 +195,9 @@ mod executor;
 mod handlers;
 mod launch;
 mod observers;
-mod proposal;
 mod safety;
 
 pub use executor::*;
-pub use proposal::{Proposal, Refusal};
 // Globs: the specification items are erased outside Verus.
 pub use safety::*;
 #[cfg(verus_keep_ghost)]
@@ -1882,20 +1872,6 @@ impl Scheduler {
     {
         let batches = self.answered(decide);
         self.apply(batches);
-    }
-
-    /// Whether the scheduler accepts the answer `decide` gives to the step's decision, changing
-    /// nothing: what [`Scheduler::dispatch`] would refuse, it returns as the fault.
-    ///
-    /// # Errors
-    ///
-    /// The first fault of the answer, in the order it lists its work.
-    pub fn dry_run<F>(&self, decide: F) -> Result<(), Fault>
-    where
-        F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
-    {
-        let batches = self.answered(decide);
-        self.check(&batches)
     }
 
     /// The candidates of the step's decision, each ascending: the ready requests (stated positions

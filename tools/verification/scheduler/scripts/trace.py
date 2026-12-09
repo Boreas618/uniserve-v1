@@ -201,7 +201,7 @@ def build_module(run) -> tuple[str, str, int]:
             "    Hazards = {}",
             "INVARIANTS",
             "    TypeOK",
-            "    Depth Window Isolation Order FromCandidates InOrder Stated Watchdog Incremental",
+            "    Depth Window Isolation Order FromCandidates InOrder Stated Watchdog",
             "CHECK_DEADLOCK FALSE",
             "",
         ]
