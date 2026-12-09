@@ -207,27 +207,29 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
     let report = harness::enumerate(
         start,
         6,
-        Clone::clone,
-        |s, _| s.clone(),
-        |s| {
-            format!(
-                "{:?}|{:?}|{:?}",
-                s.in_flight(),
-                s.ended_updates(),
-                s.active_model().map(|u| (
-                    u.acknowledged,
-                    u.back,
-                    u.commit_asked,
-                    u.rollback_asked
-                ))
-            )
-        },
-        |_| alphabet.clone(),
-        Updater::check,
-        |t| {
-            for (_, stage) in t.post.ended_updates() {
-                ends.insert(*stage);
-            }
+        harness::Exploration {
+            capture: Clone::clone,
+            rebuild: |s: &Updater, _: &[Input]| s.clone(),
+            state_key: |s: &Updater| {
+                format!(
+                    "{:?}|{:?}|{:?}",
+                    s.in_flight(),
+                    s.ended_updates(),
+                    s.active_model().map(|u| (
+                        u.acknowledged,
+                        u.back,
+                        u.commit_asked,
+                        u.rollback_asked
+                    ))
+                )
+            },
+            alphabet: |_: &Updater| alphabet.clone(),
+            check: Updater::check,
+            visit: |t: harness::Transition<Updater, Input, Output>| {
+                for (_, stage) in t.post.ended_updates() {
+                    ends.insert(*stage);
+                }
+            },
         },
     )
     .unwrap();

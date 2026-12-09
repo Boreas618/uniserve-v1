@@ -273,7 +273,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop='NoColdStartEarlySanitizer',
         mutations=(
             shared_hazards.Mutation(
-                rel_path='core/src/updater/sanitizer.rs',
+                rel_path='core/src/sanitizer.rs',
                 old='            Some(StartKind::ColdStart) => {\n                self.emit(SanitizerOutput::Refused(\n                    SanitizerRefusal::ColdStartCannotSpawnEarly,\n                ));\n            }',
                 new='            Some(StartKind::ColdStart) => {\n                self.early_status = EarlyStatus::Running;\n                self.runtime = RuntimeState::Running {\n                    kind: RunKind::Succeed,\n                    generation: 0,\n                };\n                self.emit(SanitizerOutput::EarlyStarted);\n            }',
             ),
@@ -285,7 +285,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop='EarlySanitizerNeedsPublishedWeights',
         mutations=(
             shared_hazards.Mutation(
-                rel_path='core/src/updater/sanitizer.rs',
+                rel_path='core/src/sanitizer.rs',
                 old='                if matches!(self.startup_phase, StartupPhase::LoadingWeights) {\n                    self.emit(SanitizerOutput::Refused(\n                        SanitizerRefusal::WeightsNotPublished,\n                    ));\n                } else if !matches!(self.startup_phase, StartupPhase::WeightsPublished) {',
                 new='                if !matches!(\n                    self.startup_phase,\n                    StartupPhase::LoadingWeights | StartupPhase::WeightsPublished\n                ) {',
             ),
@@ -297,7 +297,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop='NoEarlySanitizerPastSettle',
         mutations=(
             shared_hazards.Mutation(
-                rel_path='core/src/updater/sanitizer.rs',
+                rel_path='core/src/sanitizer.rs',
                 old='        } else if matches!(self.early_status, EarlyStatus::Running) || self.child_live() {',
                 new='        } else if false && (matches!(self.early_status, EarlyStatus::Running) || self.child_live()) {',
             ),
@@ -309,7 +309,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop='NoUnsanitizedTargetParked',
         mutations=(
             shared_hazards.Mutation(
-                rel_path='core/src/updater/sanitizer.rs',
+                rel_path='core/src/sanitizer.rs',
                 old='        if requires_sanitized && !self.target_sanitized {',
                 new='        if false && requires_sanitized && !self.target_sanitized {',
             ),
@@ -321,7 +321,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop='AtMostOneSanitizerRun',
         mutations=(
             shared_hazards.Mutation(
-                rel_path='core/src/updater/sanitizer.rs',
+                rel_path='core/src/sanitizer.rs',
                 old='            RuntimeState::Idle => {\n                self.runtime = RuntimeState::Running { kind, generation };\n                self.emit(SanitizerOutput::RunStarted { kind, generation });\n            }\n            RuntimeState::Running { .. } => {\n                self.emit(SanitizerOutput::Refused(\n                    SanitizerRefusal::ConcurrentRunActive,\n                ));\n            }',
                 new='            RuntimeState::Idle | RuntimeState::Running { .. } => {\n                self.runtime = RuntimeState::Running { kind, generation };\n                self.emit(SanitizerOutput::RunStarted { kind, generation });\n            }',
             ),
@@ -333,7 +333,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop='NoSanitizerWhileHeld',
         mutations=(
             shared_hazards.Mutation(
-                rel_path='core/src/updater/sanitizer.rs',
+                rel_path='core/src/sanitizer.rs',
                 old='            RuntimeState::Holding { .. } | RuntimeState::Held => {\n                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerHeld));\n            }\n            RuntimeState::Closed => {\n                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed));\n            }\n        }\n    }',
                 new='            RuntimeState::Holding { .. } | RuntimeState::Held => {\n                self.runtime = RuntimeState::Running { kind, generation };\n                self.emit(SanitizerOutput::RunStarted { kind, generation });\n            }\n            RuntimeState::Closed => {\n                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed));\n            }\n        }\n    }',
             ),
@@ -345,7 +345,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop='SoundLazyCalibrationSkip',
         mutations=(
             shared_hazards.Mutation(
-                rel_path='core/src/updater/sanitizer.rs',
+                rel_path='core/src/sanitizer.rs',
                 old='    !t.reordered\n        && t.d_max_zero\n        && t.d_mean_zero\n        && t.flips == 0',
                 new='    !t.reordered\n        && true\n        && true\n        && t.flips == 0',
             ),
@@ -374,7 +374,7 @@ def run_case(
                 if core_muts:
                     src_dir = tmp_path / "src"
                     shared_hazards.copy_core_subset(
-                        ("updater", "graph_lease"), src_dir, CONVERGENCE_HARNESS_RS
+                        ("updater", "graph_lease", "sanitizer"), src_dir, CONVERGENCE_HARNESS_RS
                     )
                     shared_hazards.apply_mutations(src_dir, core_muts)
                     core_rlib = tmp_path / "libhlse_core.rlib"
@@ -454,7 +454,7 @@ def main() -> int:
         base_path = Path(base_tmp)
         base_src = base_path / "src"
         shared_hazards.copy_core_subset(
-            ("updater", "graph_lease"), base_src, CONVERGENCE_HARNESS_RS
+            ("updater", "graph_lease", "sanitizer"), base_src, CONVERGENCE_HARNESS_RS
         )
         base_rlib = base_path / "libhlse_core.rlib"
         res_base_lib = shared_hazards.compile_core_rlib(

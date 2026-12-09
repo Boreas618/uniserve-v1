@@ -12,19 +12,19 @@ fn multimodal() -> Serving {
         queue_depth: 2,
         call_window: 2,
     };
-    Serving::try_new(
-        1,
+    Serving::try_new(ServingConfig {
+        groups: 1,
         budget,
-        1000,
-        B,
-        64,
-        16,
-        vec![
+        stall: 1000,
+        block_size: B,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![
             ContextDecl::new("kv", Kind::Append, 0, false),
             ContextDecl::new("rows", Kind::Append, 0, true),
         ],
-        Vec::new(),
-    )
+        snapshots: Vec::new(),
+    })
     .expect("valid parameters")
 }
 

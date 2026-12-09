@@ -26,7 +26,7 @@ use hlse_core::requests::{Input as ReqInput, Requests, Stop};
 use hlse_core::scheduler::{Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
 use hlse_core::serving::{
     Arrival, End, Event, Input as ServInput, Launch as ServLaunch, Output as ServOutput,
-    RowOutcome, Serving,
+    RowOutcome, Serving, ServingConfig,
 };
 use hlse_core::{Fault, Key, Machine};
 
@@ -525,16 +525,16 @@ fn serving(stall: u32) -> Serving {
         queue_depth: 2,
         call_window: 2,
     };
-    Serving::try_new(
-        1,
+    Serving::try_new(ServingConfig {
+        groups: 1,
         budget,
         stall,
-        4,
-        64,
-        16,
-        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-        Vec::new(),
-    )
+        block_size: 4,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        snapshots: Vec::new(),
+    })
     .unwrap()
 }
 

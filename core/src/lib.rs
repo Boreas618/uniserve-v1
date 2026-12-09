@@ -38,6 +38,7 @@ pub mod registry;
 #[cfg(any(test, feature = "verification"))]
 pub mod replay;
 pub mod requests;
+pub mod sanitizer;
 pub mod scheduler;
 pub mod serving;
 pub mod sha256;
