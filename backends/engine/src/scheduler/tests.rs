@@ -254,8 +254,7 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
     let mut final_resize_id = None;
     for _ in 0..12 {
         sched.step();
-        let batch = drain_requests(&mut pool);
-        for (id, req) in batch {
+        for (id, req) in drain_requests(&mut pool) {
             match req {
                 Request::Evict { .. } => {
                     push_completion(&mut pool, id, Completion::Evicted { keys: Vec::new() });
@@ -2823,6 +2822,7 @@ fn lending_drain_defers_give_back_during_active_cutover_and_breaks_stall() {
         shrink: true,
         lend: true,
         flushing: false,
+        pending_flush: None,
         flushed_published: false,
         flushed_aside: false,
         shrinking: None,
@@ -3808,4 +3808,219 @@ fn adopted_handoff_continuation_counts_only_unpreserved_tail_as_recomputed() {
     assert_eq!(run_case(16, 16), 0);
     // Partial handoff (16 preserved out of 20 recorded) -> exact 4 recomputed tail tokens.
     assert_eq!(run_case(20, 16), 4);
+}
+
+/// Regression for cutover `scheduler:step` pure-CPU freezes in `respond_to_drain`:
+///   1. Reclaiming a large published catalogue during a shrinking drain streams in bounded
+///      `FORGET_WAVE_BLOCKS` (128) waves instead of one monolithic `flush()` burst;
+///   2. Large `Listing::Shrunk` reconciliations during an active drain stream `pending_forgets`
+///      across bounded waves instead of synchronously draining every block inside
+///      `respond_to_drain`, and still complete the drain cleanly once waves finish.
+#[test]
+fn shrinking_drain_streams_large_published_flush_and_shrunk_forgets_in_bounded_waves() {
+    use super::block_tracker::FORGET_WAVE_BLOCKS;
+
+    let make_keys = |prefix: u8, count: u16| -> Vec<Key> {
+        (0..count)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[0] = prefix;
+                bytes[1] = (i >> 8) as u8;
+                bytes[2] = (i & 0xFF) as u8;
+                Key(bytes)
+            })
+            .collect()
+    };
+
+    // Part A: shrinking drain with 300 published blocks must evict in <= 128-key waves and
+    // complete cleanly with final `Resize(0)`.
+    {
+        let (mut sched, mut pool, _, _) = make_scheduler();
+        let keys = make_keys(0xA1, 300);
+        let listing: Vec<_> = keys
+            .iter()
+            .map(|&k| (k, 0u8, 16u16, 0u8, 1u64, 0u64))
+            .collect();
+        finish_initial_listing(&mut sched, &mut pool, listing);
+        assert_eq!(sched.blocks.catalogue.published().len(), 300);
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(Instant::now()),
+            true,
+            false,
+            reply_tx,
+        ));
+
+        let mut evict_batches: Vec<usize> = Vec::new();
+        let mut evicted_keys: HashSet<Key> = HashSet::new();
+        for _ in 0..16 {
+            sched.step();
+            for (id, req) in drain_requests(&mut pool) {
+                match req {
+                    Request::Evict { keys } => {
+                        evict_batches.push(keys.len());
+                        evicted_keys.extend(keys.iter().copied());
+                        push_completion(&mut pool, id, Completion::Evicted { keys });
+                    }
+                    Request::Resize { arena: 0, bytes: 0 } => {
+                        push_completion(&mut pool, id, Completion::Resized { bytes: 0 });
+                    }
+                    Request::List => {
+                        push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
+                    }
+                    _ => {}
+                }
+            }
+            if reply_rx.try_recv().is_ok() {
+                break;
+            }
+        }
+
+        assert!(
+            !evict_batches.is_empty(),
+            "shrinking drain must evict published blocks"
+        );
+        assert!(
+            evict_batches.len() >= 3,
+            "300 published blocks must stream across >= 3 bounded waves, got {evict_batches:?}"
+        );
+        assert!(
+            evict_batches.iter().all(|&n| n <= FORGET_WAVE_BLOCKS),
+            "each drain flush wave must be <= FORGET_WAVE_BLOCKS ({FORGET_WAVE_BLOCKS}), got {evict_batches:?}"
+        );
+        assert_eq!(
+            evicted_keys.len(),
+            300,
+            "every published block must be evicted across the waves"
+        );
+        assert!(sched.blocks.catalogue.published().is_empty());
+        assert!(sched.lifecycle.draining.is_none(), "drain must complete");
+    }
+
+    // Part B: active shrinking drain receiving a large `Listing::Shrunk` (all remaining blocks
+    // vanished in the pool) through the real `Message::Drain` -> `Resize(0)` -> `relist_shrunk`
+    // path must stream `pending_forgets` across bounded waves without synchronous draining inside
+    // `respond_to_drain`, emit zero `Evict`s for vanished blocks, and complete the drain cleanly.
+    {
+        let (mut sched, mut pool, _, _) = make_scheduler();
+        let keys = make_keys(0xB2, 768);
+        finish_initial_listing(
+            &mut sched,
+            &mut pool,
+            keys.iter()
+                .map(|&k| (k, 0u8, 16u16, 0u8, 1u64, 0u64))
+                .collect(),
+        );
+        assert_eq!(sched.blocks.catalogue.published().len(), 768);
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Drain(
+            MigrationCause::Drain,
+            Some(Instant::now()),
+            true,
+            false,
+            reply_tx,
+        ));
+
+        // Drive initial wave `Evict` + short `give_back` `Resize(0)` completions until
+        // `relist_shrunk()` emits `Request::List` while >= 3 waves of published blocks remain.
+        let mut list_id = None;
+        for _ in 0..8 {
+            sched.step();
+            for (id, req) in drain_requests(&mut pool) {
+                match req {
+                    Request::Evict { keys } => {
+                        push_completion(&mut pool, id, Completion::Evicted { keys });
+                    }
+                    Request::Resize { arena: 0, bytes: 0 } => {
+                        push_completion(&mut pool, id, Completion::Resized { bytes: PAGE });
+                    }
+                    Request::List => {
+                        list_id = Some(id);
+                    }
+                    _ => {}
+                }
+            }
+            if list_id.is_some() {
+                break;
+            }
+        }
+        let list_id = list_id.expect("short give_back Resize(0) emits relist_shrunk Request::List");
+
+        let vanished: HashSet<Key> = sched
+            .blocks
+            .catalogue
+            .published()
+            .into_iter()
+            .filter_map(|block| sched.blocks.catalogue.key_of(block))
+            .collect();
+        assert!(
+            vanished.len() >= 3 * FORGET_WAVE_BLOCKS,
+            "at least 3 forget waves must still be tracked when Listing::Shrunk arrives, got {}",
+            vanished.len()
+        );
+
+        // Answer `Request::List` with empty listing (all `vanished` blocks dropped by the pool).
+        // One `step()` runs 128 inline in `forget_unlisted` + 128 in `advance_pending_forgets`,
+        // leaving `vanished.len() - 256 >= 128` queued (must NOT flush all synchronously!).
+        push_completion(&mut pool, list_id, Completion::Listing { keys: Vec::new() });
+        sched.step();
+        assert_eq!(
+            sched.blocks.evicts.pending_forgets.len(),
+            vanished.len() - 2 * FORGET_WAVE_BLOCKS,
+            "drain must not synchronously drain all pending_forgets in one step"
+        );
+
+        let mut completed = false;
+        let mut saw_final_shrink = false;
+        for _ in 0..16 {
+            for (id, req) in drain_requests(&mut pool) {
+                match req {
+                    Request::Evict { keys } => {
+                        assert!(
+                            keys.iter().all(|k| !vanished.contains(k)),
+                            "vanished blocks must never receive spurious Request::Evict"
+                        );
+                        push_completion(&mut pool, id, Completion::Evicted { keys });
+                    }
+                    Request::List => {
+                        push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
+                    }
+                    Request::Resize { arena: 0, bytes: 0 } => {
+                        let is_final = sched
+                            .lifecycle
+                            .draining
+                            .as_ref()
+                            .is_some_and(|drain| drain.shrinking.is_some());
+                        let bytes = if is_final {
+                            saw_final_shrink = true;
+                            0
+                        } else {
+                            PAGE
+                        };
+                        push_completion(&mut pool, id, Completion::Resized { bytes });
+                    }
+                    _ => {}
+                }
+            }
+            if reply_rx.try_recv().is_ok() {
+                completed = true;
+                break;
+            }
+            sched.step();
+        }
+
+        assert!(sched.blocks.evicts.pending_forgets.is_empty());
+        assert!(sched.blocks.catalogue.published().is_empty());
+        assert!(
+            saw_final_shrink,
+            "drain must enter final drain.shrinking Resize(0)"
+        );
+        assert!(
+            completed && sched.lifecycle.draining.is_none(),
+            "shrinking drain must complete cleanly after bounded shrunk-forget waves"
+        );
+    }
 }

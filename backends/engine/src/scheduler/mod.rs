@@ -786,7 +786,8 @@ impl Scheduler {
             let wave_work = !self.blocks.evicts.pending_forgets.is_empty()
                 || self.tier.demote_unheld_ready()
                 || self.tier.has_pending_catalogue()
-                || self.serving.has_pending();
+                || self.serving.has_pending()
+                || self.drain_flush_ready();
             ready = formed
                 || idle_moves
                 || wave_work
@@ -1079,10 +1080,10 @@ impl Scheduler {
         });
         self.perform();
         self.flush_deferred_lends();
+        self.respond_to_drain();
         self.give_back();
         self.retry_drain_shrink(false);
         self.retry_mapped_shrink();
-        self.respond_to_drain();
 
         self.pair.flush(self.executor.as_ref());
         let pending_carriers = &self.exec.pending_carriers;
@@ -1156,9 +1157,21 @@ impl Scheduler {
         for group in carry_groups {
             self.carry(group);
         }
+        let drain_waves_before = self.lifecycle.draining.is_some()
+            && (!self.blocks.evicts.pending_forgets.is_empty()
+                || self.tier.has_pending_catalogue()
+                || self.serving.has_pending());
         self.advance_pending_catalogue();
         self.advance_serving_pending();
         self.advance_pending_forgets();
+        if drain_waves_before
+            && self.blocks.evicts.pending_forgets.is_empty()
+            && !self.tier.has_pending_catalogue()
+            && !self.serving.has_pending()
+        {
+            self.respond_to_drain();
+            self.give_back();
+        }
         self.advance_demote_unheld();
         self.refill();
         self.flush_stores();
