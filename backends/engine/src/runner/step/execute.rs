@@ -132,6 +132,7 @@ impl ModelRunner {
         self.active
             .slots
             .start(&batch.columns, &batch.new_slots, base.is_decode())?;
+        self.update_slot_rotations(&batch.new_slots, &batch.columns.rows.calls, base.stride());
         if !masks.is_empty() {
             self.active.slots.ban(&masks)?;
         }
@@ -151,7 +152,12 @@ impl ModelRunner {
         let Some(member) = self.union.as_mut() else {
             return Ok((base, false));
         };
-        let tokens = batch.columns.tokens() as u32;
+        // Match `Column::LiveTokens` written by `stage::columns::write_token_columns`: a strided
+        // verification step reads `stride` device-staged tokens per live request row (even when
+        // `batch.columns.tokens()` carries fewer host-staged tokens), so the agreed exchange
+        // capacity must cover `calls * stride` to keep every dispatched row within the step's
+        // per-rank slot stride.
+        let tokens = union_live_tokens(batch, &base);
         let asked = plan::asked_parts(&self.active.buckets, &base);
         let agreed = member.enter(tokens, asked, batch)?;
         self.active.graphs.set_align_step(agreed.round);
@@ -317,7 +323,43 @@ impl ModelRunner {
             .graphs
             .run_eager(self.active.model.packages(), 0, || {
                 self.settle_rows(first, count)
-            })
+            })?;
+        let mut rotated = self.slot_rotated.borrow_mut();
+        match slot {
+            Some(_) => {
+                if let Some(entry) = rotated.get_mut(first) {
+                    *entry = false;
+                }
+            }
+            None => rotated.fill(false),
+        }
+        Ok(())
+    }
+
+    /// Updates [`ModelRunner::slot_rotated`] after [`Slots::start`]: fresh slots start at
+    /// rotation 0, and only strided steps (`stride > 1`) can advance a slot's state-ring rotation
+    /// onto a spare page (`hlse::progress::Commit`).
+    fn update_slot_rotations(
+        &self,
+        new_slots: &[NewSlot],
+        calls: &[crate::batch::Row],
+        stride: u32,
+    ) {
+        if self
+            .active
+            .state
+            .as_ref()
+            .is_none_or(|state| state.spares.is_none())
+        {
+            return;
+        }
+        record_slot_rotations(
+            &mut self.slot_rotated.borrow_mut(),
+            self.active.config.slots,
+            new_slots,
+            calls,
+            stride,
+        );
     }
 
     /// The buckets of the settle ([`ModelRunner::settle`]) a runner whose slots own state rings
@@ -1222,8 +1264,18 @@ impl Runner for ModelRunner {
         {
             return Ok(Event::empty());
         }
+        let needs_settle = match slot {
+            Some(slot) => {
+                let row = stage::slot_row(slot, self.active.config.slots)? as usize;
+                self.slot_rotated.borrow().get(row).copied().unwrap_or(true)
+            }
+            None => self.slot_rotated.borrow().iter().any(|&rotated| rotated),
+        };
+        if !needs_settle {
+            return Ok(Event::empty());
+        }
         self.settle(slot)?;
-        self.active.graphs.behind()
+        self.active.graphs.behind_blocking()
     }
 }
 
@@ -1403,6 +1455,7 @@ impl ModelRunner {
     /// A runner of no device stream, or what [`super::slots::Slots::start`] refuses.
     pub(crate) fn start_probe_slots(&mut self, columns: &Columns, slots: &[u32]) -> Result<()> {
         self.active.slots.reset()?;
+        self.slot_rotated.borrow_mut().fill(false);
         self.active.slots.begin()?;
         let new: Vec<NewSlot> = slots
             .iter()
@@ -1644,4 +1697,129 @@ fn future_row(future: &Tensor, row: u32, width: usize) -> Result<platform::Lease
     let start = u64::from(row) * stride * 4;
     let table = crate::runner::span(future, start + width as u64 * 4)?;
     Ok(table.slice(start, width as u64 * 4)?)
+}
+
+/// Live token count advertised to `Member::enter`, matching `Column::LiveTokens` written by
+/// `stage::columns::write_token_columns`.
+fn union_live_tokens(batch: &ScheduleOutput, base: &Bucket) -> u32 {
+    match base.stride() {
+        0 => batch.columns.tokens() as u32,
+        stride => (batch.columns.rows.calls.len() as u32).saturating_mul(stride),
+    }
+}
+
+/// Updates per-slot dirty rotation flags: fresh slots start at rotation 0, and only strided steps
+/// (`stride > 1`) can advance a slot onto a spare state-ring page (`hlse::progress::Commit`).
+fn record_slot_rotations(
+    rotated: &mut [bool],
+    slots: u32,
+    new_slots: &[NewSlot],
+    calls: &[crate::batch::Row],
+    stride: u32,
+) {
+    for new in new_slots {
+        if let Ok(row) = stage::slot_row(new.slot, slots)
+            && let Some(entry) = rotated.get_mut(row as usize)
+        {
+            *entry = false;
+        }
+    }
+    if stride > 1 {
+        for call in calls {
+            if let Ok(row) = stage::slot_row(call.slot, slots)
+                && let Some(entry) = rotated.get_mut(row as usize)
+            {
+                *entry = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::{BatchId, Row, Rows, StepMode};
+
+    fn dummy_batch(calls: usize, positions: usize, function: &'static str) -> ScheduleOutput {
+        let columns = Columns {
+            rows: Rows {
+                positions: vec![0; positions],
+                cache_positions: vec![0; positions],
+                seq_lens: vec![1; calls],
+                query_offsets: (0..=calls as i32).collect(),
+                logits_rows: vec![0; calls],
+                calls: (0..calls)
+                    .map(|idx| Row {
+                        slot: (idx + 1) as u32,
+                        function: std::borrow::Cow::Borrowed(function),
+                        cache_group: 0,
+                        rows: idx as u32..idx as u32 + 1,
+                    })
+                    .collect(),
+            },
+            ..Columns::default()
+        };
+        ScheduleOutput {
+            id: BatchId(1),
+            group: storage::runtime::GroupId(0),
+            function: std::borrow::Cow::Borrowed(function),
+            kernels: 1,
+            schedule: 1,
+            revision: 1,
+            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            shape: BatchShape::step(
+                function,
+                StepMode::DECODE_GREEDY,
+                calls as u32,
+                positions as u32,
+            ),
+            requests: Vec::new(),
+            columns,
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn union_live_tokens_matches_strided_verify_live_count() {
+        let prefill = dummy_batch(2, 13, "prefill");
+        let prefill_bucket = Bucket::step("prefill", StepMode::PREFILL_GREEDY, 8, 64);
+        assert_eq!(union_live_tokens(&prefill, &prefill_bucket), 13);
+
+        // First verify step after prefill can carry 1 host position per row while the device reads
+        // `stride = 4` tokens per active row (`Column::LiveTokens = calls * stride`).
+        let verify = dummy_batch(3, 3, "verify");
+        let verify_bucket = Bucket::step("verify", StepMode::DECODE_GREEDY, 8, 32);
+        assert_eq!(union_live_tokens(&verify, &verify_bucket), 12);
+    }
+
+    #[test]
+    fn slot_rotation_tracking_marks_only_strided_steps_and_clears_on_new_slot() {
+        let mut rotated = vec![false; 4];
+        let prefill = dummy_batch(2, 16, "prefill");
+        // Prefill (`stride == 0`) never rotates state rings.
+        record_slot_rotations(&mut rotated, 4, &[], &prefill.columns.rows.calls, 0);
+        assert_eq!(rotated, vec![false, false, false, false]);
+
+        // Unit-stride decode (`stride == 1`) never rotates state rings.
+        let decode = dummy_batch(2, 2, "decode");
+        record_slot_rotations(&mut rotated, 4, &[], &decode.columns.rows.calls, 1);
+        assert_eq!(rotated, vec![false, false, false, false]);
+
+        // Strided verify (`stride == 4`) marks active slots (1-based slots 1 & 2 -> rows 0 & 1).
+        let verify = dummy_batch(2, 8, "verify");
+        record_slot_rotations(&mut rotated, 4, &[], &verify.columns.rows.calls, 4);
+        assert_eq!(rotated, vec![true, true, false, false]);
+
+        // Starting a fresh request on slot 1 clears its dirty bit while keeping slot 2 dirty.
+        let fresh = NewSlot {
+            slot: 1,
+            history: Vec::new(),
+            bias: Vec::new(),
+            allowed: None,
+            context: Vec::new(),
+        };
+        record_slot_rotations(&mut rotated, 4, &[fresh], &[], 0);
+        assert_eq!(rotated, vec![false, true, false, false]);
+    }
 }
