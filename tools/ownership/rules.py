@@ -1,6 +1,7 @@
 """Checks the three layer rules of the base against the workspace.
 
-Usage: rules.py [--write] [WORKSPACE_ROOT]
+Usage:
+  rules.py [--write] [--whitelists] [--strict-zero-pending] [WORKSPACE_ROOT]
 
 The rules hold of every crate of the served system other than a backend, the
 native code that performs outputs:
@@ -40,9 +41,11 @@ crate that drops the dependency drops its grant in the same change.
 """
 
 import json
+import re
 import subprocess
 import sys
 import tomllib
+from collections import defaultdict
 from pathlib import Path
 
 RULES = {
@@ -63,6 +66,22 @@ BOUNDARIES = ["platform", "wasmtime"]
 
 # The names Clippy looks for in a directory, in its order.
 CLIPPY_FILES = [".clippy.toml", "clippy.toml"]
+
+# Mandatory safety/hygiene lints that every workspace member must keep at
+# `"deny"` even when overriding `[lints]` instead of inheriting workspace lints.
+MANDATORY_DENY_LINTS = {
+    ("rust", "unsafe_op_in_unsafe_fn"),
+    ("rust", "unreachable_pub"),
+    ("clippy", "unwrap_used"),
+    ("clippy", "expect_used"),
+    ("clippy", "undocumented_unsafe_blocks"),
+}
+
+# Sub-workspace lockfiles whose external crates must match root `Cargo.lock`.
+SUBWORKSPACE_LOCKFILES = [
+    Path("configs") / "Cargo.lock",
+    Path("tests") / "deployments" / "Cargo.lock",
+]
 
 # The head of every plugin crate's generated `clippy.toml`.
 PLUGIN_CLIPPY_HEAD = """\
@@ -96,6 +115,7 @@ def metadata(root: Path) -> dict:
         "--format-version=1",
         "--all-features",
         "--locked",
+        "--offline",
     ]
     try:
         output = subprocess.run(
@@ -165,27 +185,62 @@ PLUGIN_FORBIDDEN = {
 }
 
 
-def check_configs_lockfile(root: Path, errors: list[str]) -> None:
-    """Check `configs/Cargo.lock` external crates against root `Cargo.lock`."""
-    configs_lock = root / "configs" / "Cargo.lock"
+def check_subworkspace_lockfiles(root: Path, errors: list[str]) -> None:
+    """Check sub-workspace lockfiles against root `Cargo.lock`."""
     root_lock = root / "Cargo.lock"
-    if not configs_lock.is_file() or not root_lock.is_file():
+    if not root_lock.is_file():
         return
     with root_lock.open("rb") as file:
         root_pkgs = {
             (pkg["name"], pkg["version"])
             for pkg in tomllib.load(file).get("package", [])
         }
-    with configs_lock.open("rb") as file:
-        for pkg in tomllib.load(file).get("package", []):
-            if "source" not in pkg:
-                continue
-            key = (pkg["name"], pkg["version"])
-            if key not in root_pkgs:
+    for rel in SUBWORKSPACE_LOCKFILES:
+        sub_lock = root / rel
+        if not sub_lock.is_file():
+            continue
+        with sub_lock.open("rb") as file:
+            for pkg in tomllib.load(file).get("package", []):
+                if "source" not in pkg:
+                    continue
+                key = (pkg["name"], pkg["version"])
+                if key not in root_pkgs:
+                    errors.append(
+                        f"`{rel.as_posix()}` drifts from root `Cargo.lock`: "
+                        f"{pkg['name']} {pkg['version']}"
+                    )
+
+
+def check_custom_lints(names: dict, errors: list[str]) -> None:
+    """Custom `[lints]` manifests must keep mandatory safety lints denied."""
+    for crate, package in sorted(names.items()):
+        manifest_path = Path(package["manifest_path"])
+        with manifest_path.open("rb") as file:
+            lints = tomllib.load(file).get("lints", {})
+        if lints.get("workspace") is True:
+            continue
+        for table, lint in sorted(MANDATORY_DENY_LINTS):
+            level = lints.get(table, {}).get(lint)
+            if isinstance(level, dict):
+                level = level.get("level")
+            if level not in ("deny", "forbid"):
                 errors.append(
-                    f"`configs/Cargo.lock` drifts from root `Cargo.lock`: "
-                    f"{pkg['name']} {pkg['version']}"
+                    f"`{crate}` overrides [lints] without "
+                    f'`{table}.{lint} = "deny"`'
                 )
+
+
+def check_stray_clippy_configs(
+    names: dict, classes: dict[str, str], root: Path, errors: list[str]
+) -> None:
+    """No served crate carries a `.clippy.toml` shadowing `clippy.toml`."""
+    for crate, package in sorted(names.items()):
+        if classes.get(crate) not in SERVED or classes.get(crate) == "plugin":
+            continue
+        stray = Path(package["manifest_path"]).parent / CLIPPY_FILES[0]
+        if stray.is_file():
+            where = stray.relative_to(root)
+            errors.append(f"`{crate}` has {where}, which Clippy reads first")
 
 
 def check_layers(
@@ -199,6 +254,14 @@ def check_layers(
     edges = normal_graph(graph, packages)
     workspace_names = set(names)
 
+    if "hlse-core" in names:
+        bad = sorted(
+            (edges.get("hlse-core", set()) & workspace_names) - {"hlse-core"}
+        )
+        if bad:
+            errors.append(
+                f"`hlse-core` depends on workspace crates: {', '.join(bad)}"
+            )
     if "daemon" in names:
         bad = sorted(reachable("daemon", edges) & DAEMON_FORBIDDEN)
         if bad:
@@ -428,14 +491,145 @@ def report(broken: dict, pending: dict, classes: dict, errors: list) -> bool:
     return differs
 
 
+def audit_whitelists(
+    root: Path, rules: dict, names: dict, classes: dict[str, str]
+) -> None:
+    """Prints a deterministic inventory of remaining whitelists."""
+    print("=== Whitelist & Suppression Inventory ===")
+    pending = rules.get("pending", {})
+    for rule in RULES:
+        groups = pending.get(rule, [])
+        crates = [c for g in groups for c in g.get("crates", [])]
+        print(f"pending.{rule} ({len(crates)}): {', '.join(crates) or 'none'}")
+
+    print("\n[custom [lints] overrides & crate-wide allows]")
+    for crate, package in sorted(names.items()):
+        manifest_path = Path(package["manifest_path"])
+        with manifest_path.open("rb") as file:
+            lints = tomllib.load(file).get("lints", {})
+        if lints.get("workspace") is True:
+            continue
+        allows = []
+        for table in ("rust", "clippy"):
+            for name, value in sorted(lints.get(table, {}).items()):
+                level = value.get("level") if isinstance(value, dict) else value
+                if level == "allow":
+                    allows.append(f"{table}::{name}")
+        cls = classes.get(crate, "?")
+        suffix = f" allows({len(allows)})={', '.join(allows)}" if allows else ""
+        print(f"  {crate} ({cls}): custom [lints]{suffix}")
+
+    with (root / "deny.toml").open("rb") as file:
+        deny = tomllib.load(file)
+    print("\n[deny.toml]")
+    for entry in deny.get("bans", {}).get("deny", []):
+        if isinstance(entry, dict):
+            print(
+                f"  wrappers({entry.get('crate')}): "
+                f"{', '.join(entry.get('wrappers', []))}"
+            )
+    ignored = deny.get("advisories", {}).get("ignore", [])
+    print(f"  advisories.ignore ({len(ignored)}): {ignored}")
+    allow_git = deny.get("sources", {}).get("allow-git", [])
+    print(f"  sources.allow-git ({len(allow_git)}): {allow_git}")
+
+    rs_files = subprocess.run(
+        [
+            "git",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "*.rs",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    crate_dirs = sorted(
+        [
+            str(Path(pkg["manifest_path"]).parent.relative_to(root))
+            for pkg in names.values()
+        ],
+        key=len,
+        reverse=True,
+    )
+    pattern = re.compile(r"#!?\[(allow|expect)\((.*?)\)\]", re.S)
+    test_mod_re = re.compile(
+        r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*mod\s+tests\b"
+    )
+    counts: dict[str, dict[str, int]] = defaultdict(
+        lambda: {
+            "prod_allow": 0,
+            "test_allow": 0,
+            "prod_expect": 0,
+            "test_expect": 0,
+        }
+    )
+    for rel in rs_files:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(errors="replace")
+        owner = next((d for d in crate_dirs if rel.startswith(d + "/")), ".")
+        test_mod = test_mod_re.search(text)
+        file_is_test = (
+            "/tests/" in rel
+            or "/benches/" in rel
+            or rel.endswith("/tests.rs")
+            or rel.endswith("_tests.rs")
+        )
+        for match in pattern.finditer(text):
+            kind = match.group(1)
+            window = text[max(0, match.start() - 120) : match.start()]
+            in_test = (
+                file_is_test
+                or (test_mod is not None and match.start() >= test_mod.start())
+                or "#[cfg(test)]" in window
+            )
+            bucket = f"{'test' if in_test else 'prod'}_{kind}"
+            counts[owner][bucket] += 1
+
+    totals = {
+        k: sum(row[k] for row in counts.values())
+        for k in ("prod_allow", "test_allow", "prod_expect", "test_expect")
+    }
+    print(
+        "\n[#[allow] / #[expect] counts] "
+        f"prod_allow={totals['prod_allow']} "
+        f"test_allow={totals['test_allow']} "
+        f"prod_expect={totals['prod_expect']} "
+        f"test_expect={totals['test_expect']}"
+    )
+    for owner, row in sorted(
+        counts.items(),
+        key=lambda item: -(item[1]["prod_allow"] + item[1]["prod_expect"]),
+    ):
+        print(
+            f"  {owner}: prod_allow={row['prod_allow']} "
+            f"test_allow={row['test_allow']} "
+            f"prod_expect={row['prod_expect']} "
+            f"test_expect={row['test_expect']}"
+        )
+
+
 def main() -> int:
     """Runs the check on the workspace; returns the process's exit status.
 
     With `--write` it writes every plugin crate's `clippy.toml` instead.
+    With `--whitelists` it prints the workspace whitelist/suppression audit.
+    With `--strict-zero-pending` it fails if any `pending.*` entry remains.
     """
     arguments = sys.argv[1:]
     write = "--write" in arguments
-    arguments = [argument for argument in arguments if argument != "--write"]
+    show_whitelists = "--whitelists" in arguments
+    strict_zero = "--strict-zero-pending" in arguments
+    arguments = [
+        argument
+        for argument in arguments
+        if argument not in ("--write", "--whitelists", "--strict-zero-pending")
+    ]
     root = Path(arguments[0] if arguments else ".").resolve()
     with (root / "Cargo.toml").open("rb") as file:
         workspace = tomllib.load(file)["workspace"]
@@ -456,9 +650,14 @@ def main() -> int:
             path.write_text(expected)
         print(f"wrote the clippy.toml of {len(configs)} plugin crates")
         return 0
+    if show_whitelists:
+        audit_whitelists(root, rules, names, classes)
+        return 0
     check_plugin_configs(configs, expected, root, errors)
+    check_stray_clippy_configs(names, classes, root, errors)
+    check_custom_lints(names, errors)
     check_layers(graph, packages, names, classes, errors)
-    check_configs_lockfile(root, errors)
+    check_subworkspace_lockfiles(root, errors)
 
     # A crate outside the served system reaches none of it: no served crate
     # ships one.
@@ -501,6 +700,14 @@ def main() -> int:
                 broken[rule][crate] = finding
 
     differs = report(broken, rules.get("pending", {}), classes, errors)
+    if strict_zero:
+        for rule in RULES:
+            if broken[rule]:
+                joined = ", ".join(sorted(broken[rule]))
+                errors.append(
+                    f"`--strict-zero-pending`: rule `{rule}` still has "
+                    f"{len(broken[rule])} pending crates: {joined}"
+                )
     for error in errors:
         print(f"FAIL {error}")
     if differs or errors:
