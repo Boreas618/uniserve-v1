@@ -129,17 +129,17 @@ fn attention_strides(tensor: &Tensor) -> Result<(usize, usize)> {
 }
 
 /// Launches dense attention over FP32 (`attention/f32`) or BF16/F16 (`attention/fa4`).
-#[allow(clippy::too_many_arguments)]
 fn launch_dense_attention(
-    query: &Tensor,
-    key: &Tensor,
-    value: &Tensor,
-    offsets: Option<(&Tensor, &Tensor)>,
-    max_seqlen_q: usize,
+    (query, key, value): (&Tensor, &Tensor, &Tensor),
+    varlen: Option<(&Tensor, &Tensor, usize)>,
     scale: f32,
     causal: bool,
     out: &mut Tensor,
 ) -> Result<()> {
+    let (offsets, max_seqlen_q) = match varlen {
+        Some((q_off, k_off, max_q)) => (Some((q_off, k_off)), max_q),
+        None => (None, 0),
+    };
     let q_shape = query.shape();
     let k_shape = key.shape();
     if q_shape.len() != 3 || k_shape.len() != 3 {
@@ -303,11 +303,8 @@ impl Kernel<DenseAttentionVarlen> for BuiltinDenseAttentionVarlen {
     fn launch(&self, a: DenseAttentionVarlenArgs<'_>) -> Result<()> {
         let mut out = a.query.like();
         launch_dense_attention(
-            a.query,
-            a.key,
-            a.value,
-            Some((a.query_offsets, a.key_offsets)),
-            a.max_seqlen_q,
+            (a.query, a.key, a.value),
+            Some((a.query_offsets, a.key_offsets, a.max_seqlen_q)),
             a.scale,
             a.causal != 0,
             &mut out,
@@ -322,11 +319,8 @@ impl Kernel<DenseAttention> for BuiltinDenseAttention {
     fn launch(&self, a: DenseAttentionArgs<'_>) -> Result<()> {
         let mut out = a.query.like();
         launch_dense_attention(
-            a.query,
-            a.key,
-            a.value,
+            (a.query, a.key, a.value),
             None,
-            0,
             a.scale,
             a.causal != 0,
             &mut out,

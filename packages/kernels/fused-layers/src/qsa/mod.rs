@@ -1,0 +1,594 @@
+//! The sparse layer ([`SparseLayer`]): one step of a decoder layer of indexed sparse attention and
+//! a sparse MoE over four hyper-connected streams, split over the ranks of a tensor-parallel axis,
+//! and the open-time packs of its weights ([`PackDenseTiles`], [`PackStreamGates`],
+//! [`PackExperts`]).
+//!
+//! The kernels are one native module (`kernels/qsa/sparse_layer.cu`) whose entry runs one stage
+//! of a step a launch, built once for each rank shape the layer runs at ([`SparseShape`]: the
+//! axis's ranks, a rank's query heads and its intermediate columns of each expert). A step of four
+//! rows (four tokens, or fewer padded to four) runs every product in the module's four-row kernels;
+//! any other step runs its dense products through the runtime's [`Gemm`] between the stages, and
+//! the cache write through the runtime's [`KvWrite`]:
+//!
+//! ```text
+//! HYPER_NORM [HYPER_LOW HYPER_MIX]                     the attention block's hyper-connection
+//! PROJECT | gemm   PREPARE   kv_write   ATTEND          the attention block
+//! OUTPUT                                                its output projection, all-reduced
+//! HYPER_NORM [HYPER_LOW HYPER_MIX]                     the MoE block's hyper-connection
+//! [gemm] EXPERTS COMBINE                                the MoE block, all-reduced
+//! ```
+//!
+//! Both all-reduces run inside the module's kernels, as FlashInfer's one-shot Lamport exchange,
+//! through the operator's own symmetric buffer (`BUFFER`): three rotating buffers of a step's
+//! largest exchange filled with the sentinel `0x8000_0000`, and the protocol's state words in the
+//! buffer's local memory, whose zeros are the protocol's initial state.
+
+mod layer;
+mod pack;
+
+use hlse::compute::{self, Arg, Grid, Module, Source, Value, collective};
+use hlse::kernel::call;
+use hlse::mesh::Axis;
+use hlse::primitives::{Gemm, GemmArgs};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, kernel_file, register};
+use layers::ops::{
+    PackDenseTiles, PackExperts, PackStreamGates, SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS,
+    SparseLayer, SparseLayerAttention, SparseShape,
+};
+
+/// The module: its build module, its translation units and every file they include.
+const SOURCE: Source = Source::Cuda {
+    files: &[
+        kernel_file!("build.py", "qsa/sparse_layer_build.py"),
+        kernel_file!("sparse_layer.cu", "qsa/sparse_layer.cu"),
+        kernel_file!("sparse_layer.h", "qsa/sparse_layer.h"),
+        kernel_file!("fp4.h", "qsa/fp4.h"),
+        kernel_file!("shape.h", "qsa/shape.h"),
+        kernel_file!("fp4_smalln.cu", "qsa/fp4_smalln.cu"),
+        kernel_file!("fp4_fused.cu", "qsa/fp4_fused.cu"),
+        kernel_file!("common.cuh", "qsa/common.cuh"),
+        kernel_file!("lamport.cuh", "qsa/lamport.cuh"),
+        kernel_file!("dense.cuh", "qsa/dense.cuh"),
+        kernel_file!("hyper.cuh", "qsa/hyper.cuh"),
+        kernel_file!("moe.cuh", "qsa/moe.cuh"),
+        kernel_file!("indexer.cuh", "qsa/indexer.cuh"),
+        kernel_file!("select.cuh", "qsa/select.cuh"),
+        kernel_file!("attention.cuh", "qsa/attention.cuh"),
+        kernel_file!("pack.cuh", "qsa/pack.cuh"),
+        kernel_file!(
+            "vendor/vllm/topk_histogram_4096.cuh",
+            "qsa/vendor/vllm/topk_histogram_4096.cuh"
+        ),
+        kernel_file!(
+            "vendor/vllm/topk_histogram_4096_overflow.cuh",
+            "qsa/vendor/vllm/topk_histogram_4096_overflow.cuh"
+        ),
+    ],
+    module: "build",
+};
+
+/// The operator's symmetric buffer: its name, three Lamport buffers of the largest exchange (256
+/// rows of every rank's 2560 BF16 features: 5 MiB each at four ranks, 10 MiB at eight), and the
+/// 16 state words of the protocol.
+const BUFFER: &str = "fused-layers/qsa";
+const STATE_BYTES: usize = 64;
+
+/// The bytes of the three Lamport buffers of an axis of `ranks` ranks.
+const fn lamport_bytes(ranks: usize) -> usize {
+    3 * MAX_ROWS * ranks * SPARSE_HIDDEN * 2
+}
+
+/// The most tokens a step holds, the fewest rows a step runs (fewer tokens are padded).
+const MAX_ROWS: usize = 256;
+const FOUR: usize = 4;
+
+/// Widths of the layer: a head, an index head, the experts and a route's.
+const HEAD: usize = 256;
+const INDEX_HEAD: usize = 128;
+const EXPERTS: usize = 512;
+const TOP: usize = 10;
+
+/// The positions a compressed index key stands for, and the width of a token's selection.
+const COMPRESS: usize = 4;
+const SELECTION: usize = 2052;
+
+/// The selection widths the module's histogram and radix selectors serve (`sparse_layer.cu`).
+const HISTOGRAM_COLUMNS: usize = 20480;
+const RADIX_WIDE_COLUMNS: usize = 65_536;
+const RADIX_COLUMNS: usize = 262_144;
+
+/// Top-k selection algorithms (`hlse_sparse_layer_select_mode`, `sparse_layer.h`).
+const SELECT_HISTOGRAM: usize = 1;
+const SELECT_RADIX: usize = 2;
+const SELECT_PARTITION: usize = 3;
+
+/// The layer's shape at an axis of `ranks` ranks, or the refusal of `operator` naming the shapes
+/// the module is built for.
+fn shape_of(operator: &str, ranks: usize) -> Result<SparseShape> {
+    SparseShape::of_ranks(ranks).ok_or_else(|| {
+        Error::new(format!(
+            "{operator}: the layer's module is built for {:?} ranks, and the axis has {ranks}",
+            SparseShape::SUPPORTED.map(|shape| shape.ranks)
+        ))
+    })
+}
+
+/// The module of `shape` (its constants, `sparse_layer_build.py`).
+fn module_of(shape: SparseShape) -> Result<Module> {
+    compute::module(
+        SOURCE,
+        &[
+            ("ranks", Value::from(shape.ranks)),
+            ("heads", Value::from(shape.heads)),
+            ("columns", Value::from(shape.columns)),
+        ],
+    )
+}
+
+/// The 128-row segments of an expert's first product at `shape`: its gate and up rows, 64 of each
+/// a segment, its columns padded with zeros to a multiple of 64 (`kernels/qsa/shape.h`).
+const fn expert_segments(shape: SparseShape) -> usize {
+    shape.columns.div_ceil(64)
+}
+
+/// Split-K factor for multi-row hyper-connection down projection (`Stage::HyperLow`).
+const fn hc_k_splits(rows: usize) -> usize {
+    if rows <= 16 {
+        10
+    } else if rows > 64 && rows <= 128 {
+        20
+    } else {
+        16
+    }
+}
+
+/// Cluster block count for the radix selector (sole planner; CUDA validates and dispatches on it).
+const fn radix_parts(columns: usize, chunk: usize) -> usize {
+    if columns <= 16_384 {
+        4
+    } else if columns <= 32_768 {
+        if chunk <= 8 {
+            8
+        } else if chunk <= 32 {
+            4
+        } else {
+            2
+        }
+    } else if columns <= 65_536 {
+        if chunk <= 8 {
+            16
+        } else if chunk <= 16 {
+            8
+        } else {
+            4
+        }
+    } else {
+        16
+    }
+}
+
+/// The rows a step runs: its tokens, at least four.
+fn rows_of(tokens: usize) -> usize {
+    tokens.max(FOUR)
+}
+
+/// The splits of a token's selection the attention runs in parallel (sole planner; CUDA validates
+/// and dispatches on `Field::AttentionSplits`): 33 for four rows, 8 up to 64 rows, and 4 beyond.
+const fn splits_of(rows: usize) -> usize {
+    match rows {
+        0..=4 => 33,
+        5..=64 => 8,
+        _ => 4,
+    }
+}
+
+/// The module's stages (`hlse_sparse_layer_stage`, `sparse_layer.h`), contiguous `1..=14`.
+#[derive(Clone, Copy)]
+enum Stage {
+    PackFirst = 1,
+    PackSecond = 2,
+    PackDense = 3,
+    PackStreamGates = 4,
+    PackScales = 5,
+    HyperNorm = 6,
+    HyperLow = 7,
+    HyperMix = 8,
+    Project = 9,
+    Prepare = 10,
+    Attend = 11,
+    Output = 12,
+    Experts = 13,
+    Combine = 14,
+}
+
+/// The fields of `hlse_sparse_layer_call` in declaration order (`sparse_layer.h`); a launch
+/// states every one, zero where its stage reads none.
+#[derive(Clone, Copy)]
+enum Field {
+    Stage,
+    Rows,
+    Tokens,
+    Multiprocessors,
+    HcHidden,
+    HcBlock,
+    HcLogits,
+    HcLogitsStride,
+    HcNorm,
+    HcDown,
+    HcUpTiles,
+    HcNext,
+    HcNormed,
+    HcProduct,
+    HcLow,
+    HcInjection,
+    HcMixed,
+    HcKSplits,
+    BlockInput,
+    Projected,
+    QkvTiles,
+    QNorm,
+    KNorm,
+    IndexQNorm,
+    IndexKNorm,
+    InvFreq,
+    Position,
+    Entry,
+    StateEntry,
+    Live,
+    Leading,
+    Trailing,
+    Query,
+    IndexQuery,
+    Key,
+    Value,
+    KeyWritten,
+    ValueWritten,
+    IndexKeys,
+    IndexStride,
+    GroupsPerBlock,
+    IndexTables,
+    IndexWidth,
+    IndexWritten,
+    Slots,
+    RingKeys,
+    RingPositions,
+    RingKeyPages,
+    RingPositionPages,
+    TokenKeyPages,
+    TokenPositionPages,
+    Capacity,
+    Lanes,
+    Axes,
+    Scores,
+    Columns,
+    TopScores,
+    TopIndices,
+    TopWidth,
+    Chosen,
+    SelectScratch,
+    SelectMode,
+    ShardAttend,
+    RadixParts,
+    AttentionSplits,
+    KvKeys,
+    KvValues,
+    KeyScales,
+    ValueScales,
+    KvStride,
+    Page,
+    KvTables,
+    KvWidth,
+    KvDtype,
+    KvBlocks,
+    Partial,
+    Lse,
+    Attended,
+    OTiles,
+    ReduceInput,
+    ReduceOutput,
+    Unicast,
+    Multicast,
+    Local,
+    RegionBytes,
+    Rank,
+    Ranks,
+    GateTiles,
+    FuseRouter,
+    Logits,
+    Counts,
+    Active,
+    RouteRows,
+    RouteSlots,
+    SlotExperts,
+    SlotIndices,
+    RouteWeights,
+    RouteScales,
+    SharedMid,
+    Quantized,
+    QuantizedScales,
+    FirstTiles,
+    FirstStream,
+    SecondTiles,
+    FirstScales,
+    SecondScales,
+    ExpertPartials,
+    Routed,
+    SharedDown,
+    Combined,
+    PackSource,
+    PackScales,
+    PackOutput,
+    PackOutputScales,
+    PackTiles,
+    PackStream,
+    PackScratch,
+    PackInputScale,
+    PackIntermediateScale,
+    PackRows,
+    PackColumns,
+    RingOverride,
+}
+
+/// The number of fields.
+const FIELDS: usize = Field::RingOverride as usize + 1;
+
+/// One launch of the module: every field zero until a stage states it.
+struct Launch<'a> {
+    arguments: Vec<Arg<'a>>,
+}
+
+impl<'a> Launch<'a> {
+    fn new(stage: Stage) -> Self {
+        let mut arguments: Vec<Arg<'a>> = (0..FIELDS).map(|_| Arg::from(0usize)).collect();
+        arguments[Field::Stage as usize] = Arg::from(stage as usize);
+        Self { arguments }
+    }
+
+    fn read(mut self, field: Field, tensor: &'a Tensor) -> Self {
+        self.arguments[field as usize] = Arg::Read(tensor);
+        self
+    }
+
+    fn write(mut self, field: Field, tensor: &'a mut Tensor) -> Self {
+        self.arguments[field as usize] = Arg::Write(tensor);
+        self
+    }
+
+    /// A tensor the stage may read where it is bound, zero where it is not.
+    fn bound(self, field: Field, tensor: &'a Tensor) -> Self {
+        match tensor.is_bound() {
+            true => self.read(field, tensor),
+            false => self,
+        }
+    }
+
+    /// A tensor the stage may write where it is bound, zero where it is not.
+    fn bound_mut(self, field: Field, tensor: &'a mut Tensor) -> Self {
+        match tensor.is_bound() {
+            true => self.write(field, tensor),
+            false => self,
+        }
+    }
+
+    fn integer(mut self, field: Field, value: usize) -> Self {
+        self.arguments[field as usize] = Arg::from(value);
+        self
+    }
+
+    /// The step's extents: its rows, its tokens and the device's multiprocessors.
+    fn step(self, rows: usize, tokens: usize, multiprocessors: usize) -> Self {
+        self.integer(Field::Rows, rows)
+            .integer(Field::Tokens, tokens)
+            .integer(Field::Multiprocessors, multiprocessors)
+    }
+
+    /// Binds the symmetric Lamport exchange buffer and axis rank metadata for a collective stage.
+    fn symmetric(self, buffer: &'a mut collective::Symmetric) -> Self {
+        let region = buffer.unicast.len();
+        self.write(Field::Unicast, &mut buffer.unicast)
+            .write(Field::Multicast, &mut buffer.multicast)
+            .write(Field::Local, &mut buffer.local)
+            .integer(Field::RegionBytes, region)
+            .integer(Field::Rank, buffer.rank as usize)
+            .integer(Field::Ranks, buffer.ranks as usize)
+    }
+
+    fn run(mut self, module: &Module) -> Result<()> {
+        compute::launch(module, Grid::linear(1), &mut self.arguments)
+    }
+
+    /// Launches a stage that meets the axis's other ranks through the symmetric buffer.
+    fn run_along(mut self, axis: Axis, module: &Module) -> Result<()> {
+        collective::launch(axis, module, Grid::linear(1), &mut self.arguments)
+    }
+}
+
+/// `out = input · weightᵀ` through the runtime's GEMM, into a `[rows, n]` temporary of `dtype`.
+fn product(input: &Tensor, weight: &Tensor, dtype: DType) -> Result<Tensor> {
+    let mut out = Tensor::temporary(&[input.len(), weight.len()], dtype);
+    call::<Gemm>(GemmArgs::nxk(input, weight, &mut out))?;
+    Ok(out)
+}
+
+/// The elements between two blocks of a field of an appended context, each block's entries
+/// contiguous.
+fn block_stride(name: &str, blocks: &Tensor, entry: usize) -> Result<usize> {
+    let shape = blocks.shape();
+    let strides = blocks.strides();
+    let inner: usize = shape.iter().skip(1).product();
+    if shape.len() < 2
+        || strides.last() != Some(&1)
+        || inner != shape[1] * entry
+        || strides[1] != entry
+    {
+        return Err(Error::new(format!(
+            "sparse_layer: the {name} are {shape:?} at strides {strides:?}: blocks of contiguous \
+             entries of {entry} elements expected"
+        )));
+    }
+    Ok(strides[0])
+}
+
+/// A hyper-connection's tensors of one step.
+struct Hyper {
+    next: Tensor,
+    normed: Tensor,
+    low: Tensor,
+    injection: Tensor,
+    mixed: Tensor,
+}
+
+impl Hyper {
+    fn new(rows: usize) -> Self {
+        let width = SPARSE_STREAMS * SPARSE_HIDDEN;
+        Self {
+            next: Tensor::temporary(&[rows, width], DType::Bf16),
+            normed: Tensor::temporary(&[rows, width], DType::Bf16),
+            low: Tensor::temporary(&[rows, SPARSE_GATE_RANK], DType::Bf16),
+            injection: Tensor::temporary(&[rows, SPARSE_STREAMS], DType::Bf16),
+            mixed: Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16),
+        }
+    }
+}
+
+/// Immutable weights of a hyper-connection block: norm gains, down projection, and four-row packed
+/// up-projection tiles.
+#[derive(Clone, Copy)]
+struct HyperWeights<'t> {
+    norm: &'t Tensor,
+    down: &'t Tensor,
+    up_tiles: &'t Tensor,
+}
+
+/// The step's extents as every stage reads them.
+#[derive(Clone, Copy)]
+struct Extents {
+    rows: usize,
+    tokens: usize,
+    multiprocessors: usize,
+}
+
+/// Runs one hyper-connection stage sequence: combine + RMSNorm (`Stage::HyperNorm`), followed on
+/// multi-row steps (`rows > 4`) by split-K `tcgen05` PDL down-projection (`Stage::HyperLow`) and
+/// stream mixing (`Stage::HyperMix`).
+fn run_hyper(
+    module: &Module,
+    at: Extents,
+    hidden: &Tensor,
+    pending: Option<(&Tensor, &Tensor)>,
+    weights: HyperWeights<'_>,
+) -> Result<Hyper> {
+    let mut out = Hyper::new(at.rows);
+    let mut launch = Launch::new(Stage::HyperNorm)
+        .step(at.rows, at.tokens, at.multiprocessors)
+        .read(Field::HcHidden, hidden)
+        .read(Field::HcNorm, weights.norm)
+        .read(Field::HcDown, weights.down)
+        .read(Field::HcUpTiles, weights.up_tiles)
+        .write(Field::HcNext, &mut out.next)
+        .write(Field::HcNormed, &mut out.normed)
+        .write(Field::HcLow, &mut out.low)
+        .write(Field::HcInjection, &mut out.injection)
+        .write(Field::HcMixed, &mut out.mixed);
+    if let Some((block, logits)) = pending {
+        launch = launch
+            .read(Field::HcBlock, block)
+            .read(Field::HcLogits, logits)
+            .integer(Field::HcLogitsStride, logits.strides()[0]);
+    }
+    launch.run(module)?;
+    if at.rows == FOUR {
+        return Ok(out);
+    }
+
+    // Run split-K `tcgen05` PDL `hc_down` + `hc_low_reduce` directly in the module for all
+    // multi-row steps (`5..=256`), overlapping weight preload with `combine_norm_vector_kernel`
+    // and eliminating all non-PDL cuBLASLt GEMM barriers.
+    let k_splits = hc_k_splits(at.rows);
+    let mut partial = Tensor::temporary(&[at.rows, k_splits * 336], DType::F32);
+    Launch::new(Stage::HyperLow)
+        .step(at.rows, at.tokens, at.multiprocessors)
+        .read(Field::HcNormed, &out.normed)
+        .read(Field::HcDown, weights.down)
+        .write(Field::HcProduct, &mut partial)
+        .write(Field::HcLow, &mut out.low)
+        .write(Field::HcInjection, &mut out.injection)
+        .integer(Field::HcKSplits, k_splits)
+        .run(module)?;
+    drop(partial);
+    Launch::new(Stage::HyperMix)
+        .step(at.rows, at.tokens, at.multiprocessors)
+        .read(Field::HcLow, &out.low)
+        .read(Field::HcUpTiles, weights.up_tiles)
+        .read(Field::HcNormed, &out.normed)
+        .write(Field::HcMixed, &mut out.mixed)
+        .run(module)?;
+    Ok(out)
+}
+
+pub(crate) fn register() {
+    register::kernel::<SparseLayer>("", layer::NativeSparseLayer);
+    register::kernel::<SparseLayerAttention>("", layer::NativeSparseLayerAttention);
+    register::kernel::<PackDenseTiles>("", pack::NativePackDenseTiles);
+    register::kernel::<PackStreamGates>("", pack::NativePackStreamGates);
+    register::kernel::<PackExperts>("", pack::NativePackExperts);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_enum_is_contiguous_and_field_count_matches_header() {
+        let stages = [
+            Stage::PackFirst,
+            Stage::PackSecond,
+            Stage::PackDense,
+            Stage::PackStreamGates,
+            Stage::PackScales,
+            Stage::HyperNorm,
+            Stage::HyperLow,
+            Stage::HyperMix,
+            Stage::Project,
+            Stage::Prepare,
+            Stage::Attend,
+            Stage::Output,
+            Stage::Experts,
+            Stage::Combine,
+        ];
+        for (index, stage) in stages.iter().enumerate() {
+            assert_eq!(*stage as usize, index + 1);
+        }
+        assert_eq!(FIELDS, 122);
+    }
+
+    #[test]
+    fn planners_return_supported_bounds() {
+        assert_eq!(hc_k_splits(8), 10);
+        assert_eq!(hc_k_splits(16), 10);
+        assert_eq!(hc_k_splits(32), 16);
+        assert_eq!(hc_k_splits(64), 16);
+        assert_eq!(hc_k_splits(96), 20);
+        assert_eq!(hc_k_splits(128), 20);
+        assert_eq!(hc_k_splits(256), 16);
+
+        assert_eq!(splits_of(4), 33);
+        assert_eq!(splits_of(64), 8);
+        assert_eq!(splits_of(128), 4);
+
+        for &(columns, chunk) in &[
+            (24_576, 4),
+            (32_768, 32),
+            (32_768, 64),
+            (65_536, 8),
+            (65_536, 16),
+            (65_536, 32),
+            (262_144, 4),
+        ] {
+            let parts = radix_parts(columns, chunk);
+            assert!(matches!(parts, 2 | 4 | 8 | 16));
+            assert!(columns <= 4 * 4096 * parts);
+        }
+    }
+}

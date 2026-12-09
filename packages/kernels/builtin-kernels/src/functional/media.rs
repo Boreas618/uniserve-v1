@@ -151,20 +151,20 @@ fn axis_stitch_table(ranges: &[(usize, usize)], total: usize) -> Vec<i32> {
 
 /// Launches the cuDNN convolution (`hlse_conv_call`, 40 positional fields) of a 1-D or 3-D
 /// input.
-#[allow(clippy::too_many_arguments)]
-fn launch_conv(
-    input: &Tensor,
-    weight: &Tensor,
-    bias: Option<&Tensor>,
-    out: &mut Tensor,
-    kernel: [usize; 3],
-    stride: [usize; 3],
-    padding: [usize; 3],
-    dilation: [usize; 3],
-    groups: usize,
-    transposed: bool,
-    tf32: bool,
-) -> Result<()> {
+fn launch_conv(a: ConvArgs<'_>) -> Result<()> {
+    let (input, weight, bias, out) = (a.input, a.weight, a.bias, a.out);
+    // The filter's spatial extents, one or three; an axis past the rank is one tap.
+    let mut kernel = [1_usize; 3];
+    for (tap, &extent) in kernel.iter_mut().zip(weight.shape().iter().skip(2)) {
+        *tap = extent;
+    }
+    let window = |values: [u32; 3]| values.map(|value| value as usize);
+    let stride = window(a.stride);
+    let padding = window(a.padding);
+    let dilation = window(a.dilation);
+    let groups = a.groups as usize;
+    let transposed = a.transposed;
+    let tf32 = a.precision == ProductPrecision::Tf32;
     let in_shape = input.shape();
     let w_shape = weight.shape();
     let o_shape = out.shape();
@@ -410,25 +410,7 @@ impl Kernel<StitchTiles> for BuiltinStitchTiles {
 struct BuiltinConv;
 impl Kernel<Conv> for BuiltinConv {
     fn launch(&self, a: ConvArgs<'_>) -> Result<()> {
-        // The filter's spatial extents, one or three; an axis past the rank is one tap.
-        let mut taps = [1_usize; 3];
-        for (tap, &extent) in taps.iter_mut().zip(a.weight.shape().iter().skip(2)) {
-            *tap = extent;
-        }
-        let window = |values: [u32; 3]| values.map(|value| value as usize);
-        launch_conv(
-            a.input,
-            a.weight,
-            a.bias,
-            a.out,
-            taps,
-            window(a.stride),
-            window(a.padding),
-            window(a.dilation),
-            a.groups as usize,
-            a.transposed,
-            a.precision == ProductPrecision::Tf32,
-        )
+        launch_conv(a)
     }
 }
 
