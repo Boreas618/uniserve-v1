@@ -11,6 +11,7 @@ use storage::runtime::{self, Completion, GroupId, OwnerId};
 
 use crate::scheduler::Scheduler;
 use crate::scheduler::block_tracker::FORGET_WAVE_BLOCKS;
+use crate::scheduler::catalogue::FastBuildHasher;
 use crate::scheduler::serving::Loading;
 use crate::scheduler::types::DemotedUnheld;
 
@@ -26,6 +27,45 @@ pub(in crate::scheduler) use switch_host::SwitchHostDetach;
 /// switch-time host offloads stream smoothly between live decode batches instead of freezing one
 /// scheduler tick.
 const DEMOTE_UNHELD_WAVE_BLOCKS: usize = 64;
+
+/// Maximum buffer-pool listing records ingested per scheduler tick for live-serving catalogue
+/// refreshes (`Message::Relist` and `Listing::Shrunk`) so a 100K+ block listing never freezes one
+/// `scheduler:step` iteration.
+pub(in crate::scheduler) const CATALOGUE_WAVE_KEYS: usize = 4096;
+
+/// One wire record from `Completion::Listing`.
+type ListingKey = (Key, u8, u16, u8, runtime::Groups, runtime::Groups);
+
+/// One newly learned device-resident block entry `(block_id, digest, context, form)`.
+type LearnedBlock = (usize, hlse_core::key::Key, usize, KeyForm);
+
+/// One newly learned host-tier block entry `(digest, context, form)`.
+type LearnedTier = (hlse_core::key::Key, usize, KeyForm);
+
+/// Delta entries produced by one bounded catalogue-ingestion slice.
+type LearnedDelta = (Vec<LearnedBlock>, Vec<LearnedTier>);
+
+/// Live-serving catalogue or shrunk-relist reconciliation streamed across bounded
+/// [`CATALOGUE_WAVE_KEYS`] waves.
+pub(in crate::scheduler) enum PendingCatalogue {
+    Catalogue {
+        keys: Vec<ListingKey>,
+        cursor: usize,
+        group: usize,
+        forget: bool,
+        asked: Instant,
+        learned: usize,
+        need_held: bool,
+        held_keys: HashSet<Key, FastBuildHasher>,
+    },
+    Shrunk {
+        keys: Vec<ListingKey>,
+        cursor: usize,
+        group: usize,
+        all_held: HashSet<Key, FastBuildHasher>,
+        group_held: HashSet<Key, FastBuildHasher>,
+    },
+}
 
 /// A `List` the scheduler submitted; the pool answers them in the order submitted.
 pub(in crate::scheduler) enum Listing {
@@ -103,6 +143,9 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) demoting: Option<(Sender<u32>, HashSet<Key>, u32)>,
     /// Active `Message::DemoteUnheld` streaming offload state.
     pub(in crate::scheduler) demoting_unheld: Option<DemoteUnheld>,
+    /// Queued large live-serving catalogue / shrunk-relist reconciliations processed in bounded
+    /// [`CATALOGUE_WAVE_KEYS`] waves per scheduler step.
+    pub(in crate::scheduler) pending_catalogue: VecDeque<PendingCatalogue>,
 }
 
 impl TierState {
@@ -129,7 +172,13 @@ impl TierState {
             load_copies: HashMap::new(),
             demoting: None,
             demoting_unheld: None,
+            pending_catalogue: VecDeque::new(),
         }
+    }
+
+    /// Whether a wave-streamed catalogue or shrunk-relist reconciliation still has pending keys.
+    pub(in crate::scheduler) fn has_pending_catalogue(&self) -> bool {
+        !self.pending_catalogue.is_empty()
     }
 
     /// Whether `class` has either a permanent or switch-time host tier attached.
@@ -171,7 +220,16 @@ impl TierState {
 struct GroupCatalogue {
     blocks: Vec<(usize, hlse_core::key::Key, usize, KeyForm)>,
     tiered: Vec<(hlse_core::key::Key, usize, KeyForm)>,
-    held_keys: HashSet<Key>,
+    held_keys: HashSet<Key, FastBuildHasher>,
+}
+
+/// Precomputed O(1) class/context lookup tables for [`Scheduler::catalogue_slice_into`].
+struct CatalogueTables {
+    class_to_ctx: [Option<usize>; 256],
+    class_overwritten: [bool; 256],
+    class_hosted: [bool; 256],
+    ctx_by_content: Vec<bool>,
+    block_size: usize,
 }
 
 impl Scheduler {
@@ -212,7 +270,7 @@ impl Scheduler {
                 asked,
                 seed,
             }) => {
-                self.catalogued(completion, forget, asked);
+                self.catalogued(completion, forget, asked, seed);
                 self.switch_host_detach_catalogued();
                 if seed {
                     self.flush_serving_pending();
@@ -226,28 +284,76 @@ impl Scheduler {
         let relist = std::mem::take(&mut self.tier.relist);
         let listing = matches!(completion, Completion::Listing { .. });
         let group = list.group();
+        let need_held = (relist && listing) || self.has_evict_retries();
         let GroupCatalogue {
             blocks,
             tiered,
             held_keys,
         } = match completion {
-            Completion::Listing { keys } => self.catalogue_of(&keys, group),
+            Completion::Listing { keys } => self.catalogue_of(&keys, group, need_held),
             _ => GroupCatalogue::default(),
         };
         if relist && listing {
             self.forget_unlisted(group as usize, &held_keys);
         }
-        self.clear_evict_retries(&held_keys);
+        if need_held {
+            self.clear_evict_retries(&held_keys);
+        }
         self.take(list.listed(blocks, tiered));
         self.perform();
         relist
+    }
+
+    /// Whether any eviction-retry queue is non-empty and therefore needs `held_keys` filtering.
+    fn has_evict_retries(&self) -> bool {
+        !self.blocks.evicts.pending_evicts.is_empty()
+            || !self.blocks.evicts.kept.is_empty()
+            || !self.blocks.evicts.aside.is_empty()
+            || !self.blocks.evicts.asked_idle.is_empty()
+    }
+
+    /// Precomputes O(1) class-to-context and class-flag lookup tables for catalogue ingestion.
+    fn catalogue_tables(&self) -> CatalogueTables {
+        let mut class_to_ctx = [None; 256];
+        for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
+            let slot = &mut class_to_ctx[usize::from(class)];
+            if slot.is_none() {
+                *slot = Some(ctx);
+            }
+        }
+        let mut class_overwritten = [false; 256];
+        for &class in &self.arenas.overwritten {
+            class_overwritten[usize::from(class)] = true;
+        }
+        let mut class_hosted = [false; 256];
+        for &class in self.tier.hosted.iter().chain(&self.tier.switch_hosted) {
+            class_hosted[usize::from(class)] = true;
+        }
+        let ctx_by_content: Vec<bool> = self
+            .serving
+            .contexts()
+            .decls()
+            .iter()
+            .map(|decl| decl.by_content)
+            .collect();
+        CatalogueTables {
+            class_to_ctx,
+            class_overwritten,
+            class_hosted,
+            ctx_by_content,
+            block_size: self.arenas.block_size,
+        }
     }
 
     /// The catalogue's listing ([`Listing::Catalogue`]), asked at `asked`: every group's machine
     /// learns the blocks the pool holds there and those its host tier can load into it, and
     /// with `forget` first forgets the blocks it knows that the pool no longer holds there. A
     /// refusal teaches nothing.
-    fn catalogued(&mut self, completion: Completion, forget: bool, asked: Instant) {
+    ///
+    /// Large live-serving listings (`> CATALOGUE_WAVE_KEYS` once `catalogue_known` is true and
+    /// neither prefix-seeding nor switch-host detach is awaiting synchronous completion) stream
+    /// across bounded waves via [`Self::advance_pending_catalogue`].
+    fn catalogued(&mut self, completion: Completion, forget: bool, asked: Instant, seed: bool) {
         let Completion::Listing { keys } = completion else {
             tracing::warn!(
                 scheduler = self.policy.index,
@@ -258,6 +364,30 @@ impl Scheduler {
             return;
         };
 
+        let need_held = forget || self.has_evict_retries();
+        if self.tier.catalogue_known
+            && !seed
+            && self.tier.detaching_host.is_none()
+            && keys.len() > CATALOGUE_WAVE_KEYS
+            && !self.groups.is_empty()
+        {
+            let cap = if need_held { keys.len() } else { 0 };
+            self.tier
+                .pending_catalogue
+                .push_back(PendingCatalogue::Catalogue {
+                    keys,
+                    cursor: 0,
+                    group: 0,
+                    forget,
+                    asked,
+                    learned: 0,
+                    need_held,
+                    held_keys: HashSet::with_capacity_and_hasher(cap, FastBuildHasher),
+                });
+            self.advance_pending_catalogue();
+            return;
+        }
+
         let mut learned = 0;
         for index in 0..self.groups.len() {
             let Ok(group) = u32::try_from(index) else {
@@ -267,13 +397,18 @@ impl Scheduler {
                 blocks,
                 tiered,
                 held_keys,
-            } = self.catalogue_of(&keys, group);
+            } = self.catalogue_of(&keys, group, need_held);
             if forget {
                 self.forget_unlisted(index, &held_keys);
             }
-            self.clear_evict_retries(&held_keys);
-            learned += blocks.len() + tiered.len();
-            self.take(Catalogue::learned(group, blocks, tiered));
+            if need_held {
+                self.clear_evict_retries(&held_keys);
+            }
+            let delta = blocks.len() + tiered.len();
+            learned += delta;
+            if delta > 0 {
+                self.take(Catalogue::learned(group, blocks, tiered));
+            }
         }
         self.perform();
         if learned > 0 && !self.arenas.overwritten.is_empty() && !self.requests.is_empty() {
@@ -289,68 +424,201 @@ impl Scheduler {
         );
     }
 
-    /// The blocks of the pool's listing `keys` usable in group `group`: the shared blocks its
-    /// device holds, `(identity, digest, context, form)` each, with the keys of every block it
-    /// holds there; and the blocks the host tier holds that it can load, `(digest, context,
-    /// form)` each. A block the host tier holds and the group can load, of a class with a host
-    /// tier, is learned as the tier's whether or not the group's device holds it too: once the
-    /// device copy leaves, the host copy still serves the prefix. A tail is never stored there,
-    /// and a host copy is not offered for storing again.
-    fn catalogue_of(
+    /// Processes a single slice of `keys` for `group`, appending held device keys to `held_keys`
+    /// when `need_held` is true and returning only blocks/tiered entries not already known in
+    /// `Contexts` + `Blocks` (delta ingestion).
+    fn catalogue_slice_into(
         &mut self,
-        keys: &[(Key, u8, u16, u8, runtime::Groups, runtime::Groups)],
+        keys: &[ListingKey],
         group: u32,
-    ) -> GroupCatalogue {
+        need_held: bool,
+        tables: &CatalogueTables,
+        held_keys: &mut HashSet<Key, FastBuildHasher>,
+    ) -> LearnedDelta {
         let bit = 1u64.checked_shl(group).unwrap_or(0);
-        let decls = self.serving.contexts().decls().to_vec();
+        let group_idx = group as usize;
+        let now = Instant::now();
         let mut blocks = Vec::new();
         let mut tiered = Vec::new();
-        let mut held_keys = HashSet::new();
         for &(key, class, tokens, _, held, hosts) in keys {
+            let cidx = usize::from(class);
             let loadable = hosts & bit != 0
-                && (self.tier.hosted.contains(&class) || self.tier.switch_hosted.contains(&class))
-                && usize::from(tokens) >= self.arenas.block_size;
-            if let (true, Some(context)) = (
-                loadable,
-                self.arenas.contexts.iter().position(|of| *of == class),
-            ) {
-                let form = if self.arenas.overwritten.contains(&class) {
-                    KeyForm::Snapshot
-                } else if decls.get(context).is_some_and(|decl| decl.by_content) {
-                    KeyForm::Content
-                } else {
-                    KeyForm::Prefix
-                };
-                tiered.push((hlse_core::key::Key(key.0), context, form));
+                && tables.class_hosted[cidx]
+                && usize::from(tokens) >= tables.block_size;
+            if loadable && let Some(context) = tables.class_to_ctx[cidx] {
+                let digest = hlse_core::key::Key(key.0);
+                if !self.serving.contexts().has_tier_block(&digest) {
+                    let form = if tables.class_overwritten[cidx] {
+                        KeyForm::Snapshot
+                    } else if tables.ctx_by_content.get(context).copied().unwrap_or(false) {
+                        KeyForm::Content
+                    } else {
+                        KeyForm::Prefix
+                    };
+                    tiered.push((digest, context, form));
+                }
                 self.tier.offered.insert(key);
             }
             if held & bit == 0 {
                 continue;
             }
-            held_keys.insert(key);
-            let Some(context) = self.arenas.contexts.iter().position(|of| *of == class) else {
+            if need_held {
+                held_keys.insert(key);
+            }
+            let Some(context) = tables.class_to_ctx[cidx] else {
                 continue;
             };
-            let form = if self.arenas.overwritten.contains(&class) {
+            let is_tail = usize::from(tokens) < tables.block_size;
+            let form = if tables.class_overwritten[cidx] {
                 KeyForm::Snapshot
-            } else if usize::from(tokens) < self.arenas.block_size {
+            } else if is_tail {
                 KeyForm::Tail
-            } else if decls.get(context).is_some_and(|decl| decl.by_content) {
+            } else if tables.ctx_by_content.get(context).copied().unwrap_or(false) {
                 KeyForm::Content
             } else {
                 KeyForm::Prefix
             };
             let digest = hlse_core::key::Key(key.0);
-            let block_id = self.blocks.catalogue.identity(key, class);
-            if usize::from(tokens) < self.arenas.block_size {
+            // Skip blocks already registered with identical `(id, ctx, form)` in both `Contexts`
+            // and `Blocks` so live `Message::Relist` over 100K+ resident blocks does not enqueue
+            // hundreds of no-op `Catalogue::learned` maintenance waves.
+            if let Some(shared) = self.serving.contexts().shared_entry(group_idx, &digest)
+                && let Some(existing_id) = shared.id
+                && shared.ctx == context
+                && shared.form == form
+                && self.blocks.catalogue.id_of(&key) == Some(existing_id)
+            {
+                if is_tail {
+                    self.blocks.catalogue.mark_tail(existing_id);
+                }
+                continue;
+            }
+            let block_id = self.blocks.catalogue.identity_at(key, class, now);
+            if is_tail {
                 self.blocks.catalogue.mark_tail(block_id);
             }
             blocks.push((block_id, digest, context, form));
         }
+        (blocks, tiered)
+    }
+
+    /// The blocks of the pool's listing `keys` usable in group `group`: the shared blocks its
+    /// device holds, `(identity, digest, context, form)` each, with the keys of every block it
+    /// holds there (when `need_held` is true); and the blocks the host tier holds that it can
+    /// load, `(digest, context, form)` each.
+    fn catalogue_of(&mut self, keys: &[ListingKey], group: u32, need_held: bool) -> GroupCatalogue {
+        let tables = self.catalogue_tables();
+        let cap = if need_held { keys.len() } else { 0 };
+        let mut held_keys = HashSet::with_capacity_and_hasher(cap, FastBuildHasher);
+        let (blocks, tiered) =
+            self.catalogue_slice_into(keys, group, need_held, &tables, &mut held_keys);
         GroupCatalogue {
             blocks,
             tiered,
             held_keys,
+        }
+    }
+
+    /// Advances queued wave-streamed catalogue / shrunk-relist reconciliation by at most
+    /// [`CATALOGUE_WAVE_KEYS`] listing records.
+    pub(in crate::scheduler) fn advance_pending_catalogue(&mut self) {
+        let Some(mut item) = self.tier.pending_catalogue.pop_front() else {
+            return;
+        };
+        match &mut item {
+            PendingCatalogue::Catalogue {
+                keys,
+                cursor,
+                group,
+                forget,
+                asked,
+                learned,
+                need_held,
+                held_keys,
+            } => {
+                let tables = self.catalogue_tables();
+                let end = (*cursor + CATALOGUE_WAVE_KEYS).min(keys.len());
+                let slice = &keys[*cursor..end];
+                if let Ok(group_u32) = u32::try_from(*group) {
+                    let (blocks, tiered) =
+                        self.catalogue_slice_into(slice, group_u32, *need_held, &tables, held_keys);
+                    let delta = blocks.len() + tiered.len();
+                    *learned += delta;
+                    if delta > 0 {
+                        self.take(Catalogue::learned(group_u32, blocks, tiered));
+                        self.perform();
+                    }
+                }
+                *cursor = end;
+                if *cursor >= keys.len() {
+                    if *forget {
+                        self.forget_unlisted(*group, held_keys);
+                    }
+                    if *need_held {
+                        self.clear_evict_retries(held_keys);
+                    }
+                    held_keys.clear();
+                    *cursor = 0;
+                    *group += 1;
+                    if *group >= self.groups.len() {
+                        self.perform();
+                        if *learned > 0
+                            && !self.arenas.overwritten.is_empty()
+                            && !self.requests.is_empty()
+                        {
+                            self.blocks.shared_snapshot_anchors_dirty = true;
+                        }
+                        tracing::info!(
+                            scheduler = self.policy.index,
+                            listed = keys.len(),
+                            learned = *learned,
+                            forget = *forget,
+                            ms = asked.elapsed().as_secs_f64() * 1e3,
+                            "the scheduler learned the buffer pool's catalogue"
+                        );
+                        return;
+                    }
+                }
+            }
+            PendingCatalogue::Shrunk {
+                keys,
+                cursor,
+                group,
+                all_held,
+                group_held,
+            } => {
+                let end = (*cursor + CATALOGUE_WAVE_KEYS).min(keys.len());
+                let bit = u32::try_from(*group)
+                    .ok()
+                    .and_then(|g| 1u64.checked_shl(g))
+                    .unwrap_or(0);
+                for &(key, .., held, _) in &keys[*cursor..end] {
+                    if held & bit != 0 {
+                        group_held.insert(key);
+                        all_held.insert(key);
+                    }
+                }
+                *cursor = end;
+                if *cursor >= keys.len() {
+                    self.forget_unlisted(*group, group_held);
+                    group_held.clear();
+                    *cursor = 0;
+                    *group += 1;
+                    if *group >= self.groups.len() {
+                        self.finish_forget_shrunk(all_held);
+                        return;
+                    }
+                }
+            }
+        }
+        self.tier.pending_catalogue.push_front(item);
+    }
+
+    /// Synchronously drains all queued wave-streamed catalogue reconciliations before a
+    /// control-plane barrier (`Message::Flush`, `InspectTail` with unheld keys, `DemoteUnheld`).
+    pub(in crate::scheduler) fn flush_pending_catalogue_all(&mut self) {
+        while !self.tier.pending_catalogue.is_empty() {
+            self.advance_pending_catalogue();
         }
     }
 
@@ -378,50 +646,75 @@ impl Scheduler {
 
     /// A bound's listing ([`Listing::Shrunk`]): every group forgets the blocks the listing no
     /// longer holds there ([`Self::forget_unlisted`]). A refusal lists nothing and forgets
-    /// nothing.
+    /// nothing. Large listings stream across [`CATALOGUE_WAVE_KEYS`] waves.
     fn forget_shrunk(&mut self, completion: Completion) {
         let Completion::Listing { keys } = completion else {
             return;
         };
-        let mut all_held: HashSet<Key> = HashSet::new();
+        if keys.len() > CATALOGUE_WAVE_KEYS && !self.groups.is_empty() {
+            let cap = keys.len();
+            self.tier
+                .pending_catalogue
+                .push_back(PendingCatalogue::Shrunk {
+                    keys,
+                    cursor: 0,
+                    group: 0,
+                    all_held: HashSet::with_capacity_and_hasher(cap, FastBuildHasher),
+                    group_held: HashSet::with_capacity_and_hasher(cap, FastBuildHasher),
+                });
+            self.advance_pending_catalogue();
+            return;
+        }
+        let mut all_held: HashSet<Key, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(keys.len(), FastBuildHasher);
         for group in 0..self.groups.len() {
             let bit = u32::try_from(group)
                 .ok()
                 .and_then(|group| 1u64.checked_shl(group))
                 .unwrap_or(0);
-            let held: HashSet<Key> = keys
-                .iter()
-                .filter(|(.., held, _)| held & bit != 0)
-                .map(|(key, ..)| *key)
-                .collect();
-            all_held.extend(held.iter().copied());
+            let mut held: HashSet<Key, FastBuildHasher> =
+                HashSet::with_capacity_and_hasher(keys.len(), FastBuildHasher);
+            for &(key, .., group_mask, _) in &keys {
+                if group_mask & bit != 0 {
+                    held.insert(key);
+                    all_held.insert(key);
+                }
+            }
             self.forget_unlisted(group, &held);
         }
+        self.finish_forget_shrunk(&all_held);
+    }
+
+    /// Finalizes a [`Listing::Shrunk`] reconciliation once every group has forgotten its unlisted
+    /// blocks, dropping stale eviction retries and re-checking drain progress.
+    fn finish_forget_shrunk(&mut self, all_held: &HashSet<Key, FastBuildHasher>) {
         // Any key no longer held on any device group (for example, already evicted by a bound's
         // `Request::Resize`) cannot be evicted again; drop stale retries so `self.aside` /
         // `self.kept` never spin forever logging `kept` blocks.
-        let stale: HashSet<Key> = self
-            .blocks
-            .evicts
-            .pending_evicts
-            .iter()
-            .chain(self.blocks.evicts.kept.iter())
-            .chain(self.blocks.evicts.aside.iter())
-            .chain(self.blocks.evicts.asked_idle.iter())
-            .copied()
-            .filter(|key| !all_held.contains(key) && !self.committing(key))
-            .collect();
-        if !stale.is_empty() {
-            self.blocks
+        if self.has_evict_retries() {
+            let stale: HashSet<Key, FastBuildHasher> = self
+                .blocks
                 .evicts
                 .pending_evicts
-                .retain(|key| !stale.contains(key));
-            self.blocks.evicts.kept.retain(|key| !stale.contains(key));
-            self.blocks.evicts.aside.retain(|key| !stale.contains(key));
-            self.blocks
-                .evicts
-                .asked_idle
-                .retain(|key| !stale.contains(key));
+                .iter()
+                .chain(self.blocks.evicts.kept.iter())
+                .chain(self.blocks.evicts.aside.iter())
+                .chain(self.blocks.evicts.asked_idle.iter())
+                .copied()
+                .filter(|key| !all_held.contains(key) && !self.committing(key))
+                .collect();
+            if !stale.is_empty() {
+                self.blocks
+                    .evicts
+                    .pending_evicts
+                    .retain(|key| !stale.contains(key));
+                self.blocks.evicts.kept.retain(|key| !stale.contains(key));
+                self.blocks.evicts.aside.retain(|key| !stale.contains(key));
+                self.blocks
+                    .evicts
+                    .asked_idle
+                    .retain(|key| !stale.contains(key));
+            }
         }
         self.perform();
         self.retry_drain_shrink(false);
@@ -452,21 +745,15 @@ impl Scheduler {
     /// waits for: its host copy is kept when the tier holds one (`Demote`), else it is reclaimed
     /// (`Reclaim`), without an eviction of a key the pool no longer holds. Another session's
     /// evictions during a drain and a bound's shrink leave such blocks.
-    fn forget_unlisted(&mut self, group: usize, held: &std::collections::HashSet<Key>) {
-        let tier: std::collections::HashSet<hlse_core::key::Key> = self
-            .serving
-            .contexts()
-            .tier_blocks()
-            .map(|(digest, _)| digest)
-            .collect();
-        let gone: Vec<(usize, hlse_core::key::Key)> = self
-            .serving
-            .contexts()
+    fn forget_unlisted(&mut self, group: usize, held: &HashSet<Key, FastBuildHasher>) {
+        let contexts = self.serving.contexts();
+        let gone: Vec<(usize, bool)> = contexts
             .shared_blocks(group)
-            .filter_map(|(digest, shared)| shared.id.map(|id| (id, digest)))
-            .filter(|(_, digest)| {
+            .filter_map(|(digest, shared)| {
+                let id = shared.id?;
                 let key = Key(digest.0);
-                !held.contains(&key) && !self.committing(&key)
+                (!held.contains(&key) && !self.committing(&key))
+                    .then(|| (id, contexts.has_tier_block(&digest)))
             })
             .collect();
         if !gone.is_empty() {
@@ -477,8 +764,7 @@ impl Scheduler {
             );
         }
         let wave_cap = FORGET_WAVE_BLOCKS;
-        for (idx, (block, digest)) in gone.into_iter().enumerate() {
-            let is_tiered = tier.contains(&digest);
+        for (idx, (block, is_tiered)) in gone.into_iter().enumerate() {
             self.blocks.evicts.vanished.insert(block);
             if idx < wave_cap {
                 if is_tiered {

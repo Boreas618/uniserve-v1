@@ -1324,7 +1324,8 @@ pub(crate) proof fn lemma_digests_same_reqs(pre: Contexts, post: Contexts)
 }
 
 /// `digests_inv` holds across any step that leaves `block_size` unchanged and either keeps a
-/// request's `(state, salt, rec, inputs, digests)` from `pre` or clears `digests` to `None`.
+/// request's `(salt, rec, inputs, digests)` in a Waiting/Running state or clears `digests` to
+/// `None`.
 pub(crate) proof fn lemma_digests_frame(pre: Contexts, post: Contexts)
     requires
         pre.digests_inv(),
@@ -1332,7 +1333,9 @@ pub(crate) proof fn lemma_digests_frame(pre: Contexts, post: Contexts)
         forall|r: int| 0 <= r < post.reqs@.len() && (#[trigger] post.reqs@[r]).digests.is_some() ==> {
             &&& r < pre.reqs@.len()
             &&& post.reqs@[r].digests == pre.reqs@[r].digests
-            &&& post.reqs@[r].state == pre.reqs@[r].state
+            &&& (post.reqs@[r].state == pre.reqs@[r].state
+                || post.reqs@[r].state == RequestState::Waiting
+                || post.reqs@[r].state == RequestState::Running)
             &&& post.reqs@[r].salt@ == pre.reqs@[r].salt@
             &&& post.reqs@[r].rec@ == pre.reqs@[r].rec@
             &&& post.reqs@[r].inputs@ == pre.reqs@[r].inputs@
@@ -1343,7 +1346,8 @@ pub(crate) proof fn lemma_digests_frame(pre: Contexts, post: Contexts)
     reveal(Contexts::digests_inv);
     assert forall|r: int| 0 <= r < post.reqs@.len() implies match (#[trigger] post.reqs@[r]).digests {
         Some(d) => {
-            &&& post.reqs@[r].state == RequestState::Waiting
+            &&& (post.reqs@[r].state == RequestState::Waiting
+                || post.reqs@[r].state == RequestState::Running)
             &&& d.spec_for(
                 post.reqs@[r].salt@,
                 post.reqs@[r].rec@,
@@ -2198,17 +2202,23 @@ pub(super) fn dec_held_cell(
     proof {
         reveal(Contexts::group_held_ok);
     }
-    let cnt = match group.held.get(&d) {
-        Some(&c) => c,
+    let found = group.held.find(&d);
+    let (idx, cnt) = match found {
+        Some(i) => {
+            proof {
+                group.held.lemma_map_view_at(i as int);
+            }
+            (i, *group.held.val_at(i))
+        },
         None => {
             proof {
                 assert(old(group).held.map_view().contains_key(d));
             }
-            0
+            return;
         },
     };
     if cnt <= 1 {
-        let _ = group.held.remove(&d);
+        let _ = group.held.remove_at(idx);
         if let Some(entry) = shared.get(&d) {
             if entry.id.is_some() {
                 let at = (entry.ver, entry.ctx);
@@ -2287,7 +2297,7 @@ pub(super) fn dec_held_cell(
             };
         }
     } else {
-        let _ = group.held.insert(d, cnt - 1);
+        group.held.set_val(idx, cnt - 1);
         group.holders = Ghost(holders_remove(old_h, d, cell, true));
         proof {
             let s0 = old_h[d];

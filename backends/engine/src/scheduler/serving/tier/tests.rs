@@ -2220,3 +2220,109 @@ fn forget_unlisted_streams_large_shrunk_listing_in_bounded_waves() {
         "vanished blocks must never emit Request::Evict: {final_reqs:?}"
     );
 }
+
+/// Verifies bounded-wave live `Message::Relist` streaming (`> CATALOGUE_WAVE_KEYS = 4096`),
+/// non-blocking empty-`unheld_keys` `Message::InspectTail` during an active catalogue wave, and
+/// delta-skipping already-known `(id, ctx, form)` blocks on subsequent relists.
+#[test]
+fn live_relist_streams_large_catalogue_in_waves_and_delta_skips_known_blocks() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let keys: Vec<(Key, u8, u16, u8, u64, u64)> = (0..5_000u32)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[0] = 0xD4;
+            b[1..5].copy_from_slice(&i.to_le_bytes());
+            (Key(b), 0u8, 16u16, 0u8, 1u64, 0u64)
+        })
+        .collect();
+
+    // First live `Message::Relist` of 5,000 new keys streams in `<= 4096`-key waves.
+    sched.apply(Message::Relist);
+    sched.pair.post().unwrap();
+    let list_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, PoolRequest::List).then_some(id))
+        .expect("Relist submits Request::List");
+    push_completion(
+        &mut pool,
+        list_id,
+        Completion::Listing { keys: keys.clone() },
+    );
+
+    // `step()` runs wave 1 inside `catalogued()` plus wave 2 inside `advance_pending_catalogue()`,
+    // so test single-wave deferral directly by injecting a 9,000-key live relist or observing
+    // pending catalogue mid-wave via `Message::InspectTail` with empty `unheld_keys`.
+    let big_keys: Vec<(Key, u8, u16, u8, u64, u64)> = (0..9_000u32)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[0] = 0xD5;
+            b[1..5].copy_from_slice(&i.to_le_bytes());
+            (Key(b), 0u8, 16u16, 0u8, 1u64, 0u64)
+        })
+        .collect();
+    sched.step();
+    while sched.tier.has_pending_catalogue() || sched.serving.has_pending() {
+        sched.step();
+    }
+    assert_eq!(sched.blocks.catalogue.len(), 5_000);
+
+    // Second live `Relist` with the exact same 5,000 resident keys must delta-skip every block
+    // without enqueueing redundant `Serving` maintenance work.
+    sched.apply(Message::Relist);
+    sched.pair.post().unwrap();
+    let list_id_2 = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, PoolRequest::List).then_some(id))
+        .expect("second Relist submits Request::List");
+    push_completion(&mut pool, list_id_2, Completion::Listing { keys });
+    sched.step();
+    assert!(
+        !sched.serving.has_pending(),
+        "re-listing 5,000 already-known blocks must enqueue zero redundant Catalogue::learned work"
+    );
+    assert_eq!(sched.blocks.catalogue.len(), 5_000);
+
+    // Live 9,000-key `Relist`: after one `step()` (`2 * 4096 = 8192` keys ingested), `pending_catalogue`
+    // is still active (`808` keys left), and empty-`unheld_keys` `InspectTail` replies immediately
+    // without forcing a synchronous flush of `pending_catalogue`.
+    sched.apply(Message::Relist);
+    sched.pair.post().unwrap();
+    let list_id_3 = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, PoolRequest::List).then_some(id))
+        .expect("third Relist submits Request::List");
+    push_completion(&mut pool, list_id_3, Completion::Listing { keys: big_keys });
+    sched.step();
+    assert!(
+        sched.tier.has_pending_catalogue(),
+        "9,000-key live Relist must stay wave-bounded after one step"
+    );
+
+    let (inspect_tx, inspect_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::InspectTail(0, 0, Vec::new(), inspect_tx));
+    let _tail = inspect_rx
+        .try_recv()
+        .expect("empty-unheld_keys InspectTail replies immediately");
+    assert!(
+        sched.tier.has_pending_catalogue(),
+        "empty-unheld_keys InspectTail must not synchronously drain pending_catalogue"
+    );
+
+    // Drain remaining catalogue, serving, and forget waves and verify all 9,000 new keys are
+    // learned while the superseded 5,000 keys are forgotten cleanly.
+    for _ in 0..80 {
+        if !sched.tier.has_pending_catalogue()
+            && !sched.serving.has_pending()
+            && sched.blocks.evicts.pending_forgets.is_empty()
+        {
+            break;
+        }
+        sched.step();
+    }
+    assert!(!sched.tier.has_pending_catalogue());
+    assert!(!sched.serving.has_pending());
+    assert!(sched.blocks.evicts.pending_forgets.is_empty());
+    assert_eq!(sched.blocks.catalogue.len(), 9_000);
+}

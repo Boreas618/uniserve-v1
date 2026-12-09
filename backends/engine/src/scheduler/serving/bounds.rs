@@ -79,6 +79,7 @@ use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, OwnerId};
 
+use super::super::catalogue::FastBuildHasher;
 use super::super::types::{Bounded, TailState};
 use super::super::{Owed, Scheduler};
 
@@ -115,7 +116,11 @@ pub(in crate::scheduler) struct Bound {
     /// a non-yielding bound began while a host tier was attached (`hosted ∪ switch_hosted`), so
     /// blocks that lose their last holder during the bound are stored to host before
     /// `Request::Resize` (`evict_past`) evicts them from device.
-    held_at_start: HashSet<Key>,
+    held_at_start: HashSet<Key, FastBuildHasher>,
+    /// Subset of `held_at_start` that dropped to zero effective holders since the last
+    /// [`Scheduler::offload_unheld_bound_blocks`] check, keeping `approach_bounds` O(1) when no
+    /// tracked block became unheld.
+    dirty_unheld: Vec<Key>,
     /// Newly-unheld keys from `held_at_start` currently being stored to host before `Resize`.
     offloading: HashSet<Key>,
     /// While the requests holding pages past the bound are to give way (a yielding bound), the
@@ -141,9 +146,12 @@ impl Scheduler {
         let (reach_bytes, _) = self.allocator.reach(arena);
         let reach = u32::try_from(reach_bytes.div_ceil(part)).unwrap_or(u32::MAX);
         let running = self.running_owners();
-        let running_reach_bytes = self
-            .allocator
-            .running_owner_reach(arena, |owner| running.contains_key(owner));
+        let running_reach_bytes = if running.is_empty() {
+            0
+        } else {
+            self.allocator
+                .running_owner_reach(arena, |owner| running.contains_key(owner))
+        };
         let running_reach = u32::try_from(running_reach_bytes.div_ceil(part)).unwrap_or(u32::MAX);
         let (_, owners) = self.allocator.past(arena, bytes);
         let past_running: BTreeSet<RequestId> = owners
@@ -154,19 +162,10 @@ impl Scheduler {
             .allocator
             .past_unowned(arena, bytes, |owner| running.contains_key(owner));
 
-        let unheld_set: HashSet<Key> = unheld_keys.iter().copied().collect();
-        let mut tail_by_class: Vec<u32> = Vec::new();
-        let mut hosted_by_class: Vec<u32> = Vec::new();
-        let mut resident_by_class: Vec<u32> = Vec::new();
-        let mut seen_resident: HashSet<Key> = HashSet::new();
-        let mut seen_tail: HashSet<Key> = HashSet::new();
-        let mut hosted_set: HashSet<Key> = HashSet::new();
         let contexts = self.serving.contexts();
-        for (digest, shared) in contexts.tier_blocks() {
-            let key = Key(digest.0);
-            if hosted_set.insert(key)
-                && let Some(&class) = self.arenas.contexts.get(shared.ctx)
-            {
+        let mut hosted_by_class: Vec<u32> = Vec::new();
+        for (_, shared) in contexts.tier_blocks() {
+            if let Some(&class) = self.arenas.contexts.get(shared.ctx) {
                 let idx = usize::from(class);
                 if hosted_by_class.len() <= idx {
                     hosted_by_class.resize(idx + 1, 0);
@@ -174,37 +173,76 @@ impl Scheduler {
                 hosted_by_class[idx] = hosted_by_class[idx].saturating_add(1);
             }
         }
-        for group in 0..self.groups.len() {
-            for (digest, shared) in contexts.shared_blocks(group) {
-                let Some(block) = shared.id else {
+
+        // `Blocks::class_counts` already tracks deduplicated published device keys per class in
+        // O(1); subtract only any unsettled `Publish` keys that obtained an identity before
+        // `publish.learned(ids)` ran and therefore still lack `shared.id` in `Contexts`.
+        let mut resident_by_class: Vec<u32> = self
+            .blocks
+            .catalogue
+            .class_counts()
+            .iter()
+            .map(|&count| u32::try_from(count).unwrap_or(u32::MAX))
+            .collect();
+        let mut subtracted_unlearned: HashSet<Key, FastBuildHasher> = HashSet::default();
+        for (class, key) in self.blocks.publishes.unlearned_identities() {
+            if !subtracted_unlearned.insert(key) {
+                continue;
+            }
+            let digest = hlse_core::key::Key(key.0);
+            let known_in_contexts = (0..self.groups.len()).any(|group| {
+                contexts
+                    .shared_entry(group, &digest)
+                    .is_some_and(|shared| shared.id.is_some())
+            });
+            if !known_in_contexts && let Some(slot) = resident_by_class.get_mut(usize::from(class))
+            {
+                *slot = slot.saturating_sub(1);
+            }
+        }
+        while resident_by_class.last() == Some(&0) {
+            resident_by_class.pop();
+        }
+
+        // Classify only the authoritative `unheld_keys` reported by the buffer pool via O(1)
+        // `Contexts` lookups instead of scanning the entire resident catalogue.
+        let mut tail_by_class: Vec<u32> = Vec::new();
+        if !unheld_keys.is_empty() {
+            let mut seen_tail: HashSet<Key, FastBuildHasher> =
+                HashSet::with_capacity_and_hasher(unheld_keys.len(), FastBuildHasher);
+            for &key in unheld_keys {
+                if !seen_tail.insert(key) {
                     continue;
-                };
-                let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
-                    continue;
-                };
-                let key = Key(digest.0);
-                let idx = usize::from(class);
-                if seen_resident.insert(key) {
-                    if resident_by_class.len() <= idx {
-                        resident_by_class.resize(idx + 1, 0);
-                    }
-                    resident_by_class[idx] = resident_by_class[idx].saturating_add(1);
                 }
-                if unheld_set.contains(&key)
-                    && !hosted_set.contains(&key)
-                    && !self.blocks.catalogue.is_superseded(block)
-                    && !self.blocks.catalogue.is_tail(block)
-                    && self
-                        .handoff
-                        .adopted_holders
-                        .effective_holder_count(contexts, group, &key)
-                        == 0
-                    && seen_tail.insert(key)
-                {
-                    if tail_by_class.len() <= idx {
-                        tail_by_class.resize(idx + 1, 0);
+                let digest = hlse_core::key::Key(key.0);
+                if contexts.has_tier_block(&digest) {
+                    continue;
+                }
+                for group in 0..self.groups.len() {
+                    let Some(shared) = contexts.shared_entry(group, &digest) else {
+                        continue;
+                    };
+                    let Some(block) = shared.id else {
+                        continue;
+                    };
+                    let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
+                        continue;
+                    };
+                    if !self.blocks.catalogue.is_superseded(block)
+                        && !self.blocks.catalogue.is_tail(block)
+                        && self
+                            .handoff
+                            .adopted_holders
+                            .effective_holder_count(contexts, group, &key)
+                            == 0
+                    {
+                        let idx = usize::from(class);
+                        if tail_by_class.len() <= idx {
+                            tail_by_class.resize(idx + 1, 0);
+                        }
+                        tail_by_class[idx] = tail_by_class[idx].saturating_add(1);
+                        break;
                     }
-                    tail_by_class[idx] = tail_by_class[idx].saturating_add(1);
                 }
             }
         }
@@ -290,7 +328,8 @@ impl Scheduler {
             last_resize_reach_units: u64::MAX,
             mapping: BTreeSet::new(),
             yields: false,
-            held_at_start: HashSet::new(),
+            held_at_start: HashSet::default(),
+            dirty_unheld: Vec::new(),
             offloading: HashSet::new(),
             keeping: None,
         });
@@ -315,7 +354,7 @@ impl Scheduler {
             if !yields && (!self.tier.hosted.is_empty() || !self.tier.switch_hosted.is_empty()) {
                 self.held_hosted_keys_on_arena(arena)
             } else {
-                HashSet::new()
+                HashSet::default()
             };
         self.arenas.bounds.push(Bound {
             arena,
@@ -327,6 +366,7 @@ impl Scheduler {
             mapping,
             yields,
             held_at_start,
+            dirty_unheld: Vec::new(),
             offloading: HashSet::new(),
             keeping: None,
         });
@@ -334,42 +374,83 @@ impl Scheduler {
         self.approach_bounds(Some(&[]));
     }
 
+    /// Records that published key `key` just dropped to zero effective holders so any active
+    /// non-yielding bound tracking `key` in `held_at_start` inspects only newly-unheld keys on its
+    /// next [`Self::offload_unheld_bound_blocks`] pass.
+    pub(in crate::scheduler) fn note_unheld_key_for_bounds(&mut self, key: Key) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        for bound in &mut self.arenas.bounds {
+            if bound.held_at_start.contains(&key) {
+                bound.dirty_unheld.push(key);
+            }
+        }
+    }
+
     /// Collects published device-resident shared keys on `arena` of host-eligible classes that are
     /// currently held by running requests (`holder_count > 0`) and not yet present in the host
-    /// tier. Pages published after `begin_bound` are placed within `bound.bytes`, so only these
-    /// pre-existing held keys can later lose their last holder past `bound.bytes` during a
-    /// non-yielding bound.
-    fn held_hosted_keys_on_arena(&self, arena: u32) -> HashSet<Key> {
-        let contexts = self.serving.contexts();
-        let tier: HashSet<hlse_core::key::Key> =
-            contexts.tier_blocks().map(|(digest, _)| digest).collect();
-        let mut keys = HashSet::new();
+    /// tier. Iterates active requests' bound cells and adopted holders instead of scanning the
+    /// entire device catalogue.
+    fn held_hosted_keys_on_arena(&self, arena: u32) -> HashSet<Key, FastBuildHasher> {
+        let mut eligible_ctxs: Vec<(usize, usize)> = Vec::new();
         for (group_idx, group) in self.groups.iter().enumerate() {
-            for (digest, shared) in contexts.shared_blocks(group_idx) {
-                if shared.id.is_none() || tier.contains(&digest) {
-                    continue;
-                }
-                let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
-                    continue;
-                };
-                if !self.tier.hosted.contains(&class) && !self.tier.switch_hosted.contains(&class) {
-                    continue;
-                }
-                if !group
-                    .regions(class)
-                    .iter()
-                    .any(|&region| self.arena(region) == arena)
+            for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
+                if (!self.tier.hosted.contains(&class) && !self.tier.switch_hosted.contains(&class))
+                    || !group
+                        .regions(class)
+                        .iter()
+                        .any(|&region| self.arena(region) == arena)
                 {
                     continue;
                 }
-                let key = Key(digest.0);
-                if self
-                    .handoff
-                    .adopted_holders
-                    .effective_holder_count(contexts, group_idx, &key)
-                    > 0
+                eligible_ctxs.push((group_idx, ctx));
+            }
+        }
+        let mut keys: HashSet<Key, FastBuildHasher> = HashSet::default();
+        if eligible_ctxs.is_empty() {
+            return keys;
+        }
+        let contexts = self.serving.contexts();
+        for (&id, &group_idx) in &self.requests.homes {
+            let Some(entry) = self.requests.get(&id) else {
+                continue;
+            };
+            for ((ctx, _), &key) in entry.binding.shared.iter() {
+                if !eligible_ctxs.contains(&(group_idx, ctx)) || keys.contains(&key) {
+                    continue;
+                }
+                let digest = hlse_core::key::Key(key.0);
+                if contexts.has_tier_block(&digest) {
+                    continue;
+                }
+                if contexts
+                    .shared_entry(group_idx, &digest)
+                    .is_some_and(|shared| shared.id.is_some())
+                    && self
+                        .handoff
+                        .adopted_holders
+                        .effective_holder_count(contexts, group_idx, &key)
+                        > 0
                 {
                     keys.insert(key);
+                }
+            }
+        }
+        if !self.handoff.adopted_holders.is_empty_fast() {
+            for group_idx in 0..self.groups.len() {
+                for (ctx, key) in self.handoff.adopted_holders.keys_for_group(group_idx) {
+                    if !eligible_ctxs.contains(&(group_idx, ctx)) || keys.contains(&key) {
+                        continue;
+                    }
+                    let digest = hlse_core::key::Key(key.0);
+                    if !contexts.has_tier_block(&digest)
+                        && contexts
+                            .shared_entry(group_idx, &digest)
+                            .is_some_and(|shared| shared.id.is_some())
+                    {
+                        keys.insert(key);
+                    }
                 }
             }
         }
@@ -571,6 +652,7 @@ impl Scheduler {
                 if !self.arenas.bounds[index].held_at_start.is_empty() {
                     if self.tier.hosted.is_empty() && self.tier.switch_hosted.is_empty() {
                         self.arenas.bounds[index].held_at_start.clear();
+                        self.arenas.bounds[index].dirty_unheld.clear();
                     } else if self.offload_unheld_bound_blocks(arena) {
                         index += 1;
                         continue;
@@ -591,9 +673,10 @@ impl Scheduler {
         }
     }
 
-    /// Offloads any blocks in the bound of `arena`'s `held_at_start` set that are now unheld
-    /// (`holder_count == 0`) and not yet in the host tier via `Input::Store`, returning `true` if
-    /// any host stores are now in flight and `Request::Resize` should wait for them to settle.
+    /// Offloads any blocks in the bound of `arena`'s `held_at_start` set that recently lost their
+    /// last holder (`dirty_unheld`) and are not yet in the host tier via `Input::Store`, returning
+    /// `true` if any host stores are now in flight and `Request::Resize` should wait for them to
+    /// settle. Runs in O(1) whenever no tracked key lost its last holder.
     fn offload_unheld_bound_blocks(&mut self, arena: u32) -> bool {
         let Some(pos) = self
             .arenas
@@ -603,44 +686,42 @@ impl Scheduler {
         else {
             return false;
         };
-        let tracked = self.arenas.bounds[pos].held_at_start.clone();
-        let contexts = self.serving.contexts();
-        let tier: HashSet<hlse_core::key::Key> =
-            contexts.tier_blocks().map(|(digest, _)| digest).collect();
-
-        // Aggregate per-key residency and total holders across all groups so a block pinned by a
-        // second group is not treated as unheld.
-        let mut resident: HashMap<Key, (usize, usize)> = HashMap::new();
-        for group_idx in 0..self.groups.len() {
-            for (digest, shared) in contexts.shared_blocks(group_idx) {
-                let Some(block) = shared.id else {
-                    continue;
-                };
-                let key = Key(digest.0);
-                if !tracked.contains(&key) {
-                    continue;
-                }
-                let holders = self
-                    .handoff
-                    .adopted_holders
-                    .effective_holder_count(contexts, group_idx, &key);
-                resident
-                    .entry(key)
-                    .and_modify(|(_, count)| *count = count.saturating_add(holders))
-                    .or_insert((block, holders));
-            }
+        if self.arenas.bounds[pos].dirty_unheld.is_empty() {
+            return false;
         }
-
+        let dirty = std::mem::take(&mut self.arenas.bounds[pos].dirty_unheld);
+        let contexts = self.serving.contexts();
+        let mut seen: HashSet<Key, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(dirty.len(), FastBuildHasher);
         let mut prune = Vec::new();
         let mut to_store = Vec::new();
         let mut waiting = HashSet::new();
-        for key in tracked {
+        for key in dirty {
+            if !seen.insert(key) || !self.arenas.bounds[pos].held_at_start.contains(&key) {
+                continue;
+            }
             let digest = hlse_core::key::Key(key.0);
-            if tier.contains(&digest) {
+            if contexts.has_tier_block(&digest) {
                 prune.push(key);
                 continue;
             }
-            let Some(&(block, holders)) = resident.get(&key) else {
+            // Aggregate per-key residency and total holders across all groups via O(1) lookups so
+            // a block still pinned by a second group is not treated as unheld.
+            let mut block_id = None;
+            let mut holders = 0usize;
+            for group_idx in 0..self.groups.len() {
+                if let Some(shared) = contexts.shared_entry(group_idx, &digest)
+                    && let Some(id) = shared.id
+                {
+                    block_id.get_or_insert(id);
+                    holders = holders.saturating_add(
+                        self.handoff
+                            .adopted_holders
+                            .effective_holder_count(contexts, group_idx, &key),
+                    );
+                }
+            }
+            let Some(block) = block_id else {
                 // Already evicted or vanished from device cache.
                 prune.push(key);
                 continue;
@@ -1737,6 +1818,207 @@ mod tests {
             })
             .expect("Resize must fire immediately once reach_units drops");
         push_completion(&mut pool, resize_id, Completion::Resized { bytes: part });
+        sched.step();
+        assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
+    }
+
+    #[test]
+    fn coalesced_freed_burst_emits_single_resize_under_active_bound() {
+        let mut pool = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
+        let engine = QueuePair::open(pool.duplicate().expect("QueuePair::duplicate"), true)
+            .expect("QueuePair::open");
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).expect("drain init") {}
+
+        let part = 2 * PAGE;
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: part,
+                    part_bytes: part,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 4), (1, 4)],
+            segments: vec![Segments::default(), Segments::default()],
+            limits: vec![4, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+        let mut cap = capacity();
+        cap.call_window = 1;
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            1,
+            BTreeMap::new(),
+        )
+        .remove(0);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(TestExecutor::default()),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("scheduler builds on CPU");
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Seed 6 pages spanning units 1..4 (`[2*PAGE..8*PAGE)`).
+        let tail_pages: Vec<Page> = (2..8u64)
+            .map(|i| Page {
+                arena: 0,
+                offset: i * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(0),
+                demands: Vec::new(),
+                held: Some(tail_pages.clone()),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            1,
+            Instant::now() + Duration::from_secs(30),
+            false,
+            bound_tx,
+        ));
+        for _ in 0..3 {
+            sched.step();
+            let batch = drain_requests(&mut pool);
+            if batch.is_empty() {
+                break;
+            }
+            for (id, req) in batch {
+                match req {
+                    PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
+                    PoolRequest::Resize { arena: 0, .. } => {
+                        push_completion(&mut pool, id, Completion::Resized { bytes: 4 * part });
+                    }
+                    PoolRequest::List => {
+                        push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Push 6 separate `Completion::Freed` records (one per page) before a single `step()`:
+        // coalescing must collapse them into ONE `Request::Resize(0, part)`.
+        for &page in &tail_pages {
+            push_completion(
+                &mut pool,
+                PoolRequestId(0),
+                Completion::Freed { pages: vec![page] },
+            );
+        }
+        sched.step();
+        let resizes: Vec<(PoolRequestId, u64)> = drain_requests(&mut pool)
+            .into_iter()
+            .filter_map(|(id, req)| match req {
+                PoolRequest::Resize { arena: 0, bytes } => Some((id, bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resizes.len(),
+            1,
+            "burst of 6 Freed completions must coalesce into a single Resize: {resizes:?}"
+        );
+        assert_eq!(resizes[0].1, part);
+        push_completion(&mut pool, resizes[0].0, Completion::Resized { bytes: part });
         sched.step();
         assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(1)));
     }

@@ -1158,12 +1158,14 @@ impl Contexts {
     }
 
     /// Precomputed-digest invariant: any `Digests` carried by a request belongs to a waiting
-    /// request and matches its isolation key, record, placeholders, and block size.
+    /// or running request (before its first commit extends `rec`) and matches its isolation key,
+    /// record, placeholders, and block size.
     #[verifier::opaque]
     pub open(crate) spec fn digests_inv(&self) -> bool {
         forall|r: int| 0 <= r < self.reqs@.len() ==> match (#[trigger] self.reqs@[r]).digests {
             Some(d) => {
-                &&& self.reqs@[r].state == RequestState::Waiting
+                &&& (self.reqs@[r].state == RequestState::Waiting
+                    || self.reqs@[r].state == RequestState::Running)
                 &&& d.spec_for(
                     self.reqs@[r].salt@,
                     self.reqs@[r].rec@,

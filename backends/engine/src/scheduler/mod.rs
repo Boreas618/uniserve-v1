@@ -661,14 +661,19 @@ impl Scheduler {
             let seen = self.pair.signals();
             self.pair.post()?;
             let mut handled = false;
+            let mut coalesced = CoalescedCompletions::default();
             while let Some((number, request, completion)) =
                 self.pair.next_completion(self.executor.as_ref())?
             {
                 handled = true;
-                self.dispatch_completion(number, request, completion);
+                self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
                 if self.lifecycle.stopped {
                     return Ok(done(self));
                 }
+            }
+            coalesced.flush(self);
+            if self.lifecycle.stopped {
+                return Ok(done(self));
             }
             if done(self) {
                 return Ok(true);
@@ -780,6 +785,7 @@ impl Scheduler {
             });
             let wave_work = !self.blocks.evicts.pending_forgets.is_empty()
                 || self.tier.demote_unheld_ready()
+                || self.tier.has_pending_catalogue()
                 || self.serving.has_pending();
             ready = formed
                 || idle_moves
@@ -857,6 +863,7 @@ impl Scheduler {
                 self.retune(&tuning);
             }
             Message::Flush(reply) => {
+                self.flush_pending_catalogue_all();
                 self.flush_serving_pending();
                 self.flush();
                 let _ = reply.send(());
@@ -937,12 +944,19 @@ impl Scheduler {
                 self.start_seed_shared_prefixes(prefixes, reply);
             }
             Message::InspectTail(region, units, unheld_keys, reply) => {
-                self.flush_serving_pending();
-                self.flush_pending_forgets_all();
+                // Only drain queued catalogue/forget maintenance when classifying concrete
+                // `unheld_keys`; empty `unheld_keys` probes (e.g. `sync_dual_rw_demand`) read
+                // allocator reach and import/shortage demand without blocking on a large `Relist`.
+                if !unheld_keys.is_empty() {
+                    self.flush_pending_catalogue_all();
+                    self.flush_serving_pending();
+                    self.flush_pending_forgets_all();
+                }
                 self.flush_superseded_reclaims(true);
                 self.inspect_tail(region, units, &unheld_keys, reply);
             }
             Message::DemoteUnheld(region, unheld_keys, reply) => {
+                self.flush_pending_catalogue_all();
                 self.flush_serving_pending();
                 self.flush_pending_forgets_all();
                 self.flush_superseded_reclaims(true);
@@ -974,6 +988,42 @@ impl Scheduler {
         }
     }
 
+    /// Coalesces runs of unsolicited `Completion::Freed` and `Release`/`Detach` `Completion::Done`
+    /// records during a single queue-pair drain, flushing before any completion that observes or
+    /// mutates allocator state (`Upcall`, `Move`, `Fixed`, `Resized`, `Evicted`, etc.).
+    fn dispatch_or_coalesce(
+        &mut self,
+        coalesced: &mut CoalescedCompletions,
+        number: runtime::RequestId,
+        request: Option<runtime::Request>,
+        completion: storage::runtime::Completion,
+    ) {
+        match (request, completion) {
+            (None, runtime::Completion::Freed { pages }) => {
+                if pages.is_empty() {
+                    coalesced.empty_freed = true;
+                } else {
+                    coalesced.freed.extend(pages);
+                }
+            }
+            (Some(runtime::Request::Release { owner, .. }), runtime::Completion::Done) => {
+                self.switch_host_detach_released(owner);
+                coalesced.release_done = true;
+            }
+            (Some(runtime::Request::Detach { owner, after }), runtime::Completion::Done) => {
+                self.detached(owner, &after);
+                coalesced.release_done = true;
+            }
+            (request, completion) => {
+                coalesced.flush(self);
+                if self.lifecycle.stopped {
+                    return;
+                }
+                self.dispatch_completion(number, request, completion);
+            }
+        }
+    }
+
     /// One step after the messages, which waits for nothing. Returns `true` when it formed a batch.
     pub fn step(&mut self) -> bool {
         if self.lifecycle.stopped {
@@ -987,12 +1037,14 @@ impl Scheduler {
         self.expire_bounds();
         self.expire_precopy();
         self.expire_prefix_seed();
+        self.poll_prefix_seeding();
 
         self.pair.set_bounds(
             self.clock.now(),
             self.policy.config.prefetch_timeout_base,
             self.policy.config.prefetch_timeout_per_ki_token,
         );
+        let mut coalesced = CoalescedCompletions::default();
         loop {
             let read = service::span::now();
             let response = match self.pair.next_completion(self.executor.as_ref()) {
@@ -1005,11 +1057,15 @@ impl Scheduler {
             };
             let (number, request, completion) = response;
             let applied = service::span::now();
-            self.dispatch_completion(number, request, completion);
+            self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
             spans::completion(number.0, read, applied);
             if self.lifecycle.stopped {
                 return false;
             }
+        }
+        coalesced.flush(self);
+        if self.lifecycle.stopped {
+            return false;
         }
 
         self.flush_evicts();
@@ -1100,6 +1156,7 @@ impl Scheduler {
         for group in carry_groups {
             self.carry(group);
         }
+        self.advance_pending_catalogue();
         self.advance_serving_pending();
         self.advance_pending_forgets();
         self.advance_demote_unheld();
@@ -1262,6 +1319,27 @@ impl Scheduler {
     /// The index in `groups` of the group the session numbers `id`.
     pub(super) fn group_index(&self, id: GroupId) -> Option<usize> {
         self.groups.iter().position(|group| group.id() == id)
+    }
+}
+
+#[derive(Default)]
+struct CoalescedCompletions {
+    freed: Vec<runtime::Page>,
+    empty_freed: bool,
+    release_done: bool,
+}
+
+impl CoalescedCompletions {
+    fn flush(&mut self, sched: &mut Scheduler) {
+        if !self.freed.is_empty() || self.empty_freed {
+            let pages = std::mem::take(&mut self.freed);
+            self.empty_freed = false;
+            sched.handle_freed(&pages);
+        }
+        if std::mem::take(&mut self.release_done) && !sched.lifecycle.stopped {
+            sched.load_room();
+            sched.handle_release_done();
+        }
     }
 }
 

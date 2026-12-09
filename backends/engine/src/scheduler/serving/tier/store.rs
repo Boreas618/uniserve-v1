@@ -411,25 +411,24 @@ impl Scheduler {
                 by_class: earlier.by_class,
             });
         }
-        let unheld_set: HashSet<Key> = unheld_keys.iter().copied().collect();
         let mut reclaims = VecDeque::new();
         let mut demotes = VecDeque::new();
         let mut pending = HashSet::new();
         let mut seen = HashSet::new();
         let contexts = self.serving.contexts();
         for group in 0..self.groups.len() {
-            for (digest, shared) in contexts.shared_blocks(group) {
+            for &key in unheld_keys {
+                let digest = hlse_core::key::Key(key.0);
+                let Some(shared) = contexts.shared_entry(group, &digest) else {
+                    continue;
+                };
                 let Some(block) = shared.id else {
                     continue;
                 };
                 let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
                     continue;
                 };
-                let key = Key(digest.0);
-                if !unheld_set.contains(&key)
-                    || self.effective_holder_count(group, &key) != 0
-                    || !seen.insert(key)
-                {
+                if self.effective_holder_count(group, &key) != 0 || !seen.insert(key) {
                     continue;
                 }
                 if self.blocks.catalogue.is_superseded(block)

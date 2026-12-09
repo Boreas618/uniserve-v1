@@ -118,6 +118,14 @@ struct Places {
     held: BTreeMap<(u32, u64), u64>,
     /// Total bytes held per arena, kept in lockstep with `held` so [`Allocator::usage`] is O(1).
     held_bytes: BTreeMap<u32, u64>,
+    /// Per-arena `(offset.saturating_add(bytes), offset)` index kept in lockstep with `held` so
+    /// [`LedgerAllocator::reach`], [`LedgerAllocator::past`], [`LedgerAllocator::past_unowned`],
+    /// [`LedgerAllocator::running_owner_reach`], and tail-past-bound queries run in O(1)/O(K_past)
+    /// instead of scanning every held page on the arena.
+    ends: BTreeMap<u32, BTreeSet<(u64, u64)>>,
+    /// Per-arena refcount of distinct held page byte sizes, kept in lockstep with `held` so
+    /// [`LedgerAllocator::reach`]'s max page size is O(1).
+    page_sizes: BTreeMap<u32, BTreeMap<u64, usize>>,
     /// The owner of each place an answer of this host gave, by arena and offset; a place the
     /// pool stated (another queue pair's, or one placed before an instance took over) has none.
     owners: BTreeMap<(u32, u64), OwnerId>,
@@ -145,28 +153,88 @@ impl Places {
         cap
     }
 
-    /// Inserts or replaces a held place and updates its arena's running byte total.
+    /// Inserts or replaces a held place and updates its arena's running byte total, end index, and
+    /// page-size multiset in lockstep.
     fn insert_held(&mut self, arena: u32, offset: u64, bytes: u64) {
-        let prev = self.held.insert((arena, offset), bytes).unwrap_or(0);
+        let prev = self.held.insert((arena, offset), bytes);
+        if let Some(prev_bytes) = prev {
+            if prev_bytes == bytes {
+                return;
+            }
+            if let Some(ends) = self.ends.get_mut(&arena) {
+                ends.remove(&(offset.saturating_add(prev_bytes), offset));
+            }
+            if let Some(sizes) = self.page_sizes.get_mut(&arena)
+                && let Some(count) = sizes.get_mut(&prev_bytes)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    sizes.remove(&prev_bytes);
+                }
+            }
+        }
+        self.ends
+            .entry(arena)
+            .or_default()
+            .insert((offset.saturating_add(bytes), offset));
+        *self
+            .page_sizes
+            .entry(arena)
+            .or_default()
+            .entry(bytes)
+            .or_default() += 1;
         let total = self.held_bytes.entry(arena).or_default();
-        *total = total.saturating_sub(prev).saturating_add(bytes);
+        *total = total
+            .saturating_sub(prev.unwrap_or(0))
+            .saturating_add(bytes);
     }
 
-    /// Removes a held place and subtracts its bytes from its arena's running total.
+    /// Removes a held place and subtracts its bytes from its arena's running total, end index,
+    /// and page-size multiset in lockstep.
     fn remove_held(&mut self, arena: u32, offset: u64) {
-        if let Some(prev) = self.held.remove(&(arena, offset))
-            && let Some(total) = self.held_bytes.get_mut(&arena)
-        {
-            *total = total.saturating_sub(prev);
+        if let Some(prev) = self.held.remove(&(arena, offset)) {
+            if let Some(ends) = self.ends.get_mut(&arena) {
+                ends.remove(&(offset.saturating_add(prev), offset));
+                if ends.is_empty() {
+                    self.ends.remove(&arena);
+                }
+            }
+            if let Some(sizes) = self.page_sizes.get_mut(&arena) {
+                if let Some(count) = sizes.get_mut(&prev) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        sizes.remove(&prev);
+                    }
+                }
+                if sizes.is_empty() {
+                    self.page_sizes.remove(&arena);
+                }
+            }
+            if let Some(total) = self.held_bytes.get_mut(&arena) {
+                *total = total.saturating_sub(prev);
+            }
         }
     }
 
-    /// Replaces the entire held-places map from a pool snapshot and recomputes per-arena totals.
+    /// Replaces the entire held-places map from a pool snapshot and recomputes per-arena totals,
+    /// end indices, and page-size multisets.
     fn replace_held(&mut self, stated: BTreeMap<(u32, u64), u64>) {
         self.held_bytes.clear();
-        for (&(arena, _), &bytes) in &stated {
+        self.ends.clear();
+        self.page_sizes.clear();
+        for (&(arena, offset), &bytes) in &stated {
             let total = self.held_bytes.entry(arena).or_default();
             *total = total.saturating_add(bytes);
+            self.ends
+                .entry(arena)
+                .or_default()
+                .insert((offset.saturating_add(bytes), offset));
+            *self
+                .page_sizes
+                .entry(arena)
+                .or_default()
+                .entry(bytes)
+                .or_default() += 1;
         }
         self.held = stated;
     }
@@ -660,6 +728,8 @@ impl LedgerAllocator {
             mapped: BTreeMap::new(),
             held: BTreeMap::new(),
             held_bytes: BTreeMap::new(),
+            ends: BTreeMap::new(),
+            page_sizes: BTreeMap::new(),
             owners: BTreeMap::new(),
             fetched: BTreeMap::new(),
         })));
@@ -703,10 +773,17 @@ impl LedgerAllocator {
     /// shrink of the arena must keep, and the bytes one more page of it takes.
     pub(super) fn reach(&self, arena: u32) -> (u64, u64) {
         let places = lock(&self.host.0);
-        let held = places.held.range((arena, 0)..=(arena, u64::MAX));
-        held.fold((0, 0), |(end, page), (&(_, offset), &bytes)| {
-            (end.max(offset.saturating_add(bytes)), page.max(bytes))
-        })
+        let end = places
+            .ends
+            .get(&arena)
+            .and_then(|ends| ends.last())
+            .map_or(0, |&(end, _)| end);
+        let page = places
+            .page_sizes
+            .get(&arena)
+            .and_then(|sizes| sizes.last_key_value())
+            .map_or(0, |(&bytes, _)| bytes);
+        (end, page)
     }
 
     /// Highest byte offset (`offset + bytes`) reached by any currently held place in `arena`
@@ -714,12 +791,15 @@ impl LedgerAllocator {
     pub(super) fn running_owner_reach(&self, arena: u32, owned: impl Fn(&OwnerId) -> bool) -> u64 {
         let places = lock(&self.host.0);
         places
-            .held
-            .range((arena, 0)..=(arena, u64::MAX))
-            .filter(|&(&place, _)| places.owners.get(&place).is_some_and(&owned))
-            .fold(0u64, |end, (&(_, offset), &bytes)| {
-                end.max(offset.saturating_add(bytes))
+            .ends
+            .get(&arena)
+            .and_then(|ends| {
+                ends.iter()
+                    .rev()
+                    .find(|&&(_, offset)| places.owners.get(&(arena, offset)).is_some_and(&owned))
+                    .map(|&(end, _)| end)
             })
+            .unwrap_or(0)
     }
 
     /// Bounds arena `arena` to `bytes` (`Some`), or ends its bound (`None`): while bounded, the
@@ -763,11 +843,14 @@ impl LedgerAllocator {
     /// The places held in `arena` that reach past byte `end`, and the owners this host placed
     /// any of them for: what keeps a shrink to `end` from being taken.
     pub(super) fn past(&self, arena: u32, end: u64) -> (usize, BTreeSet<OwnerId>) {
+        if end == u64::MAX {
+            return (0, BTreeSet::new());
+        }
         let places = lock(&self.host.0);
         let mut count = 0;
         let mut owners = BTreeSet::new();
-        for (&(_, offset), &bytes) in places.held.range((arena, 0)..=(arena, u64::MAX)) {
-            if offset.saturating_add(bytes) > end {
+        if let Some(ends) = places.ends.get(&arena) {
+            for &(_, offset) in ends.range((end + 1, 0)..) {
                 count += 1;
                 if let Some(owner) = places.owners.get(&(arena, offset)) {
                     owners.insert(*owner);
@@ -785,13 +868,15 @@ impl LedgerAllocator {
         end: u64,
         owned: impl Fn(&OwnerId) -> bool,
     ) -> usize {
+        if end == u64::MAX {
+            return 0;
+        }
         let places = lock(&self.host.0);
-        places
-            .held
-            .range((arena, 0)..=(arena, u64::MAX))
-            .filter(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > end)
-            .filter(|&(&place, _)| !places.owners.get(&place).is_some_and(&owned))
-            .count()
+        places.ends.get(&arena).map_or(0, |ends| {
+            ends.range((end + 1, 0)..)
+                .filter(|&&(_, offset)| !places.owners.get(&(arena, offset)).is_some_and(&owned))
+                .count()
+        })
     }
 
     /// Whether the built-in `slab` allocator currently serves `"Allocator"` (no deployment
@@ -812,14 +897,13 @@ impl LedgerAllocator {
         }
         places.bounds.iter().any(|(&arena, &bound)| {
             let mapped = places.mapped.get(&arena).copied().unwrap_or(u64::MAX);
-            places
-                .held
-                .range((arena, 0)..=(arena, u64::MAX))
-                .rev()
-                .take_while(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > bound)
-                .any(|(&place, &bytes)| {
-                    place.1.saturating_add(bytes) <= mapped && !self.fixed.contains_key(&place)
-                })
+            if bound >= mapped {
+                return false;
+            }
+            places.ends.get(&arena).is_some_and(|ends| {
+                ends.range((bound + 1, 0)..=(mapped, u64::MAX))
+                    .any(|&(_, offset)| !self.fixed.contains_key(&(arena, offset)))
+            })
         })
     }
 
@@ -830,14 +914,17 @@ impl LedgerAllocator {
         let places = lock(&self.host.0);
         let mapped = places.mapped.get(&arena).copied().unwrap_or(u64::MAX);
         let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
-        for (&place, &bytes) in places
-            .held
-            .range((arena, 0)..=(arena, u64::MAX))
-            .rev()
-            .take_while(|&(&(_, offset), &bytes)| offset.saturating_add(bytes) > bound)
-        {
-            if place.1.saturating_add(bytes) <= mapped && !self.fixed.contains_key(&place) {
-                *counts.entry(bytes).or_default() += 1;
+        if bound >= mapped {
+            return counts;
+        }
+        if let Some(ends) = places.ends.get(&arena) {
+            for &(_, offset) in ends.range((bound + 1, 0)..=(mapped, u64::MAX)) {
+                let place = (arena, offset);
+                if !self.fixed.contains_key(&place)
+                    && let Some(&bytes) = places.held.get(&place)
+                {
+                    *counts.entry(bytes).or_default() += 1;
+                }
             }
         }
         counts
@@ -2634,5 +2721,91 @@ mod tests {
             }),
             "every emitted move must stay within mapped_limit (2*PAGE), got {proposed:?}"
         );
+    }
+
+    #[test]
+    fn indexed_reach_past_and_tail_queries_track_mixed_sizes_and_moves() {
+        const SMALL: u64 = 2 * MIB;
+        const LARGE: u64 = 4 * MIB;
+        const ARENA: u32 = 0;
+
+        let builtins = registry::tree_builtins().expect("the built-in packages build");
+        let arena = Arena {
+            index: ARENA,
+            medium: Medium::Device,
+            bytes: 32 * MIB,
+            pages: vec![(SMALL, SMALL), (LARGE, LARGE)],
+        };
+        let mut allocator = Allocator::new(
+            (builtins.clone(), None),
+            Records::default(),
+            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+            vec![arena],
+            Vec::new(),
+        )
+        .expect("allocator instantiates");
+
+        // Seed 3 pages: small at 0..2M, large at 4M..8M, small at 10M..12M.
+        let p0 = runtime::Page {
+            arena: ARENA,
+            offset: 0,
+            bytes: SMALL,
+        };
+        let p1 = runtime::Page {
+            arena: ARENA,
+            offset: 4 * MIB,
+            bytes: LARGE,
+        };
+        let p2 = runtime::Page {
+            arena: ARENA,
+            offset: 10 * MIB,
+            bytes: SMALL,
+        };
+        let _ = allocator
+            .answer((1, false), Some(ARENA), &[], Some(vec![p0, p1, p2]), |_| {
+                None
+            })
+            .expect("seed held pages");
+
+        assert_eq!(allocator.reach(ARENA), (12 * MIB, LARGE));
+        assert_eq!(
+            allocator.past(ARENA, 6 * MIB),
+            (2, BTreeSet::new()),
+            "p1 overlaps 6M (4M..8M) and p2 starts at 10M"
+        );
+        assert_eq!(
+            allocator.tail_pages_past_bound(ARENA, 6 * MIB),
+            BTreeMap::from([(SMALL, 1), (LARGE, 1)])
+        );
+
+        // Move p1 (`4M..8M`) to `16M..20M`: highest reach becomes `20M`, largest page stays `LARGE`.
+        allocator.moving(
+            &p1,
+            &runtime::Location::Page(runtime::Page {
+                arena: ARENA,
+                offset: 16 * MIB,
+                bytes: LARGE,
+            }),
+        );
+        assert_eq!(allocator.reach(ARENA), (20 * MIB, LARGE));
+
+        // Free original `p1` (`4M..8M`) and moved `p1` (`16M..20M`): largest page drops to `SMALL`,
+        // reach drops back to `12M`.
+        let p1_moved = runtime::Page {
+            arena: ARENA,
+            offset: 16 * MIB,
+            bytes: LARGE,
+        };
+        let _ = allocator.freed(&[p1, p1_moved]).expect("free large pages");
+        assert_eq!(allocator.reach(ARENA), (12 * MIB, SMALL));
+        assert_eq!(
+            allocator.tail_pages_past_bound(ARENA, 6 * MIB),
+            BTreeMap::from([(SMALL, 1)])
+        );
+
+        // Free remaining pages: reach and max page both drop to 0.
+        let _ = allocator.freed(&[p0, p2]).expect("free remaining pages");
+        assert_eq!(allocator.reach(ARENA), (0, 0));
+        assert!(allocator.tail_pages_past_bound(ARENA, 0).is_empty());
     }
 }
