@@ -413,22 +413,30 @@ impl PinnedBuffer {
     }
 }
 
+/// Provenance-preserving `Send` wrapper for deferring `cuMemFreeHost` on a live host allocation.
+struct SendHostPtr(NonNull<u8>);
+
+// SAFETY: ownership of the allocation moves exclusively to the reclaimer closure, which frees it
+// once via `cuMemFreeHost`.
+unsafe impl Send for SendHostPtr {}
+
 impl Drop for PinnedBuffer {
     fn drop(&mut self) {
         if reclaim::discarding() {
             return;
         }
         let context = self.context.clone();
-        let address = self.pointer.as_ptr() as usize;
+        let pointer = SendHostPtr(self.pointer);
         reclaim::defer(move || {
+            let pointer = pointer;
             if reclaim::discarding() {
                 return Ok(());
             }
             let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
             in_context(context.raw(), |driver| {
-                // SAFETY: the allocation is owned and freed once.
+                // SAFETY: `pointer.0` is owned and freed once without stripping pointer provenance.
                 driver.check(
-                    unsafe { driver.mem_free_host(address as *mut _) },
+                    unsafe { driver.mem_free_host(pointer.0.as_ptr().cast()) },
                     "cuMemFreeHost",
                 )
             })
