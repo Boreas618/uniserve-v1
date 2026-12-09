@@ -163,11 +163,16 @@ pub struct CaptureCoordinator {
     /// Lower bound on generations permitted to run background captures (raised by
     /// `cancel_background_older_than(next)`).
     pub min_bg_gen: GenId,
-    /// Generations completely retired/rolled back (no `CaptureNow`, `Renew`, or `Work` permitted).
+    /// Lower bound below which every non-zero generation (`1 <= g < drained_below`) is retired,
+    /// background-cancelled, and confirmed completely drained of capture-thread leases.
+    pub drained_below: GenId,
+    /// Generations `>= drained_below` (or `0`) completely retired/rolled back (no `CaptureNow`,
+    /// `Renew`, or `Work` permitted).
     pub retired: DenseMap<GenId, bool>,
     /// Pending `DrainGeneration(g)` waiters.
     pub pending_drains: Vec<GenId>,
-    /// Generations confirmed completely drained (zero capture-thread leases held).
+    /// Generations `>= drained_below` (or `0`) confirmed completely drained (zero capture-thread
+    /// leases held). Compacted monotonically into `drained_below`.
     pub drained: DenseMap<GenId, bool>,
     /// High-priority `Renew` requests that preempt background cold captures.
     pub renew_pending: FifoQueue<(RunnerId, GenId)>,
@@ -197,9 +202,26 @@ impl CaptureCoordinator {
                     && self.default_instances.map_view()[r] == g)
     }
 
+    /// Spec predicate: whether `g` is covered by the contiguous compacted drained watermark.
+    pub closed spec fn spec_below_drained(&self, g: GenId) -> bool {
+        g > 0 && g < self.drained_below
+    }
+
     /// Spec predicate: whether background work for generation `g` is cancelled.
     pub closed spec fn spec_is_bg_cancelled(&self, g: GenId) -> bool {
-        g < self.min_bg_gen || self.bg_cancelled.dom_spec().contains(g)
+        g < self.min_bg_gen
+            || self.spec_below_drained(g)
+            || self.bg_cancelled.dom_spec().contains(g)
+    }
+
+    /// Spec predicate: whether generation `g` is retired.
+    pub closed spec fn spec_is_retired(&self, g: GenId) -> bool {
+        self.spec_below_drained(g) || self.retired.dom_spec().contains(g)
+    }
+
+    /// Spec predicate: whether generation `g` is completely drained of capture-thread leases.
+    pub closed spec fn spec_is_drained(&self, g: GenId) -> bool {
+        self.spec_below_drained(g) || self.drained.dom_spec().contains(g)
     }
 
     /// Spec invariant: no background-cancelled generation has any entry in `stash`.
@@ -217,9 +239,19 @@ impl CaptureCoordinator {
             )
     }
 
-    /// Spec invariant: every drained generation holds zero leases on the capture thread.
+    /// Spec invariant: every drained generation (explicit or below `drained_below`) holds zero
+    /// leases on the capture thread.
     pub closed spec fn spec_drained_holds_no_lease(&self) -> bool {
-        forall|g: GenId|
+        &&& self.drained_below >= 1
+        &&& match self.active_work {
+            Some(a) => !self.spec_below_drained(a),
+            None => true,
+        }
+        &&& forall|r: RunnerId|
+            #![trigger self.default_instances.dom_spec().contains(r)]
+            self.default_instances.dom_spec().contains(r)
+                ==> !self.spec_below_drained(self.default_instances.map_view()[r])
+        &&& forall|g: GenId|
             #![trigger self.drained.dom_spec().contains(g)]
             self.drained.dom_spec().contains(g) ==> !self.spec_gen_lease_held(g)
     }
@@ -235,7 +267,7 @@ impl CaptureCoordinator {
     pub closed spec fn spec_drained_subset_retired(&self) -> bool {
         forall|g: GenId|
             #![trigger self.drained.dom_spec().contains(g)]
-            self.drained.dom_spec().contains(g) ==> self.retired.dom_spec().contains(g)
+            self.drained.dom_spec().contains(g) ==> self.spec_is_retired(g)
     }
 
     /// Spec invariant: no pending `Renew` installs a retired or drained generation.
@@ -243,8 +275,22 @@ impl CaptureCoordinator {
         forall|i: int|
             0 <= i < self.renew_pending@.len() ==> {
                 let g = (#[trigger] self.renew_pending@[i]).1;
-                !self.retired.dom_spec().contains(g) && !self.drained.dom_spec().contains(g)
+                !self.spec_is_retired(g) && !self.spec_is_drained(g)
             }
+    }
+
+    /// Spec invariant: history maps hold no redundant entries already covered by watermarks.
+    pub closed spec fn spec_history_compacted(&self) -> bool {
+        &&& forall|g: GenId|
+            #![trigger self.drained.dom_spec().contains(g)]
+            self.drained.dom_spec().contains(g) ==> !self.spec_below_drained(g)
+        &&& forall|g: GenId|
+            #![trigger self.retired.dom_spec().contains(g)]
+            self.retired.dom_spec().contains(g) ==> !self.spec_below_drained(g)
+        &&& forall|g: GenId|
+            #![trigger self.bg_cancelled.dom_spec().contains(g)]
+            self.bg_cancelled.dom_spec().contains(g)
+                ==> !(g < self.min_bg_gen || self.spec_below_drained(g))
     }
 
     /// Creates an empty capture coordinator.
@@ -260,6 +306,7 @@ impl CaptureCoordinator {
             completed: DenseMap::new(),
             bg_cancelled: DenseMap::new(),
             min_bg_gen: 0,
+            drained_below: 1,
             retired: DenseMap::new(),
             pending_drains: Vec::new(),
             drained: DenseMap::new(),
@@ -280,12 +327,12 @@ impl CaptureCoordinator {
         ensures
             final(self).inv(),
             final(self).outputs == old(self).outputs,
-            ok <==> (!old(self).retired.dom_spec().contains(generation)
-                && !old(self).drained.dom_spec().contains(generation)),
+            ok <==> (!old(self).spec_is_retired(generation)
+                && !old(self).spec_is_drained(generation)),
             ok ==> (final(self).default_instances.dom_spec().contains(runner)
                 && final(self).default_instances.map_view()[runner] == generation),
     {
-        if self.retired.contains_key(&generation) || self.drained.contains_key(&generation) {
+        if self.is_retired(generation) || self.is_drained(generation) {
             return false;
         }
         let _ = self.default_instances.insert(runner, generation);
@@ -381,7 +428,20 @@ impl CaptureCoordinator {
         ensures
             res <==> self.spec_is_bg_cancelled(generation),
     {
-        generation < self.min_bg_gen || self.bg_cancelled.contains_key(&generation)
+        generation < self.min_bg_gen
+            || (generation > 0 && generation < self.drained_below)
+            || self.bg_cancelled.contains_key(&generation)
+    }
+
+    /// Whether `generation` has been retired/rolled back.
+    pub fn is_retired(&self, generation: GenId) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res <==> self.spec_is_retired(generation),
+    {
+        (generation > 0 && generation < self.drained_below)
+            || self.retired.contains_key(&generation)
     }
 
     /// Whether `generation` has been completely drained of all capture-thread leases.
@@ -389,10 +449,31 @@ impl CaptureCoordinator {
         requires
             self.inv(),
         ensures
-            res <==> self.drained.dom_spec().contains(generation),
+            res <==> self.spec_is_drained(generation),
             res ==> !self.spec_gen_lease_held(generation),
     {
-        self.drained.contains_key(&generation)
+        let res = (generation > 0 && generation < self.drained_below)
+            || self.drained.contains_key(&generation);
+        proof {
+            if res && generation > 0 && generation < self.drained_below {
+                assert(!self.spec_gen_lease_held(generation)) by {
+                    assert(self.active_work != Some(generation));
+                    assert(!self.queued_work@.contains(generation)) by {
+                        if self.queued_work@.contains(generation) {
+                            let i = choose|i: int|
+                                0 <= i < self.queued_work@.len()
+                                    && self.queued_work@[i] == generation;
+                            assert(!self.spec_is_bg_cancelled(self.queued_work@[i]));
+                        }
+                    };
+                    assert(forall|k: WorkerKey| !self.stash.dom_spec().contains((generation, k)));
+                    assert(forall|r: RunnerId|
+                        !(self.default_instances.dom_spec().contains(r)
+                            && self.default_instances.map_view()[r] == generation));
+                };
+            }
+        }
+        res
     }
 
     /// Whether `key` is already completed for `generation`.
@@ -624,6 +705,7 @@ impl CaptureCoordinator {
             final(self).completed == old(self).completed,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
             final(self).drained == old(self).drained,
@@ -713,6 +795,7 @@ impl CaptureCoordinator {
             final(self).stash == old(self).stash,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
             final(self).drained == old(self).drained,
@@ -753,6 +836,7 @@ impl CaptureCoordinator {
             final(self).completed == old(self).completed,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
             final(self).drained == old(self).drained,
@@ -797,6 +881,7 @@ impl CaptureCoordinator {
             final(self).completed == old(self).completed,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
             final(self).drained == old(self).drained,
@@ -849,6 +934,7 @@ impl CaptureCoordinator {
             final(self).completed == old(self).completed,
             final(self).bg_cancelled == old(self).bg_cancelled,
             final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).drained_below == old(self).drained_below,
             final(self).retired == old(self).retired,
             final(self).pending_drains == old(self).pending_drains,
             final(self).drained == old(self).drained,
@@ -882,6 +968,220 @@ impl CaptureCoordinator {
         self.renew_pending = kept;
     }
 
+    /// Advances `drained_below` across any contiguous drained prefix (`drained_below, drained_below + 1, ...`)
+    /// and reclaims the subsumed entries from `drained`, `retired`, and `bg_cancelled`.
+    fn compact_drained(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).active_work == old(self).active_work,
+            final(self).queued_work == old(self).queued_work,
+            final(self).default_instances == old(self).default_instances,
+            final(self).stash == old(self).stash,
+            final(self).completed == old(self).completed,
+            final(self).pending_drains == old(self).pending_drains,
+            final(self).renew_pending == old(self).renew_pending,
+            final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).readiness_order == old(self).readiness_order,
+            final(self).readiness_fresh == old(self).readiness_fresh,
+            final(self).readiness_foreground == old(self).readiness_foreground,
+            final(self).readiness_ready == old(self).readiness_ready,
+            final(self).readiness_failed == old(self).readiness_failed,
+            forall|g: GenId| final(self).spec_is_drained(g) <==> old(self).spec_is_drained(g),
+            forall|g: GenId| final(self).spec_is_retired(g) <==> old(self).spec_is_retired(g),
+            forall|g: GenId|
+                final(self).spec_is_bg_cancelled(g) <==> old(self).spec_is_bg_cancelled(g),
+    {
+        while self.drained_below < u64::MAX && self.drained.contains_key(&self.drained_below)
+            invariant
+                self.inv(),
+                self.outputs == old(self).outputs,
+                self.active_work == old(self).active_work,
+                self.queued_work == old(self).queued_work,
+                self.default_instances == old(self).default_instances,
+                self.stash == old(self).stash,
+                self.completed == old(self).completed,
+                self.pending_drains == old(self).pending_drains,
+                self.renew_pending == old(self).renew_pending,
+                self.min_bg_gen == old(self).min_bg_gen,
+                self.readiness_order == old(self).readiness_order,
+                self.readiness_fresh == old(self).readiness_fresh,
+                self.readiness_foreground == old(self).readiness_foreground,
+                self.readiness_ready == old(self).readiness_ready,
+                self.readiness_failed == old(self).readiness_failed,
+                forall|g: GenId| self.spec_is_drained(g) <==> old(self).spec_is_drained(g),
+                forall|g: GenId| self.spec_is_retired(g) <==> old(self).spec_is_retired(g),
+                forall|g: GenId|
+                    self.spec_is_bg_cancelled(g) <==> old(self).spec_is_bg_cancelled(g),
+            decreases u64::MAX - self.drained_below,
+        {
+            let g = self.drained_below;
+            let ghost prev_self = *self;
+            proof {
+                assert(prev_self.drained.dom_spec().contains(g));
+                assert(!prev_self.spec_gen_lease_held(g));
+                assert(prev_self.spec_is_retired(g));
+                assert(prev_self.spec_is_bg_cancelled(g));
+            }
+            let _ = self.drained.remove(&g);
+            let _ = self.retired.remove(&g);
+            let _ = self.bg_cancelled.remove(&g);
+            self.drained_below = g + 1;
+            proof {
+                assert forall|x: GenId|
+                    self.spec_is_drained(x) <==> prev_self.spec_is_drained(x) by {
+                    if x == g {
+                        assert(self.spec_below_drained(x));
+                    }
+                };
+                assert forall|x: GenId|
+                    self.spec_is_retired(x) <==> prev_self.spec_is_retired(x) by {
+                    if x == g {
+                        assert(self.spec_below_drained(x));
+                    }
+                };
+                assert forall|x: GenId|
+                    self.spec_is_bg_cancelled(x) <==> prev_self.spec_is_bg_cancelled(x) by {
+                    if x == g {
+                        assert(self.spec_below_drained(x));
+                    }
+                };
+                assert(self.spec_drained_holds_no_lease()) by {
+                    match self.active_work {
+                        Some(a) => {
+                            if a == g {
+                                assert(prev_self.spec_gen_lease_held(g));
+                            }
+                        }
+                        None => {}
+                    }
+                    assert forall|r: RunnerId|
+                        #![trigger self.default_instances.dom_spec().contains(r)]
+                        self.default_instances.dom_spec().contains(r)
+                        implies !self.spec_below_drained(self.default_instances.map_view()[r]) by {
+                        if self.default_instances.map_view()[r] == g {
+                            assert(prev_self.spec_gen_lease_held(g));
+                        }
+                    };
+                };
+            }
+        }
+    }
+
+    /// Removes entries from `bg_cancelled` already subsumed by `min_bg_gen` or `drained_below`.
+    fn prune_bg_cancelled_below_watermarks(&mut self)
+        requires
+            old(self).bg_cancelled.wf(),
+        ensures
+            final(self).bg_cancelled.wf(),
+            final(self).active_work == old(self).active_work,
+            final(self).queued_work == old(self).queued_work,
+            final(self).default_instances == old(self).default_instances,
+            final(self).stash == old(self).stash,
+            final(self).completed == old(self).completed,
+            final(self).min_bg_gen == old(self).min_bg_gen,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).pending_drains == old(self).pending_drains,
+            final(self).drained == old(self).drained,
+            final(self).renew_pending == old(self).renew_pending,
+            final(self).readiness_order == old(self).readiness_order,
+            final(self).readiness_fresh == old(self).readiness_fresh,
+            final(self).readiness_foreground == old(self).readiness_foreground,
+            final(self).readiness_ready == old(self).readiness_ready,
+            final(self).readiness_failed == old(self).readiness_failed,
+            final(self).outputs == old(self).outputs,
+            forall|g: GenId|
+                final(self).spec_is_bg_cancelled(g) <==> old(self).spec_is_bg_cancelled(g),
+            forall|g: GenId|
+                #![trigger final(self).bg_cancelled.dom_spec().contains(g)]
+                final(self).bg_cancelled.dom_spec().contains(g)
+                    ==> !(g < final(self).min_bg_gen || final(self).spec_below_drained(g)),
+    {
+        let mut rem: Vec<GenId> = Vec::new();
+        let n = self.bg_cancelled.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.bg_cancelled.wf(),
+                n == self.bg_cancelled.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int|
+                    0 <= j < rem@.len() ==> (rem@[j] < self.min_bg_gen
+                        || self.spec_below_drained(rem@[j])),
+                forall|j: int|
+                    0 <= j < i && (self.bg_cancelled.keys_spec()[j] < self.min_bg_gen
+                        || self.spec_below_drained(self.bg_cancelled.keys_spec()[j]))
+                        ==> rem@.contains(self.bg_cancelled.keys_spec()[j]),
+            decreases n - i,
+        {
+            let g = *self.bg_cancelled.key_at(i);
+            if g < self.min_bg_gen || (g > 0 && g < self.drained_below) {
+                let ghost prev = rem@;
+                rem.push(g);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < i && (self.bg_cancelled.keys_spec()[j] < self.min_bg_gen
+                            || self.spec_below_drained(self.bg_cancelled.keys_spec()[j]))
+                        implies rem@.contains(self.bg_cancelled.keys_spec()[j]) by {
+                        let x = self.bg_cancelled.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev.len() && prev[m] == x;
+                        assert(rem@[m] == x);
+                    };
+                    assert(rem@[prev.len() as int] == g);
+                }
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|g: GenId|
+                self.bg_cancelled.dom_spec().contains(g)
+                    && (g < self.min_bg_gen || self.spec_below_drained(g))
+                implies rem@.contains(g) by {
+                let idx = choose|j: int|
+                    0 <= j < self.bg_cancelled.keys_spec().len()
+                        && self.bg_cancelled.keys_spec()[j] == g;
+                assert(self.bg_cancelled.keys_spec()[idx] == g);
+            };
+        }
+        let mut ri: usize = 0;
+        while ri < rem.len()
+            invariant
+                self.bg_cancelled.wf(),
+                0 <= ri <= rem@.len(),
+                forall|j: int|
+                    0 <= j < rem@.len() ==> (rem@[j] < self.min_bg_gen
+                        || self.spec_below_drained(rem@[j])),
+                forall|g: GenId|
+                    self.bg_cancelled.dom_spec().contains(g)
+                        && (g < self.min_bg_gen || self.spec_below_drained(g))
+                        ==> rem@.contains(g),
+                forall|j: int|
+                    0 <= j < ri ==> !self.bg_cancelled.dom_spec().contains(#[trigger] rem@[j]),
+                forall|g: GenId|
+                    self.spec_is_bg_cancelled(g) <==> old(self).spec_is_bg_cancelled(g),
+            decreases rem@.len() - ri,
+        {
+            let g = rem[ri];
+            let _ = self.bg_cancelled.remove(&g);
+            ri = ri + 1;
+        }
+        proof {
+            assert forall|g: GenId|
+                #![trigger self.bg_cancelled.dom_spec().contains(g)]
+                self.bg_cancelled.dom_spec().contains(g)
+                implies !(g < self.min_bg_gen || self.spec_below_drained(g)) by {
+                if g < self.min_bg_gen || self.spec_below_drained(g) {
+                    assert(rem@.contains(g));
+                    let j = choose|j: int| 0 <= j < rem@.len() && rem@[j] == g;
+                    assert(!self.bg_cancelled.dom_spec().contains(rem@[j]));
+                }
+            };
+        }
+    }
+
     /// Submits background `Work` for `generation`. Refused if `generation` is background-cancelled,
     /// retired, or already drained.
     pub fn submit_work(&mut self, generation: GenId) -> (ok: bool)
@@ -891,12 +1191,12 @@ impl CaptureCoordinator {
             final(self).inv(),
             final(self).outputs == old(self).outputs,
             ok <==> (!old(self).spec_is_bg_cancelled(generation)
-                && !old(self).retired.dom_spec().contains(generation)
-                && !old(self).drained.dom_spec().contains(generation)),
+                && !old(self).spec_is_retired(generation)
+                && !old(self).spec_is_drained(generation)),
     {
         if self.is_bg_cancelled(generation)
-            || self.retired.contains_key(&generation)
-            || self.drained.contains_key(&generation)
+            || self.is_retired(generation)
+            || self.is_drained(generation)
         {
             return false;
         }
@@ -912,10 +1212,9 @@ impl CaptureCoordinator {
         ensures
             final(self).inv(),
             final(self).outputs == old(self).outputs,
-            final(self).bg_cancelled.dom_spec().contains(g),
+            final(self).spec_is_bg_cancelled(g),
             forall|g2: GenId|
-                old(self).bg_cancelled.dom_spec().contains(g2)
-                    ==> final(self).bg_cancelled.dom_spec().contains(g2),
+                old(self).spec_is_bg_cancelled(g2) ==> final(self).spec_is_bg_cancelled(g2),
             !final(self).queued_work@.contains(g),
             forall|i: int|
                 0 <= i < final(self).queued_work@.len() ==> old(self).queued_work@.contains(
@@ -926,7 +1225,9 @@ impl CaptureCoordinator {
                 final(self).stash.dom_spec().contains((g2, k))
                     ==> old(self).stash.dom_spec().contains((g2, k)),
     {
-        let _ = self.bg_cancelled.insert(g, true);
+        if !self.is_bg_cancelled(g) {
+            let _ = self.bg_cancelled.insert(g, true);
+        }
         self.purge_queued_for(g);
         self.purge_stash_for(g);
         self.purge_completed_for(g);
@@ -1081,7 +1382,7 @@ impl CaptureCoordinator {
                 forall|j: int|
                     0 <= j < ci ==> {
                         let g = #[trigger] to_cancel@[j];
-                        &&& self.bg_cancelled.dom_spec().contains(g)
+                        &&& self.spec_is_bg_cancelled(g)
                         &&& !self.queued_work@.contains(g)
                         &&& forall|k: WorkerKey| !self.stash.dom_spec().contains((g, k))
                     },
@@ -1113,6 +1414,7 @@ impl CaptureCoordinator {
         if next > self.min_bg_gen {
             self.min_bg_gen = next;
         }
+        self.prune_bg_cancelled_below_watermarks();
     }
 
     /// Cancels and retires `generation` and registers a drain waiter so the caller can wait until
@@ -1124,18 +1426,27 @@ impl CaptureCoordinator {
         ensures
             final(self).inv(),
             final(self).outputs == old(self).outputs,
-            final(self).bg_cancelled.dom_spec().contains(generation),
-            final(self).retired.dom_spec().contains(generation),
+            final(self).spec_is_bg_cancelled(generation),
+            final(self).spec_is_retired(generation),
             !final(self).queued_work@.contains(generation),
             forall|k: WorkerKey| !final(self).stash.dom_spec().contains((generation, k)),
     {
-        let _ = self.bg_cancelled.insert(generation, true);
-        let _ = self.retired.insert(generation, true);
+        let already_bg = self.is_bg_cancelled(generation);
+        let already_retired = self.is_retired(generation);
+        let already_drained = self.is_drained(generation);
+        if !already_bg {
+            let _ = self.bg_cancelled.insert(generation, true);
+        }
+        if !already_retired {
+            let _ = self.retired.insert(generation, true);
+        }
         self.purge_queued_for(generation);
         self.purge_stash_for(generation);
         self.purge_completed_for(generation);
         self.purge_renew_for(generation);
-        self.pending_drains.push(generation);
+        if !already_drained {
+            self.pending_drains.push(generation);
+        }
     }
 
     /// Enqueues a high-priority `Renew` replacing `runner`'s default capture pair with
@@ -1146,11 +1457,11 @@ impl CaptureCoordinator {
         ensures
             final(self).inv(),
             final(self).outputs == old(self).outputs,
-            ok <==> (!old(self).retired.dom_spec().contains(generation)
-                && !old(self).drained.dom_spec().contains(generation)),
+            ok <==> (!old(self).spec_is_retired(generation)
+                && !old(self).spec_is_drained(generation)),
             ok ==> final(self).renew_pending@.len() == old(self).renew_pending@.len() + 1,
     {
-        if self.retired.contains_key(&generation) || self.drained.contains_key(&generation) {
+        if self.is_retired(generation) || self.is_drained(generation) {
             return false;
         }
         self.renew_pending.push_back((runner, generation));
@@ -1176,10 +1487,10 @@ impl CaptureCoordinator {
                 forall|j: int|
                     0 <= j < kept@.len() ==> {
                         let g = (#[trigger] kept@[j]).1;
-                        !self.retired.dom_spec().contains(g) && !self.drained.dom_spec().contains(g)
+                        !self.spec_is_retired(g) && !self.spec_is_drained(g)
                     },
-                matched ==> !self.retired.dom_spec().contains(generation)
-                    && !self.drained.dom_spec().contains(generation),
+                matched ==> !self.spec_is_retired(generation)
+                    && !self.spec_is_drained(generation),
             decreases self.renew_pending@.len() - i,
         {
             if let Some(&item) = self.renew_pending.get(i) {
@@ -1206,24 +1517,27 @@ impl CaptureCoordinator {
             old(self).inv(),
         ensures
             final(self).inv(),
-            ok ==> (final(self).drained.dom_spec().contains(generation)
+            ok ==> (final(self).spec_is_drained(generation)
                 && !final(self).spec_gen_lease_held(generation)),
     {
-        if !self.retired.contains_key(&generation) || self.gen_lease_held(generation) {
+        if !self.is_retired(generation) || self.gen_lease_held(generation) {
             return false;
         }
         let mut i: usize = 0;
         while i < self.pending_drains.len()
             invariant
                 self.inv(),
-                self.retired.dom_spec().contains(generation),
+                self.spec_is_retired(generation),
                 !self.spec_gen_lease_held(generation),
                 0 <= i <= self.pending_drains@.len(),
             decreases self.pending_drains@.len() - i,
         {
             if self.pending_drains[i] == generation {
                 let _ = self.pending_drains.remove(i);
-                let _ = self.drained.insert(generation, true);
+                if !self.is_drained(generation) {
+                    let _ = self.drained.insert(generation, true);
+                    self.compact_drained();
+                }
                 return true;
             }
             i = i + 1;
@@ -1259,7 +1573,7 @@ impl CaptureCoordinator {
                             && !self.spec_is_bg_cancelled(kept@[j])
                     ),
                 matched ==> !self.spec_is_bg_cancelled(generation)
-                    && !self.drained.dom_spec().contains(generation),
+                    && !self.spec_is_drained(generation),
             decreases self.queued_work@.len() - i,
         {
             if let Some(&item) = self.queued_work.get(i) {
@@ -1293,7 +1607,7 @@ impl CaptureCoordinator {
             old(self).renew_pending@.len() > 0 ==> matches!(action, CaptureAction::RunRenew { .. }),
             match action {
                 CaptureAction::CompleteDrain { generation } => {
-                    &&& final(self).drained.dom_spec().contains(generation)
+                    &&& final(self).spec_is_drained(generation)
                     &&& !final(self).spec_gen_lease_held(generation)
                 }
                 _ => true,
@@ -1313,6 +1627,7 @@ impl CaptureCoordinator {
         while idx < self.pending_drains.len()
             invariant
                 self.inv(),
+                self.outputs == old(self).outputs,
                 old(self).renew_pending@.len() == 0,
                 0 <= idx <= self.pending_drains@.len(),
             decreases self.pending_drains@.len() - idx,
@@ -1320,9 +1635,12 @@ impl CaptureCoordinator {
             let g = self.pending_drains[idx];
             // Guard (`DrainBeforeWorkDropped`): never complete a drain while any lease of `g`
             // remains held in active work, queued work, stash, or default instances.
-            if self.retired.contains_key(&g) && !self.gen_lease_held(g) {
+            if self.is_retired(g) && !self.gen_lease_held(g) {
                 let _ = self.pending_drains.remove(idx);
-                let _ = self.drained.insert(g, true);
+                if !self.is_drained(g) {
+                    let _ = self.drained.insert(g, true);
+                    self.compact_drained();
+                }
                 return CaptureAction::CompleteDrain { generation: g };
             }
             idx = idx + 1;
@@ -1437,15 +1755,15 @@ impl CaptureCoordinator {
         ensures
             final(self).inv(),
             final(self).outputs == old(self).outputs,
-            old(self).retired.dom_spec().contains(generation) ==> (
+            old(self).spec_is_retired(generation) ==> (
                 decision == OnDemandDecision::Retired
             ),
             matches!(decision, OnDemandDecision::CaptureNow) ==> (
-                !old(self).retired.dom_spec().contains(generation)
+                !old(self).spec_is_retired(generation)
                     && final(self).readiness_ready == old(self).readiness_ready
             ),
     {
-        if self.retired.contains_key(&generation) {
+        if self.is_retired(generation) {
             return OnDemandDecision::Retired;
         }
         if let Some(has_graph) = self.stash.remove(&(generation, key)) {
@@ -1469,7 +1787,7 @@ impl CaptureCoordinator {
             forall|i: int|
                 0 <= i < completed_drains@.len() ==> {
                     let g = #[trigger] completed_drains@[i];
-                    final(self).drained.dom_spec().contains(g) && !final(self).spec_gen_lease_held(g)
+                    final(self).spec_is_drained(g) && !final(self).spec_gen_lease_held(g)
                 },
     {
         let mut done: Vec<GenId> = Vec::new();
@@ -1482,13 +1800,16 @@ impl CaptureCoordinator {
                 forall|j: int|
                     0 <= j < done@.len() ==> {
                         let g = #[trigger] done@[j];
-                        self.drained.dom_spec().contains(g) && !self.spec_gen_lease_held(g)
+                        self.spec_is_drained(g) && !self.spec_gen_lease_held(g)
                     },
             decreases self.pending_drains@.len() - i,
         {
             let g = self.pending_drains[i];
-            if self.retired.contains_key(&g) && !self.gen_lease_held(g) {
-                let _ = self.drained.insert(g, true);
+            if self.is_retired(g) && !self.gen_lease_held(g) {
+                if !self.is_drained(g) {
+                    let _ = self.drained.insert(g, true);
+                    self.compact_drained();
+                }
                 done.push(g);
             } else {
                 kept.push(g);
@@ -1508,12 +1829,12 @@ impl CaptureCoordinator {
     ) -> bool {
         match input {
             CaptureInput::RegisterInstance { runner, generation } => match out {
-                CaptureOutput::Ack => !pre.retired.dom_spec().contains(generation)
-                    && !pre.drained.dom_spec().contains(generation)
+                CaptureOutput::Ack => !pre.spec_is_retired(generation)
+                    && !pre.spec_is_drained(generation)
                     && post.default_instances.dom_spec().contains(runner)
                     && post.default_instances.map_view()[runner] == generation,
-                CaptureOutput::Refused => pre.retired.dom_spec().contains(generation)
-                    || pre.drained.dom_spec().contains(generation),
+                CaptureOutput::Refused => pre.spec_is_retired(generation)
+                    || pre.spec_is_drained(generation),
                 _ => false,
             },
             CaptureInput::BeginReadiness { generation, .. } => out == CaptureOutput::Ack
@@ -1521,11 +1842,11 @@ impl CaptureCoordinator {
                 && !post.readiness_failed.dom_spec().contains(generation),
             CaptureInput::SubmitWork { generation } => match out {
                 CaptureOutput::Ack => !pre.spec_is_bg_cancelled(generation)
-                    && !pre.retired.dom_spec().contains(generation)
-                    && !pre.drained.dom_spec().contains(generation),
+                    && !pre.spec_is_retired(generation)
+                    && !pre.spec_is_drained(generation),
                 CaptureOutput::Refused => pre.spec_is_bg_cancelled(generation)
-                    || pre.retired.dom_spec().contains(generation)
-                    || pre.drained.dom_spec().contains(generation),
+                    || pre.spec_is_retired(generation)
+                    || pre.spec_is_drained(generation),
                 _ => false,
             },
             CaptureInput::CancelBackgroundOlderThan { next } => out == CaptureOutput::Ack
@@ -1534,16 +1855,16 @@ impl CaptureCoordinator {
                 && (forall|i: int| 0 <= i < post.queued_work@.len() ==> post.queued_work@[i] >= next)
                 && (forall|g: GenId, k: WorkerKey| post.stash.dom_spec().contains((g, k)) ==> g >= next),
             CaptureInput::CancelAndDrain { generation } => out == CaptureOutput::Ack
-                && post.bg_cancelled.dom_spec().contains(generation)
-                && post.retired.dom_spec().contains(generation)
+                && post.spec_is_bg_cancelled(generation)
+                && post.spec_is_retired(generation)
                 && !post.queued_work@.contains(generation)
                 && (forall|k: WorkerKey| !post.stash.dom_spec().contains((generation, k))),
             CaptureInput::EnqueueRenew { generation, .. } => match out {
                 CaptureOutput::Ack => post.renew_pending@.len() == pre.renew_pending@.len() + 1
-                    && !pre.retired.dom_spec().contains(generation)
-                    && !pre.drained.dom_spec().contains(generation),
-                CaptureOutput::Refused => pre.retired.dom_spec().contains(generation)
-                    || pre.drained.dom_spec().contains(generation),
+                    && !pre.spec_is_retired(generation)
+                    && !pre.spec_is_drained(generation),
+                CaptureOutput::Refused => pre.spec_is_retired(generation)
+                    || pre.spec_is_drained(generation),
                 _ => false,
             },
             CaptureInput::DispatchNext => match out {
@@ -1551,7 +1872,7 @@ impl CaptureCoordinator {
                     &&& (pre.renew_pending@.len() > 0 ==> matches!(action, CaptureAction::RunRenew { .. }))
                     &&& match action {
                         CaptureAction::CompleteDrain { generation } => {
-                            &&& post.drained.dom_spec().contains(generation)
+                            &&& post.spec_is_drained(generation)
                             &&& !post.spec_gen_lease_held(generation)
                         }
                         _ => true,
@@ -1586,10 +1907,10 @@ impl CaptureCoordinator {
             },
             CaptureInput::OnDemandCapture { generation, .. } => match out {
                 CaptureOutput::OnDemand(decision) => {
-                    &&& (pre.retired.dom_spec().contains(generation)
+                    &&& (pre.spec_is_retired(generation)
                         ==> decision == OnDemandDecision::Retired)
                     &&& (matches!(decision, OnDemandDecision::CaptureNow) ==> (
-                        !pre.retired.dom_spec().contains(generation)
+                        !pre.spec_is_retired(generation)
                             && post.readiness_ready == pre.readiness_ready
                     ))
                 }
@@ -1719,6 +2040,7 @@ impl Machine for CaptureCoordinator {
         &&& self.spec_drained_subset_retired()
         &&& self.spec_drained_holds_no_lease()
         &&& self.spec_renew_valid()
+        &&& self.spec_history_compacted()
     }
 
     closed spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {

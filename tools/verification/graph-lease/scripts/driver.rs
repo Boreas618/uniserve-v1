@@ -51,15 +51,21 @@ fn assert_lease_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
         match st.graph_ids.get(g_str) {
             None => assert_eq!(exp_state, "none", "{ctx}: gstate[{g_str}]"),
             Some(&gid) => {
-                let rec = lc.graphs.get(&gid).unwrap_or_else(|| panic!("{ctx}: missing graph {g_str}"));
-                let got_state = match rec.state {
-                    GraphState::Live => "live",
-                    GraphState::Dropped => "dropped",
-                    GraphState::Gone => "gone",
-                };
-                assert_eq!(got_state, exp_state, "{ctx}: gstate[{g_str}]");
-                assert_eq!(rec.launched, tla.get("launched").tla_fn_get(g_str).as_bool(), "{ctx}: launched[{g_str}]");
-                assert_eq!(rec.observed, tla.get("observed").tla_fn_get(g_str).as_bool(), "{ctx}: observed[{g_str}]");
+                if exp_state == "gone" {
+                    assert!(
+                        !lc.graphs.contains_key(&gid),
+                        "{ctx}: reclaimed gone graph {g_str} still present in lc.graphs"
+                    );
+                } else {
+                    let rec = lc.graphs.get(&gid).unwrap_or_else(|| panic!("{ctx}: missing graph {g_str}"));
+                    let got_state = match rec.state {
+                        GraphState::Live => "live",
+                        GraphState::Dropped => "dropped",
+                    };
+                    assert_eq!(got_state, exp_state, "{ctx}: gstate[{g_str}]");
+                    assert_eq!(rec.launched, tla.get("launched").tla_fn_get(g_str).as_bool(), "{ctx}: launched[{g_str}]");
+                    assert_eq!(rec.observed, tla.get("observed").tla_fn_get(g_str).as_bool(), "{ctx}: observed[{g_str}]");
+                }
 
                 let exp_leases: BTreeSet<RangeId> = tla
                     .get("leases")
@@ -170,15 +176,15 @@ fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
     assert_eq!(got_stash, exp_stash, "{ctx}: stash");
 
     let exp_bg_c = as_u64_set(tla.get("bgCancelled"));
+    let exp_ret = as_u64_set(tla.get("retired"));
+    let exp_dr = as_u64_set(tla.get("drained"));
     for &g in &ids.capture_gens {
         assert_eq!(cc.is_bg_cancelled(g), exp_bg_c.contains(&g), "{ctx}: bgCancelled[{g}]");
+        assert_eq!(cc.is_retired(g), exp_ret.contains(&g), "{ctx}: retired[{g}]");
+        assert_eq!(cc.is_drained(g), exp_dr.contains(&g), "{ctx}: drained[{g}]");
     }
-    let got_ret: BTreeSet<GenId> = cc.retired.keys().iter().copied().collect();
-    assert_eq!(got_ret, as_u64_set(tla.get("retired")), "{ctx}: retired");
     let got_pd: BTreeSet<GenId> = cc.pending_drains.iter().copied().collect();
     assert_eq!(got_pd, as_u64_set(tla.get("pendingDrains")), "{ctx}: pendingDrains");
-    let got_dr: BTreeSet<GenId> = cc.drained.keys().iter().copied().collect();
-    assert_eq!(got_dr, as_u64_set(tla.get("drained")), "{ctx}: drained");
     let exp_ren: BTreeSet<(RunnerId, GenId)> = tla
         .get("renewPending")
         .as_tla_set()
@@ -205,6 +211,11 @@ fn assert_gate_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
         assert_eq!(ts.capture_depth, tla.get("tCapDepth").tla_fn_get(t_str).as_usize(), "{ctx}: tCapDepth[{t_str}]");
         assert_eq!(ts.plan_depth, tla.get("tPlanDepth").tla_fn_get(t_str).as_usize(), "{ctx}: tPlanDepth[{t_str}]");
         assert_eq!(ts.driver_op_depth, tla.get("tDrvDepth").tla_fn_get(t_str).as_usize(), "{ctx}: tDrvDepth[{t_str}]");
+        assert_eq!(
+            ts.collective_submit_depth > 0,
+            tla.get("tSubmitActive").tla_fn_get(t_str).as_bool(),
+            "{ctx}: tSubmitActive[{t_str}]"
+        );
     }
 }
 
@@ -461,8 +472,9 @@ impl TraceReplay for GraphLeaseReplay {
                 ), "{ctx}: GateEnterSubmit failed");
             }
             "GateExitSubmit" => {
+                let t = ids.threads[args[0].as_str()];
                 assert!(matches!(
-                    st.gate.step(GateInput::ExitCollectiveSubmit),
+                    st.gate.step(GateInput::ExitCollectiveSubmit { thread: t }),
                     GateOutput::Exited { .. }
                 ), "{ctx}: GateExitSubmit failed");
             }

@@ -31,6 +31,12 @@ fn check_lease_safety(lc: &GraphLifecycle, ctx: &str) {
     for item in lc.stream_queue.iter() {
         if item.kind == StreamItemKind::Replay {
             let gid = item.graph;
+            if !lc.graphs.contains_key(&gid) {
+                violate(
+                    "NoUnmappedUse",
+                    format!("{ctx}: queued replay of reclaimed graph {gid} after early lease return"),
+                );
+            }
             for (&(g, r), &ep) in lc.graph_names.iter() {
                 if g != gid {
                     continue;
@@ -79,6 +85,8 @@ fn test_lease_and_retarget() {
     lc.pass_stream().unwrap();
     lc.pass_stream().unwrap();
     lc.return_leases(gid).unwrap();
+    assert!(!lc.graphs.contains_key(&gid));
+    assert!(!lc.graph_names.iter().any(|(&(g, _), _)| g == gid));
     lc.release_range(0).unwrap();
     lc.remap_range(0).unwrap();
     check_lease_safety(&lc, "after-pass-remap");
@@ -279,6 +287,29 @@ fn test_two_tier_gate() {
     );
     assert_eq!(
         g.step(GateInput::ExitDriverOp { thread: 3 }),
+        GateOutput::Exited { notify: false }
+    );
+
+    // (c) Same-thread CollectiveSubmit <-> DriverOp reentrancy fails fast instead of deadlocking.
+    assert_eq!(
+        g.step(GateInput::EnterCollectiveSubmit {
+            thread: 5,
+            waited: false,
+        }),
+        GateOutput::Entered { reentrant: false }
+    );
+    let reenter = g.step(GateInput::EnterDriverOp {
+        thread: 5,
+        waited: false,
+    });
+    if !matches!(reenter, GateOutput::Refused(GateError::DriverOpWhileSubmit)) {
+        violate(
+            "LockOrderAcyclic",
+            format!("DriverOp entered/blocked while holding CollectiveSubmit on same thread (out={reenter:?})"),
+        );
+    }
+    assert_eq!(
+        g.step(GateInput::ExitCollectiveSubmit { thread: 5 }),
         GateOutput::Exited { notify: false }
     );
 }
