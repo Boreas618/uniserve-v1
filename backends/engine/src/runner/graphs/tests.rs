@@ -1593,6 +1593,36 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
 }
 
 #[test]
+fn evict_unused_matching_preserves_unmatched_unused_graphs() {
+    let (runner, serving) = captured();
+    let buckets = runner.buckets();
+    assert!(
+        buckets.len() >= 2,
+        "test runner must hold at least 2 buckets"
+    );
+    let active = buckets[0].clone();
+    let unused = buckets[1].clone();
+
+    runner
+        .graphs
+        .state
+        .borrow_mut()
+        .uses
+        .insert(active.clone(), 5);
+
+    // Predicate rejecting all buckets must leave every unused graph hot and instantiated.
+    assert!(runner.graphs.evict_unused_matching(|_| false).is_empty());
+    assert_eq!(runner.graphs.needs_capture(&unused), None);
+    assert_eq!(runner.graphs.needs_capture(&active), None);
+
+    // Matching only `unused` evicts it while leaving `active` and any other unmatched buckets hot.
+    let evicted = runner.graphs.evict_unused_matching(|b| b == &unused);
+    assert_eq!(evicted, vec![unused.clone()]);
+    assert_eq!(runner.graphs.needs_capture(&unused), Some(serving.number()));
+    assert_eq!(runner.graphs.needs_capture(&active), None);
+}
+
+#[test]
 fn region_bytes_for_matches_full_region_bytes_and_prepare_clears_prior_state_on_error() {
     let (runner, _) = captured();
     let buckets = runner.buckets();

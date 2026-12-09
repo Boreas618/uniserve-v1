@@ -520,6 +520,12 @@ pub struct ModelRunner {
     models: Trial<Box<ModelRunner>>,
     /// Slot-owned metrics store recording per-step GPU queue/exec/gap timings.
     store: Arc<crate::stats::Store>,
+    /// Per-slot dirty flag tracking whether the slot has executed a strided step (`stride > 1`)
+    /// since its last [`Slots::start`] or [`ModelRunner::settle`], and may therefore have a
+    /// non-zero state-ring rotation on the device. Slots that only ran prefill (`stride == 0`) or
+    /// unit-stride decode (`stride == 1`) stay at rotation 0, letting [`Runner::settle_slot`] skip
+    /// the no-op CUDA copy and stream wait on prefill-only cards.
+    slot_rotated: RefCell<Vec<bool>>,
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
@@ -911,6 +917,7 @@ impl ModelRunner {
             Arc::new(registry::Unreachable),
         )?;
         let drafts = Self::keeps_drafts(&model, &cache)?;
+        let slot_count = config.slots as usize;
         let runner = Self {
             active: Form {
                 model,
@@ -939,6 +946,7 @@ impl ModelRunner {
             shapes: Trial::default(),
             models: Trial::default(),
             store,
+            slot_rotated: RefCell::new(vec![false; slot_count]),
         };
 
         // Every input tensor lies inside the block the graphs were made for.
@@ -1014,17 +1022,8 @@ impl ModelRunner {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a model that splits no experts, a member whose largest step is
-    /// smaller than the runner's largest bucket, or a runner that holds captured graphs;
-    /// [`Error::Unsupported`] for a runner of a bucket of a stride above one, whose rows the
-    /// members' agreement does not step together.
+    /// smaller than the runner's largest bucket, or a runner that holds captured graphs.
     pub(crate) fn join_union(&mut self, member: Member) -> Result<()> {
-        if self.active.layout.width() > 1 {
-            return Err(Error::Unsupported(
-                "a step of several tokens a row continued from the device, of a model whose \
-                 experts are split across ranks"
-                    .into(),
-            ));
-        }
         let (_, tokens) = self.active.config.buckets.bounds();
         if self.active.model.experts().is_none() || member.capacity() < tokens {
             return Err(Error::Invalid(format!(
@@ -1282,6 +1281,7 @@ impl ModelRunner {
         // The instance's launches lease the arena as the runner's do.
         shape.graphs.lend_arena(self.extent.clone());
 
+        let slot_count = shape.config.slots as usize;
         Self {
             active: shape,
             // A capturer partitions each function's forwards as its runner does.
@@ -1300,6 +1300,7 @@ impl ModelRunner {
             shapes: Trial::default(),
             models: Trial::default(),
             store: Arc::clone(&self.store),
+            slot_rotated: RefCell::new(vec![false; slot_count]),
         }
     }
 
