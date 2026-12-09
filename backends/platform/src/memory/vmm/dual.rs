@@ -1740,7 +1740,6 @@ impl DualMapping {
 
         for (rw_addr, bytes, tags) in coalesce_unmap_runs_indexed(rw_spans, UNMAP_CHUNK_BYTES) {
             let res = {
-                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[rw_addr, rw_addr + bytes)` is a contiguous mapped run in `rw_range`.
                 driver.check(unsafe { driver.mem_unmap(rw_addr, bytes) }, "cuMemUnmap")
@@ -1757,7 +1756,6 @@ impl DualMapping {
             coalesce_unmap_runs_indexed(kernel_spans, UNMAP_CHUNK_BYTES)
         {
             let res = {
-                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[kernel_addr, kernel_addr + bytes)` is a contiguous mapped run in `kernel_range`.
                 driver.check(

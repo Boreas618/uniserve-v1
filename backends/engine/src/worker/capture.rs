@@ -791,15 +791,23 @@ fn capture(
                     {
                         break;
                     }
-                    let Some(_bg) = platform::driver_gate::try_enter_background(
-                        "retarget_instantiate",
-                        &work.cancelled,
-                    ) else {
-                        break;
-                    };
                     let bytes = graph.costs().bytes;
-                    let inst = graph.instantiate(inst_device, bytes);
-                    drop(_bg);
+                    // Only hold `BACKGROUND_LANE` when `bytes.is_some()` (pure
+                    // `cuGraphInstantiateWithFlags` with no `MeasuredWindow` or Storage Server
+                    // reclaim RPC). When `bytes.is_none()`, `refresh_costs` enters
+                    // `MeasuredWindow` / OOM `request_reclaim` RPC and defers to serving through
+                    // `Graph::instantiate`'s inner `enter_driver_op`.
+                    let inst = if bytes.is_some() {
+                        let Some(_bg) = platform::driver_gate::try_enter_background(
+                            "retarget_instantiate",
+                            &work.cancelled,
+                        ) else {
+                            break;
+                        };
+                        graph.instantiate(inst_device, bytes)
+                    } else {
+                        graph.instantiate(inst_device, None)
+                    };
                     inst.map(|()| (graph, nodes))
                 }
                 Ok((graph, nodes, None)) => Ok((graph, nodes)),
@@ -1204,16 +1212,14 @@ fn capture_bucket(
     let key = (runner, bucket.clone());
     let own_instances = work.instances.contains_key(&runner);
     if !first.is_empty() || (own_instances && work.force_replan) || !planned.contains(&key) {
-        // Acquire the unified serving-priority background lane outside `ops::plan` (which enters
-        // `platform::driver_gate::enter_plan`) so native planning serializes across coexisting
-        // slots/ranks and yields immediately to live serving collectives via condvar.
-        let Some(_bg) =
-            platform::driver_gate::try_enter_background("capture_plan", &work.cancelled)
-        else {
+        if work.cancelled.load(Ordering::Acquire) {
             return Ok(CaptureOutcome::Cancelled);
-        };
+        }
+        // Do NOT hold `BACKGROUND_LANE` across `graphs.plan`: planning workspace growth can call
+        // `StorageClient::reserve_tag` (blocking Storage Server RPC waiting on in-process
+        // reclaim). Short native plan calls inside `ops::plan` acquire `enter_plan` +
+        // `enter_driver_op` around the C++ invocation only.
         planning.graphs().plan(planning, bucket, &work.kernels)?;
-        drop(_bg);
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }

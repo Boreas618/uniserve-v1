@@ -1198,10 +1198,10 @@ impl Graphs {
     /// device bytes its instantiation takes ([`Costs::bytes`]): what a worker does at the end of
     /// its warm-up, before it serves (`Worker::instantiate`). No replay then instantiates a
     /// graph on the serving thread, and the bytes of every serving graph are known when the rank
-    /// reserves its standing update room. Each graph acquires the process-wide serving-priority
-    /// background driver lane (`platform::driver_gate::enter_background`) so co-resident serving
-    /// collectives retain strict priority without blind sleeps. Graphs that hold no device
-    /// instantiate nothing.
+    /// reserves its standing update room. Each graph runs in its per-GPU `MeasuredWindow` (with
+    /// OOM reclaim retry) outside `BACKGROUND_LANE`, while `Graph::instantiate` defers strictly
+    /// to live serving collectives through `driver_gate::enter_driver_op`. Graphs that hold no
+    /// device instantiate nothing.
     ///
     /// # Errors
     ///
@@ -1213,15 +1213,15 @@ impl Graphs {
         let device = cuda.stream.device();
 
         let mut state = self.state.borrow_mut();
-        // Each graph is instantiated once in a measured per-GPU device window behind the
-        // serving-priority background lane; no second throwaway executable pass is constructed.
+        // Each graph is instantiated once in a measured per-GPU device window (never holding
+        // `BACKGROUND_LANE` across `MeasuredWindow` or OOM `request_reclaim` RPCs); no second
+        // throwaway executable pass is constructed.
         for graph in state
             .graphs
             .values_mut()
             .filter(|graph| !graph.at_first_replay)
         {
             if let Some(executable) = graph.executable.as_mut() {
-                let _bg = platform::driver_gate::enter_background("graph_instantiate");
                 executable.refresh_costs(device, &mut graph.costs)?;
             }
         }
@@ -1453,11 +1453,11 @@ impl Graphs {
             )
         };
 
-        // A graph instantiated at first replay (or renewed after CUPTI/storage changes) acquires
-        // the serving-priority background lane BEFORE entering the collective launch barrier so
-        // `cuGraphInstantiateWithFlags` cannot collide with another rank's live collective launch.
+        // A graph instantiated at first replay (or renewed after CUPTI/storage changes) runs
+        // `refresh_costs` (`MeasuredWindow` + OOM reclaim retry) BEFORE entering the collective
+        // launch barrier and outside `BACKGROUND_LANE`; `Graph::instantiate` defers to live
+        // serving collectives through `driver_gate::enter_driver_op`.
         if needs_refresh {
-            let _bg = platform::driver_gate::enter_background("replay_refresh_costs");
             let mut state = self.state.borrow_mut();
             let graph = state.graphs.get_mut(&key).ok_or_else(|| {
                 Error::Invariant(format!(

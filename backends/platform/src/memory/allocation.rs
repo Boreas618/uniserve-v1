@@ -447,8 +447,10 @@ impl Drop for PinnedBuffer {
 /// know their transfer unit boundaries (such as unit-indexed KV host parts) must slice into
 /// multiple `HostRegistration` owners at unit- and OS-page-aligned boundaries themselves.
 ///
-/// Registration and unregistration serialize through [`crate::driver_gate::enter_background`] and
-/// [`crate::driver_gate::enter_driver_op`] so live serving collectives retain strict priority.
+/// Registration serializes through [`crate::driver_gate::enter_background`] and
+/// [`crate::driver_gate::enter_driver_op`], while unregistration defers to live serving
+/// collectives via [`crate::driver_gate::enter_driver_op`] alone so host-region teardown during
+/// reclaim never blocks behind `BACKGROUND_LANE`.
 ///
 /// Unregistration is synchronous, on the dropping thread, because the owner
 /// unmaps the storage right after: a deferred unregister could run after the
@@ -557,7 +559,6 @@ impl Drop for HostRegistration {
             return;
         }
         let pointer = self.pointer.as_ptr();
-        let _bg = crate::driver_gate::enter_background("cuMemHostUnregister");
         let _gate = crate::driver_gate::enter_driver_op("cuMemHostUnregister");
         let _ = in_context(self.context.raw(), |driver| {
             // SAFETY: `pointer` was registered by this owner and is still mapped.
