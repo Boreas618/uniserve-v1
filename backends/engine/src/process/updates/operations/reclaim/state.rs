@@ -377,6 +377,19 @@ impl SwitchHostState {
         self.current_gen(gpu) == lift_gen
     }
 
+    /// Whether any temporary switch-time host region is currently attached to this engine.
+    pub(super) fn has_attached(&self) -> bool {
+        !self.attached.is_empty()
+    }
+
+    /// Attached `(class, region_name)` pairs for probing live Storage Server active units.
+    pub(super) fn attached_names(&self) -> Vec<(u8, String)> {
+        self.attached
+            .iter()
+            .map(|entry| (entry.class, entry.name.clone()))
+            .collect()
+    }
+
     /// Per attached class: `(active_units, limit_units)` currently pinned in the temporary switch
     /// host regions.
     pub(super) fn attached_units(&self) -> BTreeMap<u8, (u32, u32)> {
