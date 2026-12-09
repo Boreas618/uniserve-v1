@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use ::storage::settings::Transports;
 
@@ -169,19 +170,20 @@ pub(crate) struct Shared {
     api: &'static Api,
     name: String,
     state: Mutex<State>,
+    /// Cached serialized output of `get_local_md`, stored behind its own short-lived mutex so
+    /// repeated `metadata()` cache hits never contend with NIXL transfer/registration calls on
+    /// `state`. Invalidation always acquires `state` before `cached_metadata` (never reverse).
+    cached_metadata: Mutex<Option<Arc<[u8]>>>,
     /// Monotonic registration key counter scoped to this agent instance.
     next_key: std::sync::atomic::AtomicU64,
 }
 
-/// The handles every call takes the lock of.
+/// The handles every NIXL C API call takes the lock of.
 struct State {
     agent: Handle,
     backend: Handle,
     /// The peers whose metadata is loaded, forgotten before the agent ends.
     peers: HashSet<String>,
-    /// Cached serialized output of `get_local_md`, invalidated on any registration or
-    /// deregistration so repeated exposures over stable KV pools skip re-serializing all keys.
-    cached_metadata: Option<Vec<u8>>,
 }
 
 // SAFETY: the handles are owned by this structure alone and used only under
@@ -312,8 +314,8 @@ impl Agent {
                     agent: agent.into_raw(),
                     backend,
                     peers: HashSet::new(),
-                    cached_metadata: None,
                 }),
+                cached_metadata: Mutex::new(None),
                 next_key: std::sync::atomic::AtomicU64::new(1),
             }),
         })
@@ -413,9 +415,16 @@ impl Agent {
     ///
     /// Fails when NIXL cannot serialize the metadata.
     pub(crate) fn metadata(&self) -> Result<Vec<u8>> {
-        let mut state = self.shared.lock();
-        if let Some(cached) = &state.cached_metadata {
-            return Ok(cached.clone());
+        // Fast path: return cached metadata without touching the NIXL C API mutex (`state`).
+        if let Some(cached) = self.shared.cached_metadata() {
+            return Ok(cached.to_vec());
+        }
+
+        let state = self.shared.lock();
+        // Re-check under `state` so concurrent callers serialize cleanly with registrations and
+        // avoid redundant `get_local_md` calls.
+        if let Some(cached) = self.shared.cached_metadata() {
+            return Ok(cached.to_vec());
         }
         let mut data: *mut c_void = ptr::null_mut();
         let mut len = 0;
@@ -440,7 +449,9 @@ impl Agent {
                 "NIXL exported empty agent metadata".to_owned(),
             ));
         }
-        state.cached_metadata = Some(metadata.clone());
+        let shared_bytes: Arc<[u8]> = Arc::from(metadata.as_slice());
+        *::service::lock(&self.shared.cached_metadata) = Some(shared_bytes);
+        drop(state);
         Ok(metadata)
     }
 
@@ -559,12 +570,23 @@ impl Agent {
         let c_peer = CString::new(peer)
             .map_err(|_| Error::NixlArgument("a peer's name holds no NUL byte".to_owned()))?;
 
+        // Merge adjacent contiguous spans within the same registered source and destination keys
+        // before building the NIXL descriptor lists, avoiding an allocation when `spans` is
+        // already coalesced.
+        let coalesced_buf;
+        let effective_spans: &[CopyDesc] = if has_coalesceable_pair(spans) {
+            coalesced_buf = coalesce_copy_descs(spans);
+            &coalesced_buf
+        } else {
+            spans
+        };
+
         // NIXL's local list is this agent's storage, its remote list the peer's: a READ's
         // destinations and sources, a WRITE's sources and destinations.
         let api = self.shared.api;
         let destinations = Descriptors::new(api, destination_kind.kind())?;
         let sources = Descriptors::new(api, source_kind.kind())?;
-        for span in spans {
+        for span in effective_spans {
             destinations.add(span.destination)?;
             sources.add(span.source)?;
         }
@@ -593,30 +615,97 @@ impl Agent {
                 "NIXL created a transfer request with a null handle".to_owned(),
             ));
         }
-        // From here the request is released when the transfer drops.
-        let mut transfer = Transfer {
-            shared: Arc::clone(&self.shared),
-            request,
-            complete: false,
-        };
         // SAFETY: a live agent and the request created above.
         let posted = unsafe { (api.post_xfer_req)(state.agent, request, ptr::null_mut()) };
-        drop(state);
         match posted {
-            capi::SUCCESS => transfer.complete = true,
-            capi::IN_PROG => {}
+            capi::SUCCESS => {
+                // Completed synchronously: release and destroy while holding `state` so `Drop`
+                // requires zero extra lock acquisitions.
+                // SAFETY: `state.agent` is live and `request` is owned exclusively by this call.
+                unsafe {
+                    (api.release_xfer_req)(state.agent, request);
+                    (api.destroy_xfer_req)(request);
+                }
+                drop(state);
+                Ok(Transfer {
+                    shared: Arc::clone(&self.shared),
+                    request: ptr::null_mut(),
+                    complete: true,
+                })
+            }
+            capi::IN_PROG => {
+                drop(state);
+                Ok(Transfer {
+                    shared: Arc::clone(&self.shared),
+                    request,
+                    complete: false,
+                })
+            }
             status => {
-                return Err(Error::Nixl {
+                // Release and destroy while holding `state` rather than re-acquiring on error drop.
+                // SAFETY: `state.agent` is live and `request` is owned exclusively by this call.
+                unsafe {
+                    (api.release_xfer_req)(state.agent, request);
+                    (api.destroy_xfer_req)(request);
+                }
+                drop(state);
+                Err(Error::Nixl {
                     call: match op {
                         Op::Read => "posting a READ",
                         Op::Write => "posting a WRITE",
                     },
                     status,
-                });
+                })
             }
         }
-        Ok(transfer)
     }
+}
+
+fn has_coalesceable_pair(spans: &[CopyDesc]) -> bool {
+    spans
+        .windows(2)
+        .any(|pair| can_coalesce_copy_desc(&pair[0], &pair[1]))
+}
+
+/// Coalesces adjacent contiguous [`CopyDesc`] entries sharing the same registered source and
+/// destination keys and memory segments, preserving input order.
+pub(crate) fn coalesce_copy_descs(spans: &[CopyDesc]) -> Vec<CopyDesc> {
+    let mut merged: Vec<CopyDesc> = Vec::with_capacity(spans.len());
+    for &span in spans {
+        if let Some(last) = merged.last_mut()
+            && can_coalesce_copy_desc(last, &span)
+        {
+            last.source.len += span.source.len;
+            last.destination.len += span.destination.len;
+        } else {
+            merged.push(span);
+        }
+    }
+    merged
+}
+
+fn can_coalesce_copy_desc(prev: &CopyDesc, next: &CopyDesc) -> bool {
+    if prev.source.len == 0 || next.source.len == 0 {
+        return false;
+    }
+    let Ok(prev_src_len) = u64::try_from(prev.source.len) else {
+        return false;
+    };
+    let Ok(prev_dst_len) = u64::try_from(prev.destination.len) else {
+        return false;
+    };
+    prev.source.segment == next.source.segment
+        && prev.source.key == next.source.key
+        && prev.destination.segment == next.destination.segment
+        && prev.destination.key == next.destination.key
+        && prev.source.address.checked_add(prev_src_len) == Some(next.source.address)
+        && prev.destination.address.checked_add(prev_dst_len) == Some(next.destination.address)
+        && prev.source.len.checked_add(next.source.len).is_some()
+        && prev
+            .destination
+            .len
+            .checked_add(next.destination.len)
+            .is_some()
 }
 
 /// Which way a transfer with a peer goes.
@@ -636,8 +725,27 @@ impl std::fmt::Debug for Agent {
 }
 
 impl Shared {
+    #[track_caller]
     fn lock(&self) -> MutexGuard<'_, State> {
         ::service::lock(&self.state)
+    }
+
+    /// Non-blocking lock acquisition used by polling loops to avoid futex convoying while another
+    /// thread posts a transfer or registers memory.
+    fn try_lock(&self) -> Option<MutexGuard<'_, State>> {
+        match self.state.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(_)) => {
+                panic!("a thread panicked while it held the agent's state");
+            }
+        }
+    }
+
+    fn cached_metadata(&self) -> Option<Arc<[u8]>> {
+        ::service::lock(&self.cached_metadata)
+            .as_ref()
+            .map(Arc::clone)
     }
 
     /// Runs `call` with the agent's handle and a registration list holding
@@ -674,8 +782,10 @@ impl Shared {
             )
         })?;
 
-        let mut state = self.lock();
-        state.cached_metadata = None;
+        let state = self.lock();
+        // Invalidate the metadata cache while holding `state` (preserving lock order
+        // `state` -> `cached_metadata`).
+        *::service::lock(&self.cached_metadata) = None;
         call(api, state.agent, list.as_ptr())
     }
 
@@ -776,6 +886,10 @@ pub(crate) struct Transfer {
 // SAFETY: the request is used only under the agent's lock.
 unsafe impl Send for Transfer {}
 
+/// Maximum time [`Transfer::wait`] defers to non-blocking `try_lock` polls while the agent mutex
+/// is continuously contended before issuing one blocking poll to guarantee forward progress.
+const TRY_POLL_BUSY_FALLBACK: Duration = Duration::from_millis(2);
+
 impl Transfer {
     /// Whether every byte of the transfer has arrived. Each call drives the
     /// backend's progress.
@@ -785,24 +899,71 @@ impl Transfer {
     /// Fails when the transfer failed, for example because the peer
     /// disconnected; the destination bytes are then unspecified.
     pub(crate) fn poll(&mut self) -> Result<bool> {
-        if !self.complete {
-            let state = self.shared.lock();
-            // SAFETY: a live agent and the request it created.
-            let status = unsafe { (self.shared.api.get_xfer_status)(state.agent, self.request) };
-            match status {
-                capi::SUCCESS => self.complete = true,
-                capi::IN_PROG => {}
-                status => {
-                    return Err(Error::Nixl {
-                        call: "reading a transfer's status",
-                        status,
-                    });
-                }
-            }
+        if self.complete {
+            return Ok(true);
         }
-        Ok(self.complete)
+        let state = self.shared.lock();
+        poll_locked(
+            self.shared.api,
+            &state,
+            &mut self.request,
+            &mut self.complete,
+        )
     }
 
+    /// Non-blocking status check: returns `Ok(None)` when another thread currently holds the agent
+    /// mutex so polling waiters do not pile onto the futex behind active submissions.
+    fn try_poll(&mut self) -> Result<Option<bool>> {
+        if self.complete {
+            return Ok(Some(true));
+        }
+        let Some(state) = self.shared.try_lock() else {
+            return Ok(None);
+        };
+        poll_locked(
+            self.shared.api,
+            &state,
+            &mut self.request,
+            &mut self.complete,
+        )
+        .map(Some)
+    }
+}
+
+fn poll_locked(
+    api: &Api,
+    state: &State,
+    request: &mut Handle,
+    complete: &mut bool,
+) -> Result<bool> {
+    if request.is_null() {
+        *complete = true;
+        return Ok(true);
+    }
+    // SAFETY: a live agent and the request it created, not yet released.
+    let status = unsafe { (api.get_xfer_status)(state.agent, *request) };
+    match status {
+        capi::SUCCESS => {
+            // Release and destroy the completed request handle while we already hold `state`
+            // so dropping `Transfer` acquires no second lock.
+            // SAFETY: `state.agent` is live and `*request` is owned exclusively by this transfer.
+            unsafe {
+                (api.release_xfer_req)(state.agent, *request);
+                (api.destroy_xfer_req)(*request);
+            }
+            *request = ptr::null_mut();
+            *complete = true;
+            Ok(true)
+        }
+        capi::IN_PROG => Ok(false),
+        status => Err(Error::Nixl {
+            call: "reading a transfer's status",
+            status,
+        }),
+    }
+}
+
+impl Transfer {
     /// Waits until every byte of the transfer has arrived, as the host observes it: until
     /// `expected`, when the transfer's bytes are due at its path's rate, and then until its
     /// status reports it complete, bounded by `timeout` past `expected`.
@@ -810,7 +971,9 @@ impl Transfer {
     /// NIXL 1.5.1's C API offers no blocking wait for a transfer and no descriptor that becomes
     /// readable when one completes: its status call ([`Transfer::poll`]) is the only observation,
     /// so the wait polls with bounded exponential backoff (`crate::timer::poll_until`) from the
-    /// moment the bytes are due.
+    /// moment the bytes are due. To avoid futex convoying across concurrent copy threads, polls
+    /// use non-blocking [`Transfer::try_poll`] first and fall back to a blocking poll after
+    /// [`TRY_POLL_BUSY_FALLBACK`] of continuous lock contention or before reporting a timeout.
     ///
     /// # Errors
     ///
@@ -821,12 +984,40 @@ impl Transfer {
         expected: std::time::Instant,
         timeout: std::time::Duration,
     ) -> Result<()> {
-        crate::timer::wait_poll(expected, timeout, || self.poll())
+        if self.complete {
+            return Ok(());
+        }
+        let mut busy_since: Option<Instant> = None;
+        let result = crate::timer::wait_poll(expected, timeout, || match self.try_poll()? {
+            Some(done) => {
+                busy_since = None;
+                Ok(done)
+            }
+            None => {
+                let now = Instant::now();
+                let since = *busy_since.get_or_insert(now);
+                if now.duration_since(since) >= TRY_POLL_BUSY_FALLBACK {
+                    busy_since = None;
+                    self.poll()
+                } else {
+                    Ok(false)
+                }
+            }
+        });
+        // Guarantee a timeout is never reported solely because the agent lock was busy at the
+        // deadline tick.
+        match result {
+            Err(Error::TransferTimeout { .. }) if self.poll()? => Ok(()),
+            other => other,
+        }
     }
 }
 
 impl Drop for Transfer {
     fn drop(&mut self) {
+        if self.request.is_null() {
+            return;
+        }
         let state = self.shared.lock();
         // SAFETY: a live agent and the request it created; releasing an
         // incomplete request aborts it, and destroying it frees the handle.
@@ -911,5 +1102,562 @@ mod tests {
         assert!(null_guard.is_null());
         drop(null_guard);
         assert_eq!(DESTROYED.load(Ordering::Relaxed), before + 1);
+    }
+
+    mod mock_nixl {
+        use std::ffi::{c_char, c_void};
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use super::*;
+
+        #[derive(Default)]
+        pub(super) struct MockCounters {
+            pub(super) get_local_md_calls: AtomicUsize,
+            pub(super) register_calls: AtomicUsize,
+            pub(super) deregister_calls: AtomicUsize,
+            pub(super) create_req_calls: AtomicUsize,
+            pub(super) post_req_calls: AtomicUsize,
+            pub(super) poll_calls: AtomicUsize,
+            pub(super) release_req_calls: AtomicUsize,
+            pub(super) destroy_req_calls: AtomicUsize,
+            pub(super) post_status: AtomicI32,
+            pub(super) poll_status: AtomicI32,
+            pub(super) recorded_dlists: Mutex<Vec<Vec<(usize, usize, u64)>>>,
+        }
+
+        pub(super) struct MockHandle {
+            pub(super) counters: Arc<MockCounters>,
+        }
+
+        unsafe extern "C" fn stub_create_agent(_: *const c_char, _: *mut Handle) -> capi::Status {
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_destroy_agent(handle: Handle) -> capi::Status {
+            if !handle.is_null() {
+                // SAFETY: allocated with `Box::into_raw` in `mock_agent`.
+                drop(unsafe { Box::from_raw(handle.cast::<MockHandle>()) });
+            }
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_destroy_noop(_: Handle) -> capi::Status {
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_get_local_md(
+            agent: Handle,
+            data: *mut *mut c_void,
+            len: *mut usize,
+        ) -> capi::Status {
+            // SAFETY: `agent` is a live `MockHandle` created by `mock_agent`.
+            let mock = unsafe { &*agent.cast::<MockHandle>() };
+            let call = mock
+                .counters
+                .get_local_md_calls
+                .fetch_add(1, Ordering::SeqCst)
+                + 1;
+            let payload = format!("mock-md-{call}");
+            // SAFETY: allocated with `libc::malloc` so `CAlloc` frees it via `capi::free`.
+            let buf = unsafe { libc::malloc(payload.len()) };
+            assert!(!buf.is_null());
+            // SAFETY: `buf` has `payload.len()` writable bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(payload.as_ptr(), buf.cast::<u8>(), payload.len());
+                *data = buf;
+                *len = payload.len();
+            }
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_load_remote_md(
+            _: Handle,
+            _: *const c_void,
+            _: usize,
+            name: *mut *mut c_char,
+        ) -> capi::Status {
+            let peer = b"mock-peer\0";
+            // SAFETY: allocated with `libc::malloc` so `CAlloc` frees it via `capi::free`.
+            let buf = unsafe { libc::malloc(peer.len()) };
+            assert!(!buf.is_null());
+            // SAFETY: `buf` has `peer.len()` writable bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(peer.as_ptr(), buf.cast::<u8>(), peer.len());
+                *name = buf.cast::<c_char>();
+            }
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_invalidate_remote_md(
+            _: Handle,
+            _: *const c_char,
+        ) -> capi::Status {
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_get_plugin_params(
+            _: Handle,
+            _: *const c_char,
+            _: *mut Handle,
+            _: *mut Handle,
+        ) -> capi::Status {
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_params_add(
+            _: Handle,
+            _: *const c_char,
+            _: *const c_char,
+        ) -> capi::Status {
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_create_backend(
+            _: Handle,
+            _: *const c_char,
+            _: Handle,
+            _: *mut Handle,
+        ) -> capi::Status {
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_create_reg_dlist(
+            _: capi::MemType,
+            out: *mut Handle,
+        ) -> capi::Status {
+            let boxed = Box::new(Vec::<(usize, usize, u64)>::new());
+            // SAFETY: `out` is a valid non-null pointer passed by `with_registration_list`.
+            unsafe { *out = Box::into_raw(boxed).cast::<c_void>() };
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_destroy_dlist(handle: Handle) -> capi::Status {
+            if !handle.is_null() {
+                // SAFETY: allocated with `Box::into_raw` in `stub_create_*_dlist`.
+                drop(unsafe { Box::from_raw(handle.cast::<Vec<(usize, usize, u64)>>()) });
+            }
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_reg_dlist_add_desc(
+            list: Handle,
+            addr: usize,
+            len: usize,
+            key: u64,
+            _: *const c_void,
+            _: usize,
+        ) -> capi::Status {
+            // SAFETY: `list` is a live `Vec` allocated by `stub_create_reg_dlist`.
+            let vec = unsafe { &mut *list.cast::<Vec<(usize, usize, u64)>>() };
+            vec.push((addr, len, key));
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_register_mem(
+            agent: Handle,
+            _: Handle,
+            _: Handle,
+        ) -> capi::Status {
+            // SAFETY: `agent` is a live `MockHandle`.
+            let mock = unsafe { &*agent.cast::<MockHandle>() };
+            mock.counters.register_calls.fetch_add(1, Ordering::SeqCst);
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_deregister_mem(
+            agent: Handle,
+            _: Handle,
+            _: Handle,
+        ) -> capi::Status {
+            // SAFETY: `agent` is a live `MockHandle`.
+            let mock = unsafe { &*agent.cast::<MockHandle>() };
+            mock.counters
+                .deregister_calls
+                .fetch_add(1, Ordering::SeqCst);
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_create_xfer_dlist(
+            _: capi::MemType,
+            out: *mut Handle,
+        ) -> capi::Status {
+            let boxed = Box::new(Vec::<(usize, usize, u64)>::new());
+            // SAFETY: `out` is a valid non-null pointer passed by `Descriptors::new`.
+            unsafe { *out = Box::into_raw(boxed).cast::<c_void>() };
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_xfer_dlist_add_desc(
+            list: Handle,
+            addr: usize,
+            len: usize,
+            key: u64,
+        ) -> capi::Status {
+            // SAFETY: `list` is a live `Vec` allocated by `stub_create_xfer_dlist`.
+            let vec = unsafe { &mut *list.cast::<Vec<(usize, usize, u64)>>() };
+            vec.push((addr, len, key));
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_create_xfer_req(
+            agent: Handle,
+            _: capi::XferOp,
+            local: Handle,
+            remote: Handle,
+            _: *const c_char,
+            out: *mut Handle,
+            _: Handle,
+        ) -> capi::Status {
+            // SAFETY: `agent` is a live `MockHandle` created by `mock_agent`.
+            let mock = unsafe { &*agent.cast::<MockHandle>() };
+            // SAFETY: `local` is a live `Vec` allocated by `stub_create_xfer_dlist`.
+            let local_vec = unsafe { &*local.cast::<Vec<(usize, usize, u64)>>() };
+            // SAFETY: `remote` is a live `Vec` allocated by `stub_create_xfer_dlist`.
+            let remote_vec = unsafe { &*remote.cast::<Vec<(usize, usize, u64)>>() };
+            assert_eq!(local_vec.len(), remote_vec.len());
+            mock.counters
+                .create_req_calls
+                .fetch_add(1, Ordering::SeqCst);
+            mock.counters
+                .recorded_dlists
+                .lock()
+                .unwrap()
+                .push(remote_vec.clone());
+            let req = Box::new(Arc::clone(&mock.counters));
+            // SAFETY: `out` is a valid non-null pointer passed by `Agent::post`.
+            unsafe { *out = Box::into_raw(req).cast::<c_void>() };
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_post_xfer_req(
+            agent: Handle,
+            _: Handle,
+            _: Handle,
+        ) -> capi::Status {
+            // SAFETY: `agent` is a live `MockHandle`.
+            let mock = unsafe { &*agent.cast::<MockHandle>() };
+            mock.counters.post_req_calls.fetch_add(1, Ordering::SeqCst);
+            mock.counters.post_status.load(Ordering::SeqCst)
+        }
+        unsafe extern "C" fn stub_get_xfer_status(agent: Handle, _: Handle) -> capi::Status {
+            // SAFETY: `agent` is a live `MockHandle`.
+            let mock = unsafe { &*agent.cast::<MockHandle>() };
+            mock.counters.poll_calls.fetch_add(1, Ordering::SeqCst);
+            mock.counters.poll_status.load(Ordering::SeqCst)
+        }
+        unsafe extern "C" fn stub_release_xfer_req(agent: Handle, _: Handle) -> capi::Status {
+            // SAFETY: `agent` is a live `MockHandle`.
+            let mock = unsafe { &*agent.cast::<MockHandle>() };
+            mock.counters
+                .release_req_calls
+                .fetch_add(1, Ordering::SeqCst);
+            capi::SUCCESS
+        }
+        unsafe extern "C" fn stub_destroy_xfer_req(req: Handle) -> capi::Status {
+            if !req.is_null() {
+                // SAFETY: allocated with `Box::into_raw` in `stub_create_xfer_req`.
+                let counters = unsafe { Box::from_raw(req.cast::<Arc<MockCounters>>()) };
+                counters.destroy_req_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            capi::SUCCESS
+        }
+
+        static MOCK_API: Api = Api {
+            create_agent: stub_create_agent,
+            destroy_agent: stub_destroy_agent,
+            get_local_md: stub_get_local_md,
+            load_remote_md: stub_load_remote_md,
+            invalidate_remote_md: stub_invalidate_remote_md,
+            get_plugin_params: stub_get_plugin_params,
+            destroy_mem_list: stub_destroy_noop,
+            destroy_params: stub_destroy_noop,
+            params_add: stub_params_add,
+            create_backend: stub_create_backend,
+            destroy_backend: stub_destroy_noop,
+            create_reg_dlist: stub_create_reg_dlist,
+            destroy_reg_dlist: stub_destroy_dlist,
+            reg_dlist_add_desc: stub_reg_dlist_add_desc,
+            register_mem: stub_register_mem,
+            deregister_mem: stub_deregister_mem,
+            create_xfer_dlist: stub_create_xfer_dlist,
+            destroy_xfer_dlist: stub_destroy_dlist,
+            xfer_dlist_add_desc: stub_xfer_dlist_add_desc,
+            create_xfer_req: stub_create_xfer_req,
+            post_xfer_req: stub_post_xfer_req,
+            get_xfer_status: stub_get_xfer_status,
+            release_xfer_req: stub_release_xfer_req,
+            destroy_xfer_req: stub_destroy_xfer_req,
+        };
+
+        pub(super) fn mock_agent(
+            post_status: capi::Status,
+            poll_status: capi::Status,
+        ) -> (Agent, Arc<MockCounters>) {
+            let counters = Arc::new(MockCounters::default());
+            counters.post_status.store(post_status, Ordering::SeqCst);
+            counters.poll_status.store(poll_status, Ordering::SeqCst);
+            let raw_agent = Box::into_raw(Box::new(MockHandle {
+                counters: Arc::clone(&counters),
+            }))
+            .cast::<c_void>();
+            let agent = Agent {
+                shared: Arc::new(Shared {
+                    api: &MOCK_API,
+                    name: "mock-agent".to_owned(),
+                    state: Mutex::new(State {
+                        agent: raw_agent,
+                        backend: ptr::null_mut(),
+                        peers: HashSet::new(),
+                    }),
+                    cached_metadata: Mutex::new(None),
+                    next_key: std::sync::atomic::AtomicU64::new(1),
+                }),
+            };
+            (agent, counters)
+        }
+    }
+
+    #[test]
+    fn coalesce_copy_descs_merges_contiguous_same_key_and_preserves_boundaries() {
+        let desc =
+            |src_addr: u64, dst_addr: u64, len: usize, src_key: u64, dst_key: u64| CopyDesc {
+                source: Region {
+                    segment: super::super::Segment::Device,
+                    address: src_addr,
+                    len,
+                    key: src_key,
+                },
+                destination: Region {
+                    segment: super::super::Segment::Device,
+                    address: dst_addr,
+                    len,
+                    key: dst_key,
+                },
+            };
+
+        // 64 contiguous 4 KiB spans collapse to 1 descriptor; a gap, key change, or destination
+        // jump starts a new descriptor.
+        let mut input: Vec<CopyDesc> = (0..64)
+            .map(|i| desc(0x10000 + i * 4096, 0x80000 + i * 4096, 4096, 1, 2))
+            .collect();
+        // Gap on source.
+        input.push(desc(0x10000 + 65 * 4096, 0x80000 + 64 * 4096, 4096, 1, 2));
+        // Different source key even though addresses are adjacent.
+        input.push(desc(0x10000 + 66 * 4096, 0x80000 + 65 * 4096, 4096, 3, 2));
+        // Contiguous with the key-3 entry.
+        input.push(desc(0x10000 + 67 * 4096, 0x80000 + 66 * 4096, 4096, 3, 2));
+
+        let (agent, counters) = mock_nixl::mock_agent(capi::SUCCESS, capi::SUCCESS);
+        let transfer = agent.read("peer-1", &input).unwrap();
+        assert!(transfer.complete);
+        assert!(transfer.request.is_null());
+
+        let recorded = counters.recorded_dlists.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            vec![
+                (0x10000, 64 * 4096, 1),
+                (0x10000 + 65 * 4096, 4096, 1),
+                (0x10000 + 66 * 4096, 2 * 4096, 3),
+            ]
+        );
+
+        // Validation errors are still enforced before coalescing.
+        let bad_zero = [desc(0x1000, 0x2000, 0, 1, 2)];
+        assert!(agent.read("peer-1", &bad_zero).is_err());
+        let bad_mixed = [
+            desc(0x1000, 0x2000, 4096, 1, 2),
+            CopyDesc {
+                source: Region {
+                    segment: super::super::Segment::Host,
+                    address: 0x2000,
+                    len: 4096,
+                    key: 1,
+                },
+                destination: Region {
+                    segment: super::super::Segment::Device,
+                    address: 0x3000,
+                    len: 4096,
+                    key: 2,
+                },
+            },
+        ];
+        assert!(agent.read("peer-1", &bad_mixed).is_err());
+    }
+
+    #[test]
+    fn metadata_cache_hit_does_not_block_on_agent_state_mutex() {
+        use std::sync::atomic::Ordering;
+
+        let (agent, counters) = mock_nixl::mock_agent(capi::SUCCESS, capi::SUCCESS);
+        let first = agent.metadata().unwrap();
+        assert_eq!(first, b"mock-md-1");
+        assert_eq!(counters.get_local_md_calls.load(Ordering::SeqCst), 1);
+
+        // Hold the NIXL C API state mutex (simulating a long `register_mem` or `post_xfer_req`).
+        // Concurrent `metadata()` cache hits must complete without waiting on `state`.
+        let held = agent.shared.lock();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let clone = agent.clone();
+            handles.push(std::thread::spawn(move || clone.metadata().unwrap()));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), b"mock-md-1");
+        }
+        assert_eq!(counters.get_local_md_calls.load(Ordering::SeqCst), 1);
+        drop(held);
+
+        // Registering storage invalidates the cache so the next `metadata()` exports afresh.
+        let region = Region {
+            segment: super::super::Segment::Host,
+            address: 0x4000,
+            len: 4096,
+            key: 7,
+        };
+        // SAFETY: synthetic mock API never dereferences `region.address`.
+        let reg = unsafe { agent.register(region, Access::ReadWrite) }.unwrap();
+        assert_eq!(agent.metadata().unwrap(), b"mock-md-2");
+        assert_eq!(counters.get_local_md_calls.load(Ordering::SeqCst), 2);
+        drop(reg);
+        assert_eq!(counters.deregister_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.metadata().unwrap(), b"mock-md-3");
+    }
+
+    #[test]
+    fn completed_transfers_release_inside_post_and_poll_so_drop_acquires_no_lock() {
+        use std::sync::atomic::Ordering;
+
+        let span = [CopyDesc {
+            source: Region {
+                segment: super::super::Segment::Host,
+                address: 0x1000,
+                len: 4096,
+                key: 1,
+            },
+            destination: Region {
+                segment: super::super::Segment::Host,
+                address: 0x2000,
+                len: 4096,
+                key: 2,
+            },
+        }];
+
+        // Case 1: synchronous completion inside `post_xfer_req`.
+        let (sync_agent, sync_counters) = mock_nixl::mock_agent(capi::SUCCESS, capi::SUCCESS);
+        let mut sync_xfer = sync_agent.read("peer", &span).unwrap();
+        assert_eq!(sync_counters.release_req_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sync_counters.destroy_req_calls.load(Ordering::SeqCst), 1);
+        // Dropping while `state` is held proves `Drop` takes zero locks.
+        let held = sync_agent.shared.lock();
+        sync_xfer
+            .wait(
+                Instant::now() + Duration::from_secs(60),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        drop(sync_xfer);
+        drop(held);
+
+        // Case 2: async completion observed via `poll()`.
+        let (async_agent, async_counters) = mock_nixl::mock_agent(capi::IN_PROG, capi::IN_PROG);
+        let mut async_xfer = async_agent.read("peer", &span).unwrap();
+        assert_eq!(async_counters.release_req_calls.load(Ordering::SeqCst), 0);
+        assert!(!async_xfer.poll().unwrap());
+        async_counters
+            .poll_status
+            .store(capi::SUCCESS, Ordering::SeqCst);
+        assert!(async_xfer.poll().unwrap());
+        assert_eq!(async_counters.release_req_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(async_counters.destroy_req_calls.load(Ordering::SeqCst), 1);
+        // Dropping while `state` is held proves `Drop` takes zero locks after poll completion.
+        let held = async_agent.shared.lock();
+        drop(async_xfer);
+        drop(held);
+    }
+
+    #[test]
+    fn transfer_wait_handles_concurrent_lock_contention_without_starving() {
+        use std::sync::atomic::Ordering;
+
+        let (agent, counters) = mock_nixl::mock_agent(capi::IN_PROG, capi::IN_PROG);
+        let span = [CopyDesc {
+            source: Region {
+                segment: super::super::Segment::Device,
+                address: 0x1000,
+                len: 4096,
+                key: 1,
+            },
+            destination: Region {
+                segment: super::super::Segment::Device,
+                address: 0x2000,
+                len: 4096,
+                key: 2,
+            },
+        }];
+        let mut xfer = agent.read("peer", &span).unwrap();
+
+        // Hold the agent lock briefly while `Transfer::wait` begins polling via `try_poll`,
+        // then mark the transfer complete and release the lock.
+        let holder_agent = agent.clone();
+        let holder_counters = Arc::clone(&counters);
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_agent.shared.lock();
+            std::thread::sleep(Duration::from_millis(5));
+            holder_counters
+                .poll_status
+                .store(capi::SUCCESS, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(1));
+        let started = Instant::now();
+        xfer.wait(started, Duration::from_secs(2)).unwrap();
+        holder.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(counters.release_req_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.destroy_req_calls.load(Ordering::SeqCst), 1);
+
+        // Concurrent 8-thread stress test combining posts, waits, and cached metadata reads.
+        counters.post_status.store(capi::IN_PROG, Ordering::SeqCst);
+        counters.poll_status.store(capi::SUCCESS, Ordering::SeqCst);
+        let _ = agent.metadata().unwrap();
+        let mut workers = Vec::new();
+        for tid in 0..8usize {
+            let a = agent.clone();
+            workers.push(std::thread::spawn(move || {
+                for iter in 0..32usize {
+                    let base = ((tid * 64 + iter) * 4096) as u64;
+                    let batch = [
+                        CopyDesc {
+                            source: Region {
+                                segment: super::super::Segment::Device,
+                                address: base,
+                                len: 4096,
+                                key: 1,
+                            },
+                            destination: Region {
+                                segment: super::super::Segment::Device,
+                                address: base + 0x1000_0000,
+                                len: 4096,
+                                key: 2,
+                            },
+                        },
+                        CopyDesc {
+                            source: Region {
+                                segment: super::super::Segment::Device,
+                                address: base + 4096,
+                                len: 4096,
+                                key: 1,
+                            },
+                            destination: Region {
+                                segment: super::super::Segment::Device,
+                                address: base + 0x1000_0000 + 4096,
+                                len: 4096,
+                                key: 2,
+                            },
+                        },
+                    ];
+                    let mut t = a.read("peer", &batch).unwrap();
+                    t.wait(Instant::now(), Duration::from_secs(2)).unwrap();
+                    assert_eq!(a.metadata().unwrap(), b"mock-md-1");
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(counters.create_req_calls.load(Ordering::SeqCst), 1 + 8 * 32);
+        assert_eq!(
+            counters.release_req_calls.load(Ordering::SeqCst),
+            1 + 8 * 32
+        );
+        assert_eq!(
+            counters.destroy_req_calls.load(Ordering::SeqCst),
+            1 + 8 * 32
+        );
     }
 }
