@@ -55,12 +55,29 @@ fn a_prompt_longer_than_the_region_is_computed_in_chunks_when_a_window_bounds_it
         .iter()
         .filter(|batch| batch.function == "prefill")
         .count();
-    assert_eq!(prefills, 5, "five chunks of eight tokens");
+    // Four chunks of eight tokens through 32, then 32..36 (preserving the window read at the
+    // prompt's deepest reusable boundary 36) and 36..40.
+    assert_eq!(
+        prefills, 6,
+        "four 8-token chunks plus the reusable boundary split 32..36 and 36..40"
+    );
     let released = windowed
         .taken()
         .into_iter()
         .any(|request| matches!(request, Request::Release { class: 0, .. }));
     assert!(released, "the blocks behind the window were given up");
+
+    // Reissuing the same 40-token prompt reuses the window blocks preserved at 36.
+    let mut again = token(2, 40, 2);
+    again.prompt_token_ids = prompt(1, 40);
+    let again = windowed.submit(again);
+    windowed.settle(200);
+    let again_prefills = windowed.batches_of_function(again, "prefill");
+    assert_eq!(again_prefills.len(), 1);
+    assert_eq!(
+        again_prefills[0].columns.rows.cache_positions,
+        [36, 37, 38, 39]
+    );
 }
 
 /// The batches `harness`'s workers launched on group `group`, in launch order: a stamp names
@@ -154,12 +171,42 @@ fn a_long_prompt_of_a_recurrent_model_runs_holding_one_checkpoint_and_its_prefix
         "{:?}",
         harness.events(long)
     );
-    assert_eq!(harness.batches_of_function(long, "prefill").len(), 8);
+    // Seven chunks of four blocks through 28 * BLOCK, then 28..31 * BLOCK (publishing the
+    // checkpoint at the prompt's deepest reusable boundary 31 * BLOCK) and 31..32 * BLOCK
+    // (publishing checkpoint 32 * BLOCK for longer continuations).
+    assert_eq!(harness.batches_of_function(long, "prefill").len(), 9);
+
+    // An identical 32-block prompt restores the checkpoint at 31 * BLOCK (column 31) and computes
+    // only the final block in one step.
+    let mut repeat = token(2, 32 * BLOCK, 2);
+    repeat.prompt_token_ids = prompt(1, 32 * BLOCK);
+    let repeat = harness.submit(repeat);
+    harness.settle(400);
+    assert!(
+        harness.finished_with(repeat, FinishReason::MaxTokens),
+        "{:?}",
+        harness.events(repeat)
+    );
+    let repeat_prefills = harness.batches_of_function(repeat, "prefill");
+    assert_eq!(repeat_prefills.len(), 1);
+    let repeat_slot = repeat_prefills[0].columns.rows.calls[0].slot;
+    let last_start = i32::try_from(31 * BLOCK).unwrap();
+    assert_eq!(
+        repeat_prefills[0].columns.rows.cache_positions,
+        (last_start..last_start + i32::try_from(BLOCK).unwrap()).collect::<Vec<i32>>()
+    );
+    assert_eq!(
+        repeat_prefills[0].columns.state_copies,
+        [StateCopy {
+            slot: repeat_slot,
+            position: 31,
+        }]
+    );
 
     // A request whose prompt continues the long one by a block restores the checkpoint the long
-    // prompt's last chunk took, after 32 blocks (the state table's column 32), and computes only
+    // prompt's final step took, after 32 blocks (the state table's column 32), and computes only
     // the block past it.
-    let again = harness.submit(sharing(2, 1, 33 * BLOCK, 2));
+    let again = harness.submit(sharing(3, 1, 33 * BLOCK, 2));
     harness.settle(400);
     assert!(
         harness.finished_with(again, FinishReason::MaxTokens),

@@ -268,11 +268,11 @@ fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
 }
 
 /// A request of a model with a recurrent state whose admission found the blocks of its prompt
-/// cached deeper than any checkpoint of the state ends its first prompt chunk where those blocks
-/// end, so its commit takes the checkpoint there: a later request of the same prompt continues
-/// from that depth and computes only the positions past it, in one chunk, since its own blocks
-/// are cached through the prompt's last block boundary and a checkpoint there would serve only
-/// the same prompt sent again.
+/// cached deeper than any checkpoint of the state ends its prompt chunk where those blocks end
+/// (`reach`), and a multi-block prompt whose length is a multiple of `BLOCK` also ends once at
+/// its deepest reusable boundary (`prompt - BLOCK`): later prompts diverging at the shared prefix
+/// start at `reach`, while reissues of the same prompt start directly at `prompt - BLOCK` in one
+/// chunk.
 #[test]
 fn a_recurrent_prompt_s_chunk_ends_where_its_cached_blocks_end() {
     let mut harness = Deployment::tokens()
@@ -282,13 +282,14 @@ fn a_recurrent_prompt_s_chunk_ends_where_its_cached_blocks_end() {
             (ContextPolicy::overwrite(), BLOCK),
         ])
         .build();
-    // Chunks of 8 positions checkpoint the state at 8 and 16 alone.
+    // Chunks of 8 positions checkpoint the state at 8, 16, and 20.
     let first = harness.submit(token(1, 20, 1));
     harness.settle(100);
     assert!(harness.finished_with(first, FinishReason::MaxTokens));
 
     // A prompt that leaves the first one's after 14 positions: its blocks are cached through 12,
-    // the state only at 8. Its chunks compute 8..12, then 12..20.
+    // the state only at 8. Its chunks compute 8..12 (leaving checkpoint 12 for shared-prefix
+    // siblings), 12..16 (leaving checkpoint 16 for exact reissues), then 16..20.
     let mut shared = prompt(1, 14);
     shared.extend(prompt(9, 6));
     let mut second = token(2, 20, 1);
@@ -300,11 +301,30 @@ fn a_recurrent_prompt_s_chunk_ends_where_its_cached_blocks_end() {
         .iter()
         .map(|batch| batch.columns.rows.cache_positions[0])
         .collect();
-    assert_eq!(starts, [8, 12]);
+    assert_eq!(starts, [8, 12, 16]);
 
-    // A request of that prompt continues from 12, restoring the checkpoint of column 3 (three
-    // blocks; column 0 is the live page), and computes 12..20 in one chunk.
-    let mut third = token(3, 20, 1);
+    // A sibling prompt sharing the same 14-token prefix with a distinct suffix starts at 12,
+    // restoring checkpoint 3 (three blocks; column 0 is the live page).
+    let mut sibling_tokens = prompt(1, 14);
+    sibling_tokens.extend(prompt(10, 6));
+    let mut sibling = token(3, 20, 1);
+    sibling.prompt_token_ids = sibling_tokens;
+    let sibling = harness.submit(sibling);
+    harness.settle(100);
+    let sibling_first = harness.batches_of_function(sibling, "prefill").remove(0);
+    let sibling_slot = sibling_first.columns.rows.calls[0].slot;
+    assert_eq!(sibling_first.columns.rows.cache_positions[0], 12);
+    assert_eq!(
+        sibling_first.columns.state_copies,
+        [StateCopy {
+            slot: sibling_slot,
+            position: 3,
+        }]
+    );
+
+    // An identical reissue of `second` continues directly from 16 (column 4) and computes only
+    // 16..20 in one chunk.
+    let mut third = token(4, 20, 1);
     third.prompt_token_ids = shared;
     let third = harness.submit(third);
     harness.settle(100);
@@ -312,10 +332,202 @@ fn a_recurrent_prompt_s_chunk_ends_where_its_cached_blocks_end() {
     assert_eq!(prefills.len(), 1);
     let prefill = prefills.remove(0);
     let slot = prefill.columns.rows.calls[0].slot;
-    assert_eq!(prefill.columns.rows.cache_positions[0], 12);
+    assert_eq!(prefill.columns.rows.cache_positions, [16, 17, 18, 19]);
     assert_eq!(
         prefill.columns.state_copies,
-        [StateCopy { slot, position: 3 }]
+        [StateCopy { slot, position: 4 }]
+    );
+}
+
+/// Concurrent lanes sharing a common prefix with unique suffixes of total length a multiple of
+/// `BLOCK` on a hybrid recurrent + `after(1)` model (like Qwen3.6 + MTP) all populate their
+/// deepest reusable boundary (`prompt - BLOCK`) on first prefill regardless of batch packing
+/// order or `chunked_prefill_size >= suffix_len`, so every lane hits `prompt - BLOCK` on its very
+/// first repeat without falling back to the shared-prefix boundary; non-multiple prompts and
+/// pure-attention models take no extra split.
+#[test]
+fn block_aligned_recurrent_lanes_reuse_their_last_boundary_on_first_repeat() {
+    // 3-context Qwen3.6 + MTP layout: full attention, overwritten recurrent state, and `after(1)`
+    // draft cache (`BLOCK = 4`). Each lane has a 24-token prompt (6 blocks): 16 shared tokens +
+    // 8 unique suffix tokens. Because `after(1)` keys block 3 ([12..16)) over token 16, the
+    // cross-lane shared prefix is 12 tokens (3 blocks) and each lane's tail past 12 is 12 tokens,
+    // fitting within `chunk = 16` (`max_batch = 16`).
+    let contexts = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+        (ContextPolicy::append().after(1), BLOCK),
+    ];
+    let mut harness = Deployment::tokens()
+        .batch(8, 16)
+        .chunk(16)
+        .cache(&contexts)
+        .build();
+
+    let lanes = 6usize;
+    let shared_prefix = prompt(1, 16);
+    let lane_prompts: Vec<Vec<u32>> = (0..lanes)
+        .map(|lane| {
+            let mut tokens = shared_prefix.clone();
+            tokens.extend(prompt(100 + lane as u64, 8));
+            tokens
+        })
+        .collect();
+
+    // 1. Pre-populate lane 0 alone, then lanes 1..lanes concurrently (the exact two-phase
+    //    pre-population pattern that previously packed pairs into `12 + 4 = 16` and left even
+    //    lanes + lane 1 with only a checkpoint at `24`, never at `20`).
+    let mut pop0 = token(1, 24, 1);
+    pop0.prompt_token_ids = lane_prompts[0].clone();
+    let pop0 = harness.submit(pop0);
+    harness.settle(200);
+    assert!(harness.finished_with(pop0, FinishReason::MaxTokens));
+
+    let pop_rest: Vec<_> = (1..lanes)
+        .map(|lane| {
+            let mut req = token(10 + lane as u64, 24, 1);
+            req.prompt_token_ids = lane_prompts[lane].clone();
+            harness.submit(req)
+        })
+        .collect();
+    harness.settle(400);
+    for id in pop_rest {
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+    }
+
+    // 2. First repeat of every lane (both even and odd) must immediately hit `last = 20`
+    //    (column 5) and compute only `[20, 21, 22, 23]` in one single prefill step.
+    for (lane, lane_prompt) in lane_prompts.iter().enumerate() {
+        let mut req = token(100 + lane as u64, 24, 1);
+        req.prompt_token_ids = lane_prompt.clone();
+        let id = harness.submit(req);
+        harness.settle(200);
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        let prefills = harness.batches_of_function(id, "prefill");
+        assert_eq!(
+            prefills.len(),
+            1,
+            "lane {lane} should hit prompt - BLOCK in a single step"
+        );
+        let slot = prefills[0].columns.rows.calls[0].slot;
+        assert_eq!(
+            prefills[0].columns.rows.cache_positions,
+            [20, 21, 22, 23],
+            "lane {lane} must start at 20, not fall back to shared prefix 12"
+        );
+        assert_eq!(
+            prefills[0].columns.state_copies,
+            [StateCopy { slot, position: 5 }],
+            "lane {lane} must restore checkpoint column 5 (depth 20)"
+        );
+    }
+
+    // 3. Non-multiple prompt (`len = 14`, `14 % 4 == 2`, `last = 12`) runs cold in 1 single step
+    //    without splitting, and its first repeat immediately hits `12` (column 3).
+    let non_aligned_1 = harness.submit(token(200, 14, 1));
+    harness.settle(200);
+    assert!(harness.finished_with(non_aligned_1, FinishReason::MaxTokens));
+    assert_eq!(
+        harness.batches_of_function(non_aligned_1, "prefill").len(),
+        1,
+        "non-block-aligned prompt needs no split to snapshot its last boundary"
+    );
+    let mut non_aligned_2 = token(201, 14, 1);
+    non_aligned_2.prompt_token_ids = prompt(200, 14);
+    let non_aligned_2 = harness.submit(non_aligned_2);
+    harness.settle(200);
+    let na2_prefills = harness.batches_of_function(non_aligned_2, "prefill");
+    assert_eq!(na2_prefills.len(), 1);
+    assert_eq!(na2_prefills[0].columns.rows.cache_positions, [12, 13]);
+
+    // 4. Pure full-attention model never splits a block-aligned prompt.
+    let mut pure_attn = Deployment::tokens().chunk(16).build();
+    let full_id = pure_attn.submit(token(300, 16, 1));
+    pure_attn.settle(200);
+    assert!(pure_attn.finished_with(full_id, FinishReason::MaxTokens));
+    assert_eq!(
+        pure_attn.batches_of_function(full_id, "prefill").len(),
+        1,
+        "pure full-attention prompt must not split at prompt - BLOCK"
+    );
+}
+
+/// When a shorter prompt shares all its appended blocks with a longer already-cached prompt
+/// (`cached < reach == last`), its step splits at `reach == last` only when stepping straight to
+/// `prompt` would skip snapshotting `last` (`prompt % BLOCK == 0`), and stays unsplit when the
+/// single final step already lands its snapshot at `last` (`prompt % BLOCK != 0`).
+#[test]
+fn recurrent_subprefix_prompt_reaches_last_boundary_and_only_splits_when_needed() {
+    let contexts = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    let mut harness = Deployment::tokens().chunk(16).cache(&contexts).build();
+
+    // Long prompt (24 tokens = 6 blocks): chunks at 16, 20, 24 cache KV blocks 0..6, with
+    // recurrent checkpoints only at 16, 20, 24 (none at 8 or 12).
+    let long = harness.submit(token(1, 24, 1));
+    harness.settle(200);
+    assert!(harness.finished_with(long, FinishReason::MaxTokens));
+
+    // 1. Non-block-aligned sub-prefix prompt (`len = 14`, `last = 12`): KV blocks are cached
+    //    through `reach = 12 == last`, yet no checkpoint exists below 16 (`prefix = 0`). Because
+    //    `14 < 12 + BLOCK`, a single `0..14` step already commits checkpoint 12 without splitting.
+    let mut sub_unaligned = token(2, 14, 1);
+    sub_unaligned.prompt_token_ids = prompt(1, 14);
+    let sub_unaligned = harness.submit(sub_unaligned);
+    harness.settle(200);
+    assert!(harness.finished_with(sub_unaligned, FinishReason::MaxTokens));
+    let unaligned_prefills = harness.batches_of_function(sub_unaligned, "prefill");
+    assert_eq!(unaligned_prefills.len(), 1);
+    assert_eq!(
+        unaligned_prefills[0].columns.rows.cache_positions,
+        (0..14).collect::<Vec<i32>>()
+    );
+
+    // Reissuing the 14-token prompt immediately restores checkpoint 12 (column 3) in one step.
+    let mut sub_unaligned_repeat = token(3, 14, 1);
+    sub_unaligned_repeat.prompt_token_ids = prompt(1, 14);
+    let sub_unaligned_repeat = harness.submit(sub_unaligned_repeat);
+    harness.settle(200);
+    let repeat_prefills = harness.batches_of_function(sub_unaligned_repeat, "prefill");
+    assert_eq!(repeat_prefills.len(), 1);
+    let repeat_slot = repeat_prefills[0].columns.rows.calls[0].slot;
+    assert_eq!(repeat_prefills[0].columns.rows.cache_positions, [12, 13]);
+    assert_eq!(
+        repeat_prefills[0].columns.state_copies,
+        [StateCopy {
+            slot: repeat_slot,
+            position: 3,
+        }]
+    );
+
+    // 2. Block-aligned sub-prefix prompt (`len = 12`, `last = 8`): KV blocks are cached through
+    //    `reach = 8 == last`, yet checkpoints exist only at 12, 16, 20, 24 (`prefix = 0`).
+    //    Stepping straight to 12 would snapshot 12 instead of 8, so it splits into `0..8` + `8..12`.
+    let mut sub_aligned = token(4, 12, 1);
+    sub_aligned.prompt_token_ids = prompt(1, 12);
+    let sub_aligned = harness.submit(sub_aligned);
+    harness.settle(200);
+    assert!(harness.finished_with(sub_aligned, FinishReason::MaxTokens));
+    let aligned_starts: Vec<i32> = harness
+        .batches_of_function(sub_aligned, "prefill")
+        .iter()
+        .map(|batch| batch.columns.rows.cache_positions[0])
+        .collect();
+    assert_eq!(aligned_starts, [0, 8]);
+
+    // Reissuing the 12-token prompt immediately restores checkpoint 8 (column 2) in one step.
+    let mut sub_aligned_repeat = token(5, 12, 1);
+    sub_aligned_repeat.prompt_token_ids = prompt(1, 12);
+    let sub_aligned_repeat = harness.submit(sub_aligned_repeat);
+    harness.settle(200);
+    let prefills = harness.batches_of_function(sub_aligned_repeat, "prefill");
+    assert_eq!(prefills.len(), 1);
+    let slot = prefills[0].columns.rows.calls[0].slot;
+    assert_eq!(prefills[0].columns.rows.cache_positions, [8, 9, 10, 11]);
+    assert_eq!(
+        prefills[0].columns.state_copies,
+        [StateCopy { slot, position: 2 }]
     );
 }
 
