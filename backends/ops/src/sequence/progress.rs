@@ -40,237 +40,104 @@ impl Listed for Lent {
     }
 }
 
-/// The arguments of `prepare_inputs`, in the order of `hlse::progress::PrepareArgs`.
-#[derive(Clone, ops::Args)]
-#[listed]
-pub struct PrepareArgs {
-    /// `[slots]` i32: each slot's length.
-    pub lengths: Operand,
-    /// `[slots, width]` u32: the tokens each slot's next step holds, in tree order.
-    pub future: Operand,
-    /// `[slots, width]` i32: each future token's parent among the slot's, −1 for column 0.
-    pub future_parents: Operand,
-    /// `[slots]` i32: the rotary position of each slot's first future token.
-    pub logical: Operand,
-    /// `[slots]` i32: the draw position of each slot's first future token.
-    pub sampling: Operand,
-    /// `[rows, 6]` u32: each row's slot, first token, tokens, extent in the step's layout, and a
-    /// staged row's first draw and cache positions (`u32::MAX` to continue at the slot's length).
-    pub rows: Operand,
-    /// `[tokens]` u32: the ids the host stages, `u32::MAX` for a token the device supplies.
-    pub staged: Operand,
-    /// `[tokens]` i32: the rotary positions of the staged tokens.
-    pub staged_positions: Operand,
-    /// `[layers, rows, pages]` u32: each row's page table of each layer, the call's own: a page's
-    /// index in the device arena at its alignment, `u32::MAX` for none.
-    pub tables: Operand,
-    /// `[rows, pages]` u32: each block's writable bit, nonzero where a batch may write it.
-    pub writable: Operand,
-    /// `[rows, 2]` u32: each row's random stream, the low and high words of its key.
-    pub seeds: Operand,
-    /// `[rows, columns, fields]` u32: each row's state table of each layer field, column 0 the
-    /// live page and column `k ≥ 1` the page after position `k · page`, each a page's index at
-    /// the field's alignment, `u32::MAX` for none.
-    pub state_tables: Operand,
-    /// `[fields]` u32: the byte alignment of each layer field's pages.
-    pub state_aligns: Operand,
-    /// `[tokens]` u32: receives each token's id.
-    #[written]
-    pub ids: Operand,
-    /// `[tokens]` i32: receives each token's parent among its row's tokens.
-    #[written]
-    pub parents: Operand,
-    /// `[tokens]` i32: receives each token's rotary position.
-    #[written]
-    pub positions: Operand,
-    /// `[layers, tokens]` i64: receives each token's cache slot in each layer (−1 for none).
-    #[written]
-    pub slots: Operand,
-    /// `[2 + drafts, tokens]` f32: receives each token's sampling and acceptance draws, then the
-    /// draft draws of a deployment whose drafter draws its drafts, one a depth.
-    #[written]
-    pub draws: Operand,
-    /// `[sequences]` u32: receives the keys each of the first `sequences` rows' last token sees.
-    #[written]
-    pub seq_lens: Operand,
-    /// `[rows]` u32: receives the token position each row checkpoints its recurrent state at.
-    #[written]
-    pub checkpoints: Operand,
-    /// `[fields, rows]` i64: receives the byte offset of the ring page that holds each row's state
-    /// of each layer field, `u64::MAX` for none.
-    #[written]
-    pub state_pages: Operand,
-    /// `[fields, rows]` i64: receives the byte offset of each row's checkpoint page of each layer
-    /// field, `u64::MAX` for none.
-    #[written]
-    pub checkpoint_pages: Operand,
-    /// `[rows]` u32: receives each row's refusals: bit 0 for a row whose device-placed tokens
-    /// name an entry it may not write, bit 1 for a row an entry of which names a page past
-    /// `bound` or whose spare ring page lies outside the step pages, or of more tokens than its
-    /// ring holds pages for; 0 for none.
-    #[written]
-    pub refused: Operand,
-    /// The positions of a page of `tables`, and between two columns of `state_tables`.
-    pub page: u64,
-    /// `[rows]` u32: for a staged row, the prompt token after its last staged token; `u32::MAX`
-    /// when the row ends the prompt or continues from the device.
-    pub staged_following: Operand,
-    /// `[tokens]` u32: receives the token after each token: the next staged token, for a staged
-    /// row's last its `staged_following`; `u32::MAX` for a token whose following token the step
-    /// chooses.
-    #[written]
-    pub following: Operand,
-    /// `[tokens]` i32: receives each token's draw position.
-    #[written]
-    pub drawn: Operand,
-    /// `[tokens]` i32: receives each token's row of the slots' draft distributions, `slot ·
-    /// (width − 1) + t − 1` for a proposed token `t` of a row on the device, −1 for none.
-    #[written]
-    pub draft_rows: Operand,
-    /// `[3]` i64, read when the operator runs: the bytes of the device arena a table entry may
-    /// name, then the first byte and the end of the mapped step pages.
-    pub bound: Operand,
-    /// `[fields]` i64: the bytes of a page of each layer field.
-    pub state_bytes: Operand,
-    /// `[fields, slots − 1, ring − 1]` i64: each request slot's spare pages of each layer field,
-    /// ring pages `1 .. ring` of the slot's state ring, inside the mapped step pages.
-    pub spares: Operand,
-    /// `[slots]` u32: the ring page that holds each slot's state, 0 its live block.
-    pub rotation: Operand,
-    /// `[fields, tokens]` i64 for a step that keeps the state after each token, `[fields, 0]`
-    /// otherwise: receives the ring page that keeps each token's state after it, `u64::MAX` for
-    /// none.
-    #[written]
-    pub step_pages: Operand,
-    /// The byte alignment of a page of `tables`.
-    pub align: u64,
-    /// The bytes of a page of `tables`.
-    pub page_bytes: u64,
+/// Host arguments of `prepare_inputs`, sharing the single authoritative field list and wire order
+/// of [`hlse::progress::PrepareFields`].
+pub type PrepareArgs = hlse::progress::PrepareFields<Operand, Operand, u64>;
+
+impl crate::Args for PrepareArgs {
+    fn written(&mut self) -> Vec<&mut Operand> {
+        let mut written = Vec::new();
+        self.visit_written_mut(&mut written, |out, operand| operand.written(out));
+        written
+    }
+
+    fn list(&self) -> Option<Vec<Argument<'_>>> {
+        let mut listed = Vec::new();
+        self.visit(
+            &mut listed,
+            |out, operand| operand.list(false, out),
+            |out, operand| operand.list(true, out),
+            |out, scalar| scalar.list(false, out),
+        );
+        Some(listed)
+    }
 }
 
 /// Prepare a step's inputs from the requests' progress.
 pub struct PrepareInputs;
 
 impl Op for PrepareInputs {
-    const NAME: &'static str = "prepare_inputs";
+    const NAME: &'static str = hlse::abi::OP_PREPARE_INPUTS;
 
     type Args<'a> = PrepareArgs;
 }
 
-/// The arguments of `commit`, in the order of `hlse::progress::CommitArgs`.
-///
-/// `rows` and `slots + 1` count as in [`PrepareArgs`]; `logits` counts the step's logits rows and
-/// `width` the tokens a slot's future holds.
-#[derive(Clone, ops::Args)]
-#[listed]
-pub struct CommitArgs {
-    /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`]; read for slot (field 0, `u32::MAX` for a
-    /// padding row), first token (1), count (2) and staged start (5, `u32::MAX` for a row that
-    /// continues from the device).
-    pub rows: Operand,
-    /// `[rows, 3]` u32: each row's first logits row, its number of logits rows, and its flags
-    /// (bit 0: its committed tokens count toward its penalties).
-    pub sampled: Operand,
-    /// `[logits]` u32: the token the step chose after each logits row's position.
-    pub tokens: Operand,
-    /// `[logits]` u32: whether each logits row's position stands; unlent, every one stands.
-    pub commit: Lent,
-    /// `[rows, width - 1]` u32: each row's proposal for its next step; unlent, none.
-    pub proposal: Lent,
-    /// `[rows, width - 1]` i32: each proposed token's parent among the proposal, −1 for one that
-    /// follows the next token; lent with `proposal`.
-    pub proposal_parents: Lent,
-    /// `[rows, width - 1, vocabulary]` f32: the distribution each proposed token was drawn from;
-    /// unlent, none.
-    pub proposal_distributions: Lent,
-    /// `[tokens]` i32: each token's rotary position ([`PrepareArgs::positions`]).
-    pub positions: Operand,
-    /// `[tokens]` i32: each token's draw position ([`PrepareArgs::drawn`]).
-    pub drawn: Operand,
-    /// `[tokens]` i32: each token's parent among its row's ([`PrepareArgs::parents`]).
-    pub parents: Operand,
-    /// `[tokens]` u32: each token's id ([`PrepareArgs::ids`]): the ids `history` takes of the
-    /// positions a row commits.
-    pub ids: Operand,
-    /// `[slots + 1]` i32: each slot's length.
-    #[written]
-    pub lengths: Operand,
-    /// `[slots + 1, width]` u32: each slot's future tokens.
-    #[written]
-    pub future: Operand,
-    /// `[slots + 1, width]` i32: each future token's parent.
-    #[written]
-    pub future_parents: Operand,
-    /// `[slots + 1, width - 1, vocabulary]` f32: the distribution each slot's proposed future
-    /// tokens were drawn from, which a row installs with its proposal; unlent where the slots keep
-    /// none.
-    #[written]
-    pub distributions: Lent,
-    /// `[slots + 1]` i32: the rotary position of each slot's first future token.
-    #[written]
-    pub logical: Operand,
-    /// `[slots + 1]` i32: the draw position of each slot's first future token.
-    #[written]
-    pub sampling: Operand,
-    /// `[slots, vocabulary]` i32: each slot's penalty counts.
-    #[written]
-    pub penalties: Operand,
-    /// `[slots + 1, history]` u32: the `history` token ids before each slot's first future token,
-    /// the oldest first, for a model whose layers read the ids before each token: the commit
-    /// appends the ids of the positions each row commits, in order, and keeps the last `history`.
-    /// Unlent for a model that reads no token ids.
-    #[written]
-    pub history: Lent,
-    /// `[rows]` u32: receives the positions each row committed, `u32::MAX` for a row error.
-    #[written]
-    pub committed: Operand,
-    /// `[slots + 1]` u32: the ring page that holds each slot's recurrent state, advanced to the
-    /// page after each row's last standing token.
-    #[written]
-    pub rotation: Operand,
-    /// `[tokens]` i32: receives the step token index each compacted entry moves from, −1 for none.
-    #[written]
-    pub cache_from: Operand,
-    /// `[tokens]` i32: receives the step token index each compacted entry moves into, −1 for none.
-    #[written]
-    pub cache_into: Operand,
-    /// The tokens of a row of `penalties`.
-    pub vocabulary: u64,
-    /// The pages of a slot's state ring, 1 for a runner that keeps no recurrent state or takes
-    /// no strided step.
-    pub ring: u64,
+/// Host arguments of `commit`, sharing the single authoritative field list and wire order of
+/// [`hlse::progress::CommitFields`].
+pub type CommitArgs = hlse::progress::CommitFields<Operand, Lent, Operand, Lent, u64>;
+
+impl crate::Args for CommitArgs {
+    fn written(&mut self) -> Vec<&mut Operand> {
+        let mut written = Vec::new();
+        self.visit_written_mut(
+            &mut written,
+            |out, operand| operand.written(out),
+            |out, lent| lent.written(out),
+        );
+        written
+    }
+
+    fn list(&self) -> Option<Vec<Argument<'_>>> {
+        let mut listed = Vec::new();
+        self.visit(
+            &mut listed,
+            |out, operand| operand.list(false, out),
+            |out, lent| lent.list(false, out),
+            |out, operand| operand.list(true, out),
+            |out, lent| lent.list(true, out),
+            |out, scalar| scalar.list(false, out),
+        );
+        Some(listed)
+    }
 }
 
 /// Apply a step's commit flags and proposal to the requests' progress.
 pub struct Commit;
 
 impl Op for Commit {
-    const NAME: &'static str = "commit";
+    const NAME: &'static str = hlse::abi::OP_COMMIT;
 
     type Args<'a> = CommitArgs;
 }
 
-/// The arguments of `compact_entries`, in the order of `hlse::progress::CompactEntriesArgs`.
+/// Host arguments of `compact_entries`, sharing the single authoritative field list and wire
+/// order of [`hlse::progress::CompactEntriesFields`].
 ///
 /// A call writes, of each view, at most the entries of the slots its moves write: the entry of
 /// slot `slots[v][into[t]]` for each step token `t` whose move writes one ([`Extents`]).
-#[derive(Clone, ops::Args)]
-#[listed]
-#[extents]
-pub struct CompactEntriesArgs {
-    /// The fields of every layer of every appended context, each a `[units, page, entry]` view
-    /// whose entry of cache slot `unit · page + offset` is unit-strided: moved in place.
-    #[written]
-    pub views: Vec<Operand>,
-    /// `[tokens]` i64 for each view, in its order: the cache slot of each token of the step in
-    /// the view's layer, under its context's own table (that layer's row of the context's slots).
-    pub slots: Vec<Operand>,
-    /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`] (slot, first token, count).
-    pub rows: Operand,
-    /// `[tokens]` i32: the step token index each move writes ([`CommitArgs::cache_into`]).
-    pub into: Operand,
-    /// `[tokens]` i32: the step token index each move reads ([`CommitArgs::cache_from`]).
-    pub from: Operand,
+pub type CompactEntriesArgs = hlse::progress::CompactEntriesFields<Operand, Operand>;
+
+impl crate::Args for CompactEntriesArgs {
+    fn written(&mut self) -> Vec<&mut Operand> {
+        let mut written = Vec::new();
+        self.visit_written_mut(&mut written, |out, operand| operand.written(out));
+        written
+    }
+
+    fn list(&self) -> Option<Vec<Argument<'_>>> {
+        let mut listed = Vec::new();
+        self.visit(
+            &mut listed,
+            |out, views| views.list(true, out),
+            |out, slots| slots.list(false, out),
+            |out, operand| operand.list(false, out),
+        );
+        Some(listed)
+    }
+
+    fn extents(&self) -> Option<&dyn Extents> {
+        Some(self)
+    }
 }
 
 impl Extents for CompactEntriesArgs {
@@ -374,43 +241,40 @@ impl Extents for CompactEntriesArgs {
 pub struct CompactEntries;
 
 impl Op for CompactEntries {
-    const NAME: &'static str = "compact_entries";
+    const NAME: &'static str = hlse::abi::OP_COMPACT_ENTRIES;
 
     type Args<'a> = CompactEntriesArgs;
 }
 
-/// The arguments of `commit_entries`, in the order of `hlse::progress::CommitEntriesArgs`.
-#[derive(Clone, ops::Args)]
-#[listed]
-pub struct CommitEntriesArgs {
-    /// One appended context's E4M3 fields of every layer, layer by layer, each a
-    /// `[units, page, entry]` view addressed by cache slot: written in place.
-    #[written]
-    pub views: Vec<Operand>,
-    /// `[units]` f32 of each view: its blocks' scales.
-    #[written]
-    pub scales: Vec<Operand>,
-    /// `[tokens, entry]` f32 of each view: the step's unquantized entries of its field and layer.
-    pub entries: Vec<Operand>,
-    /// `[units]` u8: the blocks' written flags.
-    #[written]
-    pub written: Operand,
-    /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`] (slot, first token, count).
-    pub rows: Operand,
-    /// `[layers, tokens]` i64: the context's cache slot of each token of the step in each layer.
-    pub slots: Operand,
-    /// `[rows]` u32: the tokens each row commits ([`CommitArgs::committed`]).
-    pub committed: Operand,
-    /// `[tokens]` i32: the step token whose entry each position takes
-    /// ([`CommitArgs::cache_from`]), −1 for its own.
-    pub from: Operand,
+/// Host arguments of `commit_entries`, sharing the single authoritative field list and wire order
+/// of [`hlse::progress::CommitEntriesFields`].
+pub type CommitEntriesArgs = hlse::progress::CommitEntriesFields<Operand, Operand>;
+
+impl crate::Args for CommitEntriesArgs {
+    fn written(&mut self) -> Vec<&mut Operand> {
+        let mut written = Vec::new();
+        self.visit_written_mut(&mut written, |out, operand| operand.written(out));
+        written
+    }
+
+    fn list(&self) -> Option<Vec<Argument<'_>>> {
+        let mut listed = Vec::new();
+        self.visit(
+            &mut listed,
+            |out, views| views.list(true, out),
+            |out, entries| entries.list(false, out),
+            |out, operand| operand.list(true, out),
+            |out, operand| operand.list(false, out),
+        );
+        Some(listed)
+    }
 }
 
 /// Write the standing drafts of one appended context's E4M3 fields from the step's entries.
 pub struct CommitEntries;
 
 impl Op for CommitEntries {
-    const NAME: &'static str = "commit_entries";
+    const NAME: &'static str = hlse::abi::OP_COMMIT_ENTRIES;
 
     type Args<'a> = CommitEntriesArgs;
 }
@@ -515,6 +379,102 @@ mod tests {
                 at: 67_109_376 * 4096 + 7 * 256,
                 bytes: 256,
             }]]
+        );
+    }
+
+    #[test]
+    fn host_progress_args_match_hlse_wire_order_and_written_sets() {
+        use crate::Args as _;
+
+        let op = |addr: u64| Operand::meta(addr, DType::U32, &[1]);
+
+        let mut prepare = PrepareArgs {
+            lengths: op(1),
+            future: op(2),
+            future_parents: op(3),
+            logical: op(4),
+            sampling: op(5),
+            rows: op(6),
+            staged: op(7),
+            staged_positions: op(8),
+            tables: op(9),
+            writable: op(10),
+            seeds: op(11),
+            state_tables: op(12),
+            state_aligns: op(13),
+            ids: op(14),
+            parents: op(15),
+            positions: op(16),
+            slots: op(17),
+            draws: op(18),
+            seq_lens: op(19),
+            checkpoints: op(20),
+            state_pages: op(21),
+            checkpoint_pages: op(22),
+            refused: op(23),
+            page: 16,
+            staged_following: op(24),
+            following: op(25),
+            drawn: op(26),
+            draft_rows: op(27),
+            bound: op(28),
+            state_bytes: op(29),
+            spares: op(30),
+            rotation: op(31),
+            step_pages: op(32),
+            align: 4096,
+            page_bytes: 12288,
+        };
+        let listed = prepare.list().unwrap();
+        assert_eq!(listed.len(), 35);
+        assert!(matches!(listed[23], Argument::Integer(16)));
+        assert!(matches!(listed[33], Argument::Integer(4096)));
+        assert!(matches!(listed[34], Argument::Integer(12288)));
+        let written_addrs: Vec<u64> = prepare.written().iter().map(|o| o.address()).collect();
+        assert_eq!(
+            written_addrs,
+            vec![14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 32]
+        );
+
+        let mut commit = CommitArgs {
+            rows: op(1),
+            sampled: op(2),
+            tokens: op(3),
+            commit: Lent(None),
+            proposal: Lent(Some(op(4))),
+            proposal_parents: Lent(None),
+            proposal_distributions: Lent(None),
+            positions: op(5),
+            drawn: op(6),
+            parents: op(7),
+            ids: op(8),
+            lengths: op(9),
+            future: op(10),
+            future_parents: op(11),
+            distributions: Lent(None),
+            logical: op(12),
+            sampling: op(13),
+            penalties: op(14),
+            history: Lent(Some(op(15))),
+            committed: op(16),
+            rotation: op(17),
+            cache_from: op(18),
+            cache_into: op(19),
+            vocabulary: 32000,
+            ring: 4,
+        };
+        let listed = commit.list().unwrap();
+        assert_eq!(listed.len(), 25);
+        assert!(matches!(listed[3], Argument::Integer(0)));
+        assert!(matches!(listed[4], Argument::Read(o) if o.address() == 4));
+        assert!(matches!(listed[14], Argument::Integer(0)));
+        assert!(matches!(listed[18], Argument::Write(o) if o.address() == 15));
+        assert!(matches!(listed[23], Argument::Integer(32000)));
+        assert!(matches!(listed[24], Argument::Integer(4)));
+        let written_addrs: Vec<u64> = commit.written().iter().map(|o| o.address()).collect();
+        assert_eq!(
+            written_addrs,
+            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
         );
     }
 }
