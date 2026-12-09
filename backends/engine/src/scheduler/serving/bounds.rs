@@ -149,18 +149,16 @@ impl Scheduler {
         let running_reach_bytes = if running.is_empty() {
             0
         } else {
-            self.allocator
-                .running_owner_reach(arena, |owner| running.contains_key(owner))
+            self.allocator.running_owner_reach_in(arena, running.keys())
         };
         let running_reach = u32::try_from(running_reach_bytes.div_ceil(part)).unwrap_or(u32::MAX);
-        let (_, owners) = self.allocator.past(arena, bytes);
-        let past_running: BTreeSet<RequestId> = owners
-            .iter()
-            .filter_map(|owner| running.get(owner).copied())
-            .collect();
-        let past_unowned = self
+        let past_running: BTreeSet<RequestId> = self
             .allocator
-            .past_unowned(arena, bytes, |owner| running.contains_key(owner));
+            .owners_past(arena, bytes, running.keys())
+            .into_iter()
+            .filter_map(|owner| running.get(&owner).copied())
+            .collect();
+        let past_unowned = self.allocator.past_unowned_in(arena, bytes, running.keys());
 
         let contexts = self.serving.contexts();
         let mut hosted_by_class: Vec<u32> = Vec::new();
@@ -491,17 +489,18 @@ impl Scheduler {
     /// while places no running request owns lie there (cached blocks), every request that held a
     /// place as the bound began, which alone may map them.
     fn holders(&self, bound: &Bound, running: &HashMap<OwnerId, RequestId>) -> BTreeSet<RequestId> {
-        let (_, owners) = self.allocator.past(bound.arena, bound.bytes);
-        let mut holders: BTreeSet<RequestId> = owners
-            .iter()
-            .filter_map(|owner| running.get(owner).copied())
-            .collect();
-        let cached = self
+        let mut holders: BTreeSet<RequestId> = self
             .allocator
-            .past_unowned(bound.arena, bound.bytes, |owner| {
+            .owners_past(bound.arena, bound.bytes, running.keys())
+            .into_iter()
+            .filter_map(|owner| running.get(&owner).copied())
+            .collect();
+        let has_cached = self
+            .allocator
+            .has_past_unowned(bound.arena, bound.bytes, |owner| {
                 running.contains_key(owner)
             });
-        if cached > 0 {
+        if has_cached {
             let requests: BTreeSet<RequestId> = running.values().copied().collect();
             holders.extend(bound.mapping.intersection(&requests).copied());
         }
@@ -593,7 +592,7 @@ impl Scheduler {
         if self.arenas.bounds.is_empty() {
             return;
         }
-        let running = self.running_owners();
+        let mut running: Option<HashMap<OwnerId, RequestId>> = None;
         let mut index = 0;
         while index < self.arenas.bounds.len() {
             let (arena, bytes, is_bound, yields) = (
@@ -619,13 +618,20 @@ impl Scheduler {
             };
             self.arenas.bounds[index].freed |= freed_relevant;
 
+            // Fast-skip before querying running owners when no relevant tail free arrived or a
+            // resize of `arena` is already in flight.
+            if !self.arenas.bounds[index].freed || self.resizing(arena) {
+                index += 1;
+                continue;
+            }
+
             // A running request's own page past the bound leaves only as the request ends or gives
             // way; every other place past it is a cached block or another holder's page. Submit
             // `Request::Resize` immediately without waiting for unrelated running requests to end:
             // `BufferPool::evict_past` only evicts unheld cached blocks (`refs == 1`, Verus-proven
             // `held_eq`) and preserves every block still held by a running request.
-            let (past, owners) = self.allocator.past(arena, bytes);
-            if owners.iter().any(|owner| running.contains_key(owner)) {
+            let running = running.get_or_insert_with(|| self.running_owners());
+            if self.allocator.any_owner_past(arena, bytes, running.keys()) {
                 index += 1;
                 continue;
             }
@@ -633,11 +639,7 @@ impl Scheduler {
             // blocks placed past `bytes` after the scheduler's last allocator snapshot (for
             // instance dual-arena publishes into `ImmutableArena`). Always relist after a
             // shrinking bound so the machine forgets evicted blocks before later maps pin them.
-            let cached = past > 0 || bytes < self.allocator.bytes(arena);
-            if !self.arenas.bounds[index].freed || self.resizing(arena) {
-                index += 1;
-                continue;
-            }
+            let cached = reach_bytes > bytes || bytes < self.allocator.bytes(arena);
             // Before `Request::Resize` invokes `BufferPool::evict_past`, store any block from
             // `held_at_start` that has now lost its last holder (`holder_count == 0`) to an
             // attached host tier (`Input::Store`, preserving blocks below `bytes` on GPU while
@@ -817,10 +819,11 @@ impl Scheduler {
             self.allocator.bound(bound.arena, None);
             let (_, holds) = self.allocator.usage(bound.arena);
             let (reach, _) = self.allocator.reach(bound.arena);
-            let (_, owners) = self.allocator.past(bound.arena, bound.bytes);
-            let requests: BTreeSet<RequestId> = owners
-                .iter()
-                .filter_map(|owner| running.get(owner).copied())
+            let requests: BTreeSet<RequestId> = self
+                .allocator
+                .owners_past(bound.arena, bound.bytes, running.keys())
+                .into_iter()
+                .filter_map(|owner| running.get(&owner).copied())
                 .collect();
             let held = Bounded::Held {
                 units: self.units_of(bound.arena, holds),
