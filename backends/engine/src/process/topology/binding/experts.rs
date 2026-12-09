@@ -17,14 +17,11 @@ impl WeightBinding {
     fn pair_here(&self, target: Target) -> Result<Replacement> {
         let mut ranks = Vec::with_capacity(self.ranks.len());
         for rank in &self.ranks {
-            let (model, weights, serving) = {
-                let rank = lock(rank);
-                (
-                    Arc::clone(&rank.model),
-                    Arc::clone(&rank.weights),
-                    rank.serving.clone(),
-                )
-            };
+            let (model, weights, serving) = (
+                Arc::clone(&rank.model),
+                Arc::clone(&rank.weights),
+                lock(&rank.serving).clone(),
+            );
 
             let meta = MetaWeights::new();
             model.load(&target, &meta).map_err(Error::Invalid)?;
@@ -67,17 +64,16 @@ impl WeightBinding {
     fn load_here(&self, mut replacement: Replacement) -> Result<Replacement> {
         let target = replacement.target.clone();
 
-        // One rank's share of the load, copied out so no rank's lock is held while the loads run.
+        // One rank's share of the load, copied out so no serving lock is held while the loads run.
         type Inputs = (Arc<dyn ModelLoad>, Arc<WeightStore>, Vec<(WeightKey, bool)>);
         let inputs: Vec<Inputs> = self
             .ranks
             .iter()
             .map(|rank| {
-                let rank = lock(rank);
                 (
                     Arc::clone(&rank.model),
                     Arc::clone(&rank.weights),
-                    rank.serving.clone(),
+                    lock(&rank.serving).clone(),
                 )
             })
             .collect();
@@ -150,7 +146,7 @@ impl WeightBinding {
         }
 
         for (rank, share) in self.ranks.iter().zip(&replacement.ranks) {
-            let weights = Arc::clone(&lock(rank).weights);
+            let weights = Arc::clone(&rank.weights);
             let published: Vec<WeightKey> =
                 share.pairs.iter().map(|(_, new)| new.clone()).collect();
 
@@ -226,12 +222,11 @@ impl WeightBinding {
         };
 
         for (rank, share) in self.ranks.iter().zip(ranks) {
-            lock(rank).serving = share.order;
+            *lock(&rank.serving) = share.order;
         }
 
         let mut reports = Vec::with_capacity(moved.len());
         for (rank, moved) in self.ranks.iter().zip(moved) {
-            let rank = lock(rank);
             reports.push(WeightsUpdated {
                 group: rank.client.scope_group(),
                 rank: rank.client.scope_rank(),
@@ -264,7 +259,7 @@ impl WeightBinding {
                 .ranks
                 .first()
                 .ok_or(Error::State("no rank is served"))?;
-            lock(rank).model.expert_layers()
+            rank.model.expert_layers()
         };
         for (layer, order) in orders {
             let Some(count) = layers.get(layer) else {
@@ -289,10 +284,9 @@ impl WeightBinding {
 
         let mut reports = Vec::with_capacity(self.ranks.len());
         for (rank, share) in self.ranks.iter().zip(&replacement.ranks) {
-            let device = lock(rank).device;
             reports.push(ExpertAllocation {
                 orders: orders.clone(),
-                gpu: device.uuid()?.0,
+                gpu: rank.device_uuid()?,
                 bytes: share.bytes,
             });
         }
@@ -458,10 +452,7 @@ impl WeightBinding {
         let mut adapters = Vec::with_capacity(self.ranks.len());
         let mut responses = Vec::with_capacity(self.ranks.len());
         for rank in &self.ranks {
-            let (client, device) = {
-                let rank = lock(rank);
-                (Arc::clone(&rank.client), rank.device)
-            };
+            let (client, device) = (Arc::clone(&rank.client), rank.device);
 
             let loaded = WeightStore::new(client, device)
                 .and_then(|store| Self::load_adapter_on(&checkpoint, &names, store));

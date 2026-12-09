@@ -12,7 +12,6 @@ use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
 use hlse_core::machine::Machine;
 use platform::{DeviceId, SegmentKind, Stream};
 use proto::config::WriteProtection;
-use service::lock;
 
 use super::dual::DualShell;
 use super::extent::Extent;
@@ -73,10 +72,17 @@ pub(super) struct ExtentWait {
 pub(crate) struct SplitRelease {
     pub(super) target: SegmentTarget,
     pub(super) mode: ReleaseMode,
-    pub(super) indices: Vec<usize>,
-    /// Exact `parts` indices whose retained Storage Server keys must be dropped (covering both
-    /// mapped handles in `indices` and parked handles in `ReleaseMode::Dual`).
-    pub(super) key_parts: Vec<usize>,
+    /// Mapped VA segment indices to unmap paired 1-to-1 with each slot's retained Storage Server
+    /// `parts` index (`Some(part_index)` when retained, `None` when unretained).
+    ///
+    /// Keeping each mapped VA slot paired directly with its `part_index` preserves strict
+    /// unmap-before-unretain ordering per chunk even after dual-arena migrations where a handle's
+    /// original `part_index` differs from its current VA slot index.
+    pub(super) mapped_segments: Vec<(usize, Option<usize>)>,
+    /// Retained Storage Server `parts` indices for already-parked free-pool handles released in
+    /// Step 1 (`ReleaseMode::Dual::release_parked_indices`), unretained in bounded chunks after
+    /// their local handles are dropped.
+    pub(super) parked_key_parts: Vec<usize>,
     pub(super) first: u32,
     pub(super) units: u32,
     /// The arena's extent, already shrunk to `held` bytes: the launches issued before it shrank
@@ -93,24 +99,16 @@ pub(crate) struct SplitRelease {
 /// refused rather than unmap memory it may still write.
 const RETURN_BOUND: Duration = Duration::from_secs(60);
 
-/// Maximum segments released or parked per chunk inside [`SplitRelease::run`] so concurrent
-/// serving steps and `LocalCopy` transfers interleave cleanly through `driver_gate` and Storage
-/// Server `unretain` bursts stay bounded (matching `GROW_CHUNK_SEGMENTS = 8` and
+/// Maximum segments released, parked, or unretained per chunk inside [`SplitRelease::run`] so
+/// concurrent serving steps and `LocalCopy` transfers interleave cleanly through `driver_gate`
+/// and Storage Server `unretain` bursts stay bounded (matching `GROW_CHUNK_SEGMENTS = 8` and
 /// `IMPORT_SLICE_SEGMENTS = 8`).
+///
+/// No process-wide mutex wraps chunk execution: leaf CUDA VMM ops already serialize at
+/// fine-grained slice boundaries through `platform::driver_gate` with foreground serving priority,
+/// and independent ranks/epochs must overlap their Storage Server `unretain` RPCs without forming
+/// a cross-rank mutex convoy.
 pub(super) const RELEASE_CHUNK_SEGMENTS: usize = 8;
-
-/// Process-wide pacing serializer across co-resident rank threads executing [`SplitRelease::run`]
-/// chunks.
-///
-/// Without per-chunk pacing, 4+ ranks concurrently releasing 150+ segments pile up on
-/// `VMM_DRIVER_LOCK` and flood the Storage Server process with simultaneous `unretain` bursts
-/// (`cuMemRelease` inside the kernel NVIDIA RM lock outside `EngineHost`'s `driver_gate`),
-/// inducing multi-hundred-millisecond foreground `gpu_inter_step_gap` spikes at switchover.
-///
-/// Lock-order invariant: acquired ONLY inside [`SplitRelease::run`] (outside `KvStorage` lock and
-/// AFTER draining in-flight `LocalCopy` leases for the chunk) around a single bounded 8-segment
-/// unmap/park + `unretain` step.
-static RELEASE_CHUNK_GATE: Mutex<()> = Mutex::new(());
 
 /// Partitions a contiguous `park_tail` range `[start, start + count)` into high-to-low chunks of
 /// at most `max_segments` segments.
@@ -139,44 +137,60 @@ pub(super) fn partition_park_tail_chunks(
     chunks
 }
 
-/// each, attaching parked-only `key_parts` (indices not in `indices`) to the first chunk so every
-/// mapped segment and every Storage Server key is released once without monolithic VMM stalls.
+/// Partitions parked-only Storage Server key drops and 1-to-1 `(va_slot, key_part)` mapped
+/// segment releases into bounded chunks of at most `max_segments` segments and at most
+/// `max_segments` Storage Server keys per chunk.
+///
+/// Parked-only keys (whose local handles were already unmapped and dropped in Step 1) are emitted
+/// first as key-only chunks `(Vec::new(), key_chunk)` of at most `max_segments` keys, followed by
+/// mapped chunks `(seg_chunk, key_chunk)` where every key in `key_chunk` belongs strictly to a
+/// VA slot unmapped in that same chunk.
 pub(super) fn partition_release_chunks(
-    indices: &[usize],
-    key_parts: &[usize],
+    mapped_segments: &[(usize, Option<usize>)],
+    parked_key_parts: &[usize],
     max_segments: usize,
 ) -> Vec<(Vec<usize>, Vec<usize>)> {
     let chunk_size = max_segments.max(1);
-    if indices.is_empty() {
-        return if key_parts.is_empty() {
-            Vec::new()
-        } else {
-            vec![(Vec::new(), key_parts.to_vec())]
-        };
+    let mut chunks = Vec::with_capacity(
+        parked_key_parts.len().div_ceil(chunk_size) + mapped_segments.len().div_ceil(chunk_size),
+    );
+    for key_chunk in parked_key_parts.chunks(chunk_size) {
+        chunks.push((Vec::new(), key_chunk.to_vec()));
     }
-    let mapped_set: std::collections::HashSet<usize> = indices.iter().copied().collect();
-    let key_set: std::collections::HashSet<usize> = key_parts.iter().copied().collect();
-    let parked_only: Vec<usize> = key_parts
-        .iter()
-        .copied()
-        .filter(|idx| !mapped_set.contains(idx))
-        .collect();
-    let mut chunks = Vec::with_capacity(indices.len().div_ceil(chunk_size));
-    for (chunk_idx, seg_chunk) in indices.chunks(chunk_size).enumerate() {
-        let mut keys = Vec::with_capacity(
-            seg_chunk.len() + if chunk_idx == 0 { parked_only.len() } else { 0 },
-        );
-        if chunk_idx == 0 {
-            keys.extend_from_slice(&parked_only);
-        }
-        for &idx in seg_chunk {
-            if key_set.contains(&idx) {
-                keys.push(idx);
+    for seg_chunk in mapped_segments.chunks(chunk_size) {
+        let mut segs = Vec::with_capacity(seg_chunk.len());
+        let mut keys = Vec::with_capacity(seg_chunk.len());
+        for &(seg_idx, key_part) in seg_chunk {
+            segs.push(seg_idx);
+            if let Some(key_idx) = key_part {
+                keys.push(key_idx);
             }
         }
-        chunks.push((seg_chunk.to_vec(), keys));
+        chunks.push((segs, keys));
     }
     chunks
+}
+
+/// Executes parked-only key drops and 1-to-1 `(va_slot, key_part)` mapped releases in bounded
+/// [`RELEASE_CHUNK_SEGMENTS`] chunks, draining in-process `LocalCopy` leases before each mapped
+/// chunk and yielding between chunks without any process-wide mutex.
+pub(super) fn execute_release_chunks(
+    mapped_segments: &[(usize, Option<usize>)],
+    parked_key_parts: &[usize],
+    mut prepare_unmap: impl FnMut(&[usize]) -> Result<()>,
+    mut release_chunk: impl FnMut(&[usize], &[usize]) -> Result<()>,
+) -> Result<()> {
+    let chunks =
+        partition_release_chunks(mapped_segments, parked_key_parts, RELEASE_CHUNK_SEGMENTS);
+    let total_chunks = chunks.len();
+    for (chunk_idx, (seg_chunk, key_chunk)) in chunks.into_iter().enumerate() {
+        prepare_unmap(&seg_chunk)?;
+        release_chunk(&seg_chunk, &key_chunk)?;
+        if chunk_idx + 1 < total_chunks {
+            std::thread::yield_now();
+        }
+    }
+    Ok(())
 }
 
 impl SplitRelease {
@@ -237,19 +251,13 @@ impl SplitRelease {
                     for (idx, (chunk_start, chunk_len)) in park_chunks.into_iter().enumerate() {
                         let range_indices: Vec<usize> =
                             (chunk_start..chunk_start + chunk_len).collect();
-                        // Drain active `LocalCopy` leases OUTSIDE `RELEASE_CHUNK_GATE`.
+                        // Drain active `LocalCopy` leases before unmapping this chunk.
                         self.target
                             .storage
                             .prepare_unmap_segments(&range_indices, false)?;
-                        {
-                            let _pace = lock(&RELEASE_CHUNK_GATE);
-                            self.target.storage.park_range(
-                                chunk_start,
-                                chunk_len,
-                                park_front,
-                                true,
-                            )?;
-                        }
+                        self.target
+                            .storage
+                            .park_range(chunk_start, chunk_len, park_front, true)?;
                         parked_back += chunk_len;
                         if idx + 1 < park_chunk_count {
                             std::thread::yield_now();
@@ -259,39 +267,29 @@ impl SplitRelease {
                 (release_parked_indices.len(), parked_back)
             }
         };
-        // Step 3: unmap subregion-owned mapped tail segments and drop released Storage Server keys
-        // in bounded paced chunks (`RELEASE_CHUNK_SEGMENTS`) so concurrent serving steps and
-        // `LocalCopy` transfers interleave cleanly through `driver_gate` and Storage Server
-        // `cuMemRelease` bursts stay bounded across concurrent ranks.
-        let chunks =
-            partition_release_chunks(&self.indices, &self.key_parts, RELEASE_CHUNK_SEGMENTS);
-        let total_chunks = chunks.len();
-        if !chunks.is_empty() {
+        // Step 3: drop parked-only keys and unmap subregion-owned mapped tail segments paired
+        // 1-to-1 with their Storage Server keys in bounded chunks (`RELEASE_CHUNK_SEGMENTS`),
+        // without any process-wide mutex across VMM unmaps or blocking Storage Server IPCs.
+        if !self.mapped_segments.is_empty() || !self.parked_key_parts.is_empty() {
             let config = self.target.segmented_config();
-            for (chunk_idx, (seg_chunk, key_chunk)) in chunks.into_iter().enumerate() {
-                // Detach from `DeviceBufferRegistry` and drain active `LocalCopy` leases BEFORE
-                // acquiring `RELEASE_CHUNK_GATE` so a waiting copy never stalls other ranks.
-                self.target
-                    .storage
-                    .prepare_unmap_segments(&seg_chunk, true)?;
-                {
-                    let _pace = lock(&RELEASE_CHUNK_GATE);
+            execute_release_chunks(
+                &self.mapped_segments,
+                &self.parked_key_parts,
+                |seg_chunk| self.target.storage.prepare_unmap_segments(seg_chunk, true),
+                |seg_chunk, key_chunk| {
                     owner.release_segments_with_keys(
                         &config,
                         &self.target.storage,
-                        &seg_chunk,
-                        &key_chunk,
-                    )?;
-                }
-                if chunk_idx + 1 < total_chunks {
-                    std::thread::yield_now();
-                }
-            }
+                        seg_chunk,
+                        key_chunk,
+                    )
+                },
+            )?;
         }
 
         tracing::info!(
             first = self.first,
-            segments = self.indices.len(),
+            segments = self.mapped_segments.len(),
             parked = parked_count,
             parked_back,
             units = self.units,

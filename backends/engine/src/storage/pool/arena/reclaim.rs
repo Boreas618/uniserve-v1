@@ -41,7 +41,7 @@ impl Arena {
 
         let own_epoch = segments.own_epoch;
         let seg_list = &segments.segments;
-        let (indices, key_parts, mode, released, held, wait_ro) =
+        let (mapped_segments, parked_key_parts, mode, released, held, wait_ro) =
             match (&mut segments.dual, DualShell::subregion_of(subregion)) {
                 (Some(dual), Some(sub)) => {
                     let owned_before = dual.pool.owned_count(sub) as u32;
@@ -116,21 +116,23 @@ impl Arena {
                         Subregion::Immutable => dual.pool.ro_held(),
                         Subregion::Mutable => dual.pool.rw_held(),
                     };
-                    let mut key_parts: Vec<usize> =
-                        Vec::with_capacity(release_parked_indices.len() + release_mapped_count);
+                    let mut parked_key_parts: Vec<usize> =
+                        Vec::with_capacity(release_parked_indices.len());
                     for &fi in &release_parked_indices {
                         if let Some(&id) = pre_free_ids.get(fi)
                             && let Some(meta) = dual.meta.get(&id)
                         {
-                            key_parts.push(meta.part_index);
+                            parked_key_parts.push(meta.part_index);
                         }
                     }
+                    let mut mapped_segments: Vec<(usize, Option<usize>)> =
+                        Vec::with_capacity(release_mapped_count);
                     for offset in 0..release_mapped_count {
-                        if let Some(&id) = pre_mapped_ids.get(mapped_after + offset)
-                            && let Some(meta) = dual.meta.get(&id)
-                        {
-                            key_parts.push(meta.part_index);
-                        }
+                        let part_index = pre_mapped_ids
+                            .get(mapped_after + offset)
+                            .and_then(|id| dual.meta.get(id))
+                            .map(|meta| meta.part_index);
+                        mapped_segments.push((release_mapped_start + offset, part_index));
                     }
                     for id in prev_ids {
                         let still_held = dual
@@ -155,9 +157,6 @@ impl Arena {
                         park_tail_count,
                     });
                     dual.sync_views(seg_list, own_epoch);
-                    let indices: Vec<usize> = (release_mapped_start
-                        ..release_mapped_start + release_mapped_count)
-                        .collect();
                     let park_tail = (park_tail_count > 0).then_some((
                         park_tail_start,
                         park_tail_count,
@@ -182,8 +181,8 @@ impl Arena {
                         }
                     };
                     (
-                        indices,
-                        key_parts,
+                        mapped_segments,
+                        parked_key_parts,
                         ReleaseMode::Dual {
                             park_tail,
                             release_parked_indices,
@@ -203,8 +202,9 @@ impl Arena {
                         );
                         return Ok(None);
                     }
-                    let indices: Vec<usize> = (first..from).map(|index| index as usize).collect();
-                    let key_parts = indices.clone();
+                    let mapped_segments: Vec<(usize, Option<usize>)> = (first..from)
+                        .map(|index| (index as usize, Some(index as usize)))
+                        .collect();
                     let released = first_unit_of(seg_list, from) - first_unit_of(seg_list, first);
                     segments.released_from = first;
                     // The extent shrinks before the segments are unmapped: every step issued from here
@@ -212,8 +212,8 @@ impl Arena {
                     let held = u64::from(first_unit_of(seg_list, first)) * unit_bytes;
                     self.extent.set(held);
                     (
-                        indices,
-                        key_parts,
+                        mapped_segments,
+                        Vec::new(),
                         ReleaseMode::Single,
                         released,
                         held,
@@ -231,8 +231,8 @@ impl Arena {
                 dual: segments.dual_storage,
             },
             mode,
-            indices,
-            key_parts,
+            mapped_segments,
+            parked_key_parts,
             first,
             units: released,
             wait: ExtentWait {
