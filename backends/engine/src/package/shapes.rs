@@ -13,6 +13,7 @@ use registry::{Access, Budget, Extent, Handle, Module, Objects, Registry, Term};
 use service::lock;
 use tensor::DType;
 
+use super::Placement;
 use super::host::{self, Paged, ShapeHost};
 use crate::modules::kernels::StageCache;
 use crate::storage::context::{self, ContextLayout, StateField};
@@ -62,22 +63,12 @@ pub(super) fn lend_checkpoint(
 
 /// Probes (or returns from the process-wide generation cache) the model's hidden width,
 /// vocabulary, context layouts, token history, and routed-expert metadata.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "cached shape probing takes the exact model, placement, and speculation inputs of load_with_format"
-)]
 pub(super) fn cached_probe(
-    builtins: &Module,
-    module: Option<&Module>,
+    (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    checkpoint: &Arc<weights::Checkpoint>,
-    mesh: DeviceMesh,
-    blocks: &BTreeMap<String, DeviceMesh>,
-    unread: &[String],
-    order: &ExpertOrder,
+    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
     load_format: &str,
-    drafts: u32,
-    acceptance: &hlse::progress::Acceptance,
+    (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<ProbedShapes> {
     let placement = service::msgpack::encode(&(mesh, blocks))
         .map_err(|error| refused(format!("encoding placement key: {error}")))?;
@@ -103,17 +94,11 @@ pub(super) fn cached_probe(
     let probed = cache
         .resolve_one(shape_key, || {
             probe_shapes(
-                builtins,
-                module,
+                (builtins, module),
                 architecture,
-                checkpoint,
-                mesh,
-                blocks,
-                unread,
-                order,
+                (checkpoint, mesh, (blocks, unread), order),
                 load_format,
-                drafts,
-                acceptance,
+                (drafts, acceptance),
             )
             .map_err(|error| anyhow::anyhow!("{error}"))
         })
@@ -153,22 +138,12 @@ fn shape_cache() -> &'static StageCache<ShapeCacheKey, ProbedShapes> {
     CACHE.get_or_init(StageCache::new)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "probing shapes passes the exact model, placement, and speculation inputs of load_with_format"
-)]
 fn probe_shapes(
-    builtins: &Module,
-    module: Option<&Module>,
+    (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    checkpoint: &Arc<weights::Checkpoint>,
-    mesh: DeviceMesh,
-    blocks: &BTreeMap<String, DeviceMesh>,
-    unread: &[String],
-    order: &ExpertOrder,
+    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
     load_format: &str,
-    drafts: u32,
-    acceptance: &hlse::progress::Acceptance,
+    (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<ProbedShapes> {
     // The shapes are read over the checkpoint the caller opened, composed with the base it
     // continues where it is an export of one.

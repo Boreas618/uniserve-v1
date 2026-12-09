@@ -236,12 +236,13 @@ pub(super) fn compute(
     arguments: &[Argument],
     (written, extents): (&[u32], Option<&dyn ops::Extents>),
 ) -> Result<Option<host::DeferredCompare>, String> {
-    let compares = lock(&loaded.host).compares(key);
+    let compare = lock(&loaded.host).compare_state();
+    let compares = compare.compares(key);
     let lent = match compares {
-        true => TensorHost::parts(written, extents).and_then(|parts| {
+        true => host::compare_parts(written, extents).and_then(|parts| {
             let mut host = lock(&loaded.host);
             let handles = loaded.registry.objects_mut().handles_mut();
-            host.lend_compare(handles, (written, &[]), &parts)
+            compare.lend_compare(&mut host, handles, (written, &[]), &parts)
         }),
         false => Ok(()),
     };
@@ -267,14 +268,14 @@ pub(super) fn compute(
 
     let mut host = lock(&loaded.host);
     let handles = loaded.registry.objects_mut().handles_mut();
-    host.restore_compare(handles, written)?;
-    if !host.reruns() {
+    compare.restore_compare(&host, handles, written)?;
+    if !compare.reruns() {
         return match candidate {
-            Ok(()) => host
-                .prepare_compare_call(handles, key, arguments, written)
+            Ok(()) => compare
+                .prepare_compare_call(&mut host, handles, key, arguments, written)
                 .map(Some),
-            Err(reason) => host
-                .refuse_call(handles, key, arguments, &reason)
+            Err(reason) => compare
+                .refuse_call(&mut host, handles, key, arguments, &reason)
                 .map(|()| None),
         };
     }
@@ -299,7 +300,7 @@ pub(super) fn compute(
         .map_err(|error| error.to_string());
     keep.0 = false;
     ops::comparison::keep(false).map_err(|error| error.to_string())?;
-    let mut host = lock(&loaded.host);
-    let handles = loaded.registry.objects_mut().handles_mut();
-    host.prepare_rerun_call(handles, key, written, (candidate, reference))
+    let host = lock(&loaded.host);
+    let handles = loaded.registry.objects().handles();
+    compare.prepare_rerun_call(&host, handles, key, written, (candidate, reference))
 }

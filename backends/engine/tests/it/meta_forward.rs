@@ -59,7 +59,7 @@ fn recorded(context: &Context, forward: impl FnOnce() -> Result<()>) -> Vec<(Str
 /// compiled.
 fn meta_context(region: Option<std::ops::Range<u64>>) -> Context {
     let context = Context::meta(region);
-    context.set_kernels(std::sync::Arc::new(engine::modules::generation(0)));
+    context.set_kernels(std::sync::Arc::new(engine::modules::meta_generation(0)));
     context
 }
 
@@ -1050,4 +1050,21 @@ fn a_weight_and_a_meta_tensor_concatenate() {
 
     assert_eq!(joined.dims(), [5, 4]);
     assert!(joined.device().same_device(&meta()));
+}
+
+#[test]
+fn production_generation_fails_fast_without_an_entered_source_scope() {
+    // Integration tests compile `engine` with `cfg(not(test))`, exercising the real production
+    // behavior of `engine::modules::generation`: missing `ops::SourceScope` must fail fast
+    // instead of silently falling back to `meta_build()` + `tree_builtins()`.
+    let failed = std::panic::catch_unwind(|| engine::modules::generation(1));
+    assert!(
+        failed.is_err(),
+        "production engine::modules::generation must fail fast when no SourceScope is entered"
+    );
+
+    let scope = ops::SourceScope::new();
+    let _entered = scope.enter();
+    let generation = engine::modules::generation(3);
+    assert_eq!(generation.number(), 3);
 }

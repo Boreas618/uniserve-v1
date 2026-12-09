@@ -181,7 +181,8 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
     let mut handles = Handles::new();
 
     // SAFETY: `loader` outlives all calls before `end_lending`.
-    unsafe { host.lend_loader(&loader) };
+    host.weights
+        .begin_open(unsafe { super::LoaderPtr::new(&loader) });
     let read = |host: &mut TensorHost, handles: &mut Handles<_>, name: &str, dtype| {
         host.checkpoint_tensor(handles, name, (0, Split::WHOLE), dtype, ROW_MAJOR)
             .unwrap()
@@ -201,8 +202,10 @@ fn a_read_in_another_floating_type_publishes_the_converted_weight_alone() {
         ]
     );
 
-    let mut reopened =
-        TensorHost::reopened(Files::at(PathBuf::from("/nonexistent")), host.take_opened());
+    let mut reopened = TensorHost::reopened(
+        Files::at(PathBuf::from("/nonexistent")),
+        host.weights.take_read(),
+    );
     let mut reopen_handles = Handles::new();
     let cast = read(
         &mut reopened,
@@ -306,7 +309,8 @@ fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
     let mut host = TensorHost::new(Files::of(&checkpoint));
     let mut handles = Handles::new();
     // SAFETY: `loader` outlives all calls before `end_lending`.
-    unsafe { host.lend_loader(&loader) };
+    host.weights
+        .begin_open(unsafe { super::LoaderPtr::new(&loader) });
     let mut read = |name: &str| {
         host.checkpoint_tensor(&mut handles, name, (0, Split::WHOLE), DType::F32, ROW_MAJOR)
             .unwrap()
@@ -586,41 +590,41 @@ fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
     blocks.slots = Some(meta(&[1, rows], DType::I64));
 
     let (mut objects, host) = rank_objects();
-    let present = {
+    let (present, identity) = {
         let mut host = service::lock(&host);
         let marker = TensorHost::present(&ops::meta()).unwrap();
         let present = host.lend(objects.handles_mut(), marker, registry::Access::Write);
         let identity = registry::koid(objects.handles(), present).unwrap();
-        let fields = vec!["keys".to_owned(), "values".to_owned()];
-        // SAFETY: the batch and the blocks outlive every call below, and the lending ends
-        // with the test's objects.
-        unsafe {
-            host.lend_step(
-                &batch,
-                (vec![(identity, &blocks, fields)], None),
-                (None, Vec::new()),
-                None,
-            )
-        };
-        present
+        (present, identity)
     };
-    let shape: Vec<u64> = call(&mut objects, (present, TENSOR), 0, &())
-        .unwrap()
-        .unwrap();
-    assert_eq!(shape, [0]);
+    let fields = vec!["keys".to_owned(), "values".to_owned()];
+    TensorHost::with_step(
+        &host,
+        &batch,
+        vec![(identity, &blocks, fields)],
+        None,
+        (None, Vec::new()),
+        None,
+        || {
+            let shape: Vec<u64> = call(&mut objects, (present, TENSOR), 0, &())
+                .unwrap()
+                .unwrap();
+            assert_eq!(shape, [0]);
 
-    let (lent, _): (Vec<u32>, Vec<u64>) =
-        call(&mut objects, (present, TENSOR), 20, &(0u64, "keys"))
-            .unwrap()
-            .unwrap();
-    let [entries, _, _, tables, lengths, _, _, slots, _, writable, _] = lent[..] else {
-        panic!("a field of an appended context is eleven tensors, not {lent:?}");
-    };
-    for control in [tables, lengths, slots, writable] {
-        let written: Result<Result<(), String>, _> =
-            call(&mut objects, (control, TENSOR), 5, &(entries,));
-        assert_eq!(written.unwrap_err(), registry::Fault::ReadOnly(control));
-    }
+            let (lent, _): (Vec<u32>, Vec<u64>) =
+                call(&mut objects, (present, TENSOR), 20, &(0u64, "keys"))
+                    .unwrap()
+                    .unwrap();
+            let [entries, _, _, tables, lengths, _, _, slots, _, writable, _] = lent[..] else {
+                panic!("a field of an appended context is eleven tensors, not {lent:?}");
+            };
+            for control in [tables, lengths, slots, writable] {
+                let written: Result<Result<(), String>, _> =
+                    call(&mut objects, (control, TENSOR), 5, &(entries,));
+                assert_eq!(written.unwrap_err(), registry::Fault::ReadOnly(control));
+            }
+        },
+    );
     service::lock(&host).end_lending(objects.handles_mut());
 }
 
@@ -751,7 +755,9 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         let device = objects.startup("Device").unwrap();
 
         // SAFETY: `loader` outlives all calls before `end_lending`.
-        unsafe { service::lock(&host).lend_loader(&loader) };
+        service::lock(&host)
+            .weights
+            .begin_open(unsafe { super::LoaderPtr::new(&loader) });
         let weight = service::lock(&host)
             .checkpoint_tensor(
                 objects.handles_mut(),
@@ -979,32 +985,19 @@ fn with_reference_clears_every_lent_pointer_including_sampling() {
     let host = std::sync::Arc::new(std::sync::Mutex::new(TensorHost::new(Files::at(
         std::path::PathBuf::new(),
     ))));
-    let step = super::LentStep {
-        batch: Some(std::ptr::dangling()),
-        pages: Vec::new(),
-        exchange: Some(std::ptr::dangling()),
-        state: Some(std::ptr::dangling()),
-        overwritten: Vec::new(),
-        sampling: Some(std::ptr::dangling()),
-    };
+    let step = super::StepBorrow::dangling_for_test();
 
     let result: Result<(), &str> = TensorHost::with_reference(&host, &step, &[], || {
         let guard = service::lock(&host);
-        assert!(guard.batch.is_some());
-        assert!(guard.exchange.is_some());
-        assert!(guard.state.is_some());
-        assert!(guard.sampling.is_some());
+        assert!(guard.step.borrow().is_some());
         Err("simulated early error")
     });
     assert_eq!(result, Err("simulated early error"));
 
     let guard = service::lock(&host);
-    assert!(guard.batch.is_none());
-    assert!(guard.exchange.is_none());
-    assert!(guard.state.is_none());
     assert!(
-        guard.sampling.is_none(),
-        "end_reference must clear sampling pointer"
+        guard.step.borrow().is_none(),
+        "end_reference must drop StepBorrow atomically, clearing batch/exchange/state/sampling"
     );
 }
 
@@ -1014,8 +1007,10 @@ fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_sta
         "transformer".to_owned(),
         hlse::mesh::DeviceMesh::WHOLE,
     )]);
-    let mut host = TensorHost::new(Files::at(std::path::PathBuf::new())).placed_in(blocks.clone());
-    host.comparing = true;
+    let mut host = TensorHost::new(Files::at(std::path::PathBuf::new()))
+        .bracketing(vec!["probe_fn".to_owned()])
+        .placed_in(blocks.clone());
+    host.compare.set_active_for_test(true);
 
     let cloned = host.cloned_from(
         Files::at(std::path::PathBuf::new()),
@@ -1023,17 +1018,23 @@ fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_sta
         hlse::mesh::DeviceMesh::WHOLE,
         ops::family::ExpertOrder::new(),
     );
-    assert_eq!(cloned.blocks, Some(blocks.clone()));
+    assert_eq!(cloned.weights.blocks(), Some(&blocks));
 
     let mut handles = Handles::new();
     let dummy = ops::meta_tensor(tensor::Shape::from(vec![1]), DType::F32).unwrap();
     let h = host.lend(&mut handles, dummy.clone(), registry::Access::Write);
-    host.lent.push((h, dummy));
+    host.compare.push_lent_for_test(h, dummy);
     host.end_lending(&mut handles);
-    assert!(!host.comparing);
-    assert!(host.lent.is_empty());
-    assert!(host.saved.is_empty());
-    assert!(host.entered.is_empty());
+    assert!(host.compare.is_clean());
+    assert!(
+        host.probe
+            .as_ref()
+            .is_some_and(|probe| service::lock(probe).is_empty())
+    );
+    assert!(
+        !host.weights.is_opening(),
+        "end_lending must drop OpenSession"
+    );
 
     let reopened = host.reopened_from(
         Files::at(std::path::PathBuf::new()),
@@ -1041,7 +1042,7 @@ fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_sta
         hlse::mesh::DeviceMesh::WHOLE,
         ops::family::ExpertOrder::new(),
     );
-    assert_eq!(reopened.blocks, Some(blocks));
+    assert_eq!(reopened.weights.blocks(), Some(&blocks));
 }
 
 #[test]
@@ -1093,4 +1094,129 @@ fn shape_host_abi_supports_normal_and_start_along_and_files_reject_overflow() {
         },)
         .is_err()
     );
+}
+
+/// Regression test for `#1252`: zero-element `Slot::Declared` temporaries (e.g.
+/// `MtpChain::propose_steps(..., 0)` returning `[rows, 0]`) materialize cleanly to empty tensors
+/// with zero allocation / zero DMA on `take`, `resolve_tensor`, and `read_bytes`, while non-empty
+/// unwritten temporaries still fail with `output <handle> was never written`.
+#[test]
+fn zero_element_declared_output_materializes_while_non_empty_unwritten_still_fails() {
+    let (mut objects, host) = rank_objects();
+    let device = objects.startup("Device").unwrap();
+    let u32_code = code(DType::U32).unwrap();
+    let i32_code = code(DType::I32).unwrap();
+
+    // `[4, 0]` zero-element temporary read and taken without launching any kernel.
+    let empty_tokens: u32 = call(
+        &mut objects,
+        (device, "Device"),
+        0,
+        &(vec![4u64, 0], u32_code),
+    )
+    .unwrap()
+    .unwrap();
+    let bytes: Vec<u8> = call(&mut objects, (empty_tokens, TENSOR), 19, &())
+        .unwrap()
+        .unwrap();
+    assert!(bytes.is_empty());
+
+    let taken = service::lock(&host)
+        .take(objects.handles_mut(), empty_tokens)
+        .expect("zero-element temporary output must materialize cleanly");
+    assert_eq!(taken.dims(), [4, 0]);
+    assert_eq!(taken.dtype(), DType::U32);
+    assert_eq!(taken.elem_count(), 0);
+
+    // Non-empty unwritten `[4, 2]` temporary MUST still fail with `output <h> was never written`.
+    let unwritten: u32 = call(
+        &mut objects,
+        (device, "Device"),
+        0,
+        &(vec![4u64, 2], i32_code),
+    )
+    .unwrap()
+    .unwrap();
+    let err = service::lock(&host)
+        .take(objects.handles_mut(), unwritten)
+        .expect_err("non-empty unwritten temporary must still be rejected");
+    assert!(
+        err.contains("was never written"),
+        "expected unwritten error, got: {err}"
+    );
+}
+
+/// Independent lock domains: `ProbeStack`, `RequestStore` (`Scheduler`), and `CompareState`
+/// (`compares` / `reruns`) operate without acquiring the `TensorHost` mutex.
+#[test]
+fn independent_lock_domains_do_not_contend_with_tensor_host_lock() {
+    use hlse::objects::Scheduler as _;
+
+    let store = std::sync::Arc::new(crate::stats::Store::new());
+    let host = TensorHost::new(Files::at(PathBuf::from("/nonexistent")))
+        .bracketing(vec!["decode_step".to_owned()]);
+    let probe = host.probe_stack().expect("probe stack enabled");
+    let requests = host.requests_store();
+    let compare = host.compare_state();
+    let _ = requests.begin_one(super::Record {
+        extra: HashMap::from([("k".to_owned(), "v".to_owned())]),
+        computed: 7,
+        ..super::Record::default()
+    });
+    let (_objects, host) =
+        super::tensor_objects(host, &store, std::sync::Arc::new(registry::Unreachable));
+
+    // Hold `TensorHost` lock across all three independent domain calls; any shared-lock
+    // dependency would deadlock here.
+    let _held = service::lock(&host);
+    service::lock(&probe).bracket(0, false);
+    service::lock(&probe).bracket(0, true);
+    assert_eq!(requests.request_extra(0, "k").as_deref(), Some("v"));
+    assert_eq!(
+        requests.request_field(0, hlse::base::RequestField::Computed as u32),
+        7
+    );
+    assert!(compare.reruns());
+    assert!(!compare.compares("matmul"));
+}
+
+/// Shared wire-dispatch parity: `TensorBackend` enforces joint anti-aliasing borrow checks
+/// (`COPY_FROM` self-aliasing) and `DeviceBackend` decodes `(width, fill)` on `TOKEN_HISTORY`
+/// identically across both CUDA `TensorHost` and Meta `ShapeHost`.
+#[test]
+fn shared_wire_dispatch_enforces_borrow_and_abi_parity_across_cuda_and_meta_hosts() {
+    let checkpoint =
+        std::sync::Arc::new(weights::Checkpoint::config_only(std::path::Path::new(".")));
+    let store = std::sync::Arc::new(crate::stats::Store::new());
+    let (mut meta_objects, meta_host) = super::ShapeHost::new(checkpoint)
+        .into_objects(&store, std::sync::Arc::new(registry::Unreachable));
+    let meta_inst = meta_objects.instantiate().unwrap();
+    meta_objects.enter(meta_inst);
+    let meta_dev = meta_objects.startup("Device").unwrap();
+
+    let (mut cuda_objects, _cuda_host) = rank_objects();
+    let cuda_dev = cuda_objects.startup("Device").unwrap();
+
+    let u32_code = code(DType::U32).unwrap();
+    for (objects, dev) in [(&mut meta_objects, meta_dev), (&mut cuda_objects, cuda_dev)] {
+        let t: u32 = call(objects, (dev, "Device"), 0, &(vec![4u64], u32_code))
+            .unwrap()
+            .unwrap();
+        // Self-aliasing `COPY_FROM(t, t)` must fault identically on both Meta and CUDA backends.
+        let alias = call::<()>(objects, (t, TENSOR), 5, &(t,));
+        assert!(
+            alias.is_err(),
+            "self-aliasing copy_from must fault under unified TensorBackend"
+        );
+    }
+
+    // `Device::TOKEN_HISTORY` (method 11) decodes `(width, fill)` on the unified `DeviceBackend`.
+    let hist_h: u32 = call(&mut meta_objects, (meta_dev, "Device"), 11, &(8u32, 99u32))
+        .unwrap()
+        .unwrap();
+    let hist_shape: Vec<u64> = call(&mut meta_objects, (hist_h, TENSOR), 0, &())
+        .unwrap()
+        .unwrap();
+    assert_eq!(hist_shape, [1, 8]);
+    assert_eq!(service::lock(&meta_host).summary().history, Some((8, 99)));
 }

@@ -605,6 +605,9 @@ pub(super) fn host_tensor(shape: &[usize], dtype: DType, bytes: &[u8]) -> Result
 
 /// Extracts raw little-endian bytes from a host-resident (or CPU-copyable) [`Tensor`].
 pub(super) fn read_bytes_of(tensor: &Tensor) -> Result<Vec<u8>, String> {
+    if tensor.elem_count() == 0 {
+        return Ok(Vec::new());
+    }
     let cpu = tensor
         .to_device(&tensor::Device::Cpu)
         .and_then(|t| t.flatten_all())
