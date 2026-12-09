@@ -69,6 +69,7 @@ use platform::{DeviceId, DeviceRange, Lease, ReadWrite, Stream};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
 
+pub(crate) use dual::{DualMapFree, DualRetireWork};
 pub(crate) use extent::Extent;
 pub(crate) use split::{
     SplitRelease, SplitRestore, StepChunkState, StepGrowHandle, StepLayout, initial_dual_seed,

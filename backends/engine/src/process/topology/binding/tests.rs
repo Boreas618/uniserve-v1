@@ -600,3 +600,110 @@ fn plan_step_chunks_to_map_balances_cutover_prefix_and_precopy_headroom() {
         16
     );
 }
+
+/// `run_two_phase_dual_vmm` drops `cache`'s mutex before invoking blocking VMM work so concurrent
+/// foreground `page_work` acquires the cache mutex immediately with zero contention, and invokes
+/// `on_error` rollback cleanly if the out-of-lock VMM call fails.
+#[test]
+fn dual_vmm_two_phase_helper_releases_cache_lock_during_vmm_work() {
+    use std::sync::{Arc, Barrier, Mutex};
+
+    struct FakeCache {
+        in_flight: bool,
+        committed: u32,
+        rolled_back: u32,
+    }
+
+    let cache = Arc::new(Mutex::new(FakeCache {
+        in_flight: false,
+        committed: 0,
+        rolled_back: 0,
+    }));
+    let entered_vmm = Arc::new(Barrier::new(2));
+    let foreground_done = Arc::new(Barrier::new(2));
+
+    let result = std::thread::scope(|scope| {
+        let fg_cache = Arc::clone(&cache);
+        let fg_entered = Arc::clone(&entered_vmm);
+        let fg_done = Arc::clone(&foreground_done);
+        let fg = scope.spawn(move || {
+            fg_entered.wait();
+            // Foreground `page_work` must acquire `cache` immediately while `run_vmm` is blocked.
+            let guard = fg_cache.lock().unwrap();
+            assert!(
+                guard.in_flight,
+                "prepare phase must have completed before VMM phase started"
+            );
+            assert_eq!(
+                guard.committed, 0,
+                "commit must not run until VMM phase completes"
+            );
+            drop(guard);
+            fg_done.wait();
+        });
+
+        let out = segments::run_two_phase_dual_vmm(
+            &cache,
+            |guard| {
+                guard.in_flight = true;
+                Ok(Some(7u32))
+            },
+            |&token| {
+                assert_eq!(token, 7);
+                assert!(
+                    cache.try_lock().is_ok(),
+                    "cache mutex must NOT be held during VMM driver call"
+                );
+                entered_vmm.wait();
+                foreground_done.wait();
+                Ok(())
+            },
+            |guard, token| {
+                guard.in_flight = false;
+                guard.committed += token;
+                Ok(guard.committed)
+            },
+            |guard| {
+                guard.in_flight = false;
+                guard.rolled_back += 1;
+            },
+        )
+        .unwrap();
+        fg.join().unwrap();
+        out
+    });
+
+    assert_eq!(result, Some(7));
+    {
+        let guard = cache.lock().unwrap();
+        assert!(!guard.in_flight);
+        assert_eq!(guard.committed, 7);
+        assert_eq!(guard.rolled_back, 0);
+    }
+
+    // Simulated VMM driver failure invokes `on_error` under lock and leaves `committed` unchanged.
+    let failed = segments::run_two_phase_dual_vmm(
+        &cache,
+        |guard| {
+            guard.in_flight = true;
+            Ok(Some(9u32))
+        },
+        |_token| {
+            assert!(cache.try_lock().is_ok());
+            Err(Error::Invariant("simulated VMM failure".into()))
+        },
+        |guard, token| {
+            guard.committed += token;
+            Ok(guard.committed)
+        },
+        |guard| {
+            guard.in_flight = false;
+            guard.rolled_back += 1;
+        },
+    );
+    assert!(failed.is_err());
+    let guard = cache.lock().unwrap();
+    assert!(!guard.in_flight);
+    assert_eq!(guard.committed, 7);
+    assert_eq!(guard.rolled_back, 1);
+}

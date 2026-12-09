@@ -1081,6 +1081,7 @@ pub(super) fn split(
             rw_table_segments: Vec::new(),
             rw_demand_segments: 0,
             last_detach: None,
+            vmm_in_flight: false,
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
             let handle = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());

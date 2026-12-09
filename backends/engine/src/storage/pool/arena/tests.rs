@@ -159,6 +159,7 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
             rw_table_segments: Vec::new(),
             rw_demand_segments: 0,
             last_detach: None,
+            vmm_in_flight: false,
         };
         let rw_start = shell.pool.rw_start_index();
         for i in 0..ro_seed {
@@ -666,6 +667,7 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
             rw_table_segments: Vec::new(),
             rw_demand_segments: 0,
             last_detach: None,
+            vmm_in_flight: false,
         };
         let rw_start = shell.pool.rw_start_index();
         for (i, &seg) in all_ro.iter().take(4).enumerate() {
@@ -922,4 +924,153 @@ fn pre_reclaim_counts_only_initially_mapped_local_step_chunks() {
         pre_reclaim_created_bytes(&parts, &segment_parts),
         kv_len + step_len
     );
+}
+
+/// Two-phase `DualShell` VMM preparation (`plan_map_free`, `plan_complete_retire`) keeps live
+/// `ro_held`, `rw_held`, `free_held`, and `pending()` strictly unchanged while out-of-lock VMM
+/// remapping runs, refuses overlapping VMM mutations while `vmm_in_flight` is set, and advances
+/// `DualPool` and derived views atomically only on commit (or restores cleanly on cancel).
+#[test]
+fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
+    use std::collections::HashMap;
+
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{DualPool, DualPoolInput, MigrateDir, RetireKind, Subregion};
+
+    use super::dual::DualRetireOp;
+    use crate::storage::exclusive::CacheSegment;
+
+    let all_ro: Vec<CacheSegment> = (0..6u32)
+        .map(|ordinal| CacheSegment {
+            epoch: 2,
+            ordinal,
+            units: 1,
+        })
+        .collect();
+    let mut shell = DualShell {
+        pool: DualPool::new(6),
+        mut_va_start: 1 << 30,
+        meta: HashMap::new(),
+        next_handle_id: 1,
+        ro_runs: Vec::new(),
+        rw_runs: Vec::new(),
+        ro_table_segments: Vec::new(),
+        rw_table_segments: Vec::new(),
+        rw_demand_segments: 0,
+        last_detach: None,
+        vmm_in_flight: false,
+    };
+    let rw_start = shell.pool.rw_start_index();
+    for (i, &seg) in all_ro.iter().take(2).enumerate() {
+        let h = shell.alloc_handle(Subregion::Immutable, seg, i, None);
+        shell.pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Immutable,
+            handle: h,
+        });
+        let _ = shell.pool.next();
+    }
+    let rw_seg = CacheSegment {
+        epoch: 2,
+        ordinal: 0,
+        units: 1,
+    };
+    let rw_h = shell.alloc_handle(Subregion::Mutable, rw_seg, rw_start, None);
+    shell.pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Mutable,
+        handle: rw_h,
+    });
+    let _ = shell.pool.next();
+    // Park two handles (one Immutable, one Mutable) into `free_slots`.
+    let free_ro = shell.alloc_handle(Subregion::Immutable, all_ro[2], 2, None);
+    shell.pool.take(DualPoolInput::AllocateParked {
+        handle: free_ro,
+        front: true,
+    });
+    let _ = shell.pool.next();
+    let free_rw = shell.alloc_handle(
+        Subregion::Mutable,
+        CacheSegment {
+            epoch: 2,
+            ordinal: 1,
+            units: 1,
+        },
+        rw_start + 1,
+        None,
+    );
+    shell.pool.take(DualPoolInput::AllocateParked {
+        handle: free_rw,
+        front: false,
+    });
+    let _ = shell.pool.next();
+    shell.sync_views(&all_ro, 2);
+
+    // 1. `plan_map_free` leaves live `ro_held`/`rw_held`/`free_held` untouched while in flight.
+    let plan = shell
+        .plan_map_free(Subregion::Mutable, 1)
+        .unwrap()
+        .expect("free pool has a Mutable handle");
+    assert_eq!(plan.requested, 1);
+    assert_eq!(plan.parked_indices.len(), 1);
+    assert!(shell.vmm_in_flight);
+    assert_eq!(
+        (
+            shell.pool.ro_held(),
+            shell.pool.rw_held(),
+            shell.pool.free_held()
+        ),
+        (2, 1, 2),
+        "live mapped extents must not advance before out-of-lock VMM map_parked_indices finishes"
+    );
+    assert!(
+        shell.plan_map_free(Subregion::Immutable, 1).is_err(),
+        "overlapping VMM operation must be refused while vmm_in_flight"
+    );
+
+    // Commit advances `rw_held` 1 -> 2 and clears `vmm_in_flight`.
+    let committed = shell
+        .commit_map_free(
+            Subregion::Mutable,
+            plan.requested,
+            plan.dst_start,
+            &plan.parked_indices,
+            &all_ro,
+            2,
+        )
+        .unwrap();
+    assert_eq!(committed, 1);
+    assert!(!shell.vmm_in_flight);
+    assert_eq!(
+        (
+            shell.pool.ro_held(),
+            shell.pool.rw_held(),
+            shell.pool.free_held()
+        ),
+        (2, 2, 1)
+    );
+
+    // 2. `BeginRetire(Migrate(RoToRw))` -> drained -> `plan_complete_retire` keeps `pending()`
+    //    and pre-remap extents intact until `commit_complete_retire`.
+    shell.pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RoToRw),
+        count: 1,
+    });
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObservePublishDrain);
+    let _ = shell.pool.next();
+
+    let op = shell.plan_complete_retire().unwrap();
+    assert!(matches!(op, DualRetireOp::MoveRange { count: 1, .. }));
+    assert!(shell.vmm_in_flight);
+    assert!(
+        shell.pool.pending().is_some(),
+        "pending retire must stay active while out-of-lock move_segments_range executes"
+    );
+    assert_eq!((shell.pool.ro_held(), shell.pool.rw_held()), (2, 2));
+
+    let (ro, rw) = shell.commit_complete_retire(&all_ro, 2).unwrap();
+    assert_eq!((ro, rw), (1, 3));
+    assert!(!shell.vmm_in_flight);
+    assert!(shell.pool.pending().is_none());
 }

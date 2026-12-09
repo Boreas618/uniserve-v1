@@ -44,6 +44,11 @@ impl Arena {
         let (mapped_segments, parked_key_parts, mode, released, held, wait_ro) =
             match (&mut segments.dual, DualShell::subregion_of(subregion)) {
                 (Some(dual), Some(sub)) => {
+                    if dual.vmm_in_flight {
+                        return Err(Error::State(
+                            "another dual-arena VMM operation is already in flight",
+                        ));
+                    }
                     let owned_before = dual.pool.owned_count(sub) as u32;
                     if first >= owned_before {
                         return Ok(None);
