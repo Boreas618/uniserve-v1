@@ -19,7 +19,7 @@ use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 
-use crate::class::{DECODE_INTERLEAVE_PREFILL_TOKENS, SchedClass, pick_class, preempt_class};
+use crate::class::{SchedClass, pick_class, preempt_class};
 
 /// Decodes first, prefill in chunks of `chunked_prefill_size` in what they leave.
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,10 +33,6 @@ impl SchedClass for ChunkedPrefill {
 
     fn decodes_first(&self) -> bool {
         true
-    }
-
-    fn decode_interleave_prefill_tokens(&self) -> Option<u32> {
-        Some(DECODE_INTERLEAVE_PREFILL_TOKENS)
     }
 
     fn rank_waiting(&self, _request: &Request) {}
@@ -113,15 +109,15 @@ mod tests {
     }
 
     #[test]
-    fn large_chunk_slices_beside_decodes_and_stays_full_without_decodes() {
-        let mut with_decodes = chunked(8192);
+    fn large_chunk_honors_configured_chunked_prefill_size_beside_decodes() {
+        let mut with_decodes = chunked(4096);
         with_decodes.record(1, decoding(1));
         with_decodes.record(2, waiting(2, 4096));
         with_decodes.record(3, waiting(3, 4096));
         let mixed = with_decodes.pick(&mut ChunkedPrefill, &[16384], budget(8192, 16));
-        assert_eq!(mixed, [(0, 1, 1), (0, 2, 256)]);
+        assert_eq!(mixed, [(0, 1, 1), (0, 2, 4096), (0, 3, 4095)]);
 
-        let mut pure_prefill = chunked(8192);
+        let mut pure_prefill = chunked(4096);
         pure_prefill.record(1, waiting(1, 4096));
         pure_prefill.record(2, waiting(2, 4096));
         let pure = pure_prefill.pick(&mut ChunkedPrefill, &[16384], budget(8192, 16));
