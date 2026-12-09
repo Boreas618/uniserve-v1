@@ -2,6 +2,7 @@
 
 mod completions;
 mod ergo;
+mod session;
 
 use std::fs;
 use std::io::Cursor;

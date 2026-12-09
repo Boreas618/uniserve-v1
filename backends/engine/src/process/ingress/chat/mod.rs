@@ -1142,10 +1142,6 @@ const TOKENIZER_CONFIG: &str = "tokenizer_config.json";
 /// The generation defaults a checkpoint may publish.
 const GENERATION_CONFIG: &str = "generation_config.json";
 
-fn default_true() -> bool {
-    true
-}
-
 /// The tokens of one prompt of a generation, with what its choices are formatted from
 /// ([`ChatEngine::prompt_tokens`]).
 struct PromptTokens {
