@@ -1198,7 +1198,7 @@ fn sampled(batch: &ScheduleOutput, index: usize, end: Option<EndOfText>) -> Call
     // tokens.
     if let Some(call) = rows.calls.get(index) {
         let tokens = offset(rows, call.rows.start)..offset(rows, call.rows.end);
-        if !batch.shape.mode.progress {
+        if !batch.shape.mode.is_progress() {
             output.committed = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         }
         let targets = tokens.filter_map(|token| columns.targets.get(token).copied());
@@ -1216,7 +1216,7 @@ fn sampled(batch: &ScheduleOutput, index: usize, end: Option<EndOfText>) -> Call
     };
     output.tokens = vec![token];
     output.token_logprobs = vec![scored(token)];
-    if batch.shape.mode.progress {
+    if batch.shape.mode.is_progress() {
         output.committed = 1;
     }
     output

@@ -172,7 +172,7 @@ fn drafts_from_or_to_none_change_the_token_phases_a_group_serves() {
         capacity
             .buckets
             .iter()
-            .any(|shape| shape.mode.progress && shape.tokens > shape.rows)
+            .any(|shape| shape.mode.is_progress() && shape.tokens > shape.rows)
     );
 
     let decoding = under.under(

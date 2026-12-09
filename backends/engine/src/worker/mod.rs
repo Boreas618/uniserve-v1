@@ -682,7 +682,7 @@ pub(super) fn empty(batch: &ScheduleOutput) -> bool {
 /// Whether `batch` runs a forward on the device: it has rows, and its work is not the host's. Only
 /// such a batch is a step its graphs' probe points name.
 pub(super) fn forwards(batch: &ScheduleOutput) -> bool {
-    !empty(batch) && !batch.shape.mode.host
+    !empty(batch) && !batch.shape.mode.is_host()
 }
 
 /// How many of the oldest queued copies, which move `sizes` bytes each in the order they were

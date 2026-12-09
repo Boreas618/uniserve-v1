@@ -212,12 +212,12 @@ fn token_functions(
 
 /// Whether a batch of a device token function is formed against `shape`.
 fn token_shape(shape: &Shape) -> bool {
-    !shape.mode.host && !shape.mode.join
+    !shape.mode.is_host() && !shape.mode.is_join()
 }
 
 /// Whether a batch is formed against `bucket`: an expert join serves no scheduled function.
 fn batched(bucket: &crate::runner::buckets::Bucket) -> bool {
-    !bucket.mode.join
+    !bucket.mode.is_join()
 }
 
 /// The tokens one scheduling step holds (`SchedulerConfig::max_num_batched_tokens`): the

@@ -94,14 +94,14 @@ impl Bucket {
     /// Whether this bucket continues its rows from their progress on the device: a bucket of
     /// [`Bucket::stride`] above zero.
     pub fn is_decode(&self) -> bool {
-        self.mode.progress
+        self.mode.is_progress()
     }
 
     /// The tokens each row of a progress bucket takes, its rows laid out at this stride (row `r`
     /// from token `r · stride`); zero for a packed bucket, whose rows' spans are packed
     /// (`hlse::schedule::Bucket::stride`).
     pub fn stride(&self) -> u32 {
-        match self.mode.progress {
+        match self.mode.is_progress() {
             true => self.tokens / self.rows.max(1),
             false => 0,
         }
@@ -110,7 +110,7 @@ impl Bucket {
     /// The logits rows a step of this bucket computes: every token of a progress bucket, each
     /// of which chooses the token after it, and one a row of a packed bucket, its last token's.
     pub fn logits(&self) -> u32 {
-        match self.mode.progress {
+        match self.mode.is_progress() {
             true => self.tokens,
             false => self.rows,
         }
@@ -118,17 +118,17 @@ impl Bucket {
 
     /// Whether this bucket is an ingest (prefill) bucket.
     pub fn is_prefill(&self) -> bool {
-        !self.mode.host && !self.mode.progress && !self.mode.join
+        !self.mode.is_host() && !self.mode.is_progress() && !self.mode.is_join()
     }
 
     /// Whether this bucket is an expert-union join bucket.
     pub fn is_expert_join(&self) -> bool {
-        self.mode.join
+        self.mode.is_join()
     }
 
     /// Whether this bucket is a host/media computation rather than a device token step.
     pub fn is_media(&self) -> bool {
-        self.mode.host
+        self.mode.is_host()
     }
 
     /// Human-readable label combining function name and mode.
@@ -144,10 +144,10 @@ impl Bucket {
         if self.function != shape.function || self.mode != shape.mode {
             return false;
         }
-        if self.mode.host {
+        if self.mode.is_host() {
             return true;
         }
-        if self.mode.progress {
+        if self.mode.is_progress() {
             let stride = shape.tokens.div_ceil(shape.rows.max(1));
             return self.rows >= shape.rows
                 && self.stride() >= stride
@@ -322,12 +322,12 @@ impl Buckets {
 
     /// The scheduled function names a runner over these buckets serves.
     ///
-    /// Expert-union join buckets (`mode.join`) are auxiliary buckets issued beside a batch and
+    /// Expert-union join buckets (`mode.is_join()`) are auxiliary buckets issued beside a batch and
     /// serve no scheduled function.
     pub(crate) fn functions(&self) -> Vec<String> {
         let mut served = BTreeSet::new();
         for bucket in self.iter() {
-            if bucket.mode.join {
+            if bucket.mode.is_join() {
                 continue;
             }
             served.insert(bucket.function.as_ref().to_owned());
@@ -341,7 +341,7 @@ impl Buckets {
         let mut rows = 0;
         let mut tokens = 0;
         for bucket in self.iter() {
-            if bucket.extent != BatchExtent::None || bucket.mode.host {
+            if bucket.extent != BatchExtent::None || bucket.mode.is_host() {
                 continue;
             }
             rows = rows.max(bucket.rows);
@@ -487,7 +487,7 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) ->
             bucket.extent,
         );
         if bucket.is_decode() {
-            if bucket.mode.greedy {
+            if bucket.mode.is_greedy() {
                 decode_greedy.entry(family).or_default().push(bucket);
             } else {
                 decode_sampled.entry(family).or_default().push(bucket);
@@ -774,7 +774,7 @@ pub(crate) fn load_plan_buckets(buckets: &[Bucket], profile: WarmupProfile) -> V
             let mut widest_decode_sampled: std::collections::BTreeMap<Family<'_>, &Bucket> =
                 std::collections::BTreeMap::new();
             for bucket in buckets {
-                if bucket.is_decode() && !bucket.mode.greedy {
+                if bucket.is_decode() && !bucket.mode.is_greedy() {
                     let family = (
                         bucket.function.as_ref(),
                         bucket.capacity,
@@ -1022,7 +1022,7 @@ mod tests {
         assert!(strided.iter().all(|b| b.stride() == 4 && b.logits() == 32));
 
         // It holds a step of as many rows whose rows hold at most its stride, and no other.
-        let greedy = strided.iter().find(|b| b.mode.greedy).unwrap();
+        let greedy = strided.iter().find(|b| b.mode.is_greedy()).unwrap();
         let held =
             |rows, stride| Shape::step("chain", StepMode::DECODE_GREEDY, rows, rows * stride);
         assert!(greedy.holds(&held(8, 4)) && greedy.holds(&held(3, 1)));
@@ -1200,7 +1200,7 @@ mod tests {
         ] {
             if function == "decode" {
                 for count in 1..=rows {
-                    let shape = Shape::decode(count, mode.greedy);
+                    let shape = Shape::decode(count, mode.is_greedy());
                     assert!(buckets.select(&shape).is_some(), "{shape}");
                 }
             } else {
@@ -1214,7 +1214,7 @@ mod tests {
                 }
             }
             let over = if function == "decode" {
-                Shape::decode(rows + 1, mode.greedy)
+                Shape::decode(rows + 1, mode.is_greedy())
             } else {
                 Shape::prefill(1, tokens + 1, mode)
             };
@@ -1314,8 +1314,8 @@ mod tests {
         ];
         let greedy = Buckets::from_planned(&shapes, false).unwrap();
         let sampled = Buckets::from_planned(&shapes, true).unwrap();
-        assert!(!greedy.iter().any(|b| b.is_decode() && !b.mode.greedy));
-        assert!(sampled.iter().any(|b| b.is_decode() && !b.mode.greedy));
+        assert!(!greedy.iter().any(|b| b.is_decode() && !b.mode.is_greedy()));
+        assert!(sampled.iter().any(|b| b.is_decode() && !b.mode.is_greedy()));
         assert_eq!(greedy.bounds(), (8, 256));
         assert_eq!(sampled.bounds(), (8, 256));
         assert!(Buckets::from_planned(&[], false).is_err());
@@ -1350,7 +1350,11 @@ mod tests {
             assert!(cold_hot.contains(&Bucket::prefill(1, tokens, StepMode::PREFILL_GREEDY)));
             assert!(cold_hot.contains(&Bucket::prefill(1, tokens, StepMode::PREFILL_WRITE)));
         }
-        assert!(!cold_hot.iter().any(|b| b.is_decode() && !b.mode.greedy));
+        assert!(
+            !cold_hot
+                .iter()
+                .any(|b| b.is_decode() && !b.mode.is_greedy())
+        );
         assert!(!cold_hot.iter().any(|b| b.mode == StepMode::PREFILL_OUTPUT));
         assert!(!cold_hot.iter().any(|b| b.mode == StepMode::PREFILL_SCORED));
         assert!(!cold_hot.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_GREEDY)));
@@ -1375,7 +1379,7 @@ mod tests {
         assert!(
             !greedy_replace
                 .iter()
-                .any(|b| b.is_decode() && !b.mode.greedy)
+                .any(|b| b.is_decode() && !b.mode.is_greedy())
         );
         assert!(!greedy_replace.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
         assert!(greedy_replace.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_GREEDY)));
@@ -1528,7 +1532,11 @@ mod tests {
             assert!(cold_hot.contains(&Bucket::prefill(8, tokens, StepMode::PREFILL_GREEDY)));
             assert!(cold_hot.contains(&Bucket::prefill(8, tokens, StepMode::PREFILL_WRITE)));
         }
-        assert!(!cold_hot.iter().any(|b| b.is_decode() && !b.mode.greedy));
+        assert!(
+            !cold_hot
+                .iter()
+                .any(|b| b.is_decode() && !b.mode.is_greedy())
+        );
         assert!(!cold_hot.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_GREEDY)));
         assert!(!cold_hot.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_OUTPUT)));
 
@@ -1550,7 +1558,11 @@ mod tests {
         for rows in [24, 32, 48, 64] {
             assert!(!greedy_c16.contains(&verify(rows, true)));
         }
-        assert!(!greedy_c16.iter().any(|b| b.is_decode() && !b.mode.greedy));
+        assert!(
+            !greedy_c16
+                .iter()
+                .any(|b| b.is_decode() && !b.mode.is_greedy())
+        );
         assert!(!greedy_c16.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
         assert!(greedy_c16.contains(&Bucket::prefill(8, 8, StepMode::PREFILL_GREEDY)));
         assert!(greedy_c16.contains(&Bucket::prefill(16, 16, StepMode::PREFILL_GREEDY)));

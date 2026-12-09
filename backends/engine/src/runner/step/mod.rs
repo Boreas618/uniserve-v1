@@ -528,7 +528,7 @@ fn land(
             queue_delay_s,
             gpu_exec_s,
             inter_step_gap_s,
-            batch.shape.mode.progress,
+            batch.shape.mode.is_progress(),
             batch.id.0,
         );
     }
@@ -1244,7 +1244,7 @@ impl ModelRunner {
     /// sized to its longest row (`Bucket::holds`).
     pub(super) fn effective_shape(batch: &ScheduleOutput) -> BatchShape {
         let shape = &batch.shape;
-        if shape.mode.progress {
+        if shape.mode.is_progress() {
             let longest = batch
                 .columns
                 .rows
