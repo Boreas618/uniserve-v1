@@ -376,7 +376,7 @@ impl Scheduler {
 
         // What each size lacks of the room now, beyond the places of the evictions still on
         // their way back, which are evicted once and never counted as room.
-        let returning = self.reserve.returning(index, completed);
+        let returning = self.blocks.reserve.returning(index, completed);
         let wanted = need.beyond(&room).beyond(&returning);
         if !wanted.is_empty() {
             let mut evict_wanted = Places::default();
@@ -482,7 +482,7 @@ impl Scheduler {
         let Some((ro_room, _)) = self.ask_room(&ro_need) else {
             return;
         };
-        let returning = self.reserve.returning(index, completed);
+        let returning = self.blocks.reserve.returning(index, completed);
         let ro_wanted = ro_need.beyond(&ro_room).beyond(&returning);
         let ro_wanted_bytes = ro_wanted.bytes();
 
@@ -566,7 +566,7 @@ impl Scheduler {
         }
         let (ro_held, ro_size) = self.allocator.usage(ro);
         let ro_part = self.part(ro).max(1);
-        if ro_size > ro_part && !self.expand.donor_pinned(ro) {
+        if ro_size > ro_part && !self.arenas.expand.donor_pinned(ro) {
             return false;
         }
         let Some(group) = self.groups.get(index) else {
@@ -574,7 +574,7 @@ impl Scheduler {
         };
         let mut unheld_bytes: u64 = 0;
         let mut min_block_bytes: u64 = u64::MAX;
-        for (ctx, &class) in self.contexts.iter().enumerate() {
+        for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
             let Some(&reg) = group.regions(class).first() else {
                 continue;
             };
@@ -605,7 +605,7 @@ impl Scheduler {
         let ro_part = self.part(ro).max(1);
         let has_free_seg = ro_size.saturating_sub(ro_held) >= ro_part;
         let has_unheld =
-            (0..self.contexts.len()).any(|ctx| self.has_effective_unheld_named(index, ctx));
+            (0..self.arenas.contexts.len()).any(|ctx| self.has_effective_unheld_named(index, ctx));
         has_free_seg || has_unheld
     }
 
@@ -618,7 +618,7 @@ impl Scheduler {
         const MAX_BOUND_TAIL_WINDOW_PAGES: u64 = 64;
 
         let page = page_bytes.max(1);
-        let target_bytes = (self.budget.copy_budget / 8).max(page);
+        let target_bytes = (self.policy.budget.copy_budget / 8).max(page);
         let by_bytes = target_bytes / page;
         let min_pages = horizon.clamp(1, MAX_BOUND_TAIL_WINDOW_PAGES);
         by_bytes.clamp(min_pages, MAX_BOUND_TAIL_WINDOW_PAGES)
@@ -634,7 +634,7 @@ impl Scheduler {
     /// prefixes) so `kv_rw` does not fill with unpublished commits and stall decode.
     fn immutable_awaiting_growth(&self, ro: u32) -> bool {
         self.allocator.bytes(ro) == 0
-            || (self.growth.contains_key(&ro) && self.region_sessions(ro) <= 1)
+            || (self.arenas.growth.contains_key(&ro) && self.region_sessions(ro) <= 1)
     }
 
     /// Whether immutable arena `ro` on group `index` still has cold unheld cached blocks or
@@ -643,7 +643,7 @@ impl Scheduler {
     fn immutable_has_reclaimable(&self, index: usize, ro: u32, returning: &Places) -> bool {
         let ro_returning = returning.bytes().get(&ro).copied().unwrap_or(0) > 0;
         let ro_unheld =
-            (0..self.contexts.len()).any(|ctx| self.has_effective_unheld_named(index, ctx));
+            (0..self.arenas.contexts.len()).any(|ctx| self.has_effective_unheld_named(index, ctx));
         ro_returning || ro_unheld
     }
 
@@ -686,7 +686,7 @@ impl Scheduler {
                 continue;
             }
             let wanted = publish_wanted(ro, unplaced, &ro_classes);
-            let returning = self.reserve.returning(index, completed);
+            let returning = self.blocks.reserve.returning(index, completed);
             if self.immutable_has_reclaimable(index, ro, &returning) {
                 any_ro_reclaimable = true;
             }
@@ -730,7 +730,7 @@ impl Scheduler {
         let Some(group) = self.groups.get(index) else {
             return Vec::new();
         };
-        let mut classes: Vec<u8> = self.contexts.clone();
+        let mut classes: Vec<u8> = self.arenas.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
         classes
@@ -813,7 +813,8 @@ impl Scheduler {
     /// O(1)-fast-path count of named unheld shared blocks belonging to layout class `class` on
     /// group `index`, excluding blocks still held in-place by migrated continuations.
     pub(super) fn unheld_named_for_class(&self, index: usize, class: u8) -> usize {
-        self.contexts
+        self.arenas
+            .contexts
             .iter()
             .enumerate()
             .filter(|&(_, &c)| c == class)
@@ -838,10 +839,13 @@ impl Scheduler {
     /// host tier (`hosted ∪ switch_hosted`), a non-superseded checkpoint, and a full block (never
     /// a sub-block tail).
     pub(super) fn can_demote_on_evict(&self, block: usize) -> Option<Key> {
-        let key = self.blocks.key_of(block)?;
-        let class = self.blocks.class_of(block)?;
-        let hosted = self.hosted.contains(&class) || self.switch_hosted.contains(&class);
-        if !hosted || self.blocks.is_superseded(block) || self.blocks.is_tail(block) {
+        let key = self.blocks.catalogue.key_of(block)?;
+        let class = self.blocks.catalogue.class_of(block)?;
+        let hosted = self.tier.hosted.contains(&class) || self.tier.switch_hosted.contains(&class);
+        if !hosted
+            || self.blocks.catalogue.is_superseded(block)
+            || self.blocks.catalogue.is_tail(block)
+        {
             return None;
         }
         Some(key)
@@ -855,14 +859,14 @@ impl Scheduler {
         resolve: impl Fn(u8) -> Option<Places>,
     ) -> Places {
         let mut total = Places::default();
-        for key in &self.eviction_demotes {
-            let Some(store) = self.storing.get(key) else {
+        for key in &self.tier.eviction_demotes {
+            let Some(store) = self.tier.storing.get(key) else {
                 continue;
             };
             if usize::try_from(store.group()).ok() != Some(index) {
                 continue;
             }
-            let Some(class) = self.blocks.class_of(store.block()) else {
+            let Some(class) = self.blocks.catalogue.class_of(store.block()) else {
                 continue;
             };
             if let Some(places) = resolve(class) {
@@ -905,17 +909,17 @@ impl Scheduler {
                 EvictOutcome::Ignored
             };
         };
-        if self.storing.contains_key(&key) {
-            self.eviction_demotes.insert(key);
+        if self.tier.storing.contains_key(&key) {
+            self.tier.eviction_demotes.insert(key);
             return EvictOutcome::Demoting;
         }
-        self.offered.insert(key);
+        self.tier.offered.insert(key);
         self.take(Input::Demote { block });
         let (granted, _) = self.perform();
         if granted > 0 {
             EvictOutcome::Evicted
-        } else if self.storing.contains_key(&key) {
-            self.eviction_demotes.insert(key);
+        } else if self.tier.storing.contains_key(&key) {
+            self.tier.eviction_demotes.insert(key);
             EvictOutcome::Demoting
         } else {
             EvictOutcome::Ignored
@@ -948,15 +952,15 @@ impl Scheduler {
 
         if classes
             .iter()
-            .any(|class| self.overwritten.contains(&class.class))
+            .any(|class| self.arenas.overwritten.contains(&class.class))
         {
             self.ensure_shared_prefix_snapshots_anchored();
         }
         let single_group = self.groups.len() <= 1;
         let contexts = self.serving.contexts();
-        let adopted_holders = &self.adopted_holders;
-        let eviction_demotes = &self.eviction_demotes;
-        let storing = &self.storing;
+        let adopted_holders = &self.handoff.adopted_holders;
+        let eviction_demotes = &self.tier.eviction_demotes;
+        let storing = &self.tier.storing;
         let holders = |key: &Key| adopted_holders.effective_holder_count(contexts, index, key);
         let skip_demoting = |key: &Key| {
             eviction_demotes.contains(key) || storing.get(key).is_some_and(|store| store.demotes())
@@ -987,15 +991,20 @@ impl Scheduler {
             if single_group {
                 limit = limit.min(unheld_for_class);
             }
-            for (block, released) in
-                self.blocks
-                    .oldest_unheld_skipping(class.class, limit, holders, skip_demoting)
-            {
-                let shared_prefix = self.blocks.is_shared_prefix_snapshot(block, holders);
+            for (block, released) in self.blocks.catalogue.oldest_unheld_skipping(
+                class.class,
+                limit,
+                holders,
+                skip_demoting,
+            ) {
+                let shared_prefix = self
+                    .blocks
+                    .catalogue
+                    .is_shared_prefix_snapshot(block, holders);
                 candidates.push(Candidate {
                     block,
                     places: class.places.clone(),
-                    superseded: self.blocks.is_superseded(block),
+                    superseded: self.blocks.catalogue.is_superseded(block),
                     shared_prefix,
                     released,
                 });
@@ -1029,11 +1038,11 @@ impl Scheduler {
         let mut reclaim_offered: Vec<(usize, Places)> = Vec::new();
         for (block, places) in offered {
             if let Some(key) = self.can_demote_on_evict(block) {
-                if self.storing.contains_key(&key) {
-                    self.eviction_demotes.insert(key);
+                if self.tier.storing.contains_key(&key) {
+                    self.tier.eviction_demotes.insert(key);
                     demoted += 1;
                 } else {
-                    self.offered.insert(key);
+                    self.tier.offered.insert(key);
                     self.take(Input::Demote { block });
                     demote_offered.push((block, key, places));
                 }
@@ -1046,15 +1055,15 @@ impl Scheduler {
 
         let mut returned = Places::default();
         for (block, places) in reclaim_offered {
-            if self.blocks.key_of(block).is_none() {
+            if self.blocks.catalogue.key_of(block).is_none() {
                 returned.add_all(&places, 1);
             }
         }
         for (block, key, places) in demote_offered {
-            if self.storing.contains_key(&key) {
-                self.eviction_demotes.insert(key);
+            if self.tier.storing.contains_key(&key) {
+                self.tier.eviction_demotes.insert(key);
                 demoted += 1;
-            } else if self.blocks.key_of(block).is_none() {
+            } else if self.blocks.catalogue.key_of(block).is_none() {
                 returned.add_all(&places, 1);
             }
         }
@@ -1069,7 +1078,7 @@ impl Scheduler {
         );
 
         if !returned.is_empty() {
-            self.reserve.evicted(index, completed, &returned);
+            self.blocks.reserve.evicted(index, completed, &returned);
         }
         evicted.saturating_add(demoted)
     }
@@ -1077,7 +1086,7 @@ impl Scheduler {
     /// The context classes group `index` places pages of, with their pages per size and the
     /// blocks the next `horizon` steps may place; a class of none is left out.
     fn class_rooms(&self, index: usize, horizon: usize) -> Vec<ClassRoom> {
-        let mut classes: Vec<u8> = self.contexts.clone();
+        let mut classes: Vec<u8> = self.arenas.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
         classes

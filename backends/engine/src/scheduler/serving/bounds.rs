@@ -165,7 +165,7 @@ impl Scheduler {
         for (digest, shared) in contexts.tier_blocks() {
             let key = Key(digest.0);
             if hosted_set.insert(key)
-                && let Some(&class) = self.contexts.get(shared.ctx)
+                && let Some(&class) = self.arenas.contexts.get(shared.ctx)
             {
                 let idx = usize::from(class);
                 if hosted_by_class.len() <= idx {
@@ -179,7 +179,7 @@ impl Scheduler {
                 let Some(block) = shared.id else {
                     continue;
                 };
-                let Some(&class) = self.contexts.get(shared.ctx) else {
+                let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
                     continue;
                 };
                 let key = Key(digest.0);
@@ -192,9 +192,10 @@ impl Scheduler {
                 }
                 if unheld_set.contains(&key)
                     && !hosted_set.contains(&key)
-                    && !self.blocks.is_superseded(block)
-                    && !self.blocks.is_tail(block)
+                    && !self.blocks.catalogue.is_superseded(block)
+                    && !self.blocks.catalogue.is_tail(block)
                     && self
+                        .handoff
                         .adopted_holders
                         .effective_holder_count(contexts, group, &key)
                         == 0
@@ -208,11 +209,17 @@ impl Scheduler {
             }
         }
         let import_bytes: u64 = self
+            .handoff
             .importing
             .values()
             .filter_map(|imp| imp.needs.get(&arena).copied())
             .fold(0u64, u64::saturating_add);
-        let shortage_bytes = self.rw_shortage_bytes.get(&arena).copied().unwrap_or(0);
+        let shortage_bytes = self
+            .arenas
+            .rw_shortage_bytes
+            .get(&arena)
+            .copied()
+            .unwrap_or(0);
         let pending_demand =
             u32::try_from(import_bytes.max(shortage_bytes).div_ceil(part)).unwrap_or(u32::MAX);
         let _ = reply.send(TailState {
@@ -242,7 +249,7 @@ impl Scheduler {
     ) {
         let arena = u32::from(region);
         self.end_bounds(Some(arena));
-        let part = self.part_bytes.get(&arena).copied().unwrap_or(0);
+        let part = self.arenas.part_bytes.get(&arena).copied().unwrap_or(0);
         let bytes = u64::from(units).saturating_mul(part);
         let (_, holds) = self.allocator.usage(arena);
         if holds <= bytes {
@@ -274,7 +281,7 @@ impl Scheduler {
         self.end_bounds(Some(arena));
         self.allocator.bound(arena, Some(bytes));
         // The pool has just refused the shrink: it is asked again once places were freed since.
-        self.bounds.push(Bound {
+        self.arenas.bounds.push(Bound {
             arena,
             bytes,
             deadline: None,
@@ -305,12 +312,12 @@ impl Scheduler {
         self.allocator.bound(arena, Some(bytes));
         let mapping = self.running_owners().into_values().collect();
         let held_at_start =
-            if !yields && (!self.hosted.is_empty() || !self.switch_hosted.is_empty()) {
+            if !yields && (!self.tier.hosted.is_empty() || !self.tier.switch_hosted.is_empty()) {
                 self.held_hosted_keys_on_arena(arena)
             } else {
                 HashSet::new()
             };
-        self.bounds.push(Bound {
+        self.arenas.bounds.push(Bound {
             arena,
             bytes,
             deadline: Some(deadline),
@@ -342,10 +349,10 @@ impl Scheduler {
                 if shared.id.is_none() || tier.contains(&digest) {
                     continue;
                 }
-                let Some(&class) = self.contexts.get(shared.ctx) else {
+                let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
                     continue;
                 };
-                if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
+                if !self.tier.hosted.contains(&class) && !self.tier.switch_hosted.contains(&class) {
                     continue;
                 }
                 if !group
@@ -357,6 +364,7 @@ impl Scheduler {
                 }
                 let key = Key(digest.0);
                 if self
+                    .handoff
                     .adopted_holders
                     .effective_holder_count(contexts, group_idx, &key)
                     > 0
@@ -374,7 +382,7 @@ impl Scheduler {
     /// host tier answers the bound as unkept, its requests left running.
     fn begin_yield(&mut self, arena: u32) {
         let running = self.running_owners();
-        let Some(bound) = self.bounds.iter().find(|bound| bound.arena == arena) else {
+        let Some(bound) = self.arenas.bounds.iter().find(|bound| bound.arena == arena) else {
             return;
         };
         let holders = self.holders(bound, &running);
@@ -382,12 +390,17 @@ impl Scheduler {
             // Only cached blocks no request maps lie past the bound: the shrink evicts them.
             return;
         }
-        if self.hosted.is_empty() && self.switch_hosted.is_empty() {
+        if self.tier.hosted.is_empty() && self.tier.switch_hosted.is_empty() {
             self.unkept(arena, holders.len());
             return;
         }
         let keys = self.store_published();
-        if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
+        if let Some(bound) = self
+            .arenas
+            .bounds
+            .iter_mut()
+            .find(|bound| bound.arena == arena)
+        {
             bound.keeping = Some((keys, false));
         }
         self.yield_kept();
@@ -420,7 +433,7 @@ impl Scheduler {
     /// empty so the caller re-runs [`Self::approach_bounds`].
     pub(in crate::scheduler) fn bounds_stored(&mut self, key: &Key, failed: bool) -> bool {
         let mut offload_drained = false;
-        for bound in &mut self.bounds {
+        for bound in &mut self.arenas.bounds {
             if let Some((keys, failure)) = bound.keeping.as_mut()
                 && keys.remove(key)
             {
@@ -439,26 +452,26 @@ impl Scheduler {
     pub(in crate::scheduler) fn yield_kept(&mut self) {
         let running = self.running_owners();
         let mut unkept = Vec::new();
-        for index in 0..self.bounds.len() {
-            let Some((keys, failed)) = &self.bounds[index].keeping else {
+        for index in 0..self.arenas.bounds.len() {
+            let Some((keys, failed)) = &self.arenas.bounds[index].keeping else {
                 continue;
             };
             if !keys.is_empty() {
                 continue;
             }
             let failed = *failed;
-            let holders = self.holders(&self.bounds[index], &running);
-            self.bounds[index].keeping = None;
+            let holders = self.holders(&self.arenas.bounds[index], &running);
+            self.arenas.bounds[index].keeping = None;
             if failed {
-                unkept.push((self.bounds[index].arena, holders.len()));
+                unkept.push((self.arenas.bounds[index].arena, holders.len()));
                 continue;
             }
             tracing::info!(
-                arena = self.bounds[index].arena,
+                arena = self.arenas.bounds[index].arena,
                 requests = holders.len(),
                 "the requests past a bound give way, their KV kept in the host tier"
             );
-            self.yielding.extend(holders);
+            self.exec.yielding.extend(holders);
         }
         for (arena, requests) in unkept {
             self.unkept(arena, requests);
@@ -468,10 +481,15 @@ impl Scheduler {
     /// Ends the bound of `arena` as unkept ([`Bounded::Unkept`]): `requests` running requests hold
     /// pages past it and the host tier cannot keep their KV.
     fn unkept(&mut self, arena: u32, requests: usize) {
-        let Some(position) = self.bounds.iter().position(|bound| bound.arena == arena) else {
+        let Some(position) = self
+            .arenas
+            .bounds
+            .iter()
+            .position(|bound| bound.arena == arena)
+        else {
             return;
         };
-        let bound = self.bounds.remove(position);
+        let bound = self.arenas.bounds.remove(position);
         self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
         // A yielding bound is a `Message::Bound`'s, which always has a reply.
@@ -491,17 +509,17 @@ impl Scheduler {
         &mut self,
         freed: Option<&[storage::runtime::Page]>,
     ) {
-        if self.bounds.is_empty() {
+        if self.arenas.bounds.is_empty() {
             return;
         }
         let running = self.running_owners();
         let mut index = 0;
-        while index < self.bounds.len() {
+        while index < self.arenas.bounds.len() {
             let (arena, bytes, is_bound, yields) = (
-                self.bounds[index].arena,
-                self.bounds[index].bytes,
-                self.bounds[index].reply.is_some(),
-                self.bounds[index].yields,
+                self.arenas.bounds[index].arena,
+                self.arenas.bounds[index].bytes,
+                self.arenas.bounds[index].reply.is_some(),
+                self.arenas.bounds[index].yields,
             );
             let part = self.part(arena);
             let (reach_bytes, _) = self.allocator.reach(arena);
@@ -513,12 +531,12 @@ impl Scheduler {
                         .iter()
                         .any(|p| p.arena == arena && p.offset.saturating_add(p.bytes) > bytes);
                     let unit_dropped = reach_bytes <= bytes
-                        || reach_units < self.bounds[index].last_resize_reach_units;
+                        || reach_units < self.arenas.bounds[index].last_resize_reach_units;
                     any_past && unit_dropped
                 }
                 Some(pages) => !pages.is_empty(),
             };
-            self.bounds[index].freed |= freed_relevant;
+            self.arenas.bounds[index].freed |= freed_relevant;
 
             // A running request's own page past the bound leaves only as the request ends or gives
             // way; every other place past it is a cached block or another holder's page. Submit
@@ -535,7 +553,7 @@ impl Scheduler {
             // instance dual-arena publishes into `ImmutableArena`). Always relist after a
             // shrinking bound so the machine forgets evicted blocks before later maps pin them.
             let cached = past > 0 || bytes < self.allocator.bytes(arena);
-            if !self.bounds[index].freed || self.resizing(arena) {
+            if !self.arenas.bounds[index].freed || self.resizing(arena) {
                 index += 1;
                 continue;
             }
@@ -546,20 +564,25 @@ impl Scheduler {
             // local `past > 0`) so blocks placed by dual-arena publish or an earlier epoch past
             // `bytes` are also protected before `evict_past`.
             if is_bound && !yields && cached {
-                if !self.bounds[index].offloading.is_empty() {
+                if !self.arenas.bounds[index].offloading.is_empty() {
                     index += 1;
                     continue;
                 }
-                if !self.bounds[index].held_at_start.is_empty() {
-                    if self.hosted.is_empty() && self.switch_hosted.is_empty() {
-                        self.bounds[index].held_at_start.clear();
+                if !self.arenas.bounds[index].held_at_start.is_empty() {
+                    if self.tier.hosted.is_empty() && self.tier.switch_hosted.is_empty() {
+                        self.arenas.bounds[index].held_at_start.clear();
                     } else if self.offload_unheld_bound_blocks(arena) {
                         index += 1;
                         continue;
                     }
                 }
             }
-            if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
+            if let Some(bound) = self
+                .arenas
+                .bounds
+                .iter_mut()
+                .find(|bound| bound.arena == arena)
+            {
                 bound.freed = false;
                 bound.last_resize_reach_units = reach_units;
             }
@@ -572,10 +595,15 @@ impl Scheduler {
     /// (`holder_count == 0`) and not yet in the host tier via `Input::Store`, returning `true` if
     /// any host stores are now in flight and `Request::Resize` should wait for them to settle.
     fn offload_unheld_bound_blocks(&mut self, arena: u32) -> bool {
-        let Some(pos) = self.bounds.iter().position(|bound| bound.arena == arena) else {
+        let Some(pos) = self
+            .arenas
+            .bounds
+            .iter()
+            .position(|bound| bound.arena == arena)
+        else {
             return false;
         };
-        let tracked = self.bounds[pos].held_at_start.clone();
+        let tracked = self.arenas.bounds[pos].held_at_start.clone();
         let contexts = self.serving.contexts();
         let tier: HashSet<hlse_core::key::Key> =
             contexts.tier_blocks().map(|(digest, _)| digest).collect();
@@ -593,6 +621,7 @@ impl Scheduler {
                     continue;
                 }
                 let holders = self
+                    .handoff
                     .adopted_holders
                     .effective_holder_count(contexts, group_idx, &key);
                 resident
@@ -620,14 +649,19 @@ impl Scheduler {
                 continue;
             }
             prune.push(key);
-            if self.storing.contains_key(&key) {
+            if self.tier.storing.contains_key(&key) {
                 waiting.insert(key);
             } else {
                 to_store.push((block, key));
             }
         }
 
-        if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
+        if let Some(bound) = self
+            .arenas
+            .bounds
+            .iter_mut()
+            .find(|bound| bound.arena == arena)
+        {
             for key in prune {
                 bound.held_at_start.remove(&key);
             }
@@ -635,7 +669,7 @@ impl Scheduler {
         if !to_store.is_empty() {
             let mut issued = HashSet::new();
             for (block, key) in to_store {
-                self.offered.insert(key);
+                self.tier.offered.insert(key);
                 self.take(hlse_core::serving::Input::Store { block });
             }
             self.perform_into(Some(&mut issued));
@@ -645,7 +679,12 @@ impl Scheduler {
         if waiting.is_empty() {
             return false;
         }
-        if let Some(bound) = self.bounds.iter_mut().find(|bound| bound.arena == arena) {
+        if let Some(bound) = self
+            .arenas
+            .bounds
+            .iter_mut()
+            .find(|bound| bound.arena == arena)
+        {
             bound.offloading.extend(waiting);
         }
         true
@@ -654,14 +693,19 @@ impl Scheduler {
     /// A `Resized` stated that arena `arena` takes `bytes`: its bound, when they are within it,
     /// is reached and answered; otherwise the bound waits for the next freed places.
     pub(in crate::scheduler) fn bound_resized(&mut self, arena: u32, bytes: u64) {
-        let Some(position) = self.bounds.iter().position(|bound| bound.arena == arena) else {
+        let Some(position) = self
+            .arenas
+            .bounds
+            .iter()
+            .position(|bound| bound.arena == arena)
+        else {
             return;
         };
-        if bytes > self.bounds[position].bytes {
+        if bytes > self.arenas.bounds[position].bytes {
             self.approach_bounds(Some(&[]));
             return;
         }
-        let bound = self.bounds.remove(position);
+        let bound = self.arenas.bounds.remove(position);
         self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
         if let Some(reply) = bound.reply {
@@ -675,14 +719,14 @@ impl Scheduler {
     pub(in crate::scheduler) fn expire_bounds(&mut self) {
         let now = self.clock.now();
         let expired = |bound: &Bound| bound.deadline.is_some_and(|deadline| deadline <= now);
-        if !self.bounds.iter().any(expired) {
+        if !self.arenas.bounds.iter().any(expired) {
             return;
         }
         let running = self.running_owners();
-        let (expired, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.bounds)
+        let (expired, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.arenas.bounds)
             .into_iter()
             .partition(expired);
-        self.bounds = kept;
+        self.arenas.bounds = kept;
         for bound in expired {
             self.sync_expand_bound(bound.arena);
             // Only a bound with a deadline expires, and each such bound has a reply.
@@ -709,10 +753,10 @@ impl Scheduler {
     /// Ends the bound of `arena`, or every bound (`None`), answering each with the units its
     /// region holds: a drain, or a new quota of the region, ended it.
     pub(in crate::scheduler) fn end_bounds(&mut self, arena: Option<u32>) {
-        let (ended, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.bounds)
+        let (ended, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.arenas.bounds)
             .into_iter()
             .partition(|bound| arena.is_none_or(|arena| bound.arena == arena));
-        self.bounds = kept;
+        self.arenas.bounds = kept;
         for bound in ended {
             self.sync_expand_bound(bound.arena);
             self.allocator.bound(bound.arena, None);
@@ -731,10 +775,11 @@ impl Scheduler {
         let Some(group) = self.groups.get(index) else {
             return false;
         };
-        self.contexts.iter().any(|&class| {
+        self.arenas.contexts.iter().any(|&class| {
             group.regions(class).iter().any(|&region| {
                 let arena = self.arena(region);
-                self.bounds
+                self.arenas
+                    .bounds
                     .iter()
                     .any(|bound| bound.arena == arena && bound.reply.is_some())
             })
@@ -754,10 +799,10 @@ impl Scheduler {
             return false;
         };
         let builtin = self.allocator.uses_builtin();
-        self.contexts.iter().any(|&class| {
+        self.arenas.contexts.iter().any(|&class| {
             group.regions(class).iter().any(|&region| {
                 let arena = self.arena(region);
-                self.bounds.iter().any(|bound| {
+                self.arenas.bounds.iter().any(|bound| {
                     bound.arena == arena && bound.reply.is_some() && (bound.yields || !builtin)
                 })
             })
@@ -767,7 +812,8 @@ impl Scheduler {
     /// Active `Message::Bound` (`reply.is_some()`, excluding `hold_shrink`) byte limits as
     /// `(arena, bound_bytes)`.
     pub(super) fn active_bounds(&self) -> Vec<(u32, u64)> {
-        self.bounds
+        self.arenas
+            .bounds
             .iter()
             .filter(|bound| bound.reply.is_some())
             .map(|bound| (bound.arena, bound.bytes))
@@ -776,29 +822,38 @@ impl Scheduler {
 
     /// The earliest deadline of a bound still owed.
     pub(in crate::scheduler) fn bounds_due(&self) -> Option<Instant> {
-        self.bounds.iter().filter_map(|bound| bound.deadline).min()
+        self.arenas
+            .bounds
+            .iter()
+            .filter_map(|bound| bound.deadline)
+            .min()
     }
 
     /// Synchronizes whether `arena` currently holds any active `Bound` into
     /// [`hlse_core::buffer_pool::DualExpandPolicy`].
     fn sync_expand_bound(&mut self, arena: u32) {
-        let bounded = self.bounds.iter().any(|bound| bound.arena == arena);
+        let bounded = self.arenas.bounds.iter().any(|bound| bound.arena == arena);
         self.expand_take(hlse_core::buffer_pool::ExpandInput::SetBounded { arena, bounded });
     }
 
     /// The owner of every running request the scheduler holds, with its request. A preempted
     /// request holds no place until it resumes, and is none.
     fn running_owners(&self) -> HashMap<OwnerId, RequestId> {
-        self.cache
+        self.requests
             .iter()
-            .filter(|(id, entry)| !entry.ended && !self.preempted.contains(*id))
+            .filter(|(id, entry)| !entry.delivery.ended && !self.requests.preempted.contains(*id))
             .filter_map(|(id, entry)| entry.owner.map(|(owner, _)| (owner, *id)))
             .collect()
     }
 
     /// The part bytes of arena `arena`: what its units are stated in (at least one).
     pub(in crate::scheduler) fn part(&self, arena: u32) -> u64 {
-        self.part_bytes.get(&arena).copied().unwrap_or(0).max(1)
+        self.arenas
+            .part_bytes
+            .get(&arena)
+            .copied()
+            .unwrap_or(0)
+            .max(1)
     }
 
     /// The units `bytes` of arena `arena` hold.
@@ -1235,9 +1290,9 @@ mod tests {
                  stamped={:?}, submitted_left={}, stopped={}, view={:?}, bounds_len={}",
                 stamped.lock().unwrap(),
                 submitted.lock().unwrap().len(),
-                sched.stopped,
+                sched.lifecycle.stopped,
                 sched.serving.view(req_id),
-                sched.bounds.len(),
+                sched.arenas.bounds.len(),
             );
         }
         sched.step();

@@ -54,7 +54,8 @@ impl Scheduler {
     /// Updates the interval's peak batches in flight after a group admits a batch to its
     /// executor (`Scheduler::submit_queued`).
     pub(super) fn record_batches_in_flight(&mut self) {
-        self.stats.peak_batches_in_flight = self
+        self.obs.stats.peak_batches_in_flight = self
+            .obs
             .stats
             .peak_batches_in_flight
             .max(self.batches_in_flight());
@@ -67,10 +68,10 @@ impl Scheduler {
     pub(super) fn count_submitted(&mut self, batch: &ScheduleOutput, formed: Instant) {
         let calls = batch.requests.len() as u64;
         let waited = micros(formed.elapsed());
-        add(&mut self.stats.step_counter, 1);
+        add(&mut self.obs.stats.step_counter, 1);
         self.record_batches_in_flight();
 
-        let domain = &mut self.stats.domain_stats[domain_of(&batch.shape)];
+        let domain = &mut self.obs.stats.domain_stats[domain_of(&batch.shape)];
         add(&mut domain.launched_calls, calls);
         add(&mut domain.active_credits, calls);
         domain.peak_credits = domain.peak_credits.max(domain.active_credits);
@@ -97,7 +98,7 @@ impl Scheduler {
             .filter(|call| call.error_code == Some(ErrorCode::NumericalFault))
             .count() as u64;
 
-        let domain = &mut self.stats.domain_stats[domain_of(&batch.shape)];
+        let domain = &mut self.obs.stats.domain_stats[domain_of(&batch.shape)];
         add(&mut domain.completed_calls, calls);
         add(&mut domain.error_calls, failed);
         add(&mut domain.reclaimed_credits, calls);
@@ -120,7 +121,7 @@ impl Scheduler {
             .into_iter()
             .fold(timing.queued_us, u64::saturating_add);
 
-        let stats = &mut self.stats;
+        let stats = &mut self.obs.stats;
         add(&mut stats.numerical_faults, faulted);
         add(&mut stats.batch_count, 1);
         add(&mut stats.batch_tokens, tokens);
@@ -135,7 +136,8 @@ impl Scheduler {
     /// credit, but the copies it ran are observed with its output and with no other.
     pub(super) fn count_observed(&mut self, output: &BatchOutput) {
         if let Some(forward) = &output.forward_stats {
-            self.stats
+            self.obs
+                .stats
                 .worker_forward_stats
                 .get_or_insert_with(ForwardStats::default)
                 .merge(forward);
@@ -172,6 +174,7 @@ impl Scheduler {
         let accepted = (call.tokens.len() as u64).saturating_sub(1).min(drafts);
 
         let forward = self
+            .obs
             .stats
             .worker_forward_stats
             .get_or_insert_with(ForwardStats::default);
@@ -188,7 +191,7 @@ impl Scheduler {
     /// Counts `calls` rows set aside from the step's answer because the buffer pool had not
     /// placed their blocks in time ([`Scheduler::defer_withheld`]).
     pub(super) fn count_left_out(&mut self, calls: u64) {
-        add(&mut self.stats.calls_without_blocks, calls);
+        add(&mut self.obs.stats.calls_without_blocks, calls);
     }
 
     /// Counts the admission of request `id` at `at`: its wait from arrival, the prefix query of its
@@ -197,14 +200,14 @@ impl Scheduler {
     /// reached (`CacheResume::num_computed_tokens`), what of them its hit does not find being
     /// counted once the hit is known ([`Scheduler::count_recomputed`]).
     pub(super) fn count_admitted(&mut self, id: RequestId, at: Instant) {
-        let Some(entry) = self.cache.get(&id) else {
+        let Some(entry) = self.requests.get(&id) else {
             return;
         };
-        let waited = micros(at.saturating_duration_since(entry.arrival));
+        let waited = micros(entry.timing.wait_at(at));
         let query = entry.prompt.len().saturating_sub(1) as u64;
         let resumed = u64::from(recorded_position(entry));
 
-        let stats = &mut self.stats;
+        let stats = &mut self.obs.stats;
         add(&mut stats.num_admitted_reqs, 1);
         add(&mut stats.queue_wait_us_total, waited);
         stats.max_queue_wait_us = stats.max_queue_wait_us.max(waited);
@@ -216,11 +219,11 @@ impl Scheduler {
     /// them) that its admission's hit did not find, which it computes again
     /// (`recomputed_tokens`): called once, when the request is scheduled and its hit is known.
     pub(super) fn count_recomputed(&mut self, id: RequestId) {
-        let Some(entry) = self.cache.get(&id) else {
+        let Some(entry) = self.requests.get(&id) else {
             return;
         };
-        let recomputed = recorded_position(entry).saturating_sub(entry.cached);
-        add(&mut self.stats.recomputed_tokens, u64::from(recomputed));
+        let recomputed = recorded_position(entry).saturating_sub(entry.binding.cached);
+        add(&mut self.obs.stats.recomputed_tokens, u64::from(recomputed));
     }
 
     /// Counts the `tokens` tokens the machine committed to request `id` in one step, as vLLM's
@@ -229,19 +232,19 @@ impl Scheduler {
     /// it too), and the step that commits a request's first token in any of its lives counts its
     /// prompt. A warm-up request is the engine's own and counts nothing.
     pub(super) fn count_committed(&mut self, id: RequestId, tokens: usize) {
-        let Some(entry) = self.cache.get_mut(&id) else {
+        let Some(entry) = self.requests.get_mut(&id) else {
             return;
         };
-        if entry.warm_up {
+        if entry.delivery.warm_up {
             return;
         }
 
         // A continuation (a resumed or handed-off request) carries what its earlier lives
         // generated, and the life that committed the first of them counted the prompt.
-        if !std::mem::replace(&mut entry.prompt_counted, true) {
-            add(&mut self.committed.prompt, entry.prompt.len() as u64);
+        if entry.delivery.count_prompt_once() {
+            add(&mut self.obs.committed.prompt, entry.prompt.len() as u64);
         }
-        add(&mut self.committed.generation, tokens as u64);
+        add(&mut self.obs.committed.generation, tokens as u64);
     }
 
     /// Counts a handoff's import the buffer pool answered: `Some(blocks)` for one that filled
@@ -250,22 +253,22 @@ impl Scheduler {
     pub(super) fn count_import(&mut self, imported: Option<u64>) {
         match imported {
             Some(blocks) => {
-                add(&mut self.stats.imports, 1);
-                add(&mut self.stats.imported_blocks, blocks);
+                add(&mut self.obs.stats.imports, 1);
+                add(&mut self.obs.stats.imported_blocks, blocks);
             }
-            None => add(&mut self.stats.failed_imports, 1),
+            None => add(&mut self.obs.stats.failed_imports, 1),
         }
     }
 
     /// Counts a running request preempted for room: it gave back every page it held and waits, with
     /// its record, to be resumed.
     pub(super) fn count_preempted(&mut self) {
-        add(&mut self.stats.preempted_requests, 1);
+        add(&mut self.obs.stats.preempted_requests, 1);
     }
 
     /// Counts `blocks` cached blocks evicted from an arena of this scheduler's.
     pub(super) fn count_evicted(&mut self, blocks: usize) {
-        add(&mut self.stats.evicted_blocks, blocks as u64);
+        add(&mut self.obs.stats.evicted_blocks, blocks as u64);
     }
 
     /// The batches the scheduler's groups hold in flight now.
@@ -287,7 +290,7 @@ impl Scheduler {
         // Bytes of the unheld blocks, per arena.
         let mut unheld_bytes: HashMap<u32, u64> = HashMap::new();
         for (index, group) in self.groups.iter().enumerate() {
-            for (ctx, &class) in self.contexts.iter().enumerate() {
+            for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
                 let unheld = self.effective_unheld_named_count(index, ctx) as u64;
                 if unheld == 0 {
                     continue;
@@ -312,7 +315,13 @@ impl Scheduler {
         unheld_bytes
             .into_iter()
             .map(|(arena, bytes)| {
-                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+                let part = self
+                    .arenas
+                    .part_bytes
+                    .get(&arena)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(1);
                 bytes.div_ceil(part)
             })
             .fold(0, u64::saturating_add)
@@ -320,7 +329,7 @@ impl Scheduler {
 
     /// When the next report is due: the loop need not wake for statistics before it.
     pub(super) fn stats_due(&self) -> Instant {
-        self.published + self.config.report_period
+        self.obs.published + self.policy.config.report_period
     }
 
     /// Sends the interval's report as [`Output::Stats`] once a report period has passed since the
@@ -338,23 +347,29 @@ impl Scheduler {
     /// `End::Handed`) so overlapping predecessor and successor schedulers publish updated
     /// `num_running_reqs` immediately rather than skewing across independent report periods.
     pub(super) fn publish_stats_now(&mut self, now: Instant) {
-        self.stats_dirty = false;
+        self.obs.stats_dirty = false;
 
         // The interval's counts leave in the report; the lifetime values carry into the next.
-        let mut report = std::mem::replace(&mut self.stats, empty());
-        self.published = now;
-        self.stats.step_counter = report.step_counter;
-        self.stats.max_queue_wait_us = report.max_queue_wait_us;
-        for (next, ended) in self.stats.domain_stats.iter_mut().zip(&report.domain_stats) {
+        let mut report = std::mem::replace(&mut self.obs.stats, empty());
+        self.obs.published = now;
+        self.obs.stats.step_counter = report.step_counter;
+        self.obs.stats.max_queue_wait_us = report.max_queue_wait_us;
+        for (next, ended) in self
+            .obs
+            .stats
+            .domain_stats
+            .iter_mut()
+            .zip(&report.domain_stats)
+        {
             next.active_credits = ended.active_credits;
             next.peak_credits = ended.peak_credits;
         }
 
         // The gauges as they are now, and the lifetime counts the scheduler keeps elsewhere.
         report.batches_in_flight = self.batches_in_flight();
-        self.stats.peak_batches_in_flight = report.batches_in_flight;
+        self.obs.stats.peak_batches_in_flight = report.batches_in_flight;
         report.num_running_reqs = self.serving.held().len() as u64;
-        report.num_waiting_reqs = self.waiting.len() as u64;
+        report.num_waiting_reqs = self.requests.waiting.len() as u64;
         let device = self.arenas(runtime::Medium::Device);
         let host = self.arenas(runtime::Medium::Host);
         report.device_pages = self.pages(&device);
@@ -370,12 +385,13 @@ impl Scheduler {
             .queue_wait_us_total
             .checked_div(report.num_admitted_reqs)
             .unwrap_or(0);
-        report.steps = self.step;
+        report.steps = self.exec.step;
         // The interval ran under the step values the scheduler last read.
-        report.revision = self.budget.revision;
+        report.revision = self.policy.budget.revision;
         report.schedule_calls = self.schedule.calls;
         // What the engine's packages wrote leaves with the first scheduler's report after it.
         report.samples = self
+            .obs
             .store
             .take()
             .into_iter()
@@ -391,7 +407,7 @@ impl Scheduler {
         // first scheduler's report after them (`cost`).
         report
             .samples
-            .extend(std::mem::take(&mut self.committed).samples());
+            .extend(std::mem::take(&mut self.obs.committed).samples());
         report.samples.extend(self.ledger.samples());
         report.samples.extend(self.schedule.boundary_samples());
         report.samples.extend(super::cost::ROUTES.samples());
@@ -421,7 +437,8 @@ impl Scheduler {
             .flat_map(|group| group.layout.regions.iter().flatten())
             .copied()
             .filter(|&region| {
-                self.layout_regions
+                self.arenas
+                    .layout_regions
                     .get(usize::from(region))
                     .is_some_and(|tier| *tier == medium)
             })
@@ -435,7 +452,7 @@ impl Scheduler {
     /// The prompt tokens no step has computed yet, over the waiting requests and those the
     /// machine holds.
     fn queued_tokens(&self) -> u64 {
-        self.cache
+        self.requests
             .iter()
             .map(|(id, entry)| {
                 let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
@@ -456,12 +473,18 @@ impl Scheduler {
                     continue;
                 }
                 counted_rw.push(rw);
-                let part = self.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+                let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
                 let (held, bytes) = self.joint_usage(rw);
                 pages.capacity += bytes / part;
                 pages.used += held.div_ceil(part);
             } else {
-                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+                let part = self
+                    .arenas
+                    .part_bytes
+                    .get(&arena)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(1);
                 let (held, bytes) = self.allocator.usage(arena);
                 pages.capacity += bytes / part;
                 pages.used += held.div_ceil(part);

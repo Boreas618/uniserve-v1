@@ -48,8 +48,15 @@ impl Scheduler {
         }
         // A request of the daemon that takes the id of a warm-up request the scheduler holds is
         // a request of its own: it arrives once the warm-up request is forgotten.
-        if !warm_up && self.cache.get(&id).is_some_and(|entry| entry.warm_up) {
-            self.behind_warm_up.push((input, window, conditions));
+        if !warm_up
+            && self
+                .requests
+                .get(&id)
+                .is_some_and(|entry| entry.delivery.warm_up)
+        {
+            self.requests
+                .behind_warm_up
+                .push((input, window, conditions));
             return;
         }
         // Every kind of request the daemon routes is matched here: a media request takes the
@@ -63,13 +70,13 @@ impl Scheduler {
         };
         let mut entry = Entry::new(
             *request,
-            self.epoch,
+            self.policy.epoch,
             self.clock.now(),
             window.get(),
             warm_up,
         );
         let laid = self.lay_out_images(&mut entry);
-        let refusal = if let Some(drain) = &self.draining {
+        let refusal = if let Some(drain) = &self.lifecycle.draining {
             // A drain admits nothing: the request continues elsewhere, having computed nothing.
             Some(super::super::types::migratable(drain.cause))
         } else if let Err(message) = laid.and_then(|()| self.validate(&entry)) {
@@ -78,15 +85,16 @@ impl Scheduler {
                 message,
             })
         } else if self
+            .policy
             .budget
             .queued
-            .is_some_and(|bound| self.waiting.len() >= bound)
+            .is_some_and(|bound| self.requests.waiting.len() >= bound)
         {
             Some(Event::Rejected {
                 kind: RejectionKind::Overloaded,
                 message: QUEUE_FULL.to_owned(),
             })
-        } else if self.cache.contains_key(&id) {
+        } else if self.requests.contains_key(&id) {
             Some(Event::Rejected {
                 kind: RejectionKind::Invalid,
                 message: format!("request {} is served already", id.0),
@@ -112,19 +120,21 @@ impl Scheduler {
             let contexts = self.serving.contexts();
             let version = contexts.version();
             let decls: Arc<[ContextDecl]> = contexts.decls().into();
-            let cache = &self.cache;
+            let cache = &self.requests;
             self.chains.hash(
-                id,
-                salt,
-                entry.prompt.clone(),
-                self.block_size,
-                version,
-                decls,
+                super::super::chains::HashJob {
+                    id,
+                    salt,
+                    prompt: entry.prompt.clone(),
+                    block_size: self.arenas.block_size,
+                    version,
+                    decls,
+                },
                 |held| cache.contains_key(held),
             );
         }
-        let _ = self.cache.insert(id, entry);
-        self.waiting.push_back(id);
+        let _ = self.requests.insert(id, entry);
+        self.requests.waiting.push_back(id);
     }
 
     /// Anchors any overwritten snapshot at a shared-prefix branch boundary of `chain` (where at
@@ -143,7 +153,7 @@ impl Scheduler {
         home: usize,
         chain: &hlse_core::contexts::Chained,
     ) {
-        if self.overwritten.is_empty() {
+        if self.arenas.overwritten.is_empty() {
             return;
         }
         let Some(first_appended) = self.first_appended() else {
@@ -156,10 +166,16 @@ impl Scheduler {
             return;
         }
         let overwritten_ctxs: Vec<(usize, u8)> = self
+            .arenas
             .contexts
             .iter()
             .enumerate()
-            .filter_map(|(ctx, &class)| self.overwritten.contains(&class).then_some((ctx, class)))
+            .filter_map(|(ctx, &class)| {
+                self.arenas
+                    .overwritten
+                    .contains(&class)
+                    .then_some((ctx, class))
+            })
             .collect();
         if overwritten_ctxs.is_empty() {
             return;
@@ -173,9 +189,10 @@ impl Scheduler {
             for (digest, shared) in contexts.tier_blocks() {
                 tier_keys.insert(storage::Key(digest.0));
                 if self
+                    .arenas
                     .contexts
                     .get(shared.ctx)
-                    .is_some_and(|class| self.overwritten.contains(class))
+                    .is_some_and(|class| self.arenas.overwritten.contains(class))
                 {
                     tier_overwritten_ctxs.insert(shared.ctx);
                 }
@@ -185,7 +202,7 @@ impl Scheduler {
         let len = app_digests.len();
         let mut prev_holders = 0usize;
         for (idx, digest) in app_digests.iter().enumerate() {
-            let h = self.adopted_holders.effective_holder_count(
+            let h = self.handoff.adopted_holders.effective_holder_count(
                 contexts,
                 home,
                 &storage::Key(digest.0),
@@ -210,13 +227,15 @@ impl Scheduler {
                 if let Some(snap) = chain.snapshot_digest(ver, ctx, exact_k) {
                     let exact_snap_key = storage::Key(snap.0);
                     anchors.push((exact_snap_key, exact_app_key));
-                    if self.blocks.id_of(&exact_snap_key).is_some()
+                    if self.blocks.catalogue.id_of(&exact_snap_key).is_some()
                         || tier_keys.contains(&exact_snap_key)
                     {
                         continue;
                     }
                 }
-                if self.blocks.class_count(class) == 0 && !tier_overwritten_ctxs.contains(&ctx) {
+                if self.blocks.catalogue.class_count(class) == 0
+                    && !tier_overwritten_ctxs.contains(&ctx)
+                {
                     continue;
                 }
                 // Walk downward from `boundary_idx` to locate the deepest actually-resident
@@ -226,7 +245,9 @@ impl Scheduler {
                         continue;
                     };
                     let snap_key = storage::Key(snap.0);
-                    if self.blocks.id_of(&snap_key).is_some() || tier_keys.contains(&snap_key) {
+                    if self.blocks.catalogue.id_of(&snap_key).is_some()
+                        || tier_keys.contains(&snap_key)
+                    {
                         anchors.push((snap_key, storage::Key(app_digests[k - 1].0)));
                         break;
                     }
@@ -234,9 +255,10 @@ impl Scheduler {
             }
         }
         for (snap_key, app_key) in anchors {
-            self.blocks.anchor_snapshot(snap_key, app_key);
+            self.blocks.catalogue.anchor_snapshot(snap_key, app_key);
         }
         self.blocks
+            .catalogue
             .prune_snapshot_anchors(|key| tier_keys.contains(key));
     }
 
@@ -248,10 +270,10 @@ impl Scheduler {
     /// Deduplicates running requests by their deepest shared appended-block leaf (`holders >= 2`)
     /// via binary search so `N` lanes sharing a common prefix hash at most one representative.
     pub(super) fn ensure_shared_prefix_snapshots_anchored(&mut self) {
-        if !std::mem::take(&mut self.shared_snapshot_anchors_dirty) {
+        if !std::mem::take(&mut self.blocks.shared_snapshot_anchors_dirty) {
             return;
         }
-        if self.overwritten.is_empty() || self.block_size == 0 {
+        if self.arenas.overwritten.is_empty() || self.arenas.block_size == 0 {
             return;
         }
         let Some(first_appended) = self.first_appended() else {
@@ -261,21 +283,22 @@ impl Scheduler {
         let mut reps: Vec<(usize, RequestId, usize)> = Vec::new();
         {
             let contexts = self.serving.contexts();
-            for (&id, &home) in &self.homes {
-                let Some(entry) = self.cache.get(&id) else {
+            for (&id, &home) in &self.requests.homes {
+                let Some(entry) = self.requests.get(&id) else {
                     continue;
                 };
-                if entry.ended {
+                if entry.delivery.ended {
                     continue;
                 }
-                let prompt_blocks = entry.prompt.len() / self.block_size;
+                let prompt_blocks = entry.prompt.len() / self.arenas.block_size;
                 if prompt_blocks == 0 {
                     continue;
                 }
-                let Some(&block0) = entry.shared.get(&(first_appended, 0)) else {
+                let Some(&block0) = entry.binding.shared.get(&(first_appended, 0)) else {
                     continue;
                 };
                 if self
+                    .handoff
                     .adopted_holders
                     .effective_holder_count(contexts, home, &block0)
                     < 2
@@ -286,18 +309,23 @@ impl Scheduler {
                 let mut hi = prompt_blocks;
                 while lo + 1 < hi {
                     let mid = lo + (hi - lo) / 2;
-                    let shared = entry.shared.get(&(first_appended, mid)).is_some_and(|key| {
-                        self.adopted_holders
-                            .effective_holder_count(contexts, home, key)
-                            >= 2
-                    });
+                    let shared = entry
+                        .binding
+                        .shared
+                        .get(&(first_appended, mid))
+                        .is_some_and(|key| {
+                            self.handoff
+                                .adopted_holders
+                                .effective_holder_count(contexts, home, key)
+                                >= 2
+                        });
                     if shared {
                         lo = mid;
                     } else {
                         hi = mid;
                     }
                 }
-                if let Some(&leaf_key) = entry.shared.get(&(first_appended, lo))
+                if let Some(&leaf_key) = entry.binding.shared.get(&(first_appended, lo))
                     && seen_leaves.insert((home, leaf_key))
                 {
                     reps.push((home, id, lo));
@@ -315,14 +343,14 @@ impl Scheduler {
             // rather than the entire unshared suffix of the representative's prompt.
             let prefix_tokens = lo
                 .saturating_add(1)
-                .saturating_mul(self.block_size)
+                .saturating_mul(self.arenas.block_size)
                 .saturating_add(max_after);
             let inputs: Vec<_> = self
                 .image_inputs(id, home)
                 .into_iter()
                 .filter(|p| p.offset + p.length <= prefix_tokens)
                 .collect();
-            let Some((salt_bytes, prompt)) = self.cache.get(&id).map(|entry| {
+            let Some((salt_bytes, prompt)) = self.requests.get(&id).map(|entry| {
                 let len = prefix_tokens.min(entry.prompt.len());
                 (
                     salt(&self.key_root(home), &entry.input),
@@ -335,7 +363,7 @@ impl Scheduler {
                 salt_bytes,
                 prompt,
                 inputs,
-                self.block_size,
+                self.arenas.block_size,
                 ver,
                 &decls,
             ) {
@@ -355,7 +383,7 @@ impl Scheduler {
         // numbered from the bottom, never reach.
         let id = (0..u64::MAX)
             .map(|offset| RequestId(u64::MAX - offset))
-            .find(|id| !self.cache.contains_key(id));
+            .find(|id| !self.requests.contains_key(id));
         let Some(id) = id else {
             return;
         };
@@ -382,21 +410,21 @@ impl Scheduler {
             return Err(format!("invalid generation request: {error:?}"));
         }
         self.validate_images(entry)?;
-        if let Err(feature) = self.limits.covers(self.required_features(entry)) {
+        if let Err(feature) = self.policy.limits.covers(self.required_features(entry)) {
             return Err(format!(
                 "generation request requires worker feature `{feature}`, but the worker does \
                  not support it"
             ));
         }
-        if entry.prompt.is_empty() || entry.prompt.len() >= self.max_len {
+        if entry.prompt.is_empty() || entry.prompt.len() >= self.policy.max_len {
             return Err(format!(
                 "a {}-token context does not fit a sequence of at most {} tokens",
                 entry.prompt.len(),
-                self.max_len
+                self.policy.max_len
             ));
         }
         request
-            .validate_resources(&self.limits)
+            .validate_resources(&self.policy.limits)
             .map_err(|error| format!("invalid generation resource requirements: {error}"))
     }
 
@@ -406,7 +434,10 @@ impl Scheduler {
     /// decision, which lends them to the schedule and admits those its answer names, in its order
     /// ([`Scheduler::enter_named`]).
     pub(in crate::scheduler) fn admit(&mut self) {
-        if self.waiting.is_empty() || self.paused || self.draining.is_some() {
+        if self.requests.waiting.is_empty()
+            || self.lifecycle.paused
+            || self.lifecycle.draining.is_some()
+        {
             return;
         }
         // Finish any wave-streamed unlisted-block forgets before a waiting arrival reads the
@@ -414,7 +445,7 @@ impl Scheduler {
         self.flush_pending_forgets_all();
         // The catalogue asked at the scheduler's construction is not answered yet: a request
         // admitted now would compute what the pool holds cached ([`Scheduler::new`]).
-        if !self.catalogue_known {
+        if !self.tier.catalogue_known {
             return;
         }
         self.reject_waiting();
@@ -424,12 +455,13 @@ impl Scheduler {
             // brand-new prefills never starve or deadlock pending handoffs inside a tight
             // post-switch `kv_rw` arena.
             let continuations: Vec<RequestId> = self
+                .requests
                 .waiting
                 .iter()
                 .copied()
                 .filter(|id| {
                     let is_cont = self
-                        .cache
+                        .requests
                         .get(id)
                         .is_some_and(|entry| entry.input.lend.is_some());
                     self.serving.allow_admission(is_cont)
@@ -444,7 +476,7 @@ impl Scheduler {
         }
         if self.contended() {
             // A prompt no group can ever hold still ends now, not when a schedule names it.
-            let ids: Vec<RequestId> = self.waiting.iter().copied().collect();
+            let ids: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
             for id in ids {
                 if self.homes(id).is_none() {
                     self.exceeds_capacity(id);
@@ -453,8 +485,8 @@ impl Scheduler {
             return;
         }
         let mut idx = 0;
-        while idx < self.waiting.len() {
-            let id = self.waiting[idx];
+        while idx < self.requests.waiting.len() {
+            let id = self.requests.waiting[idx];
             if self.chains.is_hashing(id) {
                 idx += 1;
                 continue;
@@ -479,7 +511,7 @@ impl Scheduler {
                 self.slots(index).saturating_sub(held) as usize
             })
             .sum();
-        free > 0 && self.waiting.len() > free
+        free > 0 && self.requests.waiting.len() > free
     }
 
     /// The waiting requests the decision's answer named, each admitted on the group the answer
@@ -489,7 +521,7 @@ impl Scheduler {
     pub(in crate::scheduler) fn enter_named(&mut self, named: Vec<(RequestId, usize)>) {
         let mut blocked: HashSet<usize> = HashSet::new();
         for (id, group) in named {
-            if blocked.contains(&group) || !self.waiting.contains(&id) {
+            if blocked.contains(&group) || !self.requests.waiting.contains(&id) {
                 continue;
             }
             if self.enter(id, Some(group)) == Entering::Waits {
@@ -506,11 +538,11 @@ impl Scheduler {
     /// alone now. `None` for a prompt no serving group can ever hold; an empty list for a
     /// request no group serves (yet) or one the scheduler no longer holds.
     fn homes(&self, id: RequestId) -> Option<Vec<usize>> {
-        let caching = self.budget.prefix_caching;
+        let caching = self.policy.budget.prefix_caching;
         let Some((prompt, writes)) = self
-            .cache
+            .requests
             .get(&id)
-            .map(|entry| (entry.prompt.len(), entry.writes && caching))
+            .map(|entry| (entry.prompt.len(), entry.binding.writes && caching))
         else {
             return Some(Vec::new());
         };
@@ -541,8 +573,13 @@ impl Scheduler {
 
     /// Takes request `id` out of the waiting queue, where it is most often the first.
     fn unqueue(&mut self, id: RequestId) {
-        if let Some(position) = self.waiting.iter().position(|waiting| *waiting == id) {
-            self.waiting.remove(position);
+        if let Some(position) = self
+            .requests
+            .waiting
+            .iter()
+            .position(|waiting| *waiting == id)
+        {
+            self.requests.waiting.remove(position);
         }
     }
 
@@ -555,7 +592,7 @@ impl Scheduler {
         let Some(entry) = self.remove_entry(id) else {
             return;
         };
-        if entry.warm_up {
+        if entry.delivery.warm_up {
             self.arrive_behind_warm_up(id);
         } else {
             let rejection = Event::Rejected {
@@ -580,15 +617,15 @@ impl Scheduler {
         // After a drain, the first arrival asks the pool for its catalogue
         // (`Arrival::continues`); the others wait for that answer, so that none maps a block
         // another session evicted while this scheduler did not serve.
-        if self.lists_first() && !self.listing.is_empty() {
+        if self.lists_first() && !self.tier.listing.is_empty() {
             return Entering::Waits;
         }
-        if !self.cache.contains_key(&id) {
+        if !self.requests.contains_key(&id) {
             self.unqueue(id);
             return Entering::Ended;
         }
         let is_continuation = self
-            .cache
+            .requests
             .get(&id)
             .is_some_and(|entry| entry.input.lend.is_some());
         if !self.serving.allow_admission(is_continuation) {
@@ -604,12 +641,12 @@ impl Scheduler {
         // ([`Scheduler::adopt`]). A holder on a group that cannot be the request's home is given
         // up, and the request imports every position.
         let lend = self
-            .cache
+            .requests
             .get(&id)
             .and_then(|entry| entry.input.lend.clone());
         let mut holder = lend.as_ref().and_then(|lend| self.adopt(lend));
         if let Some(taken) = holder.take_if(|taken| !homes.contains(&taken.home)) {
-            self.detaching.insert(taken.owner, taken.home);
+            self.exec.detaching.insert(taken.owner, taken.home);
             self.pair.submit(runtime::Request::Detach {
                 owner: taken.owner,
                 after: Vec::new(),
@@ -646,25 +683,25 @@ impl Scheduler {
             None => self.alloc_owner(),
         };
         self.set_entry_owner(id, owner, group);
-        let Some(entry) = self.cache.get_mut(&id) else {
+        let Some(entry) = self.requests.get_mut(&id) else {
             return Entering::Ended;
         };
         // A deployment that caches no prefixes (`kv_cache.prefix_caching = false`) publishes
         // nothing a request admitted now commits, for the request's whole life.
-        let caching = self.budget.prefix_caching;
-        entry.writes = entry.writes && caching && same_root;
+        let caching = self.policy.budget.prefix_caching;
+        entry.binding.writes = entry.binding.writes && caching && same_root;
         super::super::spans::admission_begins(entry);
         match holder.take() {
             Some(taken) => {
-                self.adopted.insert(owner, taken.held);
+                self.handoff.adopted.insert(owner, taken.held);
             }
             None => {
                 self.pair.submit(runtime::Request::Attach { owner, group });
             }
         }
-        let adopted = self.adopted.contains_key(&owner);
+        let adopted = self.handoff.adopted.contains_key(&owner);
         let inputs = self.image_inputs(id, home);
-        let Some(entry) = self.cache.get(&id) else {
+        let Some(entry) = self.requests.get(&id) else {
             return Entering::Ended;
         };
         let eos = self.groups[home].capacity.eos_token_ids.clone();
@@ -672,7 +709,7 @@ impl Scheduler {
         let input = &entry.input;
         let resumed = input.generated_token_ids.len();
         // Media requests encode their planned calls as prompt positions and end via
-        // `entry.terminal` on the last call without committing generated tokens; `Serving::arrive`
+        // `entry.delivery.terminal` on the last call without committing generated tokens; `Serving::arrive`
         // enforces `stop.max_tokens >= 1` (`S9-040`), so supply `1` for media views while leaving
         // zero-token token requests rejected.
         let max_tokens = if entry.media.is_some() {
@@ -688,7 +725,7 @@ impl Scheduler {
         let is_migrated = input.is_migrated();
         let prompt_logprobs = input.sampling.prompt_logprobs_requested();
         let lent_here = input.lend.as_ref().is_some_and(|lend| self.lent_here(lend));
-        let writes = entry.writes;
+        let writes = entry.binding.writes;
         let continues = !input.generated_token_ids.is_empty() || self.lists_first();
         let import = input
             .lend
@@ -698,8 +735,8 @@ impl Scheduler {
         let chain = self.chains.try_take(id);
         if let Some(ref chained) = chain {
             self.anchor_shared_prefix_snapshots(home, chained);
-        } else if !self.overwritten.is_empty() {
-            self.shared_snapshot_anchors_dirty = true;
+        } else if !self.arenas.overwritten.is_empty() {
+            self.blocks.shared_snapshot_anchors_dirty = true;
         }
         let skip_reading_prefix_cache = !cache_read
             || !(caching || is_migrated)
@@ -737,7 +774,7 @@ impl Scheduler {
         if !adopted {
             self.groups[home].held += 1;
         }
-        self.homes.insert(id, home);
+        self.requests.homes.insert(id, home);
         self.take(Input::Arrived(arrival));
         self.perform();
         Entering::Entered
@@ -759,10 +796,10 @@ impl Scheduler {
         let seeds = &self.groups[index].capacity.seeds;
         root.number(seeds.len() as u64);
         for seed in seeds {
-            root.bytes(&self.numerics.key(seed).0);
+            root.bytes(&self.policy.numerics.key(seed).0);
         }
         // A group that states no seed is still keyed by the numerics alone.
-        root.bytes(&self.numerics.0.0);
+        root.bytes(&self.policy.numerics.0.0);
         root.finish()
     }
 
@@ -775,9 +812,9 @@ impl Scheduler {
     pub(in crate::scheduler) fn lend_root(&self, index: usize) -> [u8; 32] {
         let mut root = storage::key::Digest::new(b"hlse-lend-root");
         root.bytes(&self.key_root(index));
-        root.number(self.contexts.len() as u64);
-        for &class in &self.contexts {
-            if let Some(shape) = self.layout_classes.get(usize::from(class)) {
+        root.number(self.arenas.contexts.len() as u64);
+        for &class in &self.arenas.contexts {
+            if let Some(shape) = self.arenas.layout_classes.get(usize::from(class)) {
                 root.bytes(&shape.tensors);
                 root.bytes(&shape.encoding);
             }
@@ -787,13 +824,13 @@ impl Scheduler {
 
     /// The requests a group holds at once: its slots, within the deployment's running requests.
     pub(super) fn slots(&self, index: usize) -> u32 {
-        let running = u32::try_from(self.config.max_running_requests).unwrap_or(u32::MAX);
+        let running = u32::try_from(self.policy.config.max_running_requests).unwrap_or(u32::MAX);
         self.groups[index].capacity.slots.min(running)
     }
 
     /// The schedule's `reject`, lent the waiting requests: those it names end as rejected.
     fn reject_waiting(&mut self) {
-        let ids: Vec<RequestId> = self.waiting.iter().copied().collect();
+        let ids: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
         let views = ids.iter().map(|id| View::new(ViewId(id.0), None)).collect();
         let inputs = self.inputs();
         self.schedule.serve(inputs);
@@ -803,7 +840,7 @@ impl Scheduler {
                     let Some(&id) = ids.get(position) else {
                         continue;
                     };
-                    self.waiting.retain(|waiting| *waiting != id);
+                    self.requests.waiting.retain(|waiting| *waiting != id);
                     self.chains.cancel(id);
                     let _ = self.remove_entry(id);
                     let rejection = Event::Rejected {
@@ -825,6 +862,7 @@ impl Scheduler {
     /// millisecond.
     fn withheld_bound(&self) -> Duration {
         let micros = self
+            .exec
             .step_times
             .values()
             .copied()
@@ -839,11 +877,11 @@ impl Scheduler {
     /// answer is placed yet (since `defer_withheld` waits for the pool whenever zero rows are
     /// placed, returning `Some(now)` would busy-spin the scheduler loop).
     pub(in crate::scheduler) fn withheld_due(&self) -> Option<Instant> {
-        let asked_ns = self.answer_asked.map(registry::clock::at);
+        let asked_ns = self.exec.answer_asked.map(registry::clock::at);
         let bound_ns = u64::try_from(self.withheld_bound().as_nanos()).unwrap_or(u64::MAX);
         let due_ns = self
             .serving
-            .withheld_due_at(self.paused, asked_ns, bound_ns)?;
+            .withheld_due_at(self.lifecycle.paused, asked_ns, bound_ns)?;
         let now = self.clock.now();
         let now_ns = registry::clock::at(now);
         let left = Duration::from_nanos(due_ns.saturating_sub(now_ns));
@@ -853,7 +891,7 @@ impl Scheduler {
     /// Reads the scheduler's bounds on `clock` from now on.
     pub fn set_clock(&mut self, clock: super::super::Clock) {
         self.clock = clock;
-        self.published = self.clock.now();
+        self.obs.published = self.clock.now();
     }
 
     /// Sets aside each row of the open answer the pool has not placed one step after the
@@ -863,15 +901,15 @@ impl Scheduler {
     /// an answer of one row, waits for the pool. The machine sets each row aside once.
     pub(in crate::scheduler) fn defer_withheld(&mut self) {
         if !self.serving.deciding() {
-            self.answer_asked = None;
+            self.exec.answer_asked = None;
             return;
         }
         let now = self.clock.now();
-        let Some(asked) = self.answer_asked else {
-            self.answer_asked = Some(now);
+        let Some(asked) = self.exec.answer_asked else {
+            self.exec.answer_asked = Some(now);
             return;
         };
-        if self.paused || now.duration_since(asked) < self.withheld_bound() {
+        if self.lifecycle.paused || now.duration_since(asked) < self.withheld_bound() {
             return;
         }
         if !self.serving.has_deferrable_withheld() {
@@ -889,15 +927,15 @@ impl Scheduler {
         self.count_left_out(left_out);
         self.perform();
         if !self.serving.deciding() {
-            self.answer_asked = None;
+            self.exec.answer_asked = None;
         }
     }
 
     /// Stamps the answer a decision just opened with the time its reservations were asked; the
     /// bound of its withheld placements runs from it ([`Scheduler::defer_withheld`]).
     fn answer_opened(&mut self) {
-        self.answer_asked = self.serving.deciding().then(|| self.clock.now());
-        self.answer_asked_ns = service::span::now();
+        self.exec.answer_asked = self.serving.deciding().then(|| self.clock.now());
+        self.exec.answer_asked_ns = service::span::now();
     }
 
     /// Lends the machine's decision to the schedule's `pick`: the ready requests, each on its home
@@ -915,11 +953,13 @@ impl Scheduler {
     /// Whether the schedule was asked: a step that has nothing to decide, or whose machine still
     /// waits for an earlier answer, asks it nothing.
     pub(in crate::scheduler) fn dispatch(&mut self) -> bool {
-        if self.paused || self.serving.deciding() {
+        if self.lifecycle.paused || self.serving.deciding() {
             return false;
         }
         self.preempt_yielding();
-        self.take(Input::Tick { now: self.step });
+        self.take(Input::Tick {
+            now: self.exec.step,
+        });
         self.perform();
         // The rows set aside that the pool placed since launch first, as the open answer of this
         // decision; the schedule is asked once no answer waits.
@@ -936,20 +976,23 @@ impl Scheduler {
         let (active_requests, groups) = self.serving.candidates();
         // A request is judged for starvation only while it is ready (not shortage-parked inside
         // `Serving`) and a group has room.
-        self.passed_over
+        self.requests
+            .passed_over
             .retain(|request, _| !groups.is_empty() && active_requests.contains(&request.0));
         // The requests the scheduler preempted that wait still: one that ended meanwhile (a
         // cancellation, a drain) is forgotten. While handoff imports are pending, defer
         // re-admitting brand-new non-continuations so they do not re-fill `kv_rw` ahead of imports.
         let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
-        self.preempted
+        self.requests
+            .preempted
             .retain(|request| waiting.contains(&request.0));
         let mut preempted: Vec<u64> = self
+            .requests
             .preempted
             .iter()
             .filter(|id| {
                 let is_continuation = self
-                    .cache
+                    .requests
                     .get(id)
                     .is_some_and(|entry| entry.input.lend.is_some());
                 if !self.serving.allow_admission(is_continuation) {
@@ -959,9 +1002,10 @@ impl Scheduler {
                 // preempted prompt whose full prompt still exceeds the arena's current mapped
                 // capacity; doing so would thrash it back into `Shortage` before smaller
                 // requests finish and before growth arrives.
-                if let (Some(&home), Some(entry)) = (self.homes.get(id), self.cache.get(id))
+                if let (Some(&home), Some(entry)) =
+                    (self.requests.homes.get(id), self.requests.get(id))
                     && self.below_reach(home)
-                    && !self.fits_now(home, entry.prompt.len(), entry.writes)
+                    && !self.fits_now(home, entry.prompt.len(), entry.binding.writes)
                 {
                     return false;
                 }
@@ -973,8 +1017,8 @@ impl Scheduler {
         // The arrivals that contend for the slots, in arrival order ([`Scheduler::contended`]):
         // the answer chooses which enter, as it chooses a preempted request's readmission. A
         // drain admits nothing.
-        let arrivals: Vec<u64> = if self.draining.is_none() && self.contended() {
-            self.waiting.iter().map(|id| id.0).collect()
+        let arrivals: Vec<u64> = if self.lifecycle.draining.is_none() && self.contended() {
+            self.requests.waiting.iter().map(|id| id.0).collect()
         } else {
             Vec::new()
         };
@@ -1002,7 +1046,12 @@ impl Scheduler {
         let homes: HashMap<u64, u32> = active_requests
             .iter()
             .map(|&id| {
-                let home = self.homes.get(&RequestId(id)).copied().unwrap_or(0);
+                let home = self
+                    .requests
+                    .homes
+                    .get(&RequestId(id))
+                    .copied()
+                    .unwrap_or(0);
                 (id, u32::try_from(home).unwrap_or(u32::MAX))
             })
             .collect();
@@ -1013,9 +1062,9 @@ impl Scheduler {
         // A request whose positions are being copied to another group is lent to no decision
         // until the copy ends.
         let moving: std::collections::HashSet<u64> = self
-            .cache
+            .requests
             .iter()
-            .filter(|(_, entry)| entry.moving)
+            .filter(|(_, entry)| entry.handoff.moving)
             .map(|(id, _)| id.0)
             .collect();
         let preempted: Vec<u64> = preempted
@@ -1032,7 +1081,7 @@ impl Scheduler {
         // group it names it on.
         let mut entering: Vec<(RequestId, usize)> = Vec::new();
         let started = Instant::now();
-        let (first_batch, called) = (self.next_batch, service::span::now());
+        let (first_batch, called) = (self.exec.next_batch_raw(), service::span::now());
         // The machine lends a decision only while no earlier answer waits.
         let mut asked = false;
         self.serving.dispatch(|requests, groups| {
@@ -1138,7 +1187,7 @@ impl Scheduler {
         }
         let (_, faulted) = self.perform();
         self.answer_opened();
-        super::super::spans::scheduled(first_batch..self.next_batch, called, answered);
+        super::super::spans::scheduled(first_batch..self.exec.next_batch_raw(), called, answered);
         if accepted && !faulted {
             self.readmit(admitted);
             self.enter_named(entering);
@@ -1149,17 +1198,20 @@ impl Scheduler {
         let now = self.clock.now();
         for (id, reached_before) in before {
             if reached(&self.serving, id) != reached_before {
-                self.passed_over.remove(&RequestId(id));
+                self.requests.passed_over.remove(&RequestId(id));
             } else {
-                self.passed_over.entry(RequestId(id)).or_insert(now);
+                self.requests
+                    .passed_over
+                    .entry(RequestId(id))
+                    .or_insert(now);
             }
         }
         self.judge_starvation(now);
         for (request, group) in moves {
             if self
-                .cache
+                .requests
                 .get(&RequestId(request))
-                .is_some_and(|entry| !entry.moving && entry.lent.is_none())
+                .is_some_and(|entry| !entry.handoff.moving && entry.handoff.lent.is_none())
             {
                 self.take(Input::MoveGroup { request, group });
                 self.perform();
@@ -1174,15 +1226,16 @@ impl Scheduler {
     /// that the schedule it covered (the built-in `arrival`) decides from the next step. Every
     /// request's clock starts over under it.
     fn judge_starvation(&mut self, now: Instant) {
-        let timeout = self.config.starvation_timeout;
+        let timeout = self.policy.config.starvation_timeout;
         let starved = self
+            .requests
             .passed_over
             .iter()
             .filter(|(_, since)| now.saturating_duration_since(**since) > timeout)
             .map(|(id, _)| *id)
             .min_by_key(|id| id.0);
         if let Some(id) = starved {
-            self.passed_over.clear();
+            self.requests.passed_over.clear();
             self.schedule_failed(Fault::Stalled(id));
         }
     }
