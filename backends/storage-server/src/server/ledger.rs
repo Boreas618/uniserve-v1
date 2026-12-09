@@ -79,6 +79,11 @@ pub(super) struct Store {
     pub(super) tally: quota::Tally,
     /// Each GPU's total storage, as the last process that reserved on it stated it.
     pub(super) totals: BTreeMap<[u8; 16], u64>,
+    /// Cached [`::storage::protocol::RetainedWeights`] per deployment keyed by
+    /// [`Self::ledger_version`], cleared on every ledger or storage-table mutation so concurrent
+    /// `Describe` / peer `Request::Weights` calls reuse one scan instead of rebuilding on every
+    /// connection.
+    pub(super) weights_cache: HashMap<String, (u64, ::storage::protocol::RetainedWeights)>,
 }
 
 impl Store {
@@ -94,6 +99,7 @@ impl Store {
             names: Names::default(),
             tally: quota::Tally::default(),
             totals: BTreeMap::new(),
+            weights_cache: HashMap::new(),
         }
     }
 
@@ -114,12 +120,14 @@ impl Store {
             names,
             tally,
             totals,
+            weights_cache: HashMap::new(),
         }
     }
 
     /// Marks the ledger, storage table, or GPU totals changed since the last switchover snapshot.
     pub(super) fn note_change(&mut self) {
         self.ledger_version = self.ledger_version.wrapping_add(1);
+        self.weights_cache.clear();
     }
 
     /// Inserts a host-region part outside the ledger's storage namespace ([`PARTS`] and up).

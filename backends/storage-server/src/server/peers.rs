@@ -23,7 +23,7 @@
 //! [`ClientMessage::Proof`]: ::storage::protocol::ClientMessage::Proof
 //! [`Event::Peers`]: ::storage::protocol::Event::Peers
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
 
@@ -226,14 +226,51 @@ impl Server {
     /// See [`::storage::protocol::Request::Weights`]: every shared tensor `deployment` retains on
     /// this host and the UTF-8 texts of its weights manifests, read from their host storage
     /// descriptors.
+    ///
+    /// Cached per `(deployment, store.ledger_version)` so concurrent `Describe` / peer weight
+    /// queries against an unchanged ledger avoid repeating the full-ledger scan, `Meta::decode`,
+    /// sort, and manifest `pread`s on the main event loop.
     pub(super) fn retained_weights(
-        &self,
+        &mut self,
         deployment: &str,
     ) -> Result<Handling, (ErrorKind, String)> {
+        if let Some((version, cached)) = self.store.weights_cache.get(deployment)
+            && *version == self.store.ledger_version
+        {
+            return Ok(Handling::Response(
+                Response::Weights(cached.clone()),
+                Vec::new(),
+            ));
+        }
+
+        let Some(target_dep) = self.store.names.find_deployment(deployment) else {
+            return Ok(Handling::Response(
+                Response::Weights(RetainedWeights {
+                    tensors: Vec::new(),
+                    manifests: Vec::new(),
+                }),
+                Vec::new(),
+            ));
+        };
+
         let mut tensors = Vec::new();
         let mut manifests = BTreeMap::<Key, String>::new();
+        // Reused scratch buffers avoid per-tensor `BTreeSet` heap allocations and repeated
+        // `Scope` String comparisons across tens of thousands of tensors.
+        let mut scope_ids: HashMap<hlse_core::device_storage::ScopeId, ::storage::protocol::Scope> =
+            HashMap::new();
+        let mut matched_retainers: Vec<(hlse_core::device_storage::ScopeId, u64)> = Vec::new();
         for ((key, location), tensor) in self.store.ledger.list_tensors() {
             if tensor.access != TensorAccess::Shared {
+                continue;
+            }
+            matched_retainers.clear();
+            for &(dep, scope, epoch) in &tensor.retainers {
+                if dep == target_dep {
+                    matched_retainers.push((scope, epoch));
+                }
+            }
+            if matched_retainers.is_empty() {
                 continue;
             }
             let (Some(storage), Some(location)) = (
@@ -242,19 +279,39 @@ impl Server {
             ) else {
                 continue;
             };
-            let retainers: BTreeSet<Retainer> = tensor
-                .retainers
-                .iter()
-                .filter_map(|(_, scope, epoch)| {
-                    let scope = self.store.names.scope(*scope)?;
-                    (scope.deployment == deployment).then(|| Retainer {
-                        scope: scope.clone(),
-                        epoch: *epoch,
-                    })
-                })
-                .collect();
+            if matched_retainers.len() > 1 {
+                matched_retainers.sort_unstable();
+                matched_retainers.dedup();
+            }
+            let mut retainers: Vec<Retainer> = Vec::with_capacity(matched_retainers.len());
+            let mut scopes: Vec<::storage::protocol::Scope> =
+                Vec::with_capacity(matched_retainers.len());
+            for &(scope_id, epoch) in &matched_retainers {
+                let scope = if let Some(cached) = scope_ids.get(&scope_id) {
+                    cached.clone()
+                } else if let Some(resolved) = self.store.names.scope(scope_id) {
+                    if resolved.deployment != deployment {
+                        continue;
+                    }
+                    let owned = resolved.clone();
+                    scope_ids.insert(scope_id, owned.clone());
+                    owned
+                } else {
+                    continue;
+                };
+                if !scopes.contains(&scope) {
+                    scopes.push(scope.clone());
+                }
+                retainers.push(Retainer { scope, epoch });
+            }
             if retainers.is_empty() {
                 continue;
+            }
+            if retainers.len() > 1 {
+                retainers.sort();
+            }
+            if scopes.len() > 1 {
+                scopes.sort();
             }
             let meta = Meta::decode(&tensor.meta);
             if matches!(location, Location::Host { .. })
@@ -276,13 +333,8 @@ impl Server {
             tensors.push(TensorListing {
                 key: *key,
                 name: meta.name,
-                scopes: retainers
-                    .iter()
-                    .map(|retainer| retainer.scope.clone())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                retainers: retainers.into_iter().collect(),
+                scopes,
+                retainers,
                 location,
                 storage_bytes: storage.size,
                 dtype: meta.dtype,
@@ -302,10 +354,12 @@ impl Server {
             .into_iter()
             .map(|(key, text)| WeightsManifest { key, text })
             .collect();
-        Ok(Handling::Response(
-            Response::Weights(RetainedWeights { tensors, manifests }),
-            Vec::new(),
-        ))
+        let weights = RetainedWeights { tensors, manifests };
+        self.store.weights_cache.insert(
+            deployment.to_owned(),
+            (self.store.ledger_version, weights.clone()),
+        );
+        Ok(Handling::Response(Response::Weights(weights), Vec::new()))
     }
 }
 

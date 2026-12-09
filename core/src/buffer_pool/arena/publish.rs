@@ -951,6 +951,19 @@ impl Arenas {
         false
     }
 
+    /// O(1) check whether any open or queued cross-ledger `Publish` question exists on this
+    /// ledger, letting callers skip [`Self::cancel_external_publish`] without mutating maps.
+    pub(crate) fn has_publish_work(&self) -> bool
+        requires
+            self.wf(),
+    {
+        let open_publish = match self.question {
+            Question::Publish { .. } => true,
+            _ => false,
+        };
+        open_publish || !self.pending_publishes.is_empty()
+    }
+
     /// Clears `copy_of` on any open or pending `Publish` demand whose source is `page`, so an
     /// unstarted cross-ledger publish cannot launch from a source page that its owning ledger is
     /// releasing.
@@ -965,6 +978,9 @@ impl Arenas {
             final(self).view().flights == old(self).view().flights,
             final(self).view().retirements == old(self).view().retirements,
     {
+        if !self.has_publish_work() {
+            return;
+        }
         let ghost pre = self.view();
         let mut q = Question::Idle;
         core::mem::swap(&mut self.question, &mut q);
@@ -990,38 +1006,40 @@ impl Arenas {
         };
         self.question = q;
         let n = self.pending_publishes.len();
-        let mut rebuilt: FifoQueue<Vec<Demand>> = FifoQueue::new();
-        let mut k: usize = 0;
-        while k < n
-            invariant
-                0 <= k <= n,
-                n == pre.pending_publishes.len(),
-                self.pending_publishes.wf(),
-                self.pending_publishes.view().len() == n - k,
-                rebuilt.wf(),
-                rebuilt.view().len() == k,
-            decreases n - k,
-        {
-            if let Some(mut batch) = self.pending_publishes.pop_front() {
-                let mut j: usize = 0;
-                while j < batch.len()
-                    invariant
-                        0 <= j <= batch@.len(),
-                    decreases batch@.len() - j,
-                {
-                    if let Some(Location::Page(src)) = batch[j].copy_of {
-                        if page_eq(src, page) {
-                            let d = batch[j];
-                            batch.set(j, Demand { copy_of: None, ..d });
+        if n > 0 {
+            let mut rebuilt: FifoQueue<Vec<Demand>> = FifoQueue::new();
+            let mut k: usize = 0;
+            while k < n
+                invariant
+                    0 <= k <= n,
+                    n == pre.pending_publishes.len(),
+                    self.pending_publishes.wf(),
+                    self.pending_publishes.view().len() == n - k,
+                    rebuilt.wf(),
+                    rebuilt.view().len() == k,
+                decreases n - k,
+            {
+                if let Some(mut batch) = self.pending_publishes.pop_front() {
+                    let mut j: usize = 0;
+                    while j < batch.len()
+                        invariant
+                            0 <= j <= batch@.len(),
+                        decreases batch@.len() - j,
+                    {
+                        if let Some(Location::Page(src)) = batch[j].copy_of {
+                            if page_eq(src, page) {
+                                let d = batch[j];
+                                batch.set(j, Demand { copy_of: None, ..d });
+                            }
                         }
+                        j = j + 1;
                     }
-                    j = j + 1;
+                    rebuilt.push_back(batch);
                 }
-                rebuilt.push_back(batch);
+                k = k + 1;
             }
-            k = k + 1;
+            self.pending_publishes = rebuilt;
         }
-        self.pending_publishes = rebuilt;
         proof {
             let post = self.view();
             assert(post.arenas == pre.arenas);

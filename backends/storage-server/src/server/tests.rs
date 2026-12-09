@@ -609,3 +609,84 @@ fn restore_waiter_enqueues_unepoched_caller_without_epoch_zero_sentinel() {
         )
     ));
 }
+
+#[test]
+fn retained_weights_cache_serves_repeated_queries_and_invalidates_on_ledger_mutation() {
+    use ::storage::protocol::{Request, Response};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("storage.sock");
+    let (listener, lock) = bound(&socket);
+    let server = server_on(listener);
+    let control = Arc::new(Control::new().unwrap());
+    let handle = running(server, Arc::clone(&control), lock);
+
+    let mut env = claimed(&socket, 1);
+    let key1 = Key([0x11; 32]);
+    publish(&mut env.worker, key1, "layer0.weight");
+
+    let mut operator = Client::connect(&socket, Role::Operator).unwrap();
+    let query_weights = |op: &mut Client| -> Vec<Key> {
+        let (resp, _) = op
+            .call(
+                &Request::Weights {
+                    deployment: "model".to_owned(),
+                },
+                &[],
+            )
+            .unwrap();
+        let Response::Weights(weights) = resp else {
+            panic!("expected Response::Weights, got {resp:?}");
+        };
+        weights.tensors.into_iter().map(|t| t.key).collect()
+    };
+
+    // First query populates cache; second query hits cache with identical retained keys.
+    assert_eq!(query_weights(&mut operator), vec![key1]);
+    assert_eq!(query_weights(&mut operator), vec![key1]);
+
+    // Mutating the ledger via `Put` must invalidate the cache immediately.
+    let key2 = Key([0x22; 32]);
+    publish(&mut env.worker, key2, "layer1.weight");
+    assert_eq!(query_weights(&mut operator), vec![key1, key2]);
+    assert_eq!(query_weights(&mut operator), vec![key1, key2]);
+
+    // Retiring epoch 1 must also invalidate the cache and drop the retired epoch's weights.
+    drop(env.worker);
+    let _ = env
+        .head
+        .claim(Claimant::Head, 2, vec![env.scope.clone()], vec![1])
+        .unwrap();
+    assert_eq!(query_weights(&mut operator), Vec::<Key>::new());
+
+    drop(operator);
+    drop(env.head);
+    control.stop();
+    let _ = handle.join().unwrap();
+}
+
+#[test]
+fn bounded_notice_draining_caps_heavy_plans_per_turn_while_draining_lightweight_immediately() {
+    use super::sessions::Pending;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage.sock"));
+    let mut server = server_on(listener);
+
+    // Enqueue 10 heavy copy-plan notices in `pending_plan_notices`; each `take_notices()` turn
+    // must process at most 4 heavy notices and leave the rest queued without dropping any.
+    for i in 0..10u64 {
+        let notice = Pending::test_heavy_plan(i);
+        assert!(notice.is_heavy_plan());
+        server.pending_plan_notices.push_back(notice);
+    }
+    let cancel = Pending::test_lightweight(99);
+    assert!(!cancel.is_heavy_plan());
+
+    server.take_notices();
+    assert_eq!(server.pending_plan_notices.len(), 6);
+    server.take_notices();
+    assert_eq!(server.pending_plan_notices.len(), 2);
+    server.take_notices();
+    assert_eq!(server.pending_plan_notices.len(), 0);
+}

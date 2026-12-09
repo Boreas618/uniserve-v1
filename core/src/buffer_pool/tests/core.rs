@@ -1470,3 +1470,298 @@ fn bounded_shrink_resize_evict_region_trial_lifecycle_and_close_drop() {
     ));
     assert_eq!(fixture.response(s3_list), None);
 }
+
+#[test]
+fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_semantics() {
+    // 6,000-block paged cache + host copies + trial lifecycle exercising O(log N + |tail|)
+    // `running_reach`, `tail_unheld_blocks`, `ShrinkResize`, single-pass `holdings`,
+    // `non_paged_keys` region eviction, and `trial_keys` commit/rollback sweeps.
+    let key_u32 = |n: u32| {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_le_bytes());
+        bytes[4] = 0xA5;
+        Key(bytes)
+    };
+
+    const TOTAL_BLOCKS: u32 = 6_000;
+    const PIN_INDEX: u32 = 2_500;
+    const SHRINK_BOUND_BLOCKS: u32 = 5_500;
+    const HOST_BLOCKS: u32 = 32;
+
+    let mut fixture = Fixture::built(PART, PART, TOTAL_BLOCKS + 100, HOST_BLOCKS + 4);
+    fixture.attach(1, PREFILL);
+
+    // Populate 6,000 cached device blocks in chunks without calling O(N) `pool.check()` per block.
+    let mut next_pos = 0u32;
+    let mut stamp = 1u64;
+    while next_pos < TOTAL_BLOCKS {
+        let batch_end = (next_pos + 500).min(TOTAL_BLOCKS);
+        fixture.number += 1;
+        let grow_id = RequestId(fixture.number);
+        fixture.pool.take(
+            QUEUE,
+            grow_id,
+            Request::Grow {
+                group: PREFILL,
+                stamp,
+                items: vec![(OwnerId(1), vec![(KV, batch_end)])],
+            },
+        );
+        fixture.carry_out();
+        assert!(matches!(
+            fixture.response(grow_id),
+            Some(Completion::Place { .. })
+        ));
+        for pos in next_pos..batch_end {
+            fixture.number += 1;
+            let cid = RequestId(fixture.number);
+            fixture.pool.take(
+                QUEUE,
+                cid,
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: KV,
+                    at: pos,
+                    key: key_u32(pos + 1),
+                    tokens: 64,
+                    after: Vec::new(),
+                },
+            );
+            fixture.carry_out();
+            assert_eq!(fixture.response(cid), Some(Completion::Committed));
+        }
+        next_pos = batch_end;
+        stamp += 1;
+    }
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+    // Pin the block at page `PIN_INDEX + 1` (occupying `[2501*PAGE, 2502*PAGE)`):
+    // `running_reach` must walk leaves in reverse and stop immediately at `2502 * PAGE`.
+    fixture.attach(2, PREFILL);
+    fixture.number += 1;
+    let pin_id = RequestId(fixture.number);
+    fixture.pool.take(
+        QUEUE,
+        pin_id,
+        Request::Pin {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            keys: vec![key_u32(PIN_INDEX + 1)],
+        },
+    );
+    fixture.carry_out();
+    assert!(matches!(
+        fixture.response(pin_id),
+        Some(Completion::Pinned { blocks, .. }) if blocks.len() == 1
+    ));
+
+    let expected_pinned_end = u64::from(PIN_INDEX + 2) * PAGE;
+    assert_eq!(fixture.pool.running_reach(UNITS), expected_pinned_end);
+
+    // `tail_unheld_blocks` past `(SHRINK_BOUND_BLOCKS + 1) * PAGE` returns exactly the 500 tail
+    // blocks (`5501..=6000`), deduplicated and without scanning lower blocks.
+    let bound_bytes = u64::from(SHRINK_BOUND_BLOCKS + 1) * PAGE;
+    let tail = fixture.pool.tail_unheld_blocks(UNITS, bound_bytes);
+    assert_eq!(tail.len(), (TOTAL_BLOCKS - SHRINK_BOUND_BLOCKS) as usize);
+    for &(_, k, region) in &tail {
+        assert_eq!(region, UNITS);
+        let idx = u32::from_le_bytes(k.0[..4].try_into().unwrap());
+        assert!(idx > SHRINK_BOUND_BLOCKS && idx <= TOTAL_BLOCKS);
+    }
+
+    // Store 32 blocks to HOST and verify single-pass `holdings()` returns exact counts on both tiers.
+    let host_keys: Vec<Key> = (1..=HOST_BLOCKS).map(key_u32).collect();
+    let store_id = fixture.submit(
+        QUEUE,
+        Request::Store {
+            group: PREFILL,
+            keys: host_keys,
+            tier: Medium::Host,
+        },
+    );
+    assert!(matches!(
+        fixture.response(store_id),
+        Some(Completion::Copy { keys, .. }) if keys.len() == HOST_BLOCKS as usize
+    ));
+    let fin_id = fixture.submit(
+        QUEUE,
+        Request::Finish {
+            copy: store_id,
+            ok: true,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        fixture.response(fin_id),
+        Some(Completion::Stored { keys: Vec::new() })
+    );
+
+    let holdings = fixture.pool.holdings();
+    assert_eq!(holdings.len(), 2);
+    assert_eq!(holdings[0].0, Medium::Device);
+    assert_eq!(holdings[0].1.len(), TOTAL_BLOCKS as usize);
+    assert_eq!(holdings[1].0, Medium::Host);
+    assert_eq!(holdings[1].1.len(), HOST_BLOCKS as usize);
+
+    // Evicting the whole HOST region removes all 32 host copies via `non_paged_keys` while
+    // preserving all 6,000 device copies intact.
+    fixture.pool.evict_region_budgeted(HOST, 0, 1024);
+    assert!(!fixture.pool.has_pending_maintenance());
+    fixture.checked();
+    let holdings_after_host = fixture.pool.holdings();
+    assert_eq!(holdings_after_host[0].1.len(), TOTAL_BLOCKS as usize);
+    assert_eq!(holdings_after_host[1].1.len(), 0);
+
+    // Bounded shrinking `Resize` with `budget = 1024` completes in ONE inline pass (only 500 tail
+    // candidates collected from `Extents::held_past`, instead of scanning 6,000 cache entries).
+    fixture.number += 1;
+    let shrink_id = RequestId(fixture.number);
+    fixture.pool.take_budgeted(
+        QUEUE,
+        shrink_id,
+        Request::Resize {
+            arena: u32::from(UNITS),
+            bytes: bound_bytes,
+        },
+        1024,
+    );
+    fixture.checked();
+    assert!(
+        !fixture.pool.has_pending_maintenance(),
+        "shrinking 500 tail blocks with budget=1024 must finish in one slice"
+    );
+    assert_eq!(
+        fixture.response(shrink_id),
+        Some(Completion::Resized { bytes: bound_bytes })
+    );
+    assert_eq!(
+        fixture.pool.holdings()[0].1.len(),
+        SHRINK_BOUND_BLOCKS as usize
+    );
+
+    // Trial commit & rollback over the 5,500-block cache finish in a single budget=16 slice
+    // because `commit_update_slice` and `sweep_slice` scan only `trial_keys`.
+    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        2,
+        2,
+        true,
+        classes(),
+        vec![(PREFILL, group(0, 1, regions.clone(), PART))],
+    );
+    let trial2 = (2u32, 0u16);
+    fixture.lease(trial2);
+    // Resize up by 4 pages so trial sessions have room past `bound_bytes`.
+    let grow_arena = fixture.submit(
+        trial2,
+        Request::Resize {
+            arena: u32::from(UNITS),
+            bytes: bound_bytes + 4 * PAGE,
+        },
+    );
+    assert_eq!(
+        fixture.response(grow_arena),
+        Some(Completion::Resized {
+            bytes: bound_bytes + 4 * PAGE,
+        })
+    );
+    let _ = fixture.submit(
+        trial2,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: PREFILL,
+        },
+    );
+    let _ = fixture.submit(
+        trial2,
+        Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        },
+    );
+    for p in 0..2u32 {
+        let _ = fixture.submit(
+            trial2,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: p,
+                key: key_u32(100_000 + p),
+                tokens: 64,
+                after: Vec::new(),
+            },
+        );
+    }
+    let _ = fixture.submit(
+        trial2,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    fixture.pool.commit_update_budgeted(2, 16);
+    assert!(
+        !fixture.pool.has_pending_maintenance(),
+        "promoting 2 trial keys with budget=16 must finish in one slice"
+    );
+    fixture.checked();
+
+    // Open trial epoch 3, commit 2 trial blocks, close + roll_back_budgeted(3, 16) -> 1 slice.
+    fixture.pool.open(
+        3,
+        3,
+        true,
+        classes(),
+        vec![(PREFILL, group(0, 1, regions, PART))],
+    );
+    let trial3 = (3u32, 0u16);
+    fixture.lease(trial3);
+    let _ = fixture.submit(
+        trial3,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: PREFILL,
+        },
+    );
+    let _ = fixture.submit(
+        trial3,
+        Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        },
+    );
+    for p in 0..2u32 {
+        let _ = fixture.submit(
+            trial3,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: p,
+                key: key_u32(200_000 + p),
+                tokens: 64,
+                after: Vec::new(),
+            },
+        );
+    }
+    let _ = fixture.submit(
+        trial3,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    fixture.pool.close(3);
+    fixture.pool.roll_back_budgeted(3, 16);
+    assert!(
+        !fixture.pool.has_pending_maintenance(),
+        "sweeping 2 rolled-back trial keys with budget=16 must finish in one slice"
+    );
+    fixture.checked();
+
+    // Release the remaining pin and verify running_reach drops to 0.
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+    assert_eq!(fixture.pool.running_reach(UNITS), 0);
+}

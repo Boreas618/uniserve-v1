@@ -496,75 +496,61 @@ impl BufferPool {
             gi = gi + 1;
         }
 
-        let tiers: [Medium; 2] = [Medium::Device, Medium::Host];
-        let mut out: Vec<(Medium, Vec<Key>, u64)> = Vec::with_capacity(2);
-        let mut ti: usize = 0;
-        while ti < 2
+        let mut dev_capacity: u64 = 0;
+        let mut host_capacity: u64 = 0;
+        let mut ri: usize = 0;
+        while ri < self.topology.regions.len()
             invariant
                 self.inv(),
-                0 <= ti <= 2,
-            decreases 2 - ti,
+                0 <= ri <= self.topology.regions@.len(),
+            decreases self.topology.regions@.len() - ri,
         {
-            let tier = tiers[ti];
-            let mut capacity: u64 = 0;
-            let mut ri: usize = 0;
-            while ri < self.topology.regions.len()
-                invariant
-                    self.inv(),
-                    0 <= ri <= self.topology.regions@.len(),
-                decreases self.topology.regions@.len() - ri,
-            {
-                let holds = medium_eq(tier, Medium::Host)
-                    || contains_u8(block_regions.as_slice(), ri as u8);
-                if medium_eq(self.topology.regions[ri].tier, tier)
-                    && !self.topology.regions[ri].is_closed()
-                    && holds
+            if !self.topology.regions[ri].is_closed() {
+                if medium_eq(self.topology.regions[ri].tier, Medium::Host) {
+                    host_capacity = sat_add_u64(host_capacity, self.topology.regions[ri].units() as u64);
+                } else if medium_eq(self.topology.regions[ri].tier, Medium::Device)
+                    && contains_u8(block_regions.as_slice(), ri as u8)
                 {
-                    capacity = sat_add_u64(capacity, self.topology.regions[ri].units() as u64);
+                    dev_capacity = sat_add_u64(dev_capacity, self.topology.regions[ri].units() as u64);
                 }
-                ri = ri + 1;
             }
-
-            // The keys are listed in their cache order.
-            let mut keys: Vec<Key> = Vec::new();
-            let mut ki: usize = 0;
-            while ki < self.store.cache.len()
-                invariant
-                    self.inv(),
-                    0 <= ki <= self.store.cache.keys_spec().len(),
-                decreases self.store.cache.keys_spec().len() - ki,
-            {
-                let key = *self.store.cache.key_at(ki);
-                let entry = self.store.cache.val_at(ki);
-                let include = if medium_eq(tier, Medium::Device) {
-                    let mut any = false;
-                    let mut d: usize = 0;
-                    while d < entry.device.len()
-                        invariant
-                            0 <= d <= entry.device@.len(),
-                        decreases entry.device@.len() - d,
-                    {
-                        if entry.device[d].1.is_none() {
-                            any = true;
-                            break;
-                        }
-                        d = d + 1;
-                    }
-                    any
-                } else {
-                    match entry.host {
-                        Some((_, None, _)) => true,
-                        _ => false,
-                    }
-                };
-                if include {
-                    keys.push(key);
-                }
-                ki = ki + 1;
-            }
-            out.push((tier, keys, capacity));
-            ti = ti + 1;
+            ri = ri + 1;
         }
+
+        // Single pass over `self.store.cache` collecting both device and host holdings in cache
+        // order, pre-sizing the device vector to avoid repeated multi-MB reallocations.
+        let mut dev_keys: Vec<Key> = Vec::with_capacity(self.store.cache.len());
+        let mut host_keys: Vec<Key> = Vec::new();
+        let mut ki: usize = 0;
+        while ki < self.store.cache.len()
+            invariant
+                self.inv(),
+                0 <= ki <= self.store.cache.keys_spec().len(),
+            decreases self.store.cache.keys_spec().len() - ki,
+        {
+            let key = *self.store.cache.key_at(ki);
+            let entry = self.store.cache.val_at(ki);
+            let mut d: usize = 0;
+            while d < entry.device.len()
+                invariant
+                    0 <= d <= entry.device@.len(),
+                decreases entry.device@.len() - d,
+            {
+                if entry.device[d].1.is_none() {
+                    dev_keys.push(key);
+                    break;
+                }
+                d = d + 1;
+            }
+            if let Some((_, None, _)) = entry.host {
+                host_keys.push(key);
+            }
+            ki = ki + 1;
+        }
+
+        let mut out: Vec<(Medium, Vec<Key>, u64)> = Vec::with_capacity(2);
+        out.push((Medium::Device, dev_keys, dev_capacity));
+        out.push((Medium::Host, host_keys, host_capacity));
         out
     }
 
@@ -5777,10 +5763,66 @@ impl BufferPool {
         false
     }
 
+    /// O(1) check whether block `bid` is currently indexed as a device copy under `key` in
+    /// `self.store.cache`.
+    fn is_block_cached_device_at(&self, bid: BlockId, key: &Key) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res ==> self.block_cached_device_spec(bid) && self.cache_contains_spec(*key),
+    {
+        let cidx = match self.store.cache_find(key) {
+            Some(i) => i,
+            None => return false,
+        };
+        proof {
+            self.store.cache.lemma_wf_lens();
+            self.store.cache.lemma_map_view_at(cidx as int);
+        }
+        let entry = self.store.cache.val_at(cidx);
+        let mut di: usize = 0;
+        while di < entry.device.len()
+            invariant
+                self.inv(),
+                0 <= cidx < self.store.cache.vals_spec().len(),
+                self.store.cache.dom_spec().contains(*key),
+                entry == self.store.cache.vals_spec()[cidx as int],
+                0 <= di <= entry.device@.len(),
+            decreases entry.device@.len() - di,
+        {
+            if entry.device[di].0 == bid {
+                proof {
+                    assert(self.store.cache.vals_spec()[cidx as int].device@[di as int].0 == bid);
+                }
+                return true;
+            }
+            di = di + 1;
+        }
+        false
+    }
+
+    /// O(1) check whether block `bid` is currently indexed as a device copy in `self.store.cache`,
+    /// probing `self.store.cached(bid)` directly instead of scanning the full cache.
+    fn is_block_cached_device(&self, bid: BlockId) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res ==> self.block_cached_device_spec(bid),
+    {
+        match self.store.cached(bid) {
+            Some(key) => self.is_block_cached_device_at(bid, &key),
+            None => false,
+        }
+    }
+
     /// Authoritative pinned running reach (in bytes) of arena `region`: the highest byte end
     /// (`offset + bytes`) over every `Hold::Retired`, `Hold::Moving`, and actively-held
     /// `Hold::Live` range (`!block_unheld_cached_spec`). No tail reclaim may target below this
     /// bound (`TailReclaimSafe` / `NoReclaimBelowReach`).
+    ///
+    /// Walks the arena's extent leaves in reverse offset order with zero heap allocation and
+    /// stops at the first pinned range: because held ranges are strictly ordered and disjoint,
+    /// the highest-offset pinned range strictly dominates the end offset of every earlier range.
     pub fn running_reach(&self, region: u8) -> (reach: u64)
         requires
             self.inv(),
@@ -5793,167 +5835,110 @@ impl BufferPool {
             Some(idx) => idx,
             None => return 0,
         };
-        let n = self.store.blocks.len();
-        let mut cached_device: Vec<bool> = Vec::with_capacity(n);
-        let mut z: usize = 0;
-        while z < n
-            invariant
-                0 <= z <= n,
-                cached_device@.len() == z,
-                forall|b: int| 0 <= b < z ==> !cached_device@[b],
-            decreases n - z,
-        {
-            cached_device.push(false);
-            z = z + 1;
-        }
-        proof {
-            self.store.cache.lemma_wf_lens();
-        }
-        let mut ci: usize = 0;
-        while ci < self.store.cache.len()
-            invariant
-                self.inv(),
-                0 <= ci <= self.store.cache.vals_spec().len(),
-                cached_device@.len() == self.store.blocks@.len(),
-                forall|b: int| 0 <= b < cached_device@.len() ==> (
-                    cached_device@[b] <==> exists|c: int, d: int|
-                        0 <= c < ci
-                            && 0 <= d < self.store.cache.vals_spec()[c].device@.len()
-                            && (#[trigger] self.store.cache.vals_spec()[c].device@[d]).0 == b
-                ),
-            decreases self.store.cache.vals_spec().len() - ci,
-        {
-            let entry = self.store.cache.val_at(ci);
-            let mut di: usize = 0;
-            while di < entry.device.len()
-                invariant
-                    self.inv(),
-                    0 <= ci < self.store.cache.vals_spec().len(),
-                    entry == self.store.cache.vals_spec()[ci as int],
-                    0 <= di <= entry.device@.len(),
-                    cached_device@.len() == self.store.blocks@.len(),
-                    forall|b: int| 0 <= b < cached_device@.len() ==> (
-                        cached_device@[b] <==> (
-                            (exists|c: int, d: int|
-                                0 <= c < ci
-                                    && 0 <= d < self.store.cache.vals_spec()[c].device@.len()
-                                    && (#[trigger] self.store.cache.vals_spec()[c].device@[d]).0 == b)
-                            || (exists|d: int|
-                                0 <= d < di && (#[trigger] entry.device@[d]).0 == b)
-                        )
-                    ),
-                decreases entry.device@.len() - di,
-            {
-                let bid = entry.device[di].0;
-                if bid < cached_device.len() {
-                    cached_device.set(bid, true);
-                }
-                proof {
-                    assert forall|b: int| 0 <= b < cached_device@.len() implies (
-                        cached_device@[b] <==> (
-                            (exists|c: int, d: int|
-                                0 <= c < ci
-                                    && 0 <= d < self.store.cache.vals_spec()[c].device@.len()
-                                    && (#[trigger] self.store.cache.vals_spec()[c].device@[d]).0 == b)
-                            || (exists|d: int|
-                                0 <= d < di + 1 && (#[trigger] entry.device@[d]).0 == b)
-                        )
-                    ) by {
-                        if b == bid as int {
-                            assert(entry.device@[di as int].0 == b);
-                        }
-                    };
-                }
-                di = di + 1;
-            }
-            proof {
-                assert forall|b: int| 0 <= b < cached_device@.len() implies (
-                    cached_device@[b] <==> exists|c: int, d: int|
-                        0 <= c < ci + 1
-                            && 0 <= d < self.store.cache.vals_spec()[c].device@.len()
-                            && (#[trigger] self.store.cache.vals_spec()[c].device@[d]).0 == b
-                ) by {
-                    if exists|d: int| 0 <= d < entry.device@.len() && (#[trigger] entry.device@[d]).0 == b {
-                        let d = choose|d: int| 0 <= d < entry.device@.len() && (#[trigger] entry.device@[d]).0 == b;
-                        assert(self.store.cache.vals_spec()[ci as int].device@[d].0 == b);
-                    }
-                    if exists|c: int, d: int|
-                        0 <= c < ci + 1
-                            && 0 <= d < self.store.cache.vals_spec()[c].device@.len()
-                            && (#[trigger] self.store.cache.vals_spec()[c].device@[d]).0 == b
-                    {
-                        let (c, d) = choose|c: int, d: int|
-                            0 <= c < ci + 1
-                                && 0 <= d < self.store.cache.vals_spec()[c].device@.len()
-                                && (#[trigger] self.store.cache.vals_spec()[c].device@[d]).0 == b;
-                        if c == ci as int {
-                            assert(entry.device@[d].0 == b);
-                        }
-                    }
-                };
-            }
-            ci = ci + 1;
-        }
         proof {
             self.paging.ledgers.lemma_map_view_at(lidx as int);
-            self.store.cache.lemma_wf_lens();
-            assert(ci == self.store.cache.vals_spec().len());
-            assert forall|b: int| 0 <= b < cached_device@.len() implies (cached_device@[b] <==> self.block_cached_device_spec(b as BlockId)) by {
-                assert((b as BlockId) as int == b);
-            };
         }
-        let held = self.paging.ledgers.val_at(lidx).arena_held(region as u32);
-        let mut reach: u64 = 0;
-        let mut i: usize = 0;
-        while i < held.len()
+        let ext = match self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
+            Some(e) => e,
+            None => return 0,
+        };
+        proof {
+            ext.lemma_leaf_partition();
+        }
+        let mut li: usize = ext.leaf_count();
+        while li > 0
             invariant
                 self.inv(),
-                0 <= i <= held@.len(),
-                held@ == self.arena_held_seq_spec(region),
-                cached_device@.len() == self.store.blocks@.len(),
-                forall|b: int| 0 <= b < cached_device@.len() ==> (cached_device@[b] <==> self.block_cached_device_spec(b as BlockId)),
-                forall|j: int| 0 <= j < held@.len() ==> super::arena::held_end(#[trigger] held@[j]) <= u64::MAX as int,
-                forall|j: int| 0 <= j < i && self.held_range_pinned_spec(region, #[trigger] held@[j])
-                    ==> super::arena::held_end(held@[j]) <= reach as int,
-            decreases held@.len() - i,
+                ext@ == self.arena_held_seq_spec(region),
+                super::arena::ordered(ext@),
+                forall|m: int| 0 <= m < ext@.len() ==> super::arena::held_end(#[trigger] ext@[m]) <= u64::MAX as int,
+                0 <= li <= ext.leaf_count_spec(),
+                0 <= ext.leaf_start_spec(li as int) <= ext@.len(),
+                forall|k: int| ext.leaf_start_spec(li as int) <= k < ext@.len()
+                    ==> !self.held_range_pinned_spec(region, #[trigger] ext@[k]),
+            decreases li,
         {
-            let h = held[i];
-            let unheld_cached = match h.hold {
-                super::arena::Hold::Live(_) => {
-                    let place = (region as u32, h.offset);
-                    match self.paging.places.get(&place) {
-                        Some(bid_ref) => {
-                            let bid = *bid_ref as BlockId;
-                            if bid < self.store.blocks.len() {
-                                match &self.store.blocks[bid] {
-                                    Some(block) => block.refs <= 1 && cached_device[bid],
-                                    None => false,
+            li = li - 1;
+            let leaf = ext.leaf_at(li);
+            proof {
+                ext.lemma_leaf_partition();
+            }
+            let mut lj: usize = leaf.len();
+            while lj > 0
+                invariant
+                    self.inv(),
+                    ext@ == self.arena_held_seq_spec(region),
+                    super::arena::ordered(ext@),
+                    forall|m: int| 0 <= m < ext@.len() ==> super::arena::held_end(#[trigger] ext@[m]) <= u64::MAX as int,
+                    0 <= li < ext.leaf_count_spec(),
+                    leaf@ == ext.leaf_spec(li as int),
+                    0 <= lj <= leaf@.len(),
+                    0 <= ext.leaf_start_spec(li as int),
+                    ext.leaf_start_spec(li as int) + lj as int <= ext@.len(),
+                    forall|k: int| ext.leaf_start_spec(li as int) + lj as int <= k < ext@.len()
+                        ==> !self.held_range_pinned_spec(region, #[trigger] ext@[k]),
+                decreases lj,
+            {
+                lj = lj - 1;
+                let h = leaf[lj];
+                let unheld_cached = match h.hold {
+                    super::arena::Hold::Live(_) => {
+                        let place = (region as u32, h.offset);
+                        match self.paging.places.get(&place) {
+                            Some(bid_ref) => {
+                                let bid = *bid_ref as BlockId;
+                                if bid < self.store.blocks.len() {
+                                    match &self.store.blocks[bid] {
+                                        Some(block) => block.refs <= 1 && self.is_block_cached_device(bid),
+                                        None => false,
+                                    }
+                                } else {
+                                    false
                                 }
-                            } else {
-                                false
-                            }
-                        },
-                        None => false,
+                            },
+                            None => false,
+                        }
+                    },
+                    super::arena::Hold::Retired { .. } | super::arena::Hold::Moving { .. } => false,
+                };
+                if !unheld_cached {
+                    let ghost g = ext.leaf_start_spec(li as int) + lj as int;
+                    proof {
+                        ext.lemma_leaf_partition();
+                        assert(ext@[g] == h);
+                        assert(super::arena::held_end(ext@[g]) <= u64::MAX as int);
                     }
-                },
-                super::arena::Hold::Retired { .. } | super::arena::Hold::Moving { .. } => false,
-            };
-            if !unheld_cached {
-                let end = h.offset + h.bytes;
-                if end > reach {
-                    reach = end;
+                    let end = h.offset + h.bytes;
+                    proof {
+                        assert forall|k: int| 0 <= k < ext@.len()
+                            && self.held_range_pinned_spec(region, #[trigger] ext@[k])
+                        implies super::arena::held_end(ext@[k]) <= end as int by {
+                            if k < g {
+                                super::arena::lemma_ordered_before(ext@, k, g);
+                            } else if k > g {
+                                assert(!self.held_range_pinned_spec(region, ext@[k]));
+                            }
+                        };
+                    }
+                    return end;
+                }
+                proof {
+                    ext.lemma_leaf_partition();
+                    let g = ext.leaf_start_spec(li as int) + lj as int;
+                    assert(ext@[g] == h);
+                    assert(!self.held_range_pinned_spec(region, ext@[g]));
                 }
             }
-            proof {
-                assert(unheld_cached <==> !self.held_range_pinned_spec(region, held@[i as int]));
-            }
-            i = i + 1;
         }
-        reach
+        proof {
+            ext.lemma_leaf_partition();
+        }
+        0
     }
 
     /// Authoritative unheld device-cached blocks reaching strictly past `bound_bytes` in `region`,
-    /// returning `(block_id, key, block_region)`.
+    /// returning `(block_id, key, block_region)`, computed in `O(log N + |tail|)` directly from
+    /// the arena's extent tail instead of scanning the full cache.
     pub fn tail_unheld_blocks(&self, region: u8, bound_bytes: u64) -> (blocks: Vec<(BlockId, Key, u8)>)
         requires
             self.inv(),
@@ -5965,68 +5950,71 @@ impl BufferPool {
                 &&& self.block_reaches_past_spec(bid, region as u32, bound_bytes)
             },
     {
+        let lidx = match self.arena_ledger(region) {
+            Some(idx) => idx,
+            None => return Vec::new(),
+        };
+        proof {
+            self.paging.ledgers.lemma_map_view_at(lidx as int);
+        }
+        let ext = match self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
+            Some(e) => e,
+            None => return Vec::new(),
+        };
+        let tail = ext.held_past(bound_bytes);
         let mut out: Vec<(BlockId, Key, u8)> = Vec::new();
-        let mut ci: usize = 0;
-        while ci < self.store.cache.len()
+        let mut seen: DenseMap<BlockId, ()> = DenseMap::new();
+        let mut i: usize = 0;
+        while i < tail.len()
             invariant
                 self.inv(),
-                0 <= ci <= self.store.cache.keys_spec().len(),
+                seen.wf(),
+                0 <= i <= tail@.len(),
                 forall|j: int| 0 <= j < out@.len() ==> {
                     let (bid, key, _) = #[trigger] out@[j];
                     &&& self.block_unheld_cached_spec(bid)
-                    &&& self.store.cache.dom_spec().contains(key)
+                    &&& self.cache_contains_spec(key)
                     &&& self.block_reaches_past_spec(bid, region as u32, bound_bytes)
                 },
-            decreases self.store.cache.keys_spec().len() - ci,
+            decreases tail@.len() - i,
         {
-            let key = *self.store.cache.key_at(ci);
-            let entry = self.store.cache.val_at(ci);
-            let mut di: usize = 0;
-            while di < entry.device.len()
-                invariant
-                    self.inv(),
-                    0 <= ci < self.store.cache.keys_spec().len(),
-                    self.store.cache.vals_spec().len() == self.store.cache.keys_spec().len(),
-                    key == self.store.cache.keys_spec()[ci as int],
-                    entry == self.store.cache.vals_spec()[ci as int],
-                    0 <= di <= entry.device@.len(),
-                    forall|j: int| 0 <= j < out@.len() ==> {
-                        let (bid, k, _) = #[trigger] out@[j];
-                        &&& self.block_unheld_cached_spec(bid)
-                        &&& self.cache_contains_spec(k)
-                        &&& self.block_reaches_past_spec(bid, region as u32, bound_bytes)
-                    },
-                decreases entry.device@.len() - di,
-            {
-                let bid = entry.device[di].0;
-                if bid < self.store.blocks.len() {
-                    if let Some(block) = &self.store.blocks[bid] {
-                        if block.refs <= 1 && self.reaches_past(bid, region as u32, bound_bytes) {
-                            let ghost before = out@;
-                            out.push((bid, key, block.region()));
-                            proof {
-                                assert(self.store.cache.vals_spec()[ci as int].device@[di as int].0 == bid);
-                                assert(self.block_cached_device_spec(bid));
-                                assert(self.block_unheld_cached_spec(bid));
-                                assert(self.store.cache.dom_spec().contains(key));
-                                assert(self.block_reaches_past_spec(bid, region as u32, bound_bytes));
-                                assert forall|j: int| 0 <= j < out@.len() implies {
-                                    let (b, k, _) = #[trigger] out@[j];
-                                    &&& self.block_unheld_cached_spec(b)
-                                    &&& self.cache_contains_spec(k)
-                                    &&& self.block_reaches_past_spec(b, region as u32, bound_bytes)
-                                } by {
-                                    if j < before.len() {
-                                        assert(out@[j] == before[j]);
+            let h = tail[i];
+            if let super::arena::Hold::Live(_) = h.hold {
+                let place = (region as u32, h.offset);
+                if let Some(bid_ref) = self.paging.places.get(&place) {
+                    let bid = *bid_ref as BlockId;
+                    if seen.find(&bid).is_none() {
+                        let _ = seen.insert(bid, ());
+                        if bid < self.store.blocks.len() {
+                            if let Some(block) = &self.store.blocks[bid] {
+                                if block.refs <= 1 {
+                                    if let Some(key) = block.cached {
+                                        if self.is_block_cached_device_at(bid, &key)
+                                            && self.reaches_past(bid, region as u32, bound_bytes)
+                                        {
+                                            let ghost before = out@;
+                                            out.push((bid, key, block.region()));
+                                            proof {
+                                                assert forall|j: int| 0 <= j < out@.len() implies {
+                                                    let (b, k, _) = #[trigger] out@[j];
+                                                    &&& self.block_unheld_cached_spec(b)
+                                                    &&& self.cache_contains_spec(k)
+                                                    &&& self.block_reaches_past_spec(b, region as u32, bound_bytes)
+                                                } by {
+                                                    if j < before.len() {
+                                                        assert(out@[j] == before[j]);
+                                                    }
+                                                };
+                                            }
+                                        }
                                     }
-                                };
+                                }
                             }
                         }
                     }
                 }
-                di = di + 1;
             }
-            ci = ci + 1;
+            i = i + 1;
         }
         out
     }

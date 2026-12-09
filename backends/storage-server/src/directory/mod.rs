@@ -27,6 +27,7 @@ mod events;
 mod report;
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::time::Duration;
@@ -73,33 +74,97 @@ struct View {
     nodes: BTreeMap<String, Node>,
 }
 
+/// Fast identity hasher for 32-byte cryptographic [`Key`] digests, reading the first 8 bytes
+/// directly instead of running SipHash-1-3 across every byte of hundreds of thousands of keys.
+#[derive(Default, Clone, Copy)]
+struct KeyBuildHasher;
+
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&bytes[..8]);
+            self.0 = u64::from_ne_bytes(buf);
+        } else {
+            let mut v = self.0;
+            for &b in bytes {
+                v = v.rotate_left(8) ^ u64::from(b);
+            }
+            self.0 = v;
+        }
+    }
+}
+
+impl BuildHasher for KeyBuildHasher {
+    type Hasher = KeyHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        KeyHasher::default()
+    }
+}
+
+/// What one node reported: stored lazily as raw [`Holding`] tiers until the first [`Directory::hits`]
+/// query inspects it, so periodic `Request::Holdings` arrivals never spend main-loop CPU building
+/// a 200K+ entry hash table when no routing query reads it.
+enum NodeIndex {
+    Pending(Vec<Holding>),
+    Indexed(HashMap<Key, u8, KeyBuildHasher>),
+}
+
 /// What one node reported.
 struct Node {
     /// The connection the report came on; `None` for this server's own node.
     from: Option<ClientId>,
-    /// Each key the node holds, with the tiers it holds it on.
-    index: HashMap<Key, u8>,
+    /// Each key the node holds, with the tiers it holds it on (materialized lazily on hit query).
+    index: NodeIndex,
 }
 
 impl Node {
-    fn new(from: Option<ClientId>, tiers: &[Holding]) -> Self {
-        let capacity = tiers
-            .iter()
-            .map(|holding| holding.keys.len())
-            .max()
-            .unwrap_or(0);
-        let mut index: HashMap<Key, u8> = HashMap::with_capacity(capacity);
-        for holding in tiers {
-            let bit = match holding.tier {
-                Medium::Device => DEVICE,
-                Medium::Host => HOST,
-                Medium::Remote => continue,
-            };
-            for key in &holding.keys {
-                *index.entry(*key).or_default() |= bit;
-            }
+    fn new(from: Option<ClientId>, tiers: Vec<Holding>) -> Self {
+        Self {
+            from,
+            index: NodeIndex::Pending(tiers),
         }
-        Self { from, index }
+    }
+
+    /// Materializes the hash index from `Pending` tiers on demand.
+    fn index(&mut self) -> &HashMap<Key, u8, KeyBuildHasher> {
+        if matches!(self.index, NodeIndex::Pending(_)) {
+            let NodeIndex::Pending(tiers) =
+                std::mem::replace(&mut self.index, NodeIndex::Pending(Vec::new()))
+            else {
+                unreachable!()
+            };
+            let capacity = tiers
+                .iter()
+                .map(|holding| holding.keys.len())
+                .max()
+                .unwrap_or(0);
+            let mut map: HashMap<Key, u8, KeyBuildHasher> =
+                HashMap::with_capacity_and_hasher(capacity, KeyBuildHasher);
+            for holding in tiers {
+                let bit = match holding.tier {
+                    Medium::Device => DEVICE,
+                    Medium::Host => HOST,
+                    Medium::Remote => continue,
+                };
+                for key in holding.keys {
+                    *map.entry(key).or_default() |= bit;
+                }
+            }
+            self.index = NodeIndex::Indexed(map);
+        }
+        match &self.index {
+            NodeIndex::Indexed(map) => map,
+            NodeIndex::Pending(_) => unreachable!(),
+        }
     }
 
     /// Whether this report arrived on `client`'s connection.
@@ -108,10 +173,11 @@ impl Node {
     }
 
     /// The leading keys of `chain` the node holds on the tier of `bit`.
-    fn leading(&self, chain: &[Key], bit: u8) -> u32 {
+    fn leading(&mut self, chain: &[Key], bit: u8) -> u32 {
+        let index = self.index();
         let held = chain
             .iter()
-            .take_while(|key| self.index.get(*key).is_some_and(|tiers| tiers & bit != 0))
+            .take_while(|key| index.get(*key).is_some_and(|tiers| tiers & bit != 0))
             .count();
         u32::try_from(held).unwrap_or(u32::MAX)
     }
@@ -220,14 +286,18 @@ impl Directory {
         mut secret_of: impl FnMut(&str) -> Option<storage::protocol::PeerSecret>,
     ) {
         if let Some(leader) = &self.leader {
+            // Move `holdings` straight to the background reporter without cloning or building a
+            // local hash table on follower nodes; if `Request::Hits` is ever queried locally,
+            // `local_stale` triggers an on-demand refresh.
             let reports = holdings
-                .iter()
+                .into_iter()
                 .filter_map(|(deployment, tiers)| {
+                    let secret = secret_of(&deployment)?;
                     Some(report::Report {
-                        deployment: deployment.clone(),
+                        deployment,
                         node: self.node.clone(),
-                        tiers: tiers.clone(),
-                        secret: secret_of(deployment)?,
+                        tiers,
+                        secret,
                     })
                 })
                 .collect();
@@ -244,6 +314,8 @@ impl Directory {
             if let Some(reporter) = reporter {
                 reporter.send(leader.clone(), reports);
             }
+            self.local_stale = true;
+            return;
         }
         self.local_stale = false;
         for (deployment, tiers) in holdings {
@@ -262,7 +334,7 @@ impl Directory {
         tiers: Vec<Holding>,
     ) {
         let view = self.views.entry(deployment.to_owned()).or_default();
-        view.nodes.insert(node, Node::new(from, &tiers));
+        view.nodes.insert(node, Node::new(from, tiers));
     }
 
     /// The connection `client` closed: the nodes it reported are forgotten until they report
@@ -287,30 +359,38 @@ impl Directory {
     /// Store ([`Request::Hits`](::storage::protocol::Request::Hits)), filtering store hits by the
     /// deployment's host-region `shape_groups` when known so cross-TP/dtype objects never collide.
     pub(crate) fn hits(
-        &self,
+        &mut self,
         deployment: &str,
         chains: &[Vec<Key>],
         shape_groups: &[Vec<ObjectShape>],
     ) -> Vec<Hits> {
-        let view = self.views.get(deployment);
-        chains
-            .iter()
-            .map(|chain| Hits {
-                nodes: view
-                    .map(|view| {
-                        view.nodes
-                            .iter()
-                            .map(|(name, node)| NodeHits {
-                                node: name.clone(),
-                                device: node.leading(chain, DEVICE),
-                                host: node.leading(chain, HOST),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                store: self.store.leading_matching(chain, shape_groups),
-            })
-            .collect()
+        let view = self.views.get_mut(deployment);
+        let store = &self.store;
+        if let Some(view) = view {
+            chains
+                .iter()
+                .map(|chain| Hits {
+                    nodes: view
+                        .nodes
+                        .iter_mut()
+                        .map(|(name, node)| NodeHits {
+                            node: name.clone(),
+                            device: node.leading(chain, DEVICE),
+                            host: node.leading(chain, HOST),
+                        })
+                        .collect(),
+                    store: store.leading_matching(chain, shape_groups),
+                })
+                .collect()
+        } else {
+            chains
+                .iter()
+                .map(|chain| Hits {
+                    nodes: Vec::new(),
+                    store: store.leading_matching(chain, shape_groups),
+                })
+                .collect()
+        }
     }
 }
 
@@ -380,7 +460,7 @@ mod tests {
             |deployment| (deployment == "d").then_some(storage::protocol::PeerSecret([1; 32])),
         );
         let chain = vec![key(1), key(2)];
-        let hit = |directory: &Directory| {
+        let hit = |directory: &mut Directory| {
             directory.hits("d", std::slice::from_ref(&chain), &[])[0]
                 .nodes
                 .iter()
@@ -388,11 +468,89 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            hit(&directory),
+            hit(&mut directory),
             [("a".to_owned(), 0, 0), ("leader".to_owned(), 1, 0)]
         );
 
         directory.gone(7);
-        assert_eq!(hit(&directory), [("leader".to_owned(), 1, 0)]);
+        assert_eq!(hit(&mut directory), [("leader".to_owned(), 1, 0)]);
+    }
+
+    /// Recorded holdings materialize lazily on the first `hits` query, survive repeated queries
+    /// and replacements cleanly, and follower nodes defer local indexing until explicitly
+    /// refreshed.
+    #[test]
+    fn lazy_indexing_and_follower_local_refresh_preserve_exact_hits() {
+        let mut leader = directory();
+        leader.record(
+            "d",
+            "peer-1".into(),
+            Some(11),
+            vec![
+                holding(Medium::Device, &[1, 2, 3]),
+                holding(Medium::Host, &[1, 2, 3, 4]),
+            ],
+        );
+        let chain: Vec<Key> = [1, 2, 3, 4, 5].into_iter().map(key).collect();
+        // First query materializes the hash index; second query reuses it identically.
+        for _ in 0..2 {
+            let hits = leader.hits("d", std::slice::from_ref(&chain), &[]);
+            assert_eq!(
+                hits,
+                [Hits {
+                    nodes: vec![NodeHits {
+                        node: "peer-1".into(),
+                        device: 3,
+                        host: 4,
+                    }],
+                    store: 0,
+                }]
+            );
+        }
+        // Replacing the node's report resets lazy state and yields the updated prefix lengths.
+        leader.record(
+            "d",
+            "peer-1".into(),
+            Some(11),
+            vec![holding(Medium::Device, &[1])],
+        );
+        let updated = leader.hits("d", std::slice::from_ref(&chain), &[]);
+        assert_eq!(
+            updated,
+            [Hits {
+                nodes: vec![NodeHits {
+                    node: "peer-1".into(),
+                    device: 1,
+                    host: 0,
+                }],
+                store: 0,
+            }]
+        );
+
+        // Follower node with a configured leader skips local indexing during periodic `report()`
+        // and marks itself stale so on-demand `record_local()` refreshes before `hits()`.
+        let mut settings = ::storage::Settings::default();
+        settings.server.directory = Some("127.0.0.1:1".parse().unwrap());
+        let mut follower = Directory::new("worker-1".into(), &settings).unwrap();
+        assert!(follower.has_leader());
+        follower.report(
+            vec![("d".into(), vec![holding(Medium::Device, &[1, 2])])],
+            |_| None,
+        );
+        assert!(follower.needs_local_refresh());
+        follower.record_local(vec![("d".into(), vec![holding(Medium::Device, &[1, 2])])]);
+        assert!(!follower.needs_local_refresh());
+        let local_hits = follower.hits("d", std::slice::from_ref(&chain), &[]);
+        assert_eq!(
+            local_hits,
+            [Hits {
+                nodes: vec![NodeHits {
+                    node: "worker-1".into(),
+                    device: 2,
+                    host: 0,
+                }],
+                store: 0,
+            }]
+        );
     }
 }

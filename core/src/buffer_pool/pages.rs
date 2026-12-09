@@ -1802,7 +1802,14 @@ impl BufferPool {
             final(self).topology.trial == old(self).topology.trial,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if self.paging.ledger_find(ro_ledger).is_none() {
+        let lidx = match self.paging.ledger_find(ro_ledger) {
+            Some(idx) => idx,
+            None => return,
+        };
+        proof {
+            self.paging.ledgers.lemma_map_view_at(lidx as int);
+        }
+        if !self.paging.ledgers.val_at(lidx).has_publish_work() {
             return;
         }
         let mut ledger = match self.paging.ledgers.remove(&ro_ledger) {
@@ -4675,7 +4682,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
     {
-        let _ = self.evict_region_slice((region, bytes, false), (false, 0), usize::MAX, false);
+        self.evict_region_fast(region, bytes, false, false);
     }
 
     /// Evicts all unheld cached blocks residing in any epoch-private [`LEDGER_MUTABLE`] arena
@@ -4741,8 +4748,8 @@ impl BufferPool {
     }
 
     /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
-    /// When `run_evict_past` is `false`, the caller already ran bounded [`Self::evict_region_slice`]
-    /// to drain tail blocks and flush freed pages, so the shrink finishes in O(1).
+    /// When `run_evict_past` is `false`, the caller already ran bounded tail eviction to drain tail
+    /// blocks and flush freed pages, so the shrink finishes in O(1).
     pub(crate) fn resize_inner(
         &mut self,
         queue: QueueId,
