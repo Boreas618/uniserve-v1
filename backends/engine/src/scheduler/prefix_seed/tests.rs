@@ -954,7 +954,7 @@ fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapsh
 
     // Lane 0 has `cached = 20` (5 full blocks, deeper than shared LCP!); lanes 1 & 2 hit only
     // the shared prefix (`cached = 8`).
-    insert_active_request(&mut pred, 1, lane0, None, 20);
+    insert_active_request(&mut pred, 1, lane0.clone(), None, 20);
     insert_active_request(&mut pred, 2, lane1, None, 8);
     insert_active_request(&mut pred, 3, lane2, None, 8);
     pred.requests.waiting.clear();
@@ -990,26 +990,42 @@ fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapsh
     pred.step();
 
     let pinned = pin_rx.try_recv().expect("predecessor replied");
-    assert_eq!(pinned.len(), 1);
+    // Full-trie seeding emits BOTH the shared boundary (`k=2`, first by priority so every other
+    // lane hits `gdn@2`) AND lane0's deeper resident private suffix delta (`k=4`, `2..4 + gdn@4`)
+    // without re-pinning shared ancestor blocks `0..2`.
+    assert_eq!(pinned.len(), 2);
     assert_eq!(
         pinned[0].blocks, 2,
-        "must stay at shared boundary k=2 rather than lane0's cached private suffix k=4"
+        "shared boundary k=2 must be emitted first for all lanes sharing `shared`"
     );
     assert_eq!(pinned[0].prompt_prefix, shared[..9]);
     assert_eq!(pinned[0].tables, vec![(0, 0, 2), (1, 2, 1), (2, 0, 2)]);
-    assert_eq!(pinned_gdn_keys, vec![(2, vec![Key(shared_snap_k2.0)])]);
+    assert_eq!(
+        pinned[1].blocks, 4,
+        "lane0 deeper resident suffix delta k=4"
+    );
+    assert_eq!(pinned[1].prompt_prefix, lane0[..17]);
+    assert_eq!(pinned[1].tables, vec![(0, 2, 2), (1, 4, 1), (2, 2, 2)]);
+    assert_eq!(
+        pinned_gdn_keys,
+        vec![
+            (2, vec![Key(shared_snap_k2.0)]),
+            (4, vec![Key(private_snap_k4.0)]),
+        ]
+    );
 
     // Seed onto TP2 target (`2x` per-rank bytes_per_position).
     let (seed_tx, seed_rx) = crossbeam_channel::bounded(1);
     target.apply(Message::SeedSharedPrefixes(pinned, seed_tx));
     target.step();
+    let mut seen_tables = Vec::new();
     for (id, req) in drain_requests(&mut target_pool) {
         match req {
             PoolRequest::Attach { .. } => {
                 push_completion(&mut target_pool, id, Completion::Attached { slot: 1 });
             }
             PoolRequest::Import { tables, .. } => {
-                assert_eq!(tables, vec![(0, 0, 2), (1, 2, 1), (2, 0, 2)]);
+                seen_tables.push(tables);
                 push_completion(
                     &mut target_pool,
                     id,
@@ -1019,11 +1035,22 @@ fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapsh
             other => panic!("unexpected target request: {other:?}"),
         }
     }
+    assert_eq!(
+        seen_tables,
+        vec![
+            vec![(0, 0, 2), (1, 2, 1), (2, 0, 2)],
+            vec![(0, 2, 2), (1, 4, 1), (2, 2, 2)],
+        ]
+    );
     target.step();
 
     let mut target_catalogue = Vec::new();
     let commits = drain_requests(&mut target_pool);
-    assert_eq!(commits.len(), 5, "2 kv + 1 gdn@2 + 2 mtp commits");
+    assert_eq!(
+        commits.len(),
+        10,
+        "5 shared trunk (2 kv + 1 gdn@2 + 2 mtp) + 5 lane0 delta (2 kv + 1 gdn@4 + 2 mtp)"
+    );
     for (id, req) in commits {
         match req {
             PoolRequest::Commit {
@@ -1071,14 +1098,15 @@ fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapsh
     }
 
     let summary = seed_rx.try_recv().expect("target replied");
-    assert_eq!(summary.prefixes, 1);
-    assert_eq!(summary.imported_blocks, 5);
-    assert_eq!(summary.committed_blocks, 5);
+    assert_eq!(summary.prefixes, 2);
+    assert_eq!(summary.imported_blocks, 10);
+    assert_eq!(summary.committed_blocks, 10);
 
-    // Verify target's serving contexts learned the target-rooted shared snapshot at k=2.
+    // Verify target's serving contexts learned BOTH the shared snapshot at k=2 (for lanes 1 & 2)
+    // AND lane0's deeper suffix snapshot at k=4.
     let target_chain = Chained::new(
         isolation_salt(&target.key_root(0), None, 0),
-        shared[..9].to_vec(),
+        lane0[..17].to_vec(),
         Vec::new(),
         4,
         target.serving.contexts().version(),
@@ -1088,6 +1116,9 @@ fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapsh
     let target_snap_k2 = target_chain
         .snapshot_digest(target.serving.contexts().version(), 1, 2)
         .expect("target snapshot k=2");
+    let target_snap_k4 = target_chain
+        .snapshot_digest(target.serving.contexts().version(), 1, 4)
+        .expect("target snapshot k=4");
     let learned: HashMap<hlse_core::key::Key, KeyForm> = target
         .serving
         .contexts()
@@ -1095,6 +1126,7 @@ fn cross_tp_multi_lane_deeper_cached_private_suffix_seeds_shared_boundary_snapsh
         .map(|(k, s)| (k, s.form))
         .collect();
     assert_eq!(learned.get(&target_snap_k2), Some(&KeyForm::Snapshot));
+    assert_eq!(learned.get(&target_snap_k4), Some(&KeyForm::Snapshot));
 }
 
 /// Multi-group hierarchical shared-prefix workload (`[Sys + DocA]` and `[Sys + DocB]`):
@@ -1308,7 +1340,9 @@ fn multi_group_hierarchical_shared_prefixes_seed_both_branches_with_deduped_comm
 
     let summary = seed_rx.try_recv().expect("target replied");
     assert_eq!(summary.prefixes, 2);
-    assert_eq!(summary.imported_blocks, 14);
+    // Predecessor-side delta deduplication skips re-pinning/re-importing shared `kv` block 0 on
+    // DocB, so both imported and committed counts match the 13 unique blocks exactly.
+    assert_eq!(summary.imported_blocks, 13);
     assert_eq!(summary.committed_blocks, 13);
     assert_eq!(target.serving.contexts().shared_blocks(0).len(), 13);
 }
@@ -1562,4 +1596,279 @@ fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
         .expect("seed resolves once its own post-commit List completes");
     assert_eq!(summary.committed_blocks, 1);
     assert_eq!(target.serving.contexts().shared_blocks(0).len(), 1);
+}
+
+/// Regression test for Figure 2 cross-layout (`TP4 <-> TP2`) 16-lane unique-suffix misses:
+/// 16 active lanes share a common trunk (`k = 2`) plus 16 distinct resident prompt suffixes
+/// (`k = 4`, each with appended blocks `2..4` and overwritten snapshot `gdn@4`).
+///
+/// Verifies:
+/// 1. All 17 trie prefixes (1 shared trunk + 16 active lane leaves) are pinned & seeded even when
+///    a lane's `entry.binding.cached` was only the trunk at admission while `entry.binding.writes`
+///    committed its full suffix;
+/// 2. Delta deduplication omits ancestor blocks `0..2` from all 16 leaf owners (no duplicate pins
+///    or imports of the shared trunk);
+/// 3. Shared trunk is delivered first by `PinSharedPrefixes` (so tight slot budgets always seed
+///    the shared trunk first), while target Phase 2 commits deeper leaves BEFORE the shared trunk
+///    so leaves sit at the oldest LRU end ahead of the shared trunk;
+/// 4. Target learns BOTH `gdn@2` (common trunk) AND all 16 lanes' `gdn@4` snapshots.
+#[test]
+fn cross_layout_16_lane_trie_seeds_shared_trunk_and_all_unique_suffixes_with_delta_and_lru_order() {
+    let (mut pred, mut pred_pool, _) = hybrid_scheduler(1, 10, 0x11, 0xAA, 1, false, true);
+    let (mut target, mut target_pool, target_stamped) =
+        hybrid_scheduler(2, 20, 0x22, 0xAA, 2, false, true);
+    // Match realistic serving headroom (`max_running_requests = 128` -> `slots >= 64`).
+    pred.groups[0].capacity.slots = 64;
+    target.groups[0].capacity.slots = 64;
+
+    let shared: Vec<u32> = (100..109).collect(); // 9 tokens = 2 blocks + 1 lookahead (`after = 1`)
+    let pred_root = pred.key_root(0);
+    let pred_salt = isolation_salt(&pred_root, None, 0);
+    let pred_ver = pred.serving.contexts().version();
+    let pred_decls = pred.serving.contexts().decls().to_vec();
+
+    let mut pred_catalogue = Vec::new();
+    let mut inserted = HashSet::new();
+    let mut lane_prompts = Vec::new();
+    for lane in 0u32..16 {
+        let mut prompt = shared.clone();
+        // Distinct 8-token suffix (2 extra blocks -> total 17 tokens = 4 blocks + 1 lookahead).
+        let base = 10_000 + lane * 100;
+        prompt.extend(base..base + 8);
+        let chain = Chained::new(
+            pred_salt.clone(),
+            prompt.clone(),
+            Vec::new(),
+            4,
+            pred_ver,
+            &pred_decls,
+        )
+        .expect("lane Chained");
+        for class in [0usize, 2usize] {
+            for &d in &chain.block_digests()[class] {
+                let key = Key(d.0);
+                if inserted.insert((class as u8, key)) {
+                    pred_catalogue.push((key, class as u8, 4u16, 0u8, 1u64, 0u64));
+                }
+            }
+        }
+        for depth in [2usize, 4usize] {
+            let snap = chain.snapshot_digest(pred_ver, 1, depth).expect("snap");
+            let key = Key(snap.0);
+            if inserted.insert((1u8, key)) {
+                pred_catalogue.push((key, 1u8, 4u16, 0u8, 1u64, 0u64));
+            }
+        }
+        lane_prompts.push(prompt);
+    }
+    finish_initial_list(&mut pred, &mut pred_pool, pred_catalogue);
+    finish_initial_list(&mut target, &mut target_pool, Vec::new());
+
+    for (lane, prompt) in lane_prompts.iter().enumerate() {
+        // Half the lanes had `cached = 8` (trunk-only hit at admission) and computed their 4K
+        // suffix via `writes = true`; the other half already had `cached = 16`.
+        let cached = if lane % 2 == 0 { 8 } else { 16 };
+        insert_active_request(&mut pred, (lane + 1) as u64, prompt.clone(), None, cached);
+    }
+    pred.requests.waiting.clear();
+    let _ = drain_requests(&mut pred_pool);
+
+    let (pin_tx, pin_rx) = crossbeam_channel::bounded(1);
+    pred.apply(Message::PinSharedPrefixes(pin_tx));
+    pred.step();
+    let mut slot = 1u32;
+    for _ in 0..8 {
+        let reqs = drain_requests(&mut pred_pool);
+        if reqs.is_empty() {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pred_pool, id, Completion::Attached { slot });
+                    slot += 1;
+                }
+                PoolRequest::Pin { keys, .. } => {
+                    push_completion(
+                        &mut pred_pool,
+                        id,
+                        Completion::Pinned {
+                            blocks: vec![vec![]; keys.len()],
+                            host: 0,
+                        },
+                    );
+                }
+                other => panic!("unexpected pred request: {other:?}"),
+            }
+        }
+        pred.step();
+    }
+
+    let pinned = pin_rx.try_recv().expect("predecessor replied");
+    assert_eq!(pinned.len(), 17, "1 shared trunk + 16 active lane leaves");
+    assert_eq!(
+        pinned[0].blocks, 2,
+        "shared trunk must be first by priority"
+    );
+    assert_eq!(pinned[0].tables, vec![(0, 0, 2), (1, 2, 1), (2, 0, 2)]);
+    for leaf in &pinned[1..] {
+        assert_eq!(leaf.blocks, 4);
+        assert_eq!(
+            leaf.tables,
+            vec![(0, 2, 2), (1, 4, 1), (2, 2, 2)],
+            "leaf must carry only uncovered suffix delta blocks and leaf snapshot"
+        );
+    }
+
+    // Seed all 17 prefixes onto target.
+    let (seed_tx, seed_rx) = crossbeam_channel::bounded(1);
+    target.apply(Message::SeedSharedPrefixes(pinned, seed_tx));
+    target.step();
+    let mut tslot = 1u32;
+    let mut imports_done = 0usize;
+    for _ in 0..8 {
+        let reqs = drain_requests(&mut target_pool);
+        if reqs.is_empty() {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut target_pool, id, Completion::Attached { slot: tslot });
+                    tslot += 1;
+                }
+                PoolRequest::Import { .. } => {
+                    imports_done += 1;
+                    push_completion(
+                        &mut target_pool,
+                        id,
+                        Completion::Imported { pages: Vec::new() },
+                    );
+                }
+                other => panic!("unexpected Phase 1 target request: {other:?}"),
+            }
+        }
+        target.step();
+        if imports_done == 17 {
+            break;
+        }
+    }
+    assert_eq!(imports_done, 17);
+
+    // Phase 2 commits: verify all 85 unique blocks (5 trunk + 16 * 5 leaf deltas), and verify
+    // leaf positions (at >= 2) are submitted BEFORE trunk positions (at < 2) for LRU protection.
+    let mut commit_positions = Vec::new();
+    let mut target_catalogue = Vec::new();
+    let mut seen_commits = HashSet::new();
+    for _ in 0..8 {
+        let reqs = drain_requests(&mut target_pool);
+        if reqs.is_empty() {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Commit {
+                    class,
+                    at,
+                    key,
+                    tokens,
+                    after,
+                    ..
+                } => {
+                    assert!(after.is_empty());
+                    assert!(seen_commits.insert((class, key)), "no duplicate commit key");
+                    commit_positions.push((class, at));
+                    target_catalogue.push((key, class, tokens, 0u8, 1u64, 0u64));
+                    push_completion(&mut target_pool, id, Completion::Committed);
+                }
+                other => panic!("unexpected Phase 2 target request: {other:?}"),
+            }
+        }
+        target.step();
+        if commit_positions.len() == 85 {
+            break;
+        }
+    }
+    assert_eq!(
+        commit_positions.len(),
+        85,
+        "5 trunk + 16 * 5 leaf delta blocks"
+    );
+    // The final 5 commits must belong to the shared trunk (`blocks = 2`), entering the newest LRU
+    // end after all 80 leaf suffix commits.
+    assert!(
+        commit_positions[..80].iter().all(|&(_, at)| at >= 2),
+        "all 80 leaf suffix commits must precede the shared trunk commits"
+    );
+    assert!(
+        commit_positions[80..].iter().all(|&(_, at)| at <= 2),
+        "shared trunk commits must land last at the newest LRU end"
+    );
+
+    let stamped_detach = take_stamped(&target_stamped);
+    assert_eq!(stamped_detach.len(), 17);
+    target.apply(Message::Submit(stamped_detach));
+    target.step();
+    for _ in 0..8 {
+        let reqs = drain_requests(&mut target_pool);
+        if reqs.is_empty() {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Detach { .. } => {
+                    push_completion(&mut target_pool, id, Completion::Done);
+                }
+                PoolRequest::List => {
+                    push_completion(
+                        &mut target_pool,
+                        id,
+                        Completion::Listing {
+                            keys: target_catalogue.clone(),
+                        },
+                    );
+                }
+                other => panic!("unexpected finish request: {other:?}"),
+            }
+        }
+        target.step();
+    }
+
+    let summary = seed_rx.try_recv().expect("target replied");
+    assert_eq!(summary.prefixes, 17);
+    assert_eq!(summary.imported_blocks, 85);
+    assert_eq!(summary.committed_blocks, 85);
+
+    let learned: HashMap<hlse_core::key::Key, KeyForm> = target
+        .serving
+        .contexts()
+        .shared_blocks(0)
+        .map(|(k, s)| (k, s.form))
+        .collect();
+    let target_ver = target.serving.contexts().version();
+    let target_decls = target.serving.contexts().decls();
+    let target_salt = isolation_salt(&target.key_root(0), None, 0);
+    for (lane, prompt) in lane_prompts.iter().enumerate() {
+        let chain = Chained::new(
+            target_salt.clone(),
+            prompt.clone(),
+            Vec::new(),
+            4,
+            target_ver,
+            target_decls,
+        )
+        .expect("target lane Chained");
+        let snap2 = chain.snapshot_digest(target_ver, 1, 2).expect("snap k=2");
+        let snap4 = chain.snapshot_digest(target_ver, 1, 4).expect("snap k=4");
+        assert_eq!(
+            learned.get(&snap2),
+            Some(&KeyForm::Snapshot),
+            "lane {lane} must see shared trunk snapshot k=2"
+        );
+        assert_eq!(
+            learned.get(&snap4),
+            Some(&KeyForm::Snapshot),
+            "lane {lane} must see its own full-prompt snapshot k=4"
+        );
+    }
 }
