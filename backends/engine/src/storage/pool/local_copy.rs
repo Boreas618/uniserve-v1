@@ -238,16 +238,28 @@ impl DeviceBufferRegistry {
                 }
                 if row_bytes > 0 {
                     let span_bytes = span.bytes.checked_mul(span.rows)?;
-                    ops.push(CopyOp::strided(
-                        src.device,
-                        src.read_ptr().checked_add(span.source_offset)?,
-                        dst.device,
-                        dst.write_ptr().checked_add(span.destination_offset)?,
-                        row_bytes,
-                        rows,
-                        src_pitch,
-                        dst_pitch,
-                    ));
+                    let src_ptr = src.read_ptr().checked_add(span.source_offset)?;
+                    let dst_ptr = dst.write_ptr().checked_add(span.destination_offset)?;
+                    let copy_op = if rows == 1 {
+                        CopyOp::linear(src.device, src_ptr, dst.device, dst_ptr, row_bytes)
+                    } else if src_pitch == row_bytes
+                        && dst_pitch == row_bytes
+                        && let Some(total) = row_bytes.checked_mul(rows)
+                    {
+                        CopyOp::linear(src.device, src_ptr, dst.device, dst_ptr, total)
+                    } else {
+                        CopyOp {
+                            src_device: src.device,
+                            src_ptr,
+                            dst_device: dst.device,
+                            dst_ptr,
+                            row_bytes,
+                            rows,
+                            src_pitch,
+                            dst_pitch,
+                        }
+                    };
+                    ops.push(copy_op);
                     total_bytes = total_bytes.checked_add(span_bytes)?;
                 }
             }
@@ -387,16 +399,16 @@ mod tests {
         );
         assert_eq!(
             plan.ops[1],
-            CopyOp::strided(
-                DeviceId(0),
-                0x1000_0000 + 512,
-                DeviceId(1),
-                0x3000_0000 + 1024,
-                128,
-                3,
-                256,
-                512,
-            )
+            CopyOp {
+                src_device: DeviceId(0),
+                src_ptr: 0x1000_0000 + 512,
+                dst_device: DeviceId(1),
+                dst_ptr: 0x3000_0000 + 1024,
+                row_bytes: 128,
+                rows: 3,
+                src_pitch: 256,
+                dst_pitch: 512,
+            }
         );
         assert_eq!(
             plan.ops[2],

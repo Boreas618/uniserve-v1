@@ -1,0 +1,847 @@
+//! Storage Server control-plane RPCs: tensor lookup/allocation/publication, quota and
+//! reservation enforcement, retention bookkeeping, and transfer sessions.
+
+use std::collections::BTreeSet;
+use std::os::fd::OwnedFd;
+
+use platform::DeviceId;
+use service::lock;
+use storage::protocol::{
+    ErrorKind, Priority, Request, Response, Rounds, Sharing, Span, TaskStatus, TensorListing,
+    Tensors, Usage,
+};
+use storage::{
+    HostStorage, Key, Location, Mode, Quota, RetainedWeights, Segment, StorageRecord, StorageTag,
+    TensorRecord,
+};
+
+use super::exclusive::untaken_device_bytes;
+use super::transport::{decode_tensors, unexpected_response};
+use super::{StorageClient, byte_tensor, quota_limit, segment_name, storage_error, storage_of};
+use crate::error::{Error, Result};
+use crate::storage::allocation::Storage;
+use crate::storage::capacity::CapacityPlanner;
+use crate::storage::exclusive::{ExclusiveConfig, SegmentPart, SegmentedConfig};
+
+/// Result of a batch allocation RPC: `(storage_id, record, memfd)` per allocated segment.
+pub(super) type AllocatedBatch = Vec<(u64, StorageRecord, OwnedFd)>;
+
+impl StorageClient {
+    /// Lists all storages and tensors held by the host's Storage Server.
+    pub fn list(&self, what: &str) -> Result<storage::Listing> {
+        self.list_raw().map_err(|error| storage_error(what, error))
+    }
+
+    fn list_raw(&self) -> storage::Result<storage::Listing> {
+        match self.inner.transport.request(&Request::List)?.0 {
+            Response::Listing(listing) => Ok(*listing),
+            other => Err(unexpected_response("list", &other)),
+        }
+    }
+
+    /// Reads the copies of `keys` at `at` (every location when empty) in `mode`.
+    pub fn get(
+        &self,
+        what: &str,
+        keys: Vec<Key>,
+        mode: Mode,
+        at: Vec<Location>,
+    ) -> Result<(Tensors, Vec<OwnedFd>)> {
+        self.get_raw(keys, mode, at)
+            .map_err(|error| storage_error(what, error))
+    }
+
+    pub(super) fn get_raw(
+        &self,
+        keys: Vec<Key>,
+        mode: Mode,
+        at: Vec<Location>,
+    ) -> storage::Result<(Tensors, Vec<OwnedFd>)> {
+        decode_tensors(
+            self.inner
+                .transport
+                .request(&Request::Get { keys, mode, at })?,
+        )
+    }
+
+    /// Allocates one storage of at least `bytes` at `location`.
+    pub(crate) fn allocate(
+        &self,
+        what: &str,
+        location: Location,
+        bytes: u64,
+        segment: Option<Segment>,
+    ) -> Result<(u64, StorageRecord, OwnedFd)> {
+        self.allocate_raw(location, bytes, segment)
+            .map_err(|error| storage_error(what, error))
+    }
+
+    pub(super) fn allocate_raw(
+        &self,
+        location: Location,
+        bytes: u64,
+        segment: Option<Segment>,
+    ) -> storage::Result<(u64, StorageRecord, OwnedFd)> {
+        match self.inner.transport.request(&Request::Allocate {
+            location,
+            bytes,
+            segment,
+        })? {
+            (Response::Allocated { storage, record }, descriptors) => {
+                let mut descriptors = descriptors.into_iter();
+                match (descriptors.next(), descriptors.next()) {
+                    (Some(descriptor), None) => Ok((storage, record, descriptor)),
+                    _ => Err(storage::Error::Protocol(
+                        "an allocation arrived without its one descriptor".to_owned(),
+                    )),
+                }
+            }
+            (other, _) => Err(unexpected_response("allocate", &other)),
+        }
+    }
+
+    /// Allocates a batch of storages atomically at `location` (Protocol v53+).
+    pub(crate) fn allocate_batch(
+        &self,
+        what: &str,
+        location: Location,
+        sizes: Vec<u64>,
+    ) -> Result<Vec<(u64, StorageRecord, OwnedFd)>> {
+        self.allocate_batch_raw(location, sizes)
+            .map_err(|error| storage_error(what, error))
+    }
+
+    /// Like [`Self::allocate_batch`], surfacing [`ErrorKind::Quota`] refusals as `Ok(Err(message))`.
+    pub(crate) fn allocate_batch_within_quota(
+        &self,
+        what: &str,
+        location: Location,
+        sizes: Vec<u64>,
+    ) -> Result<std::result::Result<AllocatedBatch, String>> {
+        match self.allocate_batch_raw(location, sizes) {
+            Ok(granted) => Ok(Ok(granted)),
+            Err(storage::Error::Server {
+                kind: ErrorKind::Quota,
+                message,
+            }) => Ok(Err(message)),
+            Err(error) => Err(storage_error(what, error)),
+        }
+    }
+
+    pub(super) fn allocate_batch_raw(
+        &self,
+        location: Location,
+        sizes: Vec<u64>,
+    ) -> storage::Result<Vec<(u64, StorageRecord, OwnedFd)>> {
+        if sizes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expected = sizes.len();
+        match self
+            .inner
+            .transport
+            .request(&Request::AllocateBatch { location, sizes })?
+        {
+            (Response::AllocatedBatch { storages }, descriptors) => {
+                if storages.len() != expected || descriptors.len() != expected {
+                    return Err(storage::Error::Protocol(format!(
+                        "allocate_batch returned {} records and {} descriptors for {expected} requested",
+                        storages.len(),
+                        descriptors.len()
+                    )));
+                }
+                Ok(storages
+                    .into_iter()
+                    .zip(descriptors)
+                    .map(|((storage, record), descriptor)| (storage, record, descriptor))
+                    .collect())
+            }
+            (other, _) => Err(unexpected_response("allocate_batch", &other)),
+        }
+    }
+
+    /// Publishes `tensors` backed by `storages` (or frees `storages` when `tensors` is empty).
+    pub(crate) fn put(
+        &self,
+        what: &str,
+        storages: Vec<u64>,
+        tensors: Vec<TensorRecord>,
+    ) -> Result<()> {
+        self.put_raw(storages, tensors)
+            .map_err(|error| storage_error(what, error))
+    }
+
+    pub(super) fn put_raw(
+        &self,
+        storages: Vec<u64>,
+        tensors: Vec<TensorRecord>,
+    ) -> storage::Result<()> {
+        match self
+            .inner
+            .transport
+            .request(&Request::Put { storages, tensors })?
+            .0
+        {
+            Response::Put => Ok(()),
+            other => Err(unexpected_response("put", &other)),
+        }
+    }
+
+    /// Retains `keys` at `at` (every location when empty), releasing other retained tensors there.
+    pub(crate) fn retain(&self, what: &str, keys: Vec<Key>, at: Vec<Location>) -> Result<u64> {
+        self.retain_raw(keys, at)
+            .map_err(|error| storage_error(what, error))
+    }
+
+    pub(super) fn retain_raw(&self, keys: Vec<Key>, at: Vec<Location>) -> storage::Result<u64> {
+        match self
+            .inner
+            .transport
+            .request(&Request::Retain { keys, at })?
+            .0
+        {
+            Response::Retained { released } => Ok(released),
+            other => Err(unexpected_response("retain", &other)),
+        }
+    }
+
+    pub(super) fn unretain_raw(&self, keys: Vec<Key>, at: Vec<Location>) -> storage::Result<u64> {
+        match self
+            .inner
+            .transport
+            .request(&Request::Unretain { keys, at })?
+            .0
+        {
+            Response::Retained { released } => Ok(released),
+            other => Err(unexpected_response("unretain", &other)),
+        }
+    }
+
+    /// Derives `tensors` via Transfer Server `spans` in `rounds`, surfacing quota refusals as
+    /// `Ok(Err(message))`.
+    pub(crate) fn derive_within_quota(
+        &self,
+        what: &str,
+        tensors: Vec<(Location, TensorRecord)>,
+        spans: Vec<Span>,
+        rounds: Rounds,
+    ) -> Result<std::result::Result<u64, String>> {
+        let request = Request::Derive {
+            tensors,
+            spans,
+            rounds,
+        };
+        match self.inner.transport.request(&request) {
+            Ok((Response::Derived { bytes }, _)) => Ok(Ok(bytes)),
+            Ok((other, _)) => Err(storage_error(what, unexpected_response("derive", &other))),
+            Err(storage::Error::Server {
+                kind: ErrorKind::Quota,
+                message,
+            }) => Ok(Err(message)),
+            Err(error) => Err(storage_error(what, error)),
+        }
+    }
+
+    /// Submits `spans` as one transfer task and blocks until `Event::TaskEnded` reports its outcome.
+    pub(crate) fn copy_and_wait(
+        &self,
+        what: &str,
+        spans: Vec<Span>,
+        priority: Priority,
+        update: u64,
+    ) -> Result<(u64, u64, TaskStatus)> {
+        let task = match self
+            .inner
+            .transport
+            .request(&Request::Submit {
+                spans,
+                priority,
+                update,
+            })
+            .map_err(|error| storage_error(what, error))?
+            .0
+        {
+            Response::Submitted { task } => task,
+            other => {
+                return Err(storage_error(what, unexpected_response("submit", &other)));
+            }
+        };
+        let (bytes, status) = self
+            .inner
+            .transport
+            .wait_task(task)
+            .map_err(|error| storage_error(what, error))?;
+        Ok((task, bytes, status))
+    }
+
+    /// Opens a Transfer Server GPU-context session covering `gpus`.
+    pub(crate) fn open_transfer_session(&self, what: &str, gpus: Vec<[u8; 16]>) -> Result<u64> {
+        self.open_session_raw(gpus)
+            .map_err(|error| storage_error(what, error))
+    }
+
+    pub(super) fn open_session_raw(&self, gpus: Vec<[u8; 16]>) -> storage::Result<u64> {
+        match self
+            .inner
+            .transport
+            .request(&Request::OpenSession { gpus })?
+            .0
+        {
+            Response::SessionOpened { session } => Ok(session),
+            other => Err(unexpected_response("open session", &other)),
+        }
+    }
+
+    /// Closes a Transfer Server GPU-context session.
+    pub(crate) fn close_transfer_session(&self, what: &str, session: u64) -> Result<()> {
+        self.close_session_raw(session)
+            .map_err(|error| storage_error(what, error))
+    }
+
+    pub(super) fn close_session_raw(&self, session: u64) -> storage::Result<()> {
+        match self
+            .inner
+            .transport
+            .request(&Request::CloseSession { session })?
+            .0
+        {
+            Response::SessionClosed => Ok(()),
+            other => Err(unexpected_response("close session", &other)),
+        }
+    }
+
+    /// Reads the shared tensors and weights manifests retained by peer Storage Server `endpoint`.
+    pub(crate) fn peer_weights(&self, what: &str, endpoint: String) -> Result<RetainedWeights> {
+        match self
+            .inner
+            .transport
+            .request(&Request::PeerWeights { endpoint })
+            .map_err(|error| storage_error(what, error))?
+            .0
+        {
+            Response::Weights(weights) => Ok(weights),
+            other => Err(storage_error(
+                what,
+                unexpected_response("peer_weights", &other),
+            )),
+        }
+    }
+
+    pub(super) fn usage_raw(&self, gpus: Vec<[u8; 16]>) -> storage::Result<Usage> {
+        match self.inner.transport.request(&Request::Usage { gpus })?.0 {
+            Response::Usage(usage) => Ok(usage),
+            other => Err(unexpected_response("usage", &other)),
+        }
+    }
+
+    pub(super) fn locations(&self) -> Vec<Location> {
+        lock(&self.inner.local).locations()
+    }
+
+    /// The UUID of `device`, which the keys and records of its storage name.
+    pub(in crate::storage) fn gpu(&self, device: DeviceId) -> Result<[u8; 16]> {
+        if let Some(&uuid) = lock(&self.inner.local).gpus.get(&device.0) {
+            return Ok(uuid);
+        }
+        let uuid = device.uuid()?.0;
+        lock(&self.inner.local).gpus.insert(device.0, uuid);
+        Ok(uuid)
+    }
+
+    /// Records keys retained at the Storage Server, keeping the local retention set complete so
+    /// [`Self::release_keys`] avoids full-server `list()` round trips.
+    pub(crate) fn record_retained(&self, keys: impl IntoIterator<Item = Key>) {
+        lock(&self.inner.local).retained.extend(keys);
+    }
+
+    /// [`Self::record_retained`] for copies at `location`, which may lie outside the rank's own
+    /// locations (another GPU of the host): every later restatement of what the rank retains
+    /// names that location, so it keeps those copies until the rank releases them.
+    pub(crate) fn record_retained_at(
+        &self,
+        keys: impl IntoIterator<Item = Key>,
+        location: Location,
+    ) {
+        let mut local = lock(&self.inner.local);
+        local.retained.extend(keys);
+        local.elsewhere.insert(location);
+    }
+
+    /// Ends the epoch's retention of `keys` at the rank's locations, as the rank doing `doing`.
+    pub(in crate::storage) fn end_retention(
+        &self,
+        keys: &BTreeSet<Key>,
+        doing: &str,
+    ) -> Result<()> {
+        self.release_keys(keys, doing)
+    }
+
+    /// The key of an exclusive storage of the rank: the digest of its scope, the epoch of its
+    /// region's memory (the rank's own for a storage of no segmented region), its name, its
+    /// length and its GPU. It covers the storage's shape only, so every epoch that names the
+    /// region, and a restart of the epoch, maps the storage again whatever else changed.
+    pub(super) fn exclusive_key(
+        &self,
+        config: &ExclusiveConfig<'_>,
+        gpu: &[u8; 16],
+    ) -> Result<Key> {
+        Ok(storage::key::exclusive(
+            self.rank_scope()?,
+            config.name,
+            config.bytes as u64,
+            gpu,
+            config.epoch.unwrap_or(self.inner.epoch),
+        ))
+    }
+
+    /// The key of one part of a segmented storage, as the exclusive storage
+    /// `{name}#{column}/{ordinal}` of the part's length that the segment's epoch created.
+    pub(super) fn part_key(&self, name: &str, part: &SegmentPart, gpu: &[u8; 16]) -> Result<Key> {
+        Ok(storage::key::exclusive(
+            self.rank_scope()?,
+            &segment_name(name, part),
+            part.length as u64,
+            gpu,
+            part.segment.epoch,
+        ))
+    }
+
+    /// The scope's retained device bytes on `device`, which NVML attributes to no process: the
+    /// bytes of the storages the rank uses (its weights and the exclusive storages it took), and
+    /// the bytes of the exclusive storages a predecessor left that the rank has not taken.
+    ///
+    /// The owners take the second again, or release them when their shape changed, before
+    /// allocating storage of their own, so a rank sizing its memory counts the first as its
+    /// own and the second as free.
+    pub(crate) fn scope_bytes(&self, device: DeviceId) -> Result<(u64, u64)> {
+        let scope = self.rank_scope()?;
+        let gpu = self.gpu(device)?;
+        let listing = self.list("listing the storage server")?;
+
+        let total: u64 = listing
+            .device_bytes
+            .iter()
+            .filter(|entry| {
+                entry.gpu == Some(gpu) && entry.scope == *scope && entry.epoch == self.inner.epoch
+            })
+            .map(|entry| entry.bytes)
+            .sum();
+
+        let untaken = {
+            let local = lock(&self.inner.local);
+            untaken_device_bytes(&listing, scope, self.inner.epoch, gpu, &local.taken).min(total)
+        };
+
+        Ok((total.saturating_sub(untaken), untaken))
+    }
+
+    /// Releases the exclusive storages a predecessor left that no owner of this rank took and
+    /// that `taking` does not take now, of the owner `owner` alone when it names one.
+    pub(super) fn release_untaken(
+        &self,
+        taking: &BTreeSet<Key>,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        let listing = self.list("listing the storage server")?;
+
+        let (keep, untaken, at) = {
+            let local = lock(&self.inner.local);
+            let mut keep = Vec::new();
+            let mut untaken = 0usize;
+            for tensor in listing.tensors.iter().filter(|tensor| self.retains(tensor)) {
+                if tensor.access == Sharing::Private
+                    && owner.is_none_or(|owner| storage_of(&tensor.name) == owner)
+                    && !local.taken.contains(&tensor.key)
+                    && !taking.contains(&tensor.key)
+                {
+                    untaken += 1;
+                } else {
+                    keep.push(tensor.key);
+                }
+            }
+            (keep, untaken, local.locations())
+        };
+
+        if untaken > 0 {
+            self.retain("releasing untaken storages", keep.clone(), at)?;
+            tracing::info!(
+                released = untaken,
+                "released exclusive storages no owner takes again"
+            );
+        }
+        let mut local = lock(&self.inner.local);
+        local.retained = keep.into_iter().collect();
+        local.retained_synced = true;
+        Ok(())
+    }
+
+    /// The Storage Server's half of taking the segmented storage of `config`, whose parts are
+    /// retained under `keys` in their order.
+    pub(super) fn take_parts(
+        &self,
+        config: &SegmentedConfig<'_>,
+        keys: &[Option<Key>],
+    ) -> Result<(Tensors, Vec<OwnedFd>)> {
+        let retained_count = keys
+            .iter()
+            .zip(config.parts)
+            .filter(|(key, part)| key.is_some() && part.is_retained())
+            .count();
+        let wanted: Vec<Key> = keys
+            .iter()
+            .zip(config.parts)
+            .filter_map(|(key, part)| {
+                (part.is_retained() && part.create)
+                    .then_some(*key)
+                    .flatten()
+            })
+            .collect();
+        let has_ungranted = wanted.len() < retained_count;
+        let (got, descriptors) = if wanted.is_empty() {
+            (
+                Tensors {
+                    tensors: Vec::new(),
+                    storages: Vec::new(),
+                    missing: Vec::new(),
+                },
+                Vec::new(),
+            )
+        } else {
+            self.get(
+                "taking a segmented storage",
+                wanted,
+                Mode::Standby,
+                Vec::new(),
+            )?
+        };
+
+        if (!got.missing.is_empty() || has_ungranted) && retained_count > 0 {
+            let taking = got.tensors.iter().map(|tensor| tensor.key).collect();
+            self.release_untaken(&taking, Some(config.name))?;
+        }
+        Ok((got, descriptors))
+    }
+
+    /// Ends the epoch's retention of `keys` alone.
+    pub(super) fn release_keys(&self, keys: &BTreeSet<Key>, doing: &str) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+
+        let at = self.locations();
+        let dropped: Vec<Key> = keys.iter().copied().collect();
+        self.unretain_raw(dropped, at)
+            .map_err(|error| storage_error(doing, error))?;
+        let mut local = lock(&self.inner.local);
+        if local.retained_synced {
+            for key in keys {
+                local.retained.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the rank's scope retains `tensor` in the rank's epoch; the head's connection
+    /// retains nothing.
+    pub(super) fn retains(&self, tensor: &TensorListing) -> bool {
+        tensor.retainers.iter().any(|retainer| {
+            self.inner.scope.as_ref() == Some(&retainer.scope) && retainer.epoch == self.inner.epoch
+        })
+    }
+
+    /// States this epoch's quota of the GPU of `device`, `fraction` of the whole of it.
+    pub(crate) fn state_quota(&self, device: DeviceId, fraction: f64) -> Result<bool> {
+        let total = device.total_memory()?;
+
+        let quota = self.reserve(device, total, quota_limit(total, fraction), Vec::new())?;
+        let replaces =
+            self.inner.scope.as_ref().is_some_and(|scope| {
+                CapacityPlanner::reserved_by(&quota, scope, self.inner.epoch) > 0
+            });
+        // A fresh `(scope, epoch)` with zero existing quota reservations has no pre-existing
+        // tensors at the Storage Server, so local retention tracking starts synchronized.
+        if !replaces && self.inner.scope.is_some() {
+            let mut local = lock(&self.inner.local);
+            if local.retained.is_empty() {
+                local.retained_synced = true;
+            }
+        }
+        Ok(replaces)
+    }
+
+    /// The deployment's quota of the GPU of `device`, and what the host admits of new host
+    /// storage.
+    pub fn usage(&self, device: DeviceId) -> Result<(Quota, HostStorage)> {
+        let gpu = self.gpu(device)?;
+        let usage = self
+            .usage_raw(vec![gpu])
+            .map_err(|error| storage_error("reading the quota", error))?;
+
+        Ok((self.of_deployment(gpu, usage.quotas), usage.host))
+    }
+
+    /// The bytes the ledger counts on the GPU of `device`: every reservation of every quota of
+    /// the GPU, each deployment's and the Transfer Server's, whichever epoch holds it.
+    pub(crate) fn gpu_ledger(&self, device: DeviceId) -> Result<u64> {
+        let gpu = self.gpu(device)?;
+        let usage = self
+            .usage_raw(vec![gpu])
+            .map_err(|error| storage_error("reading the GPU's quotas", error))?;
+
+        Ok(usage
+            .quotas
+            .iter()
+            .filter(|quota| quota.gpu == gpu)
+            .map(Quota::usage)
+            .sum())
+    }
+
+    /// Reserves `items` of the rank on the GPU of `device` of `total` bytes, stating the
+    /// epoch's limit `quota` there, and returns the deployment's quota of the GPU after it.
+    pub(crate) fn reserve(
+        &self,
+        device: DeviceId,
+        total: u64,
+        quota: u64,
+        items: Vec<(StorageTag, u64)>,
+    ) -> Result<Quota> {
+        let gpu = self.gpu(device)?;
+        let quotas = self
+            .inner
+            .transport
+            .reserve(gpu, total, Some(quota), None, items)
+            .map_err(|error| match error {
+                storage::Error::Server {
+                    kind: ErrorKind::Quota,
+                    message,
+                } => Error::Unsupported(format!(
+                    "the device storage the rank holds on {device} does not fit its quota: \
+                     {message}"
+                )),
+                error => storage_error("reserving device storage", error),
+            })?;
+
+        Ok(self.of_deployment(gpu, quotas))
+    }
+
+    /// Reserves `bytes` for the colocated sanitizer outside the deployment's quota on `device`.
+    pub(crate) fn reserve_sanitizer(&self, device: DeviceId, bytes: u64, limit: u64) -> Result<()> {
+        let total = device.total_memory()?;
+        let gpu = self.gpu(device)?;
+        self.inner
+            .transport
+            .reserve(
+                gpu,
+                total,
+                None,
+                Some(limit),
+                vec![(StorageTag::Sanitizer, bytes)],
+            )
+            .map_err(|error| match error {
+                storage::Error::Server {
+                    kind: ErrorKind::Quota,
+                    message,
+                } => Error::Unsupported(format!(
+                    "sanitizer reservation of {bytes} bytes on {device} exceeds \
+                     sanitizer_config.memory_limit ({limit} bytes) or whole-GPU calibrated room: \
+                     {message}"
+                )),
+                error => storage_error("reserving sanitizer outside-quota storage", error),
+            })?;
+        Ok(())
+    }
+
+    /// Queries the authoritative `storage::StorageTag::Sanitizer` bytes currently reserved for this
+    /// deployment on `device` in Storage Server's `DeviceStorage`.
+    pub(crate) fn sanitizer_usage(&self, device: DeviceId) -> Result<u64> {
+        let gpu = self.gpu(device)?;
+        let usage = self
+            .usage_raw(vec![gpu])
+            .map_err(|error| storage_error("querying sanitizer outside-quota usage", error))?;
+        let quota = self.of_deployment(gpu, usage.quotas);
+        Ok(quota
+            .reservations
+            .iter()
+            .find(|reservation| reservation.tag == StorageTag::Sanitizer)
+            .map_or(0, |reservation| reservation.bytes))
+    }
+
+    /// The quota of the rank's deployment among `quotas` of `gpu`; an empty one when the
+    /// server keeps none yet.
+    pub(super) fn of_deployment(&self, gpu: [u8; 16], quotas: Vec<Quota>) -> Quota {
+        quotas
+            .into_iter()
+            .find(|quota| quota.deployment.as_ref() == Some(&self.inner.deployment))
+            .unwrap_or(Quota {
+                gpu,
+                deployment: Some(self.inner.deployment.clone()),
+                total: 0,
+                limit: None,
+                reservations: Vec::new(),
+                host_link_bytes_per_second: None,
+            })
+    }
+
+    /// Has the Storage Server create, then maps and publishes, `requests` (each
+    /// `(plane_index, part_index, key)`) across `planes` in one atomic Storage Server `put`.
+    pub(super) fn create_and_publish_segments(
+        &self,
+        planes: &[(&SegmentedConfig<'_>, &Storage)],
+        requests: &[(usize, usize, Key)],
+    ) -> Result<()> {
+        if requests.is_empty() {
+            return Ok(());
+        }
+
+        const ALLOCATE_BATCH_MAX: usize = 64;
+        const IMPORT_SLICE_SEGMENTS: usize = 8;
+
+        let mut mapped_by_plane: Vec<Vec<usize>> = vec![Vec::new(); planes.len()];
+        let mut tensors = Vec::with_capacity(requests.len());
+        let mut storages: Vec<u64> = Vec::with_capacity(requests.len());
+
+        let result: Result<()> = (|| {
+            let mut granted_by_plane: Vec<Vec<(usize, OwnedFd)>> =
+                (0..planes.len()).map(|_| Vec::new()).collect();
+
+            let batch_gpu = if requests.len() > 1
+                && requests.iter().all(|&(plane_idx, part_idx, _)| {
+                    planes[plane_idx].0.parts[part_idx].column == 3
+                }) {
+                let first_gpu = self.gpu(planes[requests[0].0].0.device)?;
+                let mut same_gpu = true;
+                for &(plane_idx, _, _) in &requests[1..] {
+                    if self.gpu(planes[plane_idx].0.device)? != first_gpu {
+                        same_gpu = false;
+                        break;
+                    }
+                }
+                same_gpu.then_some(first_gpu)
+            } else {
+                None
+            };
+
+            if let Some(gpu) = batch_gpu {
+                for chunk in requests.chunks(ALLOCATE_BATCH_MAX) {
+                    let sizes: Vec<u64> = chunk
+                        .iter()
+                        .map(|&(plane_idx, part_idx, _)| {
+                            planes[plane_idx].0.parts[part_idx].length as u64
+                        })
+                        .collect();
+                    let allocated = self.allocate_batch(
+                        "creating a cache plane's segment batch",
+                        Location::Device { gpu },
+                        sizes,
+                    )?;
+                    for (&(plane_idx, part_idx, key), (storage_id, _, descriptor)) in
+                        chunk.iter().zip(allocated)
+                    {
+                        let (config, _) = planes[plane_idx];
+                        let part = &config.parts[part_idx];
+                        let bytes = part.length as u64;
+                        let storage_idx = u32::try_from(storages.len()).map_err(|_| {
+                            Error::Invalid("a cache plane has too many parts".into())
+                        })?;
+                        let mut tensor = byte_tensor(
+                            key,
+                            segment_name(config.name, part),
+                            0,
+                            bytes,
+                            Sharing::Private,
+                        );
+                        tensor.storage = storage_idx;
+                        tensors.push(tensor);
+                        storages.push(storage_id);
+                        granted_by_plane[plane_idx].push((part_idx, descriptor));
+                    }
+                }
+            } else {
+                for &(plane_idx, part_idx, key) in requests {
+                    let (config, _) = planes[plane_idx];
+                    let gpu = self.gpu(config.device)?;
+                    let part = &config.parts[part_idx];
+                    let bytes = part.length as u64;
+                    let segment = Segment {
+                        epoch: part.segment.epoch,
+                        ordinal: part.segment.ordinal,
+                    };
+                    let (storage_id, _, descriptor) = self.allocate(
+                        "creating a cache plane's segment",
+                        Location::Device { gpu },
+                        bytes,
+                        Some(segment),
+                    )?;
+
+                    let storage_idx = u32::try_from(storages.len())
+                        .map_err(|_| Error::Invalid("a cache plane has too many parts".into()))?;
+                    let mut tensor = byte_tensor(
+                        key,
+                        segment_name(config.name, part),
+                        0,
+                        bytes,
+                        Sharing::Private,
+                    );
+                    tensor.storage = storage_idx;
+                    tensors.push(tensor);
+                    storages.push(storage_id);
+                    granted_by_plane[plane_idx].push((part_idx, descriptor));
+                }
+            }
+
+            // Map imported descriptors in small `driver_gate` slices with `yield_now()` between
+            // slices so a large `AllocateBatch` never holds the CUDA VMM gate long enough to stall
+            // live decode batches.
+            for (plane_idx, granted) in granted_by_plane.iter().enumerate() {
+                if granted.is_empty() {
+                    continue;
+                }
+                let slice_count = granted.len().div_ceil(IMPORT_SLICE_SEGMENTS);
+                for (si, slice) in granted.chunks(IMPORT_SLICE_SEGMENTS).enumerate() {
+                    let imports: Vec<(usize, &OwnedFd)> = slice
+                        .iter()
+                        .map(|(part_idx, descriptor)| (*part_idx, descriptor))
+                        .collect();
+                    planes[plane_idx].1.import_segments(&imports)?;
+                    mapped_by_plane[plane_idx].extend(slice.iter().map(|(part_idx, _)| *part_idx));
+                    if si + 1 < slice_count {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+
+            self.put(
+                "publishing a cache plane's segments",
+                std::mem::take(&mut storages),
+                std::mem::take(&mut tensors),
+            )
+        })();
+
+        if let Err(error) = result {
+            for (plane_idx, undo_indices) in mapped_by_plane.iter().enumerate() {
+                if undo_indices.is_empty() {
+                    continue;
+                }
+                planes[plane_idx]
+                    .1
+                    .release_segments(undo_indices)
+                    .map_err(|undo| {
+                        Error::Invariant(format!(
+                            "creating a cache plane's segments failed ({error}), and unmapping the \
+                             {} part(s) it created failed too ({undo})",
+                            undo_indices.len()
+                        ))
+                    })?;
+            }
+            // Release any storages allocated before the failure (`put-frees-named`) so a mid-batch
+            // quota refusal leaves zero orphaned allocations in the Storage Server ledger.
+            let unput = std::mem::take(&mut storages);
+            if !unput.is_empty() {
+                let _ = self.put_raw(unput, Vec::new());
+            }
+            return Err(error);
+        }
+
+        Ok(())
+    }
+}
