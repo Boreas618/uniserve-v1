@@ -824,12 +824,17 @@ impl Scheduler {
                 let switched = service::logging::timed("switch", || {
                     self.schedule.switch(*prepared).map_err(Error::Schedule)
                 });
+                if switched.is_ok() {
+                    self.lifecycle.generation_trial = true;
+                }
                 let _ = reply.send(switched);
             }
             Message::RollbackSchedule(reply) => {
+                self.lifecycle.generation_trial = false;
                 let _ = reply.send(self.schedule.rollback());
             }
             Message::CommitSchedule => {
+                self.lifecycle.generation_trial = false;
                 service::logging::timed("commit", || self.schedule.commit());
             }
             Message::Numerics(numerics, reply) => {
@@ -1017,10 +1022,25 @@ impl Scheduler {
 
         self.pair.flush(self.executor.as_ref());
         let pending_carriers = &self.exec.pending_carriers;
+        let generation_trial = self.lifecycle.generation_trial;
+        let expand = &self.arenas.expand;
         let moving = self.pair.start_moves(
             self.executor.as_ref(),
             self.policy.budget.copy_budget,
             |group| !pending_carriers.contains_key(&group),
+            |completion| {
+                generation_trial
+                    && matches!(
+                        completion,
+                        runtime::Completion::Move {
+                            page,
+                            to: runtime::Location::Page(dst),
+                            ..
+                        } if expand
+                            .dual_pair(dst.arena)
+                            .is_some_and(|(_, ro)| dst.arena == ro && page.arena != ro)
+                    )
+            },
         );
         for group in moving {
             self.exec.mark_carrier(group, false);

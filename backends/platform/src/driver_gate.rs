@@ -29,6 +29,15 @@ use hlse_core::graph_lease::{BipartiteGate, ThreadLockState};
 /// (`HLSE_STALL_CUDA_US`).
 const DEFAULT_CUDA_CALL_US: u64 = 5_000;
 
+/// Default wall-time threshold (`250 ms`) for blocking GPU-completion synchronizations
+/// (`cuEventSynchronize`, `cuStreamSynchronize`; `HLSE_STALL_CUDA_SYNC_US`).
+///
+/// Normal decode steps (~6 ms) and long-context prefill steps (~60–150 ms) spend their GPU
+/// execution time inside blocking sync calls by design; applying the 5 ms driver-stall threshold
+/// floods logs with thousands of false warnings and starves `SlowOpSink`'s rate limiter against
+/// real driver/RM lock stalls.
+const DEFAULT_CUDA_SYNC_US: u64 = 250_000;
+
 /// Default wait-time threshold (`500 us`) for `driver_gate` contention attribution
 /// (`HLSE_STALL_GATE_WAIT_US`).
 const DEFAULT_DRIVER_GATE_WAIT_US: u64 = 500;
@@ -68,9 +77,35 @@ fn cuda_call_threshold_us() -> u64 {
 }
 
 #[inline]
+fn cuda_sync_threshold_us() -> u64 {
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| env_threshold("HLSE_STALL_CUDA_SYNC_US", DEFAULT_CUDA_SYNC_US))
+}
+
+#[inline]
 fn driver_gate_wait_threshold_us() -> u64 {
     static VAL: OnceLock<u64> = OnceLock::new();
     *VAL.get_or_init(|| env_threshold("HLSE_STALL_GATE_WAIT_US", DEFAULT_DRIVER_GATE_WAIT_US))
+}
+
+#[inline]
+fn timed_cuda_call_with<T>(
+    sink: Option<SlowOpSink>,
+    op: &'static str,
+    threshold_us: u64,
+    caller: &'static Location<'static>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let Some(sink) = sink else {
+        return f();
+    };
+    let start = Instant::now();
+    let out = f();
+    let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if wall_us >= threshold_us {
+        sink(op, wall_us, "", caller);
+    }
+    out
 }
 
 /// Times one Layer 1 CUDA driver FFI call (`op`) and invokes the registered [`SlowOpSink`] when
@@ -78,16 +113,28 @@ fn driver_gate_wait_threshold_us() -> u64 {
 #[track_caller]
 #[inline]
 pub(crate) fn cuda_call<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
-    let Some(&sink) = SLOW_OP_SINK.get() else {
-        return f();
-    };
-    let start = Instant::now();
-    let out = f();
-    let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    if wall_us >= cuda_call_threshold_us() {
-        sink(op, wall_us, "", Location::caller());
-    }
-    out
+    timed_cuda_call_with(
+        SLOW_OP_SINK.get().copied(),
+        op,
+        cuda_call_threshold_us(),
+        Location::caller(),
+        f,
+    )
+}
+
+/// Times one blocking GPU-completion synchronization (`cuEventSynchronize`, `cuStreamSynchronize`)
+/// against [`cuda_sync_threshold_us`] (`250 ms` default) so normal GPU step durations do not trip
+/// the `5 ms` driver-stall warning threshold. Zero clock overhead when unregistered.
+#[track_caller]
+#[inline]
+pub(crate) fn cuda_sync_call<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
+    timed_cuda_call_with(
+        SLOW_OP_SINK.get().copied(),
+        op,
+        cuda_sync_threshold_us(),
+        Location::caller(),
+        f,
+    )
 }
 
 /// Maximum concurrent active holders tracked inline per gate side (zero heap allocation).
@@ -708,6 +755,25 @@ pub(crate) fn enter_plan(tag: &'static str) -> PlanGuard {
 /// Returns whether the current thread holds an active stream-capture guard from [`enter_capture`].
 pub(crate) fn in_capture() -> bool {
     LOCK_STATE.get().in_capture()
+}
+
+/// Runs a native host-side planning callback (`hlse_plan`) under Tier-1 capture/plan mutual
+/// exclusion (skipped for scratchless read-only workspace queries already inside stream capture),
+/// yielding once to any active foreground [`enter_collective_submit`] before entry without holding
+/// Tier-2 [`enter_driver_op`] across the callback.
+///
+/// Native planning callbacks (e.g. cuBLASLt heuristic benchmarking) can run for tens of
+/// milliseconds on a non-blocking planning stream; holding `enter_driver_op` across the entire
+/// callback stalls every live serving rank at `collective_submit` without preventing any real
+/// deadlock. Stream-capture mutual exclusion remains strictly enforced by [`enter_plan`].
+#[track_caller]
+pub(crate) fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
+    let needs_plan_gate = has_scratch || !in_capture();
+    let _plan_gate = needs_plan_gate.then(|| enter_plan("ops_plan"));
+    if needs_plan_gate {
+        let _ = GATE.wait_serving_idle(None);
+    }
+    call()
 }
 
 /// RAII guard for a driver-syncing CUDA call obtained via [`enter_driver_op`].
@@ -1490,5 +1556,121 @@ mod tests {
         let single = super::StepBarrier::new(1);
         single.arrive(10);
         assert_eq!(single.state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn run_plan_gated_does_not_block_collective_submit_while_keeping_capture_exclusion() {
+        // 1. While a long-running native plan callback executes inside `run_plan_gated(true, ..)`,
+        //    foreground `enter_collective_submit` / `exit_collective_submit` must proceed
+        //    immediately without blocking on `ops_plan`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let plan_thread = thread::spawn(move || {
+            super::run_plan_gated(true, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                42_u32
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        let (submit_done_tx, submit_done_rx) = std::sync::mpsc::sync_channel(1);
+        let submit_thread = thread::spawn(move || {
+            super::enter_collective_submit();
+            super::exit_collective_submit();
+            submit_done_tx.send(()).unwrap();
+        });
+        assert!(
+            submit_done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "collective_submit must not block while run_plan_gated is active"
+        );
+        submit_thread.join().unwrap();
+
+        // 2. While `run_plan_gated(true, ..)` is still held, a concurrent `enter_capture()` must
+        //    remain strictly excluded until the plan callback returns.
+        let capture_entered = Arc::new(AtomicBool::new(false));
+        let capture_entered_c = Arc::clone(&capture_entered);
+        let (cap_started_tx, cap_started_rx) = std::sync::mpsc::sync_channel(1);
+        let capture_thread = thread::spawn(move || {
+            cap_started_tx.send(()).unwrap();
+            let _cap = super::enter_capture();
+            capture_entered_c.store(true, Ordering::Release);
+            // 3. A scratchless workspace query already inside stream capture must not self-block.
+            let nested = super::run_plan_gated(false, || 7_u32);
+            assert_eq!(nested, 7);
+        });
+        cap_started_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::lock(&super::CAPTURE_PLAN_GATE.state).gate.waiters_a == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "capture waiter did not block behind active run_plan_gated"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !capture_entered.load(Ordering::Acquire),
+            "enter_capture must remain mutually exclusive with active run_plan_gated"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(plan_thread.join().unwrap(), 42);
+        capture_thread.join().unwrap();
+        assert!(capture_entered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn blocking_sync_uses_higher_threshold_than_driver_control_calls() {
+        static EVENTS: std::sync::Mutex<Vec<(&'static str, u64)>> =
+            std::sync::Mutex::new(Vec::new());
+
+        fn record(op: &'static str, wall_us: u64, _holder: &str, _caller: &Location<'static>) {
+            crate::lock(&EVENTS).push((op, wall_us));
+        }
+
+        crate::lock(&EVENTS).clear();
+        let pause = |ms: u64| {
+            let cv = std::sync::Condvar::new();
+            let mu = std::sync::Mutex::new(false);
+            let _ = cv.wait_timeout(crate::lock(&mu), Duration::from_millis(ms));
+        };
+
+        // A ~10 ms blocking GPU step wait exceeds `DEFAULT_CUDA_CALL_US` (5 ms) but must NOT fire
+        // under `DEFAULT_CUDA_SYNC_US` (250 ms).
+        super::timed_cuda_call_with(
+            Some(record),
+            "cuEventSynchronize",
+            super::DEFAULT_CUDA_SYNC_US,
+            Location::caller(),
+            || pause(10),
+        );
+        assert!(
+            crate::lock(&EVENTS).is_empty(),
+            "normal 10 ms cuEventSynchronize must not trigger SlowOpSink"
+        );
+
+        // A ~10 ms non-sync driver call DOES fire under `DEFAULT_CUDA_CALL_US` (5 ms).
+        super::timed_cuda_call_with(
+            Some(record),
+            "cuMemRelease",
+            super::DEFAULT_CUDA_CALL_US,
+            Location::caller(),
+            || pause(10),
+        );
+        // And an anomalously slow sync that breaches its sync threshold DOES fire.
+        super::timed_cuda_call_with(
+            Some(record),
+            "cuStreamSynchronize",
+            5_000,
+            Location::caller(),
+            || pause(10),
+        );
+
+        let recorded = crate::lock(&EVENTS);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "cuMemRelease");
+        assert!(recorded[0].1 >= 5_000);
+        assert_eq!(recorded[1].0, "cuStreamSynchronize");
+        assert!(recorded[1].1 >= 5_000);
     }
 }
