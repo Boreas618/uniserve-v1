@@ -55,7 +55,7 @@ impl BufferPool {
             let cidx_opt = self.store.cache_find(&key);
             let host_id: Option<BlockId> = match cidx_opt {
                 Some(cidx) => match self.store.cache.val_at(cidx).host {
-                    Some((block_id, None, _)) => {
+                    Some((block_id, None, _)) if !self.block_in_closed_region(block_id) => {
                         proof {
                             lemma_seq_sum_at(
                                 self.store.cache.vals_spec(),

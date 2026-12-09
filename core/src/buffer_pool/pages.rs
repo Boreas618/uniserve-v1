@@ -4674,7 +4674,11 @@ impl BufferPool {
                             && item.page_index < paged.pages.len() =>
                     {
                         match paged.pages[item.page_index] {
-                            Location::Page(p) if p.arena != target => {
+                            Location::Page(p)
+                                if p.arena != target
+                                    && !(p.arena < self.topology.regions.len() as u32
+                                        && self.topology.regions[p.arena as usize].is_closed()) =>
+                            {
                                 Some(((paged.ledger, paged.tag), p))
                             }
                             _ => None,
@@ -4936,21 +4940,11 @@ impl BufferPool {
         self.evict_region_fast(region, bytes, false, false);
     }
 
-    /// Evicts all unheld cached blocks residing in any epoch-private [`LEDGER_MUTABLE`] arena
-    /// leased by closing session `client`, releasing their pages so the private ledger drains and
-    /// retires cleanly at `Close` instead of stranding unusable entries in `self.store.cache`.
-    pub(crate) fn evict_dual_mutable_for_client(&mut self, client: ClientId)
+    /// Collects the region indices of all epoch-private [`LEDGER_MUTABLE`] arenas leased by
+    /// `client`.
+    pub(crate) fn dual_mutable_regions_for_client(&self, client: ClientId) -> Vec<u8>
         requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
-            final(self)._ghost_priv@ == old(self)._ghost_priv@,
-            final(self)._ghost_commit@ == old(self)._ghost_commit@,
-            keeps_outputs(*old(self), *final(self)),
-            final(self).workload.now == old(self).workload.now,
-            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
-            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            self.inv(),
     {
         let mut regions: Vec<u8> = Vec::new();
         let mut i: usize = 0;
@@ -4979,6 +4973,26 @@ impl BufferPool {
             }
             i = i + 1;
         }
+        regions
+    }
+
+    /// Evicts all unheld cached blocks residing in any epoch-private [`LEDGER_MUTABLE`] arena
+    /// leased by closing session `client`, releasing their pages so the private ledger drains and
+    /// retires cleanly at `Close` instead of stranding unusable entries in `self.store.cache`.
+    pub(crate) fn evict_dual_mutable_for_client(&mut self, client: ClientId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+    {
+        let regions = self.dual_mutable_regions_for_client(client);
         let mut r: usize = 0;
         while r < regions.len()
             invariant
@@ -5899,6 +5913,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
     {
         proof {
@@ -5930,6 +5945,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 0 <= k <= dirty@.len(),
             decreases dirty@.len() - k,

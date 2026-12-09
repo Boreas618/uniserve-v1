@@ -1265,6 +1265,7 @@ impl BufferPool {
     {
         self.store.valid(host_id)
             .holds(self.workload.parts(client, group, class))
+            && !self.block_in_closed_region(host_id)
     }
 
 

@@ -2135,12 +2135,50 @@ impl Arenas {
     {
         let ghost pre = self.view();
         let ghost input = Input::Close { client };
-        let live = self.live_pages();
-        let mut names = names_without(&self.names, client);
+        // Fast path: when no block in `self.names` stops being fixed by `client` (always true
+        // for private ledgers and unrelated open ledgers), skip scanning `live_pages()` entirely.
+        if self.names.len() == 0 {
+            let open = self.lessee_open && client != self.lessee.0;
+            self.lessee_open = open;
+            let ghost s1 = self.view();
+            proof {
+                let post = self.view();
+                reveal(close_named);
+                assert(close_named(pre, post, client)) by {
+                    assert forall|b: BlockId, q: QueueId|
+                        #[trigger] named(post, b, q) <==> (named(pre, b, q) && survives_close(q, client))
+                    by {
+                        assert(!pre.names.dom().contains(b));
+                        assert(!post.names.dom().contains(b));
+                    };
+                };
+                assert(fixity_stated(s1, post, s1));
+                lemma_held_unchanged(pre, post, input);
+                lemma_records_same(pre, post, input);
+                lemma_inv_kept(pre, post);
+                lemma_fixity_emitted(s1, post, s1, pre, post, input);
+            }
+            return;
+        }
+        let (mut names, unfixed_any) = names_without(&self.names, client, self.lessee);
         core::mem::swap(&mut self.names, &mut names);
         let open = self.lessee_open && client != self.lessee.0;
         self.lessee_open = open;
         let ghost s1 = self.view();
+        if !unfixed_any {
+            proof {
+                let post = self.view();
+                reveal(close_named);
+                assert(close_named(pre, post, client));
+                assert(fixity_stated(s1, post, s1));
+                lemma_held_unchanged(pre, post, input);
+                lemma_records_same(pre, post, input);
+                lemma_inv_kept(pre, post);
+                lemma_fixity_emitted(s1, post, s1, pre, post, input);
+            }
+            return;
+        }
+        let live = self.live_pages();
         proof {
             assert forall|n: int| 0 <= n < live@.len() implies holds(s1, (#[trigger] live@[n]).1, Hold::Live(live@[n].0)) by {
                 assert(holds(pre, live@[n].1, Hold::Live(live@[n].0)));

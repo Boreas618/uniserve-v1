@@ -347,6 +347,72 @@ pub(super) fn contains_id(s: &Vec<u64>, x: u64) -> (found: bool)
     false
 }
 
+/// Fast membership table for a `due: Vec<u64>` retirement list: uses direct linear scan for
+/// tiny lists (`<= 16`, avoiding heap allocation on steady-state flushes) and an O(1)
+/// `DenseMap<u64, ()>` for bulk flushes so retirement compaction stays O(N) instead of O(N^2).
+pub(super) struct DueSet {
+    map: Option<DenseMap<u64, ()>>,
+}
+
+impl DueSet {
+    pub(super) closed spec fn wf(&self, list: Seq<u64>) -> bool {
+        match self.map {
+            Some(m) => m.wf()
+                && forall|r: u64| #[trigger] m.dom_spec().contains(r) <==> list.contains(r),
+            None => true,
+        }
+    }
+
+    pub(super) fn new(list: &Vec<u64>) -> (res: Self)
+        ensures
+            res.wf(list@),
+    {
+        if list.len() <= 16 {
+            return DueSet { map: None };
+        }
+        let mut map: DenseMap<u64, ()> = DenseMap::new();
+        let mut i: usize = 0;
+        while i < list.len()
+            invariant
+                0 <= i <= list@.len(),
+                map.wf(),
+                forall|r: u64| #[trigger] map.dom_spec().contains(r)
+                    <==> list@.subrange(0, i as int).contains(r),
+            decreases list@.len() - i,
+        {
+            let id = list[i];
+            let ghost pre_dom = map.dom_spec();
+            let _ = map.insert(id, ());
+            proof {
+                assert(list@.subrange(0, i + 1) =~= list@.subrange(0, i as int).push(id));
+                assert forall|r: u64| #[trigger] map.dom_spec().contains(r)
+                    <==> list@.subrange(0, i + 1).contains(r)
+                by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(list@.subrange(0, i as int), id, r);
+                    assert(map.dom_spec().contains(r) <==> (pre_dom.contains(r) || r == id));
+                };
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(list@.subrange(0, list@.len() as int) =~= list@);
+        }
+        DueSet { map: Some(map) }
+    }
+
+    pub(super) fn contains(&self, list: &Vec<u64>, x: u64) -> (found: bool)
+        requires
+            self.wf(list@),
+        ensures
+            found <==> list@.contains(x),
+    {
+        match &self.map {
+            Some(m) => m.contains_key(&x),
+            None => contains_id(list, x),
+        }
+    }
+}
+
 /// A range of an ordered sequence is free in any sequence of its other ranges.
 pub(super) proof fn lemma_free_without(s: Seq<Held>, t: Seq<Held>, x: Held)
     requires
@@ -370,9 +436,16 @@ pub(super) proof fn lemma_free_without(s: Seq<Held>, t: Seq<Held>, x: Held)
 
 /// The ranges of `s` that are not retired under `due`, in order; the pages of those that are
 /// pushed to `freed`.
-pub(super) fn compact(s: &Vec<Held>, due: &Vec<u64>, index: u32, freed: &mut Vec<Page>) -> (t: Vec<Held>)
+pub(super) fn compact(
+    s: &Vec<Held>,
+    due: &Vec<u64>,
+    due_set: &DueSet,
+    index: u32,
+    freed: &mut Vec<Page>,
+) -> (t: Vec<Held>)
     requires
         ordered(s@),
+        due_set.wf(due@),
     ensures
         ordered(t@),
         forall|x: Held| t@.contains(x) <==> (s@.contains(x) && !is_due(x.hold, due@)),
@@ -390,6 +463,7 @@ pub(super) fn compact(s: &Vec<Held>, due: &Vec<u64>, index: u32, freed: &mut Vec
         invariant
             0 <= i <= s@.len(),
             ordered(s@),
+            due_set.wf(due@),
             ordered(t@),
             forall|x: Held| t@.contains(x) <==> (s@.subrange(0, i as int).contains(x) && !is_due(x.hold, due@)),
             forall|k: int| 0 <= k < t@.len() && i < s@.len() ==> held_end(#[trigger] t@[k]) <= s@[i as int].offset as int,
@@ -401,7 +475,7 @@ pub(super) fn compact(s: &Vec<Held>, due: &Vec<u64>, index: u32, freed: &mut Vec
     {
         let e = s[i];
         let gone = match e.hold {
-            Hold::Retired { retirement } => contains_id(due, retirement),
+            Hold::Retired { retirement } => due_set.contains(due, retirement),
             _ => false,
         };
         let ghost pre_t = t@;
@@ -3041,16 +3115,24 @@ pub(super) fn name_block(names: &mut DenseMap<BlockId, Vec<QueueId>>, block: Blo
     }
 }
 
-/// The names of `names` but those of the queue pairs of `client` ([`survives_close`]).
-pub(super) fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: ClientId) -> (kept: DenseMap<BlockId, Vec<QueueId>>)
+/// The names of `names` but those of the queue pairs of `client` ([`survives_close`]), together
+/// with whether any block stopped being fixed by a non-lessee queue pair of `client`.
+pub(super) fn names_without(
+    names: &DenseMap<BlockId, Vec<QueueId>>,
+    client: ClientId,
+    lessee: QueueId,
+) -> (res: (DenseMap<BlockId, Vec<QueueId>>, bool))
     requires
         names.wf(),
     ensures
-        kept.wf(),
-        forall|b: BlockId, q: QueueId| #[trigger] names_has(kept.map_view(), b, q) <==> (names_has(names.map_view(), b, q)
-            && survives_close(q, client)),
+        res.0.wf(),
+        forall|b: BlockId, q: QueueId| #[trigger] names_has(res.0.map_view(), b, q)
+            <==> (names_has(names.map_view(), b, q) && survives_close(q, client)),
+        !res.1 ==> forall|b: BlockId| #[trigger] fixed_by(names.map_view(), lessee, b)
+            ==> fixed_by(res.0.map_view(), lessee, b),
 {
     let mut kept: DenseMap<BlockId, Vec<QueueId>> = DenseMap::new();
+    let mut unfixed_any = false;
     proof {
         names.lemma_wf_facts();
     }
@@ -3075,6 +3157,9 @@ pub(super) fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: Cli
                 ),
             forall|b: BlockId| #[trigger] kept.map_view().dom().contains(b) ==> exists|j: int|
                 0 <= j < i && names.keys_spec()[j] == b,
+            !unfixed_any ==> forall|j: int|
+                0 <= j < i && fixed_by(names.map_view(), lessee, #[trigger] names.keys_spec()[j])
+                    ==> fixed_by(kept.map_view(), lessee, names.keys_spec()[j]),
         decreases names.keys_spec().len() - i,
     {
         let b = *names.key_at(i);
@@ -3083,18 +3168,29 @@ pub(super) fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: Cli
             names.lemma_map_view_at(i as int);
         }
         let mut left: Vec<QueueId> = Vec::new();
+        let mut had_fixer = false;
+        let mut kept_fixer = false;
         let mut k: usize = 0;
         while k < queues.len()
             invariant
                 0 <= k <= queues@.len(),
                 forall|q: QueueId| left@.contains(q) <==> (exists|j: int| 0 <= j < k && queues@[j] == q) && q.0 != client,
+                had_fixer <==> exists|j: int| 0 <= j < k && fixes(#[trigger] queues@[j], lessee),
+                kept_fixer <==> exists|j: int| 0 <= j < k && queues@[j].0 != client && fixes(#[trigger] queues@[j], lessee),
             decreases queues@.len() - k,
         {
             let q = queues[k];
             let ghost before = left@;
             let keep = q.0 != client;
+            let is_fixer = q.0 != lessee.0 || q.1 != lessee.1;
+            if is_fixer {
+                had_fixer = true;
+            }
             if keep {
                 left.push(q);
+                if is_fixer {
+                    kept_fixer = true;
+                }
             }
             proof {
                 assert forall|x: QueueId| left@.contains(x) <==> (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && x.0 != client by {
@@ -3118,8 +3214,14 @@ pub(super) fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: Cli
                         }
                     }
                 };
+                if is_fixer {
+                    assert(fixes(queues@[k as int], lessee));
+                }
             }
             k = k + 1;
+        }
+        if had_fixer && !kept_fixer {
+            unfixed_any = true;
         }
         proof {
             assert forall|q: QueueId| left@.contains(q) <==> (queues@.contains(q) && q.0 != client) by {
@@ -3151,6 +3253,34 @@ pub(super) fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: Cli
                         assert(names.keys_spec()[j] == names.keys_spec()[i as int]);
                     }
                 };
+                if !unfixed_any {
+                    assert forall|j: int|
+                        0 <= j < i + 1 && fixed_by(names.map_view(), lessee, #[trigger] names.keys_spec()[j])
+                        implies fixed_by(m, lessee, names.keys_spec()[j])
+                    by {
+                        let bj = names.keys_spec()[j];
+                        if j < i {
+                            assert(fixed_by(before, lessee, bj));
+                            let q = choose|q: QueueId| names_has(before, bj, q) && fixes(q, lessee);
+                            assert(bj != b);
+                            assert(names_has(m, bj, q));
+                        } else {
+                            assert(bj == b);
+                            let q = choose|q: QueueId| names_has(names.map_view(), b, q) && fixes(q, lessee);
+                            let idx_q = choose|idx_q: int| 0 <= idx_q < queues@.len() && queues@[idx_q] == q;
+                            assert(fixes(queues@[idx_q], lessee));
+                            assert(had_fixer);
+                            assert(kept_fixer);
+                            let idx_k = choose|idx_k: int|
+                                0 <= idx_k < queues@.len()
+                                    && queues@[idx_k].0 != client
+                                    && fixes(queues@[idx_k], lessee);
+                            assert(queues@.contains(queues@[idx_k]));
+                            assert(listed.contains(queues@[idx_k]));
+                            assert(names_has(m, b, queues@[idx_k]));
+                        }
+                    };
+                }
             }
         } else {
             proof {
@@ -3159,6 +3289,22 @@ pub(super) fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: Cli
                         assert(left@.contains(q));
                     }
                 };
+                if !unfixed_any {
+                    assert(!fixed_by(names.map_view(), lessee, b)) by {
+                        if fixed_by(names.map_view(), lessee, b) {
+                            let q = choose|q: QueueId| names_has(names.map_view(), b, q) && fixes(q, lessee);
+                            let idx_q = choose|idx_q: int| 0 <= idx_q < queues@.len() && queues@[idx_q] == q;
+                            assert(fixes(queues@[idx_q], lessee));
+                            assert(had_fixer);
+                            assert(kept_fixer);
+                            let idx_k = choose|idx_k: int|
+                                0 <= idx_k < queues@.len()
+                                    && queues@[idx_k].0 != client
+                                    && fixes(queues@[idx_k], lessee);
+                            assert(queues@.contains(queues@[idx_k]));
+                        }
+                    };
+                }
             }
         }
         i = i + 1;
@@ -3174,8 +3320,18 @@ pub(super) fn names_without(names: &DenseMap<BlockId, Vec<QueueId>>, client: Cli
             names.lemma_map_view_at(j);
             assert(names.vals_spec()[j]@.contains(q));
         };
+        if !unfixed_any {
+            assert forall|b: BlockId| #[trigger] fixed_by(names.map_view(), lessee, b)
+                implies fixed_by(kept.map_view(), lessee, b)
+            by {
+                let q = choose|q: QueueId| names_has(names.map_view(), b, q) && fixes(q, lessee);
+                assert(names.dom_spec().contains(b));
+                let j = choose|j: int| 0 <= j < names.keys_spec().len() && names.keys_spec()[j] == b;
+                assert(names.keys_spec()[j] == b);
+            };
+        }
     }
-    kept
+    (kept, unfixed_any)
 }
 
 } // verus!
