@@ -1738,3 +1738,139 @@ fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
     );
     assert_eq!(report.storage_kept, ["epoch 1: no reply"]);
 }
+
+/// Switching programs marks stale probed gauges (such as `prefill_groups` when switching off
+/// `pd_schedule` to built-in `Arrival`) immediately in `/metrics`, while preserving probed
+/// counters and allowing a subsequent schedule to publish fresh gauge values.
+#[test]
+fn switching_a_program_marks_stale_probed_gauges_while_keeping_counters_and_new_readings() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use proto::report::Sample;
+
+    struct TestClock(AtomicU64);
+    impl crate::observation::Clock for TestClock {
+        fn now(&self) -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(self.0.load(Ordering::Relaxed))
+        }
+    }
+
+    let clock = Arc::new(TestClock(AtomicU64::new(1_700_000_000)));
+    let store = crate::observation::Store::new(
+        Arc::clone(&clock) as Arc<dyn crate::observation::Clock>,
+        crate::observation::Retention::default(),
+    )
+    .expect("default retention is consistent");
+    let recorder = crate::observation::record::Recorder::new(store, 1);
+
+    let epochs = Arc::new(Epochs::default());
+    let (mut engines, link) = Engines::link(Refusals::default());
+    engines.serve(PREVIOUS);
+    let processes = Processes::new(
+        Arc::clone(&epochs),
+        "deployment".to_owned(),
+        link,
+        recorder.clone(),
+    );
+    let updater = Updater::new(Arc::clone(&epochs), processes).with_recorder(recorder.clone());
+
+    let serving = Epoch::of(Config::default()).expect("the configuration resolves");
+    epochs.record(
+        SERVING,
+        EpochRecord {
+            config: serving.engine.clone(),
+            previous: None,
+            status: EpochState::Serving,
+            generation: Some(1),
+        },
+    );
+    updater.adopt_records(Vec::new());
+
+    let labels: crate::observation::Labels = [
+        ("replica".to_owned(), "0".to_owned()),
+        ("scheduler".to_owned(), "0".to_owned()),
+    ]
+    .into();
+    recorder.samples(
+        &labels,
+        1,
+        &[
+            Sample {
+                kind: 1,
+                name: "prefill_groups".to_owned(),
+                labels: BTreeMap::new(),
+                value: 1.0,
+            },
+            Sample {
+                kind: 0,
+                name: "custom_steps_total".to_owned(),
+                labels: BTreeMap::new(),
+                value: 7.0,
+            },
+        ],
+    );
+
+    let exposed = |name: &str| -> Option<f64> {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .and_then(|row| row["value"].as_f64())
+    };
+    assert_eq!(exposed("prefill_groups"), Some(1.0));
+    assert_eq!(exposed("custom_steps_total"), Some(7.0));
+
+    // Switch off the custom schedule via a `Program` update (`target.package = None`).
+    let nodes = vec![Node::new(
+        HOST.to_owned(),
+        0,
+        PREVIOUS,
+        PREVIOUS,
+        scopes(0..1),
+        serving.engine.layout(),
+        SERVING,
+    )];
+    let update = Update::program(
+        1,
+        serving,
+        epochs.recorded(SERVING).expect("serving epoch id"),
+        "engine".to_owned(),
+        nodes,
+        Vec::new(),
+        Duration::ZERO,
+    );
+    updater.apply(update).expect("program update starts");
+    let programs = updater.programs(|_| true);
+    assert_eq!(programs.len(), 1);
+    let program = programs.into_iter().next().unwrap();
+    updater.done(|now| program.swapped(now));
+
+    // `prefill_groups` gauge must disappear immediately from `/metrics` after the switch, while
+    // the monotonic counter stays exposed.
+    assert_eq!(
+        exposed("prefill_groups"),
+        None,
+        "stale probed gauge must leave /metrics on program switch"
+    );
+    assert_eq!(
+        exposed("custom_steps_total"),
+        Some(7.0),
+        "probed counters must not be marked stale on program switch"
+    );
+
+    // If a new schedule writes `prefill_groups = 2.0` after the switch, it reappears immediately.
+    clock.0.fetch_add(1, Ordering::Relaxed);
+    recorder.samples(
+        &labels,
+        2,
+        &[Sample {
+            kind: 1,
+            name: "prefill_groups".to_owned(),
+            labels: BTreeMap::new(),
+            value: 2.0,
+        }],
+    );
+    assert_eq!(exposed("prefill_groups"), Some(2.0));
+}

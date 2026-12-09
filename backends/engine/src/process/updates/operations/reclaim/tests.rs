@@ -15,7 +15,7 @@ fn credit_freed_skips_residual_reclaim_arrived_during_release_and_reports_cleare
     // Both GPU A and GPU C have pre-release queued demands; GPU B has none yet.
     assert!(state.enqueue_reclaim(gpu_a, 2_300_000_000));
     assert!(state.enqueue_reclaim(gpu_c, 2_000_000_000));
-    assert_eq!(state.take_queued(gpu_a), Some(2_300_000_000));
+    assert_eq!(state.take_queued(gpu_a), Some((2_300_000_000, 0)));
 
     // Snapshot generations before `release_segments` starts across all touched GPUs.
     let pre_gens = state.snapshot_gens(&[gpu_a, gpu_b, gpu_c]);
@@ -29,7 +29,7 @@ fn credit_freed_skips_residual_reclaim_arrived_during_release_and_reports_cleare
     let cleared = state.credit_freed(&pre_gens, 2_300_000_000);
     assert_eq!(cleared, vec![gpu_c]);
     assert_eq!(state.take_queued(gpu_c), None);
-    assert_eq!(state.take_queued(gpu_b), Some(26_700_000));
+    assert_eq!(state.take_queued(gpu_b), Some((26_700_000, 0)));
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn enqueue_reclaim_supersedes_stale_larger_demand_with_latest_residual_shortfall
     // Generation advanced, so `credit_freed` must not double-credit and wipe it out.
     let cleared = state.credit_freed(&pre_gens, 2_300_000_000);
     assert!(cleared.is_empty());
-    assert_eq!(state.take_queued(gpu_b), Some(26_700_000));
+    assert_eq!(state.take_queued(gpu_b), Some((26_700_000, 0)));
 }
 
 #[test]
@@ -95,14 +95,21 @@ fn reclaimable_tail_order_prefers_retained_immutable_cache_before_local_mutable_
 
 #[test]
 fn wait_slice_shares_one_bounded_budget_across_remaining_pinned_regions() {
+    // Pass 2 wait budget must stay strictly well below Storage Server's 30 s pending reclaim
+    // deadline so partial tail releases land in waves before pending admission expires.
+    assert!(
+        super::RECLAIM_WAIT_BUDGET <= Duration::from_secs(10),
+        "RECLAIM_WAIT_BUDGET {:?} must be well below Storage Server's 30 s deadline",
+        super::RECLAIM_WAIT_BUDGET
+    );
     let start = Instant::now();
-    let budget_end = start + Duration::from_secs(45);
+    let budget_end = start + super::RECLAIM_WAIT_BUDGET;
 
-    // Two pinned regions share 45 s -> first gets 22.5 s (strictly below 120 s deadline).
+    // Two pinned regions share the Pass 2 wait budget evenly without overshooting.
     let first = wait_slice(start, budget_end, 2).expect("budget available");
-    assert_eq!(first.duration_since(start), Duration::from_millis(22_500));
+    assert_eq!(first.duration_since(start), super::RECLAIM_WAIT_BUDGET / 2);
 
-    // Second region after 22.5 s elapsed gets the remaining 22.5 s, ending at `budget_end`.
+    // Second region after half elapsed gets the remaining half, ending at `budget_end`.
     let second = wait_slice(first, budget_end, 1).expect("remaining budget available");
     assert_eq!(second, budget_end);
 
@@ -611,4 +618,106 @@ fn take_attached_for_detach_preserves_concurrent_active_gpus_unless_forced() {
     let taken = take_attached_for_detach(&switch_host, true);
     assert_eq!(taken.len(), 1);
     assert!(lock(&switch_host).active_gpus.is_empty());
+}
+
+#[test]
+fn clear_all_pending_aborts_in_flight_reclaim_and_enables_host_detach() {
+    let gpu_a = [0x11_u8; 16];
+    let gpu_b = [0x22_u8; 16];
+    let switch_host = Mutex::new({
+        let mut state = SwitchHostState::default();
+        state.attached = vec![TemporaryHost {
+            class: 0,
+            name: "host kv 0 rollback".to_owned(),
+            region_number: 3,
+            limit_units: 1024,
+            active_units: 256,
+            limit_bytes: 1024 * 65536,
+        }];
+        state
+    });
+
+    assert!(lock(&switch_host).enqueue_reclaim(gpu_a, 4 << 30));
+    assert!(lock(&switch_host).enqueue_reclaim(gpu_b, 8 << 30));
+    let (bytes_a, epoch_a) = lock(&switch_host)
+        .take_queued(gpu_a)
+        .expect("queued reclaim for gpu_a");
+    assert_eq!(bytes_a, 4 << 30);
+    assert!(!lock(&switch_host).is_reclaim_cancelled(gpu_a, epoch_a));
+
+    // A follow-up residual `Event::Reclaim` on gpu_a without a lift must NOT cancel the active run.
+    assert!(lock(&switch_host).enqueue_reclaim(gpu_a, 2 << 30));
+    assert!(!lock(&switch_host).is_reclaim_cancelled(gpu_a, epoch_a));
+
+    // Rolling back the failed target (`Command::Grow` -> `clear_all_pending`) cancels both the
+    // in-flight reclaim on gpu_a and the queued reclaim on gpu_b, and unblocks temporary host
+    // detachment immediately.
+    assert!(lock(&switch_host).clear_all_pending());
+    assert!(lock(&switch_host).is_reclaim_cancelled(gpu_a, epoch_a));
+    assert!(lock(&switch_host).take_queued(gpu_b).is_none());
+    assert!(!lock(&switch_host).has_active_reclaim());
+    assert!(lock(&switch_host).ready_to_detach());
+
+    // Even if a brand-new `Event::Reclaim` arrives later for gpu_a, the older in-flight run
+    // (`epoch_a`) stays permanently cancelled and must not hijack the new reclaim's state.
+    assert!(lock(&switch_host).enqueue_reclaim(gpu_a, 1 << 30));
+    assert!(lock(&switch_host).is_reclaim_cancelled(gpu_a, epoch_a));
+    let (_, epoch_a2) = lock(&switch_host)
+        .take_queued(gpu_a)
+        .expect("fresh reclaim after rollback");
+    assert!(!lock(&switch_host).is_reclaim_cancelled(gpu_a, epoch_a2));
+
+    // Clearing again makes `take_attached_for_detach(false)` return the temporary host region.
+    assert!(lock(&switch_host).clear_all_pending());
+    let detached = take_attached_for_detach(&switch_host, false);
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].name, "host kv 0 rollback");
+}
+
+#[test]
+fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::SwitchHostState;
+    use crate::scheduler::{Bounded, Message};
+
+    let gpu = [0x33_u8; 16];
+    let switch_host = Arc::new(Mutex::new(SwitchHostState::default()));
+    let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
+    let (tx, rx) = crossbeam_channel::unbounded();
+
+    // Simulate a scheduler that receives `Message::Bound` with a 30 s deadline and never replies
+    // until `Message::LiftBound` arrives (reproducing the `LiftBound`-before-`Bound` race).
+    let switch_host_cancel = Arc::clone(&switch_host);
+    let watcher = std::thread::spawn(move || {
+        let first = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected Message::Bound");
+        assert!(matches!(first, Message::Bound(1, 200, _, false, _)));
+        // Target epoch fails and rolls back while `ask_bound` is blocked waiting on the reply.
+        assert!(lock(&switch_host_cancel).clear_all_pending());
+        // `ask_bound` must promptly send `Message::LiftBound(Some(1))` instead of waiting 30 s.
+        let second = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected follow-up Message::LiftBound");
+        assert!(matches!(second, Message::LiftBound(Some(1))));
+    });
+
+    let started = Instant::now();
+    let outcome = super::ask_bound_with_state(
+        &tx,
+        (0, 1, 200, Instant::now() + Duration::from_secs(30)),
+        &switch_host,
+        (gpu, start_lift_epoch),
+    )
+    .expect("ask_bound should return Cancelled without error");
+    watcher.join().expect("watcher thread panicked");
+
+    assert!(matches!(outcome, Some(Bounded::Ended(0))));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "ask_bound must abort promptly on cancellation, took {:?}",
+        started.elapsed()
+    );
 }

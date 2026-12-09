@@ -26,6 +26,12 @@ pub(crate) struct SwitchHostState {
     /// so a stale `LiftReclaim` queued before a newer `Event::Reclaim` never triggers `grow` or
     /// detaches temporary host regions.
     gpu_gen: BTreeMap<[u8; 16], u64>,
+    /// Monotonic per-GPU lift epoch incremented ONLY when a reclaim is lifted or cancelled
+    /// (`clear_pending` / `clear_all_pending`), never by a follow-up `Event::Reclaim`. An active
+    /// `reclaim_gpu` captures this epoch at start and aborts immediately between phases whenever
+    /// `active_gpus` drops `gpu` or `lift_epoch[gpu]` advances (even if a brand-new reclaim starts
+    /// right after the lift).
+    lift_epoch: BTreeMap<[u8; 16], u64>,
     /// Temporary switch-time host regions attached because the deployment runs with
     /// `host_tier = false`.
     pub(super) attached: Vec<TemporaryHost>,
@@ -47,15 +53,75 @@ impl SwitchHostState {
     }
 
     /// Cancels any queued-not-yet-started reclaim demand for `gpu`, clears `gpu` from
-    /// `active_gpus` and `serial_queued`, and returns the monotonic lift generation so the serial
+    /// `active_gpus` and `serial_queued`, advances `lift_epoch[gpu]` so any in-flight `reclaim_gpu`
+    /// aborts immediately between phases, and returns the monotonic lift generation so the serial
     /// task can skip stale lifts superseded by a newer `Event::Reclaim`.
     pub(crate) fn clear_pending(&mut self, gpu: [u8; 16]) -> u64 {
         let generation = self.gpu_gen.entry(gpu).or_insert(0);
         *generation = generation.wrapping_add(1);
+        let lift = self.lift_epoch.entry(gpu).or_insert(0);
+        *lift = lift.wrapping_add(1);
         self.pending_reclaim.remove(&gpu);
         self.active_gpus.remove(&gpu);
         self.serial_queued.remove(&gpu);
         *generation
+    }
+
+    /// Cancels every active or queued reclaim across all GPUs (for example when `Command::Grow`
+    /// arrives after a failed target epoch rolls back), advancing `gpu_gen` and `lift_epoch` for
+    /// every affected GPU so in-flight `reclaim_gpu` runs abort before host attach, offload,
+    /// wait, or segment release and never leave `active_gpus` stuck non-empty.
+    ///
+    /// Returns `true` if any GPU had an active or queued reclaim.
+    pub(crate) fn clear_all_pending(&mut self) -> bool {
+        let affected: BTreeSet<[u8; 16]> = self
+            .active_gpus
+            .iter()
+            .copied()
+            .chain(self.pending_reclaim.keys().copied())
+            .chain(self.serial_queued.iter().copied())
+            .collect();
+        if affected.is_empty() {
+            return false;
+        }
+        for gpu in affected {
+            let generation = self.gpu_gen.entry(gpu).or_insert(0);
+            *generation = generation.wrapping_add(1);
+            let lift = self.lift_epoch.entry(gpu).or_insert(0);
+            *lift = lift.wrapping_add(1);
+        }
+        self.pending_reclaim.clear();
+        self.active_gpus.clear();
+        self.serial_queued.clear();
+        true
+    }
+
+    /// Current monotonic lift epoch for `gpu` (`0` if never lifted).
+    fn lift_epoch(&self, gpu: [u8; 16]) -> u64 {
+        self.lift_epoch.get(&gpu).copied().unwrap_or(0)
+    }
+
+    /// Marks `gpu` active for a direct (non-queued) `reclaim_gpu` invocation in tests and returns
+    /// the starting `lift_epoch` used to detect concurrent lifts or rollbacks.
+    #[cfg(test)]
+    pub(super) fn enter_direct_reclaim(&mut self, gpu: [u8; 16]) -> u64 {
+        self.active_gpus.insert(gpu);
+        self.lift_epoch(gpu)
+    }
+
+    /// Whether an in-flight reclaim for `gpu` that began at `start_lift_epoch` has been lifted or
+    /// cancelled (including when lifted and followed by a brand-new reclaim).
+    pub(super) fn is_reclaim_cancelled(&self, gpu: [u8; 16], start_lift_epoch: u64) -> bool {
+        !self.active_gpus.contains(&gpu) || self.lift_epoch(gpu) != start_lift_epoch
+    }
+
+    /// Clears `active_gpus` for a GPU that this engine does not serve so a foreign
+    /// `Event::Reclaim` cannot keep `has_active_reclaim()` permanently true and block temporary
+    /// host detachment.
+    pub(super) fn clear_foreign_gpu(&mut self, gpu: [u8; 16], start_lift_epoch: u64) {
+        if self.lift_epoch(gpu) == start_lift_epoch && !self.pending_reclaim.contains_key(&gpu) {
+            self.active_gpus.remove(&gpu);
+        }
     }
 
     /// Whether any GPU of this engine is currently under an active Storage Server reclaim window.
@@ -99,10 +165,15 @@ impl SwitchHostState {
             .fold(0u64, |acc, entry| acc.saturating_add(entry.limit_bytes))
     }
 
-    /// Pops the queued reclaim demand for `gpu` when its serial task starts.
-    pub(super) fn take_queued(&mut self, gpu: [u8; 16]) -> Option<u64> {
+    /// Pops the queued reclaim demand and starting `lift_epoch` for `gpu` when its serial task
+    /// starts, returning `None` if `gpu` was already lifted/cancelled before execution began.
+    pub(super) fn take_queued(&mut self, gpu: [u8; 16]) -> Option<(u64, u64)> {
         self.serial_queued.remove(&gpu);
-        self.pending_reclaim.remove(&gpu)
+        let bytes = self.pending_reclaim.remove(&gpu)?;
+        if !self.active_gpus.contains(&gpu) {
+            return None;
+        }
+        Some((bytes, self.lift_epoch(gpu)))
     }
 
     /// Snapshots each touched GPU's current signal generation before a multi-GPU segment release
