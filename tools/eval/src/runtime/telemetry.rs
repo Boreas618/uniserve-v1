@@ -267,21 +267,19 @@ fn read_gpus(gpu_ids: Option<&str>) -> Vec<Reading> {
 /// The samples taken: each one's wall-clock time and every GPU's reading.
 type Samples = Arc<Mutex<Vec<(f64, Vec<Reading>)>>>;
 
-/// Samples the target GPUs every half second on a thread of its own until
-/// stopped, waking immediately via a condition variable on shutdown.
+/// Samples the target GPUs at the configured interval on a thread of its own
+/// until stopped, waking immediately via a condition variable on shutdown.
 pub struct GpuSampler {
+    interval: Duration,
     samples: Samples,
     stop: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// The sampling interval in seconds.
-const GPU_INTERVAL_S: f64 = 0.5;
-
 impl GpuSampler {
-    /// Starts sampling the target GPU IDs (`None` samples every visible GPU);
-    /// without `nvidia-smi` it samples nothing.
-    pub fn start(gpu_ids: Option<Vec<String>>) -> Self {
+    /// Starts sampling the target GPU IDs (`None` samples every visible GPU) at
+    /// `interval`; without `nvidia-smi` it samples nothing.
+    pub fn start(gpu_ids: Option<Vec<String>>, interval: Duration) -> Self {
         let samples = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let id_filter = gpu_ids
@@ -302,11 +300,12 @@ impl GpuSampler {
                     if *guard {
                         break;
                     }
-                    (guard, _) = wait_timeout(wake, guard, Duration::from_secs_f64(GPU_INTERVAL_S));
+                    (guard, _) = wait_timeout(wake, guard, interval);
                 }
             })
         };
         Self {
+            interval,
             samples,
             stop,
             thread: Some(thread),
@@ -374,7 +373,7 @@ impl GpuSampler {
             "peak_utilization_gpu_pct": peak_utilization,
             "mean_total_utilization_gpu_pct": utilization_total as f64 / samples.len() as f64,
             "samples": samples.len(),
-            "interval_s": GPU_INTERVAL_S,
+            "interval_s": self.interval.as_secs_f64(),
         }))
     }
 
@@ -424,7 +423,7 @@ impl GpuSampler {
                 )
             })
             .collect();
-        Some(json!({"interval_s": GPU_INTERVAL_S, "gpus": gpus}))
+        Some(json!({"interval_s": self.interval.as_secs_f64(), "gpus": gpus}))
     }
 }
 

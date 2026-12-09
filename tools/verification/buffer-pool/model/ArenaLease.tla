@@ -1,5 +1,5 @@
 ----------------------------- MODULE ArenaLease -----------------------------
-(* The lease of an arena ledger (core/src/buffer_pool/arena.rs, pages.rs,  *)
+(* The lease of an arena ledger (core/src/buffer_pool/arena/mod.rs, pages.rs,  *)
 (* sessions.rs): one ledger per arena, whichever sessions name it, and the *)
 (* right to place its pages lent to one principal at a time, the lessee.   *)
 (*                                                                         *)

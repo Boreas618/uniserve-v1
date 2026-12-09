@@ -41,7 +41,7 @@ if str(VERIF_DIR) not in sys.path:
 import tool_paths  # noqa: E402
 
 shared_hazards = tool_paths.load_module(
-    "_shared_rust_hazards", VERIF_DIR / "rust_hazards.py"
+    "_shared_core_compile", VERIF_DIR / "core_compile.py"
 )
 shared_drive = tool_paths.load_module("_shared_tlc_drive", VERIF_DIR / "tlc_drive.py")
 tlc_sim = tool_paths.load_module("_shared_tlc_sim", VERIF_DIR / "tlc_sim.py")

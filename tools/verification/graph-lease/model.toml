@@ -1,0 +1,63 @@
+[tlc]
+live_properties = ["RetiredReleased"]
+
+[tlc.live_properties_by_config]
+MC_GraphLease = ["RetiredReleased"]
+MC_Capture = ["RenewEventually", "DrainedEventually"]
+MC_Gate = ["GateProgress"]
+
+[proof]
+modules = ["GraphLeaseProof"]
+
+[verus]
+log_name = "verus-graph-lease.log"
+modules = ["graph_lease::gate", "graph_lease::capture", "graph_lease::lifecycle"]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "bidirectional"]
+
+[suite.parts.design]
+parallel = false
+workers = 4
+heap = "4g"
+configs = ["MC_GraphLease", "MC_Lifecycle", "MC_Capture", "MC_Gate"]
+
+[suite.parts.hazards]
+workers = 2
+heap = "2g"
+hazards = [
+  { module = "MC_GraphLease", hazards = "MissingLease", expected = "NoUnmappedUse", only = "NoUnmappedUse" },
+  { module = "MC_GraphLease", hazards = "EarlyDrop", expected = "NoUnmappedUse", only = "NoUnmappedUse" },
+  { module = "MC_GraphLease", hazards = "IgnoreLeases", expected = "NoUnmappedUse", only = "NoUnmappedUse" },
+  { module = "MC_GraphLease", hazards = "RetargetDropsLease", expected = "RetargetLeaseInherited|NoUnmappedUse", only = "RetargetLeaseInherited NoUnmappedUse" },
+  { module = "MC_Lifecycle", hazards = "UnexaminedLeakedAtCommit", expected = "UnexaminedEvictedOnCommit", only = "UnexaminedEvictedOnCommit" },
+  { module = "MC_Lifecycle", hazards = "UnexaminedUsedAsTrial", expected = "UnexaminedNeverServedAsTrial", only = "UnexaminedNeverServedAsTrial" },
+  { module = "MC_Capture", hazards = "StaleBackgroundInstall", expected = "NoStaleInstallAfterCancel", only = "NoStaleInstallAfterCancel" },
+  { module = "MC_Capture", hazards = "DrainBeforeWorkDropped", expected = "NoUnmapWhileCaptureHoldsLease", only = "NoUnmapWhileCaptureHoldsLease" },
+  { module = "MC_Capture", hazards = "ColdCaptureBlocksRenew", expected = "RenewPreemptsColdCapture", only = "RenewPreemptsColdCapture" },
+  { module = "MC_Gate", hazards = "GateMutualExclusionBroken", expected = "GateMutualExclusion", only = "GateMutualExclusion" },
+  { module = "MC_Gate", hazards = "LockOrderInversion", expected = "LockOrderAcyclic", only = "LockOrderAcyclic" },
+]
+
+[suite.parts.witnesses]
+workers = 2
+heap = "2g"
+witnesses = [
+  { module = "MC_GraphLease", names = ["NoRetiringWhileLeased", "NoDropBeforeLastReplay", "NoRemapAfterGraph", "NoRetargetWitness"] },
+  { module = "MC_Lifecycle", names = ["NoUnexaminedCommitWitness", "NoUnexaminedTrialWitness"] },
+  { module = "MC_Capture", names = ["NoDrainedWitness", "NoRenewWitness"] },
+  { module = "MC_Gate", names = ["NoValidNestingWitness"] },
+]
+
+[suite.parts.liveness]
+parallel = false
+workers = 4
+heap = "4g"
+live = true
+configs = ["MC_GraphLease", "MC_Capture", "MC_Gate"]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "verus" }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "bidirectional", argv = ["{PYTHON}", "./tlc_drive.py"], pass_deps_dir = true, passthrough = true }]

@@ -355,8 +355,7 @@ packages/
   probes/               built-in and reference probe library (`latency`, `request`, `step`)
   controllers/          controller library (`agreement`, `chunk`, `layout`, `trial`)
   kernels/              `accept`, `builtin-kernels`, `fused-layers`
-configs/                published deployment packages
-tests/                  Rust test crates, test-only packages, test deployments, Python suites
+tests/                  Rust test crates (`crates/`, `ownership/`), test-only packages, test deployments, Python suites
 tools/
   eval/                 `hlse-eval`, the evaluator
   profile/              `hlse-profile`, timeline export and analysis

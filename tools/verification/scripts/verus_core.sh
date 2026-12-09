@@ -62,5 +62,5 @@ verus_check "$LOG" "$@"
 # standalone Verus slab-allocator model so `just verus-core` catches any proof regression there.
 if (($# == 0)); then
     VERUS_LOGS="${VERUS_LOGS:-$ROOT/artifacts/verification/slab-cells}" \
-        "$ROOT/tools/verification/slab-cells/scripts/verify.sh"
+        "$VERIFICATION_SCRIPTS/verus.sh" slab-cells
 fi

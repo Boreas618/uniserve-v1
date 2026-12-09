@@ -1,0 +1,80 @@
+[proof]
+modules = ["ResourceOwnershipProof", "DeviceInductive", "DeviceStep", "DualPoolProof"]
+
+[verus]
+log_name = "verus-device.log"
+modules = [
+  "device::types", "device::invariants", "device::proofs", "device::ops",
+  "regions", "dual_pool", "dual_pool::expand",
+]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "verus"]
+
+[suite.parts.design]
+parallel = false
+workers = 16
+heap = "24g"
+configs = [
+  "MC_Ownership", "MC_DualArena", "MC_DualPool", "MC_DualPoolLive",
+  "MC_Tables", "MC_Lease", "MC_Contents", "MC_Order",
+]
+
+[suite.parts.hazards]
+workers = 4
+heap = "8g"
+hazards = [
+  { module = "MC_Order", hazards = "UnawaitedMove", expected = "ReportCovers", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Order", hazards = "UnawaitedWork", expected = "ReportCovers", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Order", hazards = "FailedNotLost", expected = "ReportCovers", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Order", hazards = "UnorderedReuse", expected = "NoRace", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Lease", hazards = "EarlyReturn", expected = "NoUnmappedUse", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Lease", hazards = "ReleaseOnMessage", expected = "NoUnmappedUse", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Lease", hazards = "ReissueLive", expected = "NoUnmappedUse", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Lease", hazards = "RemapUnobserved", expected = "NoUnmappedUse", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Contents", hazards = "ReadUnwritten", expected = "NoUninitRead", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Contents", hazards = "StaleContents", expected = "NoUninitRead", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Contents", hazards = "PartialFill", expected = "NoUninitRead", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Tables", hazards = "GiveBackUncleared", expected = "NoStaleEntry", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Tables", hazards = "UnmapEarly", expected = "NoStaleEntry", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Tables", hazards = "GrowReissue", expected = "none", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Tables", hazards = "GiveBackUncleared,GrowReissue", expected = "NoStaleEntry", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_DualArena", hazards = "WriteToReadOnlyAlias", expected = "NoWriteToReadOnlyAlias", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_DualArena", hazards = "MapGuardPage", expected = "GuardPageIsolation", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_DualArena", hazards = "TableOverwriteWhileLeased", expected = "NoTableOverwriteWhileLeased", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
+  { module = "MC_Ownership", hazards = "BareHandleLeak", expected = "NoHandleLeak", only = "NoHandleLeak" },
+  { module = "MC_Ownership", hazards = "PartialMapNoRollback", expected = "DriverHostStateSync", only = "DriverHostStateSync" },
+  { module = "MC_Ownership", hazards = "MutateBeforeDriver", expected = "DriverHostStateSync", only = "DriverHostStateSync" },
+  { module = "MC_Ownership", hazards = "DropAfterUnmapError", expected = "NoDoubleUnmap", only = "NoDoubleUnmap" },
+  { module = "MC_Ownership", hazards = "ParkLoseHandle", expected = "NoHandleLeak", only = "NoHandleLeak" },
+  { module = "MC_Ownership", hazards = "MoveIntoGuard", expected = "NoGuardChunkMapped", only = "NoGuardChunkMapped" },
+  { module = "MC_Ownership", hazards = "DetachedLender", expected = "NoBackingUAF", only = "NoBackingUAF" },
+  { module = "MC_Ownership", hazards = "DestructiveDestroy", expected = "NoBackingUAF", only = "NoBackingUAF" },
+  { module = "MC_Ownership", hazards = "ManuallyDropLeak", expected = "NoPermanentLeak", only = "NoPermanentLeak" },
+  { module = "MC_Ownership", hazards = "EarlyLeaseDrop", expected = "InFlightLeased", only = "InFlightLeased" },
+  { module = "MC_DualPool", hazards = "SlideGuardBeforeObserved", expected = "SlideGuardAfterObserved", only = "SlideGuardAfterObserved" },
+  { module = "MC_DualPool", hazards = "DropForeignHandleOnDetach", expected = "OwnerExactDetach", only = "OwnerExactDetach" },
+  { module = "MC_DualPool", hazards = "DetachWhilePeerBorrows", expected = "NoBorrowedPeerDetach", only = "NoBorrowedPeerDetach" },
+  { module = "MC_DualPool", hazards = "DetachUnboundedMapped", expected = "NoUnboundedDetach", only = "NoUnboundedDetach" },
+  { module = "MC_DualPool", hazards = "ExpandWhileShared", expected = "ExpandSingleSession", only = "ExpandSingleSession" },
+  { module = "MC_DualPool", hazards = "ExpandDuringDrain", expected = "NoExpandDuringDrain", only = "NoExpandDuringDrain" },
+  { module = "MC_DualPool", hazards = "ExpandDuringResizeOrBound", expected = "NoConcurrentExpandOrBound", only = "NoConcurrentExpandOrBound" },
+  { module = "MC_DualPool", hazards = "RwToRoStealWhileRoReclaimable", expected = "NoRwToRoStealWhileRoReclaimable", only = "NoRwToRoStealWhileRoReclaimable" },
+  { module = "MC_DualPool", hazards = "SpinOnPinnedDonor", expected = "NoPinnedDonorSpin", only = "NoPinnedDonorSpin" },
+]
+
+[suite.parts.witnesses]
+workers = 4
+heap = "8g"
+witnesses = [
+  { module = "MC_Order", names = ["NoMoveReported", "NoOrderedByWait", "NoReuseByStamp", "NoLostWork"] },
+  { module = "MC_Lease", names = ["NoRemap", "NoReturn", "NoLeasedRemap"] },
+  { module = "MC_Contents", names = ["NoPlacedRead"] },
+  { module = "MC_Tables", names = ["NoRegrownRead"] },
+  { module = "MC_DualArena", names = ["NoTableRewriteAfterReturn"] },
+  { module = "MC_Ownership", names = ["NoRollbackWitness", "NoParkedDrainWitness", "NoBatchMoveWitness"] },
+  { module = "MC_DualPool", names = ["NoMigrateWitness", "NoDetachParkWitness", "NoExpandDonorWitness"] },
+]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "verus" }]

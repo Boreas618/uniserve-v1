@@ -1,6 +1,6 @@
 """Rust sources the core scheduler's cross-checks share.
 
-`trace.py`, `tlc_drive.py` and `rust_hazards.py` build their Rust from these.
+`trace.py` and `tlc_drive.py` build their Rust from these.
 
 `COMMON_RS` answers the step's decision the way a package does (`picks`: an answer made of the
 decision's picks, built from plain batches), checks whether the decision lends a step (`lends`),

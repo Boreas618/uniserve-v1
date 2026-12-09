@@ -144,7 +144,7 @@ curl --fail-with-body --max-time 600 \
   --output forest.mp4
 ```
 
-The published multi-GPU layouts under `configs/minimax_h3/` are packages of a checkout, which name the packages beside them by relative paths: serve one where it lies (`hlse serve configs/minimax_h3/ulysses8`, with its `admin_config` set), or state its options in a package of your own as above.
+Multi-GPU layouts (such as Ulysses sequence-parallel video denoisers or tensor-parallel text encoders) are stated directly in your deployment package's `[[package.metadata.hlse.worker_groups]]` tables ([docs/configuration.md](docs/configuration.md#deployment-layout)).
 
 ## HTTP and Admin API
 
@@ -209,15 +209,11 @@ packages/
   probes/               Built-in and reference probe library (`latency`, `request`, `step`)
   controllers/          Controller and validation library (`agreement`, `chunk`, `layout`, `trial`)
   kernels/              Kernel packages (`accept`, `builtin-kernels`, `fused-layers`)
-configs/                Published deployment packages (`minimax_h3/`, `qwen3_moe/`, `afd/`)
-tests/                  Rust test crates (`crates/`), test-only packages (`packages/`), deployments (`deployments/`), and Python suites (`python/`, `support/`)
+tests/                  Rust test crates (`crates/`, `ownership/`), test-only packages (`packages/`), deployments (`deployments/`), and Python suites (`python/`, `support/`)
 tools/
   verification/         TLA+ models, TLAPS proofs, bidirectional TLC↔Rust checkers, Verus verification script
   eval/                 `hlse-eval` benchmark and timeline-change evaluator
   profile/              Profiling session reader (`hlse-profile`)
-  bench/                128K decode Pareto benchmark (`pareto_bench_128k.py`)
-  ownership/            Layer rules (`just rules`) and crate layering (`just verify-arch`)
-  release/              License inventory, installation and media-component source-release checks (CI)
 docs/                   User and architecture documentation
 ```
 
@@ -237,4 +233,4 @@ docs/                   User and architecture documentation
 
 HLSE is licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)); [NOTICE](NOTICE) names the third-party code the source includes and its licenses, and [docs/licenses.md](docs/licenses.md) states what each distribution contains under which license, with the inventory of the third-party crates and Python distributions each program is built with or installs. The source contains no FFmpeg or libx264 code, and HLSE's distribution (the `hlse` package: `hlse` and `hlse-download`) contains no media component and links no FFmpeg or libx264 library; it reads image inputs with the permissively licensed (MIT OR Apache-2.0) Rust decoders of the `image` crate.
 
-The media component, `hlse-media`, is a separate, optional component. It links an FFmpeg configured with libx264 (`--enable-gpl --enable-version3 --enable-libx264`), so as a whole it is licensed under the GNU GPL, version 3 or later, while the HLSE sources it is built from remain Apache-2.0. It is its own package, [`backends/media/package`](backends/media/package), with its own license texts and notice; a binary distribution of it is offered with its Corresponding Source, the source release that [`tools/release/media_source.sh`](tools/release/media_source.sh) makes (its sources, the vendored Rust crates, and the FFmpeg and libx264 source archives). Users may instead build it from source ([backends/media/README.md](backends/media/README.md)). `hlse` starts it as a separate program when it is installed.
+The media component, `hlse-media`, is a separate, optional component. It links an FFmpeg configured with libx264 (`--enable-gpl --enable-version3 --enable-libx264`), so as a whole it is licensed under the GNU GPL, version 3 or later, while the HLSE sources it is built from remain Apache-2.0. It is its own package, [`backends/media/package`](backends/media/package), with its own license texts and notice; a binary distribution of it is offered with its Corresponding Source (its sources, the vendored Rust crates, and the pinned FFmpeg and libx264 source archives). Users may instead build it from source ([backends/media/README.md](backends/media/README.md)). `hlse` starts it as a separate program when it is installed.

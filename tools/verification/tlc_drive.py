@@ -24,7 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import hazards_lib as rust_hazards  # noqa: E402
+import core_compile  # noqa: E402
 import tlc_sim  # noqa: E402
 
 REPO = HERE.parents[1]
@@ -48,7 +48,7 @@ class ReplaySpec:
     name: str
     model_dir: str
     configs: tuple[tuple[str, int, int], ...]  # (config, num_traces, depth)
-    # The top-level modules of `core/src/` the driver exercises (`rust_hazards.copy_core_subset`).
+    # The top-level modules of `core/src/` the driver exercises (`core_compile.copy_core_subset`).
     roots: tuple[str, ...]
     driver_rs: str
 
@@ -86,9 +86,9 @@ def compile_driver(
     tmp_path: Path,
 ) -> Path:
     src_dir = tmp_path / "src"
-    rust_hazards.copy_core_subset(spec.roots, src_dir, spec.driver_rs)
+    core_compile.copy_core_subset(spec.roots, src_dir, spec.driver_rs)
     core_rlib = tmp_path / "libhlse_core.rlib"
-    res_lib = rust_hazards.compile_core_rlib(
+    res_lib = core_compile.compile_core_rlib(
         src_dir, core_rlib, deps_tuple, verification=True
     )
     if res_lib.returncode != 0:
@@ -97,7 +97,7 @@ def compile_driver(
     drv_rs = tmp_path / "driver.rs"
     drv_rs.write_text(spec.driver_rs)
     drv_bin = tmp_path / "driver"
-    res_bin = rust_hazards.compile_core_bin(drv_rs, drv_bin, core_rlib, deps_tuple)
+    res_bin = core_compile.compile_core_bin(drv_rs, drv_bin, core_rlib, deps_tuple)
     if res_bin.returncode != 0:
         raise RuntimeError(f"failed to compile driver for {spec.name}:\n{res_bin.stderr}")
     return drv_bin
@@ -156,7 +156,7 @@ def main() -> int:
     ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps_tuple = rust_hazards.find_compatible_verus_deps(args.deps_dir)
+    deps_tuple = core_compile.find_compatible_verus_deps(args.deps_dir)
     selected = list(REPLAY_MODELS.values()) if args.model == "all" else [REPLAY_MODELS[args.model]]
     rc = 0
     for spec in selected:

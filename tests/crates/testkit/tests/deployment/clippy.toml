@@ -5,8 +5,8 @@
 # it from the candidates' views alone. Clippy reads only the nearest
 # `clippy.toml`, so every package carries this one in its own directory.
 # It states the workspace's `[workspace.metadata.rules]` and is generated
-# from them (`python3 -I tools/ownership/rules.py --write`; `just rules`
-# checks).
+# from them (checked by `cargo test -p ownership-defects --test workspace_rules`;
+# `just rules`).
 disallowed-methods = [
   { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
   { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },

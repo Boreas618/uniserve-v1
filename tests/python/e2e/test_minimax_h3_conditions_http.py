@@ -102,6 +102,36 @@ def _request(repository: Path, workload: str, inputs: Path) -> dict[str, Any]:
     }
 
 
+def _minimax_layout(denoiser_block: str) -> Config:
+    """Four-GPU Ulysses4 denoiser + TP4 text encoder deployment layout."""
+    return {
+        "worker_groups": [
+            {
+                "id": "model",
+                "ranks": ["cuda:0-3"],
+                "queue_depth": 6,
+                "blocks": {
+                    denoiser_block: {
+                        "sequence_parallel": {
+                            "kind": "ulysses",
+                            "ulysses_degree": 4,
+                        }
+                    },
+                    "text_encoder": {"tensor_parallel_size": 4},
+                    "video_decoder": {"distribution": "temporal_units"},
+                    "audio_decoder": {"distribution": "temporal_units"},
+                },
+            }
+        ]
+    }
+
+
+DEPLOYMENTS: dict[str, Config] = {
+    "ulysses4": _minimax_layout("transformer"),
+    "ulysses4-reference": _minimax_layout("transformer_ref"),
+}
+
+
 def _serve(
     deployments: Deployments,
     repository: Path,
@@ -110,13 +140,13 @@ def _serve(
     inputs: Path,
     options: Config,
 ) -> AbstractContextManager[Server]:
-    """The package `deployment` of ``configs/minimax_h3`` serving the
-    checkpoint `checkpoint` (:data:`assets.CHECKPOINTS`) with `options`,
-    reading reference media from `inputs`.
+    """Serve `checkpoint` (:data:`assets.CHECKPOINTS`) under the inline
+    4-GPU layout `deployment` with `options`, reading reference media from
+    `inputs`.
     """  # noqa: D205
     return deployments.serve(
         merged(
-            packages.read(repository / "configs" / "minimax_h3" / deployment),
+            DEPLOYMENTS[deployment],
             {
                 "model": assets.CHECKPOINTS[checkpoint].model,
                 "served_model_name": "MiniMax-H3",

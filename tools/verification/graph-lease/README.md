@@ -35,10 +35,10 @@ The model covers four coupled domains:
 ## Running the checks
 
 ```bash
-tools/verification/graph-lease/scripts/suite.sh                 # design, hazards, witnesses, liveness, verus, bidirectional, rust-hazards
-tools/verification/graph-lease/scripts/prove.sh                 # TLAPS unbounded safety proof (515 obligations)
-tools/verification/graph-lease/scripts/verus.sh                 # Verus in-place proof of core/src/graph_lease/
-tools/verification/graph-lease/scripts/tlc.sh MC_GraphLease     # one configuration
+tools/verification/scripts/suite.sh graph-lease                 # design, hazards, witnesses, liveness, verus, bidirectional, rust-hazards
+tools/verification/scripts/prove.sh graph-lease                 # TLAPS unbounded safety proof (515 obligations)
+tools/verification/scripts/verus.sh graph-lease                 # Verus in-place proof of core/src/graph_lease/
+tools/verification/scripts/tlc.sh graph-lease MC_GraphLease     # one configuration
 ```
 
 ## Not established

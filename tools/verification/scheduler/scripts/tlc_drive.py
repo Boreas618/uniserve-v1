@@ -40,7 +40,7 @@ REPO = VERIF_DIR.parents[1]
 sys.path.insert(0, str(VERIF_DIR))
 sys.path.append(str(HERE))
 import core_rs  # noqa: E402
-import hazards_lib as rust_hazards  # noqa: E402
+import core_compile  # noqa: E402
 import tlc_sim  # noqa: E402
 import tool_paths  # noqa: E402
 
@@ -520,7 +520,7 @@ def main() -> int:
     ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps_tuple = rust_hazards.find_compatible_verus_deps(args.deps_dir)
+    deps_tuple = core_compile.find_compatible_verus_deps(args.deps_dir)
     targets = (
         ("scheduler", "executor", "drain_wave")
         if args.target == "all"

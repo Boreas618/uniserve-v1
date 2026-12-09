@@ -135,7 +135,7 @@ def find_java(repo: Path = REPO) -> str:
 def load_module(name: str, path: Path) -> Any:
     """Load a verification script at `path` under a distinct module `name`.
 
-    Model scripts share filenames such as `rust_hazards.py` and `tlc_drive.py`
+    Model scripts share filenames such as `tlc_drive.py` and `trace.py`
     with the top-level helpers in `tools/verification/`, so loading by path
     avoids shadowing regardless of `sys.path` order.
     """

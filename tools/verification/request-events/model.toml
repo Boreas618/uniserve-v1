@@ -1,0 +1,50 @@
+[tlc]
+live_module = "RequestEventsLiveness"
+live_properties = ["E7_RequestEnds"]
+
+[proof]
+modules = [
+  "RequestEventsProof", "RequestEventsStep", "RequestEventsEngines",
+  "RequestEventsConsumer", "RequestEventsTake", "RequestEventsFull",
+]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "liveness"]
+
+[suite.parts.design]
+workers = 4
+heap = "8g"
+configs = ["MC_Drain", "MC_Migrate", "MC_Exec", "MC_Abandon"]
+
+[suite.parts.hazards]
+workers = 2
+heap = "4g"
+hazards = [
+  { module = "MC_Drain", hazards = "KeepMigratable", expected = "E2_NoMigratable" },
+  { module = "MC_Drain", hazards = "KeepRepeatedScores", expected = "E1_ScoresExact" },
+  { module = "MC_Drain", hazards = "DropFirstScheduled", expected = "E2_ScheduledFirst" },
+  { module = "MC_Drain", hazards = "ReachPastToken", expected = "E4_PositionCommitted" },
+  { module = "MC_Drain", hazards = "ForgetTokens", expected = "E1_TokensExact" },
+  { module = "MC_Migrate", hazards = "SkipBudget", expected = "E6_MigrationBudget" },
+  { module = "MC_Migrate", hazards = "CancelSkipsEngine", expected = "E3_NoOrphan" },
+  { module = "MC_Exec", hazards = "MigrateWithoutRecord", expected = "E5_AdoptedStays" },
+  { module = "MC_Abandon", hazards = "DropPendingOnAbandon", expected = "E2_EndsWithTerminal" },
+  { module = "MC_Exec", hazards = "ResetPositionsOnExec", expected = "E1_ScoresExact|E1_ScoresWhole" },
+  { module = "MC_Exec", hazards = "ResetCountOnExec", expected = "E6_MigrationBudget" },
+  { label = "MC_Exec DropPendingOnAbandon FairSpec", module = "MC_Exec", hazards = "DropPendingOnAbandon", live = true, only = "E7_RequestEnds", expected = "E7_RequestEnds", workers = 4, heap = "8g" },
+]
+
+[suite.parts.witnesses]
+workers = 2
+heap = "4g"
+witnesses = [
+  { module = "MC_Migrate", names = ["NoFinishedAfterMigration", "NoRescored", "NoHandedOff", "NoLossContinued", "NoError", "NoCancelled", "NoCancelledContinuation"] },
+  { module = "MC_Exec", names = ["NoTakenOverFinish", "NoAdoptedEnd", "NoTakeoverAfterMigration", "NoPendingHandedOver"] },
+  { module = "MC_Abandon", names = ["NoAbandonedThenFinished"] },
+]
+
+[suite.parts.liveness]
+workers = 4
+heap = "8g"
+live = true
+configs = ["MC_Drain", "MC_Migrate", "MC_Exec", "MC_Abandon"]

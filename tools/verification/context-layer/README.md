@@ -110,26 +110,23 @@ Keys are SHA-256 chain digests (`core/src/contexts/keys.rs`): a request's record
 
 ```bash
 # Full verification suite (design + hazards + witnesses + verus + trace + bidirectional + rust-hazards)
-HLSE_TOOLS_DIR=/path/to/tools tools/verification/context-layer/scripts/suite.sh
-tools/verification/context-layer/scripts/suite.sh hazards witnesses
-tools/verification/context-layer/scripts/tlc.sh MC_Hybrid
-HAZARDS=KeepLive tools/verification/context-layer/scripts/tlc.sh MC_Hybrid
-ONLY="NoSnapshotHit" tools/verification/context-layer/scripts/tlc.sh MC_Hybrid
+HLSE_TOOLS_DIR=/path/to/tools tools/verification/scripts/suite.sh context-layer
+tools/verification/scripts/suite.sh context-layer hazards witnesses
+tools/verification/scripts/tlc.sh context-layer MC_Hybrid
+HAZARDS=KeepLive tools/verification/scripts/tlc.sh context-layer MC_Hybrid
+ONLY="NoSnapshotHit" tools/verification/scripts/tlc.sh context-layer MC_Hybrid
 
 # TLAPS unbounded safety proofs (all 5 modules)
-TLAPS_THREADS=16 tools/verification/context-layer/scripts/prove.sh
+TLAPS_THREADS=16 tools/verification/scripts/prove.sh context-layer
 
 # In-place Verus unbounded proof of shipped `core/src/contexts/`
-tools/verification/context-layer/scripts/verus.sh
+tools/verification/scripts/verus.sh context-layer
 
 # Rust -> TLC trace alignment (export hlse-core::Contexts traces + TLC check pos & neg)
 tools/verification/context-layer/scripts/trace.py
 
 # TLC -> Rust replay across the 15 design configurations
 tools/verification/context-layer/scripts/tlc_drive.py
-
-# Rust-side baseline and the 35 hazards as mutations of the shipped code
-tools/verification/context-layer/scripts/rust_hazards.py
 ```
 
 The TLA+ tools are TLC (`tla2tools.jar`) under JDK 21 and TLAPS (`tlapm`) in `TLA_TOOLS` (resolved via `$TLA_TOOLS` or `${HLSE_TOOLS_DIR:-../tools}/tla`). `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and Java heap; TLC logs go to `$TLC_LOGS` (default `artifacts/verification/context-layer/`) and state directories are removed on exit. `TLAPS_THREADS` sets `tlapm` worker threads; per-module proof logs are written to `proof/<module>.log` with fingerprints cached in `proof/.tlacache/`. `verus.sh` runs Verus (`$VERUS` or `verus` on `PATH`, `--num-threads "${VERUS_THREADS:-8}"`) on shipped `core/src/lib.rs`, verifying every module of `core/src/contexts/`, and writes its log to `artifacts/verification/context-layer/verus-contexts.log`. `tlc_drive.py` and `rust_hazards.py` compile an isolated minimal `hlse_core` crate (`collections`, `key`, `sha256`, `machine`, `contexts`) with `rustc --edition=2024 -C panic=abort` against cached `vstd`/`verus_builtin`/`verus_builtin_macros` artifacts.

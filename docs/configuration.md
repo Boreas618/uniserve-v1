@@ -16,7 +16,7 @@ TOML
 hlse serve .
 ```
 
-A table of the tree is written under the same prefix (`[package.metadata.hlse.moe_config]`, `[[package.metadata.hlse.worker_groups]]`), as `configs/qwen3_moe/tp4/Cargo.toml` does:
+A table of the tree is written under the same prefix (`[package.metadata.hlse.moe_config]`, `[[package.metadata.hlse.worker_groups]]`), for example a 4-GPU tensor-parallel MoE deployment:
 
 ```toml
 [package.metadata.hlse]
@@ -621,7 +621,7 @@ A route that names two replicas migrates the request's KV via `KvConnector`:
 
 ## Deployment layout
 
-The `worker_groups` option is the deployment layout: one `[[worker_groups]]` table per group, placing it on devices and hosts, and one `[worker_groups.blocks.<name>]` table per block it runs (under `[package.metadata.hlse]`, as `configs/minimax_h3/fasth3-ulysses4x2/Cargo.toml` writes them). FastH3 on eight GPUs of one host, two Ulysses4 denoiser copies, each with its own TP4 text encoder:
+The `worker_groups` option is the deployment layout: one `[[worker_groups]]` table per group, placing it on devices and hosts, and one `[worker_groups.blocks.<name>]` table per block it runs (under `[package.metadata.hlse]`). For example, FastH3 on eight GPUs of one host, two Ulysses4 denoiser copies, each with its own TP4 text encoder:
 
 ```toml
 [[worker_groups]]
@@ -677,4 +677,4 @@ A block table, the block table of a group, takes:
 | `units_per_rank` | `1` | Consecutive units each rank takes under `distribution` |
 | `weights` | `"device"` | Where the block keeps its weights: `device`; or `host`, the matrices of its repeated layer stack kept in the host's Storage Server and streamed into four device slots ahead of each layer's use, for a block with such a stack |
 
-Without a distribution, a block's ranks number the product of its degrees. A text model's `model` block splits the model along one axis: `tensor_parallel_size` must divide the attention's query heads, and divides the key/value heads or is a multiple of them (each key/value head then replicated over consecutive ranks); `pipeline_parallel_size` gives each rank an equal contiguous share of the decoder layers, its stages on one host; a `ulysses` split serves neither a model with a recurrent state nor speculative decoding. A block with two degrees above one, the `allgather` and `hybrid` kinds, and serving groups that split the model differently are refused for a text model. `configs/` holds the published deployments.
+Without a distribution, a block's ranks number the product of its degrees. A text model's `model` block splits the model along one axis: `tensor_parallel_size` must divide the attention's query heads, and divides the key/value heads or is a multiple of them (each key/value head then replicated over consecutive ranks); `pipeline_parallel_size` gives each rank an equal contiguous share of the decoder layers, its stages on one host; a `ulysses` split serves neither a model with a recurrent state nor speculative decoding. A block with two degrees above one, the `allgather` and `hybrid` kinds, and serving groups that split the model differently are refused for a text model.

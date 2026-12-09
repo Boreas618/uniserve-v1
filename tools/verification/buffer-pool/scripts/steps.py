@@ -3,9 +3,8 @@
 
     steps.py [--jobs J] [--batch B] [--expect fail] STEPS WORK
 
-STEPS is what the enumeration of L1 (`agreement_steps.sh`) or the replay of
-a trace (`replay.sh`) wrote: layouts, the pool's states in the model's terms
-(the lines agreement.py reads) and its steps, each from a state to the next
+STEPS is what the replay of a trace (`replay.sh`) wrote: layouts, the pool's
+states in the model's terms, and its steps, each from a state to the next
 by one input. Every step is checked from its recorded state: TLC must find
 a path of MC_Pool's steps from the first state to the second (KvTrace.tla).
 

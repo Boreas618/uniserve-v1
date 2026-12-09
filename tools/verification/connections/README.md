@@ -31,15 +31,14 @@ The formal model of the daemon's connections ([The request interface](../../../d
 ## Running the checks
 
 ```bash
-tools/verification/connections/scripts/verus.sh                     # in-place Verus proof of core/src/connections.rs and core/src/connections/
-tools/verification/connections/scripts/suite.sh                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
-tools/verification/connections/scripts/prove.sh                     # TLAPS proof
+tools/verification/scripts/verus.sh connections                     # in-place Verus proof of core/src/connections.rs and core/src/connections/
+tools/verification/scripts/suite.sh connections                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
+tools/verification/scripts/prove.sh connections                     # TLAPS proof
 tools/verification/connections/scripts/trace.py                     # export & TLC-check hlse-core traces (pos + neg)
 tools/verification/connections/scripts/tlc_drive.py                 # TLC -> Rust bidirectional replay
-tools/verification/connections/scripts/rust_hazards.py              # 16/16 Rust-side hazards on the shipped action handlers
-tools/verification/connections/scripts/tlc.sh MC_Recovery           # one configuration
-HAZARDS=DropConnOnExec tools/verification/connections/scripts/tlc.sh MC_Recovery
-LIVE=1 tools/verification/connections/scripts/tlc.sh MC_Recovery    # FairSpec, no symmetry
+tools/verification/scripts/tlc.sh connections MC_Recovery           # one configuration
+HAZARDS=DropConnOnExec tools/verification/scripts/tlc.sh connections MC_Recovery
+LIVE=1 tools/verification/scripts/tlc.sh connections MC_Recovery    # FairSpec, no symmetry
 ```
 
 The tools, their discovery and the options of `tlc.sh`, `prove.sh` and `verus.sh` are those of [Running the checks](../README.md#running-the-checks) (Verus `0.2026.11.22`); TLC's output and Verus's log go to `artifacts/verification/connections/`.

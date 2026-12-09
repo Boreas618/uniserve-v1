@@ -1,0 +1,25 @@
+[tlc]
+workers = 4
+heap = "4g"
+
+[suite]
+default_parts = ["design", "hazards", "witnesses"]
+
+[suite.parts.design]
+workers = 4
+heap = "4g"
+configs = ["MC_TwoChannels", "MC_OneChannel", "MC_Drain"]
+
+[suite.parts.hazards]
+workers = 4
+heap = "4g"
+hazards = [
+  { module = "MC_TwoChannels", hazards = "ReleaseAtCommit", expected = "R1_NoError" },
+  { module = "MC_Drain", hazards = "ReleaseAtCommit", expected = "R1_NoError" },
+  { module = "MC_OneChannel", hazards = "ReleaseAtCommit", expected = "none" },
+]
+
+[suite.parts.witnesses]
+workers = 4
+heap = "4g"
+witnesses = [{ module = "MC_TwoChannels", names = ["NoReportOvertakesEnd"] }]

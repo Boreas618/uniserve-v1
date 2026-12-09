@@ -17,7 +17,7 @@ An executable Verus model of the cell layer of the slab allocator (`packages/all
 `verify.sh` first searches `proof/` for every trust escape that `../scripts/verus_core.sh` rejects (`assume`, `admit`, `assume_specification`, `external_body`, `external_fn_specification`, `external_type_specification`, `verifier::external`, `unsafe`) and for `verifier::rlimit`, and fails on any. It then runs Verus (found as `../scripts/env.sh` finds it: `$VERUS`, `PATH`, `$VERUS_HOME` or the tools directory beside the repository) on `proof/lib.rs` with the options of `verus_check`, every z3 process capped at `$Z3_MEMORY_MB` MiB (default 12000) of memory as `../scripts/z3-capped.sh` caps it, and writes Verus's output to `$VERUS_LOGS/verify.log` (default `artifacts/verification/slab-cells/`). It passes only when Verus exits zero and the log states at least one function verified and zero errors (`verus_verified`). Every function verifies within Verus's default resource limit.
 
 ```bash
-tools/verification/slab-cells/scripts/verify.sh
+tools/verification/scripts/verus.sh slab-cells
 ```
 
 The last run: 177 verified, 0 errors.

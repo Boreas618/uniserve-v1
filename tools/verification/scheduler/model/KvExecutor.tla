@@ -3,7 +3,7 @@
 (* The executor of one worker group, as the buffer pool model takes it:    *)
 (* the group's ranks, the jobs the scheduler hands them, and the group's   *)
 (* `completed` word. It is run by the parties of                           *)
-(* core/src/scheduler/executor.rs, which the engine's route, worker thread *)
+(* core/src/executor.rs, which the engine's route, worker thread *)
 (* and `Sequences` run: the `Sequencer` (the group's batch numbers,        *)
 (* `nbatch`), one `Rank` per rank (the last job it launched, `launched`,   *)
 (* the jobs still open and the number up to which they ended, `done`),     *)
