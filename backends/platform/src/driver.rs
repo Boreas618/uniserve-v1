@@ -192,9 +192,10 @@ impl sys::CUmemAccessDesc {
 }
 
 /// Declares the driver table: plain metadata/query entry points remain direct function pointers,
-/// while heavy/syncing entry points (`cuMem*`, `cuGraph*`, `cu*Synchronize`, `cuLibrary*`,
-/// `cuMemcpy*`, `cuMemset*`) become private fields exposed solely through `#[track_caller]`
-/// Layer 1 timed wrappers (`crate::stall::cuda_call`) so no caller can bypass stall attribution.
+/// blocking GPU-completion waits (`cuStreamSynchronize`, `cuEventSynchronize`) route through
+/// `crate::driver_gate::cuda_sync_call`, and heavy driver/RM entry points (`cuMem*`, `cuGraph*`,
+/// `cuLibrary*`, `cuMemcpy*`, `cuMemset*`) route through `crate::driver_gate::cuda_call` so no
+/// caller can bypass Layer 1 stall attribution.
 macro_rules! driver_table {
     (
         plain {
@@ -203,6 +204,9 @@ macro_rules! driver_table {
         private {
             $($rfield:ident = $rsymbol:literal: fn($($rarg:ty),* $(,)?);)*
         }
+        sync {
+            $($sfield:ident = $ssymbol:literal: fn($($sarg:ident: $sarg_ty:ty),* $(,)?);)*
+        }
         timed {
             $($tfield:ident = $tsymbol:literal: fn($($targ:ident: $targ_ty:ty),* $(,)?);)*
         }
@@ -210,6 +214,7 @@ macro_rules! driver_table {
         pub(crate) struct Driver {
             $(pub(crate) $pfield: unsafe extern "C" fn($($parg),*) -> CuResult,)*
             $($rfield: unsafe extern "C" fn($($rarg),*) -> CuResult,)*
+            $($sfield: unsafe extern "C" fn($($sarg_ty),*) -> CuResult,)*
             $($tfield: unsafe extern "C" fn($($targ_ty),*) -> CuResult,)*
             /// Optional CUDA Green Context symbols (present on CUDA 12.4+ / 13.0 drivers).
             green_ctx: Option<GreenCtxApi>,
@@ -229,6 +234,7 @@ macro_rules! driver_table {
                     Ok(Self {
                         $($pfield: symbol(&library, $psymbol)?,)*
                         $($rfield: symbol(&library, $rsymbol)?,)*
+                        $($sfield: symbol(&library, $ssymbol)?,)*
                         $($tfield: symbol(&library, $tsymbol)?,)*
                         green_ctx,
                         multicast,
@@ -236,6 +242,17 @@ macro_rules! driver_table {
                     })
                 }
             }
+
+            $(
+                #[track_caller]
+                #[inline]
+                pub(crate) unsafe fn $sfield(&self, $($sarg: $sarg_ty),*) -> CuResult {
+                    crate::driver_gate::cuda_sync_call($ssymbol, || {
+                        // SAFETY: caller upholds the CUDA driver FFI contract of `$ssymbol`.
+                        unsafe { (self.$sfield)($($sarg),*) }
+                    })
+                }
+            )*
 
             $(
                 #[track_caller]
@@ -349,10 +366,11 @@ driver_table! {
             u32,
         );
     }
-    timed {
+    sync {
         stream_synchronize = "cuStreamSynchronize": fn(stream: Handle);
         event_synchronize = "cuEventSynchronize": fn(event: Handle);
-
+    }
+    timed {
         graph_launch = "cuGraphLaunch": fn(exec: Handle, stream: Handle);
         graph_instantiate = "cuGraphInstantiateWithFlags": fn(
             out: *mut Handle,

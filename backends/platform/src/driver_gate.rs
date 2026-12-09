@@ -29,6 +29,15 @@ use hlse_core::graph_lease::{BipartiteGate, ThreadLockState};
 /// (`HLSE_STALL_CUDA_US`).
 const DEFAULT_CUDA_CALL_US: u64 = 5_000;
 
+/// Default wall-time threshold (`250 ms`) for blocking GPU-completion synchronizations
+/// (`cuEventSynchronize`, `cuStreamSynchronize`; `HLSE_STALL_CUDA_SYNC_US`).
+///
+/// Normal decode steps (~6 ms) and long-context prefill steps (~60–150 ms) spend their GPU
+/// execution time inside blocking sync calls by design; applying the 5 ms driver-stall threshold
+/// floods logs with thousands of false warnings and starves `SlowOpSink`'s rate limiter against
+/// real driver/RM lock stalls.
+const DEFAULT_CUDA_SYNC_US: u64 = 250_000;
+
 /// Default wait-time threshold (`500 us`) for `driver_gate` contention attribution
 /// (`HLSE_STALL_GATE_WAIT_US`).
 const DEFAULT_DRIVER_GATE_WAIT_US: u64 = 500;
@@ -68,9 +77,35 @@ fn cuda_call_threshold_us() -> u64 {
 }
 
 #[inline]
+fn cuda_sync_threshold_us() -> u64 {
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| env_threshold("HLSE_STALL_CUDA_SYNC_US", DEFAULT_CUDA_SYNC_US))
+}
+
+#[inline]
 fn driver_gate_wait_threshold_us() -> u64 {
     static VAL: OnceLock<u64> = OnceLock::new();
     *VAL.get_or_init(|| env_threshold("HLSE_STALL_GATE_WAIT_US", DEFAULT_DRIVER_GATE_WAIT_US))
+}
+
+#[inline]
+fn timed_cuda_call_with<T>(
+    sink: Option<SlowOpSink>,
+    op: &'static str,
+    threshold_us: u64,
+    caller: &'static Location<'static>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let Some(sink) = sink else {
+        return f();
+    };
+    let start = Instant::now();
+    let out = f();
+    let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if wall_us >= threshold_us {
+        sink(op, wall_us, "", caller);
+    }
+    out
 }
 
 /// Times one Layer 1 CUDA driver FFI call (`op`) and invokes the registered [`SlowOpSink`] when
@@ -78,16 +113,28 @@ fn driver_gate_wait_threshold_us() -> u64 {
 #[track_caller]
 #[inline]
 pub(crate) fn cuda_call<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
-    let Some(&sink) = SLOW_OP_SINK.get() else {
-        return f();
-    };
-    let start = Instant::now();
-    let out = f();
-    let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    if wall_us >= cuda_call_threshold_us() {
-        sink(op, wall_us, "", Location::caller());
-    }
-    out
+    timed_cuda_call_with(
+        SLOW_OP_SINK.get().copied(),
+        op,
+        cuda_call_threshold_us(),
+        Location::caller(),
+        f,
+    )
+}
+
+/// Times one blocking GPU-completion synchronization (`cuEventSynchronize`, `cuStreamSynchronize`)
+/// against [`cuda_sync_threshold_us`] (`250 ms` default) so normal GPU step durations do not trip
+/// the `5 ms` driver-stall warning threshold. Zero clock overhead when unregistered.
+#[track_caller]
+#[inline]
+pub(crate) fn cuda_sync_call<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
+    timed_cuda_call_with(
+        SLOW_OP_SINK.get().copied(),
+        op,
+        cuda_sync_threshold_us(),
+        Location::caller(),
+        f,
+    )
 }
 
 /// Maximum concurrent active holders tracked inline per gate side (zero heap allocation).
@@ -1570,5 +1617,60 @@ mod tests {
         assert_eq!(plan_thread.join().unwrap(), 42);
         capture_thread.join().unwrap();
         assert!(capture_entered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn blocking_sync_uses_higher_threshold_than_driver_control_calls() {
+        static EVENTS: std::sync::Mutex<Vec<(&'static str, u64)>> =
+            std::sync::Mutex::new(Vec::new());
+
+        fn record(op: &'static str, wall_us: u64, _holder: &str, _caller: &Location<'static>) {
+            crate::lock(&EVENTS).push((op, wall_us));
+        }
+
+        crate::lock(&EVENTS).clear();
+        let pause = |ms: u64| {
+            let cv = std::sync::Condvar::new();
+            let mu = std::sync::Mutex::new(false);
+            let _ = cv.wait_timeout(crate::lock(&mu), Duration::from_millis(ms));
+        };
+
+        // A ~10 ms blocking GPU step wait exceeds `DEFAULT_CUDA_CALL_US` (5 ms) but must NOT fire
+        // under `DEFAULT_CUDA_SYNC_US` (250 ms).
+        super::timed_cuda_call_with(
+            Some(record),
+            "cuEventSynchronize",
+            super::DEFAULT_CUDA_SYNC_US,
+            Location::caller(),
+            || pause(10),
+        );
+        assert!(
+            crate::lock(&EVENTS).is_empty(),
+            "normal 10 ms cuEventSynchronize must not trigger SlowOpSink"
+        );
+
+        // A ~10 ms non-sync driver call DOES fire under `DEFAULT_CUDA_CALL_US` (5 ms).
+        super::timed_cuda_call_with(
+            Some(record),
+            "cuMemRelease",
+            super::DEFAULT_CUDA_CALL_US,
+            Location::caller(),
+            || pause(10),
+        );
+        // And an anomalously slow sync that breaches its sync threshold DOES fire.
+        super::timed_cuda_call_with(
+            Some(record),
+            "cuStreamSynchronize",
+            5_000,
+            Location::caller(),
+            || pause(10),
+        );
+
+        let recorded = crate::lock(&EVENTS);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "cuMemRelease");
+        assert!(recorded[0].1 >= 5_000);
+        assert_eq!(recorded[1].0, "cuStreamSynchronize");
+        assert!(recorded[1].1 >= 5_000);
     }
 }
