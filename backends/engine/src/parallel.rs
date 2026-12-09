@@ -42,7 +42,7 @@
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,6 +107,10 @@ pub(crate) struct HostGroup {
     /// Shared local abort signal for this group's members; triggering it wakes every sibling rank
     /// currently blocked inside a collective without affecting any other epoch slot or host group.
     abort: Arc<AbortSignal>,
+    /// Per-member high-water mark (`round + 1`) recording that member `i` has already entered
+    /// `round` or had an `expert_join(round)` claimed for delivery by another local union member.
+    /// Shared across all local members of the group to prevent redundant `N*(N-1)` join broadcasts.
+    peer_rounds: Arc<[AtomicU64]>,
 }
 
 /// The [`Rendezvous::formation`] of the group an epoch's serving ranks form.
@@ -151,6 +155,7 @@ impl HostGroup {
         }
 
         let abort = Arc::new(AbortSignal::new()?);
+        let peer_rounds: Arc<[AtomicU64]> = (0..size).map(|_| AtomicU64::new(0)).collect();
         Ok(socket_pairs(size)?
             .into_iter()
             .enumerate()
@@ -159,6 +164,7 @@ impl HostGroup {
                 size,
                 peers: Mutex::new(peers),
                 abort: Arc::clone(&abort),
+                peer_rounds: Arc::clone(&peer_rounds),
             })
             .collect())
     }
@@ -246,6 +252,7 @@ impl HostGroup {
         }
 
         let abort = Arc::new(AbortSignal::new()?);
+        let peer_rounds: Arc<[AtomicU64]> = (0..size).map(|_| AtomicU64::new(0)).collect();
         Ok(groups
             .into_iter()
             .zip(held)
@@ -254,6 +261,7 @@ impl HostGroup {
                 size,
                 peers: Mutex::new(peers),
                 abort: Arc::clone(&abort),
+                peer_rounds: Arc::clone(&peer_rounds),
             })
             .collect())
     }
@@ -277,6 +285,44 @@ impl HostGroup {
     /// Returns whether [`HostGroup::abort`] has been triggered on this group.
     pub(crate) fn is_aborted(&self) -> bool {
         self.abort.is_aborted()
+    }
+
+    /// Marks this rank as having entered union step `round` so concurrent peers skip enqueueing a
+    /// redundant `expert_join` for it.
+    pub(crate) fn mark_round_entered(&self, round: u64) {
+        if let Some(slot) = self.peer_rounds.get(self.rank) {
+            slot.fetch_max(round.saturating_add(1), Ordering::AcqRel);
+        }
+    }
+
+    /// Returns whether any peer other than `self.rank` has neither entered `round` nor been
+    /// claimed for an `expert_join(round)` notification yet.
+    pub(crate) fn any_peer_unnotified(&self, round: u64) -> bool {
+        let target = round.saturating_add(1);
+        self.peer_rounds
+            .iter()
+            .enumerate()
+            .any(|(peer, slot)| peer != self.rank && slot.load(Ordering::Acquire) < target)
+    }
+
+    /// Atomically claims the right to enqueue `expert_join(round)` to `peer`.
+    ///
+    /// Returns `true` for at most one sender per `(peer, round)`, and `false` if `peer` already
+    /// entered `round` itself or another peer already claimed `expert_join(round)` for `peer`.
+    pub(crate) fn claim_peer_join(&self, peer: usize, round: u64) -> bool {
+        let target = round.saturating_add(1);
+        self.peer_rounds
+            .get(peer)
+            .is_some_and(|slot| slot.fetch_max(target, Ordering::AcqRel) < target)
+    }
+
+    /// Records that every peer has been notified for union step `round` (used after a broadcast
+    /// join hook completes).
+    pub(crate) fn mark_all_peers_notified(&self, round: u64) {
+        let target = round.saturating_add(1);
+        for slot in self.peer_rounds.iter() {
+            slot.fetch_max(target, Ordering::AcqRel);
+        }
     }
 
     /// Gathers `value` from every member and returns the values in member order.
