@@ -204,6 +204,129 @@ mod tests {
     }
 
     #[test]
+    fn two_tier_gate_rejects_same_thread_collective_submit_driver_op_reentrancy() {
+        let mut gate = TwoTierGate::new();
+
+        // Thread 1 enters CollectiveSubmit, then tries DriverOp or Tier 1 -> fail-fast errors.
+        assert_eq!(
+            gate.step(GateInput::EnterCollectiveSubmit {
+                thread: 1,
+                waited: false,
+            }),
+            GateOutput::Entered { reentrant: false }
+        );
+        assert_eq!(gate.thread_state(1).collective_submit_depth, 1);
+        assert_eq!(
+            gate.step(GateInput::EnterDriverOp {
+                thread: 1,
+                waited: false,
+            }),
+            GateOutput::Refused(GateError::DriverOpWhileSubmit)
+        );
+        assert_eq!(
+            gate.step(GateInput::EnterCapture {
+                thread: 1,
+                waited: false,
+            }),
+            GateOutput::Refused(GateError::TierOrderInversion)
+        );
+        assert_eq!(
+            gate.step(GateInput::EnterPlan {
+                thread: 1,
+                waited: false,
+            }),
+            GateOutput::Refused(GateError::TierOrderInversion)
+        );
+        // Re-entrant CollectiveSubmit succeeds and exit prunes zero-depth thread entry.
+        assert_eq!(
+            gate.step(GateInput::EnterCollectiveSubmit {
+                thread: 1,
+                waited: false,
+            }),
+            GateOutput::Entered { reentrant: true }
+        );
+        assert_eq!(
+            gate.step(GateInput::ExitCollectiveSubmit { thread: 1 }),
+            GateOutput::Exited { notify: false }
+        );
+        assert!(gate.threads.contains_key(&1));
+        assert_eq!(
+            gate.step(GateInput::ExitCollectiveSubmit { thread: 1 }),
+            GateOutput::Exited { notify: false }
+        );
+        assert!(!gate.threads.contains_key(&1));
+
+        // Reverse direction: DriverOp -> CollectiveSubmit fails fast with SubmitWhileDriverOp.
+        assert_eq!(
+            gate.step(GateInput::EnterDriverOp {
+                thread: 2,
+                waited: false,
+            }),
+            GateOutput::Entered { reentrant: false }
+        );
+        assert_eq!(
+            gate.step(GateInput::EnterCollectiveSubmit {
+                thread: 2,
+                waited: false,
+            }),
+            GateOutput::Refused(GateError::SubmitWhileDriverOp)
+        );
+        assert_eq!(
+            gate.step(GateInput::ExitDriverOp { thread: 2 }),
+            GateOutput::Exited { notify: false }
+        );
+        assert!(!gate.threads.contains_key(&2));
+    }
+
+    #[test]
+    fn lifecycle_return_leases_and_capture_coordinator_reclaim_history() {
+        // S9-046: GraphLifecycle::return_leases reclaims `graphs` and `graph_names`.
+        let mut lc = GraphLifecycle::new(1);
+        lc.map_range(0).unwrap();
+        let InstallOutcome::Installed(Some(gid)) =
+            lc.install_background(10, 1, true, &[0]).unwrap()
+        else {
+            panic!("expected graph id");
+        };
+        assert!(lc.graphs.contains_key(&gid));
+        assert!(lc.graph_names.contains_key(&(gid, 0)));
+        lc.drop_graph(gid).unwrap();
+        lc.return_leases(gid).unwrap();
+        assert!(!lc.graphs.contains_key(&gid));
+        assert!(!lc.graph_names.contains_key(&(gid, 0)));
+        assert!(!lc.graph_leases.contains_key(&(gid, 0)));
+
+        // S9-046: CaptureCoordinator compacts contiguous drained generations out of
+        // `retired`, `drained`, and `bg_cancelled` while preserving out-of-order rollbacks.
+        let mut cc = CaptureCoordinator::new();
+        assert!(cc.register_instance(0, 1));
+        // Roll back gen 2 before gen 1 drains: gen 2 stays in maps until gen 1 also drains.
+        cc.cancel_and_drain(2);
+        assert_eq!(cc.flush_drains(), vec![2]);
+        assert!(cc.is_drained(2));
+        assert!(!cc.is_drained(1));
+        assert_eq!(cc.drained_below, 1);
+
+        // Renew to gen 3, then cancel & drain gen 1 -> both gen 1 and gen 2 compact away!
+        assert!(cc.enqueue_renew(0, 3));
+        assert!(cc.run_renew_for(0, 3));
+        cc.cancel_and_drain(1);
+        assert_eq!(cc.flush_drains(), vec![1]);
+        assert_eq!(cc.drained_below, 3);
+        assert!(cc.drained.is_empty());
+        assert!(cc.retired.is_empty());
+        assert!(cc.bg_cancelled.is_empty());
+        assert!(cc.is_drained(1));
+        assert!(cc.is_drained(2));
+        assert!(cc.is_retired(1));
+        assert!(cc.is_retired(2));
+        assert!(cc.is_bg_cancelled(1));
+        assert!(cc.is_bg_cancelled(2));
+        assert!(!cc.is_drained(3));
+        assert!(!cc.is_retired(3));
+    }
+
+    #[test]
     fn on_demand_capture_now_does_not_prematurely_mark_readiness() {
         let mut cc = CaptureCoordinator::new();
         cc.begin_readiness(2, vec![(0, 7)], 1, 1);
