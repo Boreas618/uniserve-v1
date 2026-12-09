@@ -186,8 +186,10 @@ impl Locks {
 }
 
 #[cfg(test)]
-// Unit tests write temporary checkpoint fixtures under a tempdir.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests write temporary checkpoint fixtures under a tempdir"
+)]
 mod tests {
     use super::*;
 

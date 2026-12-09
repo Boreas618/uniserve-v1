@@ -3,8 +3,10 @@
 //! one context machine; and one serving machine, driven as the engine's scheduler drives it, only
 //! through its effect tokens.
 
-// Each integration test binary (`audit`, `kvguard`) exercises a subset of these shared helpers.
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "each integration test binary (`audit`, `kvguard`) exercises a subset of these shared helpers"
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;

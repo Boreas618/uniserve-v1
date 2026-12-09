@@ -82,7 +82,7 @@ The `hlse-download` executable of the `hlse` distribution (Apache-2.0).
 | num_threads | 0.1.7 | MIT OR Apache-2.0 | crates.io | linked |  |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | crates.io | linked |  |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | crates.io | linked |  |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | crates.io | linked |  |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | crates.io | linked |  |
 | potential_utf | 0.1.5 | Unicode-3.0 | crates.io | linked |  |
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | proc-macro2 | 1.0.106 | MIT OR Apache-2.0 | crates.io | build |  |

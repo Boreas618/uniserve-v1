@@ -555,6 +555,7 @@ def audit_whitelists(
         key=len,
         reverse=True,
     )
+    raw_string_re = re.compile(r'r(#+)"[\s\S]*?"\1')
     pattern = re.compile(r"#!?\[(allow|expect)\((.*?)\)\]", re.S)
     test_mod_re = re.compile(
         r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*mod\s+tests\b"
@@ -571,7 +572,10 @@ def audit_whitelists(
         path = root / rel
         if not path.is_file():
             continue
-        text = path.read_text(errors="replace")
+        raw_text = path.read_text(errors="replace")
+        # Mask raw-string fixtures (e.g. AST normalizer tests) while keeping
+        # byte offsets identical for `test_mod` range checks.
+        text = raw_string_re.sub(lambda m: " " * len(m.group(0)), raw_text)
         owner = next((d for d in crate_dirs if rel.startswith(d + "/")), ".")
         test_mod = test_mod_re.search(text)
         file_is_test = (
