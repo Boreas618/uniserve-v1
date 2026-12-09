@@ -93,8 +93,8 @@ fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
 fn open_admission(engine: &Engine) {
     promote(
         &engine.inboxes(),
-        engine.head.as_ref(),
-        &engine.binding,
+        engine.execution.head.as_ref(),
+        &engine.execution.binding,
         false,
     )
     .unwrap();
@@ -125,7 +125,7 @@ fn close(engine: Engine) {
 /// The regions `engine`'s session names, by name, each with the units the session states the
 /// region serves: what the engine sizes it to once it is promoted.
 fn stated(engine: &Engine) -> BTreeMap<String, u32> {
-    let (open, _) = engine.head.as_ref().unwrap().session().unwrap();
+    let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
     open.regions
         .iter()
         .map(|region| (region.name.clone(), region.units))
@@ -196,7 +196,7 @@ fn shared(serving: &Engine, target: &Engine) -> BTreeSet<String> {
         .cloned()
         .collect();
 
-    let (open, _) = serving.head.as_ref().unwrap().session().unwrap();
+    let (open, _) = serving.execution.head.as_ref().unwrap().session().unwrap();
     let kv = &open.regions[kv_regions(&open)[0]].name;
     assert!(shared.contains(kv), "{shared:?}");
     assert_eq!(ours[kv], theirs[kv] / 2, "{kv}");
@@ -221,7 +221,7 @@ fn assert_matches_stated(
     actual: &BTreeMap<String, u32>,
 ) {
     let expected = stated_of(engine, shared);
-    let (open, _) = engine.head.as_ref().unwrap().session().unwrap();
+    let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
     let kv = kv_regions(&open);
     if kv.len() == 2 {
         let rw_name = &open.regions[kv[0]].name;
@@ -356,10 +356,10 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
         ),
     )
     .unwrap();
-    assert_eq!(engine.served.kernels(), FIRST_GENERATION);
-    assert_eq!(engine.schedulers.len(), 1);
-    assert_eq!(engine.workers.len(), 1);
-    assert_eq!(engine.capacities.len(), 1);
+    assert_eq!(engine.schedulers.served.kernels(), FIRST_GENERATION);
+    assert_eq!(engine.schedulers.threads.len(), 1);
+    assert_eq!(engine.execution.workers.len(), 1);
+    assert_eq!(engine.schedulers.bounds.capacities.len(), 1);
     // The launch's model states no feature; the engine serves what its group's phases do.
     assert!(
         launch
@@ -370,10 +370,10 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
             .is_empty()
     );
     assert_eq!(
-        engine.limits.features,
+        engine.schedulers.bounds.limits.features,
         proto::request::GenerationFeatures::UNDERSTANDING
     );
-    let (open, opened) = engine.head.as_ref().unwrap().session().unwrap();
+    let (open, opened) = engine.execution.head.as_ref().unwrap().session().unwrap();
     let regions = kv_regions(&open);
     assert_eq!(regions.len(), 2);
     let kv = regions[0];
@@ -454,7 +454,8 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         standby: false,
         standby_storage: Default::default(),
     };
-    let session = |engine: &super::Engine| engine.head.as_ref().unwrap().session().unwrap();
+    let session =
+        |engine: &super::Engine| engine.execution.head.as_ref().unwrap().session().unwrap();
 
     let liveness = Liveness::new(Arc::new(|| {}));
     let serving = start(
@@ -532,7 +533,7 @@ fn dual_arena_two_hop_same_layout_succession_succeeds_without_rw_segment_collisi
     open_admission(&engine1);
 
     let (kv, kv_ro, ro_segs_1) = {
-        let (open, opened) = engine1.head.as_ref().unwrap().session().unwrap();
+        let (open, opened) = engine1.execution.head.as_ref().unwrap().session().unwrap();
         let regs = kv_regions(&open);
         assert_eq!(regs.len(), 2);
         assert!(opened.segments[regs[0]].is_empty());
@@ -549,13 +550,13 @@ fn dual_arena_two_hop_same_layout_succession_succeeds_without_rw_segment_collisi
         ..Default::default()
     });
     let engine2 = start_on_meta(&server, &epoch2_args);
-    assert_eq!(engine2.shares_regions, Some(true));
+    assert_eq!(engine2.transition.shares_regions, Some(true));
     open_admission(&engine2);
     drain_beside(&engine1);
     close(engine1);
 
     {
-        let (_, opened) = engine2.head.as_ref().unwrap().session().unwrap();
+        let (_, opened) = engine2.execution.head.as_ref().unwrap().session().unwrap();
         assert!(opened.segments[kv].is_empty());
         assert_eq!(opened.segments[kv_ro], ro_segs_1);
     }
@@ -569,13 +570,13 @@ fn dual_arena_two_hop_same_layout_succession_succeeds_without_rw_segment_collisi
         ..Default::default()
     });
     let engine3 = start_on_meta(&server, &epoch3_args);
-    assert_eq!(engine3.shares_regions, Some(true));
+    assert_eq!(engine3.transition.shares_regions, Some(true));
     open_admission(&engine3);
     drain_beside(&engine2);
     close(engine2);
 
     {
-        let (_, opened) = engine3.head.as_ref().unwrap().session().unwrap();
+        let (_, opened) = engine3.execution.head.as_ref().unwrap().session().unwrap();
         assert!(opened.segments[kv].is_empty());
         assert_eq!(opened.segments[kv_ro], ro_segs_1);
     }
@@ -626,28 +627,28 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
     // computes into its runner's content staging before its forward. A row of an encoder output
     // is a row of features and its coordinates.
     let feature_bytes: u32 = 2048 * 2 + 3 * 4;
-    assert_eq!(engine.workers.len(), 1);
+    assert_eq!(engine.execution.workers.len(), 1);
     for function in ["prefill", "decode", "encode_image"] {
-        assert!(engine.workers[0].serves(function), "{function}");
+        assert!(engine.execution.workers[0].serves(function), "{function}");
     }
-    let (_, capacity) = &engine.capacities[0];
+    let (_, capacity) = &engine.schedulers.bounds.capacities[0];
     assert!(capacity.serves("encode_image"));
     assert_eq!(capacity.feature_bytes, feature_bytes);
     assert_ne!(capacity.encoder_identity, "");
 
     // The limits the engine reports: an image's grid within the widest prefill bucket, which
     // writes it whole, and its features at that many rows.
-    assert_eq!(engine.limits.max_vit_grid_tokens, 32);
+    assert_eq!(engine.schedulers.bounds.limits.max_vit_grid_tokens, 32);
     assert_eq!(
-        engine.limits.max_vision_feature_bytes,
+        engine.schedulers.bounds.limits.max_vision_feature_bytes,
         32 * u64::from(feature_bytes)
     );
-    assert_ne!(engine.limits.encoder_cache_entries, 0);
+    assert_ne!(engine.schedulers.bounds.limits.encoder_cache_entries, 0);
 
     // The session holds no encoder output: after the cache groups, the class of stored
     // trajectories follows, and no region holds images' features.
     {
-        let (open, _) = engine.head.as_ref().unwrap().session().unwrap();
+        let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
         assert_eq!(usize::from(open.trajectory), capacity.cache_groups.len());
         assert!(
             open.regions
@@ -727,14 +728,14 @@ fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone(
     let launch = fast_h3_launch();
     let engine = start_on_meta(&server, &launch);
 
-    assert_eq!(engine.workers.len(), 1);
-    let (_, capacity) = &engine.capacities[0];
+    assert_eq!(engine.execution.workers.len(), 1);
+    let (_, capacity) = &engine.schedulers.bounds.capacities[0];
     // The video and audio latents, each a class of one request's state.
     assert_eq!(capacity.cache_groups.len(), 2);
     assert!(capacity.ingest_function().is_none());
     assert!(capacity.progress_function().is_none());
     {
-        let (open, _) = engine.head.as_ref().unwrap().session().unwrap();
+        let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
         let overwritten: Vec<_> = open
             .classes
             .iter()
@@ -747,7 +748,7 @@ fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone(
         )));
     }
 
-    let (open, opened) = engine.head.as_ref().unwrap().session().unwrap();
+    let (open, opened) = engine.execution.head.as_ref().unwrap().session().unwrap();
     let regions = kv_regions(&open);
     assert_eq!(regions.len(), 1, "the overwritten classes' one arena");
     let arena = regions[0];
