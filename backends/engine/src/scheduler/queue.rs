@@ -1414,13 +1414,17 @@ impl Pair {
     /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
     /// per group in this step (`worker_config.copy_budget`) for groups where `may_start` allows
     /// starting a new slice: a move larger than the budget starts alone, and a group whose budget
-    /// the next move exceeds starts no later one this step. Returns the groups it passed moves to,
-    /// whose workers carry them out with the next batch each runs.
+    /// the next move exceeds starts no later one this step. Moves for which `defer` returns `true`
+    /// (for example, pre-trial `kv_rw -> kv_ro` publications held while an in-place generation
+    /// trial is active) remain queued without blocking non-deferred moves on the same group.
+    /// Returns the groups it passed moves to, whose workers carry them out with the next batch
+    /// each runs.
     pub(super) fn start_moves(
         &mut self,
         executor: &dyn Executor,
         budget: u64,
         mut may_start: impl FnMut(GroupId) -> bool,
+        mut defer: impl FnMut(&Completion) -> bool,
     ) -> Vec<GroupId> {
         if self.moves.is_empty() {
             return Vec::new();
@@ -1430,6 +1434,10 @@ impl Pair {
         let mut closed: Vec<GroupId> = Vec::new();
         let mut waiting = VecDeque::new();
         while let Some((group, bytes, completion)) = self.moves.pop_front() {
+            if defer(&completion) {
+                waiting.push_back((group, bytes, completion));
+                continue;
+            }
             if !closed.contains(&group) && !started.contains_key(&group) && !may_start(group) {
                 closed.push(group);
             }

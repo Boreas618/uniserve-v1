@@ -93,10 +93,16 @@ impl Drain {
     }
 }
 
-/// Scheduler-wide lifecycle state: pause boundary, stopped state, and active drain.
+/// Scheduler-wide lifecycle state: pause boundary, in-place generation trial, stopped state, and
+/// active drain.
 #[derive(Default)]
 pub(super) struct LifecycleState {
     pub(super) paused: bool,
+    /// Whether an in-place generation trial is currently active (`SetSchedule` succeeded and
+    /// neither `CommitSchedule` nor `RollbackSchedule` has arrived yet). While active, workers
+    /// arm `KvStorage::begin_trial` so dual-arena `kv_rw -> kv_ro` publications must defer until
+    /// `generation::commit` or `generation::rollback` completes.
+    pub(super) generation_trial: bool,
     /// Whether the scheduler stopped: it takes no message and no step from then on.
     pub(super) stopped: bool,
     /// The replies owed to `Pause` once nothing is in flight.
@@ -106,14 +112,15 @@ pub(super) struct LifecycleState {
 }
 
 impl Scheduler {
-    /// Responds to `Pause` once paused, no group has a batch in flight, and the pool answered
-    /// every `Grow`.
+    /// Responds to `Pause` once paused, no group has a batch or pending move carrier in flight,
+    /// and the pool answered every `Grow`.
     pub(super) fn reply_at_boundary(&mut self) {
         let idle = self
             .groups
             .iter()
             .all(|group| group.in_flight == 0 && group.queued.is_empty())
-            && self.exec.growing.is_empty();
+            && self.exec.growing.is_empty()
+            && self.exec.pending_carriers.is_empty();
         if self.lifecycle.paused && idle {
             for reply in self.lifecycle.boundary.drain(..) {
                 let _ = reply.send(());

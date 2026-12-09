@@ -587,6 +587,15 @@ fn make_dual_scheduler(rw_units: u32, ro_units: u32) -> (Scheduler, QueuePair, R
     (sched, pool, out_rx)
 }
 
+struct DualSchedulerFixture {
+    sched: Scheduler,
+    pool: QueuePair,
+    outputs: Receiver<Output>,
+    stamped: Arc<Mutex<Vec<Request>>>,
+    mapped: SharedCompletions,
+    submitted: SharedBatches,
+}
+
 /// Variant of [`make_dual_scheduler`] that also returns the executor's stamped-request queue
 /// so tests can flush worker-stamped pool requests (`Commit`, `Release`, `Detach`).
 fn make_dual_scheduler_stamped(
@@ -598,6 +607,18 @@ fn make_dual_scheduler_stamped(
     Receiver<Output>,
     Arc<Mutex<Vec<Request>>>,
 ) {
+    let fixture = make_dual_scheduler_full(rw_units, ro_units);
+    (
+        fixture.sched,
+        fixture.pool,
+        fixture.outputs,
+        fixture.stamped,
+    )
+}
+
+/// Full variant of [`make_dual_scheduler`] also exposing the executor's mapped completions and
+/// submitted batches for move-dispatch and carrier-batch assertions.
+fn make_dual_scheduler_full(rw_units: u32, ro_units: u32) -> DualSchedulerFixture {
     let mut pool = QueuePair::create(1 << 20, 1).unwrap();
     let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
     let mut scratch = Vec::new();
@@ -711,6 +732,8 @@ fn make_dual_scheduler_stamped(
     let (out_tx, out_rx) = crossbeam_channel::unbounded();
     let executor = RecordingExecutor::default();
     let stamped = Arc::clone(&executor.stamped);
+    let mapped = Arc::clone(&executor.mapped);
+    let submitted = Arc::clone(&executor.submitted);
     let scheduler = Scheduler::new(
         SchedulerConfig::default(),
         GenerationLimits::default(),
@@ -726,7 +749,14 @@ fn make_dual_scheduler_stamped(
         tuned(),
     )
     .expect("dual-arena scheduler builds on CPU");
-    (scheduler, pool, out_rx, stamped)
+    DualSchedulerFixture {
+        sched: scheduler,
+        pool,
+        outputs: out_rx,
+        stamped,
+        mapped,
+        submitted,
+    }
 }
 
 fn flush_stamped(sched: &mut Scheduler, stamped: &Arc<Mutex<Vec<Request>>>) {
@@ -3261,5 +3291,248 @@ fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
     assert!(
         lend_stats.contains(&0),
         "End::Handed must flush Output::Stats immediately with running=0, got {lend_stats:?}"
+    );
+}
+
+/// Regression for Stage 5 in-place generation trial: while an in-place generation update is on
+/// trial (`SetSchedule` -> `CommitSchedule` / `RollbackSchedule`), workers arm
+/// `KvStorage::begin_trial` and refuse `kv_rw -> kv_ro` moves into `ImmutableArena`.
+///
+/// The scheduler must:
+/// 1. Answer `kv_ro` publish upcalls (`migrate = false`) with `None` offsets (and emit zero
+///    `Evict`/`Resize` relief) so `BufferPool` leaves blocks unpinned in `MutableArena` and emits
+///    zero refused `Move`s, while `kv_rw` allocations continue normally;
+/// 2. Defer any pre-trial `Completion::Move(kv_rw -> kv_ro)` without head-of-line blocking
+///    intra-arena `kv_rw -> kv_rw` compaction moves;
+/// 3. Immediately resume `kv_rw -> kv_ro` moves and `kv_ro` publish allocations once
+///    `CommitSchedule` or `RollbackSchedule` ends the trial.
+#[test]
+fn generation_trial_defers_immutable_publish_upcalls_and_moves_until_commit_or_rollback() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        mapped,
+        submitted,
+        ..
+    } = make_dual_scheduler_full(512, 512);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Enter an in-place generation trial via the real `Prepare` + `SetSchedule` protocol.
+    let enter_trial = |sched: &mut Scheduler| {
+        let (prep_tx, prep_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Prepare(prep_tx));
+        let prep = prep_rx.recv().unwrap();
+        let (builtins, module, _) = built_in();
+        let prepared = prep.prepare(builtins, module).unwrap();
+        let (set_tx, set_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::SetSchedule(Box::new(prepared), set_tx));
+        assert!(set_rx.recv().unwrap().is_ok());
+    };
+    enter_trial(&mut sched);
+
+    let ro_demand = runtime::Demand {
+        owner: OwnerId(1),
+        context: 0,
+        position: 0,
+        arena: 1,
+        bytes: PAGE,
+        align: 64,
+        optional: false,
+        copy_of: None,
+    };
+    let rw_demand = runtime::Demand {
+        arena: 0,
+        ..ro_demand
+    };
+
+    // 1a. `kv_ro` publish upcall during trial replies `[None]` with zero `Evict`/`Resize`.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![ro_demand],
+            held: Some(Vec::new()),
+        },
+    );
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    assert!(
+        reqs.iter().any(|(_, r)| matches!(
+            r,
+            Request::Reply {
+                question: 1,
+                offsets,
+                moves,
+            } if offsets == &[None] && moves.is_empty()
+        )),
+        "expected deferred all-None Reply for kv_ro publish upcall during trial, got {reqs:?}"
+    );
+    assert!(
+        !reqs
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Evict { .. } | Request::Resize { .. })),
+        "intentional trial deferral must not trigger immutable publish eviction/resize: {reqs:?}"
+    );
+
+    // 1b. `kv_rw` allocation upcall during trial still places normally.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 2,
+            migrate: false,
+            arena: Some(0),
+            demands: vec![rw_demand],
+            held: Some(Vec::new()),
+        },
+    );
+    sched.step();
+    let rw_reqs = drain_requests(&mut pool);
+    assert!(
+        rw_reqs.iter().any(|(_, r)| matches!(
+            r,
+            Request::Reply {
+                question: 2,
+                offsets,
+                ..
+            } if offsets.len() == 1 && offsets[0].is_some()
+        )),
+        "kv_rw allocations must continue normally during generation trial, got {rw_reqs:?}"
+    );
+
+    // 2. A pre-trial `kv_rw -> kv_ro` move queued ahead of an intra-arena `kv_rw -> kv_rw` move
+    //    stays deferred without head-of-line blocking the compaction move.
+    let publish_move = Completion::Move {
+        id: 10,
+        page: Page {
+            arena: 0,
+            offset: 0,
+            bytes: PAGE,
+        },
+        to: Location::Page(Page {
+            arena: 1,
+            offset: 0,
+            bytes: PAGE,
+        }),
+        after: Vec::new(),
+    };
+    let compact_move = Completion::Move {
+        id: 11,
+        page: Page {
+            arena: 0,
+            offset: PAGE,
+            bytes: PAGE,
+        },
+        to: Location::Page(Page {
+            arena: 0,
+            offset: 2 * PAGE,
+            bytes: PAGE,
+        }),
+        after: Vec::new(),
+    };
+    push_completion(&mut pool, RequestId(0), publish_move);
+    push_completion(&mut pool, RequestId(0), compact_move);
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    {
+        let mapped_now = mapped.lock().unwrap();
+        assert_eq!(mapped_now.len(), 1, "only intra-arena move should dispatch");
+        assert!(
+            matches!(mapped_now[0], Completion::Move { id: 11, .. }),
+            "expected intra-arena move id=11, got {:?}",
+            mapped_now[0]
+        );
+    }
+
+    // Complete the carrier batch for move id=11 so the group is idle again.
+    let carrier = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("empty carrier batch submitted for intra-arena move");
+    sched.apply(Message::Output(
+        carrier,
+        Ok(BatchOutput {
+            calls: Vec::new(),
+            timing: TimingCounters::default(),
+            forward_stats: None,
+        }),
+    ));
+    sched.step();
+    assert_eq!(
+        mapped.lock().unwrap().len(),
+        1,
+        "deferred rw -> ro publish move must remain held while trial is active"
+    );
+
+    // 3. `CommitSchedule` ends the trial: the deferred `rw -> ro` move dispatches immediately and
+    //    new `kv_ro` publish upcalls allocate normally again.
+    sched.apply(Message::CommitSchedule);
+    sched.step();
+    {
+        let mapped_now = mapped.lock().unwrap();
+        assert_eq!(
+            mapped_now.len(),
+            2,
+            "deferred rw -> ro move must dispatch once CommitSchedule clears generation_trial"
+        );
+        assert!(matches!(mapped_now[1], Completion::Move { id: 10, .. }));
+    }
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 3,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![ro_demand],
+            held: Some(Vec::new()),
+        },
+    );
+    sched.step();
+    let post_commit_reqs = drain_requests(&mut pool);
+    assert!(
+        post_commit_reqs.iter().any(|(_, r)| matches!(
+            r,
+            Request::Reply {
+                question: 3,
+                offsets,
+                ..
+            } if offsets.len() == 1 && offsets[0].is_some()
+        )),
+        "kv_ro publish upcalls must allocate normally after CommitSchedule, got {post_commit_reqs:?}"
+    );
+
+    // 4. `RollbackSchedule` also clears `generation_trial` and restores `kv_ro` publishing.
+    enter_trial(&mut sched);
+    let (rb_tx, rb_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::RollbackSchedule(rb_tx));
+    assert!(rb_rx.recv().unwrap().is_ok());
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 4,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![ro_demand],
+            held: Some(Vec::new()),
+        },
+    );
+    sched.step();
+    let post_rollback_reqs = drain_requests(&mut pool);
+    assert!(
+        post_rollback_reqs.iter().any(|(_, r)| matches!(
+            r,
+            Request::Reply {
+                question: 4,
+                offsets,
+                ..
+            } if offsets.len() == 1 && offsets[0].is_some()
+        )),
+        "kv_ro publish upcalls must allocate normally after RollbackSchedule, got {post_rollback_reqs:?}"
     );
 }
