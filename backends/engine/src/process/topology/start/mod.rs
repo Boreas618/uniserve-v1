@@ -319,6 +319,9 @@ impl Engine {
         );
 
         let mut schedulers = Vec::with_capacity(open.schedulers.len());
+        let mut live_pages: Vec<Arc<service::AtomicPage>> =
+            Vec::with_capacity(open.schedulers.len());
+        let mut all_live_pages = true;
         // Each scheduler hashes waiting prompts on the CPUs the process's dedicated threads (its
         // host work pool, its ranks' workers and its schedulers) leave (`chains::threads`).
         let hashing = crate::scheduler::chains::threads(
@@ -388,6 +391,21 @@ impl Engine {
             features |= scheduler.limits().features;
             max_running_requests = max_running_requests.min(scheduler.max_running_requests());
 
+            match service::AtomicPage::create(proto::report::live::SLOTS) {
+                Ok(page) => {
+                    let page = Arc::new(page);
+                    scheduler.set_live_page(Arc::clone(&page));
+                    live_pages.push(page);
+                }
+                Err(error) => {
+                    all_live_pages = false;
+                    tracing::warn!(
+                        scheduler = index,
+                        %error,
+                        "creating live atomic counter page failed; falling back to periodic stats"
+                    );
+                }
+            }
             let slot_ctx = crate::process::control::host::SlotContext::current();
             let thread = std::thread::Builder::new()
                 .name(format!("scheduler-{index}"))
@@ -410,6 +428,10 @@ impl Engine {
         let model = model.map(crate::scheduler::ModelCheckpoint);
         let bounds = super::shapes::Bounds::of(capacities, ceilings, limits, (scheduling, model));
 
+        let mut observability = Observability::for_config(config, probing);
+        if all_live_pages && live_pages.len() == schedulers.len() {
+            observability.live_pages = live_pages;
+        }
         Ok(Self {
             schedulers: SchedulerPlane {
                 threads: schedulers,
@@ -432,7 +454,7 @@ impl Engine {
             },
             peers: PeerLinks::standalone(),
             transition: EpochTransition::none(),
-            observability: Observability::for_config(config, probing),
+            observability,
         })
     }
 

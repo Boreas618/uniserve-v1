@@ -147,7 +147,7 @@ impl Store {
         )
     }
 
-    /// Records a batch of counter observations under a single store lock acquisition.
+    /// Records a batch of counter observations lock-free with a single timestamp read.
     pub fn record_counters_batch(
         &self,
         name: &str,
@@ -157,13 +157,84 @@ impl Store {
         self.core.record_counters_batch(name, revision, entries)
     }
 
-    /// Records a batch of mixed-instrument observations under a single store lock acquisition.
+    /// Records a batch of mixed-instrument observations lock-free with a single timestamp read.
     pub(crate) fn record_batch<'a>(
         &self,
         revision: u64,
         entries: impl IntoIterator<Item = (&'a str, Labels, Instrument, stats::Value)>,
     ) -> Result<(), Error> {
         self.core.record_batch(revision, entries)
+    }
+
+    /// Records a counter delta into historical time buckets only (when a local engine's
+    /// [`service::AtomicPage`] is already the live `/metrics` source of truth).
+    pub(super) fn record_history_counter(
+        &self,
+        name: &str,
+        labels: &Labels,
+        revision: u64,
+        delta: f64,
+    ) -> Result<(), Error> {
+        Self::check(name, delta)?;
+        if delta < 0.0 {
+            return Err(Error::Value {
+                name: name.to_owned(),
+                value: delta,
+            });
+        }
+        self.core
+            .record_history_counter(name, labels, revision, delta)
+    }
+
+    /// Attaches a local scheduler's shared-memory [`service::AtomicPage`] for wait-free `/metrics`
+    /// overlays.
+    pub(super) fn attach_live_page(
+        &self,
+        target_id: u64,
+        at: (u32, u32),
+        page: Arc<service::AtomicPage>,
+        pre_attach: [u64; core::LIVE_COUNTER_COUNT],
+        revision: u64,
+    ) {
+        self.core
+            .attach_live_page(target_id, at, page, pre_attach, revision);
+    }
+
+    /// Returns whether `target_id` currently owns an attached [`service::AtomicPage`] on `at`,
+    /// advancing its tracked revision when present.
+    pub(super) fn touch_live_page(&self, target_id: u64, at: (u32, u32), revision: u64) -> bool {
+        self.core.touch_live_page(target_id, at, revision)
+    }
+
+    /// Updates remote-peer gauge contributions on `at` for mixed local+remote switchovers.
+    pub(super) fn set_remote_gauges(
+        &self,
+        at: (u32, u32),
+        running: u64,
+        waiting: u64,
+        in_flight: u64,
+    ) {
+        self.core.set_remote_gauges(at, running, waiting, in_flight);
+    }
+
+    /// Atomically detaches all [`service::AtomicPage`]s owned by `target_id`, carrying final
+    /// counter totals forward on any scheduler in `surviving`.
+    pub(super) fn detach_live_pages(
+        &self,
+        target_id: u64,
+        surviving: &std::collections::BTreeSet<(u32, u32)>,
+    ) {
+        self.core.detach_live_pages(target_id, surviving);
+    }
+
+    /// Wait-free lookup of a metric's registered [`Instrument`] (`None` before its first write).
+    pub(super) fn instrument(&self, name: &str) -> Option<Instrument> {
+        self.core.instrument(name)
+    }
+
+    /// Drops retired counter carries on `at` once the last target on `at` retires.
+    pub(super) fn clear_retired_live_counters(&self, at: (u32, u32)) {
+        self.core.clear_retired_live_counters(at);
     }
 
     /// Appends an event recorded now and returns its id.
@@ -261,17 +332,17 @@ impl Store {
     }
 
     /// Serializes a compact Prometheus snapshot of `stats` with one pre-folded row per
-    /// `(name, labels)` series in O(series) time, avoiding scanning historical time buckets
-    /// on `/metrics` scrapes while matching `packages/telemetry`'s JSON schema identically.
+    /// `(name, labels)` series wait-free in O(series) time, combining lock-free live series with
+    /// active local scheduler [`service::AtomicPage`] counters while matching
+    /// `packages/telemetry`'s JSON schema identically.
     pub fn prometheus_snapshot_json(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
         out.push(b'[');
         let mut first = true;
-        self.core.read_stats_current(|table| {
-            table.prometheus_rows(|name, inst, labels, revision, bucket| {
+        self.core
+            .visit_prometheus_rows(|name, inst, labels, revision, bucket| {
                 write_stat_row_json(&mut out, &mut first, name, inst, labels, revision, bucket);
             });
-        });
         out.push(b']');
         out
     }

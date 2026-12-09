@@ -4,16 +4,19 @@
 //! The daemon itself executes no wasm probes; probe samples reported by
 //! engine schedulers (`SchedulerStats::samples`) are stored directly as time series.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
+use arc_swap::ArcSwap;
 use proto::admin::{ManagedProcess, Rates};
 use proto::report::{DomainSchedulerStats, ForwardStats, Sample, SchedulerStats};
 use proto::request::wire::{Conformance, DeviceMemory, WeightLoad};
 use proto::request::{Event, FinishReason};
 use tracing::warn;
 
+use super::core::{LIVE_COUNTER_COUNT, LIVE_COUNTERS, live_counter_index, nanos};
 use super::log::StatsLog;
 use super::{Error, Fields, Kind, Labels, Store};
 
@@ -27,36 +30,148 @@ pub(crate) struct Recorder {
     target_id: u64,
     /// The series an engine's reports wrote through this recorder, which [`Self::retire`] marks
     /// stale once the engine ended; `None` for the deployment's own writer ([`Self::target`]).
-    reported: Option<Arc<std::sync::Mutex<Reported>>>,
+    reported: Option<Arc<Reported>>,
 }
 
-/// Queue occupancy last reported by one engine target for a `(replica, scheduler)` slot.
-#[derive(Clone, Default)]
+/// Queue occupancy and live-counter bookkeeping for one engine target on a `(replica, scheduler)`
+/// slot. All hot-path fields are atomic so steady-state `Recorder::scheduler` calls never take a
+/// mutex.
 struct QueueOccupancy {
-    running: u64,
-    waiting: u64,
-    queued_tokens: u64,
-    revision: u64,
+    running: AtomicU64,
+    waiting: AtomicU64,
+    queued_tokens: AtomicU64,
+    batches_in_flight: AtomicU64,
+    revision: AtomicU64,
+    /// Last lifetime `SchedulerStats::steps` reported by this target, turning cumulative `steps`
+    /// into exact interval deltas for `hlse_scheduler_steps_total`.
+    last_steps: AtomicU64,
+    /// Whether this target currently owns a local [`service::AtomicPage`] on this scheduler slot.
+    has_live_page: AtomicBool,
+    /// Counter totals folded into `LiveTable` by this target before any `AtomicPage` attached,
+    /// drained into `LiveTarget::offset` if a live page attaches later.
+    pre_attach: [AtomicU64; LIVE_COUNTER_COUNT],
     /// Weak handle to the owning target's [`Reported`] record so a retiring peer that re-emits
-    /// surviving summed gauges advances the surviving targets' `last` timestamp, allowing their
-    /// own future [`Recorder::retire`] to mark the re-emitted series stale even without another
-    /// intervening report.
-    reported: Option<Weak<std::sync::Mutex<Reported>>>,
+    /// surviving summed gauges advances surviving targets' `last_ns` atomically without taking a
+    /// lock.
+    reported: Option<Weak<Reported>>,
+}
+
+impl QueueOccupancy {
+    fn new(reported: Option<Weak<Reported>>) -> Self {
+        Self {
+            running: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+            queued_tokens: AtomicU64::new(0),
+            batches_in_flight: AtomicU64::new(0),
+            revision: AtomicU64::new(0),
+            last_steps: AtomicU64::new(0),
+            has_live_page: AtomicBool::new(false),
+            pre_attach: std::array::from_fn(|_| AtomicU64::new(0)),
+            reported,
+        }
+    }
+
+    fn snapshot_pre_attach(&self) -> [u64; LIVE_COUNTER_COUNT] {
+        std::array::from_fn(|idx| self.pre_attach[idx].load(Ordering::Acquire))
+    }
+}
+
+/// Immutable set of metric names, replicas, and schedulers known to have been written by one
+/// engine target; read wait-free on every `Recorder::note` via `ArcSwap`.
+#[derive(Clone, Default)]
+struct ReportedSet {
+    names: BTreeSet<String>,
+    replicas: BTreeSet<String>,
+    schedulers: BTreeSet<Scheduler>,
+}
+
+/// Cold-path state owned by one engine target's [`Reported`] record.
+#[derive(Default)]
+struct ReportedCold {
+    /// How many of each checker's kept refusals this target appended as events, by epoch and
+    /// checker: an engine states every kept refusal in each report ([`Recorder::conformance`]).
+    stated: BTreeMap<(u64, String), usize>,
 }
 
 /// What one engine reported: the metrics it wrote, the `replica` label values of its series,
-/// and when it last wrote. Its series are the series of those metrics labelled with those
-/// replicas, as no other engine's or the leader's writes are.
-#[derive(Default)]
+/// and when it last wrote. Hot-path membership checks and timestamp updates are lock-free.
 struct Reported {
-    names: std::collections::BTreeSet<String>,
-    replicas: std::collections::BTreeSet<String>,
-    schedulers: std::collections::BTreeSet<Scheduler>,
-    last: Option<SystemTime>,
-    /// How many of each checker's kept refusals this target appended as events, by epoch and
-    /// checker: an engine states every kept refusal in each report ([`Recorder::conformance`]).
-    stated: std::collections::BTreeMap<(u64, String), usize>,
+    known: ArcSwap<ReportedSet>,
+    /// Latest write timestamp in Unix nanoseconds (`i64::MIN` before the first write).
+    last_ns: AtomicI64,
+    cold: Mutex<ReportedCold>,
 }
+
+impl Default for Reported {
+    fn default() -> Self {
+        Self {
+            known: ArcSwap::from_pointee(ReportedSet::default()),
+            last_ns: AtomicI64::new(i64::MIN),
+            cold: Mutex::new(ReportedCold::default()),
+        }
+    }
+}
+
+impl Reported {
+    /// Records that a retiring peer refreshed the summed queue gauges for `replica` at
+    /// `refreshed_ns`, ensuring this surviving target's own future `retire()` marks those
+    /// re-emitted gauges stale even if it receives no further `Output::Stats`.
+    fn note_refreshed_queues(&self, replica: u32, refreshed_ns: i64) {
+        self.last_ns.fetch_max(refreshed_ns, Ordering::Release);
+        let replica_str = replica.to_string();
+        let current = self.known.load();
+        if current.replicas.contains(&replica_str)
+            && QUEUE_GAUGE_NAMES
+                .iter()
+                .all(|name| current.names.contains(*name))
+        {
+            return;
+        }
+        drop(current);
+
+        let _guard = service::lock(&self.cold);
+        let current = self.known.load();
+        let mut next = (**current).clone();
+        next.replicas.insert(replica_str);
+        for &name in QUEUE_GAUGE_NAMES {
+            next.names.insert(name.to_owned());
+        }
+        self.known.store(Arc::new(next));
+    }
+
+    /// Hands ownership of a retiring predecessor's monotonic counter `(name, replica)` and its
+    /// timestamp `retired_last_ns` to this surviving peer on the same replica so the counter
+    /// stays non-stale and monotonic across live epoch switchovers, while still leaving `/metrics`
+    /// cleanly if the replica later shuts down completely.
+    fn inherit_counter(&self, name: &str, replica: &str, retired_last_ns: i64) {
+        self.last_ns.fetch_max(retired_last_ns, Ordering::Release);
+        let current = self.known.load();
+        if current.names.contains(name) && current.replicas.contains(replica) {
+            return;
+        }
+        drop(current);
+
+        let _guard = service::lock(&self.cold);
+        let current = self.known.load();
+        if current.names.contains(name) && current.replicas.contains(replica) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.names.insert(name.to_owned());
+        next.replicas.insert(replica.to_owned());
+        self.known.store(Arc::new(next));
+    }
+}
+
+const QUEUE_GAUGE_NAMES: &[&str] = &[
+    "num_requests_running",
+    "num_requests_waiting",
+    "hlse_scheduler_running_requests",
+    "hlse_scheduler_waiting_requests",
+    "hlse_scheduler_queued_prompt_tokens",
+];
+
+type QueueMap = BTreeMap<Scheduler, BTreeMap<u64, Arc<QueueOccupancy>>>;
 
 struct Shared {
     store: Store,
@@ -64,17 +179,19 @@ struct Shared {
     revision: Arc<AtomicU64>,
     /// Monotonic counter assigning a unique ID to each engine target created by [`Recorder::target`].
     next_target: AtomicU64,
-    /// Per-`(replica, scheduler)` live queue occupancy keyed by `target_id`, summed when writing
-    /// `num_requests_running`, `num_requests_waiting`, `hlse_scheduler_running_requests`,
-    /// `hlse_scheduler_waiting_requests`, and `hlse_scheduler_queued_prompt_tokens` so overlapping
-    /// draining and serving engines never overwrite each other's gauges during hot switchovers.
-    scheduler_queues: std::sync::Mutex<
-        std::collections::BTreeMap<Scheduler, std::collections::BTreeMap<u64, QueueOccupancy>>,
-    >,
+    /// Per-`(replica, scheduler)` live queue occupancy keyed by `target_id`, summed wait-free
+    /// when writing queue gauges so overlapping draining and serving engines never overwrite each
+    /// other during hot switchovers.
+    scheduler_queues: ArcSwap<QueueMap>,
+    /// Cold-path lock taken only when registering a new `(scheduler, target_id)` entry or
+    /// removing one in [`Recorder::retire`].
+    scheduler_queues_lock: Mutex<()>,
     /// What the statistics log line states.
     log: StatsLog,
-    /// The names of the metrics probes wrote, reported by engine schedulers.
-    probed: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// The names of the metrics probes wrote, reported by engine schedulers (wait-free reads).
+    probed: ArcSwap<BTreeSet<String>>,
+    /// Cold-path lock taken only when a previously unseen probe metric name arrives.
+    probed_lock: Mutex<()>,
     /// The deployment's inference requests that ended, which an update's trial reads.
     requests: Counters,
 }
@@ -87,28 +204,73 @@ impl std::fmt::Debug for Recorder {
     }
 }
 
+/// Registers any previously unseen probe metric names in `probed` without taking a mutex on the
+/// steady-state fast path.
+fn register_probed(
+    probed: &ArcSwap<BTreeSet<String>>,
+    probed_lock: &Mutex<()>,
+    samples: &[Sample],
+) {
+    let current = probed.load();
+    if samples.iter().all(|sample| current.contains(&sample.name)) {
+        return;
+    }
+    drop(current);
+
+    let _guard = service::lock(probed_lock);
+    let current = probed.load();
+    if samples.iter().all(|sample| current.contains(&sample.name)) {
+        return;
+    }
+    let mut next = (**current).clone();
+    for sample in samples {
+        if !next.contains(&sample.name) {
+            next.insert(sample.name.clone());
+        }
+    }
+    probed.store(Arc::new(next));
+}
+
 /// Records probe samples into `store` and registers their metric names in `probed`.
+///
+/// When `live_counter_routing` is `Some((is_live, occ))`, unlabelled counter samples belonging to
+/// the 6 live-page counter slots are routed to `store.record_history_counter` when `is_live` is
+/// `true` (so periodic `Output::Stats` folds never double-count against the live `AtomicPage`),
+/// and accumulated into `occ.pre_attach` when `is_live` is `false`.
 fn record_samples(
     store: &Store,
-    probed: &std::sync::Mutex<std::collections::BTreeSet<String>>,
+    probed: &ArcSwap<BTreeSet<String>>,
+    probed_lock: &Mutex<()>,
     labels: &Labels,
     revision: u64,
     samples: &[Sample],
+    live_counter_routing: Option<(bool, &QueueOccupancy)>,
 ) {
     if samples.is_empty() {
         return;
     }
-    {
-        let mut names = service::lock(probed);
-        for sample in samples {
-            if !names.contains(&sample.name) {
-                names.insert(sample.name.clone());
-            }
-        }
-    }
+    register_probed(probed, probed_lock, samples);
     let entries = samples.iter().filter_map(|sample| {
         if !sample.value.is_finite() {
             return None;
+        }
+        if sample.kind == 0
+            && sample.labels.is_empty()
+            && let Some((is_live, occ)) = live_counter_routing
+            && let Some(idx) = live_counter_index(&sample.name)
+        {
+            if sample.value > 0.0 {
+                if is_live {
+                    written(
+                        &sample.name,
+                        store.record_history_counter(&sample.name, labels, revision, sample.value),
+                    );
+                    return None;
+                }
+                occ.pre_attach[idx].fetch_add(sample.value as u64, Ordering::Relaxed);
+            } else {
+                return None;
+            }
         }
         let mut at = labels.clone();
         at.extend(sample.labels.clone());
@@ -166,9 +328,11 @@ impl Recorder {
                 store,
                 revision: Arc::new(AtomicU64::new(revision)),
                 next_target: AtomicU64::new(1),
-                scheduler_queues: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                scheduler_queues: ArcSwap::from_pointee(BTreeMap::new()),
+                scheduler_queues_lock: Mutex::new(()),
                 log: StatsLog::default(),
-                probed: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+                probed: ArcSwap::from_pointee(BTreeSet::new()),
+                probed_lock: Mutex::new(()),
                 requests: Counters::default(),
             }),
             target_id: 0,
@@ -193,6 +357,27 @@ impl Recorder {
         }
     }
 
+    /// Attaches a local engine scheduler's shared-memory [`service::AtomicPage`] to this target
+    /// so `/metrics` scrapes read real-time atomic counters and gauges with zero IPC latency.
+    pub(crate) fn attach_live_page(&self, at: Scheduler, page: Arc<service::AtomicPage>) {
+        self.note_scheduler(at);
+        let (occ, remote) = {
+            let occ = self.ensure_queue_slot(at);
+            occ.has_live_page.store(true, Ordering::Release);
+            let queues = self.inner.scheduler_queues.load();
+            let remote = queues.get(&at).map_or((0, 0, 0), remote_gauge_sums);
+            (occ, remote)
+        };
+        let pre_attach = occ.snapshot_pre_attach();
+        let key = (at.replica, at.scheduler);
+        self.inner
+            .store
+            .attach_live_page(self.target_id, key, page, pre_attach, self.revision());
+        self.inner
+            .store
+            .set_remote_gauges(key, remote.0, remote.1, remote.2);
+    }
+
     /// Marks stale the series this target's engine reported ([`Self::target`]), as a Prometheus
     /// server marks a gone target's series: once the engine ended, its gauges, counters and
     /// histograms leave `/metrics` and keep their history. A series another engine of the same
@@ -204,19 +389,32 @@ impl Recorder {
         let Some(reported) = &self.reported else {
             return;
         };
-        let reported = std::mem::take(&mut *service::lock(reported));
+        let (known, last_ns) = {
+            let _guard = service::lock(&reported.cold);
+            let prev = reported.known.swap(Arc::new(ReportedSet::default()));
+            let last_ns = reported.last_ns.swap(i64::MIN, Ordering::AcqRel);
+            (prev, last_ns)
+        };
 
         // Remove this target's per-scheduler queue contribution and snapshot any surviving
         // targets' summed queue gauges so we can refresh them after `mark_stale`.
         let mut surviving = Vec::new();
+        let mut surviving_keys: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut emptied_keys: Vec<(u32, u32)> = Vec::new();
         {
-            let mut queues = service::lock(&self.inner.scheduler_queues);
-            for at in &reported.schedulers {
+            let _guard = service::lock(&self.inner.scheduler_queues_lock);
+            let current = self.inner.scheduler_queues.load();
+            let mut next = (**current).clone();
+            let mut changed = false;
+            for &at in &known.schedulers {
                 let mut remove_slot = false;
-                if let Some(by_target) = queues.get_mut(at) {
-                    by_target.remove(&self.target_id);
+                if let Some(by_target) = next.get_mut(&at)
+                    && by_target.remove(&self.target_id).is_some()
+                {
+                    changed = true;
                     if by_target.is_empty() {
                         remove_slot = true;
+                        emptied_keys.push((at.replica, at.scheduler));
                     } else {
                         let mut running = 0_u64;
                         let mut waiting = 0_u64;
@@ -224,39 +422,100 @@ impl Recorder {
                         let mut revision = 0_u64;
                         let mut peers = Vec::with_capacity(by_target.len());
                         for occ in by_target.values() {
-                            running = running.saturating_add(occ.running);
-                            waiting = waiting.saturating_add(occ.waiting);
-                            queued = queued.saturating_add(occ.queued_tokens);
-                            revision = revision.max(occ.revision);
+                            running = running.saturating_add(occ.running.load(Ordering::Relaxed));
+                            waiting = waiting.saturating_add(occ.waiting.load(Ordering::Relaxed));
+                            queued =
+                                queued.saturating_add(occ.queued_tokens.load(Ordering::Relaxed));
+                            revision = revision.max(occ.revision.load(Ordering::Relaxed));
                             if let Some(peer) = &occ.reported {
                                 peers.push(Weak::clone(peer));
                             }
                         }
-                        surviving.push((*at, running, waiting, queued, revision, peers));
+                        let remote = remote_gauge_sums(by_target);
+                        surviving_keys.insert((at.replica, at.scheduler));
+                        surviving.push((at, running, waiting, queued, revision, remote, peers));
                     }
                 }
                 if remove_slot {
-                    queues.remove(at);
+                    next.remove(&at);
                 }
+            }
+            if changed {
+                self.inner.scheduler_queues.store(Arc::new(next));
             }
         }
 
-        if let Some(last) = reported.last {
+        // Atomically detach this target's live `AtomicPage`s, carrying final counter values into
+        // `retired_counters` on schedulers with surviving peers so `/metrics` counters never step
+        // backward during epoch switchover.
+        self.inner
+            .store
+            .detach_live_pages(self.target_id, &surviving_keys);
+        for key in emptied_keys {
+            self.inner.store.clear_retired_live_counters(key);
+        }
+
+        if last_ns != i64::MIN {
             // A series whose latest write is at or before the engine's last one is the engine's.
+            let last =
+                SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(last_ns).unwrap_or(0));
             let before = last + Duration::from_nanos(1);
-            let replicas = &reported.replicas;
-            for name in &reported.names {
-                self.inner.store.mark_stale(name, before, |labels| {
-                    labels
-                        .get("replica")
-                        .is_some_and(|replica| replicas.contains(replica))
-                });
+            let replicas = &known.replicas;
+
+            // Collect surviving replicas and their active peer targets from `surviving` so
+            // monotonic Prometheus counters (e.g. `hlse_request_imports_total`,
+            // `hlse_batches_total`, `hlse_scheduler_admitted_requests_total`) never step backward
+            // when a predecessor epoch retires during a live switchover.
+            let mut surviving_replicas: BTreeSet<String> = BTreeSet::new();
+            let mut peers_by_replica: BTreeMap<String, Vec<Weak<Reported>>> = BTreeMap::new();
+            for (at, _, _, _, _, _, peers) in &surviving {
+                let replica = at.replica.to_string();
+                surviving_replicas.insert(replica.clone());
+                peers_by_replica
+                    .entry(replica)
+                    .or_default()
+                    .extend(peers.iter().cloned());
+            }
+
+            for name in &known.names {
+                if self.inner.store.instrument(name) == Some(super::Instrument::Counter) {
+                    for (replica, peers) in &peers_by_replica {
+                        if replicas.contains(replica) {
+                            for peer in peers {
+                                if let Some(peer_reported) = peer.upgrade() {
+                                    peer_reported.inherit_counter(name, replica, last_ns);
+                                }
+                            }
+                        }
+                    }
+                    self.inner.store.mark_stale(name, before, |labels| {
+                        labels.get("replica").is_some_and(|replica| {
+                            replicas.contains(replica) && !surviving_replicas.contains(replica)
+                        })
+                    });
+                } else {
+                    self.inner.store.mark_stale(name, before, |labels| {
+                        labels
+                            .get("replica")
+                            .is_some_and(|replica| replicas.contains(replica))
+                    });
+                }
             }
         }
 
         // Re-emit summed queue gauges for any `(replica, scheduler)` where another engine target
-        // is still active, keeping their series live even if the retiring engine wrote last.
-        for (at, running, waiting, queued, revision, peers) in surviving {
+        // is still active when this retiring target ran `mark_stale` above, keeping surviving
+        // series live even if the retiring engine wrote last.
+        for (at, running, waiting, queued, revision, remote, peers) in surviving {
+            self.inner.store.set_remote_gauges(
+                (at.replica, at.scheduler),
+                remote.0,
+                remote.1,
+                remote.2,
+            );
+            if last_ns == i64::MIN {
+                continue;
+            }
             let labels = at.labels();
             for (name, value) in [
                 ("num_requests_running", running as f64),
@@ -267,39 +526,96 @@ impl Recorder {
             ] {
                 written(name, self.inner.store.set(name, &labels, revision, value));
             }
-            let refreshed_at = self.inner.store.now();
+            let refreshed_ns = nanos(self.inner.store.now());
             for peer in peers {
                 if let Some(peer_reported) = peer.upgrade() {
-                    let mut guard = service::lock(&peer_reported);
-                    guard.last = Some(match guard.last {
-                        Some(prev) => prev.max(refreshed_at),
-                        None => refreshed_at,
-                    });
+                    peer_reported.note_refreshed_queues(at.replica, refreshed_ns);
                 }
             }
         }
     }
 
     /// Notes that this target wrote the metric `name` under `labels`, now.
+    /// Wait-free on the steady-state hot path once `(name, replica)` has been observed.
     fn note(&self, name: &str, labels: &Labels) {
         let Some(reported) = &self.reported else {
             return;
         };
-        let mut reported = service::lock(reported);
-        if !reported.names.contains(name) {
-            reported.names.insert(name.to_owned());
+        let now_ns = nanos(self.inner.store.now());
+        reported.last_ns.fetch_max(now_ns, Ordering::Release);
+
+        let known = reported.known.load();
+        let replica = labels.get("replica");
+        if known.names.contains(name) && replica.is_none_or(|r| known.replicas.contains(r)) {
+            return;
         }
-        if let Some(replica) = labels.get("replica")
-            && !reported.replicas.contains(replica)
+        drop(known);
+
+        let _guard = service::lock(&reported.cold);
+        let current = reported.known.load();
+        if current.names.contains(name) && replica.is_none_or(|r| current.replicas.contains(r)) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.names.insert(name.to_owned());
+        if let Some(replica) = replica {
+            next.replicas.insert(replica.clone());
+        }
+        reported.known.store(Arc::new(next));
+    }
+
+    /// Notes that this target participates in `at` (wait-free after first sight).
+    fn note_scheduler(&self, at: Scheduler) {
+        let Some(reported) = &self.reported else {
+            return;
+        };
+        if reported.known.load().schedulers.contains(&at) {
+            return;
+        }
+        let _guard = service::lock(&reported.cold);
+        let current = reported.known.load();
+        if current.schedulers.contains(&at) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.schedulers.insert(at);
+        reported.known.store(Arc::new(next));
+    }
+
+    /// Resolves `(at, self.target_id)` in `scheduler_queues` wait-free on the hot path, inserting
+    /// it once on the cold path.
+    fn ensure_queue_slot(&self, at: Scheduler) -> Arc<QueueOccupancy> {
+        let current = self.inner.scheduler_queues.load();
+        if let Some(occ) = current
+            .get(&at)
+            .and_then(|by_target| by_target.get(&self.target_id))
         {
-            reported.replicas.insert(replica.clone());
+            return Arc::clone(occ);
         }
-        reported.last = Some(self.inner.store.now());
+        drop(current);
+
+        let _guard = service::lock(&self.inner.scheduler_queues_lock);
+        let current = self.inner.scheduler_queues.load();
+        if let Some(occ) = current
+            .get(&at)
+            .and_then(|by_target| by_target.get(&self.target_id))
+        {
+            return Arc::clone(occ);
+        }
+        let mut next = (**current).clone();
+        let occ = Arc::new(QueueOccupancy::new(
+            self.reported.as_ref().map(Arc::downgrade),
+        ));
+        next.entry(at)
+            .or_default()
+            .insert(self.target_id, Arc::clone(&occ));
+        self.inner.scheduler_queues.store(Arc::new(next));
+        occ
     }
 
     /// The names of the metrics probes wrote so far, in name order.
     pub(crate) fn probed(&self) -> Vec<String> {
-        service::lock(&self.inner.probed).iter().cloned().collect()
+        self.inner.probed.load().iter().cloned().collect()
     }
 
     /// The store the recorder writes.
@@ -338,14 +654,46 @@ impl Recorder {
         self.note(name, labels);
     }
 
+    /// Records a counter belonging to the 6 live-page slots (`LIVE_COUNTERS[slot_idx]`): into
+    /// historical buckets only when this target already publishes live counts via
+    /// [`service::AtomicPage`], or into both live and historical storage (recording `pre_attach`)
+    /// otherwise.
+    fn add_live_counter(
+        &self,
+        slot_idx: usize,
+        (labels, revision): (&Labels, u64),
+        delta: u64,
+        is_live: bool,
+        occ: &QueueOccupancy,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let name = LIVE_COUNTERS[slot_idx].1;
+        if is_live {
+            written(
+                name,
+                self.inner
+                    .store
+                    .record_history_counter(name, labels, revision, delta as f64),
+            );
+            self.note(name, labels);
+        } else {
+            self.add(name, labels, revision, delta as f64);
+            occ.pre_attach[slot_idx].fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
     /// Records the values probes wrote as the deployment's time series.
     pub(crate) fn samples(&self, labels: &Labels, revision: u64, samples: &[Sample]) {
         record_samples(
             &self.inner.store,
             &self.inner.probed,
+            &self.inner.probed_lock,
             labels,
             revision,
             samples,
+            None,
         );
         for sample in samples {
             self.note(&sample.name, labels);
@@ -356,41 +704,70 @@ impl Recorder {
     pub(crate) fn scheduler(&self, at: Scheduler, stats: &SchedulerStats) {
         let labels = at.labels();
         let revision = stats.revision;
-        self.samples(&labels, revision, &stats.samples);
+        let key = (at.replica, at.scheduler);
+        let is_live = self
+            .inner
+            .store
+            .touch_live_page(self.target_id, key, revision);
+
+        self.note_scheduler(at);
+        let occ = self.ensure_queue_slot(at);
+
+        // Update this target's atomic occupancy cells and fold across all targets sharing `at`
+        // without taking any mutex on the hot path.
+        occ.running.store(stats.num_running_reqs, Ordering::Relaxed);
+        occ.waiting.store(stats.num_waiting_reqs, Ordering::Relaxed);
+        occ.queued_tokens
+            .store(stats.queued_tokens, Ordering::Relaxed);
+        occ.batches_in_flight
+            .store(stats.batches_in_flight, Ordering::Relaxed);
+        occ.revision.store(revision, Ordering::Relaxed);
+        let prev_steps = occ.last_steps.fetch_max(stats.steps, Ordering::Relaxed);
+        let delta_steps = stats.steps.saturating_sub(prev_steps);
+
+        record_samples(
+            &self.inner.store,
+            &self.inner.probed,
+            &self.inner.probed_lock,
+            &labels,
+            revision,
+            &stats.samples,
+            Some((is_live, &occ)),
+        );
+        for sample in &stats.samples {
+            self.note(&sample.name, &labels);
+        }
         let seconds = |us: u64| us as f64 * 1e-6;
 
-        // Track queue occupancy per active engine target and sum across concurrent targets on
-        // the same `(replica, scheduler)` so overlapping predecessor and successor engines during
-        // hot switchovers report `old + new` continuously instead of oscillating between `0` and
-        // `N`. Write the summed queue gauges under the highest active revision on `at` so
-        // concurrent cross-revision targets update a single active bucket cleanly.
-        if let Some(reported) = &self.reported {
-            service::lock(reported).schedulers.insert(at);
-        }
-        let (total_running, total_waiting, total_queued, queue_revision) = {
-            let mut queues = service::lock(&self.inner.scheduler_queues);
-            let by_target = queues.entry(at).or_default();
-            by_target.insert(
-                self.target_id,
-                QueueOccupancy {
-                    running: stats.num_running_reqs,
-                    waiting: stats.num_waiting_reqs,
-                    queued_tokens: stats.queued_tokens,
+        let (total_running, total_waiting, total_queued, queue_revision, remote) = {
+            let queues = self.inner.scheduler_queues.load();
+            match queues.get(&at) {
+                Some(by_target) => {
+                    let (r, w, q, rev) = by_target.values().fold(
+                        (0_u64, 0_u64, 0_u64, 0_u64),
+                        |(r, w, q, rev), entry| {
+                            (
+                                r.saturating_add(entry.running.load(Ordering::Relaxed)),
+                                w.saturating_add(entry.waiting.load(Ordering::Relaxed)),
+                                q.saturating_add(entry.queued_tokens.load(Ordering::Relaxed)),
+                                rev.max(entry.revision.load(Ordering::Relaxed)),
+                            )
+                        },
+                    );
+                    (r, w, q, rev, remote_gauge_sums(by_target))
+                }
+                None => (
+                    stats.num_running_reqs,
+                    stats.num_waiting_reqs,
+                    stats.queued_tokens,
                     revision,
-                    reported: self.reported.as_ref().map(Arc::downgrade),
-                },
-            );
-            by_target
-                .values()
-                .fold((0_u64, 0_u64, 0_u64, 0_u64), |(r, w, q, rev), occ| {
-                    (
-                        r.saturating_add(occ.running),
-                        w.saturating_add(occ.waiting),
-                        q.saturating_add(occ.queued_tokens),
-                        rev.max(occ.revision),
-                    )
-                })
+                    (0, 0, 0),
+                ),
+            }
         };
+        self.inner
+            .store
+            .set_remote_gauges(key, remote.0, remote.1, remote.2);
         self.inner.log.scheduler(
             at.replica,
             at.scheduler,
@@ -444,6 +821,17 @@ impl Recorder {
         }
 
         let cache = &stats.prefix_cache_stats;
+        // Live-page-backed scheduler counters: routed to history-only when a local `AtomicPage`
+        // is active on this target so `/metrics` never double-counts across fold boundaries.
+        for (slot_idx, delta) in [
+            (2, delta_steps),
+            (3, cache.base.hits),
+            (4, cache.base.queries),
+            (5, stats.preempted_requests),
+        ] {
+            self.add_live_counter(slot_idx, (&labels, revision), delta, is_live, &occ);
+        }
+
         for (name, delta) in [
             (
                 "hlse_scheduler_admitted_requests_total",
@@ -453,11 +841,6 @@ impl Recorder {
                 "hlse_scheduler_queue_wait_seconds_total",
                 seconds(stats.queue_wait_us_total),
             ),
-            (
-                "hlse_prefix_cache_queried_tokens_total",
-                cache.base.queries as f64,
-            ),
-            ("hlse_prefix_cache_hit_tokens_total", cache.base.hits as f64),
             (
                 "hlse_prefix_cache_host_hit_tokens_total",
                 cache.host_hits as f64,
@@ -486,10 +869,6 @@ impl Recorder {
             (
                 "hlse_scheduler_calls_without_blocks_total",
                 stats.calls_without_blocks as f64,
-            ),
-            (
-                "hlse_scheduler_preempted_requests_total",
-                stats.preempted_requests as f64,
             ),
             (
                 "hlse_kv_cache_evicted_blocks_total",
@@ -809,8 +1188,8 @@ impl Recorder {
             // The refusals kept that this target has not appended yet; the deployment's own
             // writer, which no engine reports through, notes none.
             let stated = self.reported.as_ref().map_or(0, |reported| {
-                let mut reported = service::lock(reported);
-                let stated = reported
+                let mut cold = service::lock(&reported.cold);
+                let stated = cold
                     .stated
                     .entry((epoch, checker.checker.clone()))
                     .or_default();
@@ -1164,6 +1543,19 @@ impl Drop for Request {
     fn drop(&mut self) {
         self.record("abort", None);
     }
+}
+
+fn remote_gauge_sums(by_target: &BTreeMap<u64, Arc<QueueOccupancy>>) -> (u64, u64, u64) {
+    by_target
+        .values()
+        .filter(|occ| !occ.has_live_page.load(Ordering::Acquire))
+        .fold((0_u64, 0_u64, 0_u64), |(r, w, f), occ| {
+            (
+                r.saturating_add(occ.running.load(Ordering::Relaxed)),
+                w.saturating_add(occ.waiting.load(Ordering::Relaxed)),
+                f.saturating_add(occ.batches_in_flight.load(Ordering::Relaxed)),
+            )
+        })
 }
 
 fn with(labels: &Labels, key: &str, value: &str) -> Labels {
@@ -1664,5 +2056,437 @@ mod tests {
                 Some(9.0)
             );
         }
+    }
+
+    /// Live `AtomicPage` counters and gauges appear immediately on `/metrics` before any periodic
+    /// `Output::Stats` flush, stay strictly monotonic with zero double-counting across concurrent
+    /// `Output::Stats` folds, and match historical `Store::stats()` totals after folding.
+    #[test]
+    fn live_atomic_page_is_realtime_monotonic_and_never_double_counts_across_folds() {
+        use proto::report::{BaseCacheStats, PrefixCacheStats, live};
+        use service::AtomicPage;
+        use std::sync::atomic::AtomicBool;
+
+        let recorder = recorder();
+        let target = recorder.target();
+        let at = Scheduler {
+            replica: 0,
+            scheduler: 0,
+        };
+        let engine_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+        let daemon_page =
+            Arc::new(AtomicPage::open(&engine_page.descriptor().unwrap(), live::SLOTS).unwrap());
+        target.attach_live_page(at, daemon_page);
+
+        let exposed = |name: &str| -> Option<f64> {
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+            rows.iter()
+                .find(|row| {
+                    row["name"] == name
+                        && row["labels"]["replica"] == "0"
+                        && row["labels"]["scheduler"] == "0"
+                })
+                .and_then(|row| row["value"].as_f64())
+        };
+
+        // Real-time atomic updates appear immediately on `/metrics` with zero `Output::Stats` IPC.
+        engine_page.fetch_add(live::GENERATION_TOKENS, 42, Ordering::Release);
+        engine_page.fetch_add(live::PROMPT_TOKENS, 128, Ordering::Release);
+        engine_page.store(live::NUM_RUNNING_REQS, 12, Ordering::Release);
+        engine_page.store(live::NUM_WAITING_REQS, 3, Ordering::Release);
+        engine_page.store(live::BATCHES_IN_FLIGHT, 2, Ordering::Release);
+        engine_page.store(live::STEPS, 9, Ordering::Release);
+        engine_page.fetch_add(live::PREFIX_CACHE_HIT_TOKENS, 64, Ordering::Release);
+        engine_page.fetch_add(live::PREFIX_CACHE_QUERIED_TOKENS, 120, Ordering::Release);
+        engine_page.fetch_add(live::PREEMPTED_REQUESTS, 1, Ordering::Release);
+
+        assert_eq!(exposed("generation_tokens_total"), Some(42.0));
+        assert_eq!(exposed("prompt_tokens_total"), Some(128.0));
+        assert_eq!(exposed("num_requests_running"), Some(12.0));
+        assert_eq!(exposed("hlse_scheduler_running_requests"), Some(12.0));
+        assert_eq!(exposed("num_requests_waiting"), Some(3.0));
+        assert_eq!(exposed("hlse_scheduler_waiting_requests"), Some(3.0));
+        assert_eq!(exposed("hlse_scheduler_batches_in_flight"), Some(2.0));
+        assert_eq!(exposed("hlse_scheduler_steps_total"), Some(9.0));
+        assert_eq!(exposed("hlse_prefix_cache_hit_tokens_total"), Some(64.0));
+        assert_eq!(
+            exposed("hlse_prefix_cache_queried_tokens_total"),
+            Some(120.0)
+        );
+        assert_eq!(
+            exposed("hlse_scheduler_preempted_requests_total"),
+            Some(1.0)
+        );
+
+        // First `Output::Stats` folds the exact interval deltas into historical SQL buckets while
+        // `/metrics` remains exact (zero double-counting).
+        let make_report = |gen_delta: u64,
+                           prompt_delta: u64,
+                           steps: u64,
+                           hits: u64,
+                           queries: u64,
+                           preempted: u64| SchedulerStats {
+            revision: 7,
+            num_running_reqs: 12,
+            num_waiting_reqs: 3,
+            batches_in_flight: 2,
+            steps,
+            preempted_requests: preempted,
+            prefix_cache_stats: PrefixCacheStats {
+                base: BaseCacheStats {
+                    requests: 0,
+                    queries,
+                    hits,
+                },
+                ..PrefixCacheStats::default()
+            },
+            samples: vec![
+                Sample {
+                    kind: 0,
+                    name: "prompt_tokens_total".to_owned(),
+                    labels: Default::default(),
+                    value: prompt_delta as f64,
+                },
+                Sample {
+                    kind: 0,
+                    name: "generation_tokens_total".to_owned(),
+                    labels: Default::default(),
+                    value: gen_delta as f64,
+                },
+            ],
+            ..SchedulerStats::default()
+        };
+        target.scheduler(at, &make_report(42, 128, 9, 64, 120, 1));
+        assert_eq!(exposed("generation_tokens_total"), Some(42.0));
+        assert_eq!(exposed("prompt_tokens_total"), Some(128.0));
+        assert_eq!(exposed("hlse_scheduler_steps_total"), Some(9.0));
+        assert_eq!(exposed("hlse_prefix_cache_hit_tokens_total"), Some(64.0));
+        assert_eq!(
+            exposed("hlse_prefix_cache_queried_tokens_total"),
+            Some(120.0)
+        );
+        assert_eq!(
+            exposed("hlse_scheduler_preempted_requests_total"),
+            Some(1.0)
+        );
+
+        // Stress concurrent engine increments + periodic `Output::Stats` folds + `/metrics`
+        // scrapes: exposed `generation_tokens_total` must be strictly monotonic and never exceed
+        // the true atomic counter (zero transient double-count spikes).
+        let done = Arc::new(AtomicBool::new(false));
+        let rounds = 40_u64;
+        let tokens_per_round = 25_u64;
+        std::thread::scope(|scope| {
+            let scraper_store = recorder.store().clone();
+            let scraper_page = Arc::clone(&engine_page);
+            let scraper_done = Arc::clone(&done);
+            let scraper = scope.spawn(move || {
+                let mut prev = 42.0_f64;
+                while !scraper_done.load(Ordering::Acquire) {
+                    let rows: Vec<serde_json::Value> =
+                        serde_json::from_slice(&scraper_store.prometheus_snapshot_json()).unwrap();
+                    let upper =
+                        scraper_page.load(live::GENERATION_TOKENS, Ordering::Acquire) as f64;
+                    if let Some(cur) = rows
+                        .iter()
+                        .find(|row| {
+                            row["name"] == "generation_tokens_total"
+                                && row["labels"]["replica"] == "0"
+                                && row["labels"]["scheduler"] == "0"
+                        })
+                        .and_then(|row| row["value"].as_f64())
+                    {
+                        assert!(
+                            cur >= prev,
+                            "counter regressed across fold: {prev} -> {cur}"
+                        );
+                        assert!(
+                            cur <= upper,
+                            "counter double-counted across fold: exposed={cur} > live={upper}"
+                        );
+                        prev = cur;
+                    }
+                }
+            });
+
+            for round in 1..=rounds {
+                for _ in 0..tokens_per_round {
+                    engine_page.fetch_add(live::GENERATION_TOKENS, 1, Ordering::Release);
+                }
+                engine_page.store(live::STEPS, 9 + round, Ordering::Release);
+                target.scheduler(at, &make_report(tokens_per_round, 0, 9 + round, 0, 0, 0));
+            }
+            done.store(true, Ordering::Release);
+            scraper.join().unwrap();
+        });
+
+        let expected_gen = 42.0 + (rounds * tokens_per_round) as f64;
+        assert_eq!(exposed("generation_tokens_total"), Some(expected_gen));
+        assert_eq!(
+            exposed("hlse_scheduler_steps_total"),
+            Some((9 + rounds) as f64)
+        );
+        let span = Duration::from_secs(60);
+        assert_eq!(
+            recorder
+                .store()
+                .stats()
+                .series("generation_tokens_total")
+                .label("replica", "0")
+                .label("scheduler", "0")
+                .window(span)
+                .sum(),
+            Some(expected_gen)
+        );
+        assert_eq!(
+            recorder
+                .store()
+                .stats()
+                .series("hlse_scheduler_steps_total")
+                .label("replica", "0")
+                .label("scheduler", "0")
+                .window(span)
+                .sum(),
+            Some((9 + rounds) as f64)
+        );
+
+        // Late-attach path: a target that already folded stats before its `AtomicPage` attaches
+        // must subtract its `pre_attach` baseline so `/metrics` never double-counts.
+        let late = recorder.target();
+        let at1 = Scheduler {
+            replica: 1,
+            scheduler: 0,
+        };
+        let late_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+        late_page.fetch_add(live::GENERATION_TOKENS, 50, Ordering::Release);
+        late.scheduler(at1, &make_report(50, 0, 0, 0, 0, 0));
+        let late_daemon =
+            Arc::new(AtomicPage::open(&late_page.descriptor().unwrap(), live::SLOTS).unwrap());
+        late.attach_live_page(at1, late_daemon);
+        late_page.fetch_add(live::GENERATION_TOKENS, 15, Ordering::Release);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+        let late_val = rows
+            .iter()
+            .find(|row| {
+                row["name"] == "generation_tokens_total"
+                    && row["labels"]["replica"] == "1"
+                    && row["labels"]["scheduler"] == "0"
+            })
+            .and_then(|row| row["value"].as_f64());
+        assert_eq!(late_val, Some(65.0));
+    }
+
+    /// Epoch switchover with overlapping local `AtomicPage` targets sums gauges and counters
+    /// seamlessly (`old + new`), preserves unfolded counters on `old.retire()` while `new` lives,
+    /// and removes the series cleanly once the surviving `new` target retires.
+    #[test]
+    fn live_atomic_page_epoch_handover_preserves_counters_without_drop_or_double_count() {
+        use proto::report::live;
+        use service::AtomicPage;
+
+        let recorder = recorder();
+        let old = recorder.target();
+        let new = recorder.target();
+        let at = Scheduler {
+            replica: 0,
+            scheduler: 0,
+        };
+
+        let old_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+        let new_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+        old.attach_live_page(
+            at,
+            Arc::new(AtomicPage::open(&old_page.descriptor().unwrap(), live::SLOTS).unwrap()),
+        );
+
+        let exposed = |name: &str| -> Option<f64> {
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+            rows.iter()
+                .find(|row| {
+                    row["name"] == name
+                        && row["labels"]["replica"] == "0"
+                        && row["labels"]["scheduler"] == "0"
+                })
+                .and_then(|row| row["value"].as_f64())
+        };
+
+        // Predecessor serving steady state.
+        old_page.fetch_add(live::GENERATION_TOKENS, 100, Ordering::Release);
+        old_page.store(live::NUM_RUNNING_REQS, 16, Ordering::Release);
+        old_page.store(live::NUM_WAITING_REQS, 2, Ordering::Release);
+        old_page.store(live::BATCHES_IN_FLIGHT, 3, Ordering::Release);
+        assert_eq!(exposed("generation_tokens_total"), Some(100.0));
+        assert_eq!(exposed("num_requests_running"), Some(16.0));
+        assert_eq!(exposed("hlse_scheduler_batches_in_flight"), Some(3.0));
+
+        // Successor comes up empty (`Parked`): metrics stay completely continuous.
+        new.attach_live_page(
+            at,
+            Arc::new(AtomicPage::open(&new_page.descriptor().unwrap(), live::SLOTS).unwrap()),
+        );
+        assert_eq!(exposed("generation_tokens_total"), Some(100.0));
+        assert_eq!(exposed("num_requests_running"), Some(16.0));
+        assert_eq!(exposed("num_requests_waiting"), Some(2.0));
+
+        // Mid-drain overlap: both targets advance tokens and split running requests.
+        old_page.fetch_add(live::GENERATION_TOKENS, 30, Ordering::Release);
+        old_page.store(live::NUM_RUNNING_REQS, 6, Ordering::Release);
+        old_page.store(live::BATCHES_IN_FLIGHT, 1, Ordering::Release);
+        new_page.fetch_add(live::GENERATION_TOKENS, 20, Ordering::Release);
+        new_page.store(live::NUM_RUNNING_REQS, 10, Ordering::Release);
+        new_page.store(live::BATCHES_IN_FLIGHT, 2, Ordering::Release);
+        assert_eq!(exposed("generation_tokens_total"), Some(150.0));
+        assert_eq!(exposed("num_requests_running"), Some(16.0));
+        assert_eq!(exposed("hlse_scheduler_batches_in_flight"), Some(3.0));
+
+        // Drain finishes and predecessor retires even without a final `Output::Stats`: counter
+        // carries 130 seamlessly onto successor so `/metrics` never dips or double-counts.
+        old_page.store(live::NUM_RUNNING_REQS, 0, Ordering::Release);
+        old_page.store(live::NUM_WAITING_REQS, 0, Ordering::Release);
+        old_page.store(live::BATCHES_IN_FLIGHT, 0, Ordering::Release);
+        new_page.store(live::NUM_RUNNING_REQS, 16, Ordering::Release);
+        new_page.store(live::NUM_WAITING_REQS, 1, Ordering::Release);
+        old.retire();
+        assert_eq!(exposed("generation_tokens_total"), Some(150.0));
+        assert_eq!(exposed("num_requests_running"), Some(16.0));
+        assert_eq!(exposed("num_requests_waiting"), Some(1.0));
+        assert_eq!(exposed("hlse_scheduler_batches_in_flight"), Some(2.0));
+
+        // Successor keeps generating tokens from the carried baseline.
+        new_page.fetch_add(live::GENERATION_TOKENS, 40, Ordering::Release);
+        assert_eq!(exposed("generation_tokens_total"), Some(190.0));
+
+        // Once the surviving successor retires, both counters and gauges leave `/metrics`.
+        new.retire();
+        assert_eq!(exposed("generation_tokens_total"), None);
+        assert_eq!(exposed("num_requests_running"), None);
+        assert_eq!(exposed("num_requests_waiting"), None);
+        assert_eq!(exposed("hlse_scheduler_batches_in_flight"), None);
+    }
+
+    /// Cross-revision epoch retirement (e.g. `TEP4 -> TP4 -> TEP4`) must keep all Prometheus
+    /// monotonic counters (such as `hlse_request_imports_total` and `hlse_batches_total`) strictly
+    /// monotonic on replicas with a surviving successor engine while still dropping retired
+    /// gauges and cleaning up all series when the final engine on the replica shuts down.
+    #[test]
+    fn cross_revision_epoch_retirement_preserves_monotonic_counters_on_surviving_replicas() {
+        struct Manual(std::sync::Mutex<SystemTime>);
+        impl crate::observation::Clock for Manual {
+            fn now(&self) -> SystemTime {
+                *service::lock(&self.0)
+            }
+        }
+
+        let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+        let clock = Arc::new(Manual(std::sync::Mutex::new(origin)));
+        let tick = |secs: u64| {
+            *service::lock(&clock.0) = origin + Duration::from_secs(secs);
+        };
+        let store = Store::new(
+            Arc::clone(&clock) as Arc<dyn crate::observation::Clock>,
+            Retention::default(),
+        )
+        .unwrap();
+        let recorder = Recorder::new(store, 1);
+        let at0 = Scheduler {
+            replica: 0,
+            scheduler: 0,
+        };
+        let exposed = |name: &str| -> Option<f64> {
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
+            rows.iter()
+                .find(|row| {
+                    row["name"] == name
+                        && row["labels"]["replica"] == "0"
+                        && row["labels"]["scheduler"] == "0"
+                })
+                .and_then(|row| row["value"].as_f64())
+        };
+
+        let epoch1 = recorder.target();
+        let epoch2 = recorder.target();
+        let epoch3 = recorder.target();
+
+        // Epoch 1 (rev 1) imports 62 requests and runs 10 batches.
+        tick(1);
+        epoch1.scheduler(
+            at0,
+            &SchedulerStats {
+                revision: 1,
+                num_running_reqs: 64,
+                imports: 62,
+                batch_count: 10,
+                ..SchedulerStats::default()
+            },
+        );
+        assert_eq!(exposed("hlse_request_imports_total"), Some(62.0));
+        assert_eq!(exposed("hlse_batches_total"), Some(10.0));
+
+        // Epoch 2 (rev 2) takes over without importing any requests yet, then epoch 1 retires.
+        // Monotonic counters MUST NOT step backward (-62 regression guard).
+        tick(2);
+        epoch2.scheduler(
+            at0,
+            &SchedulerStats {
+                revision: 2,
+                num_running_reqs: 64,
+                imports: 0,
+                batch_count: 5,
+                ..SchedulerStats::default()
+            },
+        );
+        tick(3);
+        epoch1.retire();
+        assert_eq!(exposed("hlse_request_imports_total"), Some(62.0));
+        assert_eq!(exposed("hlse_batches_total"), Some(15.0));
+
+        // Epoch 2 imports 14 more requests, then Epoch 3 (rev 3) takes over and Epoch 2 retires.
+        tick(4);
+        epoch2.scheduler(
+            at0,
+            &SchedulerStats {
+                revision: 2,
+                num_running_reqs: 32,
+                imports: 14,
+                batch_count: 3,
+                ..SchedulerStats::default()
+            },
+        );
+        tick(5);
+        epoch3.scheduler(
+            at0,
+            &SchedulerStats {
+                revision: 3,
+                num_running_reqs: 32,
+                imports: 8,
+                batch_count: 2,
+                ..SchedulerStats::default()
+            },
+        );
+        tick(6);
+        epoch2.retire();
+        assert_eq!(exposed("hlse_request_imports_total"), Some(84.0));
+        assert_eq!(exposed("hlse_batches_total"), Some(20.0));
+
+        // When the final surviving target on replica 0 shuts down, inherited counters leave
+        // `/metrics` cleanly while SQL history keeps every revision's buckets.
+        tick(7);
+        epoch3.retire();
+        assert_eq!(exposed("hlse_request_imports_total"), None);
+        assert_eq!(exposed("hlse_batches_total"), None);
+        assert_eq!(
+            recorder
+                .store()
+                .stats()
+                .series("hlse_request_imports_total")
+                .label("replica", "0")
+                .window(Duration::from_secs(60))
+                .sum(),
+            Some(84.0)
+        );
     }
 }

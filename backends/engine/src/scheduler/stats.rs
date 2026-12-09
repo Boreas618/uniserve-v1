@@ -20,10 +20,11 @@
 //! copy and host time.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::batch::{BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput};
-use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats};
+use proto::report::{DomainSchedulerStats, ForwardStats, Pages, SchedulerStats, live};
 use proto::request::RequestId;
 use storage::runtime;
 
@@ -51,14 +52,45 @@ pub(super) fn empty() -> SchedulerStats {
 }
 
 impl Scheduler {
+    /// Mirrors live gauges, cumulative `steps`, and any pending prefix-cache hit delta into the
+    /// scheduler's shared-memory [`service::AtomicPage`] (~2 ns atomic stores, zero IPC).
+    pub(super) fn sync_live_counters(&mut self) {
+        let Some(page) = &self.obs.live_page else {
+            return;
+        };
+        let hits = self.obs.stats.prefix_cache_stats.base.hits;
+        let delta_hits = hits.saturating_sub(self.obs.live_synced_prefix_hits);
+        if delta_hits > 0 {
+            self.obs.live_synced_prefix_hits = hits;
+            page.fetch_add(live::PREFIX_CACHE_HIT_TOKENS, delta_hits, Ordering::Relaxed);
+        }
+        page.store(
+            live::NUM_RUNNING_REQS,
+            self.serving.held().len() as u64,
+            Ordering::Relaxed,
+        );
+        page.store(
+            live::NUM_WAITING_REQS,
+            self.requests.waiting.len() as u64,
+            Ordering::Relaxed,
+        );
+        page.store(
+            live::BATCHES_IN_FLIGHT,
+            self.batches_in_flight(),
+            Ordering::Relaxed,
+        );
+        page.store(live::STEPS, self.exec.step, Ordering::Relaxed);
+    }
+
     /// Updates the interval's peak batches in flight after a group admits a batch to its
     /// executor (`Scheduler::submit_queued`).
     pub(super) fn record_batches_in_flight(&mut self) {
-        self.obs.stats.peak_batches_in_flight = self
-            .obs
-            .stats
-            .peak_batches_in_flight
-            .max(self.batches_in_flight());
+        let in_flight = self.batches_in_flight();
+        self.obs.stats.peak_batches_in_flight =
+            self.obs.stats.peak_batches_in_flight.max(in_flight);
+        if let Some(page) = &self.obs.live_page {
+            page.store(live::BATCHES_IN_FLIGHT, in_flight, Ordering::Relaxed);
+        }
     }
 
     /// Counts a batch passed to its executor: one more batch submitted, and its calls launched in
@@ -128,6 +160,13 @@ impl Scheduler {
         add(&mut stats.worker_exec_us, timing.device_us);
         add(&mut stats.batch_roundtrip_us, roundtrip);
         self.count_observed(output);
+        if let Some(page) = &self.obs.live_page {
+            page.store(
+                live::BATCHES_IN_FLIGHT,
+                self.batches_in_flight(),
+                Ordering::Relaxed,
+            );
+        }
     }
 
     /// Joins what the workers observed while they ran a batch to the interval: its forwards'
@@ -213,16 +252,39 @@ impl Scheduler {
         stats.max_queue_wait_us = stats.max_queue_wait_us.max(waited);
         add(&mut stats.resumed_tokens, resumed);
         add(&mut stats.prefix_cache_stats.base.queries, query);
+        if let Some(page) = &self.obs.live_page {
+            if query > 0 {
+                page.fetch_add(live::PREFIX_CACHE_QUERIED_TOKENS, query, Ordering::Relaxed);
+            }
+            page.store(
+                live::NUM_RUNNING_REQS,
+                self.serving.held().len() as u64,
+                Ordering::Relaxed,
+            );
+            page.store(
+                live::NUM_WAITING_REQS,
+                self.requests.waiting.len() as u64,
+                Ordering::Relaxed,
+            );
+        }
     }
 
     /// Counts the positions of request `id`'s record (a continuation's previous lives reached
-    /// them) that its admission's hit did not find, which it computes again
-    /// (`recomputed_tokens`): called once, when the request is scheduled and its hit is known.
+    /// them) that neither its prefix-cache hit nor an in-place adoption / KV import preserved,
+    /// which this engine must compute again (`recomputed_tokens`): called once on the request's
+    /// first `Next` before any local forward step runs, when `serving.view(id).computed` holds
+    /// the exact positions already present in KV.
     pub(super) fn count_recomputed(&mut self, id: RequestId) {
         let Some(entry) = self.requests.get(&id) else {
             return;
         };
-        let recomputed = recorded_position(entry).saturating_sub(entry.binding.cached);
+        let already_computed = self
+            .serving
+            .view(id.0)
+            .and_then(|view| u32::try_from(view.computed).ok())
+            .unwrap_or(0);
+        let preserved = entry.binding.cached.max(already_computed);
+        let recomputed = recorded_position(entry).saturating_sub(preserved);
         add(&mut self.obs.stats.recomputed_tokens, u64::from(recomputed));
     }
 
@@ -241,10 +303,25 @@ impl Scheduler {
 
         // A continuation (a resumed or handed-off request) carries what its earlier lives
         // generated, and the life that committed the first of them counted the prompt.
-        if entry.delivery.count_prompt_once() {
-            add(&mut self.obs.committed.prompt, entry.prompt.len() as u64);
+        let prompt = entry
+            .delivery
+            .count_prompt_once()
+            .then_some(entry.prompt.len() as u64);
+        if let Some(prompt) = prompt {
+            add(&mut self.obs.committed.prompt, prompt);
         }
-        add(&mut self.obs.committed.generation, tokens as u64);
+        let generated = tokens as u64;
+        add(&mut self.obs.committed.generation, generated);
+        if let Some(page) = &self.obs.live_page {
+            if let Some(prompt) = prompt
+                && prompt > 0
+            {
+                page.fetch_add(live::PROMPT_TOKENS, prompt, Ordering::Relaxed);
+            }
+            if generated > 0 {
+                page.fetch_add(live::GENERATION_TOKENS, generated, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Counts a handoff's import the buffer pool answered: `Some(blocks)` for one that filled
@@ -264,6 +341,9 @@ impl Scheduler {
     /// its record, to be resumed.
     pub(super) fn count_preempted(&mut self) {
         add(&mut self.obs.stats.preempted_requests, 1);
+        if let Some(page) = &self.obs.live_page {
+            page.fetch_add(live::PREEMPTED_REQUESTS, 1, Ordering::Relaxed);
+        }
     }
 
     /// Counts `blocks` cached blocks evicted from an arena of this scheduler's.
@@ -348,6 +428,11 @@ impl Scheduler {
     /// `num_running_reqs` immediately rather than skewing across independent report periods.
     pub(super) fn publish_stats_now(&mut self, now: Instant) {
         self.obs.stats_dirty = false;
+        // Flush any unmirrored interval deltas (e.g. prefix-cache hits) to `live_page` before
+        // rolling `self.obs.stats` over so the page's monotonic totals stay strictly aligned with
+        // the outgoing `Output::Stats` report.
+        self.sync_live_counters();
+        self.obs.live_synced_prefix_hits = 0;
 
         // The interval's counts leave in the report; the lifetime values carry into the next.
         let mut report = std::mem::replace(&mut self.obs.stats, empty());

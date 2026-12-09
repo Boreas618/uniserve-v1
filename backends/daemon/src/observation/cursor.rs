@@ -174,15 +174,14 @@ impl Cursor {
                 if std::mem::replace(read, true) {
                     return false;
                 }
-                self.core.read_stats_current(|table| {
-                    table.prometheus_rows(|name, instrument, labels, revision, bucket| {
+                self.core
+                    .visit_prometheus_rows(|name, instrument, labels, revision, bucket| {
                         let mut alone = true;
                         write_stat_row_json(
                             rest, &mut alone, name, instrument, labels, revision, bucket,
                         );
                         ends.push_back(rest.len());
                     });
-                });
                 true
             }
             Source::Events {

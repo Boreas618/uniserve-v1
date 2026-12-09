@@ -608,6 +608,13 @@ impl Scheduler {
         self.policy.ordinal = ordinal;
     }
 
+    /// Attaches a shared-memory lock-free [`service::AtomicPage`] mirrored on every step so a
+    /// local daemon serves real-time counters and gauges on `/metrics` with zero IPC latency.
+    pub(crate) fn set_live_page(&mut self, page: Arc<service::AtomicPage>) {
+        self.obs.live_page = Some(page);
+        self.sync_live_counters();
+    }
+
     /// Hashes the chains and block digests of waiting prompts on `threads` threads beside the
     /// scheduler's ([`chains::threads`] sizes them).
     pub(crate) fn hash_prompts_on(&mut self, threads: std::num::NonZeroUsize) {
@@ -950,6 +957,7 @@ impl Scheduler {
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());
+        self.sync_live_counters();
     }
 
     /// Single authoritative completion dispatcher shared by both [`Scheduler::step`] and
@@ -1105,6 +1113,7 @@ impl Scheduler {
         }
         self.reply_at_boundary();
         self.obs.report_idle(self.requests.is_idle());
+        self.sync_live_counters();
         let now = self.clock.now();
         if now >= self.stats_due() && self.block_events_observed() {
             self.close_block_event(&BlockEvent::Flush);

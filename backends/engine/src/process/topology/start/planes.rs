@@ -373,6 +373,9 @@ pub(crate) struct Observability {
     pub(crate) kernel_records: Arc<crate::profiling::kernel_records::KernelRecords>,
     /// Epoch-owned NVTX range switch read by workers and updated on `Tune`.
     pub(crate) nvtx_ranges: Arc<AtomicBool>,
+    /// Shared-memory lock-free atomic counter pages mirrored by each scheduler thread (in
+    /// scheduler index order; empty for peers or when `memfd_create` is unavailable).
+    pub(crate) live_pages: Vec<Arc<service::AtomicPage>>,
 }
 
 impl Observability {
@@ -388,6 +391,7 @@ impl Observability {
             markers: None,
             kernel_records: Arc::new(crate::profiling::kernel_records::KernelRecords::new()),
             nvtx_ranges: Arc::new(AtomicBool::new(config.profiling.nvtx_ranges)),
+            live_pages: Vec::new(),
         }
     }
 
@@ -408,6 +412,7 @@ impl Observability {
             probing: _,
             kernel_records: _,
             nvtx_ranges: _,
+            live_pages: _,
         } = self;
         // The counters record the streams the workers issue on, and stop before they close. The
         // engine's handles of those streams go with them: each stream is destroyed with its last

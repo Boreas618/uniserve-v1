@@ -241,6 +241,7 @@ pub(super) fn start_peer(
             markers,
             kernel_records,
             nvtx_ranges,
+            live_pages: Vec::new(),
         },
     })
 }
