@@ -654,7 +654,7 @@ impl Recorder {
         self.note(name, labels);
     }
 
-    /// Records a counter belonging to the 6 live-page slots (`LIVE_COUNTERS[slot_idx]`): into
+    /// Records a counter belonging to the live-page slots (`LIVE_COUNTERS[slot_idx]`): into
     /// historical buckets only when this target already publishes live counts via
     /// [`service::AtomicPage`], or into both live and historical storage (recording `pre_attach`)
     /// otherwise.
@@ -906,7 +906,7 @@ impl Recorder {
             self.domain(&labels, revision, domain);
         }
         if let Some(worker) = &stats.worker_forward_stats {
-            self.worker(&labels, revision, worker);
+            self.worker((&labels, revision), worker, is_live, &occ);
         }
     }
 
@@ -972,8 +972,26 @@ impl Recorder {
         }
     }
 
-    fn worker(&self, labels: &Labels, revision: u64, worker: &ForwardStats) {
+    fn worker(
+        &self,
+        (labels, revision): (&Labels, u64),
+        worker: &ForwardStats,
+        is_live: bool,
+        occ: &QueueOccupancy,
+    ) {
         let seconds = |us: u64| us as f64 * 1e-6;
+
+        // Live-page-backed speculative verification counters: routed to history-only when a local
+        // `AtomicPage` is active on this target so `/metrics` never double-counts across fold
+        // boundaries.
+        for (slot_idx, delta) in [
+            (6, worker.spec_verify_committed_tokens),
+            (7, worker.spec_verify_rows),
+            (8, worker.spec_verify_accepted_tokens),
+            (9, worker.spec_verify_draft_tokens),
+        ] {
+            self.add_live_counter(slot_idx, (labels, revision), delta, is_live, occ);
+        }
 
         for (name, delta) in [
             (
@@ -1016,24 +1034,8 @@ impl Recorder {
                 worker.text_decode_position_relay_misses as f64,
             ),
             (
-                "hlse_spec_verify_rows_total",
-                worker.spec_verify_rows as f64,
-            ),
-            (
-                "hlse_spec_verify_draft_tokens_total",
-                worker.spec_verify_draft_tokens as f64,
-            ),
-            (
-                "hlse_spec_verify_accepted_tokens_total",
-                worker.spec_verify_accepted_tokens as f64,
-            ),
-            (
                 "hlse_spec_verify_rejected_tokens_total",
                 worker.spec_verify_rejected_tokens as f64,
-            ),
-            (
-                "hlse_spec_verify_committed_tokens_total",
-                worker.spec_verify_committed_tokens as f64,
             ),
             (
                 "hlse_module_crossings_total",
@@ -2091,6 +2093,12 @@ mod tests {
         };
 
         // Real-time atomic updates appear immediately on `/metrics` with zero `Output::Stats` IPC.
+        // Speculative verification counters remain absent while zero (non-speculative models).
+        assert_eq!(exposed("hlse_spec_verify_committed_tokens_total"), None);
+        assert_eq!(exposed("hlse_spec_verify_rows_total"), None);
+        assert_eq!(exposed("hlse_spec_verify_accepted_tokens_total"), None);
+        assert_eq!(exposed("hlse_spec_verify_draft_tokens_total"), None);
+
         engine_page.fetch_add(live::GENERATION_TOKENS, 42, Ordering::Release);
         engine_page.fetch_add(live::PROMPT_TOKENS, 128, Ordering::Release);
         engine_page.store(live::NUM_RUNNING_REQS, 12, Ordering::Release);
@@ -2100,6 +2108,10 @@ mod tests {
         engine_page.fetch_add(live::PREFIX_CACHE_HIT_TOKENS, 64, Ordering::Release);
         engine_page.fetch_add(live::PREFIX_CACHE_QUERIED_TOKENS, 120, Ordering::Release);
         engine_page.fetch_add(live::PREEMPTED_REQUESTS, 1, Ordering::Release);
+        engine_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 18, Ordering::Release);
+        engine_page.fetch_add(live::SPEC_VERIFY_ROWS, 5, Ordering::Release);
+        engine_page.fetch_add(live::SPEC_VERIFY_ACCEPTED_TOKENS, 13, Ordering::Release);
+        engine_page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, 20, Ordering::Release);
 
         assert_eq!(exposed("generation_tokens_total"), Some(42.0));
         assert_eq!(exposed("prompt_tokens_total"), Some(128.0));
@@ -2118,46 +2130,71 @@ mod tests {
             exposed("hlse_scheduler_preempted_requests_total"),
             Some(1.0)
         );
+        assert_eq!(
+            exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(18.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_rows_total"), Some(5.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_accepted_tokens_total"),
+            Some(13.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_draft_tokens_total"), Some(20.0));
 
         // First `Output::Stats` folds the exact interval deltas into historical SQL buckets while
         // `/metrics` remains exact (zero double-counting).
-        let make_report = |gen_delta: u64,
-                           prompt_delta: u64,
-                           steps: u64,
-                           hits: u64,
-                           queries: u64,
-                           preempted: u64| SchedulerStats {
-            revision: 7,
-            num_running_reqs: 12,
-            num_waiting_reqs: 3,
-            batches_in_flight: 2,
-            steps,
-            preempted_requests: preempted,
-            prefix_cache_stats: PrefixCacheStats {
-                base: BaseCacheStats {
-                    requests: 0,
-                    queries,
-                    hits,
+        let make_report =
+            |gen_delta: u64,
+             prompt_delta: u64,
+             steps: u64,
+             hits: u64,
+             queries: u64,
+             preempted: u64,
+             spec: Option<(u64, u64, u64, u64)>| SchedulerStats {
+                revision: 7,
+                num_running_reqs: 12,
+                num_waiting_reqs: 3,
+                batches_in_flight: 2,
+                steps,
+                preempted_requests: preempted,
+                prefix_cache_stats: PrefixCacheStats {
+                    base: BaseCacheStats {
+                        requests: 0,
+                        queries,
+                        hits,
+                    },
+                    ..PrefixCacheStats::default()
                 },
-                ..PrefixCacheStats::default()
-            },
-            samples: vec![
-                Sample {
-                    kind: 0,
-                    name: "prompt_tokens_total".to_owned(),
-                    labels: Default::default(),
-                    value: prompt_delta as f64,
-                },
-                Sample {
-                    kind: 0,
-                    name: "generation_tokens_total".to_owned(),
-                    labels: Default::default(),
-                    value: gen_delta as f64,
-                },
-            ],
-            ..SchedulerStats::default()
-        };
-        target.scheduler(at, &make_report(42, 128, 9, 64, 120, 1));
+                worker_forward_stats: spec.map(|(committed, rows, accepted, drafts)| {
+                    ForwardStats {
+                        spec_verify_committed_tokens: committed,
+                        spec_verify_rows: rows,
+                        spec_verify_accepted_tokens: accepted,
+                        spec_verify_draft_tokens: drafts,
+                        spec_verify_rejected_tokens: drafts.saturating_sub(accepted),
+                        ..ForwardStats::default()
+                    }
+                }),
+                samples: vec![
+                    Sample {
+                        kind: 0,
+                        name: "prompt_tokens_total".to_owned(),
+                        labels: Default::default(),
+                        value: prompt_delta as f64,
+                    },
+                    Sample {
+                        kind: 0,
+                        name: "generation_tokens_total".to_owned(),
+                        labels: Default::default(),
+                        value: gen_delta as f64,
+                    },
+                ],
+                ..SchedulerStats::default()
+            };
+        target.scheduler(
+            at,
+            &make_report(42, 128, 9, 64, 120, 1, Some((18, 5, 13, 20))),
+        );
         assert_eq!(exposed("generation_tokens_total"), Some(42.0));
         assert_eq!(exposed("prompt_tokens_total"), Some(128.0));
         assert_eq!(exposed("hlse_scheduler_steps_total"), Some(9.0));
@@ -2170,24 +2207,47 @@ mod tests {
             exposed("hlse_scheduler_preempted_requests_total"),
             Some(1.0)
         );
+        assert_eq!(
+            exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(18.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_rows_total"), Some(5.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_accepted_tokens_total"),
+            Some(13.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_draft_tokens_total"), Some(20.0));
+        assert_eq!(exposed("hlse_spec_verify_rejected_tokens_total"), Some(7.0));
+        assert_eq!(
+            exposed("hlse_spec_decode_accepted_length"),
+            Some(18.0 / 5.0)
+        );
 
         // Stress concurrent engine increments + periodic `Output::Stats` folds + `/metrics`
-        // scrapes: exposed `generation_tokens_total` must be strictly monotonic and never exceed
-        // the true atomic counter (zero transient double-count spikes).
+        // scrapes: exposed counters must be strictly monotonic and never exceed the true atomic
+        // counter (zero transient double-count spikes).
         let done = Arc::new(AtomicBool::new(false));
         let rounds = 40_u64;
         let tokens_per_round = 25_u64;
+        let spec_committed_per_round = 12_u64;
+        let spec_rows_per_round = 3_u64;
+        let spec_accepted_per_round = 9_u64;
+        let spec_drafts_per_round = 12_u64;
         std::thread::scope(|scope| {
             let scraper_store = recorder.store().clone();
             let scraper_page = Arc::clone(&engine_page);
             let scraper_done = Arc::clone(&done);
             let scraper = scope.spawn(move || {
-                let mut prev = 42.0_f64;
+                let mut prev_gen = 42.0_f64;
+                let mut prev_spec = 18.0_f64;
                 while !scraper_done.load(Ordering::Acquire) {
                     let rows: Vec<serde_json::Value> =
                         serde_json::from_slice(&scraper_store.prometheus_snapshot_json()).unwrap();
-                    let upper =
+                    let upper_gen =
                         scraper_page.load(live::GENERATION_TOKENS, Ordering::Acquire) as f64;
+                    let upper_spec = scraper_page
+                        .load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire)
+                        as f64;
                     if let Some(cur) = rows
                         .iter()
                         .find(|row| {
@@ -2198,14 +2258,33 @@ mod tests {
                         .and_then(|row| row["value"].as_f64())
                     {
                         assert!(
-                            cur >= prev,
-                            "counter regressed across fold: {prev} -> {cur}"
+                            cur >= prev_gen,
+                            "counter regressed across fold: {prev_gen} -> {cur}"
                         );
                         assert!(
-                            cur <= upper,
-                            "counter double-counted across fold: exposed={cur} > live={upper}"
+                            cur <= upper_gen,
+                            "counter double-counted across fold: exposed={cur} > live={upper_gen}"
                         );
-                        prev = cur;
+                        prev_gen = cur;
+                    }
+                    if let Some(cur) = rows
+                        .iter()
+                        .find(|row| {
+                            row["name"] == "hlse_spec_verify_committed_tokens_total"
+                                && row["labels"]["replica"] == "0"
+                                && row["labels"]["scheduler"] == "0"
+                        })
+                        .and_then(|row| row["value"].as_f64())
+                    {
+                        assert!(
+                            cur >= prev_spec,
+                            "spec committed counter regressed across fold: {prev_spec} -> {cur}"
+                        );
+                        assert!(
+                            cur <= upper_spec,
+                            "spec committed counter double-counted: exposed={cur} > live={upper_spec}"
+                        );
+                        prev_spec = cur;
                     }
                 }
             });
@@ -2214,42 +2293,89 @@ mod tests {
                 for _ in 0..tokens_per_round {
                     engine_page.fetch_add(live::GENERATION_TOKENS, 1, Ordering::Release);
                 }
+                for _ in 0..spec_rows_per_round {
+                    engine_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 4, Ordering::Release);
+                    engine_page.fetch_add(live::SPEC_VERIFY_ROWS, 1, Ordering::Release);
+                    engine_page.fetch_add(live::SPEC_VERIFY_ACCEPTED_TOKENS, 3, Ordering::Release);
+                    engine_page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, 4, Ordering::Release);
+                }
                 engine_page.store(live::STEPS, 9 + round, Ordering::Release);
-                target.scheduler(at, &make_report(tokens_per_round, 0, 9 + round, 0, 0, 0));
+                target.scheduler(
+                    at,
+                    &make_report(
+                        tokens_per_round,
+                        0,
+                        9 + round,
+                        0,
+                        0,
+                        0,
+                        Some((
+                            spec_committed_per_round,
+                            spec_rows_per_round,
+                            spec_accepted_per_round,
+                            spec_drafts_per_round,
+                        )),
+                    ),
+                );
             }
             done.store(true, Ordering::Release);
             scraper.join().unwrap();
         });
 
         let expected_gen = 42.0 + (rounds * tokens_per_round) as f64;
+        let expected_spec_committed = 18.0 + (rounds * spec_committed_per_round) as f64;
+        let expected_spec_rows = 5.0 + (rounds * spec_rows_per_round) as f64;
+        let expected_spec_accepted = 13.0 + (rounds * spec_accepted_per_round) as f64;
+        let expected_spec_drafts = 20.0 + (rounds * spec_drafts_per_round) as f64;
         assert_eq!(exposed("generation_tokens_total"), Some(expected_gen));
         assert_eq!(
             exposed("hlse_scheduler_steps_total"),
             Some((9 + rounds) as f64)
         );
+        assert_eq!(
+            exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(expected_spec_committed)
+        );
+        assert_eq!(
+            exposed("hlse_spec_verify_rows_total"),
+            Some(expected_spec_rows)
+        );
+        assert_eq!(
+            exposed("hlse_spec_verify_accepted_tokens_total"),
+            Some(expected_spec_accepted)
+        );
+        assert_eq!(
+            exposed("hlse_spec_verify_draft_tokens_total"),
+            Some(expected_spec_drafts)
+        );
         let span = Duration::from_secs(60);
-        assert_eq!(
-            recorder
-                .store()
-                .stats()
-                .series("generation_tokens_total")
-                .label("replica", "0")
-                .label("scheduler", "0")
-                .window(span)
-                .sum(),
-            Some(expected_gen)
-        );
-        assert_eq!(
-            recorder
-                .store()
-                .stats()
-                .series("hlse_scheduler_steps_total")
-                .label("replica", "0")
-                .label("scheduler", "0")
-                .window(span)
-                .sum(),
-            Some((9 + rounds) as f64)
-        );
+        for (metric, expected) in [
+            ("generation_tokens_total", expected_gen),
+            ("hlse_scheduler_steps_total", (9 + rounds) as f64),
+            (
+                "hlse_spec_verify_committed_tokens_total",
+                expected_spec_committed,
+            ),
+            ("hlse_spec_verify_rows_total", expected_spec_rows),
+            (
+                "hlse_spec_verify_accepted_tokens_total",
+                expected_spec_accepted,
+            ),
+            ("hlse_spec_verify_draft_tokens_total", expected_spec_drafts),
+        ] {
+            assert_eq!(
+                recorder
+                    .store()
+                    .stats()
+                    .series(metric)
+                    .label("replica", "0")
+                    .label("scheduler", "0")
+                    .window(span)
+                    .sum(),
+                Some(expected),
+                "historical sum mismatch for {metric}"
+            );
+        }
 
         // Late-attach path: a target that already folded stats before its `AtomicPage` attaches
         // must subtract its `pre_attach` baseline so `/metrics` never double-counts.
@@ -2260,22 +2386,44 @@ mod tests {
         };
         let late_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
         late_page.fetch_add(live::GENERATION_TOKENS, 50, Ordering::Release);
-        late.scheduler(at1, &make_report(50, 0, 0, 0, 0, 0));
+        late_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 12, Ordering::Release);
+        late_page.fetch_add(live::SPEC_VERIFY_ROWS, 3, Ordering::Release);
+        late_page.fetch_add(live::SPEC_VERIFY_ACCEPTED_TOKENS, 9, Ordering::Release);
+        late_page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, 12, Ordering::Release);
+        late.scheduler(at1, &make_report(50, 0, 0, 0, 0, 0, Some((12, 3, 9, 12))));
         let late_daemon =
             Arc::new(AtomicPage::open(&late_page.descriptor().unwrap(), live::SLOTS).unwrap());
         late.attach_live_page(at1, late_daemon);
         late_page.fetch_add(live::GENERATION_TOKENS, 15, Ordering::Release);
+        late_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 7, Ordering::Release);
+        late_page.fetch_add(live::SPEC_VERIFY_ROWS, 2, Ordering::Release);
+        late_page.fetch_add(live::SPEC_VERIFY_ACCEPTED_TOKENS, 5, Ordering::Release);
+        late_page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, 8, Ordering::Release);
         let rows: Vec<serde_json::Value> =
             serde_json::from_slice(&recorder.store().prometheus_snapshot_json()).unwrap();
-        let late_val = rows
-            .iter()
-            .find(|row| {
-                row["name"] == "generation_tokens_total"
-                    && row["labels"]["replica"] == "1"
-                    && row["labels"]["scheduler"] == "0"
-            })
-            .and_then(|row| row["value"].as_f64());
-        assert_eq!(late_val, Some(65.0));
+        let late_exposed = |name: &str| {
+            rows.iter()
+                .find(|row| {
+                    row["name"] == name
+                        && row["labels"]["replica"] == "1"
+                        && row["labels"]["scheduler"] == "0"
+                })
+                .and_then(|row| row["value"].as_f64())
+        };
+        assert_eq!(late_exposed("generation_tokens_total"), Some(65.0));
+        assert_eq!(
+            late_exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(19.0)
+        );
+        assert_eq!(late_exposed("hlse_spec_verify_rows_total"), Some(5.0));
+        assert_eq!(
+            late_exposed("hlse_spec_verify_accepted_tokens_total"),
+            Some(14.0)
+        );
+        assert_eq!(
+            late_exposed("hlse_spec_verify_draft_tokens_total"),
+            Some(20.0)
+        );
     }
 
     /// Epoch switchover with overlapping local `AtomicPage` targets sums gauges and counters
@@ -2315,10 +2463,18 @@ mod tests {
 
         // Predecessor serving steady state.
         old_page.fetch_add(live::GENERATION_TOKENS, 100, Ordering::Release);
+        old_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 60, Ordering::Release);
+        old_page.fetch_add(live::SPEC_VERIFY_ROWS, 15, Ordering::Release);
+        old_page.fetch_add(live::SPEC_VERIFY_ACCEPTED_TOKENS, 45, Ordering::Release);
+        old_page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, 60, Ordering::Release);
         old_page.store(live::NUM_RUNNING_REQS, 16, Ordering::Release);
         old_page.store(live::NUM_WAITING_REQS, 2, Ordering::Release);
         old_page.store(live::BATCHES_IN_FLIGHT, 3, Ordering::Release);
         assert_eq!(exposed("generation_tokens_total"), Some(100.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(60.0)
+        );
         assert_eq!(exposed("num_requests_running"), Some(16.0));
         assert_eq!(exposed("hlse_scheduler_batches_in_flight"), Some(3.0));
 
@@ -2328,22 +2484,44 @@ mod tests {
             Arc::new(AtomicPage::open(&new_page.descriptor().unwrap(), live::SLOTS).unwrap()),
         );
         assert_eq!(exposed("generation_tokens_total"), Some(100.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(60.0)
+        );
         assert_eq!(exposed("num_requests_running"), Some(16.0));
         assert_eq!(exposed("num_requests_waiting"), Some(2.0));
 
         // Mid-drain overlap: both targets advance tokens and split running requests.
         old_page.fetch_add(live::GENERATION_TOKENS, 30, Ordering::Release);
+        old_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 18, Ordering::Release);
+        old_page.fetch_add(live::SPEC_VERIFY_ROWS, 5, Ordering::Release);
+        old_page.fetch_add(live::SPEC_VERIFY_ACCEPTED_TOKENS, 13, Ordering::Release);
+        old_page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, 20, Ordering::Release);
         old_page.store(live::NUM_RUNNING_REQS, 6, Ordering::Release);
         old_page.store(live::BATCHES_IN_FLIGHT, 1, Ordering::Release);
         new_page.fetch_add(live::GENERATION_TOKENS, 20, Ordering::Release);
+        new_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 12, Ordering::Release);
+        new_page.fetch_add(live::SPEC_VERIFY_ROWS, 4, Ordering::Release);
+        new_page.fetch_add(live::SPEC_VERIFY_ACCEPTED_TOKENS, 8, Ordering::Release);
+        new_page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, 16, Ordering::Release);
         new_page.store(live::NUM_RUNNING_REQS, 10, Ordering::Release);
         new_page.store(live::BATCHES_IN_FLIGHT, 2, Ordering::Release);
         assert_eq!(exposed("generation_tokens_total"), Some(150.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(90.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_rows_total"), Some(24.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_accepted_tokens_total"),
+            Some(66.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_draft_tokens_total"), Some(96.0));
         assert_eq!(exposed("num_requests_running"), Some(16.0));
         assert_eq!(exposed("hlse_scheduler_batches_in_flight"), Some(3.0));
 
-        // Drain finishes and predecessor retires even without a final `Output::Stats`: counter
-        // carries 130 seamlessly onto successor so `/metrics` never dips or double-counts.
+        // Drain finishes and predecessor retires even without a final `Output::Stats`: counters
+        // carry seamlessly onto successor so `/metrics` never dips or double-counts.
         old_page.store(live::NUM_RUNNING_REQS, 0, Ordering::Release);
         old_page.store(live::NUM_WAITING_REQS, 0, Ordering::Release);
         old_page.store(live::BATCHES_IN_FLIGHT, 0, Ordering::Release);
@@ -2351,17 +2529,45 @@ mod tests {
         new_page.store(live::NUM_WAITING_REQS, 1, Ordering::Release);
         old.retire();
         assert_eq!(exposed("generation_tokens_total"), Some(150.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(90.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_rows_total"), Some(24.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_accepted_tokens_total"),
+            Some(66.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_draft_tokens_total"), Some(96.0));
         assert_eq!(exposed("num_requests_running"), Some(16.0));
         assert_eq!(exposed("num_requests_waiting"), Some(1.0));
         assert_eq!(exposed("hlse_scheduler_batches_in_flight"), Some(2.0));
 
         // Successor keeps generating tokens from the carried baseline.
         new_page.fetch_add(live::GENERATION_TOKENS, 40, Ordering::Release);
+        new_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 25, Ordering::Release);
+        new_page.fetch_add(live::SPEC_VERIFY_ROWS, 7, Ordering::Release);
+        new_page.fetch_add(live::SPEC_VERIFY_ACCEPTED_TOKENS, 18, Ordering::Release);
+        new_page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, 28, Ordering::Release);
         assert_eq!(exposed("generation_tokens_total"), Some(190.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_committed_tokens_total"),
+            Some(115.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_rows_total"), Some(31.0));
+        assert_eq!(
+            exposed("hlse_spec_verify_accepted_tokens_total"),
+            Some(84.0)
+        );
+        assert_eq!(exposed("hlse_spec_verify_draft_tokens_total"), Some(124.0));
 
         // Once the surviving successor retires, both counters and gauges leave `/metrics`.
         new.retire();
         assert_eq!(exposed("generation_tokens_total"), None);
+        assert_eq!(exposed("hlse_spec_verify_committed_tokens_total"), None);
+        assert_eq!(exposed("hlse_spec_verify_rows_total"), None);
+        assert_eq!(exposed("hlse_spec_verify_accepted_tokens_total"), None);
+        assert_eq!(exposed("hlse_spec_verify_draft_tokens_total"), None);
         assert_eq!(exposed("num_requests_running"), None);
         assert_eq!(exposed("num_requests_waiting"), None);
         assert_eq!(exposed("hlse_scheduler_batches_in_flight"), None);

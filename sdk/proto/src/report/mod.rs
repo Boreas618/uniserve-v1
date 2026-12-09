@@ -42,8 +42,19 @@ pub mod live {
     pub const PREFIX_CACHE_QUERIED_TOKENS: usize = 7;
     /// Total preempted requests (`hlse_scheduler_preempted_requests_total`, monotonic counter).
     pub const PREEMPTED_REQUESTS: usize = 8;
+    /// Total speculative verification committed tokens
+    /// (`hlse_spec_verify_committed_tokens_total`, monotonic counter).
+    pub const SPEC_VERIFY_COMMITTED_TOKENS: usize = 9;
+    /// Total speculative verification rows (`hlse_spec_verify_rows_total`, monotonic counter).
+    pub const SPEC_VERIFY_ROWS: usize = 10;
+    /// Total speculative verification accepted draft tokens
+    /// (`hlse_spec_verify_accepted_tokens_total`, monotonic counter).
+    pub const SPEC_VERIFY_ACCEPTED_TOKENS: usize = 11;
+    /// Total speculative verification proposed draft tokens
+    /// (`hlse_spec_verify_draft_tokens_total`, monotonic counter).
+    pub const SPEC_VERIFY_DRAFT_TOKENS: usize = 12;
     /// Total number of `AtomicU64` slots in one scheduler's live counter page.
-    pub const SLOTS: usize = 9;
+    pub const SLOTS: usize = 13;
 }
 
 /// Cache query and hit counters for one reporting interval.

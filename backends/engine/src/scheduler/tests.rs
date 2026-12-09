@@ -3560,8 +3560,78 @@ fn live_atomic_page_mirrors_steps_gauges_and_counters_across_stats_rollovers() {
     assert_eq!(reader.load(live::NUM_WAITING_REQS, Ordering::Acquire), 0);
     assert_eq!(reader.load(live::BATCHES_IN_FLIGHT, Ordering::Acquire), 0);
 
-    // Simulate prefix-cache hits and preemption within one interval, verify immediate mirroring
-    // and exact continuity across `publish_stats_now` interval rollover.
+    // Simulate prefix-cache hits, preemption, and speculative verification within one interval,
+    // verifying immediate mirroring (and no-op on plain decodes) plus exact continuity across
+    // `publish_stats_now` interval rollover.
+    let make_verify_batch = |input_ids: Vec<i32>| ScheduleOutput {
+        id: BatchId(1),
+        group: GroupId(0),
+        function: Cow::Borrowed("verify"),
+        kernels: 0,
+        schedule: 0,
+        revision: 0,
+        copy_budget: 0,
+        shape: Shape {
+            function: Cow::Borrowed("verify"),
+            mode: StepMode::DECODE_GREEDY,
+            rows: 1,
+            tokens: input_ids.len() as u32,
+            extent: BatchExtent::None,
+        },
+        requests: vec![proto::request::RequestId(1)],
+        columns: crate::batch::Columns {
+            rows: crate::batch::Rows {
+                calls: vec![crate::batch::Row {
+                    slot: 0,
+                    function: Cow::Borrowed("verify"),
+                    cache_group: 0,
+                    rows: 0..1,
+                }],
+                query_offsets: vec![0, input_ids.len() as i32],
+                ..crate::batch::Rows::default()
+            },
+            input_ids,
+            ..crate::batch::Columns::default()
+        },
+        media: Vec::new(),
+        new_slots: Vec::new(),
+    };
+    let make_call = |tokens: Vec<u32>| crate::batch::CallOutput {
+        status: crate::batch::CallStatus::Ok,
+        error_code: None,
+        error_message: None,
+        committed: tokens.len() as u32,
+        tokens,
+        token_logprobs: Vec::new(),
+        prompt_logprobs: Vec::new(),
+        media_output: None,
+    };
+
+    // Plain decode (no drafts) counts nothing in speculative verification slots.
+    sched.count_speculation(&make_verify_batch(vec![10]), 0, &make_call(vec![11]));
+    assert_eq!(
+        reader.load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        0
+    );
+    assert_eq!(reader.load(live::SPEC_VERIFY_ROWS, Ordering::Acquire), 0);
+
+    // Verification with 4 drafts, 2 accepted + 1 bonus = 3 committed tokens.
+    let verify_batch = make_verify_batch(vec![10, 11, 12, 13, 14]);
+    sched.count_speculation(&verify_batch, 0, &make_call(vec![11, 12, 99]));
+    assert_eq!(
+        reader.load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        3
+    );
+    assert_eq!(reader.load(live::SPEC_VERIFY_ROWS, Ordering::Acquire), 1);
+    assert_eq!(
+        reader.load(live::SPEC_VERIFY_ACCEPTED_TOKENS, Ordering::Acquire),
+        2
+    );
+    assert_eq!(
+        reader.load(live::SPEC_VERIFY_DRAFT_TOKENS, Ordering::Acquire),
+        4
+    );
+
     sched.obs.stats.prefix_cache_stats.base.hits += 48;
     sched.count_preempted();
     sched.step();
@@ -3583,16 +3653,57 @@ fn live_atomic_page_mirrors_steps_gauges_and_counters_across_stats_rollovers() {
     assert_eq!(report.prefix_cache_stats.base.hits, 48);
     assert_eq!(report.preempted_requests, 1);
     assert_eq!(report.steps, reader.load(live::STEPS, Ordering::Acquire));
+    let fwd = report
+        .worker_forward_stats
+        .as_ref()
+        .expect("speculation must populate worker_forward_stats");
+    assert_eq!(fwd.spec_verify_committed_tokens, 3);
+    assert_eq!(fwd.spec_verify_rows, 1);
+    assert_eq!(fwd.spec_verify_accepted_tokens, 2);
+    assert_eq!(fwd.spec_verify_draft_tokens, 4);
+    assert_eq!(fwd.spec_verify_rejected_tokens, 2);
 
-    // Next interval adds more hits + preemption without double-counting the previous interval.
+    // Next interval adds more hits, preemption, and another verification (all 4 drafts accepted,
+    // 5 committed) without double-counting the previous interval.
     sched.obs.stats.prefix_cache_stats.base.hits += 32;
     sched.count_preempted();
+    sched.count_speculation(&verify_batch, 0, &make_call(vec![11, 12, 13, 14, 100]));
     sched.step();
     assert_eq!(
         reader.load(live::PREFIX_CACHE_HIT_TOKENS, Ordering::Acquire),
         80
     );
     assert_eq!(reader.load(live::PREEMPTED_REQUESTS, Ordering::Acquire), 2);
+    assert_eq!(
+        reader.load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        8
+    );
+    assert_eq!(reader.load(live::SPEC_VERIFY_ROWS, Ordering::Acquire), 2);
+    assert_eq!(
+        reader.load(live::SPEC_VERIFY_ACCEPTED_TOKENS, Ordering::Acquire),
+        6
+    );
+    assert_eq!(
+        reader.load(live::SPEC_VERIFY_DRAFT_TOKENS, Ordering::Acquire),
+        8
+    );
+
+    sched.publish_stats_now(now + Duration::from_secs(1));
+    let mut emitted_next = None;
+    while let Ok(out) = out_rx.try_recv() {
+        if let Output::Stats(stats) = out {
+            emitted_next = Some(stats);
+        }
+    }
+    let next_fwd = emitted_next
+        .expect("second publish_stats_now must emit Output::Stats")
+        .worker_forward_stats
+        .expect("second interval must carry only its own verification delta");
+    assert_eq!(next_fwd.spec_verify_committed_tokens, 5);
+    assert_eq!(next_fwd.spec_verify_rows, 1);
+    assert_eq!(next_fwd.spec_verify_accepted_tokens, 4);
+    assert_eq!(next_fwd.spec_verify_draft_tokens, 4);
+    assert_eq!(next_fwd.spec_verify_rejected_tokens, 0);
 }
 
 /// A lent continuation whose KV positions are preserved by zero-copy in-place adoption / import
