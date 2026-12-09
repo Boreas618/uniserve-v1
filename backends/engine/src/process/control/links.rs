@@ -129,10 +129,36 @@ impl ControlLinks {
         }
     }
 
+    /// Sends one frame to front `front`, attaching `descriptors` on local Unix sockets.
+    pub(in crate::process) fn send_with_descriptors(
+        &mut self,
+        front: usize,
+        kind: from_engine::Kind,
+        descriptors: &[std::os::fd::BorrowedFd<'_>],
+    ) {
+        let Some(Some(connection)) = self.fronts.get_mut(front) else {
+            return;
+        };
+        if let Err(error) = daemon::send_with_descriptors(connection, kind, descriptors) {
+            tracing::warn!(%error, front, "writing to a daemon front failed");
+        }
+    }
+
     /// Sends one frame to every live front.
     pub(in crate::process) fn broadcast(&mut self, kind: &from_engine::Kind) {
         for front in 0..self.fronts.len() {
             self.send(front, kind.clone(), None);
+        }
+    }
+
+    /// Sends one frame to every live front, attaching `descriptors` on local Unix sockets.
+    pub(in crate::process) fn broadcast_with_descriptors(
+        &mut self,
+        kind: &from_engine::Kind,
+        descriptors: &[std::os::fd::BorrowedFd<'_>],
+    ) {
+        for front in 0..self.fronts.len() {
+            self.send_with_descriptors(front, kind.clone(), descriptors);
         }
     }
 

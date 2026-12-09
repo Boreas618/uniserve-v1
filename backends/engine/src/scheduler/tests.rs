@@ -3536,3 +3536,165 @@ fn generation_trial_defers_immutable_publish_upcalls_and_moves_until_commit_or_r
         "kv_ro publish upcalls must allocate normally after RollbackSchedule, got {post_rollback_reqs:?}"
     );
 }
+
+#[test]
+fn live_atomic_page_mirrors_steps_gauges_and_counters_across_stats_rollovers() {
+    use std::sync::atomic::Ordering;
+
+    use proto::report::live;
+    use service::AtomicPage;
+
+    let (mut sched, mut pool, out_rx, _stamped) = make_dual_scheduler_stamped(64, 64);
+    sched.policy.config.report_period = Duration::from_secs(60);
+    sched.obs.published = Instant::now();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+    let reader = AtomicPage::open(&page.descriptor().unwrap(), live::SLOTS).unwrap();
+    sched.set_live_page(Arc::clone(&page));
+
+    let base_steps = reader.load(live::STEPS, Ordering::Acquire);
+    sched.step();
+    assert_eq!(reader.load(live::STEPS, Ordering::Acquire), base_steps + 1);
+    assert_eq!(reader.load(live::NUM_RUNNING_REQS, Ordering::Acquire), 0);
+    assert_eq!(reader.load(live::NUM_WAITING_REQS, Ordering::Acquire), 0);
+    assert_eq!(reader.load(live::BATCHES_IN_FLIGHT, Ordering::Acquire), 0);
+
+    // Simulate prefix-cache hits and preemption within one interval, verify immediate mirroring
+    // and exact continuity across `publish_stats_now` interval rollover.
+    sched.obs.stats.prefix_cache_stats.base.hits += 48;
+    sched.count_preempted();
+    sched.step();
+    assert_eq!(
+        reader.load(live::PREFIX_CACHE_HIT_TOKENS, Ordering::Acquire),
+        48
+    );
+    assert_eq!(reader.load(live::PREEMPTED_REQUESTS, Ordering::Acquire), 1);
+
+    let now = Instant::now();
+    sched.publish_stats_now(now);
+    let mut emitted = None;
+    while let Ok(out) = out_rx.try_recv() {
+        if let Output::Stats(stats) = out {
+            emitted = Some(stats);
+        }
+    }
+    let report = emitted.expect("publish_stats_now must emit Output::Stats");
+    assert_eq!(report.prefix_cache_stats.base.hits, 48);
+    assert_eq!(report.preempted_requests, 1);
+    assert_eq!(report.steps, reader.load(live::STEPS, Ordering::Acquire));
+
+    // Next interval adds more hits + preemption without double-counting the previous interval.
+    sched.obs.stats.prefix_cache_stats.base.hits += 32;
+    sched.count_preempted();
+    sched.step();
+    assert_eq!(
+        reader.load(live::PREFIX_CACHE_HIT_TOKENS, Ordering::Acquire),
+        80
+    );
+    assert_eq!(reader.load(live::PREEMPTED_REQUESTS, Ordering::Acquire), 2);
+}
+
+/// A lent continuation whose KV positions are preserved by zero-copy in-place adoption / import
+/// (with zero prefix-cache hit on a unique prompt) must report zero `recomputed_tokens`, while
+/// any unimported tail positions beyond `view.computed` are still counted accurately.
+#[test]
+fn adopted_handoff_continuation_counts_only_unpreserved_tail_as_recomputed() {
+    let run_case = |recorded_tokens: u32, lent_tokens: u32| -> u64 {
+        let (mut sched, mut pool, out_rx, stamped) = make_dual_scheduler_stamped(64, 64);
+        sched
+            .handoff
+            .transports
+            .push(storage::runtime::TransportCode(1));
+        sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+        sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+        sched.policy.config.report_period = Duration::from_secs(60);
+        sched.obs.published = Instant::now();
+        finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+        let req = proto::request::GenerationRequest {
+            request_id: proto::request::RequestId(77),
+            trace: 0,
+            prompt_token_ids: vec![9; 32],
+            multimodal_inputs: proto::request::MultimodalInputs::default(),
+            sampling: proto::request::SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: proto::request::CachePolicy {
+                resume: Some(proto::request::CacheResume {
+                    epoch: 1,
+                    request_id: 77,
+                    num_computed_tokens: recorded_tokens,
+                }),
+                ..proto::request::CachePolicy::default()
+            },
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: None,
+                session: 2,
+                owner: 99,
+                tokens: lent_tokens,
+                stored: 0,
+                root: None,
+            }),
+            extras: Default::default(),
+        };
+        sched.apply(Message::AddRequest(
+            proto::request::Request::Generation(Box::new(req)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+
+        for _ in 0..8 {
+            sched.step();
+            flush_stamped(&mut sched, &stamped);
+            let reqs = drain_requests(&mut pool);
+            if reqs.is_empty() {
+                break;
+            }
+            for (id, req) in reqs {
+                match req {
+                    Request::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                    }
+                    Request::Take { .. } => {
+                        push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                    }
+                    Request::Import { .. } => {
+                        sched.lifecycle.paused = true;
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Imported {
+                                pages: vec![Page {
+                                    arena: 0,
+                                    offset: 0,
+                                    bytes: PAGE,
+                                }],
+                            },
+                        );
+                    }
+                    Request::Commit { .. } => {
+                        push_completion(&mut pool, id, Completion::Committed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        sched.publish_stats_now(Instant::now());
+        let mut recomputed = 0_u64;
+        while let Ok(out) = out_rx.try_recv() {
+            if let Output::Stats(stats) = out {
+                recomputed += stats.recomputed_tokens;
+            }
+        }
+        recomputed
+    };
+
+    // 100% of recorded KV preserved by zero-copy handoff -> 0 recomputed tokens.
+    assert_eq!(run_case(16, 16), 0);
+    // Partial handoff (16 preserved out of 20 recorded) -> exact 4 recomputed tail tokens.
+    assert_eq!(run_case(20, 16), 4);
+}

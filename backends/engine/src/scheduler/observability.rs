@@ -42,6 +42,12 @@ pub(super) struct Observability {
     pub(super) store: Arc<crate::stats::Store>,
     /// Slot-owned probe runtime observing `Schedule::pick`, `Runner::run`, and `kv.block_event`.
     pub(super) probing: Option<Arc<crate::probes::Probing>>,
+    /// Optional shared-memory lock-free atomic counter page read directly by a local daemon on
+    /// `/metrics` scrapes (`proto::report::live`). `None` in standalone tests without a daemon.
+    pub(super) live_page: Option<Arc<service::AtomicPage>>,
+    /// Prefix-cache hit tokens already mirrored to `live_page` in the current reporting interval,
+    /// reset when `stats` rolls over in `publish_stats_now`.
+    pub(super) live_synced_prefix_hits: u64,
 }
 
 impl Observability {
@@ -63,6 +69,8 @@ impl Observability {
             aside_warned: None,
             store,
             probing,
+            live_page: None,
+            live_synced_prefix_hits: 0,
         }
     }
 

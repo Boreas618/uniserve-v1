@@ -48,7 +48,21 @@ impl MainProcess {
             error: String::new(),
         };
         tracing::info!(state = ?self.lifecycle.state(), "stating what this engine is");
-        self.broadcast(&from_engine::Kind::State(state));
+        let kind = from_engine::Kind::State(state);
+        if described {
+            let pages = self
+                .engine
+                .as_ref()
+                .map(|engine| engine.observability.live_pages.clone())
+                .unwrap_or_default();
+            let fds: Vec<std::os::fd::BorrowedFd<'_>> =
+                pages.iter().filter_map(|page| page.descriptor()).collect();
+            if fds.len() == pages.len() && !fds.is_empty() {
+                self.links.broadcast_with_descriptors(&kind, &fds);
+                return;
+            }
+        }
+        self.broadcast(&kind);
     }
 
     /// What the daemon records of this engine: the limits every request is checked against, its
@@ -718,7 +732,22 @@ impl MainProcess {
             info: self.links.announced.clone(),
             error: String::new(),
         };
-        self.send(front, from_engine::Kind::State(state), None);
+        let kind = from_engine::Kind::State(state);
+        let pages = if self.links.announced.is_some() {
+            self.engine
+                .as_ref()
+                .map(|engine| engine.observability.live_pages.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let fds: Vec<std::os::fd::BorrowedFd<'_>> =
+            pages.iter().filter_map(|page| page.descriptor()).collect();
+        if fds.len() == pages.len() && !fds.is_empty() {
+            self.links.send_with_descriptors(front, kind, &fds);
+        } else {
+            self.send(front, kind, None);
+        }
         tracing::info!(daemon = address, front, "a daemon attached to this engine");
     }
 

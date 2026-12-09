@@ -1426,6 +1426,8 @@ pub(super) fn unexpected(command: &str, reports: Response) -> String {
 enum Report {
     /// One scheduler's statistics of the last interval.
     Scheduler(Box<wire::Stats>),
+    /// Shared-memory lock-free counter pages attached by a local engine's `State` frame.
+    LivePages(Vec<Arc<service::AtomicPage>>),
     /// The main process's allocators, weights, refused routing answers and device-interface
     /// conformance.
     Process(wire::Metrics),
@@ -1438,6 +1440,7 @@ fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink
     for report in reports {
         match report {
             Report::Scheduler(report) => forward_scheduler_stats(epoch, stats, *report),
+            Report::LivePages(pages) => stats(Stats::LivePages(pages)),
             Report::Process(metrics) => {
                 stats(Stats::Memory(metrics.memory));
                 stats(Stats::Weights(metrics.weights));
@@ -1543,7 +1546,14 @@ fn handle_frame(
             let _ = reports.send(Report::Scheduler(Box::new(report)));
             Ok(())
         }
-        Some(from_engine::Kind::State(state)) => apply_announced_state(shared, state),
+        Some(from_engine::Kind::State(state)) => {
+            let live_pages = open_live_pages(&state, &descriptors);
+            apply_announced_state(shared, state)?;
+            if !live_pages.is_empty() {
+                let _ = reports.send(Report::LivePages(live_pages));
+            }
+            Ok(())
+        }
         Some(from_engine::Kind::Operated(mut operated)) => {
             // A response that arrived in parts is its parts, then the rest the `Operated` holds.
             if let Some(mut response) = response_parts.remove(&operated.id)
@@ -1674,6 +1684,37 @@ fn forward_scheduler_stats(epoch: u64, stats: &StatsSink, report: wire::Stats) {
             "the engine sent statistics without a snapshot"
         ),
     }
+}
+
+/// Maps any scheduler [`service::AtomicPage`] descriptors carried beside a local engine's `State`
+/// announcement; returns an empty vector on remote engines, peers without schedulers, or invalid
+/// descriptors without disrupting the engine link.
+fn open_live_pages(
+    state: &wire::State,
+    descriptors: &[std::os::fd::OwnedFd],
+) -> Vec<Arc<service::AtomicPage>> {
+    let Some(info) = &state.info else {
+        return Vec::new();
+    };
+    let expected = info.schedulers as usize;
+    if expected == 0 || descriptors.len() != expected {
+        return Vec::new();
+    }
+    let mut pages = Vec::with_capacity(expected);
+    for (index, fd) in descriptors.iter().enumerate() {
+        match service::AtomicPage::open(fd, proto::report::live::SLOTS) {
+            Ok(page) => pages.push(Arc::new(page)),
+            Err(error) => {
+                tracing::warn!(
+                    scheduler = index,
+                    %error,
+                    "opening scheduler live atomic counter page failed; using periodic stats"
+                );
+                return Vec::new();
+            }
+        }
+    }
+    pages
 }
 
 /// Applies an engine lifecycle announcement, and what it serves when the announcement describes

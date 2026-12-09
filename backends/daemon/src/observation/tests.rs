@@ -382,3 +382,182 @@ fn completed_probe_lines_are_phase_independent_without_double_counting() {
     assert_eq!(wide.sum(), Some(20.0));
     assert_eq!(wide.rate(), Some(10.0));
 }
+
+#[test]
+fn concurrent_writes_and_wait_free_prometheus_scrapes_are_exact_and_monotonic() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Store::new(Arc::new(System), Retention::default()).unwrap();
+    let writers = 6_usize;
+    let iters = 1_500_usize;
+    let done = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(writers + 2));
+
+    let scrape_value = |raw: &[u8], metric: &str, replica: &str| -> Option<f64> {
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(raw).unwrap();
+        rows.iter()
+            .find(|row| row["name"] == metric && row["labels"]["replica"] == replica)
+            .and_then(|row| row["value"].as_f64())
+    };
+
+    std::thread::scope(|scope| {
+        for worker in 0..writers {
+            let store = store.clone();
+            let barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                let shared = labels(&[("replica", "shared")]);
+                let own = labels(&[("replica", &worker.to_string())]);
+                let batch_labels = labels(&[("layer", "0"), ("expert", &worker.to_string())]);
+                barrier.wait();
+                for step in 0..iters {
+                    store
+                        .add("concurrent_tokens_total", &shared, 1, 1.0)
+                        .unwrap();
+                    store.add("worker_tokens_total", &own, 1, 2.0).unwrap();
+                    store
+                        .set("worker_inflight", &own, 1, (step % 17) as f64)
+                        .unwrap();
+                    store
+                        .record_counters_batch(
+                            "hlse_expert_tokens_total",
+                            1,
+                            &[(batch_labels.clone(), 3.0)],
+                        )
+                        .unwrap();
+                    if step % 25 == 0 {
+                        store
+                            .observe("worker_latency_seconds", &own, 1, 0.005)
+                            .unwrap();
+                    }
+                }
+            });
+        }
+
+        let mut scrapers = Vec::new();
+        for _ in 0..2 {
+            let store = store.clone();
+            let done = Arc::clone(&done);
+            let barrier = Arc::clone(&barrier);
+            scrapers.push(scope.spawn(move || {
+                barrier.wait();
+                let mut prev = 0.0_f64;
+                let mut scrapes = 0_usize;
+                while !done.load(Ordering::Acquire) {
+                    let raw = store.prometheus_snapshot_json();
+                    if let Some(current) = scrape_value(&raw, "concurrent_tokens_total", "shared") {
+                        assert!(
+                            current >= prev,
+                            "lock-free counter stepped backward: {prev} -> {current}"
+                        );
+                        prev = current;
+                    }
+                    scrapes += 1;
+                }
+                assert!(scrapes > 0);
+            }));
+        }
+
+        // Wait until writers finish by joining them inside a nested scope? We mark `done` once all
+        // writers hit the expected total via wait-free observation, guaranteeing scrapers overlap
+        // the full write burst.
+        let expected = (writers * iters) as f64;
+        loop {
+            let raw = store.prometheus_snapshot_json();
+            if scrape_value(&raw, "concurrent_tokens_total", "shared") == Some(expected) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Release);
+        for scraper in scrapers {
+            scraper.join().unwrap();
+        }
+    });
+
+    let expected_shared = (writers * iters) as f64;
+    let raw = store.prometheus_snapshot_json();
+    assert_eq!(
+        scrape_value(&raw, "concurrent_tokens_total", "shared"),
+        Some(expected_shared)
+    );
+    // `hlse_expert_tokens_total` stays omitted from `/metrics` while preserved in SQL `stats`.
+    let prom_rows: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        !prom_rows
+            .iter()
+            .any(|row| row["name"] == "hlse_expert_tokens_total")
+    );
+
+    let span = Duration::from_secs(60);
+    assert_eq!(
+        store
+            .stats()
+            .series("concurrent_tokens_total")
+            .label("replica", "shared")
+            .window(span)
+            .sum(),
+        Some(expected_shared)
+    );
+    assert_eq!(
+        store
+            .stats()
+            .series("worker_tokens_total")
+            .window(span)
+            .sum(),
+        Some(expected_shared * 2.0)
+    );
+    assert_eq!(
+        store
+            .stats()
+            .series("hlse_expert_tokens_total")
+            .window(span)
+            .sum(),
+        Some(expected_shared * 3.0)
+    );
+}
+
+#[test]
+fn stats_log_concurrent_usage_and_occupancy_retire_cleanly() {
+    use proto::report::SchedulerStats;
+
+    let log = log::StatsLog::default();
+    let threads = 4_usize;
+    let per_thread = 1_000_u64;
+    std::thread::scope(|scope| {
+        for idx in 0..threads {
+            let log = log.clone();
+            scope.spawn(move || {
+                for _ in 0..per_thread {
+                    log.usage(10, 3);
+                }
+                let mut stats = SchedulerStats::default();
+                stats.prefix_cache_stats.base.queries = 100;
+                stats.prefix_cache_stats.base.hits = 75;
+                stats.prefix_cache_usage = 0.5;
+                log.scheduler(idx as u32, 0, 4, 1, &stats);
+            });
+        }
+    });
+
+    let line = log.take_line(2.0);
+    assert_eq!(line.prompt_tokens, threads as u64 * per_thread * 10);
+    assert_eq!(line.generation_tokens, threads as u64 * per_thread * 3);
+    assert_eq!(line.running, threads as u64 * 4);
+    assert_eq!(line.waiting, threads as u64);
+    assert!((line.cache_usage - 0.5).abs() < 1e-9);
+    assert!((line.prefix_cache_hit_rate - 0.75).abs() < 1e-9);
+
+    // Next interval with no new reports clears both token sums and retired occupancy.
+    let idle = log.take_line(2.0);
+    assert_eq!(
+        (
+            idle.prompt_tokens,
+            idle.generation_tokens,
+            idle.running,
+            idle.waiting
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(idle.cache_usage, 0.0);
+}
