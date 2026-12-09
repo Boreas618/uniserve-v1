@@ -5,8 +5,8 @@ use std::ops::Range;
 
 use hlse::allocator::{Location, Move, Page};
 
-use super::Mirror;
-use super::index::{Cell, Change, FITS_SIZES, Trial, Windows, bits_in};
+use super::index::{Cell, Change, FITS_SIZES, Trial, Windows, bits_in, span_of};
+use super::{Mirror, TAIL_COMPACTION_CELLS};
 
 impl Mirror {
     /// Undoes what a trial changed, last change first.
@@ -266,6 +266,22 @@ impl Mirror {
     /// ended ([`Self::close`]). Returns the moves and the runs closed. One pass over the cells
     /// before the end, which every `migrate` is given fuel for.
     pub(super) fn compact(&mut self, size: u64, bytes: u64, cells: usize) -> (Vec<Move>, usize) {
+        self.compact_bounded(size, bytes, cells, u64::MAX, usize::MAX)
+    }
+
+    /// Bounded variant of [`Self::compact`] that also respects remaining byte and page move
+    /// budgets so tail-driven cross-class compaction stays within per-step copy limits.
+    pub(super) fn compact_bounded(
+        &mut self,
+        size: u64,
+        bytes: u64,
+        cells: usize,
+        max_bytes: u64,
+        max_pages: usize,
+    ) -> (Vec<Move>, usize) {
+        if cells == 0 || max_bytes == 0 || max_pages == 0 {
+            return (Vec::new(), 0);
+        }
         let mut candidates: Vec<(u32, usize)> = self.cells[..self.end.min(self.cells.len())]
             .iter()
             .enumerate()
@@ -287,14 +303,25 @@ impl Mirror {
 
         let mut moves = Vec::new();
         let mut closed = 0;
+        let mut moved_bytes = 0u64;
         for (_, head) in candidates {
-            if closed == cells {
+            if closed == cells || moves.len() >= max_pages || moved_bytes >= max_bytes {
                 break;
             }
             // The run's live pages find vacant slots outside it exactly when its class's vacant
             // slots, its own among them, fill a run: the earlier runs closed took theirs out.
-            let (class, slots) = (self.run_at(head).class, self.run_at(head).slots);
+            let (class, slots, live, page_bytes) = {
+                let run = self.run_at(head);
+                (run.class, run.slots, run.live as usize, run.bytes)
+            };
             if self.classes[class].vacant < u64::from(slots) {
+                continue;
+            }
+            if moves.len() + live > max_pages && !moves.is_empty() {
+                continue;
+            }
+            let run_bytes = (live as u64).saturating_mul(page_bytes);
+            if moved_bytes.saturating_add(run_bytes) > max_bytes && !moves.is_empty() {
                 continue;
             }
             let window = head..head + 1;
@@ -313,6 +340,11 @@ impl Mirror {
                 });
             }
             self.close(&chosen);
+            moved_bytes = moved_bytes.saturating_add(
+                chosen
+                    .iter()
+                    .fold(0u64, |acc, mv| acc.saturating_add(mv.page.bytes)),
+            );
             moves.extend(chosen);
             closed += 1;
         }
@@ -322,10 +354,22 @@ impl Mirror {
 
     /// Evacuates movable pages extending strictly past `self.limit_bytes` (a lowered arena bound)
     /// into free or open slots strictly below `self.end`, highest cells first so the arena's
-    /// reach shrinks monotonically toward `self.limit_bytes`, up to `budget` runs per call.
-    pub(super) fn evacuate_tail(&mut self, budget: usize) -> (Vec<Move>, usize) {
-        if budget == 0 || self.cells.len() <= self.end {
-            return (Vec::new(), 0);
+    /// reach shrinks monotonically toward `self.limit_bytes`, bounded by `(max_bytes, max_pages)`.
+    ///
+    /// Unlike whole-cell steady-state compaction, a tail run past `end` with a partial wave of
+    /// moves already in flight (`run.closing > 0`) continues streaming its remaining un-moving,
+    /// unfixed slots whenever new room appears below `end`, preventing a multi-hundred-slot tail
+    /// cell from stalling for dozens of steps. When a tail class has `avail == 0` below `end`
+    /// (`unused == 0` and no vacant slots of its own class), compacts partially-vacant runs of
+    /// other one-cell classes below `end` to create whole free cells so cross-class fragmentation
+    /// cannot deadlock tail shrinking.
+    pub(super) fn evacuate_tail(
+        &mut self,
+        max_bytes: u64,
+        max_pages: usize,
+    ) -> (Vec<Move>, u64, usize) {
+        if max_bytes == 0 || max_pages == 0 || self.cells.len() <= self.end {
+            return (Vec::new(), 0, 0);
         }
         let mut heads: Vec<usize> = Vec::new();
         for index in (self.end..self.cells.len()).rev() {
@@ -339,19 +383,21 @@ impl Mirror {
         }
 
         let mut moves = Vec::new();
-        let mut closed = 0usize;
+        let mut moved_bytes = 0u64;
+        // One-cell tail classes blocked by zero room below `end`: `(size, bytes, needed_cells)`.
+        let mut blocked: Vec<(u64, u64, usize)> = Vec::new();
         for head in heads {
-            if closed >= budget {
+            if moved_bytes >= max_bytes || moves.len() >= max_pages {
                 break;
             }
-            let (span, size, bytes, pages) = {
+            let (span, size, bytes, slots, pages) = {
                 let run = self.run_at(head);
-                if run.closing > 0 || run.arriving > 0 || run.live == 0 {
+                if run.arriving > 0 || run.live == 0 {
                     continue;
                 }
                 let pages: Vec<Page> = run
                     .pages()
-                    .filter(|&slot| !run.is_fixed(slot))
+                    .filter(|&slot| !run.is_fixed(slot) && !run.is_moving(slot))
                     .map(|slot| Page {
                         arena: self.arena,
                         offset: head as u64 * self.unit + u64::from(slot) * run.size,
@@ -359,13 +405,39 @@ impl Mirror {
                     })
                     .filter(|page| page.end() > self.limit_bytes)
                     .collect();
-                (run.span, run.size, run.bytes, pages)
+                (run.span, run.size, run.bytes, run.slots.max(1), pages)
             };
             if pages.is_empty() {
                 continue;
             }
-            let avail = self.placeable(size, bytes, pages.len() as u64) as usize;
+            let rem_pages = max_pages.saturating_sub(moves.len());
+            let rem_bytes = max_bytes.saturating_sub(moved_bytes);
+            let max_by_bytes = rem_bytes.checked_div(bytes).map_or(rem_pages, |n| {
+                usize::try_from(n)
+                    .unwrap_or(usize::MAX)
+                    .max(usize::from(moves.is_empty()))
+            });
+            let take_cap = pages.len().min(rem_pages).min(max_by_bytes);
+            if take_cap == 0 {
+                continue;
+            }
+            let avail = self.placeable(size, bytes, take_cap as u64) as usize;
             if avail == 0 {
+                if span == 1 {
+                    let needed = pages
+                        .len()
+                        .div_ceil(slots as usize)
+                        .min(TAIL_COMPACTION_CELLS);
+                    match blocked
+                        .iter_mut()
+                        .find(|(s, b, _)| *s == size && *b == bytes)
+                    {
+                        Some((_, _, count)) => {
+                            *count = (*count + needed).min(TAIL_COMPACTION_CELLS);
+                        }
+                        None => blocked.push((size, bytes, needed)),
+                    }
+                }
                 continue;
             }
             let window = head..head + span;
@@ -381,13 +453,47 @@ impl Mirror {
                 });
             }
             if !chosen.is_empty() {
+                let batch_bytes = chosen
+                    .iter()
+                    .fold(0u64, |acc, mv| acc.saturating_add(mv.page.bytes));
                 self.close(&chosen);
+                moved_bytes = moved_bytes.saturating_add(batch_bytes);
                 moves.extend(chosen);
-                closed += span;
             }
         }
 
-        (moves, closed)
+        // Cross-class deadlock breaker: when any highest-offset one-cell tail class could not
+        // place even a single page below `end`, compact partially-vacant runs of other one-cell
+        // classes below `end` to create whole free cells for the next step's evacuation.
+        let mut compact_budget = TAIL_COMPACTION_CELLS;
+        for (size, bytes, needed_cells) in blocked {
+            if compact_budget == 0 || moved_bytes >= max_bytes || moves.len() >= max_pages {
+                break;
+            }
+            if span_of(size, self.unit) != 1 {
+                continue;
+            }
+            let rem_bytes = max_bytes.saturating_sub(moved_bytes);
+            let rem_pages = max_pages.saturating_sub(moves.len());
+            let (compacted, closed) = self.compact_bounded(
+                size,
+                bytes,
+                needed_cells.min(compact_budget),
+                rem_bytes,
+                rem_pages,
+            );
+            if !compacted.is_empty() {
+                let batch_bytes = compacted
+                    .iter()
+                    .fold(0u64, |acc, mv| acc.saturating_add(mv.page.bytes));
+                moved_bytes = moved_bytes.saturating_add(batch_bytes);
+                moves.extend(compacted);
+                compact_budget = compact_budget.saturating_sub(closed);
+            }
+        }
+
+        let moved_pages = moves.len();
+        (moves, moved_bytes, moved_pages)
     }
 
     /// Records `moves`, which a migration chose, as in flight: the run of each source is closed

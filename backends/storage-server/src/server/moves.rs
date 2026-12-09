@@ -94,15 +94,16 @@ impl Server {
     }
 
     /// Inner implementation of [`Self::begin_move`]. When resolving a FIFO head
-    /// [`Waiter::Restore`](super::reclaim::Waiter::Restore) entry on `dequeued_from`, that GPU's own
-    /// head entry is not treated as a blocking queue ahead of itself.
+    /// [`Waiter::Restore`](super::reclaim::Waiter::Restore) or multi-GPU group entry covering
+    /// `dequeued_from`, those GPUs' own head entries are not treated as blocking queues ahead of
+    /// themselves.
     pub(super) fn begin_move_inner(
         &mut self,
         (id, request): (ClientId, u64),
         deployment: &str,
         epoch: u64,
         to_host: bool,
-        dequeued_from: Option<hlse_core::device_storage::LocationId>,
+        dequeued_from: Option<&std::collections::BTreeSet<hlse_core::device_storage::LocationId>>,
     ) -> Result<Handling, (ErrorKind, String)> {
         // When restoring host-offloaded weights back to GPUs (`!to_host`), compute each target
         // GPU's exact hardware-granularity-aligned demand first and reclaim older epochs' KV cache
@@ -144,26 +145,52 @@ impl Server {
             // (which may belong to an older epoch being woken or rolled back to), not an engine
             // epoch fighting a starting successor (`epoch: None` in `ReclaimQueue`).
             let caller = super::reclaim::Caller::Deployment(dep_id);
-            for (&loc, &needed_bytes) in &per_gpu_bytes {
-                let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
-                let must_queue = Some(loc) != dequeued_from && self.must_queue_on(loc, owner);
-                if (shortfall > 0 || must_queue)
-                    && Some(loc) != dequeued_from
-                    && let Some(held) = self.try_enqueue_admission(
+            if per_gpu_bytes.len() > 1 {
+                let needs_admission = per_gpu_bytes.iter().any(|(&loc, &needed_bytes)| {
+                    let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
+                    if already_dequeued {
+                        return false;
+                    }
+                    self.compute_shortfall(caller, loc, needed_bytes, true, None) > 0
+                        || self.must_queue_on(loc, owner)
+                });
+                if needs_admission
+                    && let Some(held) = self.try_enqueue_multi_gpu_admission(
                         (id, request),
                         owner,
                         caller,
-                        loc,
-                        (needed_bytes, true),
-                        super::reclaim::Waiter::Restore {
-                            location: loc,
+                        per_gpu_bytes,
+                        super::reclaim::MultiGpuOp::Restore {
                             deployment: deployment.to_owned(),
                             epoch,
-                            needed_bytes,
                         },
                     )
                 {
                     return Ok(held);
+                }
+            } else {
+                for (&loc, &needed_bytes) in &per_gpu_bytes {
+                    let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
+                    let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
+                    let must_queue = !already_dequeued && self.must_queue_on(loc, owner);
+                    if (shortfall > 0 || must_queue)
+                        && !already_dequeued
+                        && let Some(held) = self.try_enqueue_admission(
+                            (id, request),
+                            owner,
+                            caller,
+                            loc,
+                            (needed_bytes, true),
+                            super::reclaim::Waiter::Restore {
+                                location: loc,
+                                deployment: deployment.to_owned(),
+                                epoch,
+                                needed_bytes,
+                            },
+                        )
+                    {
+                        return Ok(held);
+                    }
                 }
             }
         }

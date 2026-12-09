@@ -2,19 +2,56 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::Result;
 use crossbeam_channel::Sender;
 use proto::config::EngineConfig;
 use service::lock;
 
-use super::state::{SwitchHostState, TemporaryHost};
+use super::state::{SwitchHostState, TemporaryHost, wait_workers_idle};
 use super::{ReleaseContext, gpu_reclaim_info};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::topology::ranks::switch_host_attachments;
 use crate::process::updates::epoch::{self, ask};
 use crate::scheduler::Message;
 use crate::storage::client::StorageClient;
+
+/// Computes per-class temporary host active-unit targets while accounting for units already live
+/// on the Storage Server from sibling sessions sharing the same canonical host region (for
+/// example, `DP4` replicas sharing `host kv <class> <hash>` or a successor that adopted a
+/// predecessor's occupied switch host region).
+///
+/// Only slack from units this session itself previously added (`owned_units - local_hosted`)
+/// offsets the new `tail` demand; units allocated by sibling sessions are preserved as a floor so
+/// sibling attach/growth always grows the canonical host region by the needed delta instead of
+/// attaching with `missing = 0`.
+pub(super) fn shared_host_needed_by_class(
+    tail_by_class: &[u32],
+    hosted_by_class: &[u32],
+    owned_by_class: &BTreeMap<u8, u32>,
+    server_units_by_class: &BTreeMap<u8, u32>,
+) -> Vec<u32> {
+    tail_by_class
+        .iter()
+        .enumerate()
+        .map(|(idx, &tail)| {
+            if tail == 0 {
+                return 0;
+            }
+            let local_hosted = hosted_by_class.get(idx).copied().unwrap_or(0);
+            let local_needed = local_hosted.saturating_add(tail);
+            let Ok(class_u8) = u8::try_from(idx) else {
+                return local_needed;
+            };
+            let owned = owned_by_class.get(&class_u8).copied().unwrap_or(0);
+            let server_units = server_units_by_class.get(&class_u8).copied().unwrap_or(0);
+            let local_slack = owned.saturating_sub(local_hosted);
+            let extra_needed = tail.saturating_sub(local_slack);
+            server_units.saturating_add(extra_needed).max(local_needed)
+        })
+        .collect()
+}
 
 /// Lazily attaches or incrementally grows temporary canonical host regions via Interface v19
 /// `AttachHost` for eligible context classes that have unheld tail blocks past `kept` in
@@ -25,6 +62,8 @@ pub(super) fn ensure_switch_host_attached(
     hosted_by_class: &[u32],
     resident_by_class: &[u32],
 ) -> Result<()> {
+    let host_op = lock(ctx.switch_host).host_op_lock();
+    let _host_guard = lock(&host_op);
     if ctx.is_cancelled() {
         return Ok(());
     }
@@ -32,28 +71,69 @@ pub(super) fn ensure_switch_host_attached(
         // Rankless CPU test harness: no device arena to map host parts onto.
         return Ok(());
     };
-    let needed_by_class: Vec<u32> = tail_by_class
+    let page_size = crate::storage::pool::host_pages::os_page_size();
+    let (open, _) = epoch::session(ctx.head)?;
+
+    // Discover the canonical host region names for all eligible classes with pending tail offload
+    // and query Storage Server's live active units so sibling sessions sharing a canonical host
+    // region (e.g. DP4 replicas) grow past units already occupied by sibling sessions.
+    let mut server_units_by_class: BTreeMap<u8, u32> = BTreeMap::new();
+    let probe_needed: Vec<u32> = tail_by_class
         .iter()
-        .enumerate()
-        .map(|(idx, &tail)| {
-            if tail == 0 {
-                return 0;
-            }
-            hosted_by_class
-                .get(idx)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(tail)
-        })
+        .map(|&tail| u32::from(tail > 0))
         .collect();
-    let (attached_units, attached_regions, already_bytes) = {
+    if probe_needed.iter().any(|&needed| needed > 0) {
+        let empty_attached = BTreeMap::new();
+        let probe_plans = switch_host_attachments(
+            ctx.config,
+            &cache_layout,
+            &open,
+            &probe_needed,
+            &probe_needed,
+            &empty_attached,
+            u64::MAX / 2,
+            page_size,
+        )?;
+        for plan in probe_plans {
+            if let Ok((_, Some(units), _)) =
+                ctx.head.server_region_state(&plan.attachment.region.name)
+            {
+                server_units_by_class.insert(plan.class, units);
+            }
+        }
+    }
+
+    let (mut attached_units, owned_units, attached_regions, already_bytes) = {
         let state = lock(ctx.switch_host);
         (
             state.attached_units(),
+            state.owned_units(),
             state.attached_region_numbers(),
             state.attached_bytes(),
         )
     };
+    let needed_by_class = shared_host_needed_by_class(
+        tail_by_class,
+        hosted_by_class,
+        &owned_units,
+        &server_units_by_class,
+    );
+    // When a sibling session created a canonical host region with a larger sparse limit than this
+    // session's initial local `resident_by_class`, do not clamp growth to our local initial limit;
+    // Storage Server's `attach_host` and `HostParts::map_prefix` clamp safely to the live limit.
+    for (idx, &needed) in needed_by_class.iter().enumerate() {
+        if let Ok(class_u8) = u8::try_from(idx)
+            && let Some((_, limit_cap)) = attached_units.get_mut(&class_u8)
+        {
+            *limit_cap = (*limit_cap).max(needed);
+        }
+    }
+    let group_scale = u32::try_from(open.groups.len().max(1)).unwrap_or(u32::MAX);
+    let scaled_resident: Vec<u32> = resident_by_class
+        .iter()
+        .map(|&resident| resident.saturating_mul(group_scale))
+        .collect();
+
     let host_available = platform::host::available_memory().unwrap_or(0);
     let reserve = storage::ServerSettings::default().host_reserve_bytes();
     // Respect both Storage Server's host-tier half-of-available cap (`fit_host_tiers`) and its
@@ -61,20 +141,16 @@ pub(super) fn ensure_switch_host_attached(
     let host_budget = (host_available / 2)
         .min(host_available.saturating_sub(reserve))
         .saturating_sub(already_bytes);
-    let page_size = crate::storage::pool::host_pages::os_page_size();
-    let plans = {
-        let (open, _) = epoch::session(ctx.head)?;
-        switch_host_attachments(
-            ctx.config,
-            &cache_layout,
-            &open,
-            &needed_by_class,
-            resident_by_class,
-            &attached_units,
-            host_budget,
-            page_size,
-        )?
-    };
+    let plans = switch_host_attachments(
+        ctx.config,
+        &cache_layout,
+        &open,
+        &needed_by_class,
+        &scaled_resident,
+        &attached_units,
+        host_budget,
+        page_size,
+    )?;
     if plans.is_empty() || ctx.is_cancelled() {
         return Ok(());
     }
@@ -82,6 +158,7 @@ pub(super) fn ensure_switch_host_attached(
     apply_switch_host_plans(
         plans,
         &attached_regions,
+        &server_units_by_class,
         ctx.switch_host,
         (
             |attachment| ctx.head.attach_host(attachment),
@@ -125,6 +202,7 @@ pub(super) fn ensure_switch_host_attached(
 pub(super) fn apply_switch_host_plans(
     plans: Vec<crate::process::topology::ranks::SwitchHostAttachment>,
     attached_regions: &BTreeMap<u8, u8>,
+    pre_server_units: &BTreeMap<u8, u32>,
     switch_host: &Mutex<SwitchHostState>,
     (mut attach_server, mut detach_server): (
         impl FnMut(storage::runtime::HostAttachment) -> Result<(u8, u32)>,
@@ -232,13 +310,15 @@ pub(super) fn apply_switch_host_plans(
             if plan.is_growth {
                 grown_updates.push((class, region_number, actual_units));
             } else {
+                let pre_server = pre_server_units.get(&class).copied().unwrap_or(0);
                 new_classes.push(class);
                 newly_recorded.push(TemporaryHost {
                     class,
                     name,
                     region_number,
-                    limit_units,
+                    limit_units: limit_units.max(actual_units),
                     active_units: actual_units,
+                    owned_units: actual_units.saturating_sub(pre_server),
                     limit_bytes: plan.limit_bytes,
                 });
             }
@@ -251,8 +331,15 @@ pub(super) fn apply_switch_host_plans(
         let mut state = lock(switch_host);
         for &(class, region_number, active_units) in &grown_updates {
             if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
+                let baseline = entry
+                    .active_units
+                    .max(pre_server_units.get(&class).copied().unwrap_or(0));
                 entry.region_number = region_number;
+                entry.owned_units = entry
+                    .owned_units
+                    .saturating_add(active_units.saturating_sub(baseline));
                 entry.active_units = entry.active_units.max(active_units);
+                entry.limit_units = entry.limit_units.max(active_units);
             }
         }
     }
@@ -326,6 +413,8 @@ pub(crate) fn adopt_existing_switch_host(
     switch_host: &Mutex<SwitchHostState>,
     config: &EngineConfig,
 ) -> Result<usize> {
+    let host_op = lock(switch_host).host_op_lock();
+    let _host_guard = lock(&host_op);
     let Some((cache_layout, _arena_bytes)) = binding.cache_layout() else {
         // Rankless CPU test harness: no device arena to map host parts onto.
         return Ok(0);
@@ -420,6 +509,9 @@ pub(crate) fn adopt_existing_switch_host(
                 region_number,
                 limit_units: actual_units,
                 active_units: actual_units,
+                // Adopted units already hold the predecessor's offloaded blocks; count zero
+                // self-owned slack so any future offload by this session grows past them.
+                owned_units: 0,
                 limit_bytes,
             });
         }
@@ -493,17 +585,33 @@ pub(crate) fn lift_reclaim(
     gpu: [u8; 16],
     lift_gen: u64,
 ) -> Result<()> {
-    let should_grow_and_detach = {
+    let (should_grow_and_detach, workers) = {
         let mut state = lock(switch_host);
         if !state.is_current_lift(gpu, lift_gen) {
             return Ok(());
         }
         state.active_gpus.remove(&gpu);
-        state.active_gpus.is_empty() && state.pending_reclaim.is_empty()
+        (
+            state.active_gpus.is_empty() && state.pending_reclaim.is_empty(),
+            state.worker_tracker(),
+        )
     };
 
     if !should_grow_and_detach {
         return Ok(());
+    }
+
+    // Let any cancelled detached reclaim worker finish unwinding before regrowing KV segments or
+    // detaching temporary host regions, then re-verify no newer `Event::Reclaim` arrived meanwhile.
+    wait_workers_idle(&workers, Duration::from_secs(2));
+    {
+        let state = lock(switch_host);
+        if !state.is_current_lift(gpu, lift_gen)
+            || !state.active_gpus.is_empty()
+            || !state.pending_reclaim.is_empty()
+        {
+            return Ok(());
+        }
     }
 
     // Re-issue region resizes up to already-mapped segments BEFORE checking `has_other_epoch(gpu)`:
@@ -574,6 +682,8 @@ pub(crate) fn detach_switch_host(
     switch_host: &Mutex<SwitchHostState>,
     force: bool,
 ) -> Result<()> {
+    let host_op = lock(switch_host).host_op_lock();
+    let _host_guard = lock(&host_op);
     let attached = take_attached_for_detach(switch_host, force);
     if attached.is_empty() {
         return Ok(());
