@@ -50,6 +50,11 @@ use service::{Connection, Endpoint, Listener, lock, poll_fd, readable_fd, wait_u
 
 use crate::error::{Error, Result};
 
+/// Poll slice used by [`HostGroup`] waits when an `EpochSlot` shutdown flag is active so a
+/// cancelled startup (`StopEpoch`) aborts cross-host collective/rendezvous waits promptly without
+/// waiting for TCP keepalive expiry.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// One member's connections to every other member of a group.
 pub(crate) struct HostGroup {
     /// This member's index in the group.
@@ -452,6 +457,9 @@ impl HostGroup {
         let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(peer_count);
 
         loop {
+            if crate::process::control::host::slot_shutting_down() {
+                return Err(Error::transport("epoch slot shutting down"));
+            }
             // Every value that arrived whole is taken.
             let mut index = 0;
             while index < waiting.len() {
@@ -504,7 +512,9 @@ impl HostGroup {
                     descriptors.push(poll_fd(connection.as_raw_fd(), events));
                 }
             }
-            wait_until(&mut descriptors, None)
+            let poll_deadline = crate::process::control::host::has_slot_shutdown()
+                .then(|| Instant::now() + SHUTDOWN_POLL_INTERVAL);
+            wait_until(&mut descriptors, poll_deadline)
                 .map_err(|error| Error::transport_source("waiting on a host group", error))?;
         }
     }
@@ -746,15 +756,29 @@ fn join(
         "stating this process's members",
     )?;
 
-    let left = deadline.saturating_duration_since(Instant::now());
-    let response = connection
-        .recv::<Formation>(left)
-        .map_err(|error| Error::transport_source("awaiting the host group's table", error))?
-        .ok_or_else(|| {
-            Error::transport(format!(
+    let response = loop {
+        if crate::process::control::host::slot_shutting_down() {
+            return Err(Error::transport("epoch slot shutting down"));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Error::transport(format!(
                 "the host group's rendezvous at {endpoint} responded with no table in time"
-            ))
-        })?;
+            )));
+        }
+        let left = deadline.saturating_duration_since(now);
+        let slice = if crate::process::control::host::has_slot_shutdown() {
+            left.min(SHUTDOWN_POLL_INTERVAL)
+        } else {
+            left
+        };
+        if let Some(frame) = connection
+            .recv::<Formation>(slice)
+            .map_err(|error| Error::transport_source("awaiting the host group's table", error))?
+        {
+            break frame;
+        }
+    };
     let Formation::Table { endpoints } = response else {
         return Err(Error::transport(
             "the host group's rendezvous responded with no table",
@@ -883,6 +907,9 @@ fn gather(
 
     let mut pending: Vec<Connection> = Vec::new();
     loop {
+        if crate::process::control::host::slot_shutting_down() {
+            return Err(Error::transport("epoch slot shutting down"));
+        }
         while let Some(connection) = listener
             .try_accept()
             .map_err(|error| Error::transport_source("accepting a host group connection", error))?
@@ -913,7 +940,12 @@ fn gather(
             .chain(pending.iter().map(AsRawFd::as_raw_fd))
             .map(readable_fd)
             .collect();
-        wait_until(&mut descriptors, Some(deadline))
+        let poll_deadline = if crate::process::control::host::has_slot_shutdown() {
+            deadline.min(Instant::now() + SHUTDOWN_POLL_INTERVAL)
+        } else {
+            deadline
+        };
+        wait_until(&mut descriptors, Some(poll_deadline))
             .map_err(|error| Error::transport_source("waiting on a host group", error))?;
     }
 }

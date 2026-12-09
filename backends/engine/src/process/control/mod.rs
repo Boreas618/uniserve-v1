@@ -49,7 +49,8 @@ pub use host::run_host;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
@@ -117,12 +118,15 @@ pub fn run(launch: EngineArgs) -> Result<()> {
 pub(super) fn run_slot(
     launch: EngineArgs,
     preconnected: (Option<Connection>, Option<Connection>),
-    slot_ctx: host::SlotContext,
+    mut slot_ctx: host::SlotContext,
     inbox: (Sender<Input>, Receiver<Input>),
-    shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
 ) -> host::SlotDone {
     let engine_id = launch.engine;
     let epoch = launch.epoch;
+    slot_ctx
+        .shutting_down
+        .get_or_insert_with(|| Arc::clone(&shutting_down));
     let _base_ctx = slot_ctx.enter();
 
     let (req_conn, proc_conn) = preconnected;
@@ -440,6 +444,15 @@ pub(crate) struct MainProcess {
     pub(in crate::process) services: telemetry::HostServices,
     /// Control-loop termination and sticky-fault status.
     pub(in crate::process) shutdown: telemetry::ShutdownState,
+    /// Shared orderly-shutdown flag propagated into `SlotContext` so in-flight rank startup and
+    /// `HostGroup` collectives unwind promptly when `StopEpoch` / `SIGTERM` arrives mid-start.
+    pub(in crate::process) shutting_down: Arc<AtomicBool>,
+    /// Join handle for the active `StartJob` thread while [`Lifecycle::Starting`], joined on
+    /// orderly shutdown so a cancelled startup releases communicators and `SlotAccountingGuard`s
+    /// before this `EpochSlot` reports `EpochExited`.
+    start_handle: Option<std::thread::JoinHandle<()>>,
+    /// One-shot handoff slot carrying `StartJob`'s `Result<Engine>` back to `MainProcess`.
+    start_result: Arc<Mutex<Option<Result<Engine>>>>,
 }
 
 impl MainProcess {
@@ -467,7 +480,13 @@ impl MainProcess {
         inbox: (Sender<Input>, Receiver<Input>),
     ) -> Result<Self> {
         let links = links::ControlLinks::new(requests, window, agreed, process, inbox.0.clone())?;
-        let jobs = JobQueue::with_context(host::SlotContext::current())?;
+        let mut slot_ctx = host::SlotContext::current();
+        let shutting_down = slot_ctx
+            .shutting_down
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        slot_ctx.shutting_down = Some(Arc::clone(&shutting_down));
+        let jobs = JobQueue::with_context(slot_ctx)?;
 
         let report_period = launch.engine_config.worker.report_period;
         let watchdog_timeout = launch.engine_config.worker.watchdog_timeout;
@@ -492,6 +511,9 @@ impl MainProcess {
             telemetry,
             services,
             shutdown: telemetry::ShutdownState::default(),
+            shutting_down,
+            start_handle: None,
+            start_result: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -541,14 +563,20 @@ impl MainProcess {
             }
             None => None,
         };
-        self.jobs
-            .submit(StartJob {
-                start,
-                launch,
-                chat,
-                predecessor,
-            })
+        let start_handle = self
+            .jobs
+            .submit_detached(
+                "start",
+                StartJob {
+                    start,
+                    launch,
+                    chat,
+                    predecessor,
+                    result: Arc::clone(&self.start_result),
+                },
+            )
             .map_err(|(_, reason)| anyhow::anyhow!("starting the rank start's thread: {reason}"))?;
+        self.start_handle = Some(start_handle);
         for command in filed {
             self.command(command);
         }
@@ -661,6 +689,7 @@ impl MainProcess {
             Input::Faulted(rank) => self.faulted(rank),
             Input::Terminate => {
                 tracing::info!("received SIGTERM; shutting down the engine in order");
+                self.shutting_down.store(true, Ordering::Release);
                 if let Some(liveness) = self
                     .engine
                     .as_ref()
@@ -872,6 +901,7 @@ impl MainProcess {
     /// its orderly close after a failure, handing the engine to the caller as it is, since a
     /// device or a collective may hold every rank ([`Failed`]).
     pub(in crate::process) fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
+        self.shutting_down.store(true, Ordering::Release);
         // Stop the head reclaim watcher before closing the engine so it releases its weak ref
         // and socket fd cleanly before `Engine::close` tears down the session.
         self.storage.stop_reclaim_watch();
@@ -910,6 +940,20 @@ impl MainProcess {
 
         self.lifecycle = Lifecycle::Stopped;
         self.sync_cold_capture_idle();
+        // If orderly shutdown arrived while `StartJob` was still loading ranks, wait for the
+        // cancelled start thread to unwind its communicators, weights, and `SlotAccountingGuard`s
+        // before reporting `Stopped` / `EpochExited` so no orphaned thread retains dead-epoch HBM
+        // reservations inside a resident `EngineHost`. If `StartJob` produced a started `Engine`
+        // right before shutdown began, install it so `engine.close` tears it down cleanly below.
+        if let Some(handle) = self.start_handle.take() {
+            let _ = handle.join();
+        }
+        let start_outcome = service::lock(&self.start_result).take();
+        if self.engine.is_none()
+            && let Some(Ok(engine)) = start_outcome
+        {
+            self.engine = Some(engine);
+        }
         self.refuse_held("the engine shut down");
         if self.shutdown.terminated {
             self.lose_requests();
@@ -1052,6 +1096,7 @@ impl MainProcess {
         }
         match kind {
             Kind::Shutdown(_) => {
+                self.shutting_down.store(true, Ordering::Release);
                 self.shutdown.ending.get_or_insert(Ok(()));
             }
             Kind::Attach(attach) => {
@@ -1217,17 +1262,18 @@ impl MainProcess {
     }
 }
 
-/// Starts the epoch's ranks on a dedicated thread while optionally pre-opening the predecessor
-/// processor in parallel.
+/// Starts the epoch's ranks on a dedicated tracked thread while optionally pre-opening the
+/// predecessor processor in parallel.
 struct StartJob {
     start: Start,
     launch: EngineArgs,
     chat: Arc<chat::ChatEngine>,
     predecessor: Option<crate::package::processor::Modules>,
+    result: Arc<Mutex<Option<Result<Engine>>>>,
 }
 
 impl Job for StartJob {
-    type Output = Result<Engine>;
+    type Output = ();
 
     fn lane(&self) -> Lane {
         Lane::Detached("start")
@@ -1239,18 +1285,26 @@ impl Job for StartJob {
             launch,
             chat,
             predecessor,
+            result,
         } = self;
         let slot_ctx = host::SlotContext::current();
-        std::thread::scope(|scope| {
+        let outcome = std::thread::scope(|scope| {
             if let Some(modules) = &predecessor {
                 slot_ctx.spawn_scoped(scope, || open_predecessor_processor(&chat, modules));
             }
             start(&launch)
-        })
+        });
+        *service::lock(&result) = Some(outcome);
     }
 
-    fn finish(started: Self::Output, proc: &mut MainProcess) {
-        proc.started(started);
+    fn finish((): Self::Output, proc: &mut MainProcess) {
+        if let Some(handle) = proc.start_handle.take() {
+            let _ = handle.join();
+        }
+        let started = service::lock(&proc.start_result).take();
+        if let Some(started) = started {
+            proc.started(started);
+        }
     }
 }
 
@@ -1373,5 +1427,88 @@ mod tests {
                 .to_string()
                 .contains("simulated sticky device fault")
         );
+    }
+
+    /// Receiving `Input::Terminate` (`StopEpoch` / `SIGTERM`) while `StartJob` is still running
+    /// and blocked inside a `HostGroup` collective must propagate `slot_shutting_down()`, abort
+    /// the collective promptly, and join `StartJob` so every RAII resource guard (communicators,
+    /// `SlotAccountingGuard`) drops strictly before `MainProcess::serve` returns `Ok(())` and
+    /// announces `Stopped`.
+    #[test]
+    fn terminate_mid_start_cancels_host_collective_and_joins_start_before_returning() {
+        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let inbox = crossbeam_channel::unbounded();
+        let inbox_tx = inbox.0.clone();
+        let main = MainProcess::new_with_inbox(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            testkit::serving::launch(),
+            inbox,
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let unwound = Arc::new(AtomicBool::new(false));
+        let unwound_start = Arc::clone(&unwound);
+
+        // Two-member local HostGroup where peer 1 never participates, mirroring a remote rank
+        // that failed or stalled before `StopEpoch` arrived.
+        let mut group = crate::parallel::HostGroup::local(2).unwrap().into_iter();
+        let rank0 = group.next().unwrap();
+        let _stalled_peer1 = group.next().unwrap();
+
+        struct UnwindFlag(Arc<AtomicBool>);
+        impl Drop for UnwindFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let start: Start = Box::new(move |_| {
+            let _guard = UnwindFlag(unwound_start);
+            let _ = entered_tx.send(());
+            let err = rank0
+                .all_reduce_min(&[1])
+                .expect_err("HostGroup collective must abort when slot shuts down");
+            assert!(
+                err.to_string().contains("shutting down"),
+                "unexpected HostGroup error: {err}"
+            );
+            assert!(
+                host::slot_shutting_down(),
+                "slot_shutting_down() must be true inside cancelled StartJob"
+            );
+            Err(anyhow::anyhow!("{err}"))
+        });
+
+        let serve_thread = std::thread::spawn(move || main.serve(start, Vec::new()));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("StartJob entered startup");
+
+        inbox_tx.send(Input::Terminate).unwrap();
+        let outcome = serve_thread.join().expect("serve thread panicked");
+        assert!(
+            outcome.is_ok(),
+            "orderly terminate mid-start must succeed cleanly"
+        );
+        assert!(
+            unwound.load(Ordering::Acquire),
+            "StartJob RAII guards must drop strictly before MainProcess::serve returns"
+        );
+
+        let mut daemon = Connection::new(daemon_requests).unwrap();
+        let frame = daemon
+            .recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
+            .unwrap()
+            .expect("Stopped state announced before closing");
+        assert!(matches!(
+            frame.kind,
+            Some(from_engine::Kind::State(state))
+                if state.state == wire::EngineState::Stopped as i32
+        ));
     }
 }
