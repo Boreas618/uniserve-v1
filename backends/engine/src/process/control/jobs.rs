@@ -283,27 +283,47 @@ impl JobQueue {
                         "the engine query pool ended".to_owned(),
                     )
                 }),
-            Lane::Detached(name) => {
-                let done = self.completed.0.clone();
-                let context = self.context.clone();
-                std::thread::Builder::new()
-                    .name(name.to_owned())
-                    .spawn(move || {
-                        let _slot_ctx = context.enter();
-                        let output = job.run();
-                        if J::NOTIFY {
-                            let _ = done.send(Box::new(FinishedJob::<J>(output)));
-                        }
-                    })
-                    .map(drop)
-                    .map_err(|error| {
-                        (
-                            proto::process::FaultKind::Work,
-                            format!("a job beside the batches could not start: {error}"),
-                        )
-                    })
-            }
+            Lane::Detached(name) => self.spawn_detached(name, job).map(drop),
         }
+    }
+
+    /// Spawns `job` on a named detached thread bound to this queue's [`SlotContext`] and returns
+    /// its [`JoinHandle`](std::thread::JoinHandle) so callers such as `StartJob` can join orderly
+    /// unwind before retiring an `EpochSlot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`proto::process::FaultKind::Work`] fault if the thread cannot be spawned.
+    pub(crate) fn submit_detached<J: Job>(
+        &self,
+        name: &'static str,
+        job: J,
+    ) -> std::result::Result<std::thread::JoinHandle<()>, (proto::process::FaultKind, String)> {
+        self.spawn_detached(name, job)
+    }
+
+    fn spawn_detached<J: Job>(
+        &self,
+        name: &'static str,
+        job: J,
+    ) -> std::result::Result<std::thread::JoinHandle<()>, (proto::process::FaultKind, String)> {
+        let done = self.completed.0.clone();
+        let context = self.context.clone();
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let _slot_ctx = context.enter();
+                let output = job.run();
+                if J::NOTIFY {
+                    let _ = done.send(Box::new(FinishedJob::<J>(output)));
+                }
+            })
+            .map_err(|error| {
+                (
+                    proto::process::FaultKind::Work,
+                    format!("a job beside the batches could not start: {error}"),
+                )
+            })
     }
 }
 
