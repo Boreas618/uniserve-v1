@@ -3885,3 +3885,741 @@ fn paged_copies_bind_to_each_page_s_address() {
         }
     }
 }
+
+#[test]
+fn all_twelve_topology_edges_tp4_tep4_dp4_dep4_verify_and_reconstruct_bytes() {
+    // Models a hybrid GQA + linear-attention + sparse-MoE architecture across all 4 topologies
+    // on 4 GPUs:
+    // - TP4  (tp=4, ep=1): tensor-sharded projections + TP-sharded experts + overlapping auxiliary
+    //   fused layout (`w_lin`, holding all 4 ranks' shared gate/up slices interleaved) retained on
+    //   each rank beside `fused_in`.
+    // - TEP4 (tp=4, ep=4): tensor-sharded projections + auxiliary `w_lin`, expert-parallel full-
+    //   width experts (1/4 of experts per rank).
+    // - DP4  (tp=1, ep=1): 4 independent single-rank full replicas (each GPU plans on its own).
+    // - DEP4 (tp=1, ep=4): replicated dense projections (`tp=1`), expert-parallel full-width
+    //   experts across all 4 GPUs in one coordinated manifest.
+    //
+    // Exercises replicated KV heads (`num_kv_heads = 2 < TP = 4`), padded repeated
+    // `shared_expert_gate` rows, overlapping multi-storage sources on the same GPU, 2D column-
+    // sharded projections, and encoded stacked MoE experts across all 12 directed topology edges.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Topology {
+        Tp4,
+        Tep4,
+        Dp4,
+        Dep4,
+    }
+
+    let hidden = 16_u64;
+    let head_dim = 8_u64;
+    let num_heads = 8_u64;
+    let num_kv_heads = 2_u64; // < TP = 4 -> replicated across rank pairs (0,1) and (2,3)
+    let lin_k_width = 8_u64;
+    let lin_v_width = 16_u64;
+    let lin_channels = 2 * lin_k_width + lin_v_width;
+    let num_experts = 8_u64;
+    let expert_inter = 16_u64;
+    let gate_stride = 4_u64;
+    let shared_inter = 16_u64;
+
+    let bf16_field = |tensor: &str, shape: &[u64], segments: Vec<Vec<Segment>>| -> Field {
+        let local: Vec<u64> = segments
+            .iter()
+            .map(|segs| {
+                segs.iter()
+                    .map(|s| s.local + s.span.count)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let mut strides = vec![1; local.len()];
+        for dim in (0..local.len().saturating_sub(1)).rev() {
+            strides[dim] = strides[dim + 1] * local[dim + 1];
+        }
+        Field {
+            tensor: tensor.into(),
+            source: "model".into(),
+            dtype: "bfloat16".into(),
+            element: 2,
+            offset: 0,
+            shape: local,
+            strides,
+            logical: Logical {
+                shape: shape.to_vec(),
+                dims: (0..shape.len()).map(|d| format!("axis{d}")).collect(),
+                units: vec![0; shape.len()],
+                segments,
+            },
+            encoding: Encoding::Affine,
+        }
+    };
+
+    let one_chunk_storage = |fields: Vec<Field>| -> Storage {
+        let mut placed = Vec::with_capacity(fields.len());
+        let mut offset = 0_u64;
+        for mut f in fields {
+            f.offset = offset;
+            offset = f.bytes().end;
+            placed.push(f);
+        }
+        let layout = StorageLayout {
+            bytes: offset,
+            fields: placed,
+        };
+        let mut d = crate::key::Digest::new(b"topo-12-edge-weight");
+        d.number(offset);
+        for f in &layout.fields {
+            d.text(&f.tensor);
+            d.number(f.offset);
+            d.numbers(&f.shape);
+            if let Encoding::Encoded { name, group, .. } = &f.encoding {
+                d.text(name);
+                d.text(group);
+            }
+            for segs in &f.logical.segments {
+                for s in segs {
+                    d.numbers(&[s.span.start, s.span.count, s.local]);
+                }
+            }
+        }
+        Storage {
+            chunks: vec![Chunk {
+                offset: 0,
+                length: offset,
+                key: crate::Key(d.finish()),
+                storage_offset: 0,
+                binding: Binding::Rank,
+            }],
+            layout,
+        }
+    };
+
+    let encoded_experts_storage = |tensor: &str,
+                                   expert_range: std::ops::Range<u64>,
+                                   col_start: u64,
+                                   col_count: u64,
+                                   total_cols: u64,
+                                   is_up_gate: bool|
+     -> Storage {
+        let mut fields = Vec::new();
+        let rows_per_expert = if is_up_gate { 2 * col_count } else { hidden };
+        let cols_per_expert = if is_up_gate { hidden } else { col_count };
+        let matrix_bytes = rows_per_expert * cols_per_expert * 4;
+        let logical_shape = if is_up_gate {
+            vec![num_experts, 2 * total_cols, hidden]
+        } else {
+            vec![num_experts, hidden, total_cols]
+        };
+        let mut offset = 0_u64;
+        for expert in expert_range {
+            let segments = if is_up_gate {
+                vec![
+                    part(expert, 1),
+                    vec![
+                        Segment {
+                            span: IndexRange::range(total_cols + col_start, col_count),
+                            local: 0,
+                        },
+                        Segment {
+                            span: IndexRange::range(col_start, col_count),
+                            local: col_count,
+                        },
+                    ],
+                    whole(hidden),
+                ]
+            } else {
+                vec![part(expert, 1), whole(hidden), part(col_start, col_count)]
+            };
+            let logical = Logical {
+                shape: logical_shape.clone(),
+                dims: vec!["expert".into(), "row".into(), "col".into()],
+                units: vec![0, 0, 0],
+                segments,
+            };
+            let group = format!("{tensor}-e{expert}-c{col_start}+{col_count}");
+            let canonical = Canonical {
+                offset: 0,
+                shape: vec![1, rows_per_expert, cols_per_expert],
+                strides: vec![rows_per_expert * cols_per_expert, cols_per_expert, 1],
+                logical: logical.clone(),
+                dtype: "uint32".into(),
+                element: 4,
+                parameters: serde_json::Value::Null,
+            };
+            fields.push(Field {
+                tensor: tensor.into(),
+                source: "model".into(),
+                dtype: "uint32".into(),
+                element: 4,
+                offset,
+                shape: vec![rows_per_expert, cols_per_expert],
+                strides: vec![cols_per_expert, 1],
+                logical,
+                encoding: Encoding::Encoded {
+                    name: "reversed".into(),
+                    group,
+                    canonical: Some(Box::new(canonical)),
+                },
+            });
+            offset += matrix_bytes;
+        }
+        let layout = StorageLayout {
+            bytes: offset,
+            fields,
+        };
+        let mut d = crate::key::Digest::new(b"topo-12-edge-experts");
+        d.text(tensor);
+        d.number(offset);
+        for f in &layout.fields {
+            if let Encoding::Encoded { group, .. } = &f.encoding {
+                d.text(group);
+            }
+        }
+        Storage {
+            chunks: vec![Chunk {
+                offset: 0,
+                length: offset,
+                key: crate::Key(d.finish()),
+                storage_offset: 0,
+                binding: Binding::Rank,
+            }],
+            layout,
+        }
+    };
+
+    let rank_storages = |topo: Topology, rank: u64| -> Vec<Storage> {
+        let (tp, tp_rank, ep, ep_rank) = match topo {
+            Topology::Tp4 => (4_u64, rank, 1_u64, 0_u64),
+            Topology::Tep4 => (4_u64, rank, 4_u64, rank),
+            Topology::Dp4 => (1_u64, 0_u64, 1_u64, 0_u64),
+            Topology::Dep4 => (1_u64, 0_u64, 4_u64, rank),
+        };
+        let expert_tp = if ep == 1 { tp } else { 1 };
+        let expert_tp_rank = if ep == 1 { tp_rank } else { 0 };
+        let mut out = Vec::new();
+
+        // 1. GQA `qkv_gate`: interleaved `[Q | Gate]` + replicated KV heads when `tp > num_kv_heads`.
+        let heads_per_rank = num_heads / tp;
+        let q_start_head = tp_rank * heads_per_rank;
+        let q_segs: Vec<Segment> = (0..heads_per_rank)
+            .map(|i| {
+                let h = q_start_head + i;
+                Segment {
+                    span: IndexRange::range(h * 2 * head_dim, head_dim),
+                    local: i * head_dim,
+                }
+            })
+            .collect();
+        let g_segs: Vec<Segment> = (0..heads_per_rank)
+            .map(|i| {
+                let h = q_start_head + i;
+                Segment {
+                    span: IndexRange::range(h * 2 * head_dim + head_dim, head_dim),
+                    local: i * head_dim,
+                }
+            })
+            .collect();
+        let (kv_start, kv_count) = if tp <= num_kv_heads {
+            let per = num_kv_heads / tp;
+            (tp_rank * per * head_dim, per * head_dim)
+        } else {
+            let replicas = tp / num_kv_heads;
+            ((tp_rank / replicas) * head_dim, head_dim)
+        };
+        out.push(one_chunk_storage(vec![
+            bf16_field(
+                "attn.q_proj",
+                &[num_heads * 2 * head_dim, hidden],
+                vec![q_segs, whole(hidden)],
+            ),
+            bf16_field(
+                "attn.q_proj",
+                &[num_heads * 2 * head_dim, hidden],
+                vec![g_segs, whole(hidden)],
+            ),
+            bf16_field(
+                "attn.k_proj",
+                &[num_kv_heads * head_dim, hidden],
+                vec![part(kv_start, kv_count), whole(hidden)],
+            ),
+            bf16_field(
+                "attn.v_proj",
+                &[num_kv_heads * head_dim, hidden],
+                vec![part(kv_start, kv_count), whole(hidden)],
+            ),
+        ]));
+
+        // 2. Column-sharded `o_proj`.
+        let q_width = num_heads * head_dim;
+        let local_q = q_width / tp;
+        out.push(one_chunk_storage(vec![bf16_field(
+            "attn.o_proj",
+            &[hidden, q_width],
+            vec![whole(hidden), part(tp_rank * local_q, local_q)],
+        )]));
+
+        // 3. Linear-attention `in_proj` + `out_proj`.
+        let lk = lin_k_width / tp;
+        let lv = lin_v_width / tp;
+        let qkv_segs = if tp == 1 {
+            whole(lin_channels)
+        } else {
+            vec![
+                Segment {
+                    span: IndexRange::range(tp_rank * lk, lk),
+                    local: 0,
+                },
+                Segment {
+                    span: IndexRange::range(lin_k_width + tp_rank * lk, lk),
+                    local: lk,
+                },
+                Segment {
+                    span: IndexRange::range(2 * lin_k_width + tp_rank * lv, lv),
+                    local: 2 * lk,
+                },
+            ]
+        };
+        out.push(one_chunk_storage(vec![
+            bf16_field(
+                "lin.in_proj_qkv",
+                &[lin_channels, hidden],
+                vec![qkv_segs, whole(hidden)],
+            ),
+            bf16_field(
+                "lin.in_proj_z",
+                &[lin_v_width, hidden],
+                vec![part(tp_rank * lv, lv), whole(hidden)],
+            ),
+        ]));
+        out.push(one_chunk_storage(vec![bf16_field(
+            "lin.out_proj",
+            &[hidden, lin_v_width],
+            vec![whole(hidden), part(tp_rank * lv, lv)],
+        )]));
+
+        // 4. SparseMoE `fused_in` (router + repeated `shared_expert_gate` + TP-sharded shared
+        //    gate/up) + `shared_down`.
+        let local_shared = shared_inter / tp;
+        let shared_start = tp_rank * local_shared;
+        let mut fused_fields = Vec::new();
+        fused_fields.push(bf16_field(
+            "mlp.gate",
+            &[num_experts, hidden],
+            vec![whole(num_experts), whole(hidden)],
+        ));
+        for _ in 0..gate_stride {
+            fused_fields.push(bf16_field(
+                "mlp.shared_expert_gate",
+                &[1, hidden],
+                vec![whole(1), whole(hidden)],
+            ));
+        }
+        fused_fields.push(bf16_field(
+            "mlp.shared_expert.gate_proj",
+            &[shared_inter, hidden],
+            vec![part(shared_start, local_shared), whole(hidden)],
+        ));
+        fused_fields.push(bf16_field(
+            "mlp.shared_expert.up_proj",
+            &[shared_inter, hidden],
+            vec![part(shared_start, local_shared), whole(hidden)],
+        ));
+        out.push(one_chunk_storage(fused_fields));
+
+        // On TP4/TEP4 ranks, retain an overlapping auxiliary layout (like `RouteLin`'s `w_lin`)
+        // that interleaves every TP rank's `[shared_gate_r, shared_up_r]` in the same storage.
+        if tp == 4 {
+            let mut aux_fields = Vec::new();
+            aux_fields.push(bf16_field(
+                "mlp.gate",
+                &[num_experts, hidden],
+                vec![whole(num_experts), whole(hidden)],
+            ));
+            for _ in 0..gate_stride {
+                aux_fields.push(bf16_field(
+                    "mlp.shared_expert_gate",
+                    &[1, hidden],
+                    vec![whole(1), whole(hidden)],
+                ));
+            }
+            for r in 0..4_u64 {
+                let r_start = r * local_shared;
+                aux_fields.push(bf16_field(
+                    "mlp.shared_expert.gate_proj",
+                    &[shared_inter, hidden],
+                    vec![part(r_start, local_shared), whole(hidden)],
+                ));
+                aux_fields.push(bf16_field(
+                    "mlp.shared_expert.up_proj",
+                    &[shared_inter, hidden],
+                    vec![part(r_start, local_shared), whole(hidden)],
+                ));
+            }
+            out.push(one_chunk_storage(aux_fields));
+        }
+
+        out.push(one_chunk_storage(vec![bf16_field(
+            "mlp.shared_expert.down_proj",
+            &[hidden, shared_inter],
+            vec![whole(hidden), part(shared_start, local_shared)],
+        )]));
+
+        // 5. Encoded stacked MoE experts (`up_gate` & `down`), sharded along TP or EP.
+        let experts_per_rank = num_experts / ep;
+        let expert_range = ep_rank * experts_per_rank..(ep_rank + 1) * experts_per_rank;
+        let col_count = expert_inter / expert_tp;
+        let col_start = expert_tp_rank * col_count;
+        out.push(encoded_experts_storage(
+            "mlp.experts.gate_up_proj",
+            expert_range.clone(),
+            col_start,
+            col_count,
+            expert_inter,
+            true,
+        ));
+        out.push(encoded_experts_storage(
+            "mlp.experts.down_proj",
+            expert_range,
+            col_start,
+            col_count,
+            expert_inter,
+            false,
+        ));
+
+        out
+    };
+
+    let build_source = |topo: Topology| -> Epoch {
+        epoch(
+            (0..4)
+                .map(|r| (Some(gpu(r)), rank_storages(topo, r as u64)))
+                .collect(),
+        )
+    };
+
+    let gb200_links = || {
+        let mut ls = Vec::new();
+        for s in 0..4 {
+            for d in 0..4 {
+                ls.push(LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Device { gpu: gpu(s) },
+                        destination: LinkEnd::Device { gpu: gpu(d) },
+                    },
+                    bytes_per_second: if s == d {
+                        3_500_000_000_000
+                    } else {
+                        780_000_000_000 + ((s * 7 + d * 13) as u64) * 1_000_000_000
+                    },
+                });
+            }
+        }
+        ls
+    };
+    let gb200_ends = || {
+        (0..4)
+            .map(|i| EndBandwidth {
+                end: LinkEnd::Device { gpu: gpu(i) },
+                egress: 823_000_000_000,
+                ingress: 823_000_000_000,
+                duplex: 1_480_000_000_000,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let topologies = [Topology::Tp4, Topology::Tep4, Topology::Dp4, Topology::Dep4];
+    let mut edge_count = 0_usize;
+    for &src in &topologies {
+        let source = build_source(src);
+        for &dst in &topologies {
+            if src == dst {
+                continue;
+            }
+            edge_count += 1;
+            if dst == Topology::Dp4 {
+                // DP4 starts 4 independent 1-rank engines, one pinned to each GPU.
+                for g in 0..4 {
+                    let target = epoch(vec![(Some(gpu(g)), rank_storages(Topology::Dp4, 0))]);
+                    let req = Request {
+                        source: source.clone(),
+                        target,
+                        gpus: vec![gpu(g)],
+                        links: gb200_links(),
+                        ends: gb200_ends(),
+                        task_ns: 0,
+                        pools: Vec::new(),
+                        rows: Vec::new(),
+                    };
+                    let manifest = Manifest::compute(&req)
+                        .unwrap_or_else(|err| panic!("edge {src:?} -> DP4(gpu={g}) failed: {err}"));
+                    manifest.verify(&req).unwrap();
+                    assert!(
+                        manifest.missing.is_empty(),
+                        "edge {src:?} -> DP4(gpu={g}) missing: {:?}",
+                        manifest.missing
+                    );
+                    let actual = apply(&req, &manifest);
+                    assert_fields_equal(&req, &actual);
+                    for span in manifest.bind(&req, &req.source).spans() {
+                        span.expect("every bound span must resolve");
+                    }
+                }
+            } else {
+                let target = epoch(
+                    (0..4)
+                        .map(|r| (Some(gpu(r)), rank_storages(dst, r as u64)))
+                        .collect(),
+                );
+                let req = Request {
+                    source: source.clone(),
+                    target,
+                    gpus: (0..4).map(gpu).collect(),
+                    links: gb200_links(),
+                    ends: gb200_ends(),
+                    task_ns: 0,
+                    pools: Vec::new(),
+                    rows: Vec::new(),
+                };
+                let manifest = Manifest::compute(&req)
+                    .unwrap_or_else(|err| panic!("edge {src:?} -> {dst:?} failed: {err}"));
+                manifest.verify(&req).unwrap();
+                assert!(
+                    manifest.missing.is_empty(),
+                    "edge {src:?} -> {dst:?} missing: {:?}",
+                    manifest.missing
+                );
+                let actual = apply(&req, &manifest);
+                assert_fields_equal(&req, &actual);
+                for span in manifest.bind(&req, &req.source).spans() {
+                    span.expect("every bound span must resolve");
+                }
+            }
+        }
+    }
+    assert_eq!(edge_count, 12);
+}
+
+#[test]
+fn strided_coalescing_and_interleaved_mappings_preserve_plan_verification() {
+    // 1. Pre-existing 3D strided incompatibility from `for_each_region_run`:
+    //    Target `[2, 4, 4]` (row-major, element=4).
+    //    - Source 0 holds `[:, 0:1, :]` -> emits `rows=2, target_pitch=16*4` (`[0, 80)`).
+    //    - Source 1 holds `[0:1, 1:4, :]` with non-contiguous source stride `8` on axis 1
+    //      -> emits `rows=3, source_pitch=8*4, target_pitch=4*4` (`[16, 64)`).
+    //    - Source 2 holds `[1:2, 1:4, :]` contiguously.
+    //    The two multi-row copies are byte-disjoint but have incompatible pitches (64 vs 16 with
+    //    delta = 16 % 16 == 0); `merge_copies` must decompose the smaller multi-row copy so
+    //    `check_plan` accepts the plan and bytes match exactly.
+    let target_field = field(
+        "t3d",
+        0,
+        &[2, 4, 4],
+        vec![whole(2), whole(4), whole(4)],
+        vec![0, 0, 0],
+    );
+    let src0 = field(
+        "t3d",
+        0,
+        &[2, 4, 4],
+        vec![whole(2), part(0, 1), whole(4)],
+        vec![0, 0, 0],
+    );
+    let src1 = Field {
+        tensor: "t3d".into(),
+        source: "model".into(),
+        dtype: "uint32".into(),
+        element: 4,
+        offset: 0,
+        shape: vec![1, 3, 4],
+        strides: vec![24, 8, 1],
+        logical: Logical {
+            shape: vec![2, 4, 4],
+            dims: vec!["d0".into(), "d1".into(), "d2".into()],
+            units: vec![0, 0, 0],
+            segments: vec![part(0, 1), part(1, 3), whole(4)],
+        },
+        encoding: Encoding::Affine,
+    };
+    let src2 = field(
+        "t3d",
+        0,
+        &[2, 4, 4],
+        vec![part(1, 1), part(1, 3), whole(4)],
+        vec![0, 0, 0],
+    );
+    let req_3d = Request {
+        source: epoch(vec![(
+            Some(gpu(0)),
+            vec![
+                storage(vec![src0]),
+                storage(vec![src1]),
+                storage(vec![src2]),
+            ],
+        )]),
+        target: epoch(vec![(Some(gpu(1)), vec![storage(vec![target_field])])]),
+        gpus: vec![gpu(1)],
+        links: links(2),
+        ends: Vec::new(),
+        task_ns: 0,
+        pools: Vec::new(),
+        rows: Vec::new(),
+    };
+    let manifest_3d = Manifest::compute(&req_3d).unwrap();
+    manifest_3d.verify(&req_3d).unwrap();
+    assert!(manifest_3d.missing.is_empty());
+    assert_fields_equal(&req_3d, &apply(&req_3d, &manifest_3d));
+
+    // 2. Multi-row padding `Fill` coexisting with a target-contiguous source-strided `Copy`:
+    //    Target `[2, 4, 4]` padded along axis 1 to `[2, 5, 4]` (last row of each outer slice is
+    //    zero padding -> `Fill` with `rows=2, pitch=20*4`), while Source 1 supplies `[0:1, 1:4, :]`
+    //    with `source_pitch=8*4, target_pitch=4*4` inside the fill's bounding box.
+    let mut padded_target = field(
+        "t3d_pad",
+        0,
+        &[2, 4, 4],
+        vec![whole(2), whole(4), whole(4)],
+        vec![0, 0, 0],
+    );
+    padded_target.shape = vec![2, 5, 4];
+    padded_target.strides = vec![20, 4, 1];
+    let pad_src0 = field(
+        "t3d_pad",
+        0,
+        &[2, 4, 4],
+        vec![whole(2), part(0, 1), whole(4)],
+        vec![0, 0, 0],
+    );
+    let pad_src1 = Field {
+        tensor: "t3d_pad".into(),
+        source: "model".into(),
+        dtype: "uint32".into(),
+        element: 4,
+        offset: 0,
+        shape: vec![1, 3, 4],
+        strides: vec![24, 8, 1],
+        logical: Logical {
+            shape: vec![2, 4, 4],
+            dims: vec!["d0".into(), "d1".into(), "d2".into()],
+            units: vec![0, 0, 0],
+            segments: vec![part(0, 1), part(1, 3), whole(4)],
+        },
+        encoding: Encoding::Affine,
+    };
+    let pad_src2 = field(
+        "t3d_pad",
+        0,
+        &[2, 4, 4],
+        vec![part(1, 1), part(1, 3), whole(4)],
+        vec![0, 0, 0],
+    );
+    let req_pad = Request {
+        source: epoch(vec![(
+            Some(gpu(0)),
+            vec![
+                storage(vec![pad_src0]),
+                storage(vec![pad_src1]),
+                storage(vec![pad_src2]),
+            ],
+        )]),
+        target: epoch(vec![(Some(gpu(1)), vec![storage(vec![padded_target])])]),
+        gpus: vec![gpu(1)],
+        links: links(2),
+        ends: Vec::new(),
+        task_ns: 0,
+        pools: Vec::new(),
+        rows: Vec::new(),
+    };
+    let manifest_pad = Manifest::compute(&req_pad).unwrap();
+    manifest_pad.verify(&req_pad).unwrap();
+    assert!(manifest_pad.missing.is_empty());
+    assert!(!manifest_pad.fills.is_empty());
+    assert_fields_equal(&req_pad, &apply(&req_pad, &manifest_pad));
+
+    // 3. Interleaved affine field (`nested_order() == None`, non-aliasing) spanning two chunks
+    //    where chunk 0 has a matching source key on the same GPU and chunk 1 does not: chunk 0
+    //    must be unmapped so the whole-field copy does not overlap a read-only `Mapping`.
+    //    With `shape = [2, 2, 32]` and `strides = [2, 5, 4]`, `(2*i + 5*k + 4*j) mod 4` takes the
+    //    four distinct residues `{0, 2, 1, 3}` for `(i, k) in {0,1}x{0,1}`, so all 128 elements
+    //    have distinct addresses while dim 1 (`stride = 5`) interleaves with dim 2 (`span = 127`).
+    let interleaved = Field {
+        tensor: "interleaved".into(),
+        source: "model".into(),
+        dtype: "uint32".into(),
+        element: 4,
+        offset: 0,
+        shape: vec![2, 2, 32],
+        strides: vec![2, 5, 4],
+        logical: Logical {
+            shape: vec![2, 2, 32],
+            dims: vec!["d0".into(), "d1".into(), "d2".into()],
+            units: vec![0, 0, 0],
+            segments: vec![whole(2), whole(2), whole(32)],
+        },
+        encoding: Encoding::Affine,
+    };
+    let total_bytes = interleaved.bytes().end;
+    assert!(total_bytes > GRANULARITY);
+    let shared_chunk_key = crate::Key([0x42; 32]);
+    let target_storage = Storage {
+        layout: StorageLayout {
+            bytes: total_bytes,
+            fields: vec![interleaved.clone()],
+        },
+        chunks: vec![
+            Chunk {
+                offset: 0,
+                length: GRANULARITY,
+                key: shared_chunk_key,
+                storage_offset: 0,
+                binding: Binding::Rank,
+            },
+            Chunk {
+                offset: GRANULARITY,
+                length: total_bytes - GRANULARITY,
+                key: crate::Key([0x99; 32]),
+                storage_offset: 0,
+                binding: Binding::Rank,
+            },
+        ],
+    };
+    let source_storage = Storage {
+        layout: StorageLayout {
+            bytes: total_bytes,
+            fields: vec![interleaved],
+        },
+        chunks: vec![
+            Chunk {
+                offset: 0,
+                length: GRANULARITY,
+                key: shared_chunk_key,
+                storage_offset: 0,
+                binding: Binding::Rank,
+            },
+            Chunk {
+                offset: GRANULARITY,
+                length: total_bytes - GRANULARITY,
+                key: crate::Key([0x77; 32]),
+                storage_offset: 0,
+                binding: Binding::Rank,
+            },
+        ],
+    };
+    let req_interleaved = Request {
+        source: epoch(vec![(Some(gpu(0)), vec![source_storage])]),
+        target: epoch(vec![(Some(gpu(0)), vec![target_storage])]),
+        gpus: vec![gpu(0)],
+        links: links(1),
+        ends: Vec::new(),
+        task_ns: 0,
+        pools: Vec::new(),
+        rows: Vec::new(),
+    };
+    let manifest_interleaved = Manifest::compute(&req_interleaved).unwrap();
+    manifest_interleaved.verify(&req_interleaved).unwrap();
+    assert!(manifest_interleaved.mappings.is_empty());
+    assert!(manifest_interleaved.missing.is_empty());
+    assert_fields_equal(
+        &req_interleaved,
+        &apply(&req_interleaved, &manifest_interleaved),
+    );
+}
