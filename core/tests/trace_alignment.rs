@@ -12,7 +12,7 @@
 
 // This test is the machines' harness, not a machine: it reads `HLSE_TRACE_OUT` and writes the
 // traces it exports to files, which the core's own code may not do (`core/clippy.toml`).
-#![allow(
+#![expect(
     clippy::disallowed_methods,
     reason = "the trace exporter writes files and reads its output directory from the environment"
 )]
@@ -3524,13 +3524,10 @@ struct ContextsDriver {
 }
 
 impl ContextsDriver {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         scenario: &str,
         block_size: usize,
-        max_len: usize,
-        max_bound: usize,
-        max_in_flight: usize,
+        (max_len, max_bound, max_in_flight): (usize, usize, usize),
         decls: Vec<ContextDecl>,
         groups: usize,
         arrivals: Vec<(usize, Vec<u32>)>,
@@ -4151,9 +4148,7 @@ fn export_contexts_traces() {
     let mut text = ContextsDriver::new(
         "pos_text_drafts_preempt_replace_fault",
         2,
-        6,
-        3,
-        2,
+        (6, 3, 2),
         vec![kv()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
@@ -4234,9 +4229,7 @@ fn export_contexts_traces() {
     let mut hybrid = ContextsDriver::new(
         "pos_hybrid_snapshots_fault",
         2,
-        6,
-        2,
-        2,
+        (6, 2, 2),
         vec![kv(), recurrent()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
@@ -4276,9 +4269,7 @@ fn export_contexts_traces() {
     let mut tier = ContextsDriver::new(
         "pos_tier_demote_load",
         2,
-        6,
-        2,
-        2,
+        (6, 2, 2),
         vec![kv(), recurrent()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
@@ -4338,9 +4329,7 @@ fn export_contexts_traces() {
     let mut pd = ContextsDriver::new(
         "pos_import",
         2,
-        6,
-        1,
-        2,
+        (6, 1, 2),
         vec![kv(), recurrent()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 3])],
@@ -4371,9 +4360,7 @@ fn export_contexts_traces() {
     let mut window = ContextsDriver::new(
         "pos_window_and_content",
         2,
-        6,
-        2,
-        2,
+        (6, 2, 2),
         vec![
             ContextDecl::new("win_kv", CtxKind::Append, 2, false),
             ContextDecl::new("vision", CtxKind::Append, 0, true),
@@ -4430,9 +4417,7 @@ fn export_contexts_traces() {
     let mut tail = ContextsDriver::new(
         "pos_tail_keep_clone",
         2,
-        8,
-        3,
-        2,
+        (8, 3, 2),
         vec![kv(), swa()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 3, 3])],
@@ -4476,9 +4461,7 @@ fn export_contexts_traces() {
     let mut handoff = ContextsDriver::new(
         "pos_multi_group_handoff",
         2,
-        6,
-        3,
-        2,
+        (6, 3, 2),
         vec![kv(), recurrent()],
         2,
         vec![(0, vec![1, 2, 3, 4]), (1, vec![1, 2, 4, 3])],
@@ -4536,9 +4519,7 @@ fn export_contexts_traces() {
     let mut mtp = ContextsDriver::new(
         "pos_mtp_ahead_after",
         2,
-        8,
-        2,
-        2,
+        (8, 2, 2),
         vec![
             kv(),
             ContextDecl::new("mtp", CtxKind::Append, 0, false)
