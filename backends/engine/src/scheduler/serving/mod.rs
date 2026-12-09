@@ -1104,7 +1104,10 @@ impl Scheduler {
     /// pending eviction retry queue (`pending_evicts`, `kept`, `aside`, `asked_idle`), preventing
     /// stale `Request::Evict` retries from spamming `BufferPool` or evicting newly re-learned
     /// blocks.
-    pub(super) fn clear_evict_retries(&mut self, keys: &HashSet<storage::Key>) {
+    pub(super) fn clear_evict_retries<S: std::hash::BuildHasher>(
+        &mut self,
+        keys: &HashSet<storage::Key, S>,
+    ) {
         self.blocks.evicts.clear_retries(keys);
     }
 
@@ -1257,24 +1260,36 @@ impl Scheduler {
         // of a prefix hash chain).
         let (adopted_shared, shared) = entry.binding.into_release_order();
         for (group, key) in adopted_shared {
-            self.handoff.adopted_holders.decrement(group, key);
+            let _ = self.handoff.adopted_holders.decrement(group, key);
         }
+        let now = Instant::now();
+        let has_bounds = !self.arenas.bounds.is_empty();
         let mut unheld_shared = false;
-        {
+        let mut unheld_for_bounds: Vec<Key> = Vec::new();
+        if !shared.is_empty() {
             let contexts = self.serving.contexts();
+            let any_global_adopted = !self.handoff.adopted_holders.is_empty_fast();
             for key in shared {
-                if let Some(block) = self.blocks.catalogue.id_of(&key) {
-                    self.blocks.catalogue.release(block);
-                    if home.is_some_and(|h| {
-                        self.handoff
-                            .adopted_holders
-                            .effective_holder_count(contexts, h, &key)
-                            == 0
-                    }) {
+                let now_unheld = match home {
+                    Some(h) => {
+                        contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0
+                            && (!any_global_adopted
+                                || self.handoff.adopted_holders.holder_count(h, &key) == 0)
+                    }
+                    None => true,
+                };
+                if now_unheld && self.blocks.catalogue.release_by_key(&key, now) {
+                    if home.is_some() {
                         unheld_shared = true;
+                    }
+                    if has_bounds {
+                        unheld_for_bounds.push(key);
                     }
                 }
             }
+        }
+        for key in unheld_for_bounds {
+            self.note_unheld_key_for_bounds(key);
         }
         if unheld_shared && let Some(home) = home {
             self.notify_group_ro_donor_freed(home);
@@ -1340,7 +1355,7 @@ impl Scheduler {
     /// its stamps were reached) or for a `Detach` it refused. The home group takes another owner
     /// once each of those batches returned ([`Scheduler::retire`]): an `Attach` the pool takes
     /// before its `completed` word passed them finds the row still taken.
-    fn detached(&mut self, owner: OwnerId, after: &[(GroupId, u64)]) {
+    pub(super) fn detached(&mut self, owner: OwnerId, after: &[(GroupId, u64)]) {
         let home = self.exec.detaching.remove(&owner);
         self.handoff.in_place.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);
@@ -1874,11 +1889,7 @@ impl Scheduler {
                 runtime::Request::Release { .. } | runtime::Request::Detach { .. },
                 Completion::Done,
             ) => {
-                // Dropping a running owner's reference on a published shared block past an active
-                // bound reduces `refs` to 1 without emitting `Completion::Freed`; re-approach
-                // active bounds immediately so `BufferPool::evict_past` can evict it and shrink.
-                self.approach_bounds(None);
-                self.wake_short_imports();
+                self.handle_release_done();
             }
             (runtime::Request::Resize { arena, bytes }, Completion::Refused { cause }) => {
                 self.resize_refused(*arena, *bytes, cause);
@@ -1979,48 +1990,8 @@ impl Scheduler {
                 answers
             }
             Completion::Freed { pages } => {
-                let answers = self.allocator.freed(&pages);
-                // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so
-                // a pinned `rw` donor wakes deterministically. (`ro` frees only occur from
-                // evicting already-unheld cached blocks and cannot unpin a running holder; `ro`
-                // wakes in `release_cells`/`forget` when a running request actually unholds shared
-                // blocks.)
-                let mut freed_arenas = Vec::new();
-                for page in &pages {
-                    if self
-                        .dual_pair(page.arena)
-                        .is_some_and(|(rw, _)| page.arena == rw)
-                        && !freed_arenas.contains(&page.arena)
-                    {
-                        freed_arenas.push(page.arena);
-                        self.expand_donor_freed(page.arena);
-                    }
-                }
-                // The freed places count in the allocator's room from now on, so the page
-                // reserve's evictions on their way back count them no more.
-                self.blocks
-                    .reserve
-                    .arrived(pages.iter().map(|page| (page.arena, page.bytes)));
-                // A shrinking drain gives back, and each bound shrinks its region toward it,
-                // what the freed places leave unheld.
-                if !pages.is_empty()
-                    && let Some(drain) = self.lifecycle.draining.as_mut()
-                {
-                    drain.lent_shrunk = false;
-                }
-                self.give_back();
-                self.approach_bounds(Some(&pages));
-                // Freed places may be the last holder of a kept block letting go or the last
-                // retiring page a shrinking drain waits on before its final shrink to zero.
-                if !pages.is_empty() {
-                    self.wake_short_imports();
-                    self.blocks.evicts.asked_idle.clear();
-                    self.evict_kept();
-                    self.advance_switch_host_detach();
-                }
-                self.retry_drain_shrink(!pages.is_empty());
-                self.respond_to_drain();
-                answers
+                self.handle_freed(&pages);
+                return;
             }
             Completion::Move { page, to, .. } => {
                 self.allocator.moving(&page, &to);
@@ -2057,6 +2028,71 @@ impl Scheduler {
             }
             _ => Ok(Vec::new()),
         };
+        match answers {
+            Ok(answers) => {
+                for answer in answers {
+                    self.pair.submit(answer);
+                }
+            }
+            Err(fault) => self.fail(Error::Schedule(fault)),
+        }
+    }
+
+    /// Post-completion bound and import wakeups for one or more coalesced `Release`/`Detach`
+    /// `Completion::Done` answers.
+    ///
+    /// Dropping a running owner's reference on a published shared block past an active bound
+    /// reduces `refs` to 1 without emitting `Completion::Freed`; re-approach active bounds so
+    /// `BufferPool::evict_past` can evict it and shrink.
+    pub(super) fn handle_release_done(&mut self) {
+        self.approach_bounds(None);
+        self.wake_short_imports();
+    }
+
+    /// Processes a (possibly coalesced) batch of unsolicited `Completion::Freed` pages with a
+    /// single WASM `deallocate`, a single `give_back` / `approach_bounds` pass, and a single
+    /// drain/evict wakeup.
+    pub(super) fn handle_freed(&mut self, pages: &[runtime::Page]) {
+        let answers = self.allocator.freed(pages);
+        // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
+        // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
+        // already-unheld cached blocks and cannot unpin a running holder; `ro` wakes in
+        // `release_cells`/`forget` when a running request actually unholds shared blocks.)
+        let mut freed_arenas = Vec::new();
+        for page in pages {
+            if self
+                .dual_pair(page.arena)
+                .is_some_and(|(rw, _)| page.arena == rw)
+                && !freed_arenas.contains(&page.arena)
+            {
+                freed_arenas.push(page.arena);
+                self.expand_donor_freed(page.arena);
+            }
+        }
+        // The freed places count in the allocator's room from now on, so the page reserve's
+        // evictions on their way back count them no more.
+        self.blocks
+            .reserve
+            .arrived(pages.iter().map(|page| (page.arena, page.bytes)));
+        // A shrinking drain gives back, and each bound shrinks its region toward it, what the
+        // freed places leave unheld.
+        if !pages.is_empty()
+            && let Some(drain) = self.lifecycle.draining.as_mut()
+        {
+            drain.lent_shrunk = false;
+        }
+        self.give_back();
+        self.approach_bounds(Some(pages));
+        // Freed places may be the last holder of a kept block letting go or the last retiring
+        // page a shrinking drain waits on before its final shrink to zero.
+        if !pages.is_empty() {
+            self.wake_short_imports();
+            self.blocks.evicts.asked_idle.clear();
+            self.evict_kept();
+            self.advance_switch_host_detach();
+        }
+        self.retry_drain_shrink(!pages.is_empty());
+        self.respond_to_drain();
         match answers {
             Ok(answers) => {
                 for answer in answers {

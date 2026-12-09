@@ -10,7 +10,7 @@
 //! ([`hlse_core::serving::Serving::view`], `Requests`' record), and nothing here decides what a
 //! request computes next.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use proto::request::{
@@ -224,6 +224,93 @@ impl AdmissionMap {
     }
 }
 
+/// Dense per-context block-cell map indexed by `(context, block_index)` with O(1) direct indexing
+/// and zero hashing. Contexts are small (`0..~4`) and block indices are contiguous (`0..blocks`).
+#[derive(Clone, Debug)]
+pub(super) struct CellMap<T> {
+    rows: Vec<Vec<Option<T>>>,
+    len: usize,
+}
+
+impl<T> Default for CellMap<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<T> CellMap<T> {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Reserves room in `row` when callers know the batch length ahead of time.
+    #[inline]
+    pub(super) fn reserve(&mut self, _additional: usize) {}
+
+    /// Inserts `value` at `(ctx, idx)`, returning the previous value if occupied.
+    #[inline]
+    pub(super) fn insert(&mut self, (ctx, idx): (usize, usize), value: T) -> Option<T> {
+        if self.rows.len() <= ctx {
+            self.rows.resize_with(ctx + 1, Vec::new);
+        }
+        let row = &mut self.rows[ctx];
+        if row.len() <= idx {
+            row.resize_with(idx + 1, || None);
+        }
+        let prev = row[idx].replace(value);
+        if prev.is_none() {
+            self.len += 1;
+        }
+        prev
+    }
+
+    /// Returns a shared reference to the value at `(ctx, idx)`.
+    #[inline]
+    pub(super) fn get(&self, &(ctx, idx): &(usize, usize)) -> Option<&T> {
+        self.rows.get(ctx)?.get(idx)?.as_ref()
+    }
+
+    /// Removes and returns the value at `(ctx, idx)` in O(1) without hashing.
+    #[inline]
+    pub(super) fn remove(&mut self, &(ctx, idx): &(usize, usize)) -> Option<T> {
+        let slot = self.rows.get_mut(ctx)?.get_mut(idx)?;
+        let prev = slot.take();
+        if prev.is_some() {
+            self.len -= 1;
+        }
+        prev
+    }
+
+    /// Iterates every occupied `((ctx, idx), &value)` in ascending `(ctx, idx)` order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = ((usize, usize), &T)> {
+        self.rows.iter().enumerate().flat_map(|(ctx, row)| {
+            row.iter()
+                .enumerate()
+                .filter_map(move |(idx, slot)| slot.as_ref().map(|v| ((ctx, idx), v)))
+        })
+    }
+
+    /// Consumes every occupied value in descending `(ctx, idx)` order without sorting.
+    pub(super) fn into_descending_values(self) -> impl Iterator<Item = T> {
+        self.rows
+            .into_iter()
+            .rev()
+            .flat_map(|row| row.into_iter().rev().flatten())
+    }
+}
+
+impl<T> Extend<((usize, usize), T)> for CellMap<T> {
+    fn extend<I: IntoIterator<Item = ((usize, usize), T)>>(&mut self, iter: I) {
+        for (cell, value) in iter {
+            self.insert(cell, value);
+        }
+    }
+}
+
 /// Per-owner prefix cache, shared-block map, stray checkpoint, and admission-map binding.
 pub(super) struct CacheBinding {
     /// The positions its admission found cached (`Map::prefix`).
@@ -240,11 +327,11 @@ pub(super) struct CacheBinding {
     pub(super) restore: Option<u32>,
     /// The shared blocks the machine maps in its table, by `(context, index)`: those its
     /// admission and its commits mapped and those it published, until released.
-    pub(super) shared: HashMap<(usize, usize), Key>,
+    pub(super) shared: CellMap<Key>,
     /// Subset of `shared` cells that entered the owner's BufferPool table via in-place
     /// `Request::Take` while `core::contexts` retained them as duplicate `Cell::Own`, storing
     /// `(group_index, key)` so release/forget/migration symmetrically decrements `AdoptedHolders`.
-    pub(super) adopted_shared: HashMap<(usize, usize), (usize, Key)>,
+    pub(super) adopted_shared: CellMap<(usize, Key)>,
     /// The positions of its overwritten contexts the pool placed for its current owner of which
     /// the machine has no cell, as `(class, position)`.
     pub(super) strays: BTreeSet<(u8, u32)>,
@@ -262,8 +349,8 @@ impl CacheBinding {
             reach: 0,
             writes,
             restore: None,
-            shared: HashMap::new(),
-            adopted_shared: HashMap::new(),
+            shared: CellMap::default(),
+            adopted_shared: CellMap::default(),
             strays: BTreeSet::new(),
             decode_checkpoint: None,
             admission: AdmissionMap::default(),
@@ -278,13 +365,11 @@ impl CacheBinding {
     }
 
     /// Consumes the binding's shared-block tables on `Forget`, returning its adopted-holder
-    /// `(group, key)` pairs and its shared block keys sorted in descending `(context, index)`
-    /// order so tail/leaf blocks always release into LRU before earlier prefix roots.
+    /// `(group, key)` pairs and its shared block keys in descending `(context, index)` order so
+    /// tail/leaf blocks always release into LRU before earlier prefix roots.
     pub(super) fn into_release_order(self) -> (Vec<(usize, Key)>, Vec<Key>) {
-        let adopted = self.adopted_shared.into_values().collect();
-        let mut shared: Vec<((usize, usize), Key)> = self.shared.into_iter().collect();
-        shared.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-        let keys = shared.into_iter().map(|(_, key)| key).collect();
+        let adopted = self.adopted_shared.into_descending_values().collect();
+        let keys = self.shared.into_descending_values().collect();
         (adopted, keys)
     }
 }

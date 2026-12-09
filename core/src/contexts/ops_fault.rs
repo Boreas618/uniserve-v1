@@ -17,10 +17,9 @@ use super::ops_basic::lemma_wf_active_bounds;
 use super::ops_reserve::upper_through;
 #[cfg(verus_keep_ghost)]
 use super::safety::{
-    has_holder, lemma_block_in_range, lemma_digests_frame, lemma_free_hint_frame,
-    lemma_held_inv_frame, lemma_id_index_frame, lemma_mul_le, lemma_shared_inv_same,
-    lemma_shared_same_views, lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_same_shared,
-    spec_snaps_kept,
+    has_holder, lemma_block_in_range, lemma_free_hint_frame, lemma_held_inv_frame,
+    lemma_id_index_frame, lemma_mul_le, lemma_shared_inv_same, lemma_shared_same_views,
+    lemma_snap_frame, lemma_snap_slot_frame, lemma_tail_count_same_shared, spec_snaps_kept,
 };
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
@@ -862,23 +861,31 @@ impl Contexts {
             lemma_fault_spec(pre, *self, group);
             lemma_fault_preserves(pre, *self, group);
             lemma_id_index_frame(pre, *self);
-            assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
-                &&& rr < pre.reqs@.len()
-                &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
-                &&& self.reqs@[rr].state == pre.reqs@[rr].state
-                &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
-                &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
-                &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
-            } by {
-                assert(fault_req(pre, pre.reqs@[rr], self.reqs@[rr], group));
-                if fault_hit(pre.reqs@[rr], group) {
-                    assert(pre.reqs@[rr].digests.is_none()) by {
-                        reveal(Contexts::digests_inv);
-                        assert(pre.reqs@[rr].state == RequestState::Running);
-                    };
-                }
+            assert(self.digests_inv()) by {
+                reveal(Contexts::digests_inv);
+                assert forall|rr: int| 0 <= rr < self.reqs@.len() implies match (#[trigger] self.reqs@[rr]).digests {
+                    Some(d) => {
+                        &&& (self.reqs@[rr].state == RequestState::Waiting
+                            || self.reqs@[rr].state == RequestState::Running)
+                        &&& d.spec_for(
+                            self.reqs@[rr].salt@,
+                            self.reqs@[rr].rec@,
+                            self.reqs@[rr].inputs@,
+                            self.block_size as nat,
+                        )
+                    },
+                    None => true,
+                } by {
+                    assert(fault_req(pre, pre.reqs@[rr], self.reqs@[rr], group));
+                    assert(self.reqs@[rr].digests == pre.reqs@[rr].digests);
+                    if self.reqs@[rr].digests.is_some() {
+                        assert(pre.reqs@[rr].digests.is_some());
+                        assert(self.reqs@[rr].salt@ == pre.reqs@[rr].salt@);
+                        assert(self.reqs@[rr].rec@ == pre.reqs@[rr].rec@);
+                        assert(self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@);
+                    }
+                };
             };
-            lemma_digests_frame(pre, *self);
             lemma_tail_count_same_shared(pre, *self);
             assert forall|i: int| 0 <= i < pre.reqs@.len() && (#[trigger] pre.reqs@[i]).state != RequestState::Free implies
                 self.reqs@[i].state != RequestState::Free

@@ -1,64 +1,198 @@
 //! Published prefix-cache block catalogue and LRU eviction order per context class.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use storage::Key;
 
+/// Fast, non-cryptographic SplitMix64 hasher seeded once per process for internal scheduler lookup
+/// tables keyed by cryptographic SHA-256 [`Key`] digests and dense integer block IDs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::scheduler) struct FastBuildHasher;
+
+pub(in crate::scheduler) struct FastHasher(u64);
+
+fn fast_hash_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        BuildHasher::hash_one(
+            &std::collections::hash_map::RandomState::new(),
+            0x9e37_79b9_7f4a_7c15u64,
+        )
+    })
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(fast_hash_seed())
+    }
+}
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, value: u64) {
+        let mut z = self
+            .0
+            .wrapping_add(value)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = z ^ (z >> 31);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        // `storage::Key([u8; 32])` is already a cryptographic SHA-256 digest: mixing its leading
+        // 8 bytes provides full 64-bit entropy in a single load on 64-bit targets.
+        if bytes.len() == 32 {
+            let head = u64::from_ne_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
+            self.mix(head);
+            return;
+        }
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix(u64::from_ne_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.mix(tail ^ (rem.len() as u64));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Consolidated per-block metadata stored in one dense table entry per published block identity.
+struct BlockEntry {
+    key: Key,
+    class: u8,
+    published: Instant,
+    released_seq: u64,
+    released_at: Instant,
+    /// Whether this decode checkpoint was replaced by a later checkpoint of the same request's
+    /// decode ([`Blocks::supersede`]): enters the eviction order at its oldest end until reused.
+    superseded: bool,
+    /// Whether this block is a published sub-block tail (`tokens < block_size`): never stored to
+    /// a host tier and always reclaimed directly via `Input::Reclaim`.
+    tail: bool,
+}
+
 /// The requests and shared blocks a scheduler names to the machine and the pool.
 #[derive(Default)]
 pub(super) struct Blocks {
-    /// The identity of each published block by its key, and the key, context class, and
-    /// publication time of each identity.
-    ids: HashMap<Key, usize>,
-    keys: BTreeMap<usize, (Key, u8, Instant)>,
+    /// The identity of each published block by its key.
+    ids: HashMap<Key, usize, FastBuildHasher>,
+    /// Consolidated metadata per published block identity.
+    entries: HashMap<usize, BlockEntry, FastBuildHasher>,
     next: usize,
-    /// The eviction order of the published blocks, per context class: each block by the sequence
-    /// of its last use (its publication, a release of a cell holding it, or a read that found it
-    /// held), least recent first. Entries go stale (the block was reclaimed or used again later)
-    /// and are dropped as a read meets them, so a release and a read of the oldest unheld blocks
-    /// cost O(1) amortised instead of a walk of every published block
-    /// ([`Blocks::oldest_unheld`]).
-    unheld: HashMap<u8, VecDeque<(u64, usize)>>,
-    /// The sequence and time of each block's last entry in [`Blocks::unheld`].
-    released: HashMap<usize, (u64, Instant)>,
+    /// The eviction order of the published blocks, indexed by `usize::from(class)`: each block by
+    /// the sequence of its last use (its publication, a release of its last holder, or a read that
+    /// found it held), least recent first. Stale entries are dropped as reads pass them so
+    /// releases and reads cost O(1) amortised ([`Blocks::oldest_unheld`]).
+    unheld: Vec<VecDeque<(u64, usize)>>,
     sequence: u64,
-    /// The decode checkpoints a later checkpoint of the same request's decode replaced
-    /// ([`Blocks::supersede`]): each enters the eviction order at its oldest end, whenever it is
-    /// used, until another request maps it ([`Blocks::reused`]).
-    superseded: HashSet<usize>,
-    /// Published sub-block tail identities (`tokens < block_size`): tails are never stored to a
-    /// host tier and always reclaim directly via `Input::Reclaim`.
-    tails: HashSet<usize>,
     /// Maps an overwritten snapshot block key to the appended-context block key ending at the same
     /// token boundary so eviction order can protect shared-prefix branch checkpoints while
     /// multiple running requests hold that prefix (`holder_count >= 2`).
-    snapshot_anchors: HashMap<Key, Key>,
-    /// Count of currently published blocks per context class for O(1) residency checks.
-    class_counts: HashMap<u8, usize>,
+    snapshot_anchors: HashMap<Key, Key, FastBuildHasher>,
+    /// Count of currently published blocks per context class (indexed by `usize::from(class)`)
+    /// for O(1) residency checks.
+    class_counts: Vec<usize>,
 }
 
 impl Blocks {
+    /// Ensures class-indexed vectors hold slot `idx`.
+    #[inline]
+    fn ensure_class_slot(&mut self, idx: usize) {
+        if self.unheld.len() <= idx {
+            self.unheld.resize_with(idx + 1, VecDeque::new);
+        }
+        if self.class_counts.len() <= idx {
+            self.class_counts.resize(idx + 1, 0);
+        }
+    }
+
     /// The identity of the block published under `key` for context class `class`, given the first
-    /// time it is.
-    pub(super) fn identity(&mut self, key: Key, class: u8) -> usize {
-        if let Some(id) = self.ids.get(&key) {
-            return *id;
+    /// time it is, using a caller-supplied timestamp `now` to avoid per-block clock reads across
+    /// large batches.
+    pub(super) fn identity_at(&mut self, key: Key, class: u8, now: Instant) -> usize {
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
         }
         let id = self.next;
         self.next += 1;
+        let idx = usize::from(class);
+        self.ensure_class_slot(idx);
+        self.sequence += 1;
+        let seq = self.sequence;
         self.ids.insert(key, id);
-        self.keys.insert(id, (key, class, Instant::now()));
-        *self.class_counts.entry(class).or_default() += 1;
+        self.entries.insert(
+            id,
+            BlockEntry {
+                key,
+                class,
+                published: now,
+                released_seq: seq,
+                released_at: now,
+                superseded: false,
+                tail: false,
+            },
+        );
+        self.class_counts[idx] += 1;
         // A block enters the eviction order at its publication, which may come after the request
         // that computed it left.
-        self.release(id);
+        self.unheld[idx].push_back((seq, id));
         id
+    }
+
+    /// The identity of the block published under `key` for context class `class`, given the first
+    /// time it is.
+    pub(super) fn identity(&mut self, key: Key, class: u8) -> usize {
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        self.identity_at(key, class, Instant::now())
     }
 
     /// Number of currently published device blocks belonging to context class `class`.
     pub(super) fn class_count(&self, class: u8) -> usize {
-        self.class_counts.get(&class).copied().unwrap_or(0)
+        self.class_counts
+            .get(usize::from(class))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Snapshot of currently published device block counts indexed by context class.
+    pub(super) fn class_counts(&self) -> &[usize] {
+        &self.class_counts
     }
 
     /// The identity of a published block by its key, if currently tracked.
@@ -68,63 +202,63 @@ impl Blocks {
 
     /// The key of a published block by its identity, if currently tracked.
     pub(super) fn key_of(&self, id: usize) -> Option<Key> {
-        self.keys.get(&id).map(|(key, ..)| *key)
+        self.entries.get(&id).map(|entry| entry.key)
     }
 
     /// The number of published blocks currently tracked.
     pub(super) fn len(&self) -> usize {
-        self.keys.len()
+        self.entries.len()
     }
 
     /// Whether at least one published block is currently tracked (O(1)).
     pub(super) fn has_published(&self) -> bool {
-        !self.keys.is_empty()
+        !self.entries.is_empty()
     }
 
     /// The context class recorded for block `id`, if still published.
     pub(super) fn class_of(&self, id: usize) -> Option<u8> {
-        self.keys.get(&id).map(|&(_, class, _)| class)
+        self.entries.get(&id).map(|entry| entry.class)
     }
 
     /// The identities of every block published and not reclaimed.
     pub(super) fn published(&self) -> Vec<usize> {
-        self.keys.keys().copied().collect()
+        let mut ids: Vec<usize> = self.entries.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// The identity and key of every block published and not reclaimed.
     pub(super) fn published_keys(&self) -> Vec<(usize, Key)> {
-        self.keys
+        let mut pairs: Vec<(usize, Key)> = self
+            .entries
             .iter()
-            .map(|(&id, (key, ..))| (id, *key))
-            .collect()
+            .map(|(&id, entry)| (id, entry.key))
+            .collect();
+        pairs.sort_unstable_by_key(|&(id, _)| id);
+        pairs
     }
 
     /// Forgets the block `id`, returning its key.
     pub(super) fn forget(&mut self, id: usize) -> Option<Key> {
-        let (key, class, _) = self.keys.remove(&id)?;
-        if let Some(count) = self.class_counts.get_mut(&class) {
+        let entry = self.entries.remove(&id)?;
+        let idx = usize::from(entry.class);
+        if let Some(count) = self.class_counts.get_mut(idx) {
             *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.class_counts.remove(&class);
-            }
         }
-        self.ids.remove(&key);
-        self.released.remove(&id);
-        self.superseded.remove(&id);
-        self.tails.remove(&id);
-        Some(key)
+        self.ids.remove(&entry.key);
+        Some(entry.key)
     }
 
     /// Marks published block `id` as a sub-block tail (`tokens < block_size`).
     pub(super) fn mark_tail(&mut self, id: usize) {
-        if self.keys.contains_key(&id) {
-            self.tails.insert(id);
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.tail = true;
         }
     }
 
     /// Whether block `id` is a published sub-block tail (`tokens < block_size`).
     pub(super) fn is_tail(&self, id: usize) -> bool {
-        self.tails.contains(&id)
+        self.entries.get(&id).is_some_and(|entry| entry.tail)
     }
 
     /// Associates an overwritten snapshot key with the appended-context block key ending at the
@@ -153,18 +287,15 @@ impl Blocks {
         id: usize,
         holders: impl Fn(&Key) -> usize,
     ) -> bool {
-        if self.superseded.contains(&id) {
-            return false;
-        }
-        self.keys
-            .get(&id)
-            .is_some_and(|(key, ..)| self.is_anchored_shared_key(key, holders))
+        self.entries.get(&id).is_some_and(|entry| {
+            !entry.superseded && self.is_anchored_shared_key(&entry.key, holders)
+        })
     }
 
     /// Bounds `snapshot_anchors` by dropping entries neither currently resident on device nor kept
     /// by `keep` (for example, keys still present in the host tier).
     pub(super) fn prune_snapshot_anchors(&mut self, keep: impl Fn(&Key) -> bool) {
-        let cap = self.keys.len().saturating_mul(4).max(4096);
+        let cap = self.entries.len().saturating_mul(4).max(4096);
         if self.snapshot_anchors.len() <= cap {
             return;
         }
@@ -173,51 +304,67 @@ impl Blocks {
             .retain(|snapshot, _| ids.contains_key(snapshot) || keep(snapshot));
     }
 
-    /// Block `id` was used now: a cell holding it was released (it may have lost its last
-    /// holder), or a read found it held. It moves to the newest end of the eviction order, or to
-    /// its oldest end while it is a superseded decode checkpoint ([`Blocks::supersede`]).
-    pub(super) fn release(&mut self, id: usize) {
-        let Some(&(_, class, published)) = self.keys.get(&id) else {
+    /// Block `id` was used at `now`: a cell holding it lost its last holder (or was released),
+    /// or a read found it held. Moves it to the newest end of the eviction order, or to its
+    /// oldest end while it is a superseded decode checkpoint ([`Blocks::supersede`]).
+    pub(super) fn release_at(&mut self, id: usize, now: Instant) {
+        let Some(entry) = self.entries.get_mut(&id) else {
             return;
         };
         self.sequence += 1;
-        let order = self.unheld.entry(class).or_default();
-        if self.superseded.contains(&id) {
+        let seq = self.sequence;
+        entry.released_seq = seq;
+        let idx = usize::from(entry.class);
+        if entry.superseded {
             // Its last use is stated as its publication, so a relief lending the block to the
             // schedule's shortage policy orders it as old as it is placed here.
-            self.released.insert(id, (self.sequence, published));
-            order.push_front((self.sequence, id));
+            entry.released_at = entry.published;
+            self.unheld[idx].push_front((seq, id));
         } else {
-            self.released.insert(id, (self.sequence, Instant::now()));
-            order.push_back((self.sequence, id));
+            entry.released_at = now;
+            self.unheld[idx].push_back((seq, id));
         }
+    }
+
+    /// Releases the block published under `key` at timestamp `now`, returning whether `key` was
+    /// tracked in the catalogue.
+    pub(super) fn release_by_key(&mut self, key: &Key, now: Instant) -> bool {
+        let Some(&id) = self.ids.get(key) else {
+            return false;
+        };
+        self.release_at(id, now);
+        true
     }
 
     /// Whether block `id` is a superseded decode checkpoint ([`Blocks::supersede`]).
     pub(super) fn is_superseded(&self, id: usize) -> bool {
-        self.superseded.contains(&id)
+        self.entries.get(&id).is_some_and(|entry| entry.superseded)
     }
 
     /// The checkpoint block `id` a request's decode published was replaced by a later checkpoint
     /// of the same decode: it moves to the oldest end of the eviction order and stays there
     /// whenever its holders release it, until another request maps it ([`Blocks::reused`]).
-    ///
-    /// A recurrent state's checkpoint is written at every block boundary a decode crosses, and
-    /// is many times the size of the appended blocks it closes, so a decode publishes most of
-    /// the cache's checkpoints. A prefix match resumes from the checkpoint its prefix ends at:
-    /// one of a prompt (each prefill chunk's, kept by last use) or a request's latest. The
-    /// checkpoints a decode left behind are the ones a later prompt rarely ends at, and
-    /// evicting them first keeps the checkpoints prefix matches resume from.
     pub(super) fn supersede(&mut self, id: usize) {
-        if self.keys.contains_key(&id) && self.superseded.insert(id) {
-            self.release(id);
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        if !entry.superseded {
+            entry.superseded = true;
+            self.sequence += 1;
+            let seq = self.sequence;
+            entry.released_seq = seq;
+            entry.released_at = entry.published;
+            let idx = usize::from(entry.class);
+            self.unheld[idx].push_front((seq, id));
         }
     }
 
     /// Another request mapped block `id`: a superseded decode checkpoint is in use again, and
     /// its next release enters it at the newest end of the eviction order.
     pub(super) fn reused(&mut self, id: usize) {
-        self.superseded.remove(&id);
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.superseded = false;
+        }
     }
 
     /// Up to `limit` blocks of context class `class` that `holders` counts no holder of, least
@@ -252,14 +399,20 @@ impl Blocks {
         if limit == 0 {
             return oldest;
         }
-        let Some(mut order) = self.unheld.remove(&class) else {
+        let idx = usize::from(class);
+        let Some(slot) = self.unheld.get_mut(idx) else {
             return oldest;
         };
+        if slot.is_empty() {
+            return oldest;
+        }
+        let mut order = std::mem::take(slot);
         // Pop from the front in O(1) so skipping held or stale entries behind kept blocks never
         // shifts the `VecDeque` (`O(k * N)` -> `O(scanned)`). Each entry present when the read
         // began is met at most once.
         let mut unread = order.len();
         let mut kept = Vec::new();
+        let mut skipped = Vec::new();
         let mut deferred = Vec::new();
         let mut used = Vec::new();
         while unread > 0 && oldest.len() < limit {
@@ -267,39 +420,43 @@ impl Blocks {
                 break;
             };
             unread -= 1;
-            let current = self
-                .released
-                .get(&id)
-                .filter(|(last, _)| *last == sequence)
-                .map(|&(_, released)| released);
-            let key = self.keys.get(&id).map(|(key, ..)| *key);
-            match (current, key) {
-                (Some(_), Some(key)) if skip(&key) => {
+            let Some(entry) = self.entries.get(&id) else {
+                continue;
+            };
+            if entry.released_seq != sequence {
+                continue;
+            }
+            let key = entry.key;
+            let released = entry.released_at;
+            let superseded = entry.superseded;
+            if skip(&key) {
+                if superseded {
                     kept.push((sequence, id));
+                } else {
+                    // Rotate currently-demoting blocks to the back without touching their
+                    // `released_at` timestamp so subsequent eviction passes do not re-scan every
+                    // in-flight demotion at the front of `order` on each scheduler step.
+                    skipped.push((sequence, id));
                 }
-                (Some(released), Some(key)) if holders(&key) == 0 => {
-                    let shared_branch = !self.superseded.contains(&id)
-                        && self
-                            .snapshot_anchors
-                            .get(&key)
-                            .is_some_and(|anchor| holders(anchor) >= 2);
-                    if shared_branch {
-                        // Actively shared prefix branch checkpoint: move to the newest end like a
-                        // held block and use only if ordinary unheld blocks cannot cover `limit`.
-                        deferred.push((id, released));
-                        used.push(id);
-                    } else {
-                        oldest.push((id, released));
-                        kept.push((sequence, id));
-                    }
-                }
-                (Some(_), Some(_)) if self.superseded.contains(&id) => {
-                    kept.push((sequence, id));
-                }
-                (Some(_), Some(_)) => {
+            } else if holders(&key) == 0 {
+                let shared_branch = !superseded
+                    && self
+                        .snapshot_anchors
+                        .get(&key)
+                        .is_some_and(|anchor| holders(anchor) >= 2);
+                if shared_branch {
+                    // Actively shared prefix branch checkpoint: move to the newest end like a
+                    // held block and use only if ordinary unheld blocks cannot cover `limit`.
+                    deferred.push((id, released));
                     used.push(id);
+                } else {
+                    oldest.push((id, released));
+                    kept.push((sequence, id));
                 }
-                _ => {}
+            } else if superseded {
+                kept.push((sequence, id));
+            } else {
+                used.push(id);
             }
         }
         for (id, released) in deferred {
@@ -308,28 +465,34 @@ impl Blocks {
             }
             oldest.push((id, released));
         }
-        // Restore kept entries (unheld, skipped, and held superseded checkpoints) to the front in
-        // their original relative order.
+        // Restore kept entries (unheld and held superseded checkpoints) to the front in their
+        // original relative order, and append skipped non-superseded entries to the back.
         for entry in kept.into_iter().rev() {
             order.push_front(entry);
         }
+        order.extend(skipped);
         if !used.is_empty() {
             // Re-append held blocks directly into `order` with one clock read, avoiding per-block
-            // `Instant::now()` calls, `BTreeMap` lookups, and `HashMap::entry` probes.
+            // `Instant::now()` calls.
             let now = Instant::now();
             for id in used {
-                self.sequence += 1;
-                self.released.insert(id, (self.sequence, now));
-                order.push_back((self.sequence, id));
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    self.sequence += 1;
+                    entry.released_seq = self.sequence;
+                    entry.released_at = now;
+                    order.push_back((self.sequence, id));
+                }
             }
         }
-        self.unheld.insert(class, order);
+        self.unheld[idx] = order;
         oldest
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -479,5 +642,49 @@ mod tests {
         assert!(!blocks.is_shared_prefix_snapshot(shared_snap, |k| {
             holder_counts.get(k).copied().unwrap_or(0)
         }));
+    }
+
+    #[test]
+    fn oldest_unheld_skipping_rotates_demoting_blocks_past_front() {
+        let key_of = |n: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            Key(bytes)
+        };
+        let mut blocks = Blocks::default();
+        let class = 0u8;
+        let ids: Vec<usize> = (0u64..100)
+            .map(|n| blocks.identity(key_of(n), class))
+            .collect();
+
+        // Mark the oldest 50 blocks as currently demoting (`skip == true`).
+        let demoting: HashSet<Key> = (0u64..50).map(key_of).collect();
+        let first_pass = blocks.oldest_unheld_skipping(class, 2, |_| 0, |k| demoting.contains(k));
+        assert_eq!(
+            first_pass.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            vec![ids[50], ids[51]]
+        );
+
+        // Second pass finds non-demoting blocks in O(limit) probes because skipped blocks rotated
+        // behind the front.
+        let skip_probes = std::cell::Cell::new(0usize);
+        let second_pass = blocks.oldest_unheld_skipping(
+            class,
+            2,
+            |_| 0,
+            |k| {
+                skip_probes.set(skip_probes.get() + 1);
+                demoting.contains(k)
+            },
+        );
+        assert_eq!(
+            second_pass.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            vec![ids[50], ids[51]]
+        );
+        assert_eq!(
+            skip_probes.get(),
+            2,
+            "subsequent pass must not re-scan rotated demoting blocks"
+        );
     }
 }

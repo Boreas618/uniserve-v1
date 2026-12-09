@@ -23,13 +23,14 @@
 //! The copies run as pool tasks on the Transfer Server, whose per-link budget paces them; the
 //! scheduler issues every listed import at once and adds no pacing of its own.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
+use super::super::handoff::BlockRanges;
 
 /// The most listing rounds a pre-copy takes. A round copies what the predecessor committed
 /// during the previous one, so the residue shrinks geometrically while the copies outpace the
@@ -51,7 +52,7 @@ pub(in crate::scheduler) struct Holder {
     /// The index of the group the holder is attached to: the continuation's home.
     pub(in crate::scheduler) home: usize,
     /// The positions of each class the holder's blocks hold.
-    pub(in crate::scheduler) held: BTreeMap<u8, BTreeSet<u32>>,
+    pub(in crate::scheduler) held: BlockRanges,
     /// The runs of the import under way, `(class, at, count)`; empty when none is.
     importing: Vec<(u8, u32, u32)>,
 }
@@ -255,7 +256,7 @@ impl Scheduler {
                 .handoff
                 .holders
                 .get(&(session, owner.0))
-                .and_then(|holder| holder.held.get(&class));
+                .map(|holder| &holder.held);
             missing
                 .entry((session, owner.0))
                 .or_default()
@@ -320,7 +321,7 @@ impl Scheduler {
                     Holder {
                         owner,
                         home,
-                        held: BTreeMap::new(),
+                        held: BlockRanges::default(),
                         importing: Vec::new(),
                     },
                 );
@@ -353,8 +354,8 @@ impl Scheduler {
         self.handoff
             .holders
             .values()
-            .flat_map(|holder| holder.held.iter())
-            .map(|(&class, positions)| positions.len() as u64 * self.class_block_bytes(class))
+            .flat_map(|holder| holder.held.class_counts())
+            .map(|(class, count)| count.saturating_mul(self.class_block_bytes(class)))
             .sum()
     }
 
@@ -548,11 +549,7 @@ impl Scheduler {
         let runs = std::mem::take(&mut holder.importing);
         if matches!(completion, Completion::Imported { .. }) {
             for (class, at, count) in runs {
-                holder
-                    .held
-                    .entry(class)
-                    .or_default()
-                    .extend(at..at.saturating_add(count));
+                holder.held.insert_range(class, at, count);
             }
         } else {
             tracing::warn!(
@@ -634,16 +631,14 @@ impl Scheduler {
         let Some(held) = self.handoff.adopted.remove(&owner) else {
             return;
         };
-        for (class, positions) in held {
-            for (at, count) in consecutive(&positions) {
-                self.pair.submit(runtime::Request::Release {
-                    owner,
-                    class,
-                    at,
-                    count,
-                    after: Vec::new(),
-                });
-            }
+        for (class, at, count) in held.runs() {
+            self.pair.submit(runtime::Request::Release {
+                owner,
+                class,
+                at,
+                count,
+                after: Vec::new(),
+            });
         }
     }
 }
@@ -651,42 +646,16 @@ impl Scheduler {
 /// The runs `(class, at, count)` of the positions of `[first, end)` of class `class` that `held`
 /// lacks (all of them for no `held`).
 pub(super) fn lacking(
-    held: Option<&BTreeSet<u32>>,
+    held: Option<&BlockRanges>,
     class: u8,
     first: u32,
     end: u32,
 ) -> Vec<(u8, u32, u32)> {
-    let mut runs = Vec::new();
-    let mut start: Option<u32> = None;
-    for position in first..end {
-        let lacks = held.is_none_or(|held| !held.contains(&position));
-        match (lacks, start) {
-            (true, None) => start = Some(position),
-            (false, Some(at)) => {
-                runs.push((class, at, position - at));
-                start = None;
-            }
-            _ => {}
-        }
+    match held {
+        Some(ranges) => ranges.lacking(class, first, end),
+        None if first < end => vec![(class, first, end - first)],
+        None => Vec::new(),
     }
-    if let Some(at) = start {
-        runs.push((class, at, end - at));
-    }
-    runs
-}
-
-/// The runs `(at, count)` of consecutive positions of `positions`.
-fn consecutive(positions: &BTreeSet<u32>) -> Vec<(u32, u32)> {
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for &position in positions {
-        match runs.last_mut() {
-            Some((at, count)) if u64::from(*at) + u64::from(*count) == u64::from(position) => {
-                *count += 1;
-            }
-            _ => runs.push((position, 1)),
-        }
-    }
-    runs
 }
 
 /// A run of a running owner's committed positions the pool lists (`Completion::Owners`):

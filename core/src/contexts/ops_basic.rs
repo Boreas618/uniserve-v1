@@ -1558,7 +1558,8 @@ impl Contexts {
                 reveal(Contexts::digests_inv);
                 assert forall|rr: int| 0 <= rr < self.reqs@.len() implies match (#[trigger] self.reqs@[rr]).digests {
                     Some(d) => {
-                        &&& self.reqs@[rr].state == RequestState::Waiting
+                        &&& (self.reqs@[rr].state == RequestState::Waiting
+                            || self.reqs@[rr].state == RequestState::Running)
                         &&& d.spec_for(
                             self.reqs@[rr].salt@,
                             self.reqs@[rr].rec@,
@@ -2643,17 +2644,16 @@ impl Contexts {
             assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
                 &&& rr < old(self).reqs@.len()
                 &&& self.reqs@[rr].digests == old(self).reqs@[rr].digests
-                &&& self.reqs@[rr].state == old(self).reqs@[rr].state
+                &&& (self.reqs@[rr].state == old(self).reqs@[rr].state
+                    || self.reqs@[rr].state == RequestState::Waiting
+                    || self.reqs@[rr].state == RequestState::Running)
                 &&& self.reqs@[rr].salt@ == old(self).reqs@[rr].salt@
                 &&& self.reqs@[rr].rec@ == old(self).reqs@[rr].rec@
                 &&& self.reqs@[rr].inputs@ == old(self).reqs@[rr].inputs@
             } by {
                 if rr == request as int {
                     assert(after_release.reqs@[rr].digests == old(self).reqs@[rr].digests);
-                    assert(old(self).reqs@[rr].digests.is_none()) by {
-                        reveal(Contexts::digests_inv);
-                        assert(old(self).reqs@[rr].state == RequestState::Running);
-                    };
+                    assert(self.reqs@[rr].state == RequestState::Waiting);
                 } else {
                     assert(self.reqs@[rr] == after_release.reqs@[rr]);
                     assert(after_release.reqs@[rr] == old(self).reqs@[rr]);

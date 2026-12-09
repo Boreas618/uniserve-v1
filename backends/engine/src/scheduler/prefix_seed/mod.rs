@@ -29,12 +29,12 @@
 //!    timeout or error), the target refreshes its catalogue (`list_catalogue(false)`) so its
 //!    serving machine knows every seeded block and `KeyForm::Snapshot` before promotion opens.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use hlse_core::contexts::ContextDecl;
+use hlse_core::contexts::{Chained, ContextDecl};
 use service::lock;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
@@ -191,6 +191,58 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+/// Hashes a batch of `(salt, prompt)` prefix-trie nodes incrementally: within each `salt`,
+/// shorter prefixes are hashed first and every deeper sibling extending an already-hashed prefix
+/// reuses its prefix chain and block digests via [`Chained::extend_prefix`], avoiding redundant
+/// SHA-256 hashing over shared trunks.
+pub(super) fn hash_prefix_trie(
+    items: &[(Vec<u8>, Vec<u32>)],
+    block_size: usize,
+    ver: usize,
+    decls: &[ContextDecl],
+) -> Vec<Option<Chained>> {
+    let mut results: Vec<Option<Chained>> = (0..items.len()).map(|_| None).collect();
+    if block_size == 0 || items.is_empty() {
+        return results;
+    }
+    let mut by_salt: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
+    for (idx, (salt, _)) in items.iter().enumerate() {
+        by_salt.entry(salt.as_slice()).or_default().push(idx);
+    }
+    for (_, mut indices) in by_salt {
+        indices.sort_by_key(|&idx| items[idx].1.len());
+        let mut built: Vec<usize> = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let (salt, prompt) = &items[idx];
+            let chained = built
+                .iter()
+                .rev()
+                .find_map(|&parent_idx| {
+                    let parent = results[parent_idx].as_ref()?;
+                    let parent_prompt = parent.prompt();
+                    (prompt.len() >= parent_prompt.len() && prompt.starts_with(parent_prompt))
+                        .then(|| parent.extend_prefix(prompt.clone(), ver, decls))
+                        .flatten()
+                })
+                .or_else(|| {
+                    Chained::new(
+                        salt.clone(),
+                        prompt.clone(),
+                        Vec::new(),
+                        block_size,
+                        ver,
+                        decls,
+                    )
+                });
+            if chained.is_some() {
+                built.push(idx);
+            }
+            results[idx] = chained;
+        }
+    }
+    results
+}
+
 /// Deduplicated candidate prefix extracted from active running requests on the predecessor.
 pub(super) struct CandidatePrefix {
     pub(super) home: usize,
@@ -219,18 +271,36 @@ pub(super) struct PinningOwner {
     pub(super) failed: bool,
 }
 
+/// Phase of an active predecessor-side prefix pinning operation (`Message::PinSharedPrefixes`).
+pub(super) enum PrefixPinPhase {
+    /// Background `chains` pool is hashing the deduplicated candidate prefix trie.
+    Hashing {
+        rx: mpsc::Receiver<Vec<Option<Chained>>>,
+        ver: usize,
+        decls: Vec<ContextDecl>,
+        candidates: Vec<CandidatePrefix>,
+    },
+    /// Helper owners are pinning/loading resolved prefix blocks in the buffer pool.
+    Pinning {
+        owners: HashMap<OwnerId, PinningOwner>,
+        /// In-flight host->device `Request::Load` copies keyed by `RequestId.0`.
+        load_copies: HashMap<u64, OwnerId>,
+    },
+}
+
 /// Active predecessor-side prefix pinning operation (`Message::PinSharedPrefixes`).
 pub(super) struct PrefixPin {
     pub(super) reply: Sender<Vec<PinnedSharedPrefix>>,
     pub(super) deadline: Instant,
-    pub(super) owners: HashMap<OwnerId, PinningOwner>,
-    /// In-flight host->device `Request::Load` copies keyed by `RequestId.0`.
-    pub(super) load_copies: HashMap<u64, OwnerId>,
+    pub(super) phase: PrefixPinPhase,
 }
 
 impl PrefixPin {
     pub(super) fn is_done(&self) -> bool {
-        self.owners.values().all(|o| o.pending_ops == 0)
+        match &self.phase {
+            PrefixPinPhase::Hashing { .. } => false,
+            PrefixPinPhase::Pinning { owners, .. } => owners.values().all(|o| o.pending_ops == 0),
+        }
     }
 }
 
@@ -239,6 +309,19 @@ impl PrefixPin {
 pub(super) struct TargetCommits {
     pub(super) commits: Vec<(u8, u32, Key)>,
     pub(super) snapshot_anchors: Vec<(Key, Key)>,
+}
+
+/// State of target-rooted trie hashing for [`PrefixSeed`], overlapped with Phase 1 GPU imports.
+pub(super) enum SeedCommitPlan {
+    Hashing {
+        rx: mpsc::Receiver<HashMap<OwnerId, TargetCommits>>,
+        ver: usize,
+    },
+    Ready {
+        commits: HashMap<OwnerId, TargetCommits>,
+        ver: usize,
+    },
+    Consumed,
 }
 
 /// Lifecycle phase of one temporary `seed_owner` on the target scheduler.
@@ -271,6 +354,8 @@ pub(super) struct PrefixSeed {
     pub(super) began: Instant,
     pub(super) deadline: Instant,
     pub(super) owners: HashMap<OwnerId, SeedingOwner>,
+    /// Precomputed target-rooted commits overlapped with Phase 1 GPU imports.
+    pub(super) commit_plan: SeedCommitPlan,
     /// Total prefix-group pairs seeded (`committed_blocks > 0`).
     pub(super) seeded_prefixes: usize,
     pub(super) imported_blocks: u64,
@@ -324,6 +409,13 @@ impl Scheduler {
         if let Some(seed) = self.handoff.prefix_seed.take() {
             self.abort_prefix_seed(seed);
         }
+    }
+
+    /// Advances any active background trie hashing for predecessor prefix pins or target prefix
+    /// seeding without blocking the scheduler thread.
+    pub(super) fn poll_prefix_seeding(&mut self) {
+        self.poll_prefix_pin_hashing();
+        self.poll_prefix_seed_hashing();
     }
 
     /// Intercepts queue-pair completions belonging to active `prefix_pin` or `prefix_seed` helper

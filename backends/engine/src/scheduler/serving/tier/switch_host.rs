@@ -156,16 +156,15 @@ impl Scheduler {
         detaching: &[u8],
     ) -> VecDeque<(u8, Key, bool)> {
         let contexts = self.serving.contexts();
-        let resident: HashSet<hlse_core::key::Key> = contexts
-            .shared_blocks(home)
-            .filter_map(|(digest, shared)| shared.id.map(|_| digest))
-            .collect();
         let mut seen = HashSet::new();
         let mut shared_snapshots = Vec::new();
         let mut snapshots = Vec::new();
         let mut prefixes = Vec::new();
         for (digest, shared) in contexts.tier_blocks() {
-            if resident.contains(&digest) {
+            if contexts
+                .shared_entry(home, &digest)
+                .is_some_and(|entry| entry.id.is_some())
+            {
                 continue;
             }
             let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
@@ -527,7 +526,7 @@ impl Scheduler {
     }
 
     /// Tracks `Request::Release` completion for an active [`SwitchHostDetach`] reload owner.
-    pub(super) fn switch_host_detach_released(&mut self, owner: OwnerId) {
+    pub(in crate::scheduler) fn switch_host_detach_released(&mut self, owner: OwnerId) {
         let ready = {
             let Some(detach) = self.tier.detaching_host.as_mut() else {
                 return;
