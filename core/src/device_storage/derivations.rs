@@ -142,7 +142,6 @@ pub(crate) proof fn lemma_derivation_taken(pre: DeviceStorageSpec, mid: DeviceSt
     assert(mid.dep_and_quota_inv());
     assert(mid.proc_inv());
     assert(mid.tensor_inv());
-    assert(mid.task_inv());
     assert(mid.reserved_live());
     assert forall|d: DeploymentId, g: LocationId| mid.gpu_locations.contains(g) implies mid.fits(d, g) by {
         assert(pre.fits(d, g));

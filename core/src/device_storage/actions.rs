@@ -664,7 +664,7 @@ impl DeviceStorage {
             assert(sv.limits =~= Map::empty());
             assert(sv.lost =~= Map::empty());
             assert(sv.weights_only =~= Set::empty());
-            assert(sv.ts.res =~= Map::empty());
+            assert(sv.ts_res =~= Map::empty());
             assert(sv.device_room =~= Map::empty());
             assert(sv.outside_limits =~= Map::empty());
             assert(sv.sessions =~= Map::empty());

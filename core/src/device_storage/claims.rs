@@ -1223,15 +1223,6 @@ impl DeviceStorage {
                         =~= old(self).sessions@.map_values(|p: (SessionId, (HeadId, bool))| p.0));
                 };
             };
-            assert(post.tasks =~= Map::new(
-                pre.tasks.dom(),
-                |t: u64| if pre.tasks[t].owner_head == Some(head)
-                    && (pre.tasks[t].st == SpecTaskState::Run || pre.tasks[t].st == SpecTaskState::Lost)
-                {
-                    SpecTask { cancel: true, ..pre.tasks[t] }
-                } else {
-                    pre.tasks[t]
-                }));
             assert(spec_head_disconnect(pre, post, head));
             lemma_step_misc_preserves(pre, post);
             let out = appended(old(self).queued(), self.queued());
@@ -1419,8 +1410,7 @@ impl DeviceStorage {
             post_s.heads == pre_s.heads,
             post_s.deployments == pre_s.deployments.insert(d, dep1_view),
             post_s.procs == pre_s.procs,
-            post_s.ts == pre_s.ts,
-            post_s.tasks == pre_s.tasks,
+            post_s.ts_res == pre_s.ts_res,
             post_s.gpu_locations == pre_s.gpu_locations,
             post_s.device_room == pre_s.device_room,
             post_s.outside_limits == pre_s.outside_limits,

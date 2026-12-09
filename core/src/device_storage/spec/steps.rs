@@ -28,7 +28,6 @@ pub(crate) proof fn lemma_step_allocate_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     let d = pre.procs[proc_id].identity.deployment;
     // Every storage before keeps its record; the new one is pending, so it holds no copy.
@@ -38,7 +37,6 @@ pub(crate) proof fn lemma_step_allocate_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     // The quota of `d` at `location` holds the new storage by the action's guard; every other
     // usage is unchanged.
@@ -75,7 +73,6 @@ pub(crate) proof fn lemma_step_allocated_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     let d = pre.storages[storage].owner;
     let loc = pre.storages[storage].location;
@@ -94,7 +91,6 @@ pub(crate) proof fn lemma_step_allocated_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     // The quota of the owner at the location holds the observed size by the action's guard;
     // every other usage is unchanged.
@@ -130,7 +126,6 @@ pub(crate) proof fn lemma_step_unallocate_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     // No copy lies in a pending allocation, so freeing it keeps every copy's storage.
     assert forall|id: (TensorKey, LocationId)| #[trigger] pre.tensors.contains_key(id) implies
@@ -142,7 +137,6 @@ pub(crate) proof fn lemma_step_unallocate_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -171,7 +165,6 @@ pub(crate) proof fn lemma_step_allocate_batch_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
         spec_batch_atomicity_step(pre, post),
 {
     let d = pre.procs[proc_id].identity.deployment;
@@ -190,7 +183,6 @@ pub(crate) proof fn lemma_step_allocate_batch_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -224,7 +216,6 @@ pub(crate) proof fn lemma_step_allocated_batch_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
         spec_batch_atomicity_step(pre, post),
 {
     let (p, d, loc) = choose|p: ProcId, d: DeploymentId, loc: LocationId| {
@@ -267,7 +258,6 @@ pub(crate) proof fn lemma_step_allocated_batch_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -301,7 +291,6 @@ pub(crate) proof fn lemma_step_unallocate_batch_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
         spec_batch_atomicity_step(pre, post),
 {
     assert forall|id: (TensorKey, LocationId)| #[trigger] pre.tensors.contains_key(id) implies
@@ -318,7 +307,6 @@ pub(crate) proof fn lemma_step_unallocate_batch_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -350,7 +338,6 @@ pub(crate) proof fn lemma_step_derive_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     let d = pre.procs[proc_id].identity.deployment;
     // Every storage before keeps its record; the new one is pending, so it holds no copy.
@@ -360,7 +347,6 @@ pub(crate) proof fn lemma_step_derive_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     // The quota of `d` at `location` holds the new storage by the action's guard; every other
     // usage is unchanged.
@@ -397,7 +383,6 @@ pub(crate) proof fn lemma_step_derived_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     let st = pre.storages[storage];
     let p = match st.state {
@@ -421,7 +406,6 @@ pub(crate) proof fn lemma_step_derived_preserves(
         assert(post.dep_and_quota_inv());
         assert(post.proc_inv());
         assert(post.tensor_inv());
-        assert(post.task_inv());
         assert(post.reserved_live());
         assert forall|dd: DeploymentId, g: LocationId|
             #![trigger post.fits(dd, g)]
@@ -475,7 +459,6 @@ pub(crate) proof fn lemma_step_derived_preserves(
             }
         };
         assert(post.tensor_inv());
-        assert(post.task_inv());
         assert(post.reserved_live());
         assert forall|dd: DeploymentId, g: LocationId|
             #![trigger post.fits(dd, g)]
@@ -582,7 +565,6 @@ pub(crate) proof fn lemma_step_retain_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     let ret = pre.retainer_of(proc_id);
     let listed = spec_get_found(pre, proc_id, keys);
@@ -593,7 +575,6 @@ pub(crate) proof fn lemma_step_retain_preserves(
 
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -644,14 +625,12 @@ pub(crate) proof fn lemma_step_unretain_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     let ret = pre.retainer_of(proc_id);
     lemma_drop_settle_tensor_inv(pre, post, gone_unretain(ret, dropped));
 
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -687,7 +666,6 @@ pub(crate) proof fn lemma_step_fenced_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     // `Fenced(p)` is `Die(p)` followed by `ShootDone(p)`.
     let mid = choose|mid: DeviceStorageSpec|
@@ -724,13 +702,11 @@ pub(crate) proof fn lemma_step_shoot_failed_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     // Only `proc_id`'s shoot-down state changes, to one that is not `Done`.
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -761,7 +737,6 @@ pub(crate) proof fn lemma_step_move_begin_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     let d = pre.heads[head].0;
     // Every storage before keeps its record; each target is a new pending storage of `d`.
@@ -778,7 +753,6 @@ pub(crate) proof fn lemma_step_move_begin_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     // The quotas of `d` hold the targets by the action's guard; every other deployment's usage
     // is unchanged.
@@ -815,7 +789,6 @@ pub(crate) proof fn lemma_step_relocate_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     let d = pre.storages[target].owner;
     let loc = pre.storages[target].location;
@@ -961,7 +934,6 @@ pub(crate) proof fn lemma_step_relocate_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
 
     // The quota of `d` at `loc` holds `target` by the action's guard; elsewhere the storages
@@ -1016,7 +988,6 @@ pub(crate) proof fn lemma_step_sessions_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
         spec_session_scoped_step(pre, post),
 {
     // A session step changes the sessions alone.
@@ -1024,7 +995,6 @@ pub(crate) proof fn lemma_step_sessions_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     assert forall|dd: DeploymentId, g: LocationId|
         #![trigger post.fits(dd, g)]
@@ -1070,7 +1040,6 @@ pub(crate) proof fn lemma_step_prune_preserves(
         spec_scoped_step(pre, post),
         spec_hands_over_step(pre, post),
         spec_retired_step(pre, post),
-        spec_priority_order_step(pre, post),
 {
     // No copy names a process the step forgets, so every process a copy names stays.
     assert forall|id: (TensorKey, LocationId), q: ProcId|
@@ -1092,7 +1061,6 @@ pub(crate) proof fn lemma_step_prune_preserves(
     assert(post.dep_and_quota_inv());
     assert(post.proc_inv());
     assert(post.tensor_inv());
-    assert(post.task_inv());
     assert(post.reserved_live());
     // A forgotten process is closed, so it reserves nothing.
     assert forall|dd: DeploymentId, g: LocationId|
