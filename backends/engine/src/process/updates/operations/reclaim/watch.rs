@@ -33,14 +33,34 @@ pub(crate) struct ReclaimWatch {
 const MAX_INFLIGHT_LOCAL_COPIES: usize = 32;
 
 /// One submitted in-process `LocalCopy` waiting for its asynchronous [`CopyTicket`] to complete
-/// while keeping every source/destination buffer mapping pinned via `_plan`.
+/// while keeping every source/destination buffer mapping and active lease pinned via `_plan`.
+///
+/// Field drop order + [`Drop`] are load-bearing: `Drop` awaits any unconsumed `ticket` BEFORE
+/// `_plan` drops its `BufferLeaseGuard`s and `Arc<Storage>` keepalives, making it structurally
+/// impossible to release a segment copy lease while an asynchronous GPU DMA is still in flight.
 struct InFlightLocalCopy {
     number: u64,
-    ticket: platform::runtime::CopyTicket,
+    ticket: Option<platform::runtime::CopyTicket>,
     _plan: crate::storage::pool::local_copy::ResolvedCopyPlan,
     ops: usize,
     bytes: u64,
     started: Instant,
+}
+
+impl Drop for InFlightLocalCopy {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take()
+            && let Err(error) = ticket.wait()
+        {
+            tracing::warn!(
+                number = self.number,
+                %error,
+                ops = self.ops,
+                bytes = self.bytes,
+                "in-process LocalCopy failed while draining on drop"
+            );
+        }
+    }
 }
 
 enum LocalCopySubmission {
@@ -82,7 +102,7 @@ fn submit_local_copy_with(
     } {
         Ok(ticket) => LocalCopySubmission::InFlight(InFlightLocalCopy {
             number,
-            ticket,
+            ticket: Some(ticket),
             _plan: plan,
             ops,
             bytes,
@@ -105,19 +125,20 @@ fn submit_local_copy_with(
     }
 }
 
-/// Waits for `entry.ticket` to finish on the device copy stream, drops its buffer keepalives, and
-/// emits the completion log.
-fn finish_local_copy(entry: InFlightLocalCopy) -> (bool, bool) {
-    let InFlightLocalCopy {
-        number,
-        ticket,
-        _plan: plan,
-        ops,
-        bytes,
-        started,
-    } = entry;
-    let result = ticket.wait();
-    drop(plan);
+/// Waits for `entry.ticket` to finish on the device copy stream, drops its buffer leases and
+/// keepalives, and emits the completion log.
+fn finish_local_copy(mut entry: InFlightLocalCopy) -> (bool, bool) {
+    let number = entry.number;
+    let ops = entry.ops;
+    let bytes = entry.bytes;
+    let started = entry.started;
+    let result = entry
+        .ticket
+        .take()
+        .map_or(Ok(()), platform::runtime::CopyTicket::wait);
+    // Drop `entry` (releasing `_plan`'s `BufferLeaseGuard`s and `Arc<Storage>` keepalives) ONLY
+    // AFTER `ticket.wait()` has completed on the device stream.
+    drop(entry);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
     match result {
         Ok(()) => {
@@ -199,7 +220,11 @@ pub(super) fn run_local_copy_pipeline<R, F>(
                     let rt = runtime();
                     match submit_local_copy_with(number, rt.as_deref(), registry, &spans) {
                         LocalCopySubmission::InFlight(entry) => {
-                            if wait_tx.send(entry).is_err() {
+                            if let Err(send_err) = wait_tx.send(entry) {
+                                let entry = send_err.into_inner();
+                                let number = entry.number;
+                                let (ok, fallback) = finish_local_copy(entry);
+                                on_done_ref(number, ok, fallback);
                                 break;
                             }
                         }
@@ -308,5 +333,179 @@ impl Drop for ReclaimWatch {
         if let Some(thread) = self.local_copy_thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use platform::DeviceId;
+    use platform::runtime::{DeviceKind, DeviceRuntime, MockRuntime, RuntimeConfig};
+    use storage::protocol::{Region, Span};
+    use storage::{Key, Location};
+
+    use super::{
+        LocalCopySubmission, finish_local_copy, run_local_copy_pipeline, submit_local_copy_with,
+    };
+    use crate::storage::pool::local_copy::{
+        COPY_DRAIN_BOUND, DeviceBufferRegistry, LiveDeviceBuffer,
+    };
+
+    #[test]
+    fn in_flight_local_copy_blocks_segment_unmap_drain_until_finished_and_falls_back_cleanly() {
+        let rt = Arc::new(
+            MockRuntime::open(
+                DeviceKind::Cpu,
+                &RuntimeConfig {
+                    devices: vec![DeviceId(0), DeviceId(1)],
+                    slab_bytes: None,
+                    preallocate_bytes: Vec::new(),
+                },
+            )
+            .expect("open MockRuntime"),
+        );
+
+        let registry = Arc::new(DeviceBufferRegistry::new());
+        let gpu0 = [0x91u8; 16];
+        let gpu1 = [0x92u8; 16];
+        let k_src = Key([0xD1u8; 32]);
+        let k_dst = Key([0xD2u8; 32]);
+
+        let src_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(1u64);
+        let dst_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(2u64);
+        let r_src = registry.register(
+            k_src,
+            LiveDeviceBuffer::new_weak(
+                DeviceId(0),
+                gpu0,
+                0x1000_0000,
+                None,
+                4096,
+                Arc::downgrade(&src_owner),
+            ),
+        );
+        let _r_dst = registry.register(
+            k_dst,
+            LiveDeviceBuffer::new_weak(
+                DeviceId(1),
+                gpu1,
+                0x2000_0000,
+                Some(0x3000_0000),
+                4096,
+                Arc::downgrade(&dst_owner),
+            ),
+        );
+
+        let span = Span {
+            source: Region::Tensor {
+                key: k_src,
+                at: Some(Location::Device { gpu: gpu0 }),
+            },
+            source_offset: 0,
+            destination: Region::Tensor {
+                key: k_dst,
+                at: Some(Location::Device { gpu: gpu1 }),
+            },
+            destination_offset: 0,
+            bytes: 256,
+            rows: 0,
+            source_pitch: 0,
+            destination_pitch: 0,
+        };
+
+        // 1. Submit an in-flight copy; hold the returned `InFlightLocalCopy` before `finish_local_copy`.
+        let entry = match submit_local_copy_with(
+            1,
+            Some(rt.as_ref()),
+            &registry,
+            std::slice::from_ref(&span),
+        ) {
+            LocalCopySubmission::InFlight(entry) => entry,
+            LocalCopySubmission::Immediate { .. } => panic!("expected in-flight submission"),
+        };
+
+        // 2. Concurrent give-back detaches `r_src` and blocks on `drain.wait()` until `entry` finishes.
+        let detached = Arc::new(Barrier::new(2));
+        let unmapped = Arc::new(AtomicBool::new(false));
+        let detached_bg = Arc::clone(&detached);
+        let unmapped_bg = Arc::clone(&unmapped);
+        let give_back = std::thread::spawn(move || {
+            let drain = r_src.detach();
+            detached_bg.wait();
+            drain.wait(COPY_DRAIN_BOUND).expect("drain completes");
+            unmapped_bg.store(true, Ordering::Release);
+        });
+
+        detached.wait();
+        assert!(!unmapped.load(Ordering::Acquire));
+
+        // 3. A newly arriving `LocalCopy` immediately falls back to Transfer Server (`fallback=true`).
+        assert!(matches!(
+            submit_local_copy_with(2, Some(rt.as_ref()), &registry, std::slice::from_ref(&span)),
+            LocalCopySubmission::Immediate {
+                ok: false,
+                fallback: true,
+            }
+        ));
+        assert!(!unmapped.load(Ordering::Acquire));
+
+        // 4. Completing `entry` drops its lease guard and unblocks give-back.
+        assert_eq!(finish_local_copy(entry), (true, false));
+        give_back.join().expect("give-back thread joins");
+        assert!(unmapped.load(Ordering::Acquire));
+
+        // 5. Verify `run_local_copy_pipeline` handles live-then-detached items cleanly.
+        let r_src2 = registry.register(
+            k_src,
+            LiveDeviceBuffer::new_weak(
+                DeviceId(0),
+                gpu0,
+                0x1000_0000,
+                None,
+                4096,
+                Arc::downgrade(&src_owner),
+            ),
+        );
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (done_tx, done_rx) = crossbeam_channel::unbounded();
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let outcomes_cb = Arc::clone(&outcomes);
+        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+
+        std::thread::scope(|scope| {
+            let reg_ref = &registry;
+            scope.spawn(move || {
+                run_local_copy_pipeline(
+                    rx,
+                    move || Some(Arc::clone(&rt_dyn)),
+                    reg_ref,
+                    move |number, ok, fallback| {
+                        outcomes_cb
+                            .lock()
+                            .expect("lock")
+                            .push((number, ok, fallback));
+                        let _ = done_tx.send(number);
+                    },
+                );
+            });
+
+            tx.send((10, vec![span.clone()])).expect("send item 10");
+            assert_eq!(done_rx.recv().expect("item 10 completes"), 10);
+
+            r_src2
+                .unregister_and_drain(COPY_DRAIN_BOUND)
+                .expect("drain after pipeline completion");
+
+            tx.send((11, vec![span])).expect("send item 11");
+            assert_eq!(done_rx.recv().expect("item 11 completes"), 11);
+            drop(tx);
+        });
+
+        assert_eq!(
+            *outcomes.lock().expect("lock"),
+            vec![(10, true, false), (11, false, true)]
+        );
     }
 }

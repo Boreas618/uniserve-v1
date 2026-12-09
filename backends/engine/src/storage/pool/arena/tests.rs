@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::dual::{DetachSnapshot, DualShell, PoolHandleMeta};
-use super::split::{RELEASE_CHUNK_SEGMENTS, partition_release_chunks};
+use super::split::{RELEASE_CHUNK_SEGMENTS, partition_park_tail_chunks, partition_release_chunks};
 use super::{Arena, ArenaProtection, Extent};
 
 /// A give-back waits for the launches whose lease reaches its units, and only for those: a
@@ -465,22 +465,23 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
 
 #[test]
 fn split_release_chunks_segments_and_preserves_parked_keys() {
-    let indices: Vec<usize> = (10..90).collect(); // 80 mapped segments
+    let indices: Vec<usize> = (10..30).collect(); // 20 mapped segments
     let mut key_parts: Vec<usize> = vec![1, 2, 3, 4, 5]; // 5 parked-only keys
     key_parts.extend_from_slice(&indices);
 
+    assert_eq!(RELEASE_CHUNK_SEGMENTS, 8);
     let chunks = partition_release_chunks(&indices, &key_parts, RELEASE_CHUNK_SEGMENTS);
     assert_eq!(chunks.len(), 3);
-    assert_eq!(chunks[0].0.len(), 32);
-    assert_eq!(chunks[1].0.len(), 32);
-    assert_eq!(chunks[2].0.len(), 16);
+    assert_eq!(chunks[0].0.len(), 8);
+    assert_eq!(chunks[1].0.len(), 8);
+    assert_eq!(chunks[2].0.len(), 4);
     assert_eq!(
         chunks[0].1.len(),
-        37,
+        13,
         "first chunk carries parked-only keys"
     );
-    assert_eq!(chunks[1].1.len(), 32);
-    assert_eq!(chunks[2].1.len(), 16);
+    assert_eq!(chunks[1].1.len(), 8);
+    assert_eq!(chunks[2].1.len(), 4);
 
     let flat_segs: Vec<usize> = chunks.iter().flat_map(|(s, _)| s.iter().copied()).collect();
     let flat_keys: Vec<usize> = chunks.iter().flat_map(|(_, k)| k.iter().copied()).collect();
@@ -491,6 +492,41 @@ fn split_release_chunks_segments_and_preserves_parked_keys() {
     let parked_only = partition_release_chunks(&[], &[7, 8], RELEASE_CHUNK_SEGMENTS);
     assert_eq!(parked_only, vec![(Vec::new(), vec![7, 8])]);
     assert!(partition_release_chunks(&[], &[], RELEASE_CHUNK_SEGMENTS).is_empty());
+}
+
+#[test]
+fn partition_park_tail_chunks_matches_monolithic_deque_order_for_both_sides() {
+    use std::collections::VecDeque;
+
+    let simulate_park = |deque: &mut VecDeque<usize>, start: usize, count: usize, front: bool| {
+        let mut moved: Vec<usize> = (start..start + count).collect();
+        moved.reverse();
+        for item in moved {
+            if front {
+                deque.push_front(item);
+            } else {
+                deque.push_back(item);
+            }
+        }
+    };
+
+    for front in [true, false] {
+        for (start, count) in [(0, 0), (3, 1), (10, 8), (10, 17), (5, 154)] {
+            let mut mono = VecDeque::from([900, 901]);
+            simulate_park(&mut mono, start, count, front);
+
+            let mut chunked = VecDeque::from([900, 901]);
+            let chunks = partition_park_tail_chunks(start, count, RELEASE_CHUNK_SEGMENTS);
+            for &(chunk_start, chunk_len) in &chunks {
+                assert!(chunk_len <= RELEASE_CHUNK_SEGMENTS);
+                simulate_park(&mut chunked, chunk_start, chunk_len, front);
+            }
+            assert_eq!(
+                chunked, mono,
+                "chunked park_tail mismatch for front={front} start={start} count={count}"
+            );
+        }
+    }
 }
 
 /// Partial `SplitRelease::run` failures at Step 0 (before parked release), Step 1 (after
