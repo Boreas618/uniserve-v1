@@ -400,10 +400,19 @@ impl SmCopier {
             let host_lease = self.host_ring.lease();
 
             let mut max_span = 0u64;
+            if !start.is_multiple_of(std::mem::align_of::<SmCopyDesc>())
+                || start
+                    .checked_add(desc_bytes)
+                    .is_none_or(|end| end > self.host_ring.len())
+            {
+                return Err(Error::invalid(
+                    "SM copy descriptor ring slice violates alignment or buffer bounds",
+                ));
+            }
             // Write sliced descriptors directly into the aligned device-mapped pinned host ring
             // (0 per-step heap allocations and 0 copy-engine H2D handoffs on `stream`).
-            // SAFETY: `[start, start + desc_bytes)` is unleased inside `self.host_ring` and
-            // `start` is aligned to `align_of::<SmCopyDesc>()` as guaranteed by `reserve_ring`.
+            // SAFETY: alignment and `[start, start + desc_bytes) <= self.host_ring.len()` were
+            // verified directly above, and `reserve_ring` guarantees the slice is unleased.
             unsafe {
                 let dst = self.host_ring.as_ptr().add(start).cast::<SmCopyDesc>();
                 let mut written = 0usize;

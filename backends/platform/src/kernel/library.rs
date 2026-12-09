@@ -93,21 +93,9 @@ impl Library {
         let _gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
         let mut raw = std::ptr::null_mut();
         driver.check(
-            // SAFETY: the image is live for the call and NUL-terminated; no
-            // JIT or library options are given, and the driver writes the
+            // SAFETY: the image is live for the call and NUL-terminated; the driver writes the
             // library handle to the local `raw`.
-            unsafe {
-                driver.library_load_data(
-                    &mut raw,
-                    code.as_ptr().cast(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0,
-                )
-            },
+            unsafe { driver.library_load_data(&mut raw, code.as_ptr().cast()) },
             "cuLibraryLoadData",
         )?;
 

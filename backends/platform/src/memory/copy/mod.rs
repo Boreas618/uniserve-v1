@@ -609,25 +609,21 @@ unsafe fn submit_batch(
 ) -> Result<()> {
     let driver = driver()?;
 
-    // One attribute applies to every entry (attrsIdxs[0] must be 0).
+    // One attribute applies to every entry.
     let mut attributes = sys::CUmemcpyAttributes {
         srcAccessOrder: sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
         ..Default::default()
     };
-    let mut first = 0_usize;
 
     // SAFETY: the driver reads the host arrays during the call and neither
     // writes nor retains them; the caller guarantees the device ranges.
     driver.check(
         unsafe {
             driver.memcpy_batch_async(
-                destinations.as_ptr().cast_mut(),
-                sources.as_ptr().cast_mut(),
-                sizes.as_ptr().cast_mut(),
-                sizes.len(),
+                destinations,
+                sources,
+                sizes,
                 &mut attributes,
-                &mut first,
-                1,
                 stream.handle(),
             )
         },

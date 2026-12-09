@@ -229,30 +229,20 @@ impl CudaCopyBackend {
 
             // Same-device contiguous 1D copies: `cuMemcpyBatchAsync_v2` in bounded chunks.
             for chunk in same_linear.chunks(MAX_RAW_BATCH_OPS) {
-                let mut dsts: Vec<u64> = chunk.iter().map(|op| op.dst_ptr).collect();
-                let mut srcs: Vec<u64> = chunk.iter().map(|op| op.src_ptr).collect();
-                let mut sizes: Vec<usize> = chunk.iter().map(CopyOp::total_bytes).collect();
+                let dsts: Vec<u64> = chunk.iter().map(|op| op.dst_ptr).collect();
+                let srcs: Vec<u64> = chunk.iter().map(|op| op.src_ptr).collect();
+                let sizes: Vec<usize> = chunk.iter().map(CopyOp::total_bytes).collect();
                 let mut attrs = sys::CUmemcpyAttributes {
                     srcAccessOrder: sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
                     flags: batch_flags,
                     ..Default::default()
                 };
-                let mut first = 0_usize;
                 drv.check(
                     // SAFETY: caller guarantees every device range stays mapped and non-overlapping
                     // until the returned `CopyTicket` completes; `_scope` holds `dst_device`'s
                     // context.
                     unsafe {
-                        drv.memcpy_batch_async(
-                            dsts.as_mut_ptr(),
-                            srcs.as_mut_ptr(),
-                            sizes.as_mut_ptr(),
-                            sizes.len(),
-                            &mut attrs,
-                            &mut first,
-                            1,
-                            stream.handle(),
-                        )
+                        drv.memcpy_batch_async(&dsts, &srcs, &sizes, &mut attrs, stream.handle())
                     },
                     "cuMemcpyBatchAsync_v2",
                 )?;
