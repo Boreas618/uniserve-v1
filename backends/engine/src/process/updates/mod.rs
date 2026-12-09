@@ -298,7 +298,7 @@ impl MainProcess {
         // A process of one device and no peer computes no collective: nothing it launches waits
         // on another device, so a module loads into its context while it serves, and serving
         // never stops for it.
-        let alone = peer_modules.is_none() && workers.len() == 1;
+        let alone = !binding.has_peers() && peer_modules.is_none() && workers.len() == 1;
         // The sanitizer's candidate kernel build uses `builder_config.timeout` while its execution
         // step budget uses `sanitizer_config.timeout` (read from live `Tuning`).
         let bound = self.launch.engine_config.builder.timeout;

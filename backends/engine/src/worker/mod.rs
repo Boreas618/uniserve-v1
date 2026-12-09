@@ -315,20 +315,21 @@ fn keyed(
 }
 
 /// One runner's serving shape computing with a generation's model, profiled over the runner's
-/// region ([`Worker::profile`]): what decides which of its buckets are captured again.
+/// region ([`Worker::profile`]): holds each captured bucket's candidate launches so
+/// `Thread::prepare_runner` can reconcile them against the runner's live `Graphs::held()` right
+/// at the `Steady -> Preparing` transition.
 pub(crate) struct Profiled {
     /// The capture and planning instances computing with the model, whose meta forwards stated
     /// the launches: the capture thread captures the changed buckets over them.
     pub(crate) instances: capture::Pair,
-    /// The buckets whose launches differ from those of the graph each serves from (or that have
-    /// none), with the graph's launches, in the order the runner states them: what the capture
-    /// thread captures again.
-    pub(crate) changed: Vec<(Bucket, Option<Launches>)>,
-    /// Per-bucket consistent `old_key -> new_key` module replacement maps for changed buckets
-    /// whose fingerprints (`prints`), input copies (`copies`), and launch structure are identical
-    /// to the serving graph, enabling zero-recapture `Graph::with_functions` retargeting when all
-    /// replaced cubins preserve ABI.
-    pub(crate) retarget_maps: BTreeMap<Bucket, BTreeMap<builder::Key, builder::Key>>,
+    /// Per-bucket launch profiles computed for every captured bucket of the candidate model
+    /// (`Graphs::forward_launches`). Compared against the live serving graphs in
+    /// `Thread::prepare_runner` so any cold bucket captured on demand between `Worker::profile`
+    /// and `Worker::prepare` is reconciled instead of silently keeping its superseded graph.
+    pub(crate) launches: BTreeMap<Bucket, Launches>,
+    /// Whether probe points moved (or CUPTI recapture was requested), forcing every live serving
+    /// bucket to recapture even when its launches are unchanged.
+    pub(crate) moved: bool,
     /// Every launch-table entry the model's forwards of every bucket, eager ones included,
     /// launch, as `(operator, entry)`: the modules a generation loads before its captures.
     pub(crate) keys: BTreeSet<(Cow<'static, str>, String)>,
@@ -337,6 +338,42 @@ pub(crate) struct Profiled {
     /// runner's standing planning region: a model that does not computes in a shape of its own
     /// ([`Change::Shapes`]).
     pub(crate) fits: bool,
+}
+
+/// Module compile-key replacements (`old_key -> new_key`) eligible for `Graph::with_functions`
+/// retargeting of a single bucket.
+pub(crate) type ReplacedKeys = BTreeMap<builder::Key, builder::Key>;
+
+impl Profiled {
+    /// Reconciles this candidate model's profiled launches against `live_held`, the runner's live
+    /// serving graphs after `evict_unused()` at `Steady -> Preparing`.
+    ///
+    /// Uncaptured cold buckets absent from `live_held` remain uncaptured until hit on demand;
+    /// every live held bucket whose launches differ from the candidate (or all live held buckets
+    /// when `self.moved` or when absent from `self.launches`) is returned in `changed`, together
+    /// with any eligible zero-recapture `Graph::with_functions` module-replacement maps.
+    pub(crate) fn diff_held(
+        &self,
+        live_held: &BTreeMap<Bucket, Launches>,
+    ) -> (BTreeMap<Bucket, Launches>, BTreeMap<Bucket, ReplacedKeys>) {
+        let mut changed = BTreeMap::new();
+        let mut retarget_maps = BTreeMap::new();
+        for (bucket, kept) in live_held {
+            let Some(next) = self.launches.get(bucket) else {
+                changed.insert(bucket.clone(), kept.clone());
+                continue;
+            };
+            if self.moved || kept != next {
+                if !self.moved
+                    && let Some(map) = extract_retarget_map(kept, next)
+                {
+                    retarget_maps.insert(bucket.clone(), map);
+                }
+                changed.insert(bucket.clone(), kept.clone());
+            }
+        }
+        (changed, retarget_maps)
+    }
 }
 
 /// One runner's shape under a generation's graph options, measured by a profile run of its
@@ -1121,12 +1158,12 @@ impl Worker {
 
     /// Each runner's serving shape computing with `model`, the model a generation of other
     /// modules loaded, profiled over the runner's region, in the worker's order ([`Profiled`]):
-    /// the worker thread makes the instances that compute with it (`Runner::instances`) and
-    /// states the launches of every graph its runners serve from (`Graphs::held`); the calling
-    /// thread runs a meta forward of every bucket over each capture instance
-    /// (`Graphs::forward_launches`), so the device serves meanwhile. A bucket is changed when it has no
-    /// graph, its launches differ from its graph's, or `moved` (the generation places other
-    /// probe points). A work thread's call, never the control thread's.
+    /// the worker thread makes the instances that compute with it (`Runner::instances`) and the
+    /// calling thread runs a meta forward of every bucket over each capture instance
+    /// (`Graphs::forward_launches`), so the device serves meanwhile. Reconciling the candidate's
+    /// profiled launches against each runner's live `Graphs::held()` is deferred to
+    /// `Thread::prepare_runner` at the synchronized `Steady -> Preparing` transition. A work
+    /// thread's call, never the control thread's.
     ///
     /// # Errors
     ///
@@ -1146,15 +1183,9 @@ impl Worker {
                         return Ok(None);
                     };
                     let graphs = runner.graphs();
-                    let held: BTreeMap<Bucket, Launches> = graphs
-                        .held()
-                        .into_iter()
-                        .map(|(bucket, launches, _)| (bucket, launches))
-                        .collect();
                     let room = (graphs.region_bytes(), graphs.values_bytes());
                     Ok(Some((
                         instances,
-                        held,
                         room,
                         keyed(graphs.kernels(), sources.as_ref()),
                     )))
@@ -1178,10 +1209,10 @@ impl Worker {
 
         made.into_iter()
             .map(|made| {
-                let Some((instances, held, (region, values), kernels)) = made else {
+                let Some((instances, (region, values), kernels)) = made else {
                     return Ok(None);
                 };
-                profiled(instances, &held, (region, values), (&kernels, moved)).map(Some)
+                profiled(instances, (region, values), (&kernels, moved)).map(Some)
             })
             .collect()
     }
@@ -1518,18 +1549,18 @@ fn returned<T>(submission: &Submission, receiver: &Receiver<T>) -> Result<T> {
 
 /// One runner's [`Profiled`] (`Worker::profile`): every bucket the capture instance of `instances`
 /// states, then every bucket it runs eagerly, profiled over the runner's region under `kernels`,
-/// the serving generation, whose build keys the modules the launches reach; a captured bucket is
-/// changed when `held` holds no launches of its graph, they differ from the profile's, or
-/// `moved`. The model fits when every forward's allocations lie in the runner's region and the
-/// host values of each captured bucket's replay fit `values`, the bytes of a slot of the runner's
-/// input buffer (`region` being its region's, for the record).
+/// the serving generation, whose build keys the modules the launches reach. Records every captured
+/// bucket's candidate [`Launches`] so `Thread::prepare_runner` reconciles against the live serving
+/// graphs at `Steady -> Preparing` rather than a stale profiling-time snapshot. The model fits
+/// when every forward's allocations lie in the runner's region and the host values of each
+/// captured bucket's replay fit `values`, the bytes of a slot of the runner's input buffer
+/// (`region` being its region's, for the record).
 ///
 /// # Errors
 ///
 /// A forward the model refuses.
 fn profiled(
     instances: capture::Pair,
-    held: &BTreeMap<Bucket, Launches>,
     (region, values): (u64, u64),
     (kernels, moved): (&Arc<Generation>, bool),
 ) -> Result<Profiled> {
@@ -1538,47 +1569,33 @@ fn profiled(
     let captured = capture.buckets();
     let eager = capture.eager_buckets();
 
-    let mut changed = Vec::new();
-    let mut retarget_maps = BTreeMap::new();
+    let mut launches = BTreeMap::new();
     let mut fits = true;
     for (bucket, replays) in captured
         .iter()
         .map(|bucket| (bucket, true))
         .chain(eager.iter().map(|bucket| (bucket, false)))
     {
-        let (launches, peak) = graphs.forward_launches(&**capture, bucket, kernels)?;
+        let (bucket_launches, peak) = graphs.forward_launches(&**capture, bucket, kernels)?;
         fits &= graphs.holds(peak)?;
         if !replays {
             continue;
         }
 
-        fits &= crate::runner::graphs::input_bound(&launches.copies) <= values;
+        fits &= crate::runner::graphs::input_bound(&bucket_launches.copies) <= values;
         // A captured bucket is planned in the runner's standing planning region, which was
         // sized for the serving buckets: a model whose bucket outgrows it computes in a shape of
         // its own, whose measure states the larger planning region (`Worker::measure`).
         fits &= planning.graphs().plans(peak);
-        // Only re-capture buckets that already have a serving graph (matching `Change::Kernels`
-        // and `Change::Sources`). Uncaptured cold buckets are still profiled above to validate
-        // `fits` and populate launch tables, but remain cold until hit on demand (`CaptureNow`)
-        // or captured while serving is idle, avoiding a foreground capture storm of hundreds of
-        // unused cold buckets during live serving.
-        let Some(kept) = held.get(bucket) else {
-            continue;
-        };
-        if moved || kept != &launches {
-            if !moved && let Some(map) = extract_retarget_map(kept, &launches) {
-                retarget_maps.insert(bucket.clone(), map);
-            }
-            changed.push((bucket.clone(), Some(kept.clone())));
-        }
+        launches.insert(bucket.clone(), bucket_launches);
     }
 
     tracing::debug!(
         region,
         values,
         buckets = captured.len(),
-        changed = changed.len(),
-        retarget_candidates = retarget_maps.len(),
+        profiled = launches.len(),
+        moved,
         fits,
         "a runner's buckets were profiled with another model"
     );
@@ -1587,8 +1604,8 @@ fn profiled(
     let keys = graphs.keys();
     Ok(Profiled {
         instances,
-        changed,
-        retarget_maps,
+        launches,
+        moved,
         keys,
         fits,
     })
@@ -1599,10 +1616,7 @@ fn profiled(
 /// consistently replaced module compile keys (with no key simultaneously replaced in one call and
 /// left unchanged in another). Returns the `old_key -> new_key` map when eligible for
 /// `Graph::with_functions` retargeting.
-fn extract_retarget_map(
-    kept: &Launches,
-    next: &Launches,
-) -> Option<BTreeMap<builder::Key, builder::Key>> {
+fn extract_retarget_map(kept: &Launches, next: &Launches) -> Option<ReplacedKeys> {
     if kept.prints != next.prints
         || kept.copies != next.copies
         || kept.table.len() != next.table.len()

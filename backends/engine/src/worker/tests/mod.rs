@@ -4,6 +4,7 @@
 //! [`Route`] with the buffer pool's requests and completions.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Page, Request
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
-use super::{Change, Closing, Watermark, Worker};
+use super::{Change, Closing, Key, Replacement, Watermark, Worker};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
@@ -138,6 +139,12 @@ struct LoggingRunner {
     page_work: Option<PageWorkHook>,
     /// Optional hook run when the runner drops inside `Thread::retire`, to verify teardown order.
     on_drop: Option<Box<dyn FnOnce() + Send>>,
+    /// When `true`, `forward` appends a second `scaled` launch so candidate model updates produce
+    /// a distinct launch table from the serving runner (mirroring a kernel-replacing package).
+    extra_scale: bool,
+    /// When `true`, `prepare_model`/`switch_model`/`commit_model` accept a `Change::Model` update
+    /// so tests can exercise the live `Thread::prepare_runner` remodel path end-to-end.
+    accept_model: bool,
 }
 
 impl Drop for LoggingRunner {
@@ -176,6 +183,8 @@ impl LoggingRunner {
             meets: None,
             page_work: None,
             on_drop: None,
+            extra_scale: false,
+            accept_model: false,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -196,9 +205,14 @@ impl Forward for LoggingRunner {
     fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
         let ids = self.graphs.input(0, bucket.rows as usize, DType::U32)?;
         let hidden = crate::runner::graphs::tests::embedded(&ids, &self.table)?;
-        Ok(vec![crate::runner::graphs::tests::scaled(
-            &hidden, &self.gain,
-        )?])
+        let scaled = crate::runner::graphs::tests::scaled(&hidden, &self.gain)?;
+        if self.extra_scale {
+            Ok(vec![crate::runner::graphs::tests::scaled(
+                &scaled, &self.gain,
+            )?])
+        } else {
+            Ok(vec![scaled])
+        }
     }
 
     fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
@@ -240,6 +254,8 @@ impl Runner for LoggingRunner {
             meets: None,
             page_work: None,
             on_drop: None,
+            extra_scale: self.extra_scale,
+            accept_model: self.accept_model,
         }))
     }
 
@@ -403,6 +419,22 @@ impl Runner for LoggingRunner {
     fn settle_slot(&mut self, slot: Option<u32>) -> Result<platform::Event<platform::Pending>> {
         self.state(format!("settle {slot:?}"));
         Ok(platform::Event::empty())
+    }
+
+    fn prepare_model(
+        &mut self,
+        _number: u64,
+        _model: &crate::runner::model::Model,
+    ) -> Result<bool> {
+        Ok(self.accept_model)
+    }
+
+    fn switch_model(&mut self, _number: u64) -> Result<bool> {
+        Ok(self.accept_model)
+    }
+
+    fn commit_model(&mut self, _number: u64) -> bool {
+        self.accept_model
     }
 }
 
@@ -1564,9 +1596,10 @@ fn profiled_skips_uncaptured_cold_buckets_for_model_updates() {
     ];
     runner.graphs.profile_run(&runner).unwrap();
 
-    // Only 2 of the 5 buckets have serving graphs in `held`; the other 3 are uncaptured cold
-    // buckets. `profiled()` must still profile all 5 buckets for `fits`, but emit ONLY the 2
-    // held buckets into `changed` so `Change::Model` never blasts uncaptured cold buckets.
+    // `profiled()` must profile and record all 5 captured buckets so live reconciliation at
+    // `Steady -> Preparing` has every bucket's launches, while `diff_held()` against a live
+    // `held` set containing only 2 serving graphs emits ONLY those 2 held buckets and leaves
+    // uncaptured cold buckets (`decode/{4,2,1}`) untouched.
     let mut held = std::collections::BTreeMap::new();
     let capture_inst = runner
         .capturer(Graphs::meta(Arc::clone(&kernels), INPUTS))
@@ -1585,21 +1618,227 @@ fn profiled_skips_uncaptured_cold_buckets_for_model_updates() {
     held.insert(Bucket::decode(16, true), l16);
     held.insert(Bucket::decode(8, true), l8);
 
-    // `moved = true` forces every held bucket to appear changed, while uncaptured cold buckets
-    // (`decode/{4,2,1}`) must still be skipped.
+    // `moved = true` forces every live held bucket to appear changed, while uncaptured cold
+    // buckets (`decode/{4,2,1}`) must still be skipped by `diff_held`.
     let result = super::profiled(
         (capture_inst, plan_inst),
-        &held,
         (u64::MAX, u64::MAX),
         (&kernels, true),
     )
     .unwrap();
     assert!(result.fits);
-    let changed_buckets: Vec<Bucket> = result.changed.into_iter().map(|(b, _)| b).collect();
+    assert_eq!(result.launches.len(), 5);
+    let (changed, _) = result.diff_held(&held);
+    let changed_buckets: BTreeSet<Bucket> = changed.into_keys().collect();
     assert_eq!(
         changed_buckets,
-        vec![Bucket::decode(16, true), Bucket::decode(8, true)]
+        BTreeSet::from([Bucket::decode(8, true), Bucket::decode(16, true)])
     );
+}
+
+/// Regression for the cross-node generation update split-graph deadlock: when a peer runs
+/// `Worker::profile` before a cold bucket (`decode/16`) is captured on demand under generation 1,
+/// and the cold bucket is captured on demand on all ranks between `T_profile` and `T_prepare`,
+/// `Thread::prepare_runner` must reconcile `Profiled` against the live `Graphs::held()` at
+/// `Steady -> Preparing` so BOTH leader and peer recapture `decode/16` for generation 2 while
+/// leaving still-uncaptured cold buckets (`decode/4`) cold.
+#[test]
+fn model_prepare_reconciles_cold_bucket_captured_between_profile_and_prepare() {
+    // Open `TestkitPlannedMedia` as a block-placed package model over `MetaWeights` so the test
+    // exercises `Change::Model` on pure CPU without requiring CUDA (`CUDA_VISIBLE_DEVICES=`).
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["TestkitPlannedMedia"]}"#,
+    )
+    .unwrap();
+    let deployment_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/crates/testkit/tests/deployment");
+    let deployment = crate::package::module(&proto::config::Package {
+        directory: deployment_dir.to_string_lossy().into_owned(),
+        digest: String::new(),
+        kernels: proto::config::Kernels::new(),
+    })
+    .unwrap();
+    let builtins = registry::tree_builtins().unwrap();
+    let checkpoint = Arc::new(crate::package::config_checkpoint(dir.path(), None).unwrap());
+    let store = weights::MetaWeights::new();
+    let loader = crate::package::loader(&checkpoint, &store).unwrap();
+    let blocks =
+        std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
+    let package_model = crate::package::load_with_format(
+        (builtins, Some(&deployment)),
+        "TestkitPlannedMedia",
+        (
+            &checkpoint,
+            hlse::mesh::DeviceMesh::WHOLE,
+            (&blocks, &[]),
+            &ops::family::ExpertOrder::new(),
+        ),
+        &loader,
+        &[],
+        "safetensors",
+        (0, &hlse::progress::Acceptance::default()),
+    )
+    .unwrap();
+    let model = crate::runner::model::Model::from_text(package_model);
+
+    let make_worker = |name: &'static str, log: &Log, kernels: &Arc<Generation>| {
+        let mut runner = LoggingRunner::new(name, "decode", Arc::clone(kernels), log);
+        runner.buckets = vec![
+            Bucket::decode(16, true),
+            Bucket::decode(8, true),
+            Bucket::decode(4, true),
+        ];
+        runner.accept_model = true;
+        runner.graphs.profile_run(&runner).unwrap();
+        // Start with only `decode/8` captured under gen 1 (`decode/16` and `decode/4` are cold).
+        let g8 = runner
+            .graphs
+            .capture(&runner, &Bucket::decode(8, true), kernels)
+            .unwrap();
+        runner
+            .graphs
+            .install_on_demand(&Bucket::decode(8, true), 1, g8)
+            .unwrap();
+
+        Worker::spawn(
+            None,
+            vec![Box::new(runner)],
+            Arc::clone(kernels),
+            PageTable::new(GROUP, &[(DEVICE, UNIT)], &[0; 4]),
+            Watermark::new(GROUP, 1, Vec::new()),
+            0,
+        )
+        .unwrap()
+    };
+
+    let make_candidate_profile = |name: &'static str, log: &Log, kernels: &Arc<Generation>| {
+        let mut candidate = LoggingRunner::new(name, "decode", Arc::clone(kernels), log);
+        candidate.buckets = vec![
+            Bucket::decode(16, true),
+            Bucket::decode(8, true),
+            Bucket::decode(4, true),
+        ];
+        candidate.extra_scale = true;
+        candidate.accept_model = true;
+        candidate.graphs.profile_run(&candidate).unwrap();
+        let capture_inst = candidate
+            .capturer(Graphs::meta(Arc::clone(kernels), INPUTS))
+            .unwrap();
+        let plan_inst = candidate
+            .capturer(Graphs::meta(Arc::clone(kernels), INPUTS))
+            .unwrap();
+        super::profiled(
+            (capture_inst, plan_inst),
+            (u64::MAX, u64::MAX),
+            (kernels, false),
+        )
+        .unwrap()
+    };
+
+    let log = Log::default();
+    let gen1 = serving();
+    let gen2 = replacing(&gen1, 2, "elementwise_binary");
+    let leader = make_worker("leader", &log, &gen1);
+    let peer = make_worker("peer", &log, &gen1);
+
+    // 1. Peer profiles BEFORE `decode/16` is captured on demand (mirroring a peer skipping
+    //    sanitizer verification and staging ahead of the leader).
+    let peer_profile = make_candidate_profile("peer_cand", &log, &gen1);
+    assert!(peer_profile.fits);
+
+    // 2. Live traffic captures cold bucket `decode/16` on demand under gen 1 on BOTH ranks during
+    //    the `[T_profile, T_prepare]` window.
+    let cold_hit = Bucket::decode(16, true);
+    for worker in [&leader, &peer] {
+        let bucket = cold_hit.clone();
+        let k1 = Arc::clone(&gen1);
+        worker
+            .call("on-demand capture under gen 1", move |runners| {
+                let runner = &runners[0];
+                let graph = runner.graphs().capture(&**runner, &bucket, &k1)?;
+                runner.graphs().install_on_demand(&bucket, 1, graph)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // 3. Leader profiles AFTER `decode/16` is captured on demand.
+    let leader_profile = make_candidate_profile("leader_cand", &log, &gen1);
+    assert!(leader_profile.fits);
+
+    // 4. Both ranks run `worker.prepare(gen 2, Change::Model(...))`. Both must reconcile live
+    //    `Graphs::held()` and recapture `decode/8` AND `decode/16`, leaving `decode/4` cold.
+    for (worker, profiled) in [(&leader, leader_profile), (&peer, peer_profile)] {
+        output_of(
+            &worker
+                .prepare(
+                    Arc::clone(&gen2),
+                    Change::Model(Box::new(Replacement {
+                        model: model.clone(),
+                        runners: vec![Some(profiled)],
+                        recapture: false,
+                    })),
+                )
+                .unwrap(),
+        );
+    }
+
+    let expected_keys = BTreeSet::from([
+        (0usize, Bucket::decode(8, true)),
+        (0usize, Bucket::decode(16, true)),
+    ]);
+    let leader_order: BTreeSet<Key> = leader.order(2).unwrap().0.into_iter().collect();
+    let peer_order: BTreeSet<Key> = peer.order(2).unwrap().0.into_iter().collect();
+    assert_eq!(leader_order, expected_keys);
+    assert_eq!(peer_order, expected_keys);
+
+    // 5. Wait for both ranks' captures, switch foreground buckets driven by leader's order, and
+    //    enter gen-2 Trial: BOTH ranks must serve the new 3-launch gen-2 graph for `decode/16`.
+    let fg_keys: Vec<Key> = leader.order(2).unwrap().0;
+    for worker in [&leader, &peer] {
+        output_of(&worker.ready(2, None));
+        output_of(&worker.switch_buckets(2, fg_keys.clone()).unwrap());
+        output_of(&worker.switch(2).unwrap());
+    }
+
+    let served_table_len = |worker: &Worker, bucket: &Bucket| -> usize {
+        let bucket = bucket.clone();
+        worker
+            .call("read served launches", move |runners| {
+                let graphs = runners[0].graphs();
+                graphs.stamp(2);
+                Ok(graphs
+                    .served_launches(&bucket)
+                    .expect("bucket must have a serving graph")
+                    .table
+                    .len())
+            })
+            .unwrap()
+    };
+    // Gen 1's graph has 2 launches (`embedding` + `scaled`); gen 2's candidate has 3 launches
+    // (`embedding` + `scaled` + `scaled`). Both leader and peer must serve the 3-launch gen-2
+    // graph — never a stale 2-launch gen-1 graph.
+    assert_eq!(served_table_len(&leader, &cold_hit), 3);
+    assert_eq!(served_table_len(&peer, &cold_hit), 3);
+
+    // Cold bucket `decode/4` remained uncaptured throughout preparation and switch.
+    for worker in [&leader, &peer] {
+        let has_cold = worker
+            .call("check decode/4 remains cold", |runners| {
+                Ok(runners[0]
+                    .graphs()
+                    .served_launches(&Bucket::decode(4, true))
+                    .is_some())
+            })
+            .unwrap();
+        assert!(!has_cold);
+        output_of(&worker.commit(2).unwrap());
+    }
+
+    leader.close_queue();
+    peer.close_queue();
 }
 
 #[test]
