@@ -213,10 +213,89 @@ async fn take_program(
     match applied {
         Ok(Some(made)) => {
             *service::lock(built) = Some(target.clone().built(made));
+            replicate_built_modules(replicas, &replica, target).await;
             Ended::Swapped(program)
         }
-        Ok(None) => Ended::Declined(program),
+        Ok(None) => {
+            replicate_built_modules(replicas, &replica, target).await;
+            Ended::Declined(program)
+        }
         Err(reason) => Ended::Failed(program, reason),
+    }
+}
+
+/// Replicates the sealed `.wasm` + `.slice` artifacts that the building replica just compiled on
+/// the leader host to every other host holding a replica or standby, over the daemon supervision
+/// link (never sharing the engine token-event link). Failures are logged and ignored so sibling
+/// hosts can fall back to compiling from their `CopySource` tree.
+async fn replicate_built_modules(
+    replicas: &[Arc<Replica>],
+    builder: &Arc<Replica>,
+    target: &Program,
+) {
+    let Some(control) = builder.control() else {
+        return;
+    };
+    let leader_host = control.host();
+    let mut remote_hosts = std::collections::BTreeSet::new();
+    for replica in replicas {
+        if let Some(served) = replica.served()
+            && !served.host.is_empty()
+            && served.host != leader_host
+        {
+            remote_hosts.insert(served.host);
+        }
+        if let Some(client) = replica.client() {
+            for process in client.processes() {
+                if !process.host.is_empty() && process.host != leader_host {
+                    remote_hosts.insert(process.host);
+                }
+            }
+        }
+        if let Some((host, _, _)) = replica.standby_engine()
+            && !host.is_empty()
+            && host != leader_host
+        {
+            remote_hosts.insert(host);
+        }
+    }
+    if remote_hosts.is_empty() {
+        return;
+    }
+
+    let mut digests = Vec::new();
+    if !target.builtins.digest.is_empty() {
+        digests.push(target.builtins.digest.clone());
+    }
+    if let Some(package) = &target.package
+        && !package.digest.is_empty()
+    {
+        digests.push(package.digest.clone());
+    }
+    if digests.is_empty() {
+        return;
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for host in remote_hosts {
+        let control = Arc::clone(&control);
+        let digests = digests.clone();
+        tasks.spawn_blocking(move || (host.clone(), control.copy_modules(&host, &digests)));
+    }
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((host, Err(error))) => {
+                warn!(
+                    host = %host,
+                    %error,
+                    "failed to replicate compiled modules to sibling host; sibling will compile from source"
+                );
+            }
+            Err(error) => {
+                warn!(%error, "compiled module replication task panicked");
+            }
+            Ok((_, Ok(()))) => {}
+        }
     }
 }
 

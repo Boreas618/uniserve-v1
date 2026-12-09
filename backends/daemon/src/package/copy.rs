@@ -18,11 +18,12 @@
 //! (`builder::package::copy`), which the built-in packages' copy is kept in too: the daemon
 //! carries it between nodes, and every engine of a node builds from it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
 use builder::package::copy::{held, read, write};
+use builder::package::wasm;
 use sha2::Digest as _;
 
 use super::Package;
@@ -79,11 +80,31 @@ pub fn keep(package: &Package) -> anyhow::Result<()> {
     keep_source(&module.digest, &package.source.directory, files)
 }
 
+/// Deduplicated `BuiltArtifact` placeholders for non-empty hexadecimal source digests in `digests`.
+fn module_placeholders<'a>(
+    digests: impl IntoIterator<Item = &'a str>,
+) -> Vec<proto::process::BuiltArtifact> {
+    let mut seen = BTreeSet::new();
+    digests
+        .into_iter()
+        .filter(|digest| {
+            !digest.is_empty()
+                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && seen.insert(*digest)
+        })
+        .map(|digest| proto::process::BuiltArtifact {
+            digest: digest.to_owned(),
+            wasm: Vec::new(),
+            slice: None,
+            abi: String::new(),
+        })
+        .collect()
+}
+
 /// The request that has node `host` hold the copy of the source `package`'s module is built
-/// from (none for a deployment of no module) and every kernel source of `package` and
-/// `builtins`, the packages an epoch's engines build their modules from: the copy by `package`'s
-/// digest, each kernel source by its own, both with no bytes, which the leader fills from its
-/// own ([`fill`]).
+/// from (none for a deployment of no module), every kernel source of `package` and `builtins`,
+/// and any precompiled sealed `.wasm` + `.slice` artifacts the leader already holds for them:
+/// each named by its digest with no bytes, which the leader fills from its own ([`fill`]).
 pub(crate) fn request(
     host: &str,
     package: Option<&proto::config::Package>,
@@ -96,6 +117,12 @@ pub(crate) fn request(
         .flat_map(|files| files.values())
         .map(|digest| (digest.clone(), Vec::new()))
         .collect();
+    let modules = module_placeholders(
+        package
+            .into_iter()
+            .chain([builtins])
+            .map(|package| package.digest.as_str()),
+    );
     proto::process::CopySource {
         host: host.to_owned(),
         digest: package
@@ -106,11 +133,27 @@ pub(crate) fn request(
         directory: package
             .map(|package| package.directory.clone())
             .unwrap_or_default(),
+        modules,
+    }
+}
+
+/// Builds a module-only [`proto::process::CopySource`] request asking the leader to replicate
+/// already-sealed `.wasm` + `.slice` artifacts for `digests` to `host` over the supervision link
+/// without resending package source files or kernel sources.
+pub(crate) fn modules_request(host: &str, digests: &[String]) -> proto::process::CopySource {
+    proto::process::CopySource {
+        host: host.to_owned(),
+        digest: String::new(),
+        files: std::collections::HashMap::new(),
+        kernels: std::collections::HashMap::new(),
+        directory: String::new(),
+        modules: module_placeholders(digests.iter().map(String::as_str)),
     }
 }
 
 /// `copy`, a request the leader carries to another node, with the bytes the leader keeps: the
-/// files of its copy of the source, and each kernel source the request names.
+/// files of its copy of the source, each kernel source the request names, and any sealed `.wasm`
+/// + `.slice` module artifacts already present in the leader's package cache.
 ///
 /// # Errors
 ///
@@ -127,11 +170,46 @@ pub(crate) fn fill(copy: &mut proto::process::CopySource) -> anyhow::Result<()> 
         let kept = service::kernel_source(digest).context("naming a kernel source")?;
         *bytes = std::fs::read(&kept).with_context(|| format!("reading {}", kept.display()))?;
     }
+    if !copy.modules.is_empty()
+        && let Ok(cache_root) = service::cache_directory()
+    {
+        fill_modules(&mut copy.modules, &cache_root.join("packages"));
+    }
     Ok(())
 }
 
+/// Maximum cumulative replicated `.wasm` payload attached to a single `CopySource` frame, leaving
+/// generous headroom below `proto::MESSAGE_BYTES` (64 MiB) for source trees and kernel sources.
+const MAX_REPLICATED_MODULES_BYTES: usize = 32 << 20;
+
+/// Populates `modules` from verified sealed artifacts stored under `packages_cache`. Missing or
+/// oversized artifacts are left empty so the receiving node can fall back to compiling from source.
+fn fill_modules(modules: &mut [proto::process::BuiltArtifact], packages_cache: &Path) {
+    let mut attached_bytes = 0usize;
+    for artifact in modules {
+        if !artifact.wasm.is_empty() {
+            attached_bytes = attached_bytes.saturating_add(artifact.wasm.len());
+            continue;
+        }
+        let Some(path) = wasm::cached_path(packages_cache, &artifact.digest, hlse::abi::IDENTITY)
+        else {
+            continue;
+        };
+        if let Some(bytes) = wasm::read_sealed_wasm(&path) {
+            if attached_bytes.saturating_add(bytes.len()) > MAX_REPLICATED_MODULES_BYTES {
+                continue;
+            }
+            attached_bytes += bytes.len();
+            artifact.wasm = bytes;
+            artifact.slice = wasm::read_sealed_slice(&path);
+            artifact.abi = hlse::abi::IDENTITY.to_owned();
+        }
+    }
+}
+
 /// Keeps what `copy`, a request the leader filled ([`fill`]), carries to this node: the copy of
-/// the source, and every kernel source by its digest.
+/// the source, every kernel source by its digest, and any ABI-matching precompiled `.wasm` +
+/// `.slice` artifacts sealed into this host's package cache.
 ///
 /// # Errors
 ///
@@ -156,5 +234,108 @@ pub(crate) fn keep_copy(copy: &proto::process::CopySource) -> anyhow::Result<()>
         );
         builder::package::keep_kernel(digest, bytes)?;
     }
+    if copy
+        .modules
+        .iter()
+        .any(|artifact| !artifact.wasm.is_empty() && artifact.abi == hlse::abi::IDENTITY)
+    {
+        let packages_cache = service::cache_directory()
+            .context("locating package cache")?
+            .join("packages");
+        keep_modules(&copy.modules, &packages_cache)?;
+    }
     Ok(())
+}
+
+/// Seals each non-empty, ABI-matching artifact from `modules` into `packages_cache`, skipping
+/// digests already sealed on this node.
+fn keep_modules(
+    modules: &[proto::process::BuiltArtifact],
+    packages_cache: &Path,
+) -> anyhow::Result<()> {
+    for artifact in modules {
+        if artifact.wasm.is_empty() || artifact.abi != hlse::abi::IDENTITY {
+            continue;
+        }
+        let Some(path) = wasm::cached_path(packages_cache, &artifact.digest, hlse::abi::IDENTITY)
+        else {
+            continue;
+        };
+        if wasm::read_sealed_wasm(&path).is_some()
+            && (artifact.slice.is_none() || wasm::read_sealed_slice(&path).is_some())
+        {
+            continue;
+        }
+        wasm::write_sealed(&path, &artifact.wasm, artifact.slice.as_deref())
+            .with_context(|| format!("sealing replicated module {}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modules_request_deduplicates_and_filters_invalid_digests() {
+        let digest = "a".repeat(64);
+        let req = modules_request(
+            "rank-1",
+            &[
+                String::new(),
+                "not-hex!".to_owned(),
+                digest.clone(),
+                digest.clone(),
+            ],
+        );
+        assert_eq!(req.host, "rank-1");
+        assert!(req.digest.is_empty());
+        assert!(req.files.is_empty());
+        assert!(req.kernels.is_empty());
+        assert_eq!(req.modules.len(), 1);
+        assert_eq!(req.modules[0].digest, digest);
+        assert!(req.modules[0].wasm.is_empty());
+    }
+
+    #[test]
+    fn sealed_modules_round_trip_between_host_caches_and_ignore_abi_mismatch() {
+        let leader_cache = tempfile::tempdir().unwrap();
+        let peer_cache = tempfile::tempdir().unwrap();
+        let digest = "b".repeat(64);
+        let other_digest = "c".repeat(64);
+
+        let leader_path =
+            wasm::cached_path(leader_cache.path(), &digest, hlse::abi::IDENTITY).unwrap();
+        wasm::write_sealed(&leader_path, b"\0asm\x01\0\0\0", Some("")).unwrap();
+
+        let mut req = modules_request("rank-1", &[digest.clone(), other_digest.clone()]);
+        fill_modules(&mut req.modules, leader_cache.path());
+        assert_eq!(req.modules[0].wasm, b"\0asm\x01\0\0\0");
+        assert_eq!(req.modules[0].slice.as_deref(), Some(""));
+        assert_eq!(req.modules[0].abi, hlse::abi::IDENTITY);
+        assert!(
+            req.modules[1].wasm.is_empty(),
+            "uncached digests remain empty without failing CopySource"
+        );
+
+        // An ABI-mismatched artifact must not be written into the peer's cache.
+        req.modules.push(proto::process::BuiltArtifact {
+            digest: other_digest.clone(),
+            wasm: b"wrong-abi".to_vec(),
+            slice: Some("bad".to_owned()),
+            abi: "mismatched-abi".to_owned(),
+        });
+        keep_modules(&req.modules, peer_cache.path()).unwrap();
+
+        let peer_path = wasm::cached_path(peer_cache.path(), &digest, hlse::abi::IDENTITY).unwrap();
+        assert_eq!(
+            wasm::read_sealed_wasm(&peer_path).as_deref(),
+            Some(&b"\0asm\x01\0\0\0"[..])
+        );
+        assert_eq!(wasm::read_sealed_slice(&peer_path).as_deref(), Some(""));
+
+        let ignored_path =
+            wasm::cached_path(peer_cache.path(), &other_digest, hlse::abi::IDENTITY).unwrap();
+        assert!(wasm::read_sealed_wasm(&ignored_path).is_none());
+    }
 }

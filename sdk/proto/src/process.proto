@@ -531,6 +531,17 @@ message Described {
 // engine there and before a generation prepares, and fills in `files` from
 // its own copy as it forwards the request to the node; a node that holds the
 // copy already keeps it.
+// A precompiled WebAssembly module artifact sealed by the leader under the
+// package's source digest and SDK ABI identity, replicated over the supervision
+// link so sibling nodes load it from their sealed module cache without running
+// a redundant `cargo build` (`proto::MODULES_BY_DIGEST`).
+message BuiltArtifact {
+  string digest = 1;
+  bytes wasm = 2;
+  optional string slice = 3;
+  string abi = 4;
+}
+
 message CopySource {
   string host = 1;
   // The digest of the source (`proto::config::Package::digest`).
@@ -545,6 +556,9 @@ message CopySource {
   // relative to: the node verifies the files are of `digest` before it keeps them
   // (`builder::package::digest_of`).
   string directory = 5;
+  // Optional precompiled sealed modules keyed by source digest, populated by the
+  // leader when present in its sealed module cache so sibling hosts skip rebuilding.
+  repeated BuiltArtifact modules = 6;
 }
 
 message SourceCopied {}

@@ -23,7 +23,8 @@
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use builder::child::{Outcome, Sink};
@@ -178,6 +179,28 @@ fn rustflags_config(image: Image) -> String {
 /// rather than displacing the module's.
 const SLICE_TARGET: &str = "slice";
 
+/// Host-side interfaces omitted under `--cfg hlse_slice="device"` (`sdk/hlse/src/register.rs`).
+/// A module whose `main()` registers only a subset of these interfaces has an empty device slice
+/// (`""`) by construction and does not need a second `cargo build` into `target/slice`.
+const HOST_INTERFACES: [&str; 7] = [
+    <dyn hlse::schedule::Schedule as hlse::interface::Interface>::NAME,
+    <dyn hlse::allocator::Allocator as hlse::interface::Interface>::NAME,
+    <dyn hlse::kv::KvConnector as hlse::interface::Interface>::NAME,
+    <dyn hlse::controller::Controller as hlse::interface::Interface>::NAME,
+    <dyn hlse::handler::Handler as hlse::interface::Interface>::NAME,
+    <dyn hlse::processor::Processing as hlse::interface::Interface>::NAME,
+    <dyn hlse::probe::Probe as hlse::interface::Interface>::NAME,
+];
+
+/// Whether every interface `module`'s `main()` registers is host-only (and therefore omitted from
+/// the device slice under `--cfg hlse_slice="device"`).
+fn is_host_only_module(module: &Module) -> Result<bool> {
+    let table = module.registrations(crate::Budget::MODEL)?;
+    Ok(table
+        .interfaces()
+        .all(|interface| HOST_INTERFACES.contains(&interface)))
+}
+
 /// What a build of a root crate makes: its module, or the module's device slice.
 #[derive(Clone, Copy)]
 enum Image {
@@ -196,25 +219,61 @@ impl Module {
     /// was built with, so a module's code is compiled as the base's packages are whatever
     /// toolchain the host defaults to ([`builder::cargo`]).
     ///
-    /// The module's device slice is built at the same time, from the same sources, into
-    /// `target`'s `slice` subdirectory, and its digest is the module's [`Module::slice`].
+    /// The module's device slice is built into `target`'s `slice` subdirectory, and its digest is
+    /// the module's [`Module::slice`]. Modules that register only host-side interfaces have an
+    /// empty device slice (`""`) by construction and skip or cancel the redundant slice build.
     ///
     /// # Errors
     ///
     /// [`Error::Load`] for a crate that does not build, builds no binary, or whose binary does
     /// not compile; a build that runs past its limits; a `cache` inside `target`.
     pub fn build(directory: &Path, target: &Path, cache: &Path) -> Result<Self> {
-        // The two builds read the same sources into separate target directories, so they run
-        // at once: the slice costs no time beyond the module's own build.
-        let (built, slice) = std::thread::scope(|scope| {
-            let slice = scope.spawn(|| Self::build_slice(directory, target, cache));
+        let warm_module = target.join("wasm32-unknown-unknown/release/deps").is_dir();
+
+        // When the module target directory already has compiled dependency units, build the module
+        // alone first: host-only deployments (schedules, handlers, probes) finish quickly without
+        // spawning Cargo for `target/slice` at all, while device-bearing packages proceed to build
+        // their slice right after.
+        if warm_module {
+            let built = Self::build_module(directory, target, cache)?;
+            if is_host_only_module(&built)? {
+                return Ok(built.with_slice(""));
+            }
+            let slice = Self::build_slice(directory, target, cache)?;
+            return Ok(built.with_slice(&slice));
+        }
+
+        // On a cold target directory, build module and device slice concurrently so device-bearing
+        // packages (such as `hlse-builtins`) pay no sequential latency penalty, while cancelling
+        // the slice build immediately if `build_module` finishes first and proves the module is
+        // host-only (or fails to compile).
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (built, host_only, slice) = std::thread::scope(|scope| {
+            let slice_cancel = Arc::clone(&cancel);
+            let slice = scope.spawn(move || {
+                Self::build_slice_cancellable(directory, target, cache, Some(slice_cancel))
+            });
             let built = Self::build_module(directory, target, cache);
+            let host_only = match &built {
+                Ok(module) => is_host_only_module(module),
+                Err(_) => {
+                    cancel.store(true, Ordering::Release);
+                    Ok(false)
+                }
+            };
+            if matches!(host_only, Ok(true)) || host_only.is_err() {
+                cancel.store(true, Ordering::Release);
+            }
             let slice = slice
                 .join()
                 .unwrap_or_else(|_| Err(Error::Load("the slice's build panicked".to_owned())));
-            (built, slice)
+            (built, host_only, slice)
         });
-        Ok(built?.with_slice(&slice?))
+        let built = built?;
+        if host_only? {
+            return Ok(built.with_slice(""));
+        }
+        Ok(built.with_slice(&slice?))
     }
 
     /// Builds only the wasm32 module binary of the root crate in `directory` into `target`,
@@ -230,7 +289,7 @@ impl Module {
     /// not compile.
     pub fn build_module(directory: &Path, target: &Path, cache: &Path) -> Result<Self> {
         outside(cache, target)?;
-        let (file, kernels) = binary(directory, target, cache, Image::Module)?;
+        let (file, kernels) = binary(directory, target, cache, Image::Module, None)?;
         let bytes = std::fs::read(&file)
             .map_err(|error| Error::Load(format!("reading {}: {error}", file.display())))?;
 
@@ -248,8 +307,23 @@ impl Module {
     ///
     /// [`Error::Load`] when the slice does not build, compile, or parse.
     pub fn build_slice(directory: &Path, target: &Path, cache: &Path) -> Result<String> {
+        Self::build_slice_cancellable(directory, target, cache, None)
+    }
+
+    fn build_slice_cancellable(
+        directory: &Path,
+        target: &Path,
+        cache: &Path,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<String> {
         outside(cache, target)?;
-        let (file, _) = binary(directory, &target.join(SLICE_TARGET), cache, Image::Slice)?;
+        let (file, _) = binary(
+            directory,
+            &target.join(SLICE_TARGET),
+            cache,
+            Image::Slice,
+            cancel,
+        )?;
         let bytes = std::fs::read(&file)
             .map_err(|error| Error::Load(format!("reading {}: {error}", file.display())))?;
 
@@ -474,6 +548,12 @@ pub fn clean_root(directory: &Path, target: &Path) -> Result<()> {
                     directory.display()
                 )));
             }
+            Outcome::Cancelled => {
+                return Err(Error::Load(format!(
+                    "cleaning {} was cancelled",
+                    directory.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -487,6 +567,7 @@ fn binary(
     target: &Path,
     wrapper_dir: &Path,
     image: Image,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<(PathBuf, Vec<(String, PathBuf)>)> {
     let manifest = directory.join("Cargo.toml");
     let lockfile = lockfile(directory)?;
@@ -502,7 +583,14 @@ fn binary(
         .args(["build", "--release", "--offline", "--quiet"])
         .args(["--target", "wasm32-unknown-unknown"])
         .args(["--config", &rustflags])
-        .args(["--config", &wrapper]);
+        .args(["--config", &wrapper])
+        // Match the base workspace's release profile so standalone deployment packages share
+        // compiled dependency units across target directories and emit compact wasm binaries.
+        .args(["--config", "profile.release.lto=\"thin\""])
+        .args(["--config", "profile.release.panic=\"abort\""]);
+    if let Some(cancel) = cancel {
+        child = child.cancel_on(cancel);
+    }
     // Build the device slice in a single codegen unit so ThinLTO partitioning does not shift
     // device code across CGUs when a host-only module in the same model crate is edited.
     if matches!(image, Image::Slice) {
@@ -542,6 +630,12 @@ fn binary(
             return Err(Error::Load(format!(
                 "building {} held {observed} bytes against its limit of {limit}, and every \
                  process of it was killed",
+                directory.display()
+            )));
+        }
+        Outcome::Cancelled => {
+            return Err(Error::Load(format!(
+                "building {} was cancelled",
                 directory.display()
             )));
         }
@@ -847,8 +941,10 @@ mod tests {
         let target_b = dir_b.path().join("target");
         let cache_a = dir_a.path().join("cache");
         let cache_b = dir_b.path().join("cache");
-        let (wasm_a, _) = super::binary(&app_a, &target_a, &cache_a, super::Image::Module).unwrap();
-        let (wasm_b, _) = super::binary(&app_b, &target_b, &cache_b, super::Image::Module).unwrap();
+        let (wasm_a, _) =
+            super::binary(&app_a, &target_a, &cache_a, super::Image::Module, None).unwrap();
+        let (wasm_b, _) =
+            super::binary(&app_b, &target_b, &cache_b, super::Image::Module, None).unwrap();
         let digest_a = sections_digest(&std::fs::read(&wasm_a).unwrap()).unwrap();
         let digest_b = sections_digest(&std::fs::read(&wasm_b).unwrap()).unwrap();
         assert_eq!(
@@ -881,7 +977,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         write_app(&app_a, &dep_b);
         let (wasm_moved, _) =
-            super::binary(&app_a, &target_a, &cache_a, super::Image::Module).unwrap();
+            super::binary(&app_a, &target_a, &cache_a, super::Image::Module, None).unwrap();
         let digest_moved = sections_digest(&std::fs::read(&wasm_moved).unwrap()).unwrap();
         assert_eq!(digest_moved, digest_a);
         let rlib_after = stable_rlib();
@@ -894,7 +990,8 @@ mod tests {
 
         // 3. Any actual source edit in the moved path dependency must still alter sections_digest.
         write_helper(&dep_b, "changed");
-        let (wasm_c, _) = super::binary(&app_a, &target_a, &cache_a, super::Image::Module).unwrap();
+        let (wasm_c, _) =
+            super::binary(&app_a, &target_a, &cache_a, super::Image::Module, None).unwrap();
         assert_ne!(
             sections_digest(&std::fs::read(&wasm_c).unwrap()).unwrap(),
             digest_a,
@@ -939,7 +1036,7 @@ mod tests {
                     .map(|app| {
                         scope.spawn(|| {
                             start.wait();
-                            super::binary(app, &target, &cache, super::Image::Module)
+                            super::binary(app, &target, &cache, super::Image::Module, None)
                         })
                     })
                     .collect();
