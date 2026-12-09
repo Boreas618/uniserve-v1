@@ -25,7 +25,7 @@ cd "$root"
 tree() {
     local crate=$1 output
     shift
-    if ! output=$(cargo tree -p "$crate" --offline "$@"); then
+    if ! output=$(cargo tree -p "$crate" --locked --offline "$@"); then
         echo "FAIL: cannot read the dependency graph of $crate (cargo tree -p $crate $*)" >&2
         return 1
     fi
