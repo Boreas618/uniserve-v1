@@ -138,7 +138,7 @@ What stands now is a gauge the leader samples every second; a series that ended 
 | `hlse_gpu_reserved_bytes` | `host`, `gpu`, `deployment`, `item`, `scope`, `epochs` | Bytes the quota reserves for one item (weights, a KV cache segment, a process, staging) |
 | `hlse_host_available_bytes`, `hlse_host_reserve_bytes`, `hlse_host_unallocated_bytes` | `host` | Host storage available, the reserve kept, and what no deployment holds |
 
-An engine's own series (such as `hlse_kv_cache_used_pages`, `hlse_scheduler_running_requests`, `hlse_scheduler_waiting_requests`) leave `/metrics` once that engine ended or was replaced; the store keeps their history.
+An engine's own gauge series (such as `hlse_kv_cache_used_pages`, `hlse_scheduler_running_requests`, `hlse_scheduler_waiting_requests`) leave `/metrics` once that engine ended or was replaced, while monotonic counters stay cumulative across live replica and topology changes and leave `/metrics` once the deployment's last engine stops; the store keeps their history.
 
 ```sql
 -- each replica's engine now
