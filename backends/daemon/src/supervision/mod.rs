@@ -1418,6 +1418,14 @@ impl Network {
 /// reads the leader's welcome; `None` once `stop` was requested before the welcome arrived.
 /// Returns the connection, the version the leader agreed on, and the lease the welcome grants
 /// from the instant this node asked to join (none from a leader of an earlier version).
+/// The member identity presented in a `Join` hello when connecting to a leader.
+pub(super) struct JoinPeer<'a> {
+    pub(super) deployment: &'a str,
+    pub(super) node_rank: u32,
+    pub(super) host: &'a str,
+    pub(super) reached_at: IpAddr,
+}
+
 fn join_leader(
     options: &DaemonOptions,
     stop: &mut Stop,
@@ -1429,10 +1437,12 @@ fn join_leader(
     let reached_at = node_address(options)?.context("a member states its address")?;
     join_endpoint(
         address,
-        &options.deployment,
-        options.node_rank,
-        &options.host,
-        reached_at,
+        JoinPeer {
+            deployment: &options.deployment,
+            node_rank: options.node_rank,
+            host: &options.host,
+            reached_at,
+        },
         options.join_timeout,
         proto::ENGINE_INTERFACE,
         stop,
@@ -1440,18 +1450,20 @@ fn join_leader(
 }
 
 /// Connects to a leader's join endpoint, sending this member's `Join` hello (carrying any durable
-/// `handover.toml` outcome for `deployment`) and awaiting its `Welcome`.
-#[allow(clippy::too_many_arguments)]
+/// `handover.toml` outcome for `peer.deployment`) and awaiting its `Welcome`.
 pub(super) fn join_endpoint(
     address: &::service::Endpoint,
-    deployment: &str,
-    node_rank: u32,
-    host: &str,
-    reached_at: IpAddr,
+    peer: JoinPeer<'_>,
     join_timeout: Duration,
     window: ::service::Versions,
     stop: &mut Stop,
 ) -> anyhow::Result<Option<(Connection, u32, Option<lease::Lease>)>> {
+    let JoinPeer {
+        deployment,
+        node_rank,
+        host,
+        reached_at,
+    } = peer;
     let mut connection =
         Connection::connect(address).with_context(|| format!("joining the leader at {address}"))?;
     // Report any recorded switchover outcome so a leader waiting on `handing` learns immediately if

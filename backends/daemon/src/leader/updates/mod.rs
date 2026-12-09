@@ -1019,7 +1019,6 @@ impl Leader {
     }
 
     /// Starts an update in its epoch form.
-    #[allow(clippy::too_many_arguments)]
     async fn epoch_update(
         &self,
         number: u64,

@@ -68,10 +68,9 @@ enum Scope {
 /// classified here, and to each field's path (`prefix` and its name) with its scope.
 macro_rules! classified {
     ($type:path, $prefix:literal, { $($field:ident: $scope:expr),* $(,)? }) => {{
-        #[allow(dead_code, reason = "the pattern is the completeness check, never run")]
-        fn exhaustive(value: &$type) {
+        const _: fn(&$type) = |value: &$type| {
             let $type { $($field: _),* } = value;
-        }
+        };
         [$((concat!($prefix, stringify!($field)), $scope)),*]
     }};
 }
