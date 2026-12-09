@@ -136,7 +136,15 @@ impl Machine for Contexts {
         let ghost input_spec = input;
         match input {
             Input::AddRequest { home, prompt, inputs, salt, skip_reading_prefix_cache, no_write, chain } =>
-                self.add_request(home, prompt, inputs, salt, skip_reading_prefix_cache, no_write, chain),
+                self.add_request(NewRequest {
+                    home,
+                    prompt,
+                    inputs,
+                    salt,
+                    skip_reading_prefix_cache,
+                    no_write,
+                    given: chain,
+                }),
             Input::Admit { request } => self.admit(request),
             Input::Pick { request, bound } => self.pick(request, bound),
             Input::Import { request, through } => self.import(request, through),

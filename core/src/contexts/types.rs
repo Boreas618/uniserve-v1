@@ -501,6 +501,27 @@ pub enum Output {
     Rejected { reason: &'static str },
 }
 
+/// Ghost map from shared digest to the set of `(request, ctx, block_index)` cells holding it.
+pub(crate) type GroupHolders = Map<Key, Set<(int, int, int)>>;
+
+/// Swapped-out per-group reference-count tables and ghost holder witness mutated together.
+pub(crate) struct GroupHeld {
+    pub(crate) held: DenseMap<Key, u128>,
+    pub(crate) unheld: DenseMap<(usize, usize), usize>,
+    pub(crate) holders: Ghost<GroupHolders>,
+}
+
+/// Parameters for [`Contexts::add_request`].
+pub(crate) struct NewRequest {
+    pub(crate) home: usize,
+    pub(crate) prompt: Vec<Token>,
+    pub(crate) inputs: Vec<Placeholder>,
+    pub(crate) salt: Vec<u8>,
+    pub(crate) skip_reading_prefix_cache: bool,
+    pub(crate) no_write: bool,
+    pub(crate) given: Option<Chained>,
+}
+
 /// Pure, deterministic context layer state machine (`Contexts.tla`), speaking positions only.
 pub struct Contexts {
     pub(crate) block_size: usize,
@@ -528,7 +549,7 @@ pub struct Contexts {
     pub(crate) tail_count: Vec<usize>,
     /// Ghost witness of the exact set of `(request, ctx, block_index)` cells holding each shared
     /// digest in each group, tying `held` to `reqs[*].tab`.
-    pub(crate) holders: Ghost<Seq<Map<Key, Set<(int, int, int)>>>>,
+    pub(crate) holders: Ghost<Seq<GroupHolders>>,
     /// The blocks the host tier holds (`Contexts.tla` `tier`), by digest: copies of shared
     /// blocks whose store completed (`Input::Store`, `Input::Demote`), with their ghost
     /// content. A block of the tier counts in a group only once the pool loaded it there
