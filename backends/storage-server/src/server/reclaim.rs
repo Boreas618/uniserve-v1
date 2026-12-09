@@ -70,9 +70,70 @@ pub(super) enum WaiterOutcome {
     /// Request handed off to an asynchronous Transfer Server follow-up (e.g. device `Allocate`);
     /// remove from [`ReclaimQueue`] while keeping the client held until the follow-up replies.
     HandedOff,
+    /// Multi-GPU group was aborted and removed while promoting a sibling GPU (error reply already
+    /// dispatched); do not re-insert or re-resolve this member entry.
+    GroupAborted,
     /// Request still cannot complete; remain at the FIFO head (`quota_refused` is true when
     /// refusal came from `QuotaExceeded`/`DeviceExceeded` so a zero-shortfall head can promote).
     RetryLater { quota_refused: bool },
+}
+
+/// Multi-GPU operation payload held once in [`MultiGpuGroup`] and executed atomically when all
+/// member GPUs are simultaneously ready at their FIFO heads with zero shortfall.
+pub(super) enum MultiGpuOp {
+    Derive {
+        deployment: String,
+        tensors: Vec<(Location, TensorRecord)>,
+        spans: Vec<Span>,
+        rounds: Rounds,
+    },
+    Restore {
+        deployment: String,
+        epoch: u64,
+    },
+}
+
+/// Coordinated multi-GPU admission state for one `Request::Derive` or `Request::Restore` that
+/// spans multiple target GPUs.
+///
+/// Every target GPU in `per_gpu_bytes` is enqueued in ascending `LocationId` order in one atomic
+/// server turn so:
+/// - all shortfall GPUs emit `Event::Reclaim` in parallel immediately on submission,
+/// - already-cleared GPUs hold their FIFO head slot and standing reclaim until all sibling GPUs
+///   clear (preventing predecessor KV regrow oscillation across sibling GPUs), and
+/// - the client receives exactly one response on completion or refusal.
+struct MultiGpuGroup {
+    client: ClientId,
+    request_id: u64,
+    members: BTreeMap<LocationId, u64>,
+    per_gpu_bytes: BTreeMap<LocationId, u64>,
+    op: MultiGpuOp,
+}
+
+impl MultiGpuGroup {
+    fn caller(&self, server: &Server) -> Caller {
+        match &self.op {
+            MultiGpuOp::Derive { .. } => server.proc_caller(self.client),
+            MultiGpuOp::Restore { deployment, .. } => server
+                .store
+                .names
+                .find_deployment(deployment)
+                .map_or(Caller::Host, Caller::Deployment),
+        }
+    }
+
+    fn refuse_response(&self, server: &Server, location: LocationId, reason_str: &str) -> Response {
+        let what = match &self.op {
+            MultiGpuOp::Derive { tensors, .. } => {
+                format!("deriving {} tensors ({reason_str})", tensors.len())
+            }
+            MultiGpuOp::Restore {
+                deployment, epoch, ..
+            } => format!("restoring epoch {epoch}'s weights of {deployment} ({reason_str})"),
+        };
+        let (kind, message) = server.device_refusal(location, &what);
+        Response::Error { kind, message }
+    }
 }
 
 /// Pending request suspended in [`ReclaimQueue`] while its client is [`Handling::Held`].
@@ -126,6 +187,13 @@ pub(super) enum Waiter {
         epoch: u64,
         needed_bytes: u64,
     },
+    /// One GPU's FIFO member entry belonging to a shared [`MultiGpuGroup`].
+    GroupMember {
+        group_id: u64,
+        location: LocationId,
+        needed_bytes: u64,
+        restore_deployment: Option<String>,
+    },
 }
 
 impl Waiter {
@@ -137,7 +205,8 @@ impl Waiter {
             | Self::Quota { location, .. }
             | Self::Reclaim { location, .. }
             | Self::Derive { location, .. }
-            | Self::Restore { location, .. } => location,
+            | Self::Restore { location, .. }
+            | Self::GroupMember { location, .. } => location,
         }
     }
 
@@ -149,7 +218,8 @@ impl Waiter {
             Self::Allocate { .. }
             | Self::AllocateBatch { .. }
             | Self::Derive { .. }
-            | Self::Restore { .. } => false,
+            | Self::Restore { .. }
+            | Self::GroupMember { .. } => false,
         }
     }
 
@@ -166,6 +236,14 @@ impl Waiter {
                 .names
                 .find_deployment(deployment)
                 .map_or(Caller::Host, Caller::Deployment),
+            Self::GroupMember {
+                restore_deployment: Some(deployment),
+                ..
+            } => server
+                .store
+                .names
+                .find_deployment(deployment)
+                .map_or(Caller::Host, Caller::Deployment),
             Self::Allocate { .. }
             | Self::AllocateBatch { .. }
             | Self::Quota {
@@ -173,7 +251,11 @@ impl Waiter {
                 ..
             }
             | Self::Reclaim { .. }
-            | Self::Derive { .. } => server.proc_caller(client),
+            | Self::Derive { .. }
+            | Self::GroupMember {
+                restore_deployment: None,
+                ..
+            } => server.proc_caller(client),
         }
     }
 
@@ -193,9 +275,9 @@ impl Waiter {
                     server.reservation_raise_delta(client, reserver, *location, tags);
                 (add > 0).then_some((add, in_quota))
             }
-            Self::Derive { needed_bytes, .. } | Self::Restore { needed_bytes, .. } => {
-                Some((*needed_bytes, true))
-            }
+            Self::Derive { needed_bytes, .. }
+            | Self::Restore { needed_bytes, .. }
+            | Self::GroupMember { needed_bytes, .. } => Some((*needed_bytes, true)),
             Self::Reclaim { .. } => None,
         }
     }
@@ -214,6 +296,7 @@ impl Waiter {
         server: &mut Server,
         client: ClientId,
         request_id: u64,
+        pending_id: u64,
     ) -> WaiterOutcome {
         match self {
             Self::Allocate {
@@ -312,12 +395,13 @@ impl Waiter {
                         quota_refused: true,
                     };
                 }
+                let dequeued = BTreeSet::from([*location]);
                 let result = server.begin_derive_inner(
                     (client, request_id),
                     deployment,
                     tensors,
                     (spans, rounds),
-                    Some(*location),
+                    Some(&dequeued),
                 );
                 server.settle_waiter_handling(client, request_id, result, false)
             }
@@ -337,15 +421,22 @@ impl Waiter {
                         quota_refused: true,
                     };
                 }
+                let dequeued = BTreeSet::from([*location]);
                 let result = server.begin_move_inner(
                     (client, request_id),
                     deployment,
                     *epoch,
                     false,
-                    Some(*location),
+                    Some(&dequeued),
                 );
                 server.settle_waiter_handling(client, request_id, result, false)
             }
+            Self::GroupMember {
+                group_id,
+                location,
+                needed_bytes,
+                ..
+            } => server.try_complete_group_member(*group_id, *location, pending_id, *needed_bytes),
         }
     }
 
@@ -378,6 +469,9 @@ impl Waiter {
             Self::Restore {
                 deployment, epoch, ..
             } => format!("restoring epoch {epoch}'s weights of {deployment} ({reason_str})"),
+            Self::GroupMember { .. } => {
+                format!("multi-GPU operation ({reason_str})")
+            }
             Self::Reclaim { .. } => unreachable!(),
         };
         let (kind, message) = server.device_refusal(self.location(), &what);
@@ -398,7 +492,9 @@ struct PendingPayload {
 pub(super) struct Coordinator {
     queue: ReclaimQueue,
     next_req: u64,
+    next_group: u64,
     pending: BTreeMap<u64, PendingPayload>,
+    groups: BTreeMap<u64, MultiGpuGroup>,
     /// GPUs where device storage or reservations were freed since the last drain.
     freed_gpus: BTreeSet<LocationId>,
     timer: Timer,
@@ -410,7 +506,9 @@ impl Coordinator {
         Ok(Self {
             queue: ReclaimQueue::new(),
             next_req: 1,
+            next_group: 1,
             pending: BTreeMap::new(),
+            groups: BTreeMap::new(),
             freed_gpus: BTreeSet::new(),
             timer: Timer::new()?,
             pending_deadline: DEFAULT_PENDING_DEADLINE,
@@ -435,6 +533,7 @@ impl Coordinator {
 
     pub(super) fn is_quiescent(&self) -> bool {
         self.pending.is_empty()
+            && self.groups.is_empty()
             && self.queue.pending_len() == 0
             && !(0..GPUS).any(|g| self.queue.window_holder(g).is_some())
     }
@@ -545,6 +644,9 @@ impl Server {
         self.reclaim
             .pending
             .retain(|_, entry| entry.client != proc_id);
+        self.reclaim
+            .groups
+            .retain(|_, group| group.client != proc_id);
         self.reclaim.arm_timer();
         self.step_reclaim(ReclaimInput::ProcGone { proc_id });
         for loc in overrun_gpus {
@@ -667,7 +769,9 @@ impl Server {
             .map(|(&req_id, _)| req_id)
             .collect();
         for req_id in expired_ids {
-            self.step_reclaim(ReclaimInput::ExpireOne { id: req_id });
+            if self.reclaim.pending.contains_key(&req_id) {
+                self.step_reclaim(ReclaimInput::ExpireOne { id: req_id });
+            }
         }
         self.reclaim.arm_timer();
     }
@@ -1060,6 +1164,277 @@ impl Server {
         }
 
         self.enqueue_pending((id, request_id), owner, caller, targets, shortfall, waiter)
+    }
+
+    /// Enqueues a multi-GPU `Request::Derive` or `Request::Restore` across ALL target GPUs in
+    /// ascending `LocationId` order under one [`MultiGpuGroup`] so every shortfall GPU emits
+    /// `Event::Reclaim` in parallel immediately on submission and already-cleared GPUs hold their
+    /// FIFO head / standing reclaim until all sibling GPUs are ready.
+    ///
+    /// Returns `Some(Handling::Held)` if every member GPU was accepted into [`ReclaimQueue`], or
+    /// `None` (rolling back any partially enqueued GPUs cleanly) if the operation cannot wait.
+    pub(super) fn try_enqueue_multi_gpu_admission(
+        &mut self,
+        (client, request_id): (ClientId, u64),
+        owner: WindowOwner,
+        caller: Caller,
+        per_gpu_bytes: BTreeMap<LocationId, u64>,
+        op: MultiGpuOp,
+    ) -> Option<Handling> {
+        struct GpuEnqueuePlan {
+            location: LocationId,
+            needed_bytes: u64,
+            shortfall: u64,
+            targets: Vec<(DeploymentId, u64)>,
+        }
+        let mut plan: Vec<GpuEnqueuePlan> = Vec::with_capacity(per_gpu_bytes.len());
+        let mut any_blocked = false;
+        for (&loc, &needed_bytes) in &per_gpu_bytes {
+            if self.is_reclaim_target_on(loc, caller) {
+                return None;
+            }
+            let window_busy = matches!(
+                self.reclaim.queue.window_holder(loc),
+                Some(holder) if holder != owner
+            );
+            let pending_ahead = !self.reclaim.queue.pending_on(loc).is_empty();
+            let overrun_ahead = self.reclaim.overrun_on(loc) > 0;
+            let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
+            if shortfall > 0 || window_busy || pending_ahead || overrun_ahead {
+                any_blocked = true;
+            }
+            if shortfall == 0 {
+                plan.push(GpuEnqueuePlan {
+                    location: loc,
+                    needed_bytes,
+                    shortfall: 0,
+                    targets: Vec::new(),
+                });
+            } else {
+                let targets = self.reclaim_targets(loc, caller, false);
+                if targets.is_empty() {
+                    if window_busy || pending_ahead || overrun_ahead {
+                        plan.push(GpuEnqueuePlan {
+                            location: loc,
+                            needed_bytes,
+                            shortfall: 0,
+                            targets: Vec::new(),
+                        });
+                    } else {
+                        return None;
+                    }
+                } else {
+                    plan.push(GpuEnqueuePlan {
+                        location: loc,
+                        needed_bytes,
+                        shortfall,
+                        targets,
+                    });
+                }
+            }
+        }
+        if !any_blocked {
+            return None;
+        }
+
+        let group_id = self.reclaim.next_group;
+        self.reclaim.next_group += 1;
+        let deadline = Instant::now() + self.reclaim.pending_deadline;
+        let restore_deployment = match &op {
+            MultiGpuOp::Restore { deployment, .. } => Some(deployment.clone()),
+            MultiGpuOp::Derive { .. } => None,
+        };
+
+        let mut members: BTreeMap<LocationId, u64> = BTreeMap::new();
+        let mut outputs: Vec<ReclaimOutput> = Vec::new();
+        let mut failed = false;
+        for entry in plan {
+            let loc = entry.location;
+            let id = self.reclaim.next_req;
+            self.reclaim.next_req += 1;
+            self.reclaim.pending.insert(
+                id,
+                PendingPayload {
+                    client,
+                    request_id,
+                    deadline,
+                    waiter: Waiter::GroupMember {
+                        group_id,
+                        location: loc,
+                        needed_bytes: entry.needed_bytes,
+                        restore_deployment: restore_deployment.clone(),
+                    },
+                },
+            );
+            self.reclaim.queue.take(ReclaimInput::Enqueue {
+                id,
+                requester: owner,
+                gpu: loc,
+                deployment: caller.deployment(),
+                epoch: caller.epoch(),
+                bytes: entry.shortfall,
+                targets: entry.targets,
+            });
+            let mut refused_now = false;
+            while let Some(out) = self.reclaim.queue.next() {
+                match out {
+                    ReclaimOutput::PendingRefused { id: rid, .. } if rid == id => {
+                        refused_now = true;
+                    }
+                    other => outputs.push(other),
+                }
+            }
+            if refused_now {
+                self.reclaim.pending.remove(&id);
+                failed = true;
+                break;
+            }
+            members.insert(loc, id);
+        }
+
+        if failed {
+            let rollback_ids: Vec<u64> = members.into_values().collect();
+            for sib_id in &rollback_ids {
+                self.reclaim.pending.remove(sib_id);
+            }
+            for sib_id in rollback_ids {
+                self.reclaim
+                    .queue
+                    .take(ReclaimInput::ExpireOne { id: sib_id });
+                while let Some(out) = self.reclaim.queue.next() {
+                    if !matches!(out, ReclaimOutput::PendingRefused { id, .. } if id == sib_id) {
+                        outputs.push(out);
+                    }
+                }
+            }
+            self.reclaim.arm_timer();
+            self.dispatch_reclaim_outputs(outputs);
+            return None;
+        }
+
+        self.reclaim.groups.insert(
+            group_id,
+            MultiGpuGroup {
+                client,
+                request_id,
+                members,
+                per_gpu_bytes,
+                op,
+            },
+        );
+        self.reclaim.arm_timer();
+        self.dispatch_reclaim_outputs(outputs);
+        Some(Handling::Held)
+    }
+
+    /// Evaluates whether a [`MultiGpuGroup`] member at the FIFO head of `location` can execute
+    /// its multi-GPU RPC atomically across all member GPUs.
+    fn try_complete_group_member(
+        &mut self,
+        group_id: u64,
+        location: LocationId,
+        head_id: u64,
+        needed_bytes: u64,
+    ) -> WaiterOutcome {
+        let Some(caller) = self
+            .reclaim
+            .groups
+            .get(&group_id)
+            .map(|group| group.caller(self))
+        else {
+            return WaiterOutcome::GroupAborted;
+        };
+        if self.compute_shortfall(caller, location, needed_bytes, true, None) > 0 {
+            return WaiterOutcome::RetryLater {
+                quota_refused: true,
+            };
+        }
+
+        let mut all_ready = true;
+        let mut promote_siblings: Vec<(LocationId, u64)> = Vec::new();
+        if let Some(group) = self.reclaim.groups.get(&group_id) {
+            for (&sib_loc, &sib_req_id) in &group.members {
+                if sib_loc == location {
+                    continue;
+                }
+                let window_free = self.reclaim.queue.window_holder(sib_loc).is_none();
+                let no_overrun = self.reclaim.overrun_on(sib_loc) == 0;
+                let at_head = self.reclaim.queue.pending_on(sib_loc).first() == Some(&sib_req_id);
+                if !window_free || !no_overrun || !at_head {
+                    all_ready = false;
+                    continue;
+                }
+                let sib_needed = group.per_gpu_bytes.get(&sib_loc).copied().unwrap_or(0);
+                if self.compute_shortfall(caller, sib_loc, sib_needed, true, None) > 0 {
+                    all_ready = false;
+                    if self.reclaim.queue.pending_bytes(sib_req_id) == Some(0) {
+                        promote_siblings.push((sib_loc, sib_req_id));
+                    }
+                }
+            }
+        }
+
+        if !all_ready {
+            for (sib_loc, sib_req_id) in promote_siblings {
+                if !self.reclaim.groups.contains_key(&group_id) {
+                    return WaiterOutcome::GroupAborted;
+                }
+                let _ = self.promote_head_if_needed(sib_loc, sib_req_id);
+            }
+            if !self.reclaim.groups.contains_key(&group_id) {
+                return WaiterOutcome::GroupAborted;
+            }
+            return WaiterOutcome::RetryLater {
+                quota_refused: false,
+            };
+        }
+
+        let Some(group) = self.reclaim.groups.remove(&group_id) else {
+            return WaiterOutcome::GroupAborted;
+        };
+        let dequeued_locs: BTreeSet<LocationId> = group.members.keys().copied().collect();
+        let result = match &group.op {
+            MultiGpuOp::Derive {
+                deployment,
+                tensors,
+                spans,
+                rounds,
+            } => self.begin_derive_inner(
+                (group.client, group.request_id),
+                deployment,
+                tensors,
+                (spans, rounds),
+                Some(&dequeued_locs),
+            ),
+            MultiGpuOp::Restore { deployment, epoch } => self.begin_move_inner(
+                (group.client, group.request_id),
+                deployment,
+                *epoch,
+                false,
+                Some(&dequeued_locs),
+            ),
+        };
+        let outcome = self.settle_waiter_handling(group.client, group.request_id, result, false);
+        if matches!(outcome, WaiterOutcome::RetryLater { .. }) {
+            self.reclaim.groups.insert(group_id, group);
+            return outcome;
+        }
+        let sibling_ids: Vec<u64> = group
+            .members
+            .values()
+            .copied()
+            .filter(|&rid| rid != head_id)
+            .collect();
+        for &sib_id in &sibling_ids {
+            self.reclaim.pending.remove(&sib_id);
+        }
+        for sib_id in sibling_ids {
+            self.step_reclaim(ReclaimInput::Resolve {
+                id: sib_id,
+                granted: true,
+            });
+        }
+        outcome
     }
 
     /// Submits `ReclaimInput::Enqueue` and intercepts any synchronous `PendingRefused` for `id` so
@@ -1680,10 +2055,6 @@ impl Server {
         let Some(entry) = self.reclaim.pending.remove(&req_id) else {
             return;
         };
-        self.reclaim.arm_timer();
-        if matches!(reason, ReclaimRefusal::RequesterGone) {
-            return;
-        }
         let reason_str = match reason {
             ReclaimRefusal::Exhausted => "all reclaimable epochs exhausted",
             ReclaimRefusal::Deadline => "reclaim deadline expired or update cancelled",
@@ -1691,6 +2062,42 @@ impl Server {
             ReclaimRefusal::RequesterGone => "requester gone",
             ReclaimRefusal::Invalid => "invalid reclaim request",
         };
+        if let Waiter::GroupMember {
+            group_id, location, ..
+        } = entry.waiter
+        {
+            let Some(group) = self.reclaim.groups.remove(&group_id) else {
+                self.reclaim.arm_timer();
+                return;
+            };
+            let sibling_ids: Vec<u64> = group
+                .members
+                .values()
+                .copied()
+                .filter(|&rid| rid != req_id)
+                .collect();
+            for &sib_id in &sibling_ids {
+                self.reclaim.pending.remove(&sib_id);
+            }
+            if !matches!(reason, ReclaimRefusal::RequesterGone) {
+                for sib_id in sibling_ids {
+                    self.step_reclaim(ReclaimInput::ExpireOne { id: sib_id });
+                }
+            }
+            self.reclaim.arm_timer();
+            if matches!(reason, ReclaimRefusal::RequesterGone) {
+                return;
+            }
+            let reply = group.refuse_response(self, location, reason_str);
+            self.clear_client_held(group.client);
+            self.respond(group.client, group.request_id, reply, &[]);
+            self.serve_queue(group.client);
+            return;
+        }
+        self.reclaim.arm_timer();
+        if matches!(reason, ReclaimRefusal::RequesterGone) {
+            return;
+        }
         let reply = entry.waiter.refuse_response(self, reason_str);
         self.clear_client_held(entry.client);
         self.respond(entry.client, entry.request_id, reply, &[]);
@@ -1785,7 +2192,7 @@ impl Server {
             };
             match payload
                 .waiter
-                .try_complete(self, payload.client, payload.request_id)
+                .try_complete(self, payload.client, payload.request_id, head_id)
             {
                 WaiterOutcome::Replied(cid) => {
                     self.reclaim.arm_timer();
@@ -1801,6 +2208,10 @@ impl Server {
                         id: head_id,
                         granted: true,
                     });
+                }
+                WaiterOutcome::GroupAborted => {
+                    self.reclaim.arm_timer();
+                    continue;
                 }
                 WaiterOutcome::RetryLater { quota_refused } => {
                     let was_zero = self.reclaim.queue.pending_bytes(head_id) == Some(0);
