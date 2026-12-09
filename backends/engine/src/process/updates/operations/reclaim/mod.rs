@@ -319,6 +319,27 @@ pub(super) struct ReclaimCandidate {
     releasable_bytes: u64,
 }
 
+/// Whether a candidate blocked by running requests or `NoStarveWriteArena` should keep
+/// `exhausted = false` because non-starving progress remains possible on this GPU.
+///
+/// Returns `true` when either:
+/// - `allows_bound` is `true` (a non-preempting Pass 2 `Message::Bound` is permitted, such as on
+///   retained `kv_ro` or single-arena KV), or
+/// - `has_retained_releasable` is `true` (another retained `kv_ro` region still holds unshared
+///   releasable segments on this GPU).
+///
+/// Returns `false` once every retained `kv_ro` region has reached its minimum floor (`from = 1`)
+/// and `NoStarveWriteArena` forbids bounding the remaining writable `kv_rw` below `running_reach`:
+/// after `Step 1a` (`empty_tail`) harvests any free tail above `running_reach`, no further
+/// non-starving reclaim is possible, so reporting `exhausted = true` prevents tight
+/// `Event::Reclaim` spin loops.
+pub(super) const fn running_block_keeps_non_exhausted(
+    allows_bound: bool,
+    has_retained_releasable: bool,
+) -> bool {
+    allows_bound || has_retained_releasable
+}
+
 /// Computes the fewest tail segments (from segment 1 upward) of `table` needed to free at least
 /// `needed_bytes` of unshared physical GPU memory (segments in `shared_segments` are held by
 /// another epoch too and free 0 physical bytes when released), returning `(first_segment,
@@ -822,7 +843,8 @@ fn reclaim_gpu_with_budgets_at(
         )? {
             PeerReturn::Ready(info) => info,
             PeerReturn::Held => {
-                held_by_running = true;
+                // Defer to Pass 2 so the retained peer can park borrowed handles under the shared
+                // wait budget; Pass 2 itself sets `held_by_running` if the peer remains held.
                 deferred.push(candidate);
                 continue;
             }
@@ -887,10 +909,15 @@ fn reclaim_gpu_with_budgets_at(
 
         // Step 1a: Immediately release any already-empty tail segments strictly above the
         // authoritative `safe_reclaim_bound` using `fast_wait` so a pinned region's empty tail is
-        // harvested without a long wait.
+        // harvested without a long wait. For writable `kv_rw`, `NoStarveWriteArena` requires
+        // `partial_kept > running_reach` strictly when `running_reach > 0`, so run Step 1a even
+        // when `state.reach == kept == state.running_reach` and round `partial_end` strictly past
+        // `running_reach` so empty segments above a boundary-aligned `running_reach` are never
+        // skipped.
         let mut released_empty_tail = false;
         if let Some((ref state, _)) = tail
-            && state.reach > kept
+            && (state.reach > kept
+                || (!candidate.retained && state.running_reach > 0 && state.running_reach == kept))
         {
             let part = candidate.part_bytes.max(1);
             let running_reach_bytes = u64::from(state.running_reach).saturating_mul(part);
@@ -898,7 +925,10 @@ fn reclaim_gpu_with_budgets_at(
                 running_reach_bytes,
                 u64::from(state.reach).saturating_mul(part),
             );
-            let safe_units = u32::try_from(safe_bytes.div_ceil(part)).unwrap_or(u32::MAX);
+            let mut safe_units = u32::try_from(safe_bytes.div_ceil(part)).unwrap_or(u32::MAX);
+            if !candidate.retained && state.running_reach > 0 && safe_units <= state.running_reach {
+                safe_units = state.running_reach.saturating_add(1);
+            }
             let partial_end = candidate.reserved.saturating_add(safe_units);
             let partial_pos = candidate
                 .table
@@ -1142,14 +1172,15 @@ fn reclaim_gpu_with_budgets_at(
                     }
                 }
             }
-            held_by_running = true;
             if had_retained && !has_unshared_tail(&candidate.table, true) {
                 retained_releasable = retained_releasable.saturating_sub(1);
             }
-            // Enforce `NoStarveWriteArena`: only defer into Pass 2 when `allows_switch_reclaim_bound`
-            // permits a non-preempting bound for the exact residual demand (retained `kv_ro`
-            // compacts via `evacuate_tail`; writable `kv_rw` must never be blocked below
-            // `running_reach` while requests run).
+            // Enforce `NoStarveWriteArena`: only defer into Pass 2 (and mark `held_by_running`)
+            // when `allows_switch_reclaim_bound` permits a non-preempting bound for the exact
+            // residual demand (retained `kv_ro` compacts via `evacuate_tail`; writable `kv_rw`
+            // must never be blocked below `running_reach` while requests run) or another retained
+            // `kv_ro` still holds releasable segments.
+            let mut allows_pass2 = false;
             if let Some((_, exact_kept)) = tail_plan(
                 &candidate.table,
                 region_shared,
@@ -1165,8 +1196,12 @@ fn reclaim_gpu_with_budgets_at(
                     running_reach_bytes,
                     exact_kept_bytes,
                 ) {
+                    allows_pass2 = true;
                     deferred.push(candidate);
                 }
+            }
+            if running_block_keeps_non_exhausted(allows_pass2, retained_releasable > 0) {
+                held_by_running = true;
             }
             continue;
         }
@@ -1177,7 +1212,7 @@ fn reclaim_gpu_with_budgets_at(
             running_reach_bytes,
             kept_bytes,
         ) {
-            if running_reach_bytes > 0 {
+            if running_block_keeps_non_exhausted(false, retained_releasable > 0) {
                 held_by_running = true;
             }
             continue;
@@ -1232,9 +1267,6 @@ fn reclaim_gpu_with_budgets_at(
                 reach,
                 requests,
             }) => {
-                if requests > 0 {
-                    held_by_running = true;
-                }
                 let partial = partial_release_from(inbox, &candidate, kept, units, reach)?;
                 if let Some((pos, bounded)) = partial {
                     let released = release_region_tail(
@@ -1251,16 +1283,21 @@ fn reclaim_gpu_with_budgets_at(
                 if had_retained && !has_unshared_tail(&candidate.table, true) {
                     retained_releasable = retained_releasable.saturating_sub(1);
                 }
-                if requests > 0
+                let allows_pass2 = requests > 0
                     && bytes > freed_bytes
                     && hlse_core::buffer_pool::allows_switch_reclaim_bound(
                         candidate.retained,
                         retained_releasable > 0,
                         u64::from(reach).saturating_mul(candidate.part_bytes.max(1)),
                         kept_bytes,
-                    )
-                {
+                    );
+                if allows_pass2 {
                     deferred.push(candidate);
+                }
+                if requests > 0
+                    && running_block_keeps_non_exhausted(allows_pass2, retained_releasable > 0)
+                {
+                    held_by_running = true;
                 }
                 continue;
             }
@@ -1369,7 +1406,9 @@ fn reclaim_gpu_with_budgets_at(
                 running_reach_bytes,
                 kept_bytes,
             ) {
-                held_by_running = true;
+                if running_block_keeps_non_exhausted(false, retained_releasable > 0) {
+                    held_by_running = true;
+                }
                 continue;
             }
             if let Some((ref state, ref unheld_keys)) = tail

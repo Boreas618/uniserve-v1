@@ -577,7 +577,8 @@ pub(super) fn offload_tail_unheld(
     {
         return Ok(true);
     }
-    if has_unhosted_tail {
+    let has_attached_host = lock(ctx.switch_host).has_attached();
+    if has_unhosted_tail || has_attached_host {
         ensure_switch_host_attached(
             ctx,
             &tail.tail_by_class,
