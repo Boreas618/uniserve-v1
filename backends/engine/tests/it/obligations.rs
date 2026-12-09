@@ -1250,7 +1250,7 @@ fn worker(
     let (entered, seen) = crossbeam_channel::unbounded();
     let (release, released) = crossbeam_channel::unbounded();
     let (left, ended) = crossbeam_channel::unbounded();
-    let kernels = Arc::new(engine::modules::generation(1));
+    let kernels = Arc::new(engine::modules::meta_generation(1));
 
     let flights = Arc::new(Mutex::new(Flights::default()));
     let release_taken = match turns {

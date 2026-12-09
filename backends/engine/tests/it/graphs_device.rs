@@ -618,7 +618,7 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult
     let mut runner = Copies {
         graphs: Graphs::new(
             stream,
-            Arc::new(engine::modules::generation(1)),
+            Arc::new(engine::modules::meta_generation(1)),
             range,
             COLUMN,
             COLUMN,
@@ -631,7 +631,7 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult
         &runner,
         &bucket,
         None,
-        &Arc::new(engine::modules::generation(1)),
+        &Arc::new(engine::modules::meta_generation(1)),
         &mut FirstUses::new(),
     )?;
     runner.graphs.install(&bucket, 1, graph)?;

@@ -583,16 +583,42 @@ pub(crate) fn generation_in(scope: &ops::SourceScope, number: u64) -> ops::Gener
     scope.generation(number)
 }
 
-/// Generation `number` of the entered slot scope, or a read-only meta generation over the tree's
-/// built kernel sources when no slot scope is entered (standalone tests and tools).
-pub fn generation(number: u64) -> ops::Generation {
-    if let Some(scope) = ops::current_scope() {
-        return generation_in(&scope, number);
-    }
+/// Standalone meta generation `number` over the tree's built-in kernel sources, for standalone
+/// tests and tools that intentionally run outside an engine slot's [`ops::SourceScope`].
+///
+/// Production serving paths must enter their slot's [`ops::SourceScope`] and call [`generation`],
+/// never falling back here silently.
+pub fn meta_generation(number: u64) -> ops::Generation {
     let scope = ops::SourceScope::new();
     scope.set_build(meta_build());
     serve_built_sources(&scope);
     scope.generation(number)
+}
+
+/// Generation `number` of the calling thread's entered [`ops::SourceScope`], failing fast when
+/// no scope is entered instead of silently falling back to [`meta_build`] or compiling
+/// `packages/builtins`.
+pub(crate) fn require_generation(number: u64) -> Result<ops::Generation> {
+    let scope = ops::current_scope().context(
+        "modules::kernels::generation requires an entered ops::SourceScope; \
+         enter the slot's SourceScope (or call engine::modules::meta_generation explicitly in \
+         standalone tests)",
+    )?;
+    Ok(generation_in(&scope, number))
+}
+
+/// Generation `number` of the calling thread's entered [`ops::SourceScope`].
+///
+/// In production builds (`#[cfg(not(test))]`), calling this without an entered
+/// [`ops::SourceScope`] fails fast rather than silently falling back to [`meta_build`] and
+/// compiling `packages/builtins`. Under `#[cfg(test)]`, unit tests without an entered scope use
+/// [`meta_generation`].
+pub fn generation(number: u64) -> ops::Generation {
+    #[cfg(test)]
+    if ops::current_scope().is_none() {
+        return meta_generation(number);
+    }
+    require_generation(number).unwrap_or_else(|error| panic!("{error:#}"))
 }
 
 /// Sets `scope`'s base for the epoch `launch` starts and returns the compiler of its devices;
@@ -1489,5 +1515,68 @@ mod tests {
         assert!(gen_a.sources().file("pkg-b", "op/b.cu").is_err());
         assert!(gen_b.sources().file("pkg-b", "op/b.cu").is_ok());
         assert!(gen_b.sources().file("pkg-a", "op/a.cu").is_err());
+    }
+
+    #[test]
+    fn require_generation_fails_fast_without_scope_and_preserves_entered_build() {
+        // Without an entered SourceScope, `require_generation` must fail fast immediately
+        // instead of silently falling back to `meta_build()` or compiling `packages/builtins`.
+        let err = super::require_generation(1).expect_err("missing SourceScope must fail fast");
+        assert!(
+            format!("{err:#}").contains("ops::SourceScope"),
+            "error must name missing SourceScope, got: {err:#}"
+        );
+
+        // With an entered SourceScope carrying a real device Build, `require_generation`
+        // preserves that exact Build and Sources (never substituting `meta_build()`).
+        let sources = Arc::new(ops::compute::Sources::of([(
+            "test-pkg",
+            "op/k.cu",
+            "extern \"C\" __global__ void k() {}",
+        )]));
+        let real_build = Arc::new(builder::Build::new("tc-prod", "sm_100a", "NVIDIA GB200"));
+        let scope = ops::SourceScope::with_build_and_sources(
+            Some(Arc::clone(&real_build)),
+            Some(Arc::clone(&sources)),
+        );
+        let entered = scope.enter();
+
+        let prod_gen = super::require_generation(7).expect("entered SourceScope succeeds");
+        assert_eq!(prod_gen.number(), 7);
+        assert!(prod_gen.sources().file("test-pkg", "op/k.cu").is_ok());
+
+        let meta_scope =
+            ops::SourceScope::with_build_and_sources(Some(super::meta_build()), Some(sources));
+        let meta_gen = super::generation_in(&meta_scope, 7);
+        let src = ops::compute::Named {
+            kind: builder::Kind::Nvcc,
+            module: "k".to_owned(),
+            kernel: None,
+            files: vec![ops::compute::NamedFile {
+                path: "k.cu".to_owned(),
+                package: "test-pkg".to_owned(),
+                file: "op/k.cu".to_owned(),
+            }],
+        };
+        let key_in = |g: ops::Generation| {
+            let ctx = ops::Context::meta(None);
+            ctx.set_kernels(Arc::new(g));
+            let _ctx_guard = ctx.enter();
+            ops::compute::module_message(b"test-msg", |_| Ok((src.clone(), Vec::new())))
+                .expect("module keys under meta context")
+                .key()
+                .to_string()
+        };
+        assert_ne!(
+            key_in(prod_gen),
+            key_in(meta_gen),
+            "entered real Build must not silently degrade to meta_build"
+        );
+
+        drop(entered);
+        assert!(
+            super::require_generation(7).is_err(),
+            "leaving SourceScope must restore fail-fast behavior"
+        );
     }
 }
