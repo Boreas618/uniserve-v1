@@ -274,8 +274,8 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         mutations=(
             shared_hazards.Mutation(
                 rel_path='core/src/updater/sanitizer.rs',
-                old='            StartKind::ColdStart => {\n                self.emit(SanitizerOutput::Refused(\n                    SanitizerRefusal::ColdStartCannotSpawnEarly,\n                ));\n            }',
-                new='            StartKind::ColdStart => {\n                self.early_status = EarlyStatus::Running;\n                self.runtime = RuntimeState::Running {\n                    kind: RunKind::Succeed,\n                    generation: 0,\n                };\n                self.emit(SanitizerOutput::EarlyStarted);\n            }',
+                old='            Some(StartKind::ColdStart) => {\n                self.emit(SanitizerOutput::Refused(\n                    SanitizerRefusal::ColdStartCannotSpawnEarly,\n                ));\n            }',
+                new='            Some(StartKind::ColdStart) => {\n                self.early_status = EarlyStatus::Running;\n                self.runtime = RuntimeState::Running {\n                    kind: RunKind::Succeed,\n                    generation: 0,\n                };\n                self.emit(SanitizerOutput::EarlyStarted);\n            }',
             ),
         ),
     ),

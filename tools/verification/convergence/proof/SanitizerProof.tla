@@ -100,15 +100,6 @@ LEMMA MarkParkedPreserves ==
         NoEarlySanitizerPastSettle, NoUnsanitizedTargetParked,
         AtMostOneSanitizerRun, NoSanitizerWhileHeld, SoundLazyCalibrationSkip
 
-LEMMA MarkStartFailedPreserves ==
-    ASSUME IndInv, MarkStartFailed
-    PROVE  IndInv'
-    BY DEF IndInv, Safety, CouplingInv, TypeOK, MarkStartFailed,
-        StartKinds, StartupPhases, EarlyStatuses, RuntimeStates, RunKinds,
-        NoColdStartEarlySanitizer, EarlySanitizerNeedsPublishedWeights,
-        NoEarlySanitizerPastSettle, NoUnsanitizedTargetParked,
-        AtMostOneSanitizerRun, NoSanitizerWhileHeld, SoundLazyCalibrationSkip
-
 LEMMA BeginRunPreserves ==
     ASSUME IndInv, BeginRun
     PROVE  IndInv'
@@ -197,27 +188,25 @@ LEMMA NextPreserves ==
         BY <1>4, BeginSettleWarmPreserves
     <1>5. CASE MarkParked
         BY <1>5, MarkParkedPreserves
-    <1>6. CASE MarkStartFailed
-        BY <1>6, MarkStartFailedPreserves
-    <1>7. CASE BeginRun
-        BY <1>7, BeginRunPreserves
-    <1>8. CASE FinishRun
-        BY <1>8, FinishRunPreserves
-    <1>9. CASE RequestHold
-        BY <1>9, RequestHoldPreserves
-    <1>10. CASE ReleaseHold
-        BY <1>10, ReleaseHoldPreserves
-    <1>11. CASE ToggleResolve
-        BY <1>11, ToggleResolvePreserves
-    <1>12. CASE CheckLazyCalibrationSkip
-        BY <1>12, CheckLazyCalibrationSkipPreserves
-    <1>13. CASE Close
-        BY <1>13, ClosePreserves
-    <1>14. CASE UNCHANGED vars
-        BY <1>14, StutterPreserves
+    <1>6. CASE BeginRun
+        BY <1>6, BeginRunPreserves
+    <1>7. CASE FinishRun
+        BY <1>7, FinishRunPreserves
+    <1>8. CASE RequestHold
+        BY <1>8, RequestHoldPreserves
+    <1>9. CASE ReleaseHold
+        BY <1>9, ReleaseHoldPreserves
+    <1>10. CASE ToggleResolve
+        BY <1>10, ToggleResolvePreserves
+    <1>11. CASE CheckLazyCalibrationSkip
+        BY <1>11, CheckLazyCalibrationSkipPreserves
+    <1>12. CASE Close
+        BY <1>12, ClosePreserves
+    <1>13. CASE UNCHANGED vars
+        BY <1>13, StutterPreserves
     <1> QED
         BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10,
-           <1>11, <1>12, <1>13, <1>14 DEF Next
+           <1>11, <1>12, <1>13 DEF Next
 
 THEOREM SanitizerSafety == Spec => []Safety
     <1>1. Spec => []IndInv

@@ -48,8 +48,6 @@ pub enum StartupPhase {
     SettledWarm,
     /// Engine reported `Parked` (or opened admission on cold start).
     Parked,
-    /// Startup aborted/failed.
-    Failed,
 }
 
 /// Lifecycle of the optional overlapped early cross-epoch sanitizer during startup.
@@ -183,8 +181,6 @@ pub enum SanitizerInput {
     BeginSettleWarm,
     /// Attempt to report `Parked` (making the target eligible for promotion).
     MarkParked,
-    /// Startup failed before reaching `Parked`.
-    MarkStartFailed,
     /// Attempt to launch an on-demand sanitizer child (`Verify`, `Succeed`, or `Publish`).
     BeginRun { kind: RunKind, generation: u64 },
     /// Active on-demand sanitizer child completed orderly teardown.
@@ -239,7 +235,8 @@ pub open spec fn spec_child_live(runtime: RuntimeState) -> bool {
 /// Pure, Verus-verified state machine governing engine-side sanitizer lifecycle and safety gates.
 #[derive(Clone, Debug)]
 pub struct SanitizerMachine {
-    start_kind: StartKind,
+    /// Startup mode (`None` once constructed directly for steady-state serving via `new_serving`).
+    start_kind: Option<StartKind>,
     startup_phase: StartupPhase,
     early_status: EarlyStatus,
     target_sanitized: bool,
@@ -254,7 +251,7 @@ impl SanitizerMachine {
     pub fn new(start_kind: StartKind) -> (res: Self)
         ensures
             res.inv(),
-            res.spec_start_kind() == start_kind,
+            res.spec_start_kind() == Some(start_kind),
             res.spec_startup_phase() == StartupPhase::LoadingWeights,
             res.spec_early_status() == EarlyStatus::None,
             !res.spec_target_sanitized(),
@@ -263,7 +260,7 @@ impl SanitizerMachine {
             !res.spec_published(),
     {
         Self {
-            start_kind,
+            start_kind: Some(start_kind),
             startup_phase: StartupPhase::LoadingWeights,
             early_status: EarlyStatus::None,
             target_sanitized: false,
@@ -275,11 +272,11 @@ impl SanitizerMachine {
     }
 
     /// Creates a [`SanitizerMachine`] for an engine that has already entered steady-state serving
-    /// (cold start or already-admitted standby).
+    /// (cold start or already-admitted standby/epoch target).
     pub fn new_serving() -> (res: Self)
         ensures
             res.inv(),
-            res.spec_start_kind() == StartKind::ColdStart,
+            res.spec_start_kind().is_none(),
             res.spec_startup_phase() == StartupPhase::Parked,
             res.spec_early_status() == EarlyStatus::None,
             res.spec_runtime() == RuntimeState::Idle,
@@ -287,7 +284,7 @@ impl SanitizerMachine {
             !res.spec_published(),
     {
         Self {
-            start_kind: StartKind::ColdStart,
+            start_kind: None,
             startup_phase: StartupPhase::Parked,
             early_status: EarlyStatus::None,
             target_sanitized: false,
@@ -298,7 +295,7 @@ impl SanitizerMachine {
         }
     }
 
-    pub closed spec fn spec_start_kind(&self) -> StartKind {
+    pub closed spec fn spec_start_kind(&self) -> Option<StartKind> {
         self.start_kind
     }
 
@@ -326,13 +323,15 @@ impl SanitizerMachine {
         self.published
     }
 
-    pub fn start_kind(&self) -> (res: StartKind)
+    #[cfg(any(test, feature = "verification"))]
+    pub fn start_kind(&self) -> (res: Option<StartKind>)
         ensures
             res == self.spec_start_kind(),
     {
         self.start_kind
     }
 
+    #[cfg(any(test, feature = "verification"))]
     pub fn startup_phase(&self) -> (res: StartupPhase)
         ensures
             res == self.spec_startup_phase(),
@@ -340,6 +339,7 @@ impl SanitizerMachine {
         self.startup_phase
     }
 
+    #[cfg(any(test, feature = "verification"))]
     pub fn early_status(&self) -> (res: EarlyStatus)
         ensures
             res == self.spec_early_status(),
@@ -347,6 +347,7 @@ impl SanitizerMachine {
         self.early_status
     }
 
+    #[cfg(any(test, feature = "verification"))]
     pub fn target_sanitized(&self) -> (res: bool)
         ensures
             res == self.spec_target_sanitized(),
@@ -354,6 +355,7 @@ impl SanitizerMachine {
         self.target_sanitized
     }
 
+    #[cfg(any(test, feature = "verification"))]
     pub fn runtime(&self) -> (res: RuntimeState)
         ensures
             res == self.spec_runtime(),
@@ -414,12 +416,14 @@ impl SanitizerMachine {
     /// hold, and promotion invariants.
     pub closed spec fn spec_inv(&self) -> bool {
         &&& self.outputs.wf()
-        // 1. ColdStartSpawnsSanitizer: cold starts never spawn an early sanitizer.
+        // 1. ColdStartSpawnsSanitizer: cold starts and already-serving engines never spawn an
+        //    early sanitizer, and already-serving engines stay in steady-state `Parked`.
         &&& (match self.start_kind {
-            StartKind::ColdStart => self.early_status == EarlyStatus::None,
-            StartKind::EpochTarget { early_eligible, .. } =>
+            None | Some(StartKind::ColdStart) => self.early_status == EarlyStatus::None,
+            Some(StartKind::EpochTarget { early_eligible, .. }) =>
                 !early_eligible ==> self.early_status == EarlyStatus::None,
         })
+        &&& (self.start_kind.is_none() ==> self.startup_phase == StartupPhase::Parked)
         // 2. EarlySanitizerUnpublishedWeights: early sanitizer never runs before weights publish.
         &&& (self.early_status != EarlyStatus::None
             ==> self.startup_phase != StartupPhase::LoadingWeights)
@@ -429,7 +433,7 @@ impl SanitizerMachine {
             ==> self.early_status != EarlyStatus::Running)
         // 4. PromoteUnsanitizedTarget: required epoch target never parks unsanitized.
         &&& (match self.start_kind {
-            StartKind::EpochTarget { comparison_required: true, .. } =>
+            Some(StartKind::EpochTarget { comparison_required: true, .. }) =>
                 self.startup_phase == StartupPhase::Parked ==> self.target_sanitized,
             _ => true,
         })
@@ -473,7 +477,7 @@ impl SanitizerMachine {
                 (post.early_status == EarlyStatus::Running
                     && pre.early_status != EarlyStatus::Running) ==> {
                     &&& match pre.start_kind {
-                        StartKind::EpochTarget { early_eligible: true, .. } => true,
+                        Some(StartKind::EpochTarget { early_eligible: true, .. }) => true,
                         _ => false,
                     }
                     &&& pre.startup_phase == StartupPhase::WeightsPublished
@@ -502,12 +506,10 @@ impl SanitizerMachine {
                     &&& pre.early_status != EarlyStatus::Running
                     &&& !spec_child_live(pre.runtime)
                     &&& match pre.start_kind {
-                        StartKind::EpochTarget { comparison_required: true, .. } => pre.target_sanitized,
+                        Some(StartKind::EpochTarget { comparison_required: true, .. }) => pre.target_sanitized,
                         _ => true,
                     }
                 },
-            SanitizerInput::MarkStartFailed =>
-                post.startup_phase == StartupPhase::Failed || post.startup_phase == pre.startup_phase,
             SanitizerInput::BeginRun { kind, generation } =>
                 (post.runtime == (RuntimeState::Running { kind, generation })
                     && pre.runtime != post.runtime)
@@ -516,7 +518,7 @@ impl SanitizerMachine {
                         && ((kind != RunKind::Succeed && kind != RunKind::Publish)
                             || pre.startup_phase != StartupPhase::LoadingWeights)
                         && (kind != RunKind::Succeed
-                            || !matches!(pre.start_kind, StartKind::ColdStart))),
+                            || matches!(pre.start_kind, Some(StartKind::EpochTarget { .. })))),
             SanitizerInput::FinishRun { passed, published } =>
                 (spec_child_live(pre.runtime) && pre.early_status != EarlyStatus::Running) ==> {
                     &&& !spec_child_live(post.runtime)
@@ -563,21 +565,26 @@ impl SanitizerMachine {
             Self::spec_transition(*old(self), *final(self), SanitizerInput::BeginEarlySanitizer),
     {
         match self.start_kind {
-            StartKind::ColdStart => {
+            None => {
+                self.emit(SanitizerOutput::Refused(
+                    SanitizerRefusal::InvalidTransition,
+                ));
+            }
+            Some(StartKind::ColdStart) => {
                 self.emit(SanitizerOutput::Refused(
                     SanitizerRefusal::ColdStartCannotSpawnEarly,
                 ));
             }
-            StartKind::EpochTarget {
+            Some(StartKind::EpochTarget {
                 early_eligible: false,
                 ..
-            } => {
+            }) => {
                 self.emit(SanitizerOutput::Refused(SanitizerRefusal::EarlyNotEligible));
             }
-            StartKind::EpochTarget {
+            Some(StartKind::EpochTarget {
                 early_eligible: true,
                 ..
-            } => {
+            }) => {
                 if matches!(self.startup_phase, StartupPhase::LoadingWeights) {
                     self.emit(SanitizerOutput::Refused(
                         SanitizerRefusal::WeightsNotPublished,
@@ -713,10 +720,10 @@ impl SanitizerMachine {
             return;
         }
         let requires_sanitized = match self.start_kind {
-            StartKind::EpochTarget {
+            Some(StartKind::EpochTarget {
                 comparison_required: true,
                 ..
-            } => true,
+            }) => true,
             _ => false,
         };
         if requires_sanitized && !self.target_sanitized {
@@ -755,7 +762,9 @@ impl SanitizerMachine {
             ));
             return;
         }
-        if matches!(kind, RunKind::Succeed) && matches!(self.start_kind, StartKind::ColdStart) {
+        if matches!(kind, RunKind::Succeed)
+            && !matches!(self.start_kind, Some(StartKind::EpochTarget { .. }))
+        {
             self.emit(SanitizerOutput::Refused(
                 SanitizerRefusal::InvalidTransition,
             ));
@@ -902,19 +911,6 @@ impl Machine for SanitizerMachine {
             }
             SanitizerInput::BeginSettleWarm => self.step_begin_settle_warm(),
             SanitizerInput::MarkParked => self.step_mark_parked(),
-            SanitizerInput::MarkStartFailed => {
-                if matches!(self.early_status, EarlyStatus::Running) {
-                    self.emit(SanitizerOutput::Refused(
-                        SanitizerRefusal::EarlyStillRunning,
-                    ));
-                } else if self.child_live() {
-                    self.emit(SanitizerOutput::Refused(
-                        SanitizerRefusal::ConcurrentRunActive,
-                    ));
-                } else if !matches!(self.startup_phase, StartupPhase::Parked) {
-                    self.startup_phase = StartupPhase::Failed;
-                }
-            }
             SanitizerInput::BeginRun { kind, generation } => {
                 self.step_begin_run(kind, generation);
             }
@@ -1220,7 +1216,7 @@ mod tests {
             )]
         );
 
-        // MarkParked and MarkStartFailed reject while an on-demand child is live.
+        // MarkParked rejects while an on-demand child is live.
         let mut target = SanitizerMachine::new(StartKind::EpochTarget {
             early_eligible: false,
             comparison_required: false,
@@ -1246,13 +1242,6 @@ mod tests {
                 SanitizerRefusal::ConcurrentRunActive
             )]
         );
-        target.take(SanitizerInput::MarkStartFailed);
-        assert_eq!(
-            drain(&mut target),
-            vec![SanitizerOutput::Refused(
-                SanitizerRefusal::ConcurrentRunActive
-            )]
-        );
         target.take(SanitizerInput::FinishRun {
             passed: true,
             published: false,
@@ -1260,6 +1249,29 @@ mod tests {
         assert_eq!(drain(&mut target), vec![SanitizerOutput::RunFinished]);
         target.take(SanitizerInput::MarkParked);
         assert_eq!(drain(&mut target), vec![SanitizerOutput::ParkedAllowed]);
+
+        // Steady-state serving machine does not masquerade as ColdStart and rejects startup-only
+        // early sanitizer and Succeed transitions.
+        let mut serving = SanitizerMachine::new_serving();
+        assert_eq!(serving.start_kind(), None);
+        assert_eq!(serving.startup_phase(), StartupPhase::Parked);
+        serving.take(SanitizerInput::BeginEarlySanitizer);
+        assert_eq!(
+            drain(&mut serving),
+            vec![SanitizerOutput::Refused(
+                SanitizerRefusal::InvalidTransition
+            )]
+        );
+        serving.take(SanitizerInput::BeginRun {
+            kind: RunKind::Succeed,
+            generation: 0,
+        });
+        assert_eq!(
+            drain(&mut serving),
+            vec![SanitizerOutput::Refused(
+                SanitizerRefusal::InvalidTransition
+            )]
+        );
 
         // BeginResolve rejects re-entry and Closed runtime.
         target.take(SanitizerInput::BeginResolve { generation: 2 });
