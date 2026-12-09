@@ -76,7 +76,7 @@
 //! [`Request::Expose`]: ::storage::protocol::Request::Expose
 //! [`Role::Peer`]: ::storage::protocol::Role::Peer
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -180,7 +180,11 @@ impl HostsTable {
                 .filter_map(|(key, entry)| {
                     let state = ::service::lock(&entry.slot.state);
                     // A slot whose exposures are live keeps the staging they reserved.
-                    if state.busy || state.exposed > 0 {
+                    if state.busy
+                        || state.exposed > 0
+                        || !state.reserve_waiters.is_empty()
+                        || !state.acquire_waiters.is_empty()
+                    {
                         return None;
                     }
                     let connected = state.host.as_ref().is_some_and(|h| h.connection.is_some());
@@ -219,7 +223,10 @@ impl HostsTable {
                 return false;
             }
             let state = ::service::lock(&entry.slot.state);
-            !state.busy && state.host.as_ref().is_none_or(|h| h.connection.is_none())
+            !state.busy
+                && state.reserve_waiters.is_empty()
+                && state.acquire_waiters.is_empty()
+                && state.host.as_ref().is_none_or(|h| h.connection.is_none())
         });
         if !removable {
             return None;
@@ -245,6 +252,14 @@ struct HostState {
     /// The bytes of this process's live exposures at the host, and of those it asked for:
     /// what its staging there holds for them ([`STAGING_BYTES`]).
     exposed: u64,
+    /// Monotonic ticket counter for FIFO fairness across concurrent `reserve` and `acquire` waits.
+    next_ticket: u64,
+    /// Strict FIFO queue of tickets waiting for staging capacity (`STAGING_BYTES`), preventing
+    /// condvar wakeup starvation during concurrent migration bursts.
+    reserve_waiters: VecDeque<u64>,
+    /// Priority-ordered FIFO queue of `(is_unexpose, ticket)` waiting for the peer RPC slot so
+    /// `unexpose` calls freeing peer staging always cut ahead of queued `expose` RPCs.
+    acquire_waiters: VecDeque<(bool, u64)>,
     /// Set once importing an NVLink fabric handle from this peer failed (for example, when the
     /// peer is in another NVLink fabric / IMEX domain and `cuMemImportFromShareableHandle` timed
     /// out), so subsequent transfers go directly to NIXL READ instead of repeating the stall.
@@ -289,19 +304,49 @@ impl Drop for HostGuard<'_> {
 }
 
 impl HostSlot {
-    /// Reserves `bytes` of this process's staging at the host for an exposure, waiting while
-    /// the live exposures there and these would take more than [`STAGING_BYTES`] and some are
-    /// live; returns at once with an error if `cancelled` becomes set while waiting.
+    /// Reserves `bytes` of this process's staging at the host for an exposure in strict FIFO
+    /// arrival order, waiting while the live exposures there and these would take more than
+    /// [`STAGING_BYTES`] and some are live; returns at once with an error if `cancelled` becomes
+    /// set while waiting.
     fn reserve(&self, bytes: u64, cancelled: &AtomicBool) -> Result<(), (TaskFailure, String)> {
         let mut state = ::service::lock(&self.state);
+        if cancelled.load(Ordering::Acquire) {
+            return Err(copy(
+                "the task was cancelled while waiting for room in a staging".into(),
+            ));
+        }
+        if state.reserve_waiters.is_empty()
+            && (state.exposed == 0 || state.exposed.saturating_add(bytes) <= STAGING_BYTES)
+        {
+            state.exposed = state.exposed.saturating_add(bytes);
+            return Ok(());
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.reserve_waiters.push_back(ticket);
         loop {
             if cancelled.load(Ordering::Acquire) {
+                let was_front = state.reserve_waiters.front() == Some(&ticket);
+                state.reserve_waiters.retain(|&queued| queued != ticket);
+                drop(state);
+                if was_front {
+                    self.available.notify_all();
+                }
                 return Err(copy(
                     "the task was cancelled while waiting for room in a staging".into(),
                 ));
             }
-            if state.exposed == 0 || state.exposed.saturating_add(bytes) <= STAGING_BYTES {
+            if state.reserve_waiters.front() == Some(&ticket)
+                && (state.exposed == 0 || state.exposed.saturating_add(bytes) <= STAGING_BYTES)
+            {
+                state.reserve_waiters.pop_front();
                 state.exposed = state.exposed.saturating_add(bytes);
+                let more_waiters = !state.reserve_waiters.is_empty();
+                drop(state);
+                // Wake the next waiter in case remaining staging headroom accommodates it too.
+                if more_waiters {
+                    self.available.notify_all();
+                }
                 return Ok(());
             }
             state = ::service::wait(&self.available, state);
@@ -316,20 +361,60 @@ impl HostSlot {
         self.available.notify_all();
     }
 
-    /// Acquires exclusive ownership of this peer's connection, returning immediately with an
-    /// error if `cancelled` becomes set while waiting.
-    fn acquire(
+    /// Acquires exclusive ownership of this peer's connection in FIFO order, returning
+    /// immediately with an error if `cancelled` becomes set while waiting. When `priority` is
+    /// true (used by `unexpose`), the waiter cuts ahead of non-priority `expose` waiters so
+    /// releasing peer staging is never blocked behind new exposure requests.
+    fn acquire_with_priority(
         &self,
         cancelled: Option<&AtomicBool>,
+        priority: bool,
     ) -> Result<HostGuard<'_>, (TaskFailure, String)> {
         let mut state = ::service::lock(&self.state);
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(copy(
+                "the task was cancelled while waiting to expose regions".into(),
+            ));
+        }
+        let can_fast_acquire = !state.busy
+            && (state.acquire_waiters.is_empty()
+                || (priority && !state.acquire_waiters.front().is_some_and(|&(p, _)| p)));
+        if can_fast_acquire {
+            state.busy = true;
+            let host = state.host.take().unwrap_or_default();
+            return Ok(HostGuard {
+                slot: self,
+                host: Some(host),
+            });
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        if priority {
+            let pos = state
+                .acquire_waiters
+                .iter()
+                .position(|&(is_prio, _)| !is_prio)
+                .unwrap_or(state.acquire_waiters.len());
+            state.acquire_waiters.insert(pos, (true, ticket));
+        } else {
+            state.acquire_waiters.push_back((false, ticket));
+        }
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                let was_front = state.acquire_waiters.front() == Some(&(priority, ticket));
+                state
+                    .acquire_waiters
+                    .retain(|&(_, queued)| queued != ticket);
+                drop(state);
+                if was_front {
+                    self.available.notify_all();
+                }
                 return Err(copy(
                     "the task was cancelled while waiting to expose regions".into(),
                 ));
             }
-            if !state.busy {
+            if !state.busy && state.acquire_waiters.front() == Some(&(priority, ticket)) {
+                state.acquire_waiters.pop_front();
                 state.busy = true;
                 let host = state.host.take().unwrap_or_default();
                 return Ok(HostGuard {
@@ -339,6 +424,17 @@ impl HostSlot {
             }
             state = ::service::wait(&self.available, state);
         }
+    }
+
+    fn acquire(
+        &self,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<HostGuard<'_>, (TaskFailure, String)> {
+        self.acquire_with_priority(cancelled, false)
+    }
+
+    fn acquire_unexpose(&self) -> Result<HostGuard<'_>, (TaskFailure, String)> {
+        self.acquire_with_priority(None, true)
     }
 }
 
@@ -477,6 +573,16 @@ impl Leases {
 pub(super) type ExposedSources =
     HashMap<(String, String, Transport, Direction, Region), Vec<Arc<Source>>>;
 
+/// Binary-searches a sorted, non-overlapping slice of exposed ranges for the range covering
+/// `[offset, offset + extent)`.
+fn find_exposed_source(sources: &[Arc<Source>], offset: u64, extent: u64) -> Option<&Arc<Source>> {
+    let idx = sources
+        .partition_point(|source| source.offset <= offset)
+        .checked_sub(1)?;
+    let candidate = &sources[idx];
+    candidate.holds(offset, extent).then_some(candidate)
+}
+
 /// The exposed range that holds the move `copy` of another host's region: from its first row's
 /// start to its last row's end.
 pub(super) fn exposed_source<'a>(
@@ -491,10 +597,7 @@ pub(super) fn exposed_source<'a>(
         copy.direction,
         copy.region.clone(),
     );
-    sources
-        .get(&key)?
-        .iter()
-        .find(|source| source.holds(copy.remote_offset, extent))
+    find_exposed_source(sources.get(&key)?, copy.remote_offset, extent)
 }
 
 /// The bytes of another host's region a move reaches, from its first row's start to its last
@@ -529,6 +632,14 @@ pub(super) struct Exposure {
     places: Vec<Place>,
     ranges: Vec<(Arc<Mapping>, u64)>,
     holds: Vec<Option<Hold>>,
+}
+
+impl Drop for Exposure {
+    fn drop(&mut self) {
+        // Return all places to their staging(s) in one batched lock per staging before `ranges`
+        // and `holds` drop in declaration order.
+        staging::release_places(std::mem::take(&mut self.places));
+    }
 }
 
 impl Exposure {
@@ -717,16 +828,20 @@ impl Network {
         }
     }
 
-    /// Posts a 2D row-strided READ or WRITE between `local` and `remote`, returning the in-flight
-    /// [`ActiveTransfer`] handle.
-    pub(super) fn post(
+    /// Posts a batch of 2D row-strided READs or WRITEs sharing `direction` and compatible remote
+    /// targets, returning the in-flight [`ActiveTransfer`] handle.
+    pub(super) fn post_batch(
         &self,
         endpoint: &str,
-        remote: &RemoteTarget,
-        local: &RegionHandle,
-        transfer: RowTransfer,
+        direction: Direction,
+        items: &[(&RegionHandle, &RemoteTarget, RowTransfer)],
     ) -> Result<ActiveTransfer, String> {
-        remote.post(self, endpoint, local, transfer)
+        let Some(&(_, first_remote, _)) = items.first() else {
+            return Err(format!(
+                "posting an empty transfer batch with {endpoint} is invalid"
+            ));
+        };
+        first_remote.post_batch(self, endpoint, direction, items)
     }
 
     /// The process's NIXL agent, started at the first call; an error says
@@ -889,7 +1004,7 @@ impl Network {
                 continue;
             };
             let disconnected = {
-                let Ok(mut host) = slot.acquire(None) else {
+                let Ok(mut host) = slot.acquire_unexpose() else {
                     continue;
                 };
                 let ended = match &mut host.connection {
@@ -1090,6 +1205,8 @@ impl Network {
                     peer
                 }
             };
+            // Release the peer connection slot before building local endpoint descriptors.
+            drop(host);
             tracing::debug!(
                 endpoint,
                 exposure,
@@ -1182,48 +1299,83 @@ pub(super) fn register(
     transport: Transport,
     write: bool,
 ) -> Result<(Vec<u8>, Vec<Registration>, Exposure), String> {
+    // Validate every range upfront before taking any staging slots.
+    for range in &ranges {
+        if range
+            .offset
+            .checked_add(range.bytes)
+            .is_none_or(|end| end > range.mapped.bytes())
+            || range.bytes == 0
+        {
+            return Err(format!(
+                "an exposed range of {} bytes at {} lies outside its allocation of {} bytes",
+                range.bytes,
+                range.offset,
+                range.mapped.bytes()
+            ));
+        }
+        if write && !range.mapped.writable() {
+            return Err("a written exposure names read-only storage".into());
+        }
+        if range.hold.is_none() && range.mapped.link_end() != LinkEnd::Host {
+            return Err("an exposed device allocation is held on no GPU".into());
+        }
+    }
+
+    // Group indices by `Staging` instance (typically 1 per GPU) so all places on the same staging
+    // are allocated under a single staging lock instead of one lock per range.
+    let mut group_order: Vec<usize> = Vec::new();
+    let mut by_staging: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (index, range) in ranges.iter().enumerate() {
+        let key = Arc::as_ptr(&range.staging) as usize;
+        let indices = by_staging.entry(key).or_insert_with(|| {
+            group_order.push(key);
+            Vec::new()
+        });
+        indices.push(index);
+    }
+
+    let mut placed_slots: Vec<Option<Place>> = (0..ranges.len()).map(|_| None).collect();
+    for key in group_order {
+        let Some(indices) = by_staging.remove(&key) else {
+            continue;
+        };
+        let staging = Arc::clone(&ranges[indices[0]].staging);
+        let sizes: Vec<u64> = indices.iter().map(|&idx| ranges[idx].bytes).collect();
+        let group_places = match staging.place_many(&sizes, |transport, mapping, hold| {
+            network.register_local(transport, mapping, hold)
+        }) {
+            Ok(places) => places,
+            Err(error) => {
+                // Return any places already allocated from earlier stagings in one batch.
+                let already: Vec<Place> = placed_slots.into_iter().flatten().collect();
+                staging::release_places(already);
+                return Err(error);
+            }
+        };
+        for (idx, place) in indices.into_iter().zip(group_places) {
+            placed_slots[idx] = Some(place);
+        }
+    }
+
     let mut exposure = Exposure {
         places: Vec::with_capacity(ranges.len()),
         ranges: Vec::with_capacity(ranges.len()),
         holds: Vec::with_capacity(ranges.len()),
     };
     let mut registered = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let Exposing {
-            mapped,
-            hold,
-            offset,
-            bytes,
-            staging,
-        } = range;
-        if offset
-            .checked_add(bytes)
-            .is_none_or(|end| end > mapped.bytes())
-            || bytes == 0
-        {
-            return Err(format!(
-                "an exposed range of {bytes} bytes at {offset} lies outside its allocation of {} \
-                 bytes",
-                mapped.bytes()
-            ));
-        }
-        if write && !mapped.writable() {
-            return Err("a written exposure names read-only storage".into());
-        }
-        if hold.is_none() && mapped.link_end() != LinkEnd::Host {
-            return Err("an exposed device allocation is held on no GPU".into());
-        }
-        let place = staging.place(bytes, |transport, mapping, hold| {
-            network.register_local(transport, mapping, hold)
-        })?;
+    for (range, place) in ranges.into_iter().zip(placed_slots) {
+        let Some(place) = place else {
+            return Err("an exposed range was assigned no staging place".into());
+        };
         registered.push(
             place
                 .region()
-                .protocol_registration(mapped.link_end(), bytes),
+                .protocol_registration(range.mapped.link_end(), range.bytes),
         );
         exposure.places.push(place);
-        exposure.ranges.push((mapped, offset));
-        exposure.holds.push(hold);
+        exposure.ranges.push((range.mapped, range.offset));
+        exposure.holds.push(range.hold);
     }
     if !write {
         let ranges: Vec<staging::Range<'_>> = exposure
@@ -1499,5 +1651,162 @@ mod tests {
 
         network.prune_disconnected("peer-a:41001");
         assert!(network.fabric_reachable("peer-a:41001"));
+    }
+
+    /// Under concurrent burst arrivals exceeding [`STAGING_BYTES`], `HostSlot::reserve` admits
+    /// waiters in strict FIFO arrival order (no condvar starvation or fast-path barging), and
+    /// cancelling the head waiter immediately wakes the next waiter.
+    #[test]
+    fn host_slot_reserve_admits_waiters_in_strict_fifo_order_without_starvation() {
+        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned()));
+        let slot = network.host("127.0.0.1:41007");
+        let hold_bytes = STAGING_BYTES - 1;
+        let running = AtomicBool::new(false);
+        slot.reserve(hold_bytes, &running).unwrap();
+
+        let admitted = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let mut handles = Vec::new();
+        let cancel_head = Arc::new(AtomicBool::new(false));
+
+        // Enqueue 5 waiters (ticket 0 will be cancelled, tickets 1..=4 must admit in exact order).
+        for id in 0..5usize {
+            let slot_clone = Arc::clone(&slot);
+            let admitted_clone = Arc::clone(&admitted);
+            let cancelled = if id == 0 {
+                Arc::clone(&cancel_head)
+            } else {
+                Arc::new(AtomicBool::new(false))
+            };
+            let handle = std::thread::spawn(move || {
+                let res = slot_clone.reserve(hold_bytes, &cancelled);
+                if res.is_ok() {
+                    admitted_clone.lock().unwrap().push(id);
+                    slot_clone.unreserve(hold_bytes);
+                }
+                res
+            });
+            // Wait until this waiter has deterministically taken its FIFO ticket.
+            loop {
+                if ::service::lock(&slot.state).reserve_waiters.len() == id + 1 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            handles.push(handle);
+        }
+
+        // Cancel ticket 0 (head of queue) before releasing the initial reservation; ticket 1 must
+        // become the new head and no other waiter should starve.
+        cancel_head.store(true, Ordering::Release);
+        slot.available.notify_all();
+        assert!(handles.remove(0).join().unwrap().is_err());
+
+        // Release initial reservation; tickets 1, 2, 3, 4 must admit in exact FIFO order.
+        slot.unreserve(hold_bytes);
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        assert_eq!(*admitted.lock().unwrap(), vec![1, 2, 3, 4]);
+    }
+
+    /// `unexpose` (`acquire_unexpose`) cuts ahead of queued `expose` (`acquire`) waiters so
+    /// releasing remote staging is never blocked behind new incoming exposures.
+    #[test]
+    fn host_slot_acquire_prioritizes_unexpose_over_queued_expose() {
+        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned()));
+        let slot = network.host("127.0.0.1:41008");
+        let initial = slot.acquire(None).unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let mut handles = Vec::new();
+
+        for label in ["expose-1", "expose-2"] {
+            let s = Arc::clone(&slot);
+            let log = Arc::clone(&order);
+            let expected_len = handles.len() + 1;
+            handles.push(std::thread::spawn(move || {
+                let _guard = s.acquire(None).unwrap();
+                log.lock().unwrap().push(label);
+            }));
+            loop {
+                if ::service::lock(&slot.state).acquire_waiters.len() == expected_len {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        // Queue an unexpose waiter while the slot is still busy.
+        {
+            let s = Arc::clone(&slot);
+            let log = Arc::clone(&order);
+            handles.push(std::thread::spawn(move || {
+                let _guard = s.acquire_unexpose().unwrap();
+                log.lock().unwrap().push("unexpose");
+            }));
+            loop {
+                if ::service::lock(&slot.state).acquire_waiters.len() == 3 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        drop(initial);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["unexpose", "expose-1", "expose-2"]
+        );
+    }
+
+    /// Binary search over sorted exposed ranges finds exact, interior, and boundary spans and
+    /// rejects gaps, out-of-range offsets, and overflows.
+    #[test]
+    fn find_exposed_source_binary_search_handles_boundaries_gaps_and_many_ranges() {
+        let sources: Vec<Arc<Source>> = (0..256u64)
+            .map(|i| {
+                Arc::new(Source {
+                    endpoint: "peer:1".into(),
+                    end: LinkEnd::Host,
+                    reach: RemoteTarget::new::<mooncake::Engine>(MooncakeEndpoint {
+                        segment: 0,
+                        address: i * 16_384,
+                    }),
+                    offset: 1000 + i * 16_384,
+                    len: 8192,
+                    fabric: None,
+                })
+            })
+            .collect();
+
+        // Exact start, full span, and interior sub-span.
+        assert_eq!(
+            find_exposed_source(&sources, 1000, 8192).unwrap().offset,
+            1000
+        );
+        let mid = 1000 + 127 * 16_384;
+        assert_eq!(
+            find_exposed_source(&sources, mid + 512, 4096)
+                .unwrap()
+                .offset,
+            mid
+        );
+        let last = 1000 + 255 * 16_384;
+        assert_eq!(
+            find_exposed_source(&sources, last + 4096, 4096)
+                .unwrap()
+                .offset,
+            last
+        );
+
+        // Before first, inside gap, crossing range end, past last, and overflow.
+        assert!(find_exposed_source(&sources, 500, 100).is_none());
+        assert!(find_exposed_source(&sources, 1000 + 8192, 1).is_none());
+        assert!(find_exposed_source(&sources, mid + 4096, 4097).is_none());
+        assert!(find_exposed_source(&sources, last + 8192, 64).is_none());
+        assert!(find_exposed_source(&sources, u64::MAX, 2).is_none());
     }
 }
