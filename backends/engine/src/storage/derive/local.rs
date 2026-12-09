@@ -96,7 +96,7 @@ pub(super) fn try_derive_local_copy(
     let registry = store.client().device_buffers();
     let mut live_sources: HashMap<(Key, Gpu), (platform::DeviceId, u64, u64)> =
         HashMap::with_capacity(needed_sources.len());
-    let mut live_keepalives: Vec<crate::storage::pool::local_copy::LiveDeviceBuffer> = Vec::new();
+    let mut live_keepalives: Vec<crate::storage::pool::local_copy::PinnedDeviceBuffer> = Vec::new();
     let mut imported_source_storages: HashMap<usize, Arc<crate::storage::allocation::Storage>> =
         HashMap::new();
 

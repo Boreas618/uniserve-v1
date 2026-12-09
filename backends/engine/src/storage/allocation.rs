@@ -13,7 +13,8 @@
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use platform::private::{self, PrivateAllocation, PrivateReservation};
 use platform::runtime::{EpochId, SlabLease};
@@ -21,20 +22,294 @@ use platform::{
     DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration, Lease,
     PeerMapping, Protection, Quiet, ReadWrite, SegmentKind, SegmentedMapping,
 };
+use storage::Key;
 use tensor::{DType, Shape, Tensor};
 
 use crate::error::{Error, Result};
+use crate::storage::pool::local_copy::{
+    BufferRegistration, COPY_DRAIN_BOUND, DeviceBufferRegistry, LiveDeviceBuffer,
+    PendingBufferDrain,
+};
 
 use service::lock;
 
-/// Owns a [`DualMapping`] alongside per-segment and parked [`SlabLease`] + [`PrivateReservation`]
-/// guards for process-local segments backed by the resident host's [`platform::runtime::SlabPool`].
+/// Immutable per-slot virtual-address layout computed once when a segmented [`Storage`] reserves
+/// its address space.
+#[derive(Clone, Copy, Debug)]
+struct SegmentLayout {
+    offset: u64,
+    length: u64,
+    dual_ro: bool,
+}
+
+/// Identity and active [`BufferRegistration`] attached to one physical segment handle inside a
+/// segmented [`Storage`].
 ///
-/// Field drop order is load-bearing: `mapping` drops FIRST (running `cuMemUnmap` and dropping its
+/// Follows the physical handle across every VMM slot transition (`park_range`,
+/// `move_segments_range`, `map_parked_indices`, `release_segments`, `release_parked*`) so
+/// `DeviceBufferRegistry` never exposes an unmapped or relocated virtual address.
+struct SegmentBufferBinding {
+    registry: Arc<DeviceBufferRegistry>,
+    key: Key,
+    gpu: [u8; 16],
+    bytes: u64,
+    registration: Option<BufferRegistration>,
+}
+
+/// Metadata tuple returned after VMM slot relocation so the caller can re-register the handle at
+/// its new slot's exact virtual address outside the mapping mutex.
+type PendingReregister = (usize, Arc<DeviceBufferRegistry>, Key, [u8; 16], u64);
+
+/// Per-segment and parked-pool [`SegmentBufferBinding`] table maintained in exact lockstep with
+/// `SegmentedMapping` / `DualMapping` slot vectors.
+struct SegmentBufferTable {
+    segment_buffers: Vec<Option<SegmentBufferBinding>>,
+    parked_buffers: VecDeque<Option<SegmentBufferBinding>>,
+}
+
+impl SegmentBufferTable {
+    fn new(segment_count: usize) -> Self {
+        let mut segment_buffers = Vec::with_capacity(segment_count);
+        segment_buffers.resize_with(segment_count, || None);
+        Self {
+            segment_buffers,
+            parked_buffers: VecDeque::new(),
+        }
+    }
+
+    /// Replaces the binding at `index` and returns any prior binding for out-of-lock drop.
+    fn replace(
+        &mut self,
+        index: usize,
+        binding: SegmentBufferBinding,
+    ) -> Option<SegmentBufferBinding> {
+        self.segment_buffers
+            .get_mut(index)
+            .and_then(|slot| slot.replace(binding))
+    }
+
+    /// Extracts active [`BufferRegistration`] handles for `indices` so they can be detached and
+    /// drained outside the mapping mutex BEFORE `cuMemUnmap`.
+    ///
+    /// When `remove_bindings` is true (`release_segments`), clears the slot's binding completely;
+    /// when false (`park_range` / `move_segments_range`), leaves `(registry, key, gpu, bytes)`
+    /// attached to the physical handle with `registration = None` so subsequent remapping can
+    /// re-register it at its new virtual address.
+    fn take_registrations(
+        &mut self,
+        indices: &[usize],
+        remove_bindings: bool,
+    ) -> Vec<BufferRegistration> {
+        let mut regs = Vec::new();
+        for &idx in indices {
+            if let Some(slot) = self.segment_buffers.get_mut(idx) {
+                let reg = if remove_bindings {
+                    slot.take().and_then(|mut b| b.registration.take())
+                } else {
+                    slot.as_mut().and_then(|b| b.registration.take())
+                };
+                if let Some(reg) = reg {
+                    regs.push(reg);
+                }
+            }
+        }
+        regs
+    }
+
+    /// Extracts every active [`BufferRegistration`] across all mapped slots for out-of-lock
+    /// unregistration on client teardown.
+    fn take_all_registrations(&mut self) -> Vec<BufferRegistration> {
+        let mut regs = Vec::new();
+        for slot in &mut self.segment_buffers {
+            if let Some(binding) = slot.as_mut()
+                && let Some(reg) = binding.registration.take()
+            {
+                regs.push(reg);
+            }
+        }
+        regs
+    }
+
+    /// Mirrors `DualMapping::park_range(start, count, front, reverse)` on `segment_buffers` and
+    /// `parked_buffers` (callers must have already drained `[start, start + count)`).
+    fn park_range(&mut self, start: usize, count: usize, front: bool, reverse: bool) {
+        let mut moved: Vec<Option<SegmentBufferBinding>> = (start..start + count)
+            .map(|idx| self.segment_buffers[idx].take())
+            .collect();
+        if reverse {
+            moved.reverse();
+        }
+        for item in moved {
+            if front {
+                self.parked_buffers.push_front(item);
+            } else {
+                self.parked_buffers.push_back(item);
+            }
+        }
+    }
+
+    /// Mirrors `DualMapping::move_segments_range(src_start, dst_start, count)` in LIFO tail order
+    /// and returns every moved binding that should be re-registered at its new destination slot.
+    fn move_range(
+        &mut self,
+        src_start: usize,
+        dst_start: usize,
+        count: usize,
+    ) -> Vec<PendingReregister> {
+        let mut reregister = Vec::new();
+        for k in 0..count {
+            let src_idx = src_start + count - 1 - k;
+            let dst_idx = dst_start + k;
+            self.segment_buffers[dst_idx] = self.segment_buffers[src_idx].take();
+            if let Some(binding) = self.segment_buffers[dst_idx].as_ref() {
+                reregister.push((
+                    dst_idx,
+                    Arc::clone(&binding.registry),
+                    binding.key,
+                    binding.gpu,
+                    binding.bytes,
+                ));
+            }
+        }
+        reregister
+    }
+
+    /// Mirrors `DualMapping::map_parked_indices(start, parked_indices)` and returns every mapped
+    /// binding that should be re-registered at its new destination slot.
+    fn map_parked_indices(
+        &mut self,
+        start: usize,
+        parked_indices: &[usize],
+    ) -> Vec<PendingReregister> {
+        let mut reregister = Vec::new();
+        let mut slots: Vec<Option<Option<SegmentBufferBinding>>> =
+            self.parked_buffers.drain(..).map(Some).collect();
+        for (k, &parked_idx) in parked_indices.iter().enumerate() {
+            let dst_idx = start + k;
+            if let Some(entry) = slots.get_mut(parked_idx).and_then(Option::take) {
+                if let Some(binding) = entry.as_ref() {
+                    reregister.push((
+                        dst_idx,
+                        Arc::clone(&binding.registry),
+                        binding.key,
+                        binding.gpu,
+                        binding.bytes,
+                    ));
+                }
+                self.segment_buffers[dst_idx] = entry;
+            }
+        }
+        for remaining in slots.into_iter().flatten() {
+            self.parked_buffers.push_back(remaining);
+        }
+        reregister
+    }
+
+    /// Mirrors `DualMapping::take_release_parked(count, front)` and returns removed bindings for
+    /// out-of-lock drop.
+    fn release_parked(&mut self, count: usize, front: bool) -> Vec<SegmentBufferBinding> {
+        let mut dropped = Vec::new();
+        for _ in 0..count {
+            let popped = if front {
+                self.parked_buffers.pop_front()
+            } else {
+                self.parked_buffers.pop_back()
+            };
+            if let Some(Some(entry)) = popped {
+                dropped.push(entry);
+            }
+        }
+        dropped
+    }
+
+    /// Mirrors `DualMapping::take_release_parked_indices(sorted_desc)` and returns removed bindings
+    /// for out-of-lock drop.
+    fn release_parked_indices(&mut self, sorted_desc: &[usize]) -> Vec<SegmentBufferBinding> {
+        let mut dropped = Vec::new();
+        for &idx in sorted_desc {
+            if idx < self.parked_buffers.len()
+                && let Some(Some(entry)) = self.parked_buffers.remove(idx)
+            {
+                dropped.push(entry);
+            }
+        }
+        dropped
+    }
+
+    /// Installs a freshly created [`BufferRegistration`] onto `index` if the slot still holds the
+    /// matching unregistered `(key, gpu)` binding; otherwise returns the registration for
+    /// out-of-lock drop.
+    fn install_registration(
+        &mut self,
+        index: usize,
+        key: Key,
+        gpu: [u8; 16],
+        reg: BufferRegistration,
+    ) -> Option<BufferRegistration> {
+        if let Some(Some(binding)) = self.segment_buffers.get_mut(index)
+            && binding.key == key
+            && binding.gpu == gpu
+            && binding.registration.is_none()
+        {
+            binding.registration = Some(reg);
+            None
+        } else {
+            Some(reg)
+        }
+    }
+}
+
+/// Detaches every registration in `regs` from `DeviceBufferRegistry` in one batch and blocks
+/// OUTSIDE any storage or registry mutex until all active in-process copies referencing them have
+/// completed, up to `bound`.
+fn drain_registrations(regs: Vec<BufferRegistration>, bound: Duration) -> Result<Duration> {
+    if regs.is_empty() {
+        return Ok(Duration::ZERO);
+    }
+    let mut drain = PendingBufferDrain::empty();
+    for reg in &regs {
+        drain.extend(reg.detach());
+    }
+    drop(regs);
+    let began = Instant::now();
+    drain.wait(bound).map_err(|active| {
+        Error::Invalid(format!(
+            "{active} active in-process copies still lease segments being unmapped; refusing \
+             cuMemUnmap"
+        ))
+    })?;
+    Ok(began.elapsed())
+}
+
+/// Owns a [`SegmentedMapping`] alongside per-segment [`DeviceBufferRegistry`] registrations.
+///
+/// Field drop order is load-bearing: `buffers` drops FIRST (unregistering any surviving
+/// `DeviceBufferRegistry` entries) before `mapping` unmaps the reservation.
+struct SegmentedState {
+    buffers: SegmentBufferTable,
+    mapping: SegmentedMapping,
+}
+
+impl SegmentedState {
+    fn new(mapping: SegmentedMapping, segment_count: usize) -> Self {
+        Self {
+            buffers: SegmentBufferTable::new(segment_count),
+            mapping,
+        }
+    }
+}
+
+/// Owns a [`DualMapping`] alongside per-segment [`DeviceBufferRegistry`] registrations and
+/// per-segment/parked [`SlabLease`] + [`PrivateReservation`] guards for process-local segments
+/// backed by the resident host's [`platform::runtime::SlabPool`].
+///
+/// Field drop order is load-bearing: `buffers` drops FIRST (removing any surviving
+/// `DeviceBufferRegistry` entries), then `mapping` drops (running `cuMemUnmap` and dropping its
 /// `Arc<PhysicalAllocation>` clones while `SlabLease` keeps the pool's `Arc` refcount `>= 1`,
-/// avoiding `cuMemRelease`), and then `segment_slabs` / `parked_slabs` return every slab to
+/// avoiding `cuMemRelease`), and finally `segment_slabs` / `parked_slabs` return every slab to
 /// `SlabPool`'s free list and release exact `Item::Private` reservations.
 struct DualMappingState {
+    buffers: SegmentBufferTable,
     mapping: DualMapping,
     segment_slabs: Vec<Option<(SlabLease, PrivateReservation)>>,
     parked_slabs: VecDeque<Option<(SlabLease, PrivateReservation)>>,
@@ -45,6 +320,7 @@ impl DualMappingState {
         let mut segment_slabs = Vec::with_capacity(segment_count);
         segment_slabs.resize_with(segment_count, || None);
         Self {
+            buffers: SegmentBufferTable::new(segment_count),
             mapping,
             segment_slabs,
             parked_slabs: VecDeque::new(),
@@ -81,7 +357,9 @@ enum Kind {
         /// The reserved range, mapped or not, as the mapping stated it at its reservation; the
         /// reservation never moves, so it is read without the mapping's lock.
         range: DeviceRange,
-        mapping: Mutex<SegmentedMapping>,
+        /// Immutable per-slot offsets and lengths in reservation order.
+        layout: Vec<SegmentLayout>,
+        mapping: Mutex<SegmentedState>,
     },
     /// Same-process single-handle VMM dual mapping with inline `Guard` holes and base-private
     /// `Lease<ReadWrite>` alias for hardware read-only `ImmutableArena` segments (`"always"` mode)
@@ -91,6 +369,8 @@ enum Kind {
         /// The reserved kernel-facing range (including guard holes), as the mapping stated it at
         /// its reservation; the reservation never moves, so it is read without the mapping's lock.
         range: DeviceRange,
+        /// Immutable per-slot offsets, lengths, and `DualReadOnly` flags in reservation order.
+        layout: Vec<SegmentLayout>,
         /// Lock-free read view of immutable VA layout and atomic per-segment residency so
         /// foreground `write_lease_at` and `segment_mapped` never block behind background VMM
         /// calls holding `mapping`.
@@ -502,12 +782,26 @@ impl Storage {
     ) -> Result<Arc<Self>> {
         let mapping = SegmentedMapping::reserve(device, lengths, access)?;
         let range = DeviceRange::from(&mapping);
+        let mut offset = 0u64;
+        let layout = lengths
+            .iter()
+            .map(|&len| {
+                let slot = SegmentLayout {
+                    offset,
+                    length: len as u64,
+                    dual_ro: false,
+                };
+                offset = offset.saturating_add(len as u64);
+                slot
+            })
+            .collect();
 
         Ok(Arc::new(Self {
             kind: Kind::Segmented {
                 device,
                 range,
-                mapping: Mutex::new(mapping),
+                layout,
+                mapping: Mutex::new(SegmentedState::new(mapping, lengths.len())),
             },
         }))
     }
@@ -522,15 +816,200 @@ impl Storage {
         let mapping = DualMapping::reserve(device, segments, access)?;
         let range = DeviceRange::from(&mapping);
         let view = mapping.view();
+        let mut offset = 0u64;
+        let layout = segments
+            .iter()
+            .map(|&(len, kind)| {
+                let slot = SegmentLayout {
+                    offset,
+                    length: len as u64,
+                    dual_ro: kind == SegmentKind::DualReadOnly,
+                };
+                offset = offset.saturating_add(len as u64);
+                slot
+            })
+            .collect();
 
         Ok(Arc::new(Self {
             kind: Kind::DualSegmented {
                 device,
                 range,
+                layout,
                 view,
                 mapping: Mutex::new(DualMappingState::new(mapping, segments.len())),
             },
         }))
+    }
+
+    fn segment_slot_layout(&self, index: usize) -> Option<(DeviceId, SegmentLayout)> {
+        match &self.kind {
+            Kind::Segmented { device, layout, .. } | Kind::DualSegmented { device, layout, .. } => {
+                layout.get(index).copied().map(|slot| (*device, slot))
+            }
+            _ => None,
+        }
+    }
+
+    fn write_alias_address(self: &Arc<Self>, offset: u64, bytes: u64) -> Option<u64> {
+        self.write_lease_at(offset, bytes).ok().map(|lease| {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "base-private CopyEngine destination for in-process LocalCopy; \
+                          never exposed to ops tensors or package handles"
+            )]
+            // SAFETY: `LiveDeviceBuffer` upgrades `Weak<Storage>` into an `Arc<Storage>` keepalive
+            // alongside an active `BufferLeaseGuard` before any copy submits, keeping both the VA
+            // reservation and this segment's mapping alive until `CopyTicket::wait()` completes.
+            unsafe {
+                lease.launch_address()
+            }
+        })
+    }
+
+    fn register_slot_in(
+        self: &Arc<Self>,
+        registry: &Arc<DeviceBufferRegistry>,
+        device: DeviceId,
+        slot: SegmentLayout,
+        key: Key,
+        gpu: [u8; 16],
+        bytes: u64,
+    ) -> Option<BufferRegistration> {
+        if bytes == 0 {
+            return None;
+        }
+        let read_ptr = self.address().saturating_add(slot.offset);
+        // Never expose a hardware read-only (`DualReadOnly`) segment without its writable alias;
+        // if the alias cannot be resolved, omit the registration so `LocalCopy` falls back cleanly.
+        let write_ptr = if slot.dual_ro {
+            Some(self.write_alias_address(slot.offset, bytes)?)
+        } else {
+            None
+        };
+        let keepalive: Weak<dyn std::any::Any + Send + Sync> =
+            Arc::downgrade(self) as Weak<dyn std::any::Any + Send + Sync>;
+        Some(registry.register(
+            key,
+            LiveDeviceBuffer::new_weak(device, gpu, read_ptr, write_ptr, bytes, keepalive),
+        ))
+    }
+
+    /// Registers mapped segment `index` in `registry` under `(key, gpu)` for same-PID zero-IPC
+    /// `LocalCopy` transfers.
+    ///
+    /// The registration stays attached to segment `index`'s physical handle across `park_range`,
+    /// `move_segments_range`, `map_parked_indices`, and `release_segments`, guaranteeing every
+    /// VMM unmap detaches the registration and drains all in-flight copies BEFORE `cuMemUnmap`.
+    pub(crate) fn register_segment_buffer(
+        self: &Arc<Self>,
+        registry: &Arc<DeviceBufferRegistry>,
+        index: usize,
+        key: Key,
+        gpu: [u8; 16],
+        bytes: u64,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        let Some((device, slot)) = self.segment_slot_layout(index) else {
+            return;
+        };
+        let effective_len = bytes.min(slot.length);
+        let Some(reg) = self.register_slot_in(registry, device, slot, key, gpu, effective_len)
+        else {
+            return;
+        };
+        let binding = SegmentBufferBinding {
+            registry: Arc::clone(registry),
+            key,
+            gpu,
+            bytes: effective_len,
+            registration: Some(reg),
+        };
+        let replaced = match &self.kind {
+            Kind::Segmented { mapping, .. } => lock(mapping).buffers.replace(index, binding),
+            Kind::DualSegmented { mapping, .. } => lock(mapping).buffers.replace(index, binding),
+            _ => None,
+        };
+        drop(replaced);
+    }
+
+    /// Unregisters every segment buffer from `DeviceBufferRegistry` without blocking (used on
+    /// `StorageClient` teardown, where any active copy still pins `Arc<Storage>` until finished).
+    pub(crate) fn unregister_all_buffers(&self) {
+        let regs = match &self.kind {
+            Kind::Segmented { mapping, .. } => lock(mapping).buffers.take_all_registrations(),
+            Kind::DualSegmented { mapping, .. } => lock(mapping).buffers.take_all_registrations(),
+            _ => return,
+        };
+        drop(regs);
+    }
+
+    /// Detaches `DeviceBufferRegistry` registrations for `indices` and blocks OUTSIDE all storage
+    /// and registry mutexes until every in-flight in-process copy referencing them has completed
+    /// (`CopyTicket::wait()` + lease drop).
+    ///
+    /// Called unconditionally by [`Self::release_segments`], [`Self::park_range`], and
+    /// [`Self::move_segments_range`] before `cuMemUnmap`, and may also be called ahead of a paced
+    /// chunk gate so waiting on an active copy never holds that gate.
+    pub(crate) fn prepare_unmap_segments(
+        &self,
+        indices: &[usize],
+        remove_bindings: bool,
+    ) -> Result<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let regs = match &self.kind {
+            Kind::Segmented { mapping, .. } => lock(mapping)
+                .buffers
+                .take_registrations(indices, remove_bindings),
+            Kind::DualSegmented { mapping, .. } => lock(mapping)
+                .buffers
+                .take_registrations(indices, remove_bindings),
+            _ => return Ok(()),
+        };
+        let count = regs.len();
+        let waited = drain_registrations(regs, COPY_DRAIN_BOUND)?;
+        let drain_ms = waited.as_millis() as u64;
+        if drain_ms > 0 {
+            tracing::info!(
+                segments = count,
+                drain_ms,
+                "drained active in-process LocalCopy leases before VMM unmap"
+            );
+        }
+        Ok(())
+    }
+
+    fn reregister_moved_slots(self: &Arc<Self>, pending: Vec<PendingReregister>) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut created = Vec::with_capacity(pending.len());
+        for (dst_idx, registry, key, gpu, bytes) in pending {
+            if let Some((device, slot)) = self.segment_slot_layout(dst_idx)
+                && let Some(reg) = self.register_slot_in(&registry, device, slot, key, gpu, bytes)
+            {
+                created.push((dst_idx, key, gpu, reg));
+            }
+        }
+        if created.is_empty() {
+            return;
+        }
+        let rejected: Vec<BufferRegistration> = match &self.kind {
+            Kind::DualSegmented { mapping, .. } => {
+                let mut state = lock(mapping);
+                created
+                    .into_iter()
+                    .filter_map(|(dst_idx, key, gpu, reg)| {
+                        state.buffers.install_registration(dst_idx, key, gpu, reg)
+                    })
+                    .collect()
+            }
+            _ => created.into_iter().map(|(_, _, _, reg)| reg).collect(),
+        };
+        drop(rejected);
     }
 
     /// Creates the storage of segment `index`, this process's own, and returns its descriptor.
@@ -538,7 +1017,7 @@ impl Storage {
     /// and mapped through [`Storage::import_segments`].
     pub(crate) fn create_segment(&self, index: usize) -> Result<OwnedFd> {
         match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).create(index)?),
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).mapping.create(index)?),
             Kind::DualSegmented { mapping, .. } => {
                 Ok(lock(mapping).mapping.create_segment(index)?)
             }
@@ -618,7 +1097,9 @@ impl Storage {
     /// [`Storage::release_segments`], as a retained segment is.
     pub(crate) fn create_within(&self, index: usize, bytes: usize) -> Result<()> {
         match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).create_within(index, bytes)?),
+            Kind::Segmented { mapping, .. } => {
+                Ok(lock(mapping).mapping.create_within(index, bytes)?)
+            }
             Kind::DualSegmented { mapping, .. } => {
                 Ok(lock(mapping).mapping.create_segment_within(index, bytes)?)
             }
@@ -632,7 +1113,7 @@ impl Storage {
     /// `DualMapping::import_segments`).
     pub(crate) fn import_segments(&self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
         match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).import_many(imports)?),
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).mapping.import_many(imports)?),
             Kind::DualSegmented { mapping, .. } => {
                 Ok(lock(mapping).mapping.import_segments(imports)?)
             }
@@ -641,13 +1122,18 @@ impl Storage {
     }
 
     /// Unmaps every segment in `indices` in one context entry using coalesced `cuMemUnmap` runs,
-    /// then releases their physical handles outside the mapping mutex. The caller has retired
-    /// every device access to them.
+    /// then releases their physical handles outside the mapping mutex.
+    ///
+    /// First detaches every matching `DeviceBufferRegistry` registration and drains all in-flight
+    /// in-process `LocalCopy` leases OUTSIDE all locks so no concurrent copy can access unmapping
+    /// virtual addresses.
     pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<()> {
+        self.prepare_unmap_segments(indices, true)?;
         let (released, released_slabs) = match &self.kind {
-            Kind::Segmented { mapping, .. } => {
-                (lock(mapping).take_release_many(indices)?, Vec::new())
-            }
+            Kind::Segmented { mapping, .. } => (
+                lock(mapping).mapping.take_release_many(indices)?,
+                Vec::new(),
+            ),
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
                 let batch = state.mapping.take_release_segments(indices)?;
@@ -672,13 +1158,22 @@ impl Storage {
     /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
     /// unmapped segments `[dst_start, dst_start + count)` in LIFO tail order in one batched VMM
     /// call (`DualMapping::move_segments_range`).
+    ///
+    /// Detaches and drains all in-flight `LocalCopy` leases referencing `[src_start, src_start +
+    /// count)` BEFORE `cuMemUnmap`, then re-registers moved handles at their exact destination
+    /// slot virtual addresses.
     pub(crate) fn move_segments_range(
-        &self,
+        self: &Arc<Self>,
         src_start: usize,
         dst_start: usize,
         count: usize,
     ) -> Result<()> {
-        match &self.kind {
+        if count == 0 {
+            return Ok(());
+        }
+        let src_indices: Vec<usize> = (src_start..src_start.saturating_add(count)).collect();
+        self.prepare_unmap_segments(&src_indices, false)?;
+        let pending = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
                 state
@@ -689,16 +1184,24 @@ impl Storage {
                     let dst_idx = dst_start + k;
                     state.segment_slabs[dst_idx] = state.segment_slabs[src_idx].take();
                 }
-                Ok(())
+                state.buffers.move_range(src_start, dst_start, count)
             }
-            _ => Err(Error::Invariant(
-                "segment range migration requires a dual-segmented storage".into(),
-            )),
-        }
+            _ => {
+                return Err(Error::Invariant(
+                    "segment range migration requires a dual-segmented storage".into(),
+                ));
+            }
+        };
+        self.reregister_moved_slots(pending);
+        Ok(())
     }
 
     /// Unmaps `count` contiguous mapped segments `[start, start + count)` in one batched VMM call
     /// and parks their physical handles in the [`DualMapping`] shared free pool.
+    ///
+    /// Detaches and drains all in-flight `LocalCopy` leases referencing `[start, start + count)`
+    /// BEFORE `cuMemUnmap`, preserving each handle's `(key, gpu)` metadata on the parked entry so
+    /// [`Self::map_parked_indices`] can re-register it at its next mapped VA slot.
     pub(crate) fn park_range(
         &self,
         start: usize,
@@ -706,6 +1209,11 @@ impl Storage {
         front: bool,
         reverse: bool,
     ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let indices: Vec<usize> = (start..start.saturating_add(count)).collect();
+        self.prepare_unmap_segments(&indices, false)?;
         match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
@@ -724,6 +1232,7 @@ impl Storage {
                         state.parked_slabs.push_back(item);
                     }
                 }
+                state.buffers.park_range(start, count, front, reverse);
                 Ok(())
             }
             _ => Err(Error::Invariant(
@@ -734,9 +1243,14 @@ impl Storage {
 
     /// Maps parked physical handles at `parked_indices` (pre-operation indices into the
     /// [`DualMapping`] shared free pool, in exact mapping order) into unmapped contiguous segments
-    /// `[start, start + parked_indices.len())` in one batched VMM call.
-    pub(crate) fn map_parked_indices(&self, start: usize, parked_indices: &[usize]) -> Result<()> {
-        match &self.kind {
+    /// `[start, start + parked_indices.len())` in one batched VMM call, and re-registers any
+    /// retained handle in `DeviceBufferRegistry` at its new destination slot virtual address.
+    pub(crate) fn map_parked_indices(
+        self: &Arc<Self>,
+        start: usize,
+        parked_indices: &[usize],
+    ) -> Result<()> {
+        let pending = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
                 state.mapping.map_parked_indices(start, parked_indices)?;
@@ -750,12 +1264,16 @@ impl Storage {
                 for remaining in slots.into_iter().flatten() {
                     state.parked_slabs.push_back(remaining);
                 }
-                Ok(())
+                state.buffers.map_parked_indices(start, parked_indices)
             }
-            _ => Err(Error::Invariant(
-                "free-pool mapping requires a dual-segmented storage".into(),
-            )),
-        }
+            _ => {
+                return Err(Error::Invariant(
+                    "free-pool mapping requires a dual-segmented storage".into(),
+                ));
+            }
+        };
+        self.reregister_moved_slots(pending);
+        Ok(())
     }
 
     /// Number of physical segments currently parked in `DualMapping::parked` (`0` outside
@@ -771,7 +1289,7 @@ impl Storage {
     /// (`front = false` pops from the back first) outside the mapping mutex and returns how many
     /// handles were released.
     pub(crate) fn release_parked(&self, count: usize, front: bool) -> Result<usize> {
-        let (released, batch, released_slabs) = match &self.kind {
+        let (released, batch, released_slabs, released_buffers) = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
                 let (released, batch) = state.mapping.take_release_parked(count, front);
@@ -786,7 +1304,8 @@ impl Storage {
                         slabs.push(entry);
                     }
                 }
-                (released, batch, slabs)
+                let buffers = state.buffers.release_parked(released, front);
+                (released, batch, slabs, buffers)
             }
             _ => {
                 return Err(Error::Invariant(
@@ -795,6 +1314,7 @@ impl Storage {
             }
         };
         let res = batch.release();
+        drop(released_buffers);
         drop(released_slabs);
         res?;
         Ok(released)
@@ -803,7 +1323,7 @@ impl Storage {
     /// Releases parked physical handles at the given indices in the [`DualMapping`] shared free
     /// pool outside the mapping mutex and returns how many handles were released.
     pub(crate) fn release_parked_indices(&self, indices: &[usize]) -> Result<usize> {
-        let (released, batch, released_slabs) = match &self.kind {
+        let (released, batch, released_slabs, released_buffers) = match &self.kind {
             Kind::DualSegmented { mapping, .. } => {
                 let mut state = lock(mapping);
                 let mut sorted: Vec<usize> = indices
@@ -815,12 +1335,13 @@ impl Storage {
                 sorted.dedup();
                 let (released, batch) = state.mapping.take_release_parked_indices(&sorted);
                 let mut slabs = Vec::new();
-                for idx in sorted {
+                for &idx in &sorted {
                     if let Some(Some(entry)) = state.parked_slabs.remove(idx) {
                         slabs.push(entry);
                     }
                 }
-                (released, batch, slabs)
+                let buffers = state.buffers.release_parked_indices(&sorted);
+                (released, batch, slabs, buffers)
             }
             _ => {
                 return Err(Error::Invariant(
@@ -829,6 +1350,7 @@ impl Storage {
             }
         };
         let res = batch.release();
+        drop(released_buffers);
         drop(released_slabs);
         res?;
         Ok(released)
@@ -859,7 +1381,7 @@ impl Storage {
     /// Whether segment `index` is mapped: one that is not was given back, or was never created.
     pub(crate) fn segment_mapped(&self, index: usize) -> Result<bool> {
         match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).is_mapped(index)),
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).mapping.is_mapped(index)),
             Kind::DualSegmented { view, .. } => Ok(view.is_mapped(index)),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
@@ -1157,7 +1679,201 @@ impl Storage {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOST_REGISTER_CHUNK_BYTES, host_register_chunk_bytes};
+    use super::{
+        HOST_REGISTER_CHUNK_BYTES, SegmentBufferBinding, SegmentBufferTable, drain_registrations,
+        host_register_chunk_bytes,
+    };
+
+    #[test]
+    fn segment_buffer_table_drains_before_park_move_and_release_and_tracks_relocations() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        use platform::DeviceId;
+        use storage::protocol::{Region, Span};
+        use storage::{Key, Location};
+
+        use crate::storage::pool::local_copy::{
+            COPY_DRAIN_BOUND, DeviceBufferRegistry, LiveDeviceBuffer,
+        };
+
+        let reg = Arc::new(DeviceBufferRegistry::new());
+        let gpu0 = [0xA1; 16];
+        let gpu1 = [0xA2; 16];
+        let k0 = Key([0x01; 32]);
+        let k1 = Key([0x02; 32]);
+        let k2 = Key([0x03; 32]);
+        let k_dst = Key([0xFF; 32]);
+
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(42u64);
+        let _r_dst = reg.register(
+            k_dst,
+            LiveDeviceBuffer::new_weak(
+                DeviceId(1),
+                gpu1,
+                0x5000_0000,
+                Some(0x6000_0000),
+                4096,
+                Arc::downgrade(&owner),
+            ),
+        );
+
+        let make_span = |src_key: Key| Span {
+            source: Region::Tensor {
+                key: src_key,
+                at: Some(Location::Device { gpu: gpu0 }),
+            },
+            source_offset: 0,
+            destination: Region::Tensor {
+                key: k_dst,
+                at: Some(Location::Device { gpu: gpu1 }),
+            },
+            destination_offset: 0,
+            bytes: 64,
+            rows: 0,
+            source_pitch: 0,
+            destination_pitch: 0,
+        };
+
+        // Simulated 8-slot DualMapping: slots 0..3 = ImmutableArena, slot 3 = Guard, slots 4..7 = MutableArena.
+        let slot_addr = |slot: usize| 0x1000_0000u64 + (slot as u64) * 0x1000;
+        let mut table = SegmentBufferTable::new(8);
+        for (slot, key) in [(0, k0), (1, k1), (2, k2)] {
+            let registration = reg.register(
+                key,
+                LiveDeviceBuffer::new_weak(
+                    DeviceId(0),
+                    gpu0,
+                    slot_addr(slot),
+                    Some(slot_addr(slot) + 0x1000_0000),
+                    4096,
+                    Arc::downgrade(&owner),
+                ),
+            );
+            table.replace(
+                slot,
+                SegmentBufferBinding {
+                    registry: Arc::clone(&reg),
+                    key,
+                    gpu: gpu0,
+                    bytes: 4096,
+                    registration: Some(registration),
+                },
+            );
+        }
+
+        // Hold an active copy plan referencing slot 1 (`k1`), then prepare `park_range(1, 2, front=true, reverse=true)`.
+        let active_plan = reg
+            .resolve_spans(&[make_span(k1)])
+            .expect("slot 1 resolves before park");
+        assert_eq!(active_plan.ops[0].src_ptr, slot_addr(1));
+
+        let park_regs = table.take_registrations(&[1, 2], false);
+        assert_eq!(park_regs.len(), 2);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let drained = Arc::new(AtomicBool::new(false));
+        let barrier_bg = Arc::clone(&barrier);
+        let drained_bg = Arc::clone(&drained);
+
+        let drain_thread = std::thread::spawn(move || {
+            let mut pending = crate::storage::pool::local_copy::PendingBufferDrain::empty();
+            for r in &park_regs {
+                pending.extend(r.detach());
+            }
+            drop(park_regs);
+            barrier_bg.wait();
+            pending.wait(COPY_DRAIN_BOUND).expect("park drain succeeds");
+            drained_bg.store(true, Ordering::Release);
+        });
+
+        barrier.wait();
+        // Both slots 1 and 2 are immediately unregistered (no dangling VA while draining/parked).
+        assert!(reg.resolve_spans(&[make_span(k1)]).is_none());
+        assert!(reg.resolve_spans(&[make_span(k2)]).is_none());
+        assert!(!drained.load(Ordering::Acquire));
+
+        drop(active_plan);
+        drain_thread.join().expect("drain thread joins");
+        assert!(drained.load(Ordering::Acquire));
+
+        // Park slots [1, 2] to front (reversed -> deque order [k1, k2]).
+        table.park_range(1, 2, true, true);
+        assert_eq!(table.parked_buffers.len(), 2);
+
+        // Map parked [0, 1] into MutableArena slots [4, 5]; both bindings relocate and re-register
+        // at their exact new destination VAs (`slot_addr(4)`, `slot_addr(5)`).
+        let pending_map = table.map_parked_indices(4, &[0, 1]);
+        assert_eq!(pending_map.len(), 2);
+        assert_eq!((pending_map[0].0, pending_map[0].2), (4, k1));
+        assert_eq!((pending_map[1].0, pending_map[1].2), (5, k2));
+        for (dst_idx, registry, key, gpu, bytes) in pending_map {
+            let registration = registry.register(
+                key,
+                LiveDeviceBuffer::new_weak(
+                    DeviceId(0),
+                    gpu,
+                    slot_addr(dst_idx),
+                    None,
+                    bytes,
+                    Arc::downgrade(&owner),
+                ),
+            );
+            assert!(
+                table
+                    .install_registration(dst_idx, key, gpu, registration)
+                    .is_none()
+            );
+        }
+
+        let plan_k1 = reg.resolve_spans(&[make_span(k1)]).expect("k1 at slot 4");
+        assert_eq!(plan_k1.ops[0].src_ptr, slot_addr(4));
+        drop(plan_k1);
+        let plan_k2 = reg.resolve_spans(&[make_span(k2)]).expect("k2 at slot 5");
+        assert_eq!(plan_k2.ops[0].src_ptr, slot_addr(5));
+        drop(plan_k2);
+
+        // Move [4, 5] back into ImmutableArena [1, 2] in LIFO order: 5 (`k2`) -> 1, 4 (`k1`) -> 2.
+        let move_regs = table.take_registrations(&[4, 5], false);
+        drain_registrations(move_regs, COPY_DRAIN_BOUND).expect("move drain succeeds");
+        assert!(reg.resolve_spans(&[make_span(k1)]).is_none());
+        assert!(reg.resolve_spans(&[make_span(k2)]).is_none());
+
+        let pending_move = table.move_range(4, 1, 2);
+        assert_eq!((pending_move[0].0, pending_move[0].2), (1, k2));
+        assert_eq!((pending_move[1].0, pending_move[1].2), (2, k1));
+        for (dst_idx, registry, key, gpu, bytes) in pending_move {
+            let registration = registry.register(
+                key,
+                LiveDeviceBuffer::new_weak(
+                    DeviceId(0),
+                    gpu,
+                    slot_addr(dst_idx),
+                    Some(slot_addr(dst_idx) + 0x1000_0000),
+                    bytes,
+                    Arc::downgrade(&owner),
+                ),
+            );
+            assert!(
+                table
+                    .install_registration(dst_idx, key, gpu, registration)
+                    .is_none()
+            );
+        }
+
+        let moved_k2 = reg.resolve_spans(&[make_span(k2)]).expect("k2 at slot 1");
+        assert_eq!(moved_k2.ops[0].src_ptr, slot_addr(1));
+        drop(moved_k2);
+        let moved_k1 = reg.resolve_spans(&[make_span(k1)]).expect("k1 at slot 2");
+        assert_eq!(moved_k1.ops[0].src_ptr, slot_addr(2));
+        drop(moved_k1);
+
+        // Final release clears all three slots and leaves only `k_dst` registered.
+        let release_regs = table.take_registrations(&[0, 1, 2], true);
+        assert_eq!(release_regs.len(), 3);
+        drain_registrations(release_regs, COPY_DRAIN_BOUND).expect("release drain succeeds");
+        assert_eq!(reg.len(), 1);
+    }
 
     #[test]
     fn host_register_chunk_bytes_respects_unit_and_page_alignment() {

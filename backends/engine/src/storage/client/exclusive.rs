@@ -343,6 +343,7 @@ impl ExclusiveStorage for StorageClient {
         }
 
         let mut out = Vec::with_capacity(configs.len());
+        let mut registrations: Vec<PendingSegmentRegistration> = Vec::new();
         {
             let mut local = lock(&self.inner.local);
             for (((config, item), ((storage, _), created)), gpu) in configs
@@ -354,7 +355,6 @@ impl ExclusiveStorage for StorageClient {
                 local
                     .storages
                     .insert(storage.address(), Arc::downgrade(&storage));
-                let mut part_offset = 0u64;
                 for (index, key) in item.keys.iter().enumerate() {
                     let part = &config.parts[index];
                     let part_len = part.length as u64;
@@ -363,18 +363,26 @@ impl ExclusiveStorage for StorageClient {
                     {
                         local.taken.insert(*key);
                         local.retained.insert(*key);
-                        local.register_segment_buffer(
-                            *key,
-                            (gpu, config.device),
-                            &storage,
-                            (part_offset, part_len),
-                            part.kind == platform::SegmentKind::DualReadOnly,
-                        );
+                        registrations.push(PendingSegmentRegistration {
+                            storage: Arc::clone(&storage),
+                            index,
+                            key: *key,
+                            gpu,
+                            bytes: part_len,
+                        });
                     }
-                    part_offset += part_len;
                 }
                 out.push((storage, created));
             }
+        }
+        for reg in registrations {
+            reg.storage.register_segment_buffer(
+                &self.inner.buffers,
+                reg.index,
+                reg.key,
+                reg.gpu,
+                reg.bytes,
+            );
         }
 
         Ok(out)
@@ -418,6 +426,9 @@ impl ExclusiveStorage for StorageClient {
         }
         let unmapped = std::time::Instant::now();
         if !segments.is_empty() {
+            // `Storage::release_segments` detaches every retiring segment from
+            // `DeviceBufferRegistry` and drains all active in-process `LocalCopy` leases BEFORE
+            // executing `cuMemUnmap`.
             storage.release_segments(segments)?;
         }
         let unmapping = unmapped.elapsed();
@@ -436,9 +447,6 @@ impl ExclusiveStorage for StorageClient {
                 }
                 let key = self.part_key(config.name, part, &gpu)?;
                 local.taken.remove(&key);
-                if let Some(token) = local.buffer_tokens.remove(&(key, gpu)) {
-                    self.inner.buffers.unregister(key, gpu, token);
-                }
                 given.insert(key);
             }
         }
@@ -469,6 +477,7 @@ impl ExclusiveStorage for StorageClient {
         let mut unmapping = std::time::Duration::ZERO;
         for &(_, storage) in releases {
             let unmapped = std::time::Instant::now();
+            // Detaches segment registrations and drains active `LocalCopy` leases BEFORE unmap.
             storage.release_segments(segments)?;
             unmapping += unmapped.elapsed();
         }
@@ -490,9 +499,6 @@ impl ExclusiveStorage for StorageClient {
                     }
                     let key = self.part_key(config.name, part, &gpu)?;
                     local.taken.remove(&key);
-                    if let Some(token) = local.buffer_tokens.remove(&(key, gpu)) {
-                        self.inner.buffers.unregister(key, gpu, token);
-                    }
                     given.insert(key);
                 }
             }
@@ -581,31 +587,40 @@ impl ExclusiveStorage for StorageClient {
             }
             self.create_and_publish_segments(restores, &requests)?;
 
-            let mut local = lock(&self.inner.local);
-            for &(plane_idx, part_idx, key) in &requests {
-                let (config, storage) = restores[plane_idx];
-                let gpu = gpus[plane_idx];
-                if let Some(arc_storage) = local
-                    .storages
-                    .get(&storage.address())
-                    .and_then(Weak::upgrade)
-                {
-                    let part_offset: u64 = config.parts[..part_idx]
-                        .iter()
-                        .map(|p| p.length as u64)
-                        .sum();
-                    let part = &config.parts[part_idx];
-                    local.register_segment_buffer(
-                        key,
-                        (gpu, config.device),
-                        &arc_storage,
-                        (part_offset, part.length as u64),
-                        part.kind == platform::SegmentKind::DualReadOnly,
-                    );
+            let mut registrations: Vec<PendingSegmentRegistration> =
+                Vec::with_capacity(requests.len());
+            {
+                let mut local = lock(&self.inner.local);
+                for &(plane_idx, part_idx, key) in &requests {
+                    let (config, storage) = restores[plane_idx];
+                    let gpu = gpus[plane_idx];
+                    if let Some(arc_storage) = local
+                        .storages
+                        .get(&storage.address())
+                        .and_then(Weak::upgrade)
+                    {
+                        let part_len = config.parts[part_idx].length as u64;
+                        registrations.push(PendingSegmentRegistration {
+                            storage: arc_storage,
+                            index: part_idx,
+                            key,
+                            gpu,
+                            bytes: part_len,
+                        });
+                    }
                 }
+                local.taken.extend(keys.iter().copied());
+                local.retained.extend(keys);
             }
-            local.taken.extend(keys.iter().copied());
-            local.retained.extend(keys);
+            for reg in registrations {
+                reg.storage.register_segment_buffer(
+                    &self.inner.buffers,
+                    reg.index,
+                    reg.key,
+                    reg.gpu,
+                    reg.bytes,
+                );
+            }
             Ok(())
         })();
         if let Err(error) = retained_result {
@@ -704,6 +719,7 @@ impl ExclusiveStorage for StorageClient {
                 return Err(error);
             }
         }
+        let mut registrations: Vec<PendingSegmentRegistration> = Vec::with_capacity(imports.len());
         {
             let mut local = lock(&self.inner.local);
             let arc_storage = local
@@ -713,29 +729,44 @@ impl ExclusiveStorage for StorageClient {
             if let Some(arc_storage) = arc_storage {
                 for &(part_idx, _) in &imports {
                     if let Some((_, key)) = wanted_keys.iter().find(|(idx, _)| *idx == part_idx) {
-                        let part_offset: u64 = config.parts[..part_idx]
-                            .iter()
-                            .map(|p| p.length as u64)
-                            .sum();
-                        let part = &config.parts[part_idx];
-                        local.register_segment_buffer(
-                            *key,
-                            (gpu, config.device),
-                            &arc_storage,
-                            (part_offset, part.length as u64),
-                            part.kind == platform::SegmentKind::DualReadOnly,
-                        );
+                        let part_len = config.parts[part_idx].length as u64;
+                        registrations.push(PendingSegmentRegistration {
+                            storage: Arc::clone(&arc_storage),
+                            index: part_idx,
+                            key: *key,
+                            gpu,
+                            bytes: part_len,
+                        });
                     }
                 }
             }
             local.taken.extend(kept_keys.iter().copied());
             local.retained.extend(kept_keys);
         }
+        for reg in registrations {
+            reg.storage.register_segment_buffer(
+                &self.inner.buffers,
+                reg.index,
+                reg.key,
+                reg.gpu,
+                reg.bytes,
+            );
+        }
         if !skipped_keys.is_empty() {
             let _ = self.release_keys(&skipped_keys, "releasing non-contiguous shared segments");
         }
         Ok(mapped_count)
     }
+}
+
+/// Segment registration deferred until `StorageClient::inner.local` is unlocked so lock ordering
+/// stays strictly acyclic (`local` never calls into `Storage::mapping` or `DeviceBufferRegistry`).
+struct PendingSegmentRegistration {
+    storage: Arc<Storage>,
+    index: usize,
+    key: Key,
+    gpu: [u8; 16],
+    bytes: u64,
 }
 
 /// Maps into `storage`, a segmented storage whose retained part `index` is named by
