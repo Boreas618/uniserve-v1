@@ -50,7 +50,9 @@ mod seed;
 #[cfg(test)]
 mod tests;
 
-pub(super) const MAX_SEED_PREFIXES: usize = 4;
+/// Maximum number of distinct deduplicated trie prefixes (shared internal branches + active
+/// request leaves) seeded per scheduler during one cross-layout update.
+pub(super) const MAX_SEED_PREFIXES: usize = 64;
 
 /// Maximum keys carried by a single `Request::Pin` on the predecessor so every pin request and
 /// its `Completion::Pinned` response stay well within any queue-pair ring size.

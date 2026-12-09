@@ -308,7 +308,11 @@ impl Scheduler {
                         .collect()
                 })
                 .unwrap_or_default();
-            imported_owners.sort_by_key(|(owner, _, _)| owner.0);
+            // Commit deeper leaf suffixes BEFORE shallower shared trunks so leaf blocks sit at the
+            // oldest LRU end (evicted first under pressure) and shared trunk roots stay at the
+            // newest LRU end (matching `build_target_commits` descending-position order).
+            imported_owners
+                .sort_by_key(|(owner, _, prefix)| (std::cmp::Reverse(prefix.blocks), owner.0));
 
             let tokens = u16::try_from(self.arenas.block_size).unwrap_or(u16::MAX);
             let mut seen_commits: HashSet<(usize, u8, Key)> = HashSet::new();
