@@ -863,10 +863,18 @@ fn call(
                     .is_some_and(|compare| compare.compares(key));
 
             // A trap out of the kernel's call is the fault of the innermost kernel of the
-            // deployment's module it unwound, which the registry takes down.
-            let launched = if compares {
+            // deployment's module it unwound, which the registry takes down. Track the active
+            // kernel entry on `StoreState::calls` (which always unwinds on host return or trap) so
+            // same-entry re-entrancy is rejected before entering Wasm without mutating guest table
+            // state across trap boundaries.
+            let launched = if caller.data().calls.contains(&entry) {
+                Ok(Err(format!(
+                    "the kernel covering `{key}` is already active on the call stack"
+                )))
+            } else if compares {
                 let (arguments, outputs) = decode_arguments(&mut caller, &memory, entries, count)?;
-                compared_module(
+                caller.data_mut().calls.push(entry);
+                let launched = compared_module(
                     &mut caller,
                     &memory,
                     key,
@@ -875,12 +883,21 @@ fn call(
                     typed,
                     &arguments,
                     &outputs,
-                )
+                );
+                caller.data_mut().calls.pop();
+                launched
             } else if same_instance {
-                launch_same_instance(&mut caller, entry, typed)
+                caller.data_mut().calls.push(entry);
+                let launched = launch_same_instance(&mut caller, entry, typed);
+                caller.data_mut().calls.pop();
+                launched
             } else {
                 let (arguments, outputs) = decode_arguments(&mut caller, &memory, entries, count)?;
-                launch_cross_instance(&mut caller, &memory, entry, &arguments, &outputs, key)
+                caller.data_mut().calls.push(entry);
+                let launched =
+                    launch_cross_instance(&mut caller, &memory, entry, &arguments, &outputs, key);
+                caller.data_mut().calls.pop();
+                launched
             };
             let result = launched.inspect_err(|_| {
                 let state = caller.data_mut();
