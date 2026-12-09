@@ -170,9 +170,7 @@ fn supervised_client_auto_restarts_after_unexpected_child_crash() {
     let first_pid = client.pid().expect("child is live");
 
     // Simulate a sudden crash (e.g. SIGKILL / OOM / FFmpeg fault) of `hlse-media`.
-    // SAFETY: signals this test's own child process.
-    let rc = unsafe { libc::kill(first_pid as libc::pid_t, libc::SIGKILL) };
-    assert_eq!(rc, 0);
+    service::signal_process(first_pid, libc::SIGKILL).expect("kill media child");
 
     // Wait briefly for the kernel to mark the process terminated so the kill takes effect.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -215,18 +213,11 @@ fn subprocess_records_exit_reason_on_bad_channel_fd() {
 
 #[test]
 fn subprocess_exits_when_lifeline_write_end_closes() {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt as _;
 
     let (_ours, theirs) = UnixStream::pair().unwrap();
-    let mut ends = [0; 2];
-    // SAFETY: `pipe2` initializes both pipe descriptors.
-    let rc = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
-    assert_eq!(rc, 0);
-    // SAFETY: `pipe2` returned two newly owned descriptors.
-    let (read_end, write_end) =
-        unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    let (read_end, write_end) = service::pipe_cloexec().expect("lifeline pipe");
 
     let channel_fd = theirs.as_raw_fd();
     let lifeline_fd = read_end.as_raw_fd();
