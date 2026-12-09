@@ -1,0 +1,710 @@
+use service::Connection;
+use storage::Segment;
+use storage::protocol::TensorListing;
+
+use super::accounting::{DeviceAccountingHub, ServingAccounting};
+use super::exclusive::untaken_device_bytes;
+use super::transport::FullDuplex;
+use super::*;
+use crate::storage::exclusive::SegmentedConfig;
+
+/// A lost rank's relaunch takes the parts of every segmented storage its predecessor left:
+/// the first of them that creates a part releases only what its own predecessor left under
+/// other keys, never the parts of the storages the rank takes after it, which those then map
+/// rather than create anew.
+#[test]
+fn a_relaunched_storage_that_creates_parts_leaves_the_next_storage_s_parts() {
+    use crate::storage::exclusive::CacheSegment;
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    const EPOCH: u64 = 2;
+    const KEYS: &str = "prefix_cache.key.values";
+    const VALUES: &str = "prefix_cache.value.values";
+
+    let server = StorageServer::start();
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model-0".into(),
+        rank: 0,
+    };
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: EPOCH,
+            generation: 6,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim = head
+        .claim(Claimant::Head, EPOCH, vec![scope.clone()], Vec::new())
+        .unwrap();
+
+    // The lost rank (launch generation 6) left its parts of segment 2/0 of the key and the
+    // value planes, and a part of the key plane of another length that its relaunch does
+    // not ask for. The server never interprets a storage, so host storage stands in for them.
+    let (found, next, stale, created) = (Key([1; 32]), Key([2; 32]), Key([3; 32]), Key([4; 32]));
+    let parts = [
+        (found, format!("{KEYS}#0/0"), 4096),
+        (next, format!("{VALUES}#0/0"), 4096),
+        (stale, format!("{KEYS}#0/0"), 8192),
+    ];
+    let mut lost = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 6,
+            claim,
+            epoch: EPOCH,
+        },
+    )
+    .unwrap();
+    let mut tensors = Vec::new();
+    let mut storages = Vec::new();
+    for (index, (key, name, bytes)) in parts.iter().enumerate() {
+        let segment = Segment {
+            epoch: EPOCH,
+            ordinal: 0,
+        };
+        let (storage, _, _) = lost
+            .allocate(Location::Host { numa_node: None }, *bytes, Some(segment))
+            .unwrap();
+        let mut tensor = byte_tensor(*key, name.clone(), 0, *bytes, Sharing::Private);
+        tensor.storage = index as u32;
+        tensors.push(tensor);
+        storages.push(storage);
+    }
+    lost.put(storages, tensors).unwrap();
+    drop(lost);
+
+    // The relaunch (generation 7) takes its key plane of segments 2/0, which its predecessor
+    // left, and 2/1, which it creates.
+    let launch = StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch: EPOCH,
+        standby: false,
+        standby_storage: StandbyStorage::default(),
+    };
+    let relaunch = StorageClient::connect_rank(&launch, "model-0", 0, 7).unwrap();
+    let part = |ordinal| SegmentPart {
+        length: 4096,
+        column: 0,
+        segment: CacheSegment {
+            epoch: EPOCH,
+            ordinal,
+            units: 1,
+        },
+        create: true,
+        kind: platform::SegmentKind::ReadWrite,
+        local: false,
+    };
+    let key_parts = [part(0), part(1)];
+    let config = SegmentedConfig {
+        name: KEYS,
+        device: DeviceId(0),
+        parts: &key_parts,
+        access: &[],
+        spares: &[],
+        dual: false,
+    };
+    let (got, _descriptors) = relaunch
+        .take_parts(&config, &[Some(found), Some(created)])
+        .unwrap();
+    assert_eq!(got.missing, [created]);
+    let taken: Vec<Key> = got.tensors.iter().map(|tensor| tensor.key).collect();
+    assert_eq!(taken, [found]);
+
+    // Before creating 2/1 it released the stale part of its own plane; the value plane's part
+    // stays for the value plane, which the rank takes next.
+    let listing = relaunch.list("listing in test").unwrap();
+    let retained: BTreeSet<Key> = listing
+        .tensors
+        .iter()
+        .filter(|tensor| relaunch.retains(tensor))
+        .map(|tensor| tensor.key)
+        .collect();
+    assert_eq!(retained, BTreeSet::from([found, next]));
+}
+
+/// A relaunch after a predecessor was killed mid-grow (having published ungranted segments of
+/// one plane before `grant`) takes only the buffer pool's granted segments (`create == true`)
+/// and releases the orphaned ungranted segments of that plane without touching the next plane.
+#[test]
+fn a_relaunch_releases_ungranted_orphan_segments_from_an_interrupted_grow() {
+    use crate::storage::exclusive::CacheSegment;
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    const EPOCH: u64 = 2;
+    const KEYS: &str = "prefix_cache.key.values";
+    const VALUES: &str = "prefix_cache.value.values";
+
+    let server = StorageServer::start();
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model-0".into(),
+        rank: 0,
+    };
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: EPOCH,
+            generation: 6,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim = head
+        .claim(Claimant::Head, EPOCH, vec![scope.clone()], Vec::new())
+        .unwrap();
+
+    // Predecessor had segment 0 granted on both planes, then published segment 1 of the key
+    // plane before being killed mid-grow (before publishing value segment 1 or calling grant).
+    let (key0, key1_orphan, val0) = (Key([11; 32]), Key([12; 32]), Key([13; 32]));
+    let parts = [
+        (key0, format!("{KEYS}#0/0"), 0_u32),
+        (key1_orphan, format!("{KEYS}#0/1"), 1_u32),
+        (val0, format!("{VALUES}#0/0"), 0_u32),
+    ];
+    let mut lost = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 6,
+            claim,
+            epoch: EPOCH,
+        },
+    )
+    .unwrap();
+    let mut tensors = Vec::new();
+    let mut storages = Vec::new();
+    for (index, (key, name, ordinal)) in parts.iter().enumerate() {
+        let segment = Segment {
+            epoch: EPOCH,
+            ordinal: *ordinal,
+        };
+        let (storage, _, _) = lost
+            .allocate(Location::Host { numa_node: None }, 4096, Some(segment))
+            .unwrap();
+        let mut tensor = byte_tensor(*key, name.clone(), 0, 4096, Sharing::Private);
+        tensor.storage = index as u32;
+        tensors.push(tensor);
+        storages.push(storage);
+    }
+    lost.put(storages, tensors).unwrap();
+    drop(lost);
+
+    // Relaunch opens against the buffer pool's granted table: segment 0 granted (`create = true`),
+    // segment 1 ungranted (`create = false`).
+    let launch = StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch: EPOCH,
+        standby: false,
+        standby_storage: StandbyStorage::default(),
+    };
+    let relaunch = StorageClient::connect_rank(&launch, "model-0", 0, 7).unwrap();
+    let part = |ordinal, create| SegmentPart {
+        length: 4096,
+        column: 0,
+        segment: CacheSegment {
+            epoch: EPOCH,
+            ordinal,
+            units: 1,
+        },
+        create,
+        kind: platform::SegmentKind::ReadWrite,
+        local: false,
+    };
+    let key_parts = [part(0, true), part(1, false)];
+    let config = SegmentedConfig {
+        name: KEYS,
+        device: DeviceId(0),
+        parts: &key_parts,
+        access: &[],
+        spares: &[],
+        dual: false,
+    };
+    let (got, _descriptors) = relaunch
+        .take_parts(&config, &[Some(key0), Some(key1_orphan)])
+        .unwrap();
+    assert!(got.missing.is_empty());
+    let taken: Vec<Key> = got.tensors.iter().map(|tensor| tensor.key).collect();
+    assert_eq!(taken, [key0]);
+
+    // The orphaned key segment 1 was dropped so subsequent grows can republish it cleanly,
+    // while segment 0 of both planes stays retained.
+    let listing = relaunch.list("listing in test").unwrap();
+    let retained: BTreeSet<Key> = listing
+        .tensors
+        .iter()
+        .filter(|tensor| relaunch.retains(tensor))
+        .map(|tensor| tensor.key)
+        .collect();
+    assert_eq!(retained, BTreeSet::from([key0, val0]));
+}
+
+/// Packed KV segments publish multiple exclusive `uint8` tensors backed by one shared
+/// `StorageRecord`; `untaken_device_bytes` must count each tensor's own span rather than
+/// overcounting the shared storage's full byte length once per tensor.
+#[test]
+fn untaken_device_bytes_does_not_overcount_packed_shared_storage() {
+    let gpu = [7_u8; 16];
+    let scope = Scope {
+        deployment: "dep".into(),
+        group: "model-0".into(),
+        rank: 0,
+    };
+    let retainer = storage::protocol::Retainer {
+        scope: scope.clone(),
+        epoch: 3,
+    };
+    let mut tensors = Vec::new();
+    for i in 0_u8..4 {
+        tensors.push(TensorListing {
+            key: Key([i + 1; 32]),
+            name: format!("prefix_cache.key.values#{i}/0"),
+            scopes: vec![scope.clone()],
+            retainers: vec![retainer.clone()],
+            location: Location::Device { gpu },
+            storage_bytes: 4 * 4096,
+            dtype: "uint8".into(),
+            shape: vec![4096],
+            access: Sharing::Private,
+            writer: None,
+            publisher: 3,
+            private: false,
+        });
+    }
+    let listing = storage::Listing {
+        tensors,
+        device_bytes: Vec::new(),
+        host_bytes: Vec::new(),
+        deployments: Vec::new(),
+        connector: false,
+        children: Vec::new(),
+        transfer: None,
+        quotas: Vec::new(),
+        buffer_pools: Vec::new(),
+    };
+
+    let all_untaken = untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::new());
+    assert_eq!(all_untaken, 4 * 4096);
+
+    let one_taken = untaken_device_bytes(&listing, &scope, 3, gpu, &BTreeSet::from([Key([1; 32])]));
+    assert_eq!(one_taken, 3 * 4096);
+}
+
+/// `DeviceAccountingHub` must route `end_window` to the exact slot backend that called
+/// `begin_window`, even when a newer co-resident epoch slot registers while the window is
+/// still open; otherwise the Storage Server leaks the prior owner's exclusive device window.
+#[test]
+fn device_accounting_hub_pairs_window_owner_across_slot_registration() {
+    struct RecordingSlot {
+        id: u64,
+        events: Arc<Mutex<Vec<(u64, &'static str)>>>,
+    }
+
+    impl StorageAccounting for RecordingSlot {
+        fn charge(&self, _device: DeviceId, _total_bytes: u64) -> platform::Result<()> {
+            self.events.lock().unwrap().push((self.id, "charge"));
+            Ok(())
+        }
+
+        fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
+            self.events.lock().unwrap().push((self.id, "begin"));
+            Ok(())
+        }
+
+        fn end_window(
+            &self,
+            _device: DeviceId,
+            _tag: StorageTag,
+            _bytes: u64,
+        ) -> platform::Result<()> {
+            self.events.lock().unwrap().push((self.id, "end"));
+            Ok(())
+        }
+
+        fn reclaim(&self, _device: DeviceId, _bytes: u64) -> platform::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let slot1 = Arc::new(RecordingSlot {
+        id: 1,
+        events: Arc::clone(&events),
+    });
+    let slot2 = Arc::new(RecordingSlot {
+        id: 2,
+        events: Arc::clone(&events),
+    });
+    let hub = DeviceAccountingHub {
+        device: DeviceId(0),
+        slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1))]),
+        window_holder: Mutex::new(None),
+        platform_guard: Mutex::new(None),
+    };
+
+    hub.begin_window(DeviceId(0)).unwrap();
+    // A newer co-resident slot registers before `end_window` runs.
+    hub.slots.lock().unwrap().push((2, 2, Arc::clone(&slot2)));
+    hub.end_window(DeviceId(0), StorageTag::Process, 1024)
+        .unwrap();
+
+    // Subsequent windows use the newer active slot end-to-end.
+    hub.begin_window(DeviceId(0)).unwrap();
+    hub.end_window(DeviceId(0), StorageTag::Process, 2048)
+        .unwrap();
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![(1, "begin"), (1, "end"), (2, "begin"), (2, "end")]
+    );
+}
+
+/// Retiring an earlier co-resident `EpochSlot` must zero `StorageTag::Process` on its
+/// dedicated window connection (not just its main rank connection) so `DisconnectProc` leaves
+/// `0` `lost` bytes, and syncing the surviving slot must keep `StorageTag::Process` exclusively
+/// on the surviving window connection so subsequent `WindowEnd` reductions actually lower the
+/// GPU ledger instead of being masked by a stale peak on the surviving main rank connection.
+#[test]
+fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let gpu = [0x99_u8; 16];
+    let total = 32_u64 << 30;
+    let limit = 24_u64 << 30;
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model".into(),
+        rank: 0,
+    };
+    // Use a high fake device ordinal isolated from any real CUDA device.
+    let device = DeviceId(917);
+
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: 1,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim1 = head
+        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let claim2 = head
+        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+        .unwrap();
+
+    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
+        let role = Role::Worker {
+            scope: scope.clone(),
+            generation: epoch,
+            claim,
+            epoch,
+        };
+        let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+        main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+        let dedicated =
+            FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false).unwrap();
+        let storage_client = Arc::new(
+            StorageClient::over(
+                main,
+                DEPLOYMENT.into(),
+                Some(scope.clone()),
+                epoch,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+        Arc::new(ServingAccounting {
+            this: storage_client,
+            tag: StorageTag::Private,
+            gpu,
+            total,
+            client: dedicated,
+        })
+    };
+
+    let slot1 = connect_slot(1, claim1);
+    let slot2 = connect_slot(2, claim2);
+
+    // Register a DeviceAccountingHub with both co-resident slots (epoch 1 retiring, epoch 2
+    // surviving) on `device`.
+    let hub = Arc::new(DeviceAccountingHub {
+        device,
+        slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1)), (2, 2, Arc::clone(&slot2))]),
+        window_holder: Mutex::new(None),
+        platform_guard: Mutex::new(None),
+    });
+    let pguard =
+        platform::private::register(device, Arc::clone(&hub) as Arc<dyn StorageAccounting>)
+            .unwrap();
+    *lock(&hub.platform_guard) = Some(pguard);
+
+    // Epoch 1 books 2 GiB Private on `slot1.this` and 6 GiB Process on `slot1.client`.
+    slot1.charge(device, 2 << 30).unwrap();
+    slot1.begin_window(device).unwrap();
+    slot1
+        .end_window(device, StorageTag::Process, 6 << 30)
+        .unwrap();
+
+    // Epoch 2 books 4 GiB Private on `slot2.this` and 6 GiB Process on `slot2.client`.
+    slot2.charge(device, 4 << 30).unwrap();
+    let w = platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6 << 30).unwrap();
+    w.settle_total(6 << 30).unwrap();
+
+    // Drop epoch 1's SlotAccountingGuard while epoch 2 survives.
+    drop(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
+        hub: Arc::clone(&hub),
+        token: 1,
+    }));
+    drop(slot1);
+
+    // Verify epoch 1 left ZERO bytes (no leaked Process/Private in `lost`), even before
+    // `claim(retire=[1])`.
+    let quota_after_retire = slot2
+        .this
+        .usage_raw(vec![gpu])
+        .unwrap()
+        .quotas
+        .into_iter()
+        .next()
+        .unwrap();
+    let ep1_bytes: u64 = quota_after_retire
+        .reservations
+        .iter()
+        .filter(|item| item.epochs.contains(&1))
+        .map(|item| item.bytes)
+        .sum();
+    assert_eq!(ep1_bytes, 0, "retiring slot must leave 0 bytes in ledger");
+
+    // Now settle epoch 2's Process DOWN from 6 GiB to 3 GiB via its MeasurementWindow:
+    // because `sync_survivor` never wrote Process onto `slot2.this`, the Storage Server
+    // ledger must reflect the exact reduced 3 GiB (no 6 GiB stale peak).
+    let w2 =
+        platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6 << 30).unwrap();
+    w2.settle_total(3 << 30).unwrap();
+
+    let quota_after_settle = slot2
+        .this
+        .usage_raw(vec![gpu])
+        .unwrap()
+        .quotas
+        .into_iter()
+        .next()
+        .unwrap();
+    let ep2_process: u64 = quota_after_settle
+        .reservations
+        .iter()
+        .filter(|item| item.epochs.contains(&2) && item.tag == StorageTag::Process)
+        .map(|item| item.bytes)
+        .sum();
+    assert_eq!(
+        ep2_process,
+        3 << 30,
+        "surviving epoch Process must lower cleanly with no stale peak on main connection"
+    );
+
+    // Clean up the final slot on `device`.
+    drop(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
+        hub,
+        token: 2,
+    }));
+    drop(slot2);
+}
+
+/// Verifies that a single [`StorageClient`] connection runs concurrent RPCs and unsolicited
+/// server events (`Event::Reclaim`, `Event::LocalCopy`) in full duplex without lock
+/// inversion or head-of-line blocking: while RPC #1 (`Request::List`) is held unanswered on
+/// the server, unsolicited events still wake `recv_event()` and RPC #2 (`LocalCopyDone`) on a
+/// cloned handle completes immediately before RPC #1 is answered.
+#[test]
+fn full_duplex_concurrent_rpcs_and_unsolicited_events_do_not_block_each_other() {
+    use std::os::unix::net::UnixListener;
+    use storage::protocol::{
+        ClientMessage, Event, Listing, Request, Response, ServerMessage, Welcome,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("mock-storage.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let gpu = [0xAB_u8; 16];
+    let server_thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Connection::new(stream).unwrap();
+
+        let (ClientMessage::Hello(hello), _) = conn.recv_next_with::<ClientMessage>().unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        conn.deliver(&ServerMessage::Welcome(Welcome::of_version(
+            &hello,
+            storage::protocol::LOCAL_COPY_VERSION,
+        )))
+        .unwrap();
+
+        // Receive RPC #1 (`List`) and hold it unanswered until RPC #2 completes.
+        let (
+            ClientMessage::Request {
+                id: list_id,
+                request: Request::List,
+            },
+            _,
+        ) = conn.recv_next_with::<ClientMessage>().unwrap()
+        else {
+            panic!("expected Request::List");
+        };
+
+        // Push unsolicited `Event::Reclaim` and `Event::LocalCopy` while RPC #1 is in flight.
+        conn.deliver(&ServerMessage::Event(Event::Reclaim {
+            gpu,
+            bytes: 64 << 20,
+        }))
+        .unwrap();
+        conn.deliver(&ServerMessage::Event(Event::LocalCopy {
+            number: 42,
+            spans: Vec::new(),
+        }))
+        .unwrap();
+
+        // Receive RPC #2 (`LocalCopyDone`) from a second caller on the same `StorageClient`
+        // and reply out-of-order BEFORE answering RPC #1.
+        let (
+            ClientMessage::Request {
+                id: done_id,
+                request:
+                    Request::LocalCopyDone {
+                        number: 42,
+                        ok: true,
+                        fallback: false,
+                    },
+            },
+            _,
+        ) = conn.recv_next_with::<ClientMessage>().unwrap()
+        else {
+            panic!("expected Request::LocalCopyDone");
+        };
+        conn.deliver(&ServerMessage::Response {
+            id: done_id,
+            response: Response::LocalCopyNoted,
+        })
+        .unwrap();
+
+        // Now answer RPC #1.
+        conn.deliver(&ServerMessage::Response {
+            id: list_id,
+            response: Response::Listing(Box::new(Listing {
+                tensors: Vec::new(),
+                device_bytes: Vec::new(),
+                host_bytes: Vec::new(),
+                deployments: Vec::new(),
+                connector: false,
+                children: Vec::new(),
+                transfer: None,
+                quotas: Vec::new(),
+                buffer_pools: Vec::new(),
+            })),
+        })
+        .unwrap();
+    });
+
+    let head = StorageClient::connect_head(&sock, "dep", 1, 1, [1_u8; 16]).unwrap();
+
+    // Thread 1 blocks on RPC #1 (`List`) while thread 2 consumes events and completes RPC #2.
+    let head_rpc1 = head.clone();
+    let rpc1_thread = std::thread::spawn(move || head_rpc1.list("in-flight list"));
+
+    match head.recv_event() {
+        Some(Event::Reclaim {
+            gpu: got_gpu,
+            bytes: got_bytes,
+        }) => {
+            assert_eq!(got_gpu, gpu);
+            assert_eq!(got_bytes, 64 << 20);
+        }
+        other => panic!("expected Event::Reclaim while RPC #1 is in flight, got {other:?}"),
+    }
+    match head.recv_event() {
+        Some(Event::LocalCopy { number: 42, .. }) => {}
+        other => panic!("expected Event::LocalCopy while RPC #1 is in flight, got {other:?}"),
+    }
+
+    // Complete RPC #2 on the same `StorageClient` while RPC #1 is still unanswered.
+    head.local_copy_done(42, true, false).unwrap();
+
+    // Now RPC #1 completes cleanly.
+    let listing = rpc1_thread.join().unwrap().unwrap();
+    assert!(listing.tensors.is_empty());
+    server_thread.join().unwrap();
+}
+
+/// Verifies that server disconnect immediately fails all in-flight RPCs and wakes any thread
+/// blocked in `recv_event()` without hanging.
+#[test]
+fn full_duplex_disconnect_fails_inflight_rpcs_and_wakes_event_waiters() {
+    use std::os::unix::net::UnixListener;
+    use storage::protocol::{ClientMessage, Request, ServerMessage, Welcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("mock-disconnect.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server_thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Connection::new(stream).unwrap();
+        let (ClientMessage::Hello(hello), _) = conn.recv_next_with::<ClientMessage>().unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        conn.deliver(&ServerMessage::Welcome(Welcome::of_version(
+            &hello,
+            storage::protocol::LOCAL_COPY_VERSION,
+        )))
+        .unwrap();
+        let (
+            ClientMessage::Request {
+                request: Request::List,
+                ..
+            },
+            _,
+        ) = conn.recv_next_with::<ClientMessage>().unwrap()
+        else {
+            panic!("expected Request::List");
+        };
+        // Drop socket without replying.
+        drop(conn);
+    });
+
+    let head = StorageClient::connect_head(&sock, "dep", 1, 1, [2_u8; 16]).unwrap();
+    let head_events = head.clone();
+    let event_thread = std::thread::spawn(move || head_events.recv_event());
+
+    let result = head.list("disconnecting list");
+    assert!(result.is_err(), "disconnect must fail in-flight RPC");
+    assert!(
+        event_thread.join().unwrap().is_none(),
+        "disconnect must wake recv_event() with None"
+    );
+    server_thread.join().unwrap();
+}
