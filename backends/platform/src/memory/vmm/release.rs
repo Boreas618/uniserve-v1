@@ -128,7 +128,6 @@ impl ReleasedSegments {
         loop {
             let mut batch_count = 0usize;
             let batch_result = {
-                let _bg = crate::driver_gate::enter_background("vmm_release");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                 let mut batch_res = Ok(());
                 for item in drained.by_ref().take(RELEASE_DRIVER_BATCH) {

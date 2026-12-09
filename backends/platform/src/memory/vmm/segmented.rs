@@ -386,7 +386,6 @@ impl SegmentedMapping {
             let runs = coalesce_unmap_runs_indexed(spans, UNMAP_CHUNK_BYTES);
             let mut unmapped_indices = Vec::new();
             for (addr, bytes, tags) in runs {
-                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[addr, addr + bytes)` is a contiguous run mapped by this mapping.
                 driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")?;
@@ -528,7 +527,6 @@ impl SegmentedMapping {
         let mut unmapped_indices: Vec<usize> = Vec::with_capacity(unique.len());
         for (address, bytes, tags) in runs {
             let unmapped = {
-                let _bg = crate::driver_gate::enter_background("vmm_unmap");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                 // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
                 driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")

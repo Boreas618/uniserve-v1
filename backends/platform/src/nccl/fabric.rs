@@ -387,14 +387,12 @@ fn defer_retired_carved(
                     if reclaim::discarding() {
                         return local;
                     }
-                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside `carved.team`.
                     local = local
                         .and(driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"));
                 }
                 if !reclaim::discarding() {
-                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: all slices of `carved.team` were unmapped above.
                     local = local.and(driver.check(
@@ -750,7 +748,6 @@ impl FabricTeam {
         let unmap_all = |addrs: &[u64]| {
             let _ = in_context(first_ctx, |driver| {
                 for &addr in addrs {
-                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: every address in `addrs` was mapped for `gran` bytes above.
                     let _ = unsafe { driver.mem_unmap(addr, gran) };
@@ -923,8 +920,6 @@ impl Drop for FabricTeam {
                         if reclaim::discarding() {
                             return local;
                         }
-                        let _background =
-                            crate::driver_gate::enter_background("fabric_vmm_teardown");
                         let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                         // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside
                         // `carved.team` mapped in `carve_unlocked`.
@@ -933,8 +928,6 @@ impl Drop for FabricTeam {
                         );
                     }
                     if !reclaim::discarding() {
-                        let _background =
-                            crate::driver_gate::enter_background("fabric_vmm_teardown");
                         let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                         // SAFETY: all slices of `carved.team` were unmapped above.
                         local = local.and(driver.check(
@@ -967,8 +960,6 @@ impl Drop for FabricTeam {
                             if reclaim::discarding() {
                                 return local;
                             }
-                            let _background =
-                                crate::driver_gate::enter_background("fabric_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                             // SAFETY: `[addr, addr + bytes)` is a mapped chunk of `mc_base`.
                             local = local.and(
@@ -977,8 +968,6 @@ impl Drop for FabricTeam {
                             );
                         }
                         if !reclaim::discarding() {
-                            let _background =
-                                crate::driver_gate::enter_background("fabric_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                             // SAFETY: `mc_base` was reserved for `arena_bytes`.
                             local = local.and(driver.check(
@@ -993,8 +982,6 @@ impl Drop for FabricTeam {
                         if reclaim::discarding() {
                             return local;
                         }
-                        let _background =
-                            crate::driver_gate::enter_background("fabric_vmm_teardown");
                         let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
                         // SAFETY: this device bound `[offset, offset + bytes)` onto `mc_handle`.
                         local = local.and(driver.check(
@@ -1015,7 +1002,8 @@ impl Drop for FabricTeam {
             }
 
             // 3. Release all physical handles (local + imported remote references) in bounded
-            // batches under `enter_background()` + `driver_gate`, then drop `mc_handle` so
+            // batches under `driver_gate::enter_driver_op` (never `BACKGROUND_LANE` so teardown
+            // cannot deadlock against allocators), then drop `mc_handle` so
             // `OwnedAllocationHandle::drop` releases it after every unbind.
             if !reclaim::discarding() {
                 let all_handles: Vec<u64> = phys_handles
@@ -1029,8 +1017,6 @@ impl Drop for FabricTeam {
                         if reclaim::discarding() {
                             return local;
                         }
-                        let _background =
-                            crate::driver_gate::enter_background("fabric_vmm_teardown");
                         let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                         for &handle in chunk {
                             // SAFETY: owned by this process and unbound/unmapped above.
@@ -1106,13 +1092,11 @@ impl Drop for BoundLocal {
                     self.gran,
                     UNMAP_CHUNK_GRANULES,
                 ) {
-                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: `[addr, addr + bytes)` was mapped inside `mc_base`.
                     let _ = unsafe { driver.mem_unmap(addr, bytes) };
                 }
                 {
-                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `arena_bytes`.
                     let _ = unsafe { driver.mem_address_free(self.mc_base, self.arena_bytes) };
@@ -1123,7 +1107,6 @@ impl Drop for BoundLocal {
                 for (offset, bytes) in
                     unmap_chunk_runs(0, self.bound_granules, self.gran, UNMAP_CHUNK_GRANULES)
                 {
-                    let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
                     // SAFETY: granules `[0 .. bound_granules)` were bound onto `mc_handle`.
                     let _ = unsafe {
@@ -1553,7 +1536,6 @@ fn rendezvous_fabric(
             global_gran,
             UNMAP_CHUNK_GRANULES,
         ) {
-            let _background = crate::driver_gate::enter_background("fabric_vmm_teardown");
             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
             // SAFETY: `[addr, addr + bytes)` is a contiguous prefix mapped immediately above.
             let _ = unsafe { driver.mem_unmap(addr, bytes) };

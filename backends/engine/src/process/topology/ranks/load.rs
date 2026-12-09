@@ -2083,17 +2083,16 @@ fn plan_load(
     let mut used = crate::runner::graphs::FirstUses::new();
     let mut reached = std::collections::HashMap::new();
     let mut planned = ops::plan::Planned::default();
-    // Route native planning walks through the process-wide serving-priority background lane so
-    // multiple local ranks share cached plans without RM-lock pile-ups and defer immediately to
-    // live serving collective submissions via condvar notification (zero blind sleep).
+    // Do NOT hold `driver_gate::enter_background` across `graphs.plan`: workspace growth inside
+    // `VirtualPool` calls `StorageClient::reserve_tag` (a blocking Storage Server RPC that may
+    // trigger in-process `SwitchReclaim`). Each short native plan invocation inside `ops::plan`
+    // acquires `enter_plan` + `enter_driver_op` around the C++ call alone, yielding to live
+    // serving collectives without blocking reclaim.
     for bucket in &buckets {
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
-        let cost = {
-            let _background = platform::driver_gate::enter_background("load_plan");
-            graphs
-                .plan(&runner, bucket, kernels)
-                .with_context(|| format!("planning bucket {bucket} at the rank's load"))?
-        };
+        let cost = graphs
+            .plan(&runner, bucket, kernels)
+            .with_context(|| format!("planning bucket {bucket} at the rank's load"))?;
         // The walk's time holds the plan entries' host work and their runs; the runs' own
         // share is `run_ms`.
         tracing::info!(
