@@ -710,6 +710,25 @@ pub(crate) fn in_capture() -> bool {
     LOCK_STATE.get().in_capture()
 }
 
+/// Runs a native host-side planning callback (`hlse_plan`) under Tier-1 capture/plan mutual
+/// exclusion (skipped for scratchless read-only workspace queries already inside stream capture),
+/// yielding once to any active foreground [`enter_collective_submit`] before entry without holding
+/// Tier-2 [`enter_driver_op`] across the callback.
+///
+/// Native planning callbacks (e.g. cuBLASLt heuristic benchmarking) can run for tens of
+/// milliseconds on a non-blocking planning stream; holding `enter_driver_op` across the entire
+/// callback stalls every live serving rank at `collective_submit` without preventing any real
+/// deadlock. Stream-capture mutual exclusion remains strictly enforced by [`enter_plan`].
+#[track_caller]
+pub(crate) fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
+    let needs_plan_gate = has_scratch || !in_capture();
+    let _plan_gate = needs_plan_gate.then(|| enter_plan("ops_plan"));
+    if needs_plan_gate {
+        let _ = GATE.wait_serving_idle(None);
+    }
+    call()
+}
+
 /// RAII guard for a driver-syncing CUDA call obtained via [`enter_driver_op`].
 ///
 /// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it.
@@ -1490,5 +1509,66 @@ mod tests {
         let single = super::StepBarrier::new(1);
         single.arrive(10);
         assert_eq!(single.state.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn run_plan_gated_does_not_block_collective_submit_while_keeping_capture_exclusion() {
+        // 1. While a long-running native plan callback executes inside `run_plan_gated(true, ..)`,
+        //    foreground `enter_collective_submit` / `exit_collective_submit` must proceed
+        //    immediately without blocking on `ops_plan`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let plan_thread = thread::spawn(move || {
+            super::run_plan_gated(true, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                42_u32
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        let (submit_done_tx, submit_done_rx) = std::sync::mpsc::sync_channel(1);
+        let submit_thread = thread::spawn(move || {
+            super::enter_collective_submit();
+            super::exit_collective_submit();
+            submit_done_tx.send(()).unwrap();
+        });
+        assert!(
+            submit_done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "collective_submit must not block while run_plan_gated is active"
+        );
+        submit_thread.join().unwrap();
+
+        // 2. While `run_plan_gated(true, ..)` is still held, a concurrent `enter_capture()` must
+        //    remain strictly excluded until the plan callback returns.
+        let capture_entered = Arc::new(AtomicBool::new(false));
+        let capture_entered_c = Arc::clone(&capture_entered);
+        let (cap_started_tx, cap_started_rx) = std::sync::mpsc::sync_channel(1);
+        let capture_thread = thread::spawn(move || {
+            cap_started_tx.send(()).unwrap();
+            let _cap = super::enter_capture();
+            capture_entered_c.store(true, Ordering::Release);
+            // 3. A scratchless workspace query already inside stream capture must not self-block.
+            let nested = super::run_plan_gated(false, || 7_u32);
+            assert_eq!(nested, 7);
+        });
+        cap_started_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::lock(&super::CAPTURE_PLAN_GATE.state).gate.waiters_a == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "capture waiter did not block behind active run_plan_gated"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !capture_entered.load(Ordering::Acquire),
+            "enter_capture must remain mutually exclusive with active run_plan_gated"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(plan_thread.join().unwrap(), 42);
+        capture_thread.join().unwrap();
+        assert!(capture_entered.load(Ordering::Acquire));
     }
 }
