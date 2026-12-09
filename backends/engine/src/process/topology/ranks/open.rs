@@ -379,6 +379,13 @@ fn initial_dual_targets(
     }
 }
 
+/// Initial leading step-page VMM chunks to back during `Arena::open`: `Some(1)` (one
+/// [`STEP_CHUNK_SLOTS`]-slot chunk) whenever a rank opens beside a live predecessor, replaces a
+/// predecessor, or starts on standby, and `None` (all chunks) on a cold start.
+fn initial_step_chunks(standing_by: bool, replaces: bool, coexisting: bool) -> Option<usize> {
+    (standing_by || replaces || coexisting).then_some(1)
+}
+
 /// Computes initial `held` units for a single-arena (`ro_spec.is_none()`) rank in [`open_rank`].
 fn initial_single_held(
     units: u32,
@@ -662,11 +669,15 @@ fn open_rank(
     check_open_alive()?;
     let stream = Stream::with_serving_priority(device)
         .with_context(|| format!("creating device {}'s serving stream", device.0))?;
-    // The arena's step pages lie after its region's memory in the same view.
+    // The arena's step pages lie after its region's memory in the same view. Coexisting,
+    // replacement, and standby opens reserve full step-page VA while mapping only the first chunk
+    // up front, freeing tens of GiB per GPU for open and pre-cutover KV growth.
+    let initial_steps = initial_step_chunks(standing_by, rank.replaces, coexisting);
     let cache = KvStorage::open_with_rw(
         cache_config,
         initial_rw_segments,
         defer_shared_prefix,
+        initial_steps,
         (device, &kv_peers, epoch),
         &*client,
         &stream,
@@ -1821,5 +1832,12 @@ mod tests {
             initial_single_held(805, 1, 63, SLAB_128M, true, (true, false, true)),
             0
         );
+
+        // Initial step-page chunk cap: full mapping on cold start, single leading chunk whenever
+        // coexisting, replacing, or standing by.
+        assert_eq!(initial_step_chunks(false, false, false), None);
+        assert_eq!(initial_step_chunks(false, false, true), Some(1));
+        assert_eq!(initial_step_chunks(false, true, false), Some(1));
+        assert_eq!(initial_step_chunks(true, false, false), Some(1));
     }
 }

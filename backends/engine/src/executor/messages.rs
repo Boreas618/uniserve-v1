@@ -303,6 +303,9 @@ pub(crate) enum DataOperation {
         region: u8,
         demand_segments: u32,
     },
+    /// Maps trailing unmapped chunked VMM step-page chunks (`column = 1`) into available GPU room
+    /// off worker threads (`WeightBinding::grow_step_pages`). Returns total chunks newly mapped.
+    GrowStepPages { coexisting_warm: bool },
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -484,6 +487,8 @@ pub(crate) enum OperatedReply {
     Unit,
     /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
+    /// Unsigned count reply (`GrowStepPages`).
+    Count(u32),
     /// CUDA device ordinals freed by segment release (`ReleaseSegments`).
     Devices(Vec<u32>),
     /// Per-rank KV segment tables (`CreateSegments`, `SegmentTables`, `Sleep`).
@@ -517,6 +522,7 @@ impl OperatedReply {
         match self {
             Self::Unit => "unit",
             Self::Bool(_) => "bool",
+            Self::Count(_) => "count",
             Self::Devices(_) => "devices",
             Self::Tables(_) => "tables",
             Self::Places(_) => "places",
@@ -1030,6 +1036,9 @@ mod link_tests {
                 groups,
                 region: 6,
                 demand_segments: 4096,
+            },
+            DataOperation::GrowStepPages {
+                coexisting_warm: true,
             },
             DataOperation::Sleep,
             DataOperation::SuspendGraphs,
