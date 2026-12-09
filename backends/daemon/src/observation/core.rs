@@ -42,7 +42,7 @@ pub const SUBMITTER: &str = "submitter";
 const STALE_BITS: u64 = f64::NAN.to_bits();
 
 /// Number of live monotonic counter slots tracked per local scheduler [`AtomicPage`].
-pub(super) const LIVE_COUNTER_COUNT: usize = 6;
+pub(super) const LIVE_COUNTER_COUNT: usize = 10;
 
 /// Monotonic counters backed by a local scheduler's [`AtomicPage`], indexed `0..LIVE_COUNTER_COUNT`.
 pub(super) const LIVE_COUNTERS: [(usize, &str); LIVE_COUNTER_COUNT] = [
@@ -60,6 +60,19 @@ pub(super) const LIVE_COUNTERS: [(usize, &str); LIVE_COUNTER_COUNT] = [
     (
         live::PREEMPTED_REQUESTS,
         "hlse_scheduler_preempted_requests_total",
+    ),
+    (
+        live::SPEC_VERIFY_COMMITTED_TOKENS,
+        "hlse_spec_verify_committed_tokens_total",
+    ),
+    (live::SPEC_VERIFY_ROWS, "hlse_spec_verify_rows_total"),
+    (
+        live::SPEC_VERIFY_ACCEPTED_TOKENS,
+        "hlse_spec_verify_accepted_tokens_total",
+    ),
+    (
+        live::SPEC_VERIFY_DRAFT_TOKENS,
+        "hlse_spec_verify_draft_tokens_total",
     ),
 ];
 
@@ -87,7 +100,7 @@ const HISTORY_TRY_DRAIN_THRESHOLD: usize = 4096;
 /// Maximum ops drained during one non-blocking hot-writer `try_lock` pass.
 const HISTORY_TRY_DRAIN_BUDGET: usize = 512;
 
-/// Returns the index in [`LIVE_COUNTERS`] if `name` is one of the 6 live-page counter metrics.
+/// Returns the index in [`LIVE_COUNTERS`] if `name` is one of the live-page counter metrics.
 pub(super) fn live_counter_index(name: &str) -> Option<usize> {
     LIVE_COUNTERS.iter().position(|&(_, metric)| metric == name)
 }
