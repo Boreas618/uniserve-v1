@@ -5,6 +5,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::handle::{
     HandleType, OwnedAllocationHandle, Protection, default_import_workers, import_descriptors,
@@ -247,6 +248,224 @@ fn compute_dual_layout(
     Ok((plans, kernel_total, rw_total))
 }
 
+/// One segment's immutable layout and atomically updated mapped byte length inside a [`DualView`].
+struct DualViewSegment {
+    kernel_offset: usize,
+    rw_offset: Option<usize>,
+    reserved: usize,
+    kind: SegmentKind,
+    /// Currently mapped byte count (`0` when unmapped; `1..=reserved` when mapped).
+    /// Stored with `Release` after `cuMemMap` + `cuMemSetAccess` commit, and cleared to `0`
+    /// before `cuMemUnmap` runs.
+    mapped: AtomicUsize,
+}
+
+/// Shared lock-free geometry and residency table read by both [`DualMapping`] and [`DualView`].
+struct DualViewInner {
+    rw_address: Option<u64>,
+    segments: Box<[DualViewSegment]>,
+}
+
+impl DualViewInner {
+    fn from_plans(rw_address: Option<u64>, plans: &[DualSegmentPlan]) -> Self {
+        let segments = plans
+            .iter()
+            .map(|plan| DualViewSegment {
+                kernel_offset: plan.kernel_offset,
+                rw_offset: plan.rw_offset,
+                reserved: plan.reserved,
+                kind: plan.kind,
+                mapped: AtomicUsize::new(0),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            rw_address,
+            segments,
+        }
+    }
+
+    fn set_mapped(&self, index: usize, bytes: usize) {
+        if let Some(seg) = self.segments.get(index) {
+            seg.mapped.store(bytes, Ordering::Release);
+        }
+    }
+
+    fn clear_all(&self) {
+        for seg in &self.segments {
+            seg.mapped.store(0, Ordering::Release);
+        }
+    }
+
+    fn is_mapped(&self, index: usize) -> bool {
+        self.segments
+            .get(index)
+            .is_some_and(|seg| seg.mapped.load(Ordering::Acquire) > 0)
+    }
+
+    /// Pure lock-free span resolver translating `[kernel_offset, kernel_offset + bytes)` into an
+    /// `rw_range` offset and length, verifying every touched segment is a mapped
+    /// [`SegmentKind::DualReadOnly`] segment contiguous in both `kernel_range` and `rw_range`.
+    fn resolve_write_span_offsets(&self, kernel_offset: u64, bytes: u64) -> Result<(u64, usize)> {
+        let end = kernel_offset
+            .checked_add(bytes)
+            .ok_or_else(|| Error::invalid("write span offset overflows"))?;
+        let len = usize::try_from(bytes)
+            .map_err(|_| Error::invalid("write span larger than address space"))?;
+
+        // `segments` is strictly sorted and contiguous by ascending `kernel_offset` (`reserved > 0`),
+        // so binary search locates the unique segment covering `kernel_offset` in O(log N).
+        let idx = self.segments.partition_point(|seg| {
+            (seg.kernel_offset as u64).saturating_add(seg.reserved as u64) <= kernel_offset
+        });
+        let start_idx = (idx < self.segments.len()
+            && kernel_offset >= self.segments[idx].kernel_offset as u64
+            && kernel_offset
+                < (self.segments[idx].kernel_offset as u64)
+                    .saturating_add(self.segments[idx].reserved as u64))
+        .then_some(idx)
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "kernel offset {kernel_offset:#x} lies outside the dual mapping"
+            ))
+        })?;
+
+        let first = &self.segments[start_idx];
+        if first.kind != SegmentKind::DualReadOnly {
+            return Err(Error::invalid(format!(
+                "segment {start_idx} has role {:?}, not DualReadOnly",
+                first.kind
+            )));
+        }
+        let first_mapped = first.mapped.load(Ordering::Acquire);
+        if first_mapped == 0 {
+            return Err(Error::invalid(format!("segment {start_idx} is not mapped")));
+        }
+        let first_rw = first.rw_offset.ok_or_else(|| {
+            Error::invalid(format!("segment {start_idx} has no write alias offset"))
+        })?;
+        let first_mapped_end = first.kernel_offset as u64 + first_mapped as u64;
+        if kernel_offset >= first_mapped_end && !(bytes == 0 && kernel_offset == first_mapped_end) {
+            return Err(Error::invalid(format!(
+                "kernel offset {kernel_offset:#x} lies in the unmapped tail of segment {start_idx}"
+            )));
+        }
+
+        let delta = kernel_offset - first.kernel_offset as u64;
+        let rw_offset = first_rw as u64 + delta;
+        if bytes == 0 || end <= first_mapped_end {
+            return Ok((rw_offset, len));
+        }
+
+        // Spans past `start_idx`: verify every covered segment is mapped `DualReadOnly` and
+        // contiguous in both `kernel_range` and `rw_range`.
+        if first_mapped != first.reserved {
+            return Err(Error::invalid(format!(
+                "write span crosses the unmapped tail of partially mapped segment {start_idx}"
+            )));
+        }
+        let mut prev_kernel_end = first_mapped_end;
+        let mut prev_rw_end = first_rw as u64 + first_mapped as u64;
+        for (idx, seg) in self.segments.iter().enumerate().skip(start_idx + 1) {
+            if seg.kind != SegmentKind::DualReadOnly {
+                return Err(Error::invalid(format!(
+                    "write span crosses non-DualReadOnly segment {idx} ({:?})",
+                    seg.kind
+                )));
+            }
+            let seg_mapped = seg.mapped.load(Ordering::Acquire);
+            if seg_mapped == 0 {
+                return Err(Error::invalid(format!(
+                    "write span crosses unmapped segment {idx}"
+                )));
+            }
+            let seg_kernel = seg.kernel_offset as u64;
+            let seg_rw = seg
+                .rw_offset
+                .ok_or_else(|| Error::invalid(format!("segment {idx} has no write alias offset")))?
+                as u64;
+            if seg_kernel != prev_kernel_end || seg_rw != prev_rw_end {
+                return Err(Error::invalid(format!(
+                    "write span crosses a discontinuity before segment {idx}"
+                )));
+            }
+            let seg_mapped_end = seg_kernel + seg_mapped as u64;
+            if end <= seg_mapped_end {
+                return Ok((rw_offset, len));
+            }
+            if seg_mapped != seg.reserved {
+                return Err(Error::invalid(format!(
+                    "write span crosses the unmapped tail of partially mapped segment {idx}"
+                )));
+            }
+            prev_kernel_end = seg_mapped_end;
+            prev_rw_end = seg_rw + seg_mapped as u64;
+        }
+
+        Err(Error::invalid(format!(
+            "write span [{kernel_offset:#x}, {end:#x}) reaches past the dual mapping"
+        )))
+    }
+
+    /// Base-private [`Lease<ReadWrite>`] for `[kernel_offset, kernel_offset + bytes)`, sharing
+    /// `owner`.
+    ///
+    /// # Safety
+    ///
+    /// `owner` must keep the parent [`DualMapping`] alive for at least as long as any clone of
+    /// `owner` exists.
+    unsafe fn write_lease_at_with<T: Any + Send + Sync>(
+        &self,
+        owner: Arc<T>,
+        kernel_offset: u64,
+        bytes: u64,
+    ) -> Result<Lease<ReadWrite>> {
+        let rw_base = self
+            .rw_address
+            .ok_or_else(|| Error::invalid("dual mapping holds no write alias"))?;
+        let (rw_offset, len) = self.resolve_write_span_offsets(kernel_offset, bytes)?;
+        let range = DeviceRange::new(DevicePtr::from_address(rw_base + rw_offset), len);
+        // SAFETY: `range` lies inside mapped contiguous `DualReadOnly` segments of `rw_range`,
+        // and `owner` keeps the backing `DualMapping` alive for every clone of this lease.
+        Ok(unsafe { Lease::<ReadWrite>::new_read_write(owner, range) })
+    }
+}
+
+/// Lock-free read view of a [`DualMapping`]'s immutable VA geometry and atomically updated
+/// per-segment residency.
+///
+/// Allows foreground workers to resolve base-private [`Lease<ReadWrite>`] write aliases and query
+/// [`Self::is_mapped`] without acquiring the mutex guarding background VMM driver mutations.
+#[derive(Clone)]
+pub struct DualView {
+    inner: Arc<DualViewInner>,
+}
+
+impl DualView {
+    /// Whether segment `index` currently has physical storage mapped.
+    pub fn is_mapped(&self, index: usize) -> bool {
+        self.inner.is_mapped(index)
+    }
+
+    /// Base-private [`Lease<ReadWrite>`] for `[kernel_offset, kernel_offset + bytes)`, sharing
+    /// `owner`, resolved lock-free against the mapping's immutable VA layout and atomic segment
+    /// residency table.
+    ///
+    /// # Safety
+    ///
+    /// `owner` must keep the parent [`DualMapping`] alive for at least as long as any clone of
+    /// `owner` exists (for example, `Arc<Storage>` holding `Mutex<DualMappingState>`).
+    pub unsafe fn write_lease_at_with<T: Any + Send + Sync>(
+        &self,
+        owner: Arc<T>,
+        kernel_offset: u64,
+        bytes: u64,
+    ) -> Result<Lease<ReadWrite>> {
+        // SAFETY: forwarded from caller.
+        unsafe { self.inner.write_lease_at_with(owner, kernel_offset, bytes) }
+    }
+}
+
 /// One segment's runtime state inside a [`DualMapping`].
 struct DualSegment {
     kernel_offset: usize,
@@ -266,112 +485,6 @@ struct DualSegment {
     /// Permission-map region for this segment's base-private writable alias (present for mapped
     /// [`SegmentKind::DualReadOnly`] segments).
     rw_region: Option<Region>,
-}
-
-/// Pure span resolver translating `[kernel_offset, kernel_offset + bytes)` into an `rw_range`
-/// offset and length, verifying every touched segment is a mapped [`SegmentKind::DualReadOnly`]
-/// segment contiguous in both `kernel_range` and `rw_range`.
-fn resolve_write_span_offsets(
-    segments: &[DualSegment],
-    kernel_offset: u64,
-    bytes: u64,
-) -> Result<(u64, usize)> {
-    let end = kernel_offset
-        .checked_add(bytes)
-        .ok_or_else(|| Error::invalid("write span offset overflows"))?;
-    let len = usize::try_from(bytes)
-        .map_err(|_| Error::invalid("write span larger than address space"))?;
-
-    // `segments` is strictly sorted and contiguous by ascending `kernel_offset` (`reserved > 0`),
-    // so binary search locates the unique segment covering `kernel_offset` in O(log N) instead of
-    // linearly scanning thousands of VMM segments on every publish copy.
-    let idx = segments.partition_point(|seg| {
-        (seg.kernel_offset as u64).saturating_add(seg.reserved as u64) <= kernel_offset
-    });
-    let start_idx = (idx < segments.len()
-        && kernel_offset >= segments[idx].kernel_offset as u64
-        && kernel_offset
-            < (segments[idx].kernel_offset as u64).saturating_add(segments[idx].reserved as u64))
-    .then_some(idx)
-    .ok_or_else(|| {
-        Error::invalid(format!(
-            "kernel offset {kernel_offset:#x} lies outside the dual mapping"
-        ))
-    })?;
-
-    let first = &segments[start_idx];
-    if first.kind != SegmentKind::DualReadOnly {
-        return Err(Error::invalid(format!(
-            "segment {start_idx} has role {:?}, not DualReadOnly",
-            first.kind
-        )));
-    }
-    if first.backing.is_none() {
-        return Err(Error::invalid(format!("segment {start_idx} is not mapped")));
-    }
-    let first_rw = first
-        .rw_offset
-        .ok_or_else(|| Error::invalid(format!("segment {start_idx} has no write alias offset")))?;
-    let first_mapped_end = first.kernel_offset as u64 + first.mapped as u64;
-    if kernel_offset >= first_mapped_end && !(bytes == 0 && kernel_offset == first_mapped_end) {
-        return Err(Error::invalid(format!(
-            "kernel offset {kernel_offset:#x} lies in the unmapped tail of segment {start_idx}"
-        )));
-    }
-
-    let delta = kernel_offset - first.kernel_offset as u64;
-    let rw_offset = first_rw as u64 + delta;
-    if bytes == 0 || end <= first_mapped_end {
-        return Ok((rw_offset, len));
-    }
-
-    // Spans past `start_idx`: verify every covered segment is mapped `DualReadOnly` and
-    // contiguous in both `kernel_range` and `rw_range`.
-    if first.mapped != first.reserved {
-        return Err(Error::invalid(format!(
-            "write span crosses the unmapped tail of partially mapped segment {start_idx}"
-        )));
-    }
-    let mut prev_kernel_end = first_mapped_end;
-    let mut prev_rw_end = first_rw as u64 + first.mapped as u64;
-    for (idx, seg) in segments.iter().enumerate().skip(start_idx + 1) {
-        if seg.kind != SegmentKind::DualReadOnly {
-            return Err(Error::invalid(format!(
-                "write span crosses non-DualReadOnly segment {idx} ({:?})",
-                seg.kind
-            )));
-        }
-        if seg.backing.is_none() {
-            return Err(Error::invalid(format!(
-                "write span crosses unmapped segment {idx}"
-            )));
-        }
-        let seg_kernel = seg.kernel_offset as u64;
-        let seg_rw = seg
-            .rw_offset
-            .ok_or_else(|| Error::invalid(format!("segment {idx} has no write alias offset")))?
-            as u64;
-        if seg_kernel != prev_kernel_end || seg_rw != prev_rw_end {
-            return Err(Error::invalid(format!(
-                "write span crosses a discontinuity before segment {idx}"
-            )));
-        }
-        let seg_mapped_end = seg_kernel + seg.mapped as u64;
-        if end <= seg_mapped_end {
-            return Ok((rw_offset, len));
-        }
-        if seg.mapped != seg.reserved {
-            return Err(Error::invalid(format!(
-                "write span crosses the unmapped tail of partially mapped segment {idx}"
-            )));
-        }
-        prev_kernel_end = seg_mapped_end;
-        prev_rw_end = seg_rw + seg.mapped as u64;
-    }
-
-    Err(Error::invalid(format!(
-        "write span [{kernel_offset:#x}, {end:#x}) reaches past the dual mapping"
-    )))
 }
 
 /// Unmapped physical segment parked in [`DualMapping`]'s shared free pool for zero-allocation
@@ -447,6 +560,8 @@ pub struct DualMapping {
     rw_address: Option<u64>,
     /// Devices granted access to `kernel_range` (`device` first).
     access: Vec<DeviceId>,
+    /// Lock-free geometry and per-segment mapped-byte table kept in exact sync with `segments`.
+    view: Arc<DualViewInner>,
     segments: Vec<DualSegment>,
     /// Unmapped physical handles parked in the shared free pool (zero VA mapping cost; `front`
     /// serves low-ordinal `ImmutableArena` slots and `back` serves high-ordinal `MutableArena`).
@@ -500,6 +615,7 @@ impl DualMapping {
             None => (None, None),
         };
 
+        let view = Arc::new(DualViewInner::from_plans(rw_address, &plans));
         let mut segments: Vec<DualSegment> = Vec::with_capacity(plans.len());
         for plan in plans {
             let kernel_region = if plan.kind == SegmentKind::Guard {
@@ -544,11 +660,21 @@ impl DualMapping {
             kernel_bytes,
             rw_address,
             access: devices,
+            view,
             segments,
             parked: VecDeque::new(),
             rw_range,
             kernel_range,
         })
+    }
+
+    /// Lock-free read view of this mapping's immutable VA geometry and atomic per-segment
+    /// residency, allowing foreground callers to resolve [`Lease<ReadWrite>`] and [`Self::is_mapped`]
+    /// without blocking behind VMM driver calls.
+    pub fn view(&self) -> DualView {
+        DualView {
+            inner: Arc::clone(&self.view),
+        }
     }
 
     /// The device owning this mapping.
@@ -1390,13 +1516,8 @@ impl DualMapping {
         kernel_offset: u64,
         bytes: u64,
     ) -> Result<Lease<ReadWrite>> {
-        let rw_base = self
-            .rw_address
-            .ok_or_else(|| Error::invalid("dual mapping holds no write alias"))?;
-        let (rw_offset, len) = resolve_write_span_offsets(&self.segments, kernel_offset, bytes)?;
-        let range = DeviceRange::new(DevicePtr::from_address(rw_base + rw_offset), len);
-        // SAFETY: `range` lies inside mapped contiguous `DualReadOnly` segments of `rw_range`.
-        Ok(unsafe { Lease::<ReadWrite>::new_read_write(owner, range) })
+        // SAFETY: forwarded from caller.
+        unsafe { self.view.write_lease_at_with(owner, kernel_offset, bytes) }
     }
 
     /// Validates that segment `index` exists, is not a [`SegmentKind::Guard`] hole, and is not
@@ -1692,7 +1813,8 @@ impl DualMapping {
             }
         }
 
-        // Phase 4: commit all staged entries into `self.segments` and record trace mappings.
+        // Phase 4: commit all staged entries into `self.segments`, publish residency into the
+        // lock-free `view` (strictly after `cuMemSetAccess`), and record trace mappings.
         for item in staged {
             let seg = &mut self.segments[item.index];
             seg.mapped = item.bytes;
@@ -1700,6 +1822,7 @@ impl DualMapping {
             seg.reservation = item.reservation;
             seg.kernel_region = Some(item.kernel_region);
             seg.rw_region = item.rw_region;
+            self.view.set_mapped(item.index, item.bytes);
             if let Some((_, rw_addr)) = item.rw_target {
                 crate::trace::map(crate::trace::Range::Address(rw_addr));
             }
@@ -1735,6 +1858,12 @@ impl DualMapping {
             } else {
                 has_rw.push(false);
             }
+        }
+
+        // Hide unmapping segments from lock-free `DualView` readers BEFORE calling `cuMemUnmap`
+        // so concurrent callers never mint a write lease for an address range being torn down.
+        for &index in authorized {
+            self.view.set_mapped(index, 0);
         }
 
         let mut rw_unmapped = vec![false; authorized.len()];
@@ -1818,6 +1947,9 @@ impl DualMapping {
                         reservation,
                     });
                 }
+            } else if !kernel_unmapped[pos] && (!has_rw[pos] || !rw_unmapped[pos]) {
+                // Neither alias unmapped (driver refused `cuMemUnmap`): restore lock-free view.
+                self.view.set_mapped(index, seg.mapped);
             }
         }
 
@@ -1876,6 +2008,7 @@ impl DualMapping {
 
 impl Drop for DualMapping {
     fn drop(&mut self) {
+        self.view.clear_all();
         if reclaim::discarding() {
             return;
         }
@@ -2032,9 +2165,10 @@ mod tests {
         assert_eq!(arena[3].rw_offset, None);
     }
 
-    /// Verifies `resolve_write_span_offsets` maps single-segment and cross-segment `DualReadOnly`
-    /// spans to exact `rw_range` offsets while rejecting guards, `ReadWrite` segments, unmapped
-    /// segments, and discontinuities.
+    /// Verifies `DualView` resolves single-segment and cross-segment `DualReadOnly` spans
+    /// lock-free while rejecting guards, `ReadWrite` segments, unmapped segments, and
+    /// discontinuities, and progresses concurrently while a background thread holds an outer
+    /// mutation mutex (simulating a blocked VMM driver call).
     #[test]
     fn write_span_resolver_allows_contiguous_dual_runs_and_rejects_guards_or_gaps() {
         let g = 2 << 20;
@@ -2050,55 +2184,94 @@ mod tests {
         )
         .unwrap();
 
-        // Synthetic mapped backing using handle 0 (never passed to driver on drop).
-        let fake_mapped = || {
-            // SAFETY: handle 0 is explicitly ignored in `OwnedAllocationHandle::drop`.
-            Some(SegmentBacking::Owned(Arc::new(unsafe {
-                OwnedAllocationHandle::from_raw(0)
-            })))
+        let rw_base = 0x1_0000_0000_u64;
+        let inner = Arc::new(DualViewInner::from_plans(Some(rw_base), &plans));
+        for (idx, plan) in plans.iter().enumerate() {
+            if plan.kind != SegmentKind::Guard {
+                inner.set_mapped(idx, plan.reserved);
+            }
+        }
+        let view = DualView {
+            inner: Arc::clone(&inner),
         };
 
-        let mut segs: Vec<DualSegment> = plans
-            .into_iter()
-            .map(|p| DualSegment {
-                kernel_offset: p.kernel_offset,
-                rw_offset: p.rw_offset,
-                reserved: p.reserved,
-                mapped: p.reserved,
-                kind: p.kind,
-                kernel_protection: Protection::ReadOnly,
-                backing: (p.kind != SegmentKind::Guard).then(fake_mapped).flatten(),
-                reservation: None,
-                kernel_region: None,
-                rw_region: None,
-            })
-            .collect();
-
         // Straddling seg 0 and seg 1 (both DualReadOnly, contiguous in kernel and rw).
-        let (rw_off, len) = resolve_write_span_offsets(&segs, (g - 4096) as u64, 8192).unwrap();
+        let (rw_off, len) = inner
+            .resolve_write_span_offsets((g - 4096) as u64, 8192)
+            .unwrap();
         assert_eq!(rw_off, (2 * g - 4096) as u64);
         assert_eq!(len, 8192);
 
         // Segment 3 (DualReadOnly after Guard) resolves to its own guarded rw offset.
-        let (rw_off3, len3) =
-            resolve_write_span_offsets(&segs, (3 * g + 256) as u64, 1024).unwrap();
+        let (rw_off3, len3) = inner
+            .resolve_write_span_offsets((3 * g + 256) as u64, 1024)
+            .unwrap();
         assert_eq!(rw_off3, (4 * g + 256) as u64);
         assert_eq!(len3, 1024);
 
         // Crossing into Guard (seg 2) fails.
-        assert!(resolve_write_span_offsets(&segs, (2 * g - 64) as u64, 128).is_err());
+        assert!(
+            inner
+                .resolve_write_span_offsets((2 * g - 64) as u64, 128)
+                .is_err()
+        );
         // Starting inside Guard fails.
-        assert!(resolve_write_span_offsets(&segs, (2 * g) as u64, 64).is_err());
+        assert!(
+            inner
+                .resolve_write_span_offsets((2 * g) as u64, 64)
+                .is_err()
+        );
         // Starting inside ReadWrite (seg 4) fails.
-        assert!(resolve_write_span_offsets(&segs, (4 * g) as u64, 64).is_err());
-        // Crossing into unmapped seg 1 fails.
-        segs[1].backing = None;
-        assert!(resolve_write_span_offsets(&segs, (g - 4096) as u64, 8192).is_err());
-        // Within seg 0 alone still succeeds.
+        assert!(
+            inner
+                .resolve_write_span_offsets((4 * g) as u64, 64)
+                .is_err()
+        );
+
+        // Unmapping seg 1 atomically rejects straddling spans while seg 0 stays lock-free.
+        assert!(view.is_mapped(1));
+        inner.set_mapped(1, 0);
+        assert!(!view.is_mapped(1));
+        assert!(
+            inner
+                .resolve_write_span_offsets((g - 4096) as u64, 8192)
+                .is_err()
+        );
         assert_eq!(
-            resolve_write_span_offsets(&segs, 0, g as u64).unwrap(),
+            inner.resolve_write_span_offsets(0, g as u64).unwrap(),
             (g as u64, g)
         );
+
+        // Verify foreground `DualView::write_lease_at_with` and `is_mapped` progress immediately
+        // while another thread holds an outer VMM mutation mutex.
+        let vmm_mutex = Arc::new(std::sync::Mutex::new(()));
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let vmm_bg = Arc::clone(&vmm_mutex);
+        let bg = std::thread::spawn(move || {
+            let _guard = vmm_bg.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let view_fg = view.clone();
+        let owner = Arc::new(());
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let fg = std::thread::spawn(move || {
+            assert!(view_fg.is_mapped(0));
+            // SAFETY: synthetic unit-test lease never dereferenced on a device.
+            let lease = unsafe { view_fg.write_lease_at_with(owner, 4096, 8192) }.unwrap();
+            assert_eq!(lease.raw_address(), rw_base + g as u64 + 4096);
+            assert_eq!(lease.bytes(), 8192);
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("DualView write_lease_at_with must never block behind VMM mutation mutex");
+        fg.join().unwrap();
+        release_tx.send(()).unwrap();
+        bg.join().unwrap();
     }
 
     #[test]
