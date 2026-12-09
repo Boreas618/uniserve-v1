@@ -54,6 +54,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How often the base polls a running child for its end, its time and its memory, and how long
@@ -108,6 +110,8 @@ pub enum Outcome {
     /// The resident memory of the child's processes exceeded the limit and every process of it
     /// was killed.
     MemoryExceeded { observed: u64, limit: u64 },
+    /// The caller signalled cancellation and every process of the child was killed.
+    Cancelled,
 }
 
 /// A child that ended: how, and the output it was asked to keep.
@@ -141,6 +145,7 @@ pub struct Child {
     files: Vec<PathBuf>,
     timeout: Duration,
     memory: u64,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Child {
@@ -161,7 +166,15 @@ impl Child {
             files: Vec::new(),
             timeout,
             memory,
+            cancel: None,
         }
+    }
+
+    /// Cancels the child and kills its process tree when `flag` becomes `true`.
+    #[must_use]
+    pub fn cancel_on(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
     }
 
     /// Runs the program in `directory` rather than its scratch directory; the child writes there
@@ -255,6 +268,18 @@ impl Child {
             program: name.clone(),
             source,
         };
+
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Ok(Finished {
+                outcome: Outcome::Cancelled,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
 
         if !Path::new(OsStr::from_bytes(&CHILDREN[..CHILDREN.len() - 1])).exists() {
             return Err(Error::Unconfined(
@@ -375,7 +400,13 @@ impl Child {
                 continue;
             }
             let elapsed = started.elapsed();
-            if elapsed >= self.timeout {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                limited = Some(Outcome::Cancelled);
+            } else if elapsed >= self.timeout {
                 limited = Some(Outcome::TimedOut {
                     elapsed,
                     limit: self.timeout,

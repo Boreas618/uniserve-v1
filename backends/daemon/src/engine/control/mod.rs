@@ -1111,6 +1111,38 @@ impl EngineControl {
         Ok((control, launch))
     }
 
+    /// Replicates precompiled sealed `.wasm` + `.slice` artifacts for `digests` from the leader's
+    /// package cache to `host` over the daemon supervision link (off the engine token-event link),
+    /// so sibling replicas on `host` load them directly from cache instead of recompiling.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the supervision socket cannot be reached or the peer refuses the copy.
+    pub(crate) fn copy_modules(&self, host: &str, digests: &[String]) -> anyhow::Result<()> {
+        if host == self.host || !matches!(self.processes.endpoint, service::Endpoint::Tcp { .. }) {
+            return Ok(());
+        }
+        let req = crate::package::copy::modules_request(host, digests);
+        if req.modules.is_empty() {
+            return Ok(());
+        }
+        let (mut control, _) = self.processes.connect()?;
+        control.deliver(&process::Upstream {
+            kind: Some(upstream::Kind::Request(process::Request {
+                id: 1,
+                kind: Some(request::Kind::CopySource(req)),
+            })),
+        })?;
+        let reply =
+            await_reply(&mut control, 1).context("awaiting replication of compiled modules")?;
+        anyhow::ensure!(
+            reply.error.is_empty(),
+            "replicating compiled modules to {host}: {}",
+            reply.error
+        );
+        Ok(())
+    }
+
     /// What placing each rank `launch` places on its host on each GPU the launch gives them
     /// costs, as that host's node describes the target from its model opened on the meta device
     /// and the weights the host retains (`process::Describe`). Nothing starts.

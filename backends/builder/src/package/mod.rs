@@ -14,6 +14,7 @@
 pub mod copy;
 mod files;
 mod index;
+pub mod wasm;
 
 pub use files::package_files;
 
@@ -140,6 +141,7 @@ fn metadata(directory: &Path, lockfile: &Path, locked: bool) -> anyhow::Result<V
             "cargo metadata held {observed} bytes against its limit of {limit}, and every \
              process of it was killed"
         ),
+        crate::child::Outcome::Cancelled => bail!("cargo metadata was cancelled"),
     }
 }
 
