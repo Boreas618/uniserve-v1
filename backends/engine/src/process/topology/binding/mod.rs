@@ -1023,6 +1023,33 @@ impl WeightBinding {
         expect_unit(responses)
     }
 
+    /// Waits for every peer to finish off-boundary preparation staging for generation `generation`,
+    /// returning whether any peer needs to run worker preparation inside the scheduler node's
+    /// quiescent batch boundary.
+    pub(crate) fn await_peer_prepare(&self, generation: u64) -> Result<bool> {
+        if self.mesh.is_empty() {
+            return Ok(false);
+        }
+        let responses = self.ask_peers(None, || DataOperation::AwaitPrepare { generation })?;
+        Ok(collect_replies(responses, |reply| match reply {
+            OperatedReply::Bool(needs) => Ok(needs),
+            other => Err(other),
+        })?
+        .into_iter()
+        .any(|needs| needs))
+    }
+
+    /// Runs previously staged worker preparation (and any combined CUDA module load) for
+    /// generation `generation` on every peer while the scheduler node holds a quiescent batch
+    /// boundary.
+    pub(crate) fn prepare_peer_workers(&self, generation: u64) -> Result<()> {
+        if self.mesh.is_empty() {
+            return Ok(());
+        }
+        let responses = self.ask_peers(None, || DataOperation::PrepareWorkers { generation })?;
+        expect_unit(responses)
+    }
+
     /// Reclaims evicted GPU module images and retired page-locked buffers on every peer while the
     /// scheduler node holds a quiescent batch boundary.
     pub(crate) fn reclaim_peers(&self) -> Result<()> {
