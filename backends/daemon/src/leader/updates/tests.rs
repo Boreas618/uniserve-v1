@@ -54,6 +54,39 @@ fn a_change_of_modules_alone_may_be_a_program() {
         &serving,
         &both
     ));
+
+    // A host-only deployment package (no kernel sources) switching to or from `package = None`
+    // (built-in schedule) changes no kernels and stays on the `Effect::Program` path.
+    let host_only = proto::config::Package {
+        directory: "/srv/packages/pd-1p3d".to_owned(),
+        digest: "pd".to_owned(),
+        kernels: BTreeMap::new(),
+    };
+    let with_host_pkg = served(package("a", "k"), Some(host_only));
+    let builtin_only = served(package("a", "k"), None);
+    assert!(modules_alone(
+        &generation(&["package"]),
+        &with_host_pkg,
+        &builtin_only
+    ));
+    assert!(modules_alone(
+        &generation(&["package"]),
+        &builtin_only,
+        &with_host_pkg
+    ));
+
+    // By contrast, adding or removing a package that DOES declare custom kernel sources must
+    // still take a full generation update.
+    assert!(!modules_alone(
+        &generation(&["package"]),
+        &serving,
+        &builtin_only
+    ));
+    assert!(!modules_alone(
+        &generation(&["package"]),
+        &builtin_only,
+        &serving
+    ));
 }
 
 /// Another kernel source, another generation option, a graph option or no change of a module
