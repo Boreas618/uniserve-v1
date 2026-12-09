@@ -126,6 +126,7 @@ impl Connections {
     ) -> bool {
         let peek_off = pre.spec_peek_off(connection);
         let rx_off = pre.spec_rx_off(connection);
+        &&& !pre.spec_execing()
         &&& pre.spec_engine_alive()
         &&& pre.spec_cstate(connection) == ConnState::Open
         &&& pre.spec_flight(connection).is_none()
@@ -167,6 +168,7 @@ impl Connections {
         connection: ConnId,
         generation: EngineGen,
     ) -> bool {
+        &&& !pre.spec_execing()
         &&& pre.spec_engine_alive()
         &&& generation == pre.spec_engine_gen()
         &&& pre.spec_flight(connection).is_some()
@@ -424,19 +426,25 @@ impl Connections {
     }
 
     /// `DaemonExecStart` in `Connections.tla` (C3: preserves every listener, conn, and buffer;
-    /// C4: holds only once the intake is stopped and every take settled, so every connection the
-    /// kernel handed this image is in the handover).
+    /// C4: holds only once the intake is stopped, every take and dial settled, and no accept
+    /// call is in flight; completed `NeedMore` peek offsets clear so snapshot/restore and in-place
+    /// exec share the exact same post-state).
     pub open spec fn spec_daemon_exec_start(pre: Connections, post: Connections) -> bool {
         let next_cnt = spec_sat_inc_u64(pre.spec_exec_count());
         &&& !pre.spec_execing()
         &&& !pre.spec_intake_open()
         &&& pre.spec_taking() == 0
         &&& pre.spec_dialing() == 0
+        &&& forall|c: ConnId| pre.spec_flight(c).is_none()
         &&& Self::spec_intake_unchanged(pre, post)
         &&& post.spec_execing()
         &&& post.spec_exec_count() == next_cnt
         &&& Self::spec_durable_unchanged(pre, post)
-        &&& Self::spec_engine_unchanged(pre, post)
+        &&& post.spec_engine_alive() == pre.spec_engine_alive()
+        &&& post.spec_engine_gen() == pre.spec_engine_gen()
+        &&& post.spec_loss_count() == pre.spec_loss_count()
+        &&& forall|c: ConnId| post.spec_flight(c).is_none()
+        &&& forall|c: ConnId| post.spec_peek_off(c) == 0
         &&& post.spec_refusals() == pre.spec_refusals()
         &&& post.spec_outputs()
             == pre.spec_outputs().push(Output::spec_handover(next_cnt))

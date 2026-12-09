@@ -188,6 +188,7 @@ Kept(c) == IF peekOff[c] <= Len(peeked[c]) THEN peekOff[c] ELSE Len(peeked[c])
 \* C5: a call offers the first n unread bytes, more than the handler peeked, and hands only
 \* the segment past its peek offset, which the handler appends to the bytes it kept.
 AcceptStart(c, n) ==
+    /\ ~execing
     /\ engineAlive
     /\ cstate[c] = "open"
     /\ ~acceptFlight[c].active
@@ -203,6 +204,7 @@ AcceptStart(c, n) ==
 
 \* The handler needs more bytes: it keeps the call's bytes, which the next call continues.
 AcceptNeedMore(c) ==
+    /\ ~execing
     /\ engineAlive
     /\ acceptFlight[c].active
     /\ peekOff' = [peekOff EXCEPT ![c] = acceptFlight[c].len]
@@ -313,6 +315,7 @@ DaemonExecStart ==
     /\ ~intakeOpen
     /\ taking = 0
     /\ dialing = 0 \/ "ExecWhileDialing" \in Hazards
+    /\ (\A c \in Conns : ~acceptFlight[c].active) \/ "ExecWhileAcceptInFlight" \in Hazards
     /\ execCount < MaxExecs
     /\ execing' = TRUE
     /\ execCount' = execCount + 1
@@ -333,8 +336,13 @@ DaemonExecStart ==
               /\ txOff' = [txOff EXCEPT ![c] = 0]
               /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf>>
        ELSE UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff>>
+    /\ IF "ExecWhileAcceptInFlight" \in Hazards
+       THEN UNCHANGED <<peekOff, peeked>>
+       ELSE /\ peekOff' = [c \in Conns |-> 0]
+            /\ peeked' = [c \in Conns |-> <<>>]
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<intakeOpen, taking, dialing, engineVars, delivered, written, peeked>>
+    /\ UNCHANGED <<intakeOpen, taking, dialing, engineAlive, engineGen, lossCount, acceptFlight,
+                   delivered, written>>
 
 DaemonExecFinish ==
     /\ execing

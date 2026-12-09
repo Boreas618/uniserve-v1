@@ -313,7 +313,11 @@ impl Connections {
         ensures
             ok,
     {
-        if (self.execing && (self.intake_open || self.taking != 0 || self.dialing != 0))
+        if (self.execing
+            && (self.intake_open
+                || self.taking != 0
+                || self.dialing != 0
+                || !self.accept_flight.is_empty()))
             || !listeners_check_sorted(&self.listeners)
             || !entries_check_sorted(&self.connections)
             || !ranges_check(&self.closed_ranges)

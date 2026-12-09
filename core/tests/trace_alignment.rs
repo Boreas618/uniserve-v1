@@ -1547,7 +1547,7 @@ impl ConnectionsDriver {
             ConnInput::WriteError(failed) => Some(failed.connection()),
             _ => None,
         };
-        let lost = matches!(input, ConnInput::LoseEngine);
+        let clears_peek = matches!(input, ConnInput::LoseEngine | ConnInput::DaemonExecStart);
         let closing_snap = closing
             .filter(|connection| self.machine.state(*connection) == ConnState::Open)
             .map(|connection| {
@@ -1672,7 +1672,7 @@ impl ConnectionsDriver {
                 Some(connection) => {
                     self.obs_peeked.remove(connection);
                 }
-                None if lost => self.obs_peeked.clear(),
+                None if clears_peek => self.obs_peeked.clear(),
                 None => {}
             }
         }
@@ -1723,10 +1723,10 @@ impl ConnectionsDriver {
     }
 
     /// An exec through `snapshot` and `restore`, which `Connections.tla` states as
-    /// `DaemonExecFinish`: taken at a boundary where no handler peeked a frame, since the next
-    /// image's machine starts every frame afresh (the next image's handlers hold none of them).
+    /// `DaemonExecStart` -> `DaemonExecFinish`: `DaemonExecStart` requires no in-flight accept
+    /// call and clears any completed `NeedMore` peek offsets so snapshot/restore reproduces the
+    /// exact post-`DaemonExecStart` state.
     fn exec_with_snapshot_restore(&mut self) {
-        assert!(self.conns.iter().all(|&c| self.machine.peek_off(c) == 0));
         let stopped = self.apply(ConnInput::StopIntake);
         assert!(stopped.is_empty());
         let mut out = self.apply(ConnInput::DaemonExecStart);
@@ -1734,8 +1734,12 @@ impl ConnectionsDriver {
             panic!("an exec's start is answered with a handover");
         };
         assert!(out.is_empty());
-        let snap = self.machine.snapshot(&handover);
-        let (machine, adopted) = Connections::restore(snap);
+        let Ok(snap) = self.machine.snapshot(&handover) else {
+            panic!("an active handover snapshots cleanly");
+        };
+        let Ok((machine, adopted)) = Connections::restore(snap) else {
+            panic!("a fresh handover snapshot restores cleanly");
+        };
         self.machine = machine;
         let out2 = self.apply(adopted.finished());
         assert!(matches!(
@@ -1909,9 +1913,9 @@ fn export_connections_traces() {
             bytes: b"pong".to_vec(),
         });
 
-        // Exec #1 while AcceptStart is in flight: mid-exec mutations refused, flight survives.
-        // An exec that starts with the intake open is refused (C4); its first transition stops
-        // the intake, after which no take is granted.
+        // Exec #1: refused while intake is open and while AcceptStart is in flight; once intake
+        // is stopped and AcceptStart settles with NeedMore, exec starts and blocks mid-exec
+        // mutations (including AcceptStart and AcceptNeedMore).
         assert!(matches!(
             drv.apply(ConnInput::DaemonExecStart).as_slice(),
             [ConnOutput::Fault(_)]
@@ -1921,9 +1925,26 @@ fn export_connections_traces() {
             drv.apply(ConnInput::Take { listener: 1 }).as_slice(),
             [ConnOutput::Fault(_)]
         ));
+        assert!(matches!(
+            drv.apply(ConnInput::DaemonExecStart).as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        drv.apply(recorded::need_more(1, 0));
         drv.apply(ConnInput::DaemonExecStart);
         assert!(matches!(
             drv.apply(ConnInput::DaemonExecStart).as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        assert!(matches!(
+            drv.apply(ConnInput::AcceptStart {
+                connection: 1,
+                len: 5,
+            })
+            .as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        assert!(matches!(
+            drv.apply(recorded::need_more(1, 0)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
@@ -1953,7 +1974,11 @@ fn export_connections_traces() {
             [ConnOutput::Fault(_)]
         ));
 
-        // Commit first 2 bytes after exec completes.
+        // Start accept afresh and commit first 2 bytes after exec completes.
+        drv.apply(ConnInput::AcceptStart {
+            connection: 1,
+            len: 5,
+        });
         drv.apply(recorded::commit(1, 0, 2));
 
         // Exec #2 via snapshot() + restore() (when no accept is in flight).
@@ -2058,13 +2083,19 @@ fn export_connections_traces() {
             connection: 1,
             len: 2,
         });
+        drv.apply(recorded::need_more(1, 0));
         drv.apply(ConnInput::AcceptStart {
             connection: 2,
             len: 2,
         });
+        drv.apply(recorded::need_more(2, 0));
         drv.apply(ConnInput::StopIntake);
         drv.apply(ConnInput::DaemonExecStart);
         drv.apply(drv.finished());
+        drv.apply(ConnInput::AcceptStart {
+            connection: 1,
+            len: 2,
+        });
         drv.apply(recorded::commit(1, 0, 2));
         drv.apply(ConnInput::LoseEngine);
         drv.apply(ConnInput::RestartEngine);

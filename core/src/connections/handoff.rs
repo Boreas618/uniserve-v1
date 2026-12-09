@@ -50,21 +50,141 @@ pub(super) proof fn lemma_inv_hands_over(m: Connections)
     };
 }
 
+type RestoredConns = (
+    Vec<(ConnId, ConnectionRecord)>,
+    Ghost<Map<ConnId, Seq<u8>>>,
+    Ghost<Map<ConnId, Seq<u8>>>,
+);
+
+type SnapshotParts = (
+    Vec<ListenerId>,
+    Vec<(ConnId, ConnectionRecord)>,
+    Vec<(ConnId, ConnId)>,
+);
+
+pub(super) open spec fn spec_record_eq(a: ConnectionRecord, b: ConnectionRecord) -> bool {
+    &&& a.state == b.state
+    &&& a.rx_buf@ == b.rx_buf@
+    &&& a.rx_off == b.rx_off
+    &&& a.tx_buf@ == b.tx_buf@
+    &&& a.tx_off == b.tx_off
+}
+
 impl Connections {
+    /// Verified fail-closed snapshot extraction used by [`Connections::snapshot`]:
+    /// enforces `self.execing && handover.exec_count == self.exec_count` at runtime (returning
+    /// `Err(ConnectionFault::NotExecing)` otherwise) and returns listeners, live connections,
+    /// and closed ranges satisfying [`spec_handed_over`] with zero in-flight accept state.
+    pub(super) fn snapshot_entries(
+        &self,
+        handover: &Handover,
+    ) -> (res: Result<SnapshotParts, ConnectionFault>)
+        requires
+            self.inv(),
+        ensures
+            (self.spec_execing() && handover.spec_exec_count() == self.spec_exec_count())
+                <==> res.is_ok(),
+            match res {
+                Ok((listeners, entries, closed)) => {
+                    &&& spec_handed_over(entries@, closed@)
+                    &&& listeners@ =~= self.listeners@
+                    &&& entries@.len() == self.connections@.len()
+                    &&& forall|k: int| 0 <= k < entries@.len() ==> {
+                        &&& (#[trigger] entries@[k]).0 == self.connections@[k].0
+                        &&& spec_record_eq(entries@[k].1, self.connections@[k].1)
+                    }
+                    &&& closed@ =~= self.closed_ranges@
+                    &&& forall|c: ConnId|
+                        self.spec_flight(c).is_none() && self.spec_peek_off(c) == 0
+                }
+                Err(fault) => fault == ConnectionFault::NotExecing,
+            },
+    {
+        if !self.execing || handover.exec_count != self.exec_count {
+            return Err(ConnectionFault::NotExecing);
+        }
+        let mut listeners: Vec<ListenerId> = Vec::with_capacity(self.listeners.len());
+        let mut l: usize = 0;
+        while l < self.listeners.len()
+            invariant
+                l <= self.listeners@.len(),
+                listeners@.len() == l,
+                forall|k: int| 0 <= k < l ==> listeners@[k] == self.listeners@[k],
+            decreases self.listeners@.len() - l,
+        {
+            listeners.push(self.listeners[l]);
+            l += 1;
+        }
+        let mut entries: Vec<(ConnId, ConnectionRecord)> = Vec::with_capacity(self.connections.len());
+        let mut i: usize = 0;
+        while i < self.connections.len()
+            invariant
+                i <= self.connections@.len(),
+                entries@.len() == i,
+                forall|k: int| 0 <= k < i ==> {
+                    &&& (#[trigger] entries@[k]).0 == self.connections@[k].0
+                    &&& spec_record_eq(entries@[k].1, self.connections@[k].1)
+                },
+            decreases self.connections@.len() - i,
+        {
+            let cid = self.connections[i].0;
+            let rec = &self.connections[i].1;
+            let cloned = ConnectionRecord {
+                state: rec.state,
+                rx_buf: clone_bytes(rec.rx_buf.as_slice()),
+                rx_off: rec.rx_off,
+                tx_buf: clone_bytes(rec.tx_buf.as_slice()),
+                tx_off: rec.tx_off,
+            };
+            entries.push((cid, cloned));
+            i += 1;
+        }
+        let mut closed: Vec<(ConnId, ConnId)> = Vec::with_capacity(self.closed_ranges.len());
+        let mut r: usize = 0;
+        while r < self.closed_ranges.len()
+            invariant
+                r <= self.closed_ranges@.len(),
+                closed@.len() == r,
+                forall|k: int| 0 <= k < r ==> closed@[k] == self.closed_ranges@[k],
+            decreases self.closed_ranges@.len() - r,
+        {
+            closed.push(self.closed_ranges[r]);
+            r += 1;
+        }
+        proof {
+            assert(listeners@ =~= self.listeners@);
+            assert(closed@ =~= self.closed_ranges@);
+            lemma_inv_hands_over(*self);
+            self.lemma_inv_c4();
+            assert(entries_sorted(entries@)) by {
+                assert forall|a: int, b: int| 0 <= a < b < entries@.len()
+                    implies entries@[a].0 < entries@[b].0 by {
+                    assert(entries@[a].0 == self.connections@[a].0);
+                    assert(entries@[b].0 == self.connections@[b].0);
+                };
+            };
+            assert forall|k: int| 0 <= k < entries@.len() implies {
+                let rr = (#[trigger] entries@[k]).1;
+                &&& rr.state == ConnState::Open
+                &&& (rr.rx_off as int) + rr.rx_buf@.len() <= usize::MAX as int
+                &&& (rr.tx_off as int) + rr.tx_buf@.len() <= usize::MAX as int
+                &&& !ranges_contains(closed@, entries@[k].0)
+            } by {
+                assert(entries@[k].0 == self.connections@[k].0);
+                assert(spec_record_eq(entries@[k].1, self.connections@[k].1));
+                assert(self.connections@[k].1.state == ConnState::Open);
+            };
+        }
+        Ok((listeners, entries, closed))
+    }
+
     /// Validates and builds the sorted live connection table and its ghost histories against
     /// well-formed `closed_ranges`, failing closed on any non-`Open` record, live/closed overlap,
     /// offset overflow, or duplicate connection ID.
     fn build_restored_conns(
         entries: Vec<(ConnId, ConnectionRecord)>,
         closed_ranges: &Vec<(ConnId, ConnId)>,
-    ) -> (res: Result<
-        (
-            Vec<(ConnId, ConnectionRecord)>,
-            Ghost<Map<ConnId, Seq<u8>>>,
-            Ghost<Map<ConnId, Seq<u8>>>,
-        ),
-        &'static str,
-    >)
+    ) -> (res: Result<RestoredConns, ConnectionFault>)
         requires
             ranges_wf(closed_ranges@),
         ensures
@@ -158,14 +278,18 @@ impl Connections {
                     proof {
                         assert(!handed);
                     }
-                    return Err("snapshot contains a non-open connection record");
+                    return Err(ConnectionFault::CorruptSnapshot(
+                        "snapshot contains a non-open connection record",
+                    ));
                 }
             }
             if range_contains(closed_ranges, cid).is_ok() {
                 proof {
                     assert(!handed);
                 }
-                return Err("snapshot live connection overlaps closed ranges");
+                return Err(ConnectionFault::CorruptSnapshot(
+                    "snapshot live connection overlaps closed ranges",
+                ));
             }
             if rec.rx_off > usize::MAX - rec.rx_buf.len()
                 || rec.tx_off > usize::MAX - rec.tx_buf.len()
@@ -173,7 +297,9 @@ impl Connections {
                 proof {
                     assert(!handed);
                 }
-                return Err("snapshot connection offset overflows buffer length");
+                return Err(ConnectionFault::CorruptSnapshot(
+                    "snapshot connection offset overflows buffer length",
+                ));
             }
             let ins = match entries_search(&sorted_conns, cid) {
                 Ok(_) => {
@@ -186,7 +312,9 @@ impl Connections {
                             assert(given[k].0 < given[j as int].0);
                         }
                     }
-                    return Err("snapshot contains duplicate connection id");
+                    return Err(ConnectionFault::CorruptSnapshot(
+                        "snapshot contains duplicate connection id",
+                    ));
                 }
                 Err(ins) => ins,
             };
@@ -243,7 +371,7 @@ impl Connections {
         engine_alive: bool,
         engine_gen: EngineGen,
         loss_count: u64,
-    ) -> (res: Result<Self, &'static str>)
+    ) -> (res: Result<Self, ConnectionFault>)
         ensures
             spec_handed_over(entries@, closed@) ==> res.is_ok(),
             match res {
@@ -270,13 +398,15 @@ impl Connections {
             },
     {
         if !ranges_check(&closed) {
-            return Err("closed connection ranges are not well-formed");
+            return Err(ConnectionFault::CorruptSnapshot(
+                "closed connection ranges are not well-formed",
+            ));
         }
         let sorted_listeners = sort_listeners(listeners);
         let (sorted_conns, ghost_rx_delivered, ghost_tx_written) =
             match Self::build_restored_conns(entries, &closed) {
                 Ok(built) => built,
-                Err(msg) => return Err(msg),
+                Err(fault) => return Err(fault),
             };
         let res = Self {
             listeners: sorted_listeners,
@@ -329,27 +459,21 @@ pub struct HandoffSnapshot {
 impl Connections {
     /// The daemon's durable state for the next image of the exec `handover` holds: the
     /// listeners, every live connection with its offsets and unconsumed/unwritten bytes, the
-    /// closed connection identities, and the exec, engine and loss counters. Only a machine
-    /// held for a handover is handed over.
-    pub fn snapshot(&self, handover: &Handover) -> HandoffSnapshot {
-        assert_eq!(
-            handover.exec_count, self.exec_count,
-            "handover exec_count {} does not match machine exec_count {}",
-            handover.exec_count, self.exec_count
-        );
-        assert!(
-            self.execing || self.exec_count == 0,
-            "snapshot requires an active handover (machine is not execing)"
-        );
-        HandoffSnapshot {
-            listeners: self.listeners.clone(),
-            connections: self.connections.iter().cloned().collect(),
-            closed: self.closed_ranges.clone(),
+    /// closed connection identities, and the exec, engine and loss counters.
+    ///
+    /// Fails closed with [`ConnectionFault::NotExecing`] unless the machine is actively execing
+    /// and `handover.exec_count() == self.exec_count()`.
+    pub fn snapshot(&self, handover: &Handover) -> Result<HandoffSnapshot, ConnectionFault> {
+        let (listeners, entries, closed) = self.snapshot_entries(handover)?;
+        Ok(HandoffSnapshot {
+            listeners,
+            connections: entries.into_iter().collect(),
+            closed,
             exec_count: self.exec_count,
             engine_alive: self.engine_alive,
             engine_gen: self.engine_gen,
             loss_count: self.loss_count,
-        }
+        })
     }
 
     /// Restores the machine in the new daemon image during `exec` handover (`execing = true`,
@@ -358,12 +482,14 @@ impl Connections {
     /// [`Self::snapshot`] of a machine yields that machine's listeners, live connections with
     /// their offsets and buffered bytes, closed identities and counters exactly
     /// (`try_restore_entries`, `lemma_inv_hands_over`); no accept is in flight and no output
-    /// queued. Corrupt snapshots fail closed rather than silently dropping closed ranges or
-    /// clamping offsets.
-    /// Nor did any handler peek a frame: the next image's backend holds none of the frames the
-    /// image that executed it assembled, so its first call on a connection hands the whole
-    /// frame with a peek offset of 0 (C5).
-    pub fn restore(snapshot: HandoffSnapshot) -> (Self, Resumed) {
+    /// queued.
+    ///
+    /// Fails closed with [`ConnectionFault::CorruptSnapshot`] on any malformed `closed` range,
+    /// non-`Open` record, live/closed overlap, offset overflow, or duplicate connection ID.
+    /// Nor did any handler peek a frame: [`Input::DaemonExecStart`] already cleared completed
+    /// peeks, so the next image's first call on a connection hands the whole frame with a peek
+    /// offset of 0 (C5).
+    pub fn restore(snapshot: HandoffSnapshot) -> Result<(Self, Resumed), ConnectionFault> {
         let exec_count = snapshot.exec_count;
         let machine = Self::try_restore_entries(
             snapshot.listeners,
@@ -373,8 +499,7 @@ impl Connections {
             snapshot.engine_alive,
             snapshot.engine_gen,
             snapshot.loss_count,
-        )
-        .unwrap_or_else(|msg| panic!("corrupt handoff snapshot: {msg}"));
-        (machine, Resumed { exec_count })
+        )?;
+        Ok((machine, Resumed { exec_count }))
     }
 }

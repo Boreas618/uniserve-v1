@@ -413,12 +413,13 @@ impl TraceReplay for ConnectionsReplay {
             let got_out = drain(m);
             assert_eq!(got_out, expected_out, "{ctx}: item-for-item Output mismatch");
 
-            // The handler of a closed connection or of a lost engine holds no frame.
+            // The handler of a closed connection, a lost engine, or a daemon exec handover
+            // holds no frame.
             match act {
                 "CloseConn" | "WriteError" => {
                     obs_peeked.remove(conn_ids.get(args[0].as_str()).unwrap());
                 }
-                "LoseEngine" => obs_peeked.clear(),
+                "DaemonExecStart" | "LoseEngine" => obs_peeked.clear(),
                 _ => {}
             }
             for out in &got_out {
