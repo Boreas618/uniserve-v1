@@ -1501,14 +1501,39 @@ pub(crate) fn copy_to_device(address: u64, lease: Option<&Lease>, bytes: &[u8]) 
         None => None,
     };
 
+    copy_to_device_staged(&context, captured, address, destination, bytes)
+}
+
+/// Stages and (for eager launches) issues a non-empty host-to-device copy under `context`.
+///
+/// `captured` distinguishes the three context modes:
+/// - `Some(true)`: CUDA graph capture — writes into host staging (pinned or unpinned) and records
+///   an [`InputCopy`] without issuing DMA.
+/// - `Some(false)`: eager launch — requires a page-locked [`Lease`] on the input buffer and issues
+///   [`platform::copy`] DMA (falling back to [`copy_in_pieces`] when the buffer is full).
+/// - `None`: meta/measuring context — counts or stages without a device stream.
+fn copy_to_device_staged(
+    context: &Context,
+    captured: Option<bool>,
+    address: u64,
+    destination: Option<Lease>,
+    bytes: &[u8],
+) -> Result<()> {
+    let length = bytes.len() as u64;
+
     // Reserve space under the input lock, then release it before any CUDA copy or stream sync.
     let reserved = {
         let mut input = context.input();
-        if captured.is_some() {
-            // Both captured and eager launching copies require a page-locked input buffer lease.
-            if !matches!(&input.memory, Some((_, _, Some(_)))) {
+        match captured {
+            // Graph capture only writes host staging and records `InputCopy` metadata without
+            // issuing DMA, so an unpinned host buffer (`InputBuffer::host`, `lease == None`) is
+            // valid; only a missing buffer is rejected.
+            Some(true) if input.memory.is_none() => return Err(Error::NoInputBuffer),
+            // Eager launching copies issue `platform::copy` DMA and require a page-locked `Lease`.
+            Some(false) if !matches!(&input.memory, Some((_, _, Some(_)))) => {
                 return Err(Error::NoInputBuffer);
             }
+            _ => {}
         }
         match reserve(&mut input, length) {
             Ok(offset) => {
@@ -1546,7 +1571,7 @@ pub(crate) fn copy_to_device(address: u64, lease: Option<&Lease>, bytes: &[u8]) 
                     Some(destination),
                     Some((base, capacity, Some(memory))),
                 ) => copy_in_pieces(
-                    &context,
+                    context,
                     stream,
                     destination,
                     (base, capacity, memory),
@@ -1669,7 +1694,9 @@ fn reserve(input: &mut InputStaging, bytes: u64) -> Result<u64> {
 
 #[cfg(test)]
 mod input_tests {
-    use super::copy_to_device;
+    use platform::Lease;
+
+    use super::{copy_to_device, copy_to_device_staged};
     use crate::{Context, Error};
 
     /// A device address no meta context writes.
@@ -1786,6 +1813,89 @@ mod input_tests {
                 operation: "a host-to-device copy"
             }
         ));
+    }
+
+    #[test]
+    fn a_captured_copy_accepts_an_unpinned_host_buffer_and_rejects_no_buffer() {
+        let context = Context::meta(None);
+        let missing =
+            copy_to_device_staged(&context, Some(true), UNREAD, Some(Lease::empty()), &[7; 16])
+                .unwrap_err();
+        assert!(matches!(missing, Error::NoInputBuffer));
+        assert_eq!(context.input_peak(), 0);
+        assert!(context.take_input_copies().is_empty());
+
+        // Beside graph capture (`Graphs::beside` + `InputBuffer::host`) stages into ordinary host
+        // memory (`lease == None`) and records `InputCopy` metadata without issuing DMA.
+        let mut memory = vec![0_u8; 1024];
+        // SAFETY: `memory` outlives the copies below and nothing else writes it meanwhile.
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }
+            .unwrap();
+
+        copy_to_device_staged(&context, Some(true), UNREAD, Some(Lease::empty()), &[7; 16])
+            .unwrap();
+        copy_to_device_staged(
+            &context,
+            Some(true),
+            UNREAD + 256,
+            Some(Lease::empty()),
+            &[8; 300],
+        )
+        .unwrap();
+
+        assert_eq!(memory[..16], [7; 16]);
+        assert_eq!(memory[256..556], [8; 300]);
+        assert_eq!(context.input_peak(), 556);
+        let copies: Vec<_> = context
+            .take_input_copies()
+            .iter()
+            .map(|copy| {
+                (
+                    copy.offset(),
+                    copy.address(),
+                    copy.bytes(),
+                    copy.destination().is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            copies,
+            [(0, UNREAD, 16, true), (256, UNREAD + 256, 300, true)]
+        );
+    }
+
+    #[test]
+    fn an_eager_copy_requires_a_page_locked_input_buffer_lease_without_moving_cursor() {
+        let context = Context::meta(None);
+        let missing = copy_to_device_staged(
+            &context,
+            Some(false),
+            UNREAD,
+            Some(Lease::empty()),
+            &[9; 16],
+        )
+        .unwrap_err();
+        assert!(matches!(missing, Error::NoInputBuffer));
+        assert_eq!(context.input_peak(), 0);
+
+        // An unpinned host buffer (`lease == None`) cannot back eager `platform::copy` DMA.
+        let mut memory = vec![0_u8; 1024];
+        // SAFETY: `memory` outlives the rejected call and nothing else writes it meanwhile.
+        unsafe { context.set_input_buffer(memory.as_mut_ptr(), memory.len() as u64, None) }
+            .unwrap();
+
+        let refused = copy_to_device_staged(
+            &context,
+            Some(false),
+            UNREAD,
+            Some(Lease::empty()),
+            &[9; 16],
+        )
+        .unwrap_err();
+        assert!(matches!(refused, Error::NoInputBuffer));
+        assert_eq!(memory, vec![0_u8; 1024]);
+        assert_eq!(context.input_peak(), 0);
+        assert!(context.take_input_copies().is_empty());
     }
 }
 
