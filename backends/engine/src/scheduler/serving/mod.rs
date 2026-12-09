@@ -2021,8 +2021,8 @@ impl Scheduler {
                 if let Some(request) = returned_request {
                     self.take(hlse_core::serving::Input::LendReturned { request });
                     self.perform();
-                    self.give_back();
                     self.respond_to_drain();
+                    self.give_back();
                 }
                 Ok(Vec::new())
             }
@@ -2053,6 +2053,23 @@ impl Scheduler {
     /// single WASM `deallocate`, a single `give_back` / `approach_bounds` pass, and a single
     /// drain/evict wakeup.
     pub(super) fn handle_freed(&mut self, pages: &[runtime::Page]) {
+        // When an idle shrinking drain (`running == 0`, no lent requests remaining) receives
+        // freed pages from a bulk `Resize(0)`, discard the stateless built-in `slab` WASM mirror
+        // once so hundreds of thousands of freed pages update host `places.held` without running
+        // fuel-metered WebAssembly `deallocate` across every wave.
+        if !pages.is_empty()
+            && self
+                .lifecycle
+                .draining
+                .as_ref()
+                .is_some_and(|drain| drain.shrink && drain.lent.is_empty())
+            && self.serving.drained()
+            && self.requests.is_empty()
+            && let Err(fault) = self.allocator.reset_builtin_if_called()
+        {
+            self.fail(Error::Schedule(fault));
+            return;
+        }
         let answers = self.allocator.freed(pages);
         // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
         // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
@@ -2081,18 +2098,25 @@ impl Scheduler {
         {
             drain.lent_shrunk = false;
         }
-        self.give_back();
-        self.approach_bounds(Some(pages));
-        // Freed places may be the last holder of a kept block letting go or the last retiring
-        // page a shrinking drain waits on before its final shrink to zero.
         if !pages.is_empty() {
             self.wake_short_imports();
             self.blocks.evicts.asked_idle.clear();
-            self.evict_kept();
-            self.advance_switch_host_detach();
         }
-        self.retry_drain_shrink(!pages.is_empty());
-        self.respond_to_drain();
+        // Defer resize / eviction follow-ups until the final wave of a large freed burst drains so
+        // mid-burst waves do not emit premature `Resize`/`Evict` requests.
+        if self.pending_freed.is_empty() {
+            self.respond_to_drain();
+            self.give_back();
+            self.approach_bounds(Some(pages));
+            // Freed places may be the last holder of a kept block letting go or the last retiring
+            // page a shrinking drain waits on before its final shrink to zero.
+            if !pages.is_empty() {
+                self.evict_kept();
+                self.advance_switch_host_detach();
+            }
+            self.retry_drain_shrink(!pages.is_empty());
+            self.respond_to_drain();
+        }
         match answers {
             Ok(answers) => {
                 for answer in answers {

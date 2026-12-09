@@ -33,6 +33,20 @@ const DEMOTE_UNHELD_WAVE_BLOCKS: usize = 64;
 /// `scheduler:step` iteration.
 pub(in crate::scheduler) const CATALOGUE_WAVE_KEYS: usize = 4096;
 
+/// Maximum `Contexts::shared_blocks(group)` entries scanned per scheduler tick when discovering
+/// unlisted blocks (`forget_unlisted`) so 250K+ block catalogues stay strictly sub-millisecond.
+pub(in crate::scheduler) const FORGET_SCAN_WAVE_BLOCKS: usize = 4096;
+
+/// Backward-cursor scan over `Contexts::shared_blocks(group)` streaming unlisted-block discovery
+/// across bounded [`FORGET_SCAN_WAVE_BLOCKS`] waves without missing entries under `DenseMap`
+/// swap-remove mutations.
+pub(in crate::scheduler) struct ForgetScan {
+    /// Next exclusive upper index in `contexts.shared_blocks(group)` yet to be inspected.
+    cursor: usize,
+    /// Newly queued unlisted blocks discovered across waves for the current group.
+    forgotten: usize,
+}
+
 /// One wire record from `Completion::Listing`.
 type ListingKey = (Key, u8, u16, u8, runtime::Groups, runtime::Groups);
 
@@ -57,6 +71,7 @@ pub(in crate::scheduler) enum PendingCatalogue {
         learned: usize,
         need_held: bool,
         held_keys: HashSet<Key, FastBuildHasher>,
+        forget_scan: Option<ForgetScan>,
     },
     Shrunk {
         keys: Vec<ListingKey>,
@@ -64,6 +79,7 @@ pub(in crate::scheduler) enum PendingCatalogue {
         group: usize,
         all_held: HashSet<Key, FastBuildHasher>,
         group_held: HashSet<Key, FastBuildHasher>,
+        forget_scan: Option<ForgetScan>,
     },
 }
 
@@ -377,9 +393,14 @@ impl Scheduler {
         };
 
         let need_held = forget || self.has_evict_retries();
+        let shared_total = if forget {
+            self.shared_blocks_total()
+        } else {
+            0
+        };
         if self.tier.catalogue_known
             && !seed
-            && keys.len() > CATALOGUE_WAVE_KEYS
+            && (keys.len() > CATALOGUE_WAVE_KEYS || shared_total > FORGET_SCAN_WAVE_BLOCKS)
             && !self.groups.is_empty()
         {
             let cap = if need_held { keys.len() } else { 0 };
@@ -394,6 +415,7 @@ impl Scheduler {
                     learned: 0,
                     need_held,
                     held_keys: HashSet::with_capacity_and_hasher(cap, FastBuildHasher),
+                    forget_scan: None,
                 });
             self.advance_pending_catalogue();
             return true;
@@ -532,7 +554,8 @@ impl Scheduler {
     }
 
     /// Advances queued wave-streamed catalogue / shrunk-relist reconciliation by at most
-    /// [`CATALOGUE_WAVE_KEYS`] listing records.
+    /// [`CATALOGUE_WAVE_KEYS`] listing records or [`FORGET_SCAN_WAVE_BLOCKS`] shared-block
+    /// entries.
     pub(in crate::scheduler) fn advance_pending_catalogue(&mut self) {
         let Some(mut item) = self.tier.pending_catalogue.pop_front() else {
             return;
@@ -547,25 +570,63 @@ impl Scheduler {
                 learned,
                 need_held,
                 held_keys,
+                forget_scan,
             } => {
-                let tables = self.catalogue_tables();
-                let end = (*cursor + CATALOGUE_WAVE_KEYS).min(keys.len());
-                let slice = &keys[*cursor..end];
-                if let Ok(group_u32) = u32::try_from(*group) {
-                    let (blocks, tiered) =
-                        self.catalogue_slice_into(slice, group_u32, *need_held, &tables, held_keys);
-                    let delta = blocks.len() + tiered.len();
-                    *learned += delta;
-                    if delta > 0 {
-                        self.take(Catalogue::learned(group_u32, blocks, tiered));
-                        self.perform();
+                let group_done = if let Some(scan) = forget_scan.as_mut() {
+                    let done = self.advance_forget_scan(*group, held_keys, scan);
+                    if done {
+                        *forget_scan = None;
                     }
-                }
-                *cursor = end;
-                if *cursor >= keys.len() {
-                    if *forget {
-                        self.forget_unlisted(*group, held_keys);
+                    done
+                } else {
+                    let end = (*cursor + CATALOGUE_WAVE_KEYS).min(keys.len());
+                    let ingested = end - *cursor;
+                    if ingested > 0 {
+                        let tables = self.catalogue_tables();
+                        let slice = &keys[*cursor..end];
+                        if let Ok(group_u32) = u32::try_from(*group) {
+                            let (blocks, tiered) = self.catalogue_slice_into(
+                                slice, group_u32, *need_held, &tables, held_keys,
+                            );
+                            let delta = blocks.len() + tiered.len();
+                            *learned += delta;
+                            if delta > 0 {
+                                self.take(Catalogue::learned(group_u32, blocks, tiered));
+                                self.perform();
+                            }
+                        }
+                        *cursor = end;
                     }
+                    if *cursor >= keys.len() {
+                        if *forget {
+                            let total = self.serving.contexts().shared_blocks(*group).len();
+                            if total > 0 {
+                                let mut scan = ForgetScan {
+                                    cursor: total,
+                                    forgotten: 0,
+                                };
+                                if ingested > 0 {
+                                    *forget_scan = Some(scan);
+                                    false
+                                } else {
+                                    let done =
+                                        self.advance_forget_scan(*group, held_keys, &mut scan);
+                                    if !done {
+                                        *forget_scan = Some(scan);
+                                    }
+                                    done
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if group_done {
                     if *need_held {
                         self.clear_evict_retries(held_keys);
                     }
@@ -599,21 +660,55 @@ impl Scheduler {
                 group,
                 all_held,
                 group_held,
+                forget_scan,
             } => {
-                let end = (*cursor + CATALOGUE_WAVE_KEYS).min(keys.len());
-                let bit = u32::try_from(*group)
-                    .ok()
-                    .and_then(|g| 1u64.checked_shl(g))
-                    .unwrap_or(0);
-                for &(key, .., held, _) in &keys[*cursor..end] {
-                    if held & bit != 0 {
-                        group_held.insert(key);
-                        all_held.insert(key);
+                let group_done = if let Some(scan) = forget_scan.as_mut() {
+                    let done = self.advance_forget_scan(*group, group_held, scan);
+                    if done {
+                        *forget_scan = None;
                     }
-                }
-                *cursor = end;
-                if *cursor >= keys.len() {
-                    self.forget_unlisted(*group, group_held);
+                    done
+                } else {
+                    let end = (*cursor + CATALOGUE_WAVE_KEYS).min(keys.len());
+                    let ingested = end - *cursor;
+                    if ingested > 0 {
+                        let bit = u32::try_from(*group)
+                            .ok()
+                            .and_then(|g| 1u64.checked_shl(g))
+                            .unwrap_or(0);
+                        for &(key, .., held, _) in &keys[*cursor..end] {
+                            if held & bit != 0 {
+                                group_held.insert(key);
+                                all_held.insert(key);
+                            }
+                        }
+                        *cursor = end;
+                    }
+                    if *cursor >= keys.len() {
+                        let total = self.serving.contexts().shared_blocks(*group).len();
+                        if total > 0 {
+                            let mut scan = ForgetScan {
+                                cursor: total,
+                                forgotten: 0,
+                            };
+                            if ingested > 0 {
+                                *forget_scan = Some(scan);
+                                false
+                            } else {
+                                let done = self.advance_forget_scan(*group, group_held, &mut scan);
+                                if !done {
+                                    *forget_scan = Some(scan);
+                                }
+                                done
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if group_done {
                     group_held.clear();
                     *cursor = 0;
                     *group += 1;
@@ -659,12 +754,16 @@ impl Scheduler {
 
     /// A bound's listing ([`Listing::Shrunk`]): every group forgets the blocks the listing no
     /// longer holds there ([`Self::forget_unlisted`]). A refusal lists nothing and forgets
-    /// nothing. Large listings stream across [`CATALOGUE_WAVE_KEYS`] waves.
+    /// nothing. Large listings or large shared-block catalogues stream across
+    /// [`CATALOGUE_WAVE_KEYS`] / [`FORGET_SCAN_WAVE_BLOCKS`] waves.
     fn forget_shrunk(&mut self, completion: Completion) {
         let Completion::Listing { keys } = completion else {
             return;
         };
-        if keys.len() > CATALOGUE_WAVE_KEYS && !self.groups.is_empty() {
+        let shared_total = self.shared_blocks_total();
+        if (keys.len() > CATALOGUE_WAVE_KEYS || shared_total > FORGET_SCAN_WAVE_BLOCKS)
+            && !self.groups.is_empty()
+        {
             let cap = keys.len();
             self.tier
                 .pending_catalogue
@@ -674,6 +773,7 @@ impl Scheduler {
                     group: 0,
                     all_held: HashSet::with_capacity_and_hasher(cap, FastBuildHasher),
                     group_held: HashSet::with_capacity_and_hasher(cap, FastBuildHasher),
+                    forget_scan: None,
                 });
             self.advance_pending_catalogue();
             return;
@@ -753,6 +853,69 @@ impl Scheduler {
         self.tier.listing.push_back(Listing::Shrunk);
     }
 
+    /// Total shared blocks tracked across all worker groups in `Contexts` (O(groups)).
+    fn shared_blocks_total(&self) -> usize {
+        let contexts = self.serving.contexts();
+        (0..self.groups.len())
+            .map(|group| contexts.shared_blocks(group).len())
+            .sum()
+    }
+
+    /// Advances a backward-cursor unlisted-block scan over `Contexts::shared_blocks(group)` by at
+    /// most [`FORGET_SCAN_WAVE_BLOCKS`] entries.
+    ///
+    /// Scanning backward from `len` toward `0` is exact under `DenseMap::remove`'s `swap_remove`
+    /// semantics: removals in `[0..cursor)` pull only already-scanned entries from `>= cursor`
+    /// (deduplicated via `vanished`), while new insertions append at `>= cursor` and are already
+    /// held by the pool.
+    fn advance_forget_scan(
+        &mut self,
+        group: usize,
+        held: &HashSet<Key, FastBuildHasher>,
+        scan: &mut ForgetScan,
+    ) -> bool {
+        let contexts = self.serving.contexts();
+        let total = contexts.shared_blocks(group).len();
+        scan.cursor = scan.cursor.min(total);
+        let start = scan.cursor.saturating_sub(FORGET_SCAN_WAVE_BLOCKS);
+        let count = scan.cursor - start;
+        let mut found: Vec<(usize, bool)> = Vec::new();
+        for (digest, shared) in contexts.shared_blocks(group).skip(start).take(count) {
+            let Some(id) = shared.id else {
+                continue;
+            };
+            if self.blocks.evicts.vanished.contains(&id) {
+                continue;
+            }
+            let key = Key(digest.0);
+            if !held.contains(&key) && !self.committing(&key) {
+                found.push((id, contexts.has_tier_block(&digest)));
+            }
+        }
+        scan.cursor = start;
+        for (block, is_tiered) in found {
+            if self.blocks.evicts.vanished.insert(block) {
+                scan.forgotten += 1;
+                self.blocks
+                    .evicts
+                    .pending_forgets
+                    .push_back((block, is_tiered));
+            }
+        }
+        if scan.cursor == 0 {
+            if scan.forgotten > 0 {
+                tracing::info!(
+                    group,
+                    forgotten = scan.forgotten,
+                    "blocks the machine knows are no longer in the pool: the machine forgets them"
+                );
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// The machine forgets each block of group `group` it knows by an identity whose key the
     /// pool's listing does not hold there (`held`) and that no commit of this scheduler still
     /// waits for: its host copy is kept when the tier holds one (`Demote`), else it is reclaimed
@@ -764,6 +927,9 @@ impl Scheduler {
             .shared_blocks(group)
             .filter_map(|(digest, shared)| {
                 let id = shared.id?;
+                if self.blocks.evicts.vanished.contains(&id) {
+                    return None;
+                }
                 let key = Key(digest.0);
                 (!held.contains(&key) && !self.committing(&key))
                     .then(|| (id, contexts.has_tier_block(&digest)))
@@ -777,14 +943,18 @@ impl Scheduler {
             );
         }
         let wave_cap = FORGET_WAVE_BLOCKS;
-        for (idx, (block, is_tiered)) in gone.into_iter().enumerate() {
-            self.blocks.evicts.vanished.insert(block);
-            if idx < wave_cap {
+        let mut inline_taken = 0usize;
+        for (block, is_tiered) in gone {
+            if !self.blocks.evicts.vanished.insert(block) {
+                continue;
+            }
+            if inline_taken < wave_cap {
                 if is_tiered {
                     self.take(Input::Demote { block });
                 } else {
                     self.take(Input::Reclaim { block });
                 }
+                inline_taken += 1;
             } else {
                 self.blocks
                     .evicts

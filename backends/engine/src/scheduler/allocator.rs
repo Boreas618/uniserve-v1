@@ -99,6 +99,12 @@ const KEY: &str = "allocator";
 /// per this many of them.
 const FETCH_SIZE: u64 = 512;
 
+/// Minimum freed-page batch size at which a built-in `slab` allocator resets to an uncalled
+/// instance when the majority of held pages are gone (`remaining_held * 2 < pages.len()`),
+/// trading a ~0.2 ms re-instantiation for avoiding hundreds of milliseconds of fuel-metered
+/// WebAssembly `deallocate`.
+const BULK_DEALLOC_RESET_PAGES: usize = 2048;
+
 /// The memory an allocator's instance may grow to: its indexes over every arena's pages.
 const MEMORY: usize = 256 << 20;
 
@@ -828,6 +834,20 @@ impl Allocator {
             instance.set_fuel(fuel);
         }
     }
+
+    /// Resets any called built-in `slab` ledger instance back to uncalled (`called = false`) while
+    /// preserving the host's authoritative `places.held` and `self.fixed` tables.
+    ///
+    /// Used when an idle shrinking drain begins receiving bulk `Completion::Freed` bursts so
+    /// subsequent freed waves update host state in O(1) per page without entering WebAssembly
+    /// `deallocate`. If the engine ever resumes serving (e.g. rollback), the built-in instance
+    /// lazily adopts the exact surviving `places.held` and `self.fixed` on its next real call.
+    pub(super) fn reset_builtin_if_called(&mut self) -> Result<(), Fault> {
+        for instance in &mut self.instances {
+            instance.reset_builtin_if_called()?;
+        }
+        Ok(())
+    }
 }
 
 impl LedgerAllocator {
@@ -1219,7 +1239,7 @@ impl LedgerAllocator {
     ) -> Result<Vec<runtime::Request>, Fault> {
         // The pool took the previous answer before it asked this question: a move it named that
         // the pool did not start was refused, and its destination is free again.
-        let mut answers = self.forget_unstarted()?;
+        let answers = self.forget_unstarted()?;
         if let Some(held) = held {
             let stated: BTreeMap<(u32, u64), u64> = held
                 .iter()
@@ -1238,22 +1258,50 @@ impl LedgerAllocator {
             // The places changed under an instance that may have learned them: the queue pair
             // took the lease back from another queue pair whose allocator placed and freed there.
             // A statement that changes nothing (the one that follows `Instance`) leaves it.
+            // Fixed places are synced lazily on the next real WebAssembly call via
+            // `sync_fixed_if_uncalled` so skipped empty migrates and deferred publishes never
+            // instantiate arena mirrors eagerly.
             if changed && self.called {
-                self.registry = instance(
-                    (&self.builtins, self.module.as_ref()),
-                    &self.host,
-                    &self.records,
-                    self.fuel,
-                    &self.store,
-                    &self.egress,
-                )?;
-                self.called = false;
-                self.indexed.clear();
-                self.unstarted.clear();
-                answers.extend(self.tell_fixed()?);
+                self.reset_uncalled()?;
             }
         }
         Ok(answers)
+    }
+
+    /// Replaces the serving registry with a fresh uncalled instance of the active module,
+    /// clearing per-instance indexing and unstarted-move tracking while keeping `places.held`
+    /// and `self.fixed` intact on the host.
+    fn reset_uncalled(&mut self) -> Result<(), Fault> {
+        self.registry = instance(
+            (&self.builtins, self.module.as_ref()),
+            &self.host,
+            &self.records,
+            self.fuel,
+            &self.store,
+            &self.egress,
+        )?;
+        self.called = false;
+        self.indexed.clear();
+        self.unstarted.clear();
+        Ok(())
+    }
+
+    /// Resets this instance to uncalled when it runs the stateless built-in `slab` allocator and
+    /// has already been invoked; custom deployment allocators are untouched.
+    pub(super) fn reset_builtin_if_called(&mut self) -> Result<(), Fault> {
+        if self.called && self.uses_builtin() {
+            self.reset_uncalled()?;
+        }
+        Ok(())
+    }
+
+    /// Delivers all host-recorded fixed places to an uncalled instance right before its first
+    /// real WebAssembly call (`allocate`, `migrate`, or `room`).
+    fn sync_fixed_if_uncalled(&mut self) -> Result<Vec<runtime::Request>, Fault> {
+        if !self.called && !self.fixed.is_empty() {
+            return self.tell_fixed();
+        }
+        Ok(Vec::new())
     }
 
     /// Defers a dual-arena immutable-region publish upcall with all-`None` offsets after applying
@@ -1311,6 +1359,11 @@ impl LedgerAllocator {
                 },
             );
             return Ok(answers);
+        }
+        for req in self.sync_fixed_if_uncalled()? {
+            if !answers.contains(&req) {
+                answers.push(req);
+            }
         }
         let asked: Vec<Demand> = demands
             .iter()
@@ -1425,17 +1478,40 @@ impl LedgerAllocator {
         &mut self,
         pages: &[runtime::Page],
     ) -> Result<Vec<runtime::Request>, Fault> {
-        let pages: Vec<Page> = pages.iter().map(page_of).collect();
-        {
+        if pages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let remaining_held = {
             let mut places = lock(&self.host.0);
-            for page in &pages {
+            for page in pages {
                 let place = (page.arena, page.offset);
                 places.remove_held(page.arena, page.offset);
                 // A fixed place freed is fixed no longer; the instance's `deallocate` ends it
                 // there too.
                 self.fixed.remove(&place);
             }
+            places.held.len()
+        };
+        // An uncalled instance has never initialized any arena mirror; when its first real
+        // `allocate` / `migrate` / `room` call arrives, it adopts the current `places.held`
+        // snapshot directly, so forwarding `deallocate` beforehand only forces a pointless
+        // full-arena mirror build + teardown.
+        if !self.called {
+            return Ok(Vec::new());
         }
+        // The built-in `slab` allocator holds no durable state beyond `places.held` and
+        // `self.fixed`: when a shrink empties the ledger or frees well over twice what remains,
+        // resetting the instance avoids hundreds of milliseconds of fuel-metered WebAssembly
+        // `deallocate`.
+        if self.uses_builtin()
+            && (remaining_held == 0
+                || (pages.len() >= BULK_DEALLOC_RESET_PAGES
+                    && remaining_held.saturating_mul(2) < pages.len()))
+        {
+            self.reset_uncalled()?;
+            return Ok(Vec::new());
+        }
+        let pages: Vec<Page> = pages.iter().map(page_of).collect();
         self.deallocate(pages)
     }
 
@@ -1452,8 +1528,7 @@ impl LedgerAllocator {
         pages: &[runtime::Page],
         fixed: bool,
     ) -> Result<Vec<runtime::Request>, Fault> {
-        let pages: Vec<Page> = pages.iter().map(page_of).collect();
-        for page in &pages {
+        for page in pages {
             let place = (page.arena, page.offset);
             if fixed {
                 self.fixed.insert(place, page.bytes);
@@ -1461,9 +1536,10 @@ impl LedgerAllocator {
                 self.fixed.remove(&place);
             }
         }
-        if pages.is_empty() {
+        if pages.is_empty() || !self.called {
             return Ok(Vec::new());
         }
+        let pages: Vec<Page> = pages.iter().map(page_of).collect();
         self.fix(pages, fixed)
     }
 
@@ -1585,6 +1661,7 @@ impl LedgerAllocator {
         &mut self,
         sizes: &[Room],
     ) -> Result<(Option<Vec<Fit>>, Vec<runtime::Request>), Fault> {
+        let mut answers = self.sync_fixed_if_uncalled()?;
         let items = sizes.len();
         let named: BTreeSet<u32> = sizes.iter().map(|size| size.arena).collect();
         let builtin = self.uses_builtin();
@@ -1594,12 +1671,15 @@ impl LedgerAllocator {
             items,
             (&named, false),
         );
-        let (counted, answers) = match counted {
-            Ok(counted) => (counted, Vec::new()),
+        let counted = match counted {
+            Ok(counted) => counted,
             Err(fault) if !builtin => {
                 tracing::warn!(%fault, method = "room", items, "the deployment's allocator faulted: the built-in one answers");
                 self.fall_back()?;
-                (Vec::new(), vec![runtime::Request::Instance])
+                if !answers.contains(&runtime::Request::Instance) {
+                    answers.push(runtime::Request::Instance);
+                }
+                Vec::new()
             }
             Err(fault) => {
                 tracing::warn!(%fault, method = "room", items, "the built-in allocator faulted");
@@ -3279,5 +3359,77 @@ mod tests {
             .expect("snapshot replace");
         assert_eq!(allocator.running_owner_reach_in(RO, &running), 0);
         assert!(!allocator.any_owner_past(RO, 0, &running));
+    }
+
+    /// An uncalled allocator skips WebAssembly on `fixed()` and `freed()` while updating host
+    /// tables and lazily syncing surviving fixed pages on its first real call; a called built-in
+    /// allocator resets cleanly to uncalled when a bulk `freed()` empties the ledger (or clears
+    /// well over twice what remains), preserving exact placement and fixity on subsequent calls.
+    #[test]
+    fn uncalled_freed_and_fixed_skip_wasm_and_bulk_free_resets_builtin_cleanly() {
+        const SLAB: u64 = 2 * MIB;
+
+        // Part 1: uncalled instance receiving `fixed` + `freed` never enters WebAssembly, yet
+        // respects the surviving fixed pages on its first real `migrate`.
+        let mut allocator = built_in(4 * SLAB);
+        let stated = vec![
+            page(0, MIB),
+            page(SLAB, MIB),
+            page(2 * SLAB, MIB),
+            page(3 * SLAB, MIB),
+        ];
+        // Empty migrate applies `stated` snapshot without entering WebAssembly (`called == false`).
+        let _ = allocator
+            .answer((1, true), None, &[], Some(stated.clone()), |_| None)
+            .expect("snapshot on empty migrate");
+        assert!(!allocator.instances[0].called);
+
+        // `fixed` and `freed` while uncalled must not instantiate arena mirrors.
+        let fixed_ans = allocator
+            .fixed(&stated, true)
+            .expect("fixed while uncalled");
+        assert!(fixed_ans.is_empty());
+        assert!(!allocator.instances[0].called);
+
+        let freed_ans = allocator
+            .freed(&stated[1..2])
+            .expect("freed while uncalled");
+        assert!(freed_ans.is_empty());
+        assert!(!allocator.instances[0].called);
+
+        // First real `migrate` syncs surviving fixed pages (`0, 2, 3`) and moves none of them.
+        let asked = allocator
+            .answer((2, true), None, &[demand(SLAB)], None, |_| None)
+            .expect("migrate after uncalled fixed/freed");
+        assert!(allocator.instances[0].called);
+        assert_eq!(moves(asked), [], "surviving fixed pages must not move");
+
+        // Part 2: emptying the ledger via `freed()` resets the called built-in instance back to
+        // uncalled (`called == false`), and subsequent allocation re-adopts cleanly.
+        let remaining = vec![stated[0], stated[2], stated[3]];
+        let emptied = allocator.freed(&remaining).expect("freed emptying ledger");
+        assert!(emptied.is_empty());
+        assert!(
+            !allocator.instances[0].called,
+            "emptying built-in ledger must reset called instance cleanly"
+        );
+        assert_eq!(allocator.usage(0).0, 0);
+
+        let fresh = allocator
+            .answer((3, false), None, &[demand(SLAB)], None, |_| None)
+            .expect("allocate after reset");
+        assert_eq!(offsets(fresh), vec![Some(0)]);
+        assert!(allocator.instances[0].called);
+
+        // Explicit drain reset also drops `called` while keeping host `held` exact so a rollback
+        // allocation never overlaps existing held pages.
+        allocator
+            .reset_builtin_if_called()
+            .expect("drain reset builtin");
+        assert!(!allocator.instances[0].called);
+        let second = allocator
+            .answer((4, false), None, &[demand(SLAB)], None, |_| None)
+            .expect("allocate after rollback from drain reset");
+        assert_eq!(offsets(second), vec![Some(SLAB)]);
     }
 }
