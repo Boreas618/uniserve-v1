@@ -1767,3 +1767,112 @@ fn epoch_steer_and_target_relaunch_and_generation_rollback_exit_unserved() {
     );
     assert!(g.check().is_ok());
 }
+
+#[test]
+fn untagged_zero_update_reports_are_ignored_while_faults_still_apply() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: gen_spec(),
+        now_ns: 10,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.in_flight(), Some((1, Stage::Preparing)));
+
+    // Untagged (`update: 0`) Prepared and PrepareFailed reports must not advance or abandon
+    // update 1.
+    u.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::Prepared {
+                    generation: 2,
+                    uncompared: Vec::new(),
+                    update: 0,
+                },
+            },
+            EngineEvent::Report {
+                host: "host-1".to_owned(),
+                launch: 5,
+                report: EngineReport::PrepareFailed {
+                    reason: "untagged".to_owned(),
+                    update: 0,
+                },
+            },
+        ],
+        now_ns: 15,
+    });
+    assert!(drain(&mut u).is_empty());
+    assert_eq!(u.in_flight(), Some((1, Stage::Preparing)));
+
+    // Matching tag advances to Switching; untagged Switched and RolledBack are ignored.
+    u.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::Prepared {
+                    generation: 2,
+                    uncompared: Vec::new(),
+                    update: 1,
+                },
+            },
+            EngineEvent::Report {
+                host: "host-1".to_owned(),
+                launch: 5,
+                report: EngineReport::Prepared {
+                    generation: 2,
+                    uncompared: Vec::new(),
+                    update: 1,
+                },
+            },
+        ],
+        now_ns: 20,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.in_flight(), Some((1, Stage::Switching)));
+
+    u.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::Switched {
+                    generation: 2,
+                    update: 0,
+                },
+            },
+            EngineEvent::Report {
+                host: "host-1".to_owned(),
+                launch: 5,
+                report: EngineReport::RolledBack {
+                    reason: "untagged".to_owned(),
+                    update: 0,
+                },
+            },
+        ],
+        now_ns: 25,
+    });
+    assert!(drain(&mut u).is_empty());
+    assert_eq!(u.in_flight(), Some((1, Stage::Switching)));
+
+    // Untagged `EngineReport::Fault` carries no update tag and still triggers rollback.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Fault(Failure::new(
+                FailureKind::Fault,
+                "engine fault".to_owned(),
+            )),
+        }],
+        now_ns: 30,
+    });
+    let outputs = drain(&mut u);
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c) if matches!(c.command(), EngineCommand::Rollback { update: 1, .. })
+    )));
+    assert!(u.check().is_ok());
+}

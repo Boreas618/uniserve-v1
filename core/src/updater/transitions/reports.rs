@@ -199,17 +199,19 @@ impl Updater {
             return;
         }
         // A report another update's command caused answers nothing this update awaits
-        // (`Updater.tla` `GenerationReport`); an untagged one (0) is taken as this update's.
+        // (`Updater.tla` `GenerationReport`).
         let caused_by = match &report {
             EngineReport::Prepared { update, .. }
             | EngineReport::PrepareFailed { update, .. }
             | EngineReport::Switched { update, .. }
-            | EngineReport::RolledBack { update, .. } => *update,
-            _ => 0,
+            | EngineReport::RolledBack { update, .. } => Some(*update),
+            _ => None,
         };
-        if caused_by != 0 && caused_by != number {
-            proof { self.lemma_wf_implies_spec_inv(); }
-            return;
+        if let Some(update) = caused_by {
+            if update != number {
+                proof { self.lemma_wf_implies_spec_inv(); }
+                return;
+            }
         }
         match (stage, back, report) {
             (
