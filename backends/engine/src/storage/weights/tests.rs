@@ -1,5 +1,6 @@
 use weights::{DType, Layout, Rows, Tiles};
 
+use super::layout::{packed_offset, rounded_allocation_bytes, weight_name};
 use super::*;
 use crate::storage::fixtures::identity;
 
