@@ -138,11 +138,11 @@ impl End {
         matches!(self, End::Given { mapped, .. } if matches!(mapped.link_end(), LinkEnd::Host))
     }
 
-    /// The address of byte 0 in this process's own host mapping, which the host runner's copies
-    /// read and write with the CPU.
-    fn host_address(&self) -> Result<u64, String> {
+    /// Bounds- and permission-checked host pointer for `[offset, offset + bytes)` in this
+    /// process's own host mapping, used by [`HostCopier`].
+    fn host_ptr(&self, offset: u64, bytes: u64, write: bool) -> Result<*mut u8, String> {
         match self {
-            End::Given { mapped, hold: None } => mapped.host_address(),
+            End::Given { mapped, hold: None } => mapped.host_ptr(offset, bytes, write),
             End::Remote(_) => {
                 Err("another host's storage is read by a READ, not copied by address".into())
             }
@@ -1656,19 +1656,24 @@ impl Copier for HostCopier {
 
     fn submit_batch(&mut self, pieces: &[Piece]) -> Result<(), String> {
         for piece in pieces {
-            let destination = piece.destination.host_address()?;
-            let source = piece.source.host_address()?;
+            let row_bytes = usize::try_from(piece.bytes)
+                .map_err(|_| "a host copy row exceeds the address space".to_owned())?;
             for row in 0..piece.rows {
-                // SAFETY: every row lies within mappings the piece holds (the
-                // server checked each span's rows against its allocation). `copy`
-                // allows the two to overlap within one allocation.
+                let src_off = row
+                    .checked_mul(piece.source_pitch)
+                    .and_then(|step| piece.source_offset.checked_add(step))
+                    .ok_or_else(|| "a host copy source row overflows".to_owned())?;
+                let dst_off = row
+                    .checked_mul(piece.destination_pitch)
+                    .and_then(|step| piece.destination_offset.checked_add(step))
+                    .ok_or_else(|| "a host copy destination row overflows".to_owned())?;
+                let src = piece.source.host_ptr(src_off, piece.bytes, false)? as *const u8;
+                let dst = piece.destination.host_ptr(dst_off, piece.bytes, true)?;
+                // SAFETY: `host_ptr` validated writable permission on `dst` and exact
+                // `[offset, offset + row_bytes)` bounds within both host mappings owned by
+                // `piece`; `ptr::copy` permits intra-allocation overlap.
                 unsafe {
-                    std::ptr::copy(
-                        (source + piece.source_offset + row * piece.source_pitch) as *const u8,
-                        (destination + piece.destination_offset + row * piece.destination_pitch)
-                            as *mut u8,
-                        piece.bytes as usize,
-                    );
+                    std::ptr::copy(src, dst, row_bytes);
                 }
             }
         }

@@ -170,9 +170,7 @@ mod tests {
 
     #[test]
     fn memory_for_a_numa_node_allocates_its_pages_there() {
-        use std::os::fd::AsFd;
-
-        use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
+        use rustix::mm::ProtFlags;
 
         // The last node the process may allocate on, as the kernel states them: on a host of one
         // node, node 0.
@@ -185,24 +183,17 @@ mod tests {
         let (descriptor, _) = shared_memory("hlse-host-memory", bytes, Some(node), false).unwrap();
 
         // A process's first touch allocates the pages, wherever it runs.
-        // SAFETY: a new shared mapping of the memfd, unmapped below.
-        let address = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                bytes as usize,
-                ProtFlags::READ | ProtFlags::WRITE,
-                MapFlags::SHARED,
-                descriptor.as_fd(),
-                0,
-            )
-        }
+        let mapping = TempMapping::map(
+            &descriptor,
+            bytes as usize,
+            ProtFlags::READ | ProtFlags::WRITE,
+        )
         .unwrap();
-        // SAFETY: writes inside the mapping made above.
-        unsafe { std::ptr::write_bytes(address.cast::<u8>(), 1, bytes as usize) };
-        let (policy, preferred) = platform::host::page_policy(address as usize).unwrap();
-        let placed = platform::host::page_node(address as usize).unwrap();
-        // SAFETY: the mapping made above.
-        unsafe { munmap(address, bytes as usize) }.unwrap();
+        // SAFETY: writes inside the mapping owned by `mapping` for its exact `bytes` length.
+        unsafe { std::ptr::write_bytes(mapping.as_ptr().cast::<u8>(), 1, bytes as usize) };
+        let (policy, preferred) = platform::host::page_policy(mapping.as_ptr() as usize).unwrap();
+        let placed = platform::host::page_node(mapping.as_ptr() as usize).unwrap();
+        mapping.unmap().unwrap();
 
         assert_eq!(policy, libc::MPOL_PREFERRED);
         assert_eq!(preferred[node as usize / 64], 1 << (node % 64));

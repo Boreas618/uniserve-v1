@@ -18,11 +18,11 @@
 //! GPU's own storage, each pair of GPUs, each GPU to and from host storage,
 //! and host storage to itself), the device storage its context takes on each
 //! GPU, and the rate of copies from other hosts. When it starts it finds its
-//! GPUs among those the driver shows ([`devices`]), connects as
+//! GPUs among those the driver shows (`devices`), connects as
 //! [`Role::Transfer`] and reports the links, the ends, the READ rates and the
 //! contexts ([`Request::Measured`]); it creates no context to start. It holds a GPU's context only while
 //! it has work on the GPU, reserved in the GPU's quotas at the context's bytes
-//! meanwhile ([`contexts`]). It runs the server's tasks ([`Event::Task`]): every move
+//! meanwhile (`contexts`). It runs the server's tasks ([`Event::Task`]): every move
 //! goes to the copy thread of its link and of what runs its copies ([`copy
 //! threads`]), by path:
 //!
@@ -33,7 +33,7 @@
 //! | host → GPU, GPU → host | the GPU's copy engines, with the host storage registered |
 //! | another host's GPU of the NVLink fabric ↔ this host | the local GPU's copy engines (for host storage, those of the GPU nearest the storage's NUMA node with the fastest calibrated link to it), with the fabric handle imported |
 //! | host → host | the CPU |
-//! | another host's GPU or host storage → this host | READs this host's NIXL agent or Transfer Engine posts, through the network adapters, by the transport the span names ([`network`]) |
+//! | another host's GPU or host storage → this host | READs this host's NIXL agent or Transfer Engine posts, through the network adapters, by the transport the span names (`network`) |
 //!
 //! Intra-GPU, cross-GPU NVLink P2P, and host-device transfers stay on hardware copy engines or
 //! network adapters so background copies never queue behind live serving CUDA graphs on SMs. A
@@ -45,14 +45,14 @@
 //!
 //! The same agent, or engine, serves other hosts' READs and WRITEs of this host's storage: the
 //! server has it place the byte ranges a peer asks to expose ([`Event::Register`]) in the
-//! staging it keeps for the peer's connection ([`staging`]), a read range copied into its place
+//! staging it keeps for the peer's connection (`staging`), a read range copied into its place
 //! first, and it reports the places and its metadata ([`Request::Registered`]); the places, the
 //! allocations their ranges lie in and the GPU contexts they need stay until the server ends the
 //! exposure ([`Event::Deregister`]), a written one landed first, and the Transfer Server then
 //! reports its end ([`Request::Deregistered`]). A peer's staging stays registered until the
 //! peer's connection ended and no exposure holds it. A task READing from or WRITing into another
 //! host ends its exposures there once it ended, except a task that ended lost, whose exposures
-//! stay while this process runs ([`network::Leases`]).
+//! stay while this process runs (`network::Leases`).
 //! What waits on another host, on a GPU's context or on a registration runs
 //! on a helper or copy thread, so the main thread keeps taking the server's
 //! events and the copy threads' reports meanwhile, and places the reservations the
@@ -84,7 +84,7 @@
 //! whose unmap and import-handle release run on the reclaimer after the allocation's last drop;
 //! and the creating handle. The release waits for the last drop, then for the reclaimer to have
 //! run those teardowns, and releases the creating handle, before it reports
-//! ([`TransferServer::release`]).
+//! (`TransferServer::release`).
 //!
 //! It reports each task's progress and end ([`Request::Copied`]) only
 //! after the host saw the copies complete (an event its copy thread waited for, or a

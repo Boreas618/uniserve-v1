@@ -101,7 +101,7 @@ pub struct ServerSettings {
     /// The deployment's other hosts, whose Transfer Servers this server's keeps a staging for on
     /// each GPU their exposures reach ([`STAGING_BYTES`](crate::protocol::STAGING_BYTES) at most
     /// for each): every GPU's quota states the room those stagings may still take
-    /// ([`Quota::transfer_staging`](crate::Quota::transfer_staging)), which an engine's division
+    /// (`Quota::transfer_staging`), which an engine's division
     /// of the GPU leaves free. The deployment's daemon states it from the deployment's `hosts`,
     /// one less than their number. Default 0, a deployment of one host.
     pub peer_hosts: u32,

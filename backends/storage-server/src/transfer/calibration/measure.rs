@@ -29,11 +29,11 @@
 //! The host's hardware plugin (`storage::hardware`), chosen by the product name of the GPUs,
 //! states which links share one rate across ends and the row widths at which pitched copies are
 //! timed. Each pool is timed as an end is, every link of it copying its chunks at once, each on a
-//! stream of its own on the GPU whose copy engines run it ([`Timing::pool`]). Pitched copies are
+//! stream of its own on the GPU whose copy engines run it (`Timing::pool`). Pitched copies are
 //! timed on one link of each class (a GPU to itself, a peer into a GPU, host storage into a GPU,
 //! a GPU into host storage) at each width: rows of the width, each twice its width after the last,
 //! as many as last about one chunk at the rate two short probe copies find, then the method's
-//! timed copies of them between two timing events ([`Timing::pitched`]); the class's contiguous
+//! timed copies of them between two timing events (`Timing::pitched`); the class's contiguous
 //! rate is its link's chunk rate. A host no plugin describes times neither and records no
 //! platform.
 //!

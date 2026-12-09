@@ -210,8 +210,72 @@ impl SharedMapping {
         Ok(Self { base, bytes })
     }
 
-    fn as_ptr(&self) -> *mut u8 {
-        self.base.as_ptr()
+    fn check_u64_slot(&self, offset: usize) {
+        assert!(
+            offset.is_multiple_of(8) && offset.checked_add(8).is_some_and(|end| end <= self.bytes),
+            "queue shared-memory u64 access at offset {offset} out of bounds or unaligned for {} bytes",
+            self.bytes
+        );
+    }
+
+    /// Returns a reference to the aligned `AtomicU64` word at `offset`.
+    fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
+        self.check_u64_slot(offset);
+        // SAFETY: `check_u64_slot` verified 8-byte alignment (page-aligned `self.base` + multiple
+        // of 8) and `[offset, offset + 8) <= self.bytes`; the mapping lives as long as `&self`.
+        unsafe { &*self.base.as_ptr().add(offset).cast::<AtomicU64>() }
+    }
+
+    /// Reads the aligned `u64` word at `offset`.
+    fn read_u64(&self, offset: usize) -> u64 {
+        self.check_u64_slot(offset);
+        // SAFETY: `check_u64_slot` verified alignment and bounds within the live mapping.
+        unsafe { self.base.as_ptr().add(offset).cast::<u64>().read() }
+    }
+
+    /// Writes the aligned `u64` word at `offset`.
+    fn write_u64(&self, offset: usize, value: u64) {
+        self.check_u64_slot(offset);
+        // SAFETY: `check_u64_slot` verified alignment and bounds within the live writable mapping.
+        unsafe { self.base.as_ptr().add(offset).cast::<u64>().write(value) };
+    }
+
+    /// Copies `src` into the mapping starting at `offset`.
+    fn copy_from(&self, offset: usize, src: &[u8]) {
+        assert!(
+            offset
+                .checked_add(src.len())
+                .is_some_and(|end| end <= self.bytes),
+            "queue write [{offset}, +{}) exceeds {} bytes",
+            src.len(),
+            self.bytes
+        );
+        // SAFETY: bounds verified above; `src` is a distinct Rust slice that cannot overlap this
+        // shared `mmap`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.base.as_ptr().add(offset), src.len());
+        }
+    }
+
+    /// Copies `dst.len()` bytes out of the mapping starting at `offset`.
+    fn copy_to(&self, offset: usize, dst: &mut [u8]) {
+        assert!(
+            offset
+                .checked_add(dst.len())
+                .is_some_and(|end| end <= self.bytes),
+            "queue read [{offset}, +{}) exceeds {} bytes",
+            dst.len(),
+            self.bytes
+        );
+        // SAFETY: bounds verified above; `dst` is a distinct Rust slice that cannot overlap this
+        // shared `mmap`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.base.as_ptr().add(offset),
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
     }
 }
 
@@ -264,7 +328,14 @@ impl QueuePair {
         }
         let rings = rings_at(SEPARATION, registers)
             .ok_or_else(|| Error::Protocol(format!("{registers} registers overflow a layout")))?;
-        let bytes = rings + 2 * ring_bytes;
+        let bytes = ring_bytes
+            .checked_mul(2)
+            .and_then(|two| rings.checked_add(two))
+            .ok_or_else(|| {
+                Error::Protocol(format!(
+                    "a ring of {ring_bytes} bytes with {registers} registers overflows a layout"
+                ))
+            })?;
 
         let memory =
             memfd_create(c"hlse-queue-pair", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
@@ -272,26 +343,10 @@ impl QueuePair {
         let doorbells = [doorbell()?, doorbell()?];
 
         let mapping = SharedMapping::map(&memory, bytes)?;
-        // SAFETY: the mapping holds `bytes` zeroed bytes, the header lies inside
-        // it at eight-byte aligned offsets, and nothing else maps it yet.
-        unsafe {
-            mapping
-                .as_ptr()
-                .add(HEADER_RING_BYTES)
-                .cast::<u64>()
-                .write(ring_bytes as u64);
-            mapping
-                .as_ptr()
-                .add(HEADER_REGISTERS)
-                .cast::<u64>()
-                .write(registers as u64);
-            mapping
-                .as_ptr()
-                .add(HEADER_SEPARATION)
-                .cast::<u64>()
-                .write(SEPARATION as u64);
-            mapping.as_ptr().cast::<u64>().write(MAGIC);
-        }
+        mapping.write_u64(HEADER_RING_BYTES, ring_bytes as u64);
+        mapping.write_u64(HEADER_REGISTERS, registers as u64);
+        mapping.write_u64(HEADER_SEPARATION, SEPARATION as u64);
+        mapping.write_u64(0, MAGIC);
         Ok(Self {
             mapping,
             memory,
@@ -331,15 +386,10 @@ impl QueuePair {
         }
 
         let mapping = SharedMapping::map(&memory, bytes)?;
-        // SAFETY: the mapping holds at least the header, at aligned offsets.
-        let (magic, ring_bytes, registers, separation) = unsafe {
-            (
-                mapping.as_ptr().cast::<u64>().read(),
-                mapping.as_ptr().add(HEADER_RING_BYTES).cast::<u64>().read() as usize,
-                mapping.as_ptr().add(HEADER_REGISTERS).cast::<u64>().read() as usize,
-                mapping.as_ptr().add(HEADER_SEPARATION).cast::<u64>().read() as usize,
-            )
-        };
+        let magic = mapping.read_u64(0);
+        let ring_bytes = mapping.read_u64(HEADER_RING_BYTES) as usize;
+        let registers = mapping.read_u64(HEADER_REGISTERS) as usize;
+        let separation = mapping.read_u64(HEADER_SEPARATION) as usize;
         // The indices start a separation in, after the header's line, and the doorbell words
         // hold a count per kind of publication within their separation.
         let separated = separation.is_power_of_two()
@@ -369,6 +419,12 @@ impl QueuePair {
         };
         pair.produced = pair.index(pair.writes(), false).load(Ordering::Acquire);
         pair.consumed = pair.index(pair.reads(), true).load(Ordering::Acquire);
+        if !pair.produced.is_multiple_of(8) || !pair.consumed.is_multiple_of(8) {
+            return Err(Error::Protocol(format!(
+                "a queue pair's indices (produced={}, consumed={}) are not 8-byte aligned",
+                pair.produced, pair.consumed
+            )));
+        }
         Ok(pair)
     }
 
@@ -408,9 +464,7 @@ impl QueuePair {
         );
         // The layout was checked to hold the registers when the end was made.
         let at = REGISTERS * self.separation + index * 8;
-        // SAFETY: the register lies inside the mapping at an aligned offset, and
-        // the mapping lives as long as `self`.
-        unsafe { &*self.mapping.as_ptr().add(at).cast::<AtomicU64>() }
+        self.mapping.atomic_u64(at)
     }
 
     /// Writes a request into the submission queue (the engine's end). False:
@@ -602,25 +656,20 @@ impl QueuePair {
     /// The producer index of `ring`, or its consumer index.
     fn index(&self, ring: usize, consumer: bool) -> &AtomicU64 {
         let offset = (INDICES + 2 * ring + usize::from(consumer)) * self.separation;
-        // SAFETY: the index lies inside the mapping at an aligned offset, and the
-        // mapping lives as long as `self`.
-        unsafe { &*self.mapping.as_ptr().add(offset).cast::<AtomicU64>() }
+        self.mapping.atomic_u64(offset)
     }
 
     /// The kinds `end` declared it waits for.
     fn interest(&self, end: usize) -> &AtomicU64 {
         let offset = (DOORBELLS + 2 * end) * self.separation;
-        // SAFETY: the word lies inside the mapping at an aligned offset, and the
-        // mapping lives as long as `self`.
-        unsafe { &*self.mapping.as_ptr().add(offset).cast::<AtomicU64>() }
+        self.mapping.atomic_u64(offset)
     }
 
     /// The count of publications of `kind` (a bit index of [`Interest`]) made
     /// to `end`.
     fn signal(&self, end: usize, kind: usize) -> &AtomicU64 {
         let offset = (DOORBELLS + 2 * end + 1) * self.separation + kind * 8;
-        // SAFETY: as `interest`.
-        unsafe { &*self.mapping.as_ptr().add(offset).cast::<AtomicU64>() }
+        self.mapping.atomic_u64(offset)
     }
 
     /// Counts a publication of `kind` to the other end, and rings the other
@@ -641,18 +690,12 @@ impl QueuePair {
         }
     }
 
-    /// The first byte of `ring`'s bytes.
-    fn data(&self, ring: usize) -> *mut u8 {
-        // SAFETY: both rings lie inside the mapping.
-        unsafe {
-            self.mapping
-                .as_ptr()
-                .add(self.rings + ring * self.ring_bytes)
-        }
+    /// Byte offset of `ring`'s data region within `self.mapping`.
+    fn ring_base(&self, ring: usize) -> usize {
+        self.rings + ring * self.ring_bytes
     }
 
     fn push(&mut self, record: &[u8]) -> Result<bool> {
-        let need = LENGTH + record.len().next_multiple_of(8);
         if record.len() > self.max_record() {
             return Err(Error::Protocol(format!(
                 "a record of {} bytes exceeds a ring of {} bytes",
@@ -660,6 +703,7 @@ impl QueuePair {
                 self.ring_bytes
             )));
         }
+        let need = LENGTH + record.len().next_multiple_of(8);
         if need > self.room()? {
             return Ok(false);
         }
@@ -667,15 +711,8 @@ impl QueuePair {
         let ring = self.writes();
         let mask = self.ring_bytes - 1;
         let at = self.produced as usize & mask;
-        // SAFETY: `at` is a multiple of eight below the ring's bytes, so the
-        // length word lies inside the ring; the consumer does not read these
-        // bytes before the index below is published.
-        unsafe {
-            self.data(ring)
-                .add(at)
-                .cast::<u64>()
-                .write(record.len() as u64)
-        };
+        self.mapping
+            .write_u64(self.ring_base(ring) + at, record.len() as u64);
         self.copy_in(ring, (at + LENGTH) & mask, record);
 
         self.produced += need as u64;
@@ -701,11 +738,11 @@ impl QueuePair {
 
         let mask = self.ring_bytes - 1;
         let at = self.consumed as usize & mask;
-        // SAFETY: `at` is a multiple of eight below the ring's bytes.
-        let length = unsafe { self.data(ring).add(at).cast::<u64>().read() };
-        let need = (length as usize)
-            .checked_next_multiple_of(8)
-            .map(|padded| padded + LENGTH);
+        let length = self.mapping.read_u64(self.ring_base(ring) + at);
+        let need = usize::try_from(length)
+            .ok()
+            .and_then(|len| len.checked_next_multiple_of(8))
+            .and_then(|padded| padded.checked_add(LENGTH));
         let need = match need {
             Some(need) if length <= self.max_record() as u64 && need as u64 <= available => need,
             _ => {
@@ -728,31 +765,21 @@ impl QueuePair {
 
     /// Copies `bytes` into `ring` from offset `at`, wrapping at its end.
     fn copy_in(&self, ring: usize, at: usize, bytes: &[u8]) {
+        let base = self.ring_base(ring);
         let first = bytes.len().min(self.ring_bytes - at);
-        // SAFETY: `at + first` lies inside the ring and the rest starts at its
-        // first byte; `bytes` is at most the ring's bytes long, and `push`
-        // checked that the ring has this much room.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data(ring).add(at), first);
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr().add(first),
-                self.data(ring),
-                bytes.len() - first,
-            );
+        self.mapping.copy_from(base + at, &bytes[..first]);
+        if first < bytes.len() {
+            self.mapping.copy_from(base, &bytes[first..]);
         }
     }
 
     /// Copies `bytes.len()` bytes out of `ring` from offset `at`, wrapping at its end.
     fn copy_out(&self, ring: usize, at: usize, bytes: &mut [u8]) {
+        let base = self.ring_base(ring);
         let first = bytes.len().min(self.ring_bytes - at);
-        // SAFETY: as `copy_in`; `pop` checked the length against the ring.
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.data(ring).add(at), bytes.as_mut_ptr(), first);
-            std::ptr::copy_nonoverlapping(
-                self.data(ring),
-                bytes.as_mut_ptr().add(first),
-                bytes.len() - first,
-            );
+        self.mapping.copy_to(base + at, &mut bytes[..first]);
+        if first < bytes.len() {
+            self.mapping.copy_to(base, &mut bytes[first..]);
         }
     }
 }
@@ -1034,5 +1061,14 @@ mod tests {
             }
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn open_rejects_unaligned_shared_memory_indices() {
+        let pool = QueuePair::create(64, 0).unwrap();
+        // Corrupt the submission ring producer index to a non-8-byte-aligned offset.
+        pool.index(pool.reads(), false).store(3, Ordering::Release);
+        let dup = pool.duplicate().unwrap();
+        assert!(QueuePair::open(dup, true).is_err());
     }
 }
