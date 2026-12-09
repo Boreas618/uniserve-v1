@@ -458,6 +458,21 @@ impl Allocator {
         self.instances[idx].answer((question, migrate), demands, held, requests)
     }
 
+    /// Defers a dual-arena immutable-region publish upcall during an active in-place generation
+    /// trial by applying any `held` snapshot / unstarted-move cleanup and replying with `None`
+    /// offsets so `BufferPool` keeps the blocks unpinned in `MutableArena` (`unpublished`) and
+    /// emits zero `kv_rw -> kv_ro` moves until `generation::commit`.
+    pub(super) fn defer_publish(
+        &mut self,
+        question: u64,
+        arena: Option<u32>,
+        demands: &[runtime::Demand],
+        held: Option<Vec<runtime::Page>>,
+    ) -> Result<Vec<runtime::Request>, Fault> {
+        let idx = self.target_for_upcall(arena, demands, &held)?;
+        self.instances[idx].defer_publish(question, demands.len(), held)
+    }
+
     pub(super) fn unplaced_all(&self) -> Vec<u64> {
         self.instances
             .iter()
@@ -836,24 +851,12 @@ impl LedgerAllocator {
         self.uses_builtin() && !self.compacting && !self.has_tail_past_bound()
     }
 
-    /// The answer to the pool's question `question` over `demands` (`Completion::Upcall`), each
-    /// demand's owner resolved to its request by `requests`: `migrate`'s moves when `migrate`,
-    /// `allocate`'s offsets otherwise. `held`, stated to a new instance, replaces every place the
-    /// host knows; when it changes them after the serving instance was called, a new instance of
-    /// the same module answers, which learns them. A fault of the deployment's allocator is
-    /// answered by the built-in one, and returns `Instance` after the answer, which tells the
-    /// pool a new instance answers.
-    ///
-    /// # Errors
-    ///
-    /// The built-in allocator's own fault, which nothing answers in its place; a module that no
-    /// longer instantiates.
-    pub(super) fn answer(
+    /// Applies the common upcall preamble: forgets destinations of unstarted moves from the prior
+    /// answer and reconciles any pool-stated `held` snapshot (re-instantiating the serving
+    /// allocator when the ledger changed under an already-called instance).
+    fn apply_upcall_preamble(
         &mut self,
-        (question, migrate): (u64, bool),
-        demands: &[runtime::Demand],
         held: Option<Vec<runtime::Page>>,
-        requests: impl Fn(OwnerId) -> Option<RequestId>,
     ) -> Result<Vec<runtime::Request>, Fault> {
         // The pool took the previous answer before it asked this question: a move it named that
         // the pool did not start was refused, and its destination is free again.
@@ -892,6 +895,51 @@ impl LedgerAllocator {
                 answers.extend(self.tell_fixed()?);
             }
         }
+        Ok(answers)
+    }
+
+    /// Defers a dual-arena immutable-region publish upcall with all-`None` offsets after applying
+    /// the upcall preamble.
+    pub(super) fn defer_publish(
+        &mut self,
+        question: u64,
+        demand_count: usize,
+        held: Option<Vec<runtime::Page>>,
+    ) -> Result<Vec<runtime::Request>, Fault> {
+        let mut answers = self.apply_upcall_preamble(held)?;
+        self.unplaced.clear();
+        self.unplaced_places.clear();
+        answers.insert(
+            0,
+            runtime::Request::Reply {
+                question,
+                offsets: vec![None; demand_count],
+                moves: Vec::new(),
+            },
+        );
+        Ok(answers)
+    }
+
+    /// The answer to the pool's question `question` over `demands` (`Completion::Upcall`), each
+    /// demand's owner resolved to its request by `requests`: `migrate`'s moves when `migrate`,
+    /// `allocate`'s offsets otherwise. `held`, stated to a new instance, replaces every place the
+    /// host knows; when it changes them after the serving instance was called, a new instance of
+    /// the same module answers, which learns them. A fault of the deployment's allocator is
+    /// answered by the built-in one, and returns `Instance` after the answer, which tells the
+    /// pool a new instance answers.
+    ///
+    /// # Errors
+    ///
+    /// The built-in allocator's own fault, which nothing answers in its place; a module that no
+    /// longer instantiates.
+    pub(super) fn answer(
+        &mut self,
+        (question, migrate): (u64, bool),
+        demands: &[runtime::Demand],
+        held: Option<Vec<runtime::Page>>,
+        requests: impl Fn(OwnerId) -> Option<RequestId>,
+    ) -> Result<Vec<runtime::Request>, Fault> {
+        let mut answers = self.apply_upcall_preamble(held)?;
         // An empty periodic `migrate(&[])` the built-in `slab` allocator moves nothing on is
         // answered directly after applying any `held` snapshot above without entering
         // WebAssembly.
