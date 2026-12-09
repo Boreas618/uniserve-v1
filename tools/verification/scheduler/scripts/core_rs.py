@@ -3,10 +3,8 @@
 `trace.py`, `tlc_drive.py` and `rust_hazards.py` build their Rust from these.
 
 `COMMON_RS` answers the step's decision the way a package does (`picks`: an answer made of the
-decision's picks, built from plain batches), judges a step without changing the scheduler
-(`lends`, `accepted`), reads the scheduler's state as `model/Scheduler.tla` names it (`snapshot`)
-and compares `Scheduler::accepts` with the decision's judgment of the whole step
-(`incremental`, R4).
+decision's picks, built from plain batches), checks whether the decision lends a step (`lends`),
+and reads the scheduler's state as `model/Scheduler.tla` names it (`snapshot`).
 
 `RUNS_RS` drives the scheduler through the workloads every Rust-side check shares (`workloads`),
 recording each input as the `Scheduler.tla` action it takes, with the state before and after and

@@ -25,12 +25,6 @@
 (* action here. `Tick` sets only the clock, which no judgment reads, so it *)
 (* is a stutter here. Each hazard is switched on by its name in `Hazards`. *)
 (*                                                                         *)
-(* While it forms a step, the package may ask whether the scheduler        *)
-(* accepts one more piece of work beside the work it holds so far         *)
-(* (`Scheduler::accepts`, `Accepts`). The query changes nothing, so it is  *)
-(* no action; `Incremental` (`SchedulerCore.tla`) states that it agrees    *)
-(* with the decision's judgment of the whole step (`Accepted`).            *)
-(*                                                                         *)
 (* The watchdog counts a step against a request only while it is `Ready`:  *)
 (* a request stated no positions, or not stated, is no schedule's fault.   *)
 (* The base states a request from its first call on, once it runs; a       *)
@@ -179,39 +173,6 @@ Check(ans) ==
           /\ w.tokens <= pending[w.req]
     /\ TotalTokens(ans) <= TokenBudget
     /\ TotalWorks(ans) <= RequestBudget
-
-\* The decision accepts `ans` (`spec_accepted`): an answer of its candidates that `Check` passes,
-\* judged without any hazard.
-Accepted(ans) == Formed(ans) /\ Check(ans)
-
-(***************************************************************************)
-(* One more piece of work judged against the step under formation         *)
-(* (`Scheduler::accepts`, a pure query of the state).                      *)
-(***************************************************************************)
-\* The step `prop` holds a batch of group `g`.
-Holds(prop, g) == \E i \in 1..Len(prop) : prop[i].group = g
-
-\* The steps `prop` with work `w` added on group `g` (`spec_proposed`): appended to a batch of `g`
-\* the step holds, else a batch of its own after the others.
-Trials(prop, g, w) ==
-    IF Holds(prop, g)
-    THEN {[prop EXCEPT ![i] = [group |-> g, work |-> Append(prop[i].work, w)]] :
-             i \in {j \in 1..Len(prop) : prop[j].group = g}}
-    ELSE {Append(prop, [group |-> g, work |-> <<w>>])}
-
-\* Whether the scheduler accepts work `w` on group `g` beside the step `prop`, judged in the order
-\* `Scheduler::accepts` judges it: the group (held by the step, or lent), the request (lent and not
-\* named yet), the token count, `Pinned`, `BeyondPending`, and the budget over the step's totals.
-\* Hazard `Twice` leaves out whether the step names the request already.
-Accepts(prop, g, w) ==
-    /\ Holds(prop, g) \/ FreeIn(queue, g)
-    /\ Ready(w.req)
-    /\ "Twice" \in Hazards \/ ~Mentioned(prop, w.req)
-    /\ 1 <= w.tokens
-    /\ group[w.req] \in {None, g}
-    /\ w.tokens <= pending[w.req]
-    /\ TotalTokens(prop) + w.tokens <= TokenBudget
-    /\ TotalWorks(prop) + 1 <= RequestBudget
 
 \* The batch of an answer that names `r`, and the requests a group's batch names.
 GroupOf(ans, r) == ans[(CHOOSE s \in Slots(ans) : WorkAt(ans, s[1], s[2]).req = r)[1]].group

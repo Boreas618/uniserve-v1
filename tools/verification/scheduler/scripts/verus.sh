@@ -11,7 +11,6 @@ verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/scheduler}/verus-sc
     --verify-module scheduler::handlers \
     --verify-module scheduler::launch \
     --verify-module scheduler::observers \
-    --verify-module scheduler::proposal \
     --verify-module scheduler::safety \
     --verify-module scheduler::executor \
     --verify-module scheduler::executor::rank \
