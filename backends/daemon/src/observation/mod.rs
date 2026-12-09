@@ -218,23 +218,21 @@ impl Store {
     }
 
     /// Atomically detaches all [`service::AtomicPage`]s owned by `target_id`, carrying final
-    /// counter totals forward on any scheduler in `surviving`.
+    /// counter totals forward while any target remains live in the deployment and clearing all
+    /// retired carries once the final deployment target exits.
     pub(super) fn detach_live_pages(
         &self,
         target_id: u64,
-        surviving: &std::collections::BTreeSet<(u32, u32)>,
+        emptied_slots: &[(u32, u32)],
+        has_queue_survivors: impl FnOnce() -> bool,
     ) {
-        self.core.detach_live_pages(target_id, surviving);
+        self.core
+            .detach_live_pages(target_id, emptied_slots, has_queue_survivors);
     }
 
     /// Wait-free lookup of a metric's registered [`Instrument`] (`None` before its first write).
     pub(super) fn instrument(&self, name: &str) -> Option<Instrument> {
         self.core.instrument(name)
-    }
-
-    /// Drops retired counter carries on `at` once the last target on `at` retires.
-    pub(super) fn clear_retired_live_counters(&self, at: (u32, u32)) {
-        self.core.clear_retired_live_counters(at);
     }
 
     /// Appends an event recorded now and returns its id.

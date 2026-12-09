@@ -488,6 +488,16 @@ pub struct EngineClient {
     abi_identity: Option<String>,
 }
 
+/// The initial state and any local shared-memory [`service::AtomicPage`]s carried beside an
+/// engine's first ready announcement (`Serving` on cold start or daemon adoption, `Parked` on an
+/// epoch update), handed into [`EngineClient::with_initial`] so live `/metrics` counters attach
+/// from step 1 without waiting for a later `State` announcement.
+pub(crate) struct ReadyEngine {
+    pub(crate) info: EngineInfo,
+    pub(crate) state: EngineState,
+    pub(crate) live_pages: Vec<Arc<service::AtomicPage>>,
+}
+
 impl EngineClient {
     /// A client of the engine of epoch `epoch` that runs as `process`, read through `reader` and
     /// written through `writer`, two ends of one connection, over which the engine reported
@@ -507,6 +517,40 @@ impl EngineClient {
         stats: StatsSink,
         process: EngineProcess,
     ) -> anyhow::Result<Self> {
+        Self::with_initial(
+            reader,
+            writer,
+            epoch,
+            ReadyEngine {
+                info,
+                state,
+                live_pages: Vec::new(),
+            },
+            stats,
+            process,
+        )
+    }
+
+    /// Like [`Self::new`], additionally seeding any [`service::AtomicPage`] descriptors carried
+    /// beside the engine's initial `State` frame onto the statistics channel ahead of the first
+    /// periodic `Output::Stats`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the reader or writer thread cannot start.
+    pub(crate) fn with_initial(
+        reader: Connection,
+        writer: Connection,
+        epoch: u64,
+        ready: ReadyEngine,
+        stats: StatsSink,
+        process: EngineProcess,
+    ) -> anyhow::Result<Self> {
+        let ReadyEngine {
+            info,
+            state,
+            live_pages,
+        } = ready;
         let EngineProcess {
             engine,
             processes,
@@ -532,6 +576,9 @@ impl EngineClient {
             .name("engine-writer".into())
             .spawn(move || write_frames(writer, write_queue))?;
         let (reports, reported) = std::sync::mpsc::channel();
+        if !live_pages.is_empty() {
+            let _ = reports.send(Report::LivePages(live_pages));
+        }
         let recorder = std::thread::Builder::new()
             .name("engine-stats".into())
             .spawn(move || record_reports(&reported, &stats, epoch))?;
@@ -1689,7 +1736,7 @@ fn forward_scheduler_stats(epoch: u64, stats: &StatsSink, report: wire::Stats) {
 /// Maps any scheduler [`service::AtomicPage`] descriptors carried beside a local engine's `State`
 /// announcement; returns an empty vector on remote engines, peers without schedulers, or invalid
 /// descriptors without disrupting the engine link.
-fn open_live_pages(
+pub(crate) fn open_live_pages(
     state: &wire::State,
     descriptors: &[std::os::fd::OwnedFd],
 ) -> Vec<Arc<service::AtomicPage>> {

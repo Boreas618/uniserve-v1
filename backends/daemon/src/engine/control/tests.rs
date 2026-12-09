@@ -339,3 +339,191 @@ fn a_closed_control_connection_is_not_an_engine_exit() {
         "a closed control connection reports that the daemon's own client is gone"
     );
 }
+
+/// Cold-start (`await_started`), update-target start (`await_starts`), and hot-restart adoption
+/// (`EngineControl::adopt`) must preserve the `SCM_RIGHTS` `service::AtomicPage` descriptors
+/// carried beside the engine's initial `State` frame and deliver `Stats::LivePages` immediately so
+/// real-time `/metrics` counters work from step 1 of epoch 1 without waiting for a later `State`.
+#[test]
+fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use crate::engine::protocol::Stats;
+    use proto::report::live;
+    use proto::request::wire::{self, from_engine};
+    use service::AtomicPage;
+
+    let state_frame = |state: wire::EngineState, schedulers: u32| wire::FromEngine {
+        kind: Some(from_engine::Kind::State(wire::State {
+            state: state as i32,
+            info: Some(wire::EngineInfo {
+                limits: Some(wire::GenerationLimits::default()),
+                schedulers,
+                capacity: Some(wire::BatchCapacity::default()),
+                segments: Vec::new(),
+                prefix_seeds: Vec::new(),
+                stats_period_ms: 1000,
+            }),
+            error: String::new(),
+        })),
+    };
+
+    // 1. Cold-start path (`await_started`, `parked = false`): engine sends `State(Serving)` once
+    //    with its scheduler's `AtomicPage` FD, then `EngineClient::with_initial` must deliver
+    //    `Stats::LivePages` immediately with zero follow-up `State` frames.
+    let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+    let reader = Connection::new(daemon_sock).unwrap();
+    let writer = reader.writer().unwrap();
+    let mut engine_link = Connection::new(engine_sock).unwrap();
+    let (ctrl_a, _ctrl_b) = UnixStream::pair().unwrap();
+    let mut controls = vec![Connection::new(ctrl_a).unwrap()];
+    let cold_page = AtomicPage::create(live::SLOTS).unwrap();
+    let cold_fd = cold_page.descriptor().unwrap();
+    engine_link
+        .send_with(&state_frame(wire::EngineState::Serving, 1), &[cold_fd])
+        .unwrap();
+    engine_link.flush().unwrap();
+
+    let mut links = vec![(reader, writer)];
+    let mut options = Config::default();
+    options.checkpoint.model = Some("model".to_owned());
+    let launch = EngineArgs::new(crate::config::engine_config(&options).unwrap());
+    let mut ready = await_started(&mut links, &mut controls, &[launch], false).unwrap();
+    assert_eq!(ready.len(), 1);
+    let cold_ready = ready.pop().unwrap();
+    assert_eq!(cold_ready.state, EngineState::Serving);
+    assert_eq!(cold_ready.live_pages.len(), 1);
+
+    let (pages_tx, pages_rx) = std::sync::mpsc::channel();
+    let pages_tx = std::sync::Mutex::new(pages_tx);
+    let (reader, writer) = links.pop().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let process = EngineProcess {
+        engine: 1,
+        processes: ProcessSocket {
+            endpoint: service::Endpoint::unix(dir.path().join("proc.sock")),
+            deployment: "test".to_owned(),
+            window: crate::supervision::VersionWindow::new(),
+        },
+        control: None,
+    };
+    let _client = EngineClient::with_initial(
+        reader,
+        writer,
+        1,
+        cold_ready,
+        Box::new(move |report| {
+            if let Stats::LivePages(pages) = report {
+                let _ = service::lock(&pages_tx).send(pages);
+            }
+        }),
+        process,
+    )
+    .unwrap();
+    let attached = pages_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("cold-start EngineClient::with_initial must deliver Stats::LivePages");
+    assert_eq!(attached.len(), 1);
+    cold_page.fetch_add(live::GENERATION_TOKENS, 123, Ordering::Release);
+    cold_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 45, Ordering::Release);
+    assert_eq!(
+        attached[0].load(live::GENERATION_TOKENS, Ordering::Acquire),
+        123
+    );
+    assert_eq!(
+        attached[0].load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        45
+    );
+    drop(engine_link);
+    drop(_client);
+
+    // 2. Update-target start path (`await_starts`): preserves multiple scheduler `AtomicPage` FDs
+    //    even on initial `State(Parked)`.
+    let (d2, e2) = UnixStream::pair().unwrap();
+    let mut r2 = Connection::new(d2).unwrap();
+    let mut e2_link = Connection::new(e2).unwrap();
+    let p0 = AtomicPage::create(live::SLOTS).unwrap();
+    let p1 = AtomicPage::create(live::SLOTS).unwrap();
+    let fds = [p0.descriptor().unwrap(), p1.descriptor().unwrap()];
+    e2_link
+        .send_with(&state_frame(wire::EngineState::Parked, 2), &fds)
+        .unwrap();
+    e2_link.flush().unwrap();
+    let mut readers = [&mut r2];
+    let update_ready = await_starts(&mut readers, &[("localhost".to_owned(), 2)]).unwrap();
+    assert_eq!(update_ready.len(), 1);
+    assert_eq!(update_ready[0].state, EngineState::Parked);
+    assert_eq!(update_ready[0].live_pages.len(), 2);
+    p0.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 11, Ordering::Release);
+    p1.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 22, Ordering::Release);
+    assert_eq!(
+        update_ready[0].live_pages[0].load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        11
+    );
+    assert_eq!(
+        update_ready[0].live_pages[1].load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        22
+    );
+
+    // 3. Hot-restart adoption path (`EngineControl::adopt`): preserves the `AtomicPage` FD
+    //    carried beside the attaching engine's `State(Serving)` frame.
+    let request_sock = dir.path().join("requests.sock");
+    let proc_sock = service::Endpoint::unix(dir.path().join("proc2.sock")).to_string();
+    let control = EngineControl::new(
+        &request_sock,
+        proc_sock,
+        "localhost".to_owned(),
+        "test".to_owned(),
+    )
+    .unwrap();
+    let adopt_page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+    let adopt_page_sender = Arc::clone(&adopt_page);
+    let endpoint = service::Endpoint::unix(&request_sock);
+    let sender = std::thread::spawn(move || {
+        let mut conn = Connection::connect(&endpoint).unwrap();
+        conn.deliver(&wire::Hello {
+            oldest: proto::ENGINE_INTERFACE.oldest(),
+            newest: proto::ENGINE_INTERFACE.newest(),
+            build: proto::BUILD.to_owned(),
+            engine: 9,
+            abi_identity: String::new(),
+            ..wire::Hello::default()
+        })
+        .unwrap();
+        let welcome: wire::Welcome = conn.recv_next().unwrap();
+        assert!(welcome.refusal.is_none());
+        let fd = adopt_page_sender.descriptor().unwrap();
+        conn.send_with(&state_frame(wire::EngineState::Serving, 1), &[fd])
+            .unwrap();
+        conn.flush().unwrap();
+        conn
+    });
+    let (adopt_tx, adopt_rx) = std::sync::mpsc::channel();
+    let adopt_tx = std::sync::Mutex::new(adopt_tx);
+    let adopted = control
+        .adopt(
+            9,
+            1,
+            None,
+            Box::new(move |report| {
+                if let Stats::LivePages(pages) = report {
+                    let _ = service::lock(&adopt_tx).send(pages);
+                }
+            }),
+            None,
+        )
+        .unwrap();
+    let _conn = sender.join().unwrap();
+    let adopted_pages = adopt_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("adopt must deliver Stats::LivePages from initial State frame");
+    assert_eq!(adopted_pages.len(), 1);
+    adopt_page.fetch_add(live::SPEC_VERIFY_COMMITTED_TOKENS, 88, Ordering::Release);
+    assert_eq!(
+        adopted_pages[0].load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+        88
+    );
+    drop(adopted);
+}
