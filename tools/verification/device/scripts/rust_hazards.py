@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Dual-side Rust hazard verification for the `device` model.
 
-1. Reuses `tools/verification/rust_hazards.py` to compile `core/src/device.rs`
+1. Reuses `tools/verification/rust_hazards.py` to compile `core/src/device/`
    plus standalone `harness.rs` (zero embedded Rust string blobs) against
    cached Verus deps, asserting the unmutated baseline passes and every
    single-guard mutation violates its exact `Device.tla` safety property.
@@ -30,7 +30,7 @@ HARNESS_RS = (HERE / "harness.rs").read_text(encoding="utf-8")
 
 
 def _dev(old: str, new: str, count: int = 1) -> rh.Mutation:
-    return rh.Mutation("core/src/device.rs", old, new, count)
+    return rh.Mutation("core/src/device/ops.rs", old, new, count)
 
 
 def _dual(old: str, new: str, count: int = 1) -> rh.Mutation:
