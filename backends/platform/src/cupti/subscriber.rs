@@ -20,12 +20,13 @@
 use std::alloc::Layout;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::{check, cupti};
+use super::cupti;
 use crate::sys::cupti as sys;
 use crate::{Error, Result, lock};
 
@@ -52,10 +53,14 @@ const BUFFER: Layout = match Layout::from_size_align(1 << 20, 8) {
     Err(_) => panic!("the activity buffer layout is invalid"),
 };
 
-/// The subscriber handle, once subscribed.
-struct Subscription {
-    handle: usize,
-}
+/// The subscriber handle, once subscribed (preserves pointer provenance without `usize` casts).
+struct Subscription(NonNull<c_void>);
+
+// SAFETY: CUPTI subscriber handles are opaque process-wide tokens thread-safe across
+// `cuptiEnableCallback` calls.
+unsafe impl Send for Subscription {}
+// SAFETY: as above.
+unsafe impl Sync for Subscription {}
 
 static SUBSCRIPTION: OnceLock<Result<Subscription>> = OnceLock::new();
 
@@ -161,11 +166,11 @@ impl Enabled {
 /// Records CUPTI dropped for lack of buffer space since the last take.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Handler registered by collectors of driver API callbacks.
-type DriverCallback = unsafe fn(u32, *const sys::CUpti_CallbackData);
+/// Handler registered by collectors of driver API callbacks (receives callback id and site).
+type DriverCallback = fn(u32, sys::CUpti_ApiCallbackSite);
 
-/// Handler registered by collectors of completed CUPTI activity buffers.
-type ActivityBufferHandler = unsafe fn(*mut u8, usize);
+/// Handler registered by collectors of completed CUPTI activity buffers (bounded valid slice).
+type ActivityBufferHandler = fn(&mut [u8]);
 
 static DRIVER_HANDLER: OnceLock<DriverCallback> = OnceLock::new();
 static ACTIVITY_HANDLER: OnceLock<ActivityBufferHandler> = OnceLock::new();
@@ -195,28 +200,16 @@ pub fn subscribe() -> Result<()> {
     SUBSCRIPTION
         .get_or_init(|| {
             let cupti = cupti()?;
-            let mut handle = std::ptr::null_mut();
-            check(
-                // SAFETY: CUPTI writes the subscriber handle; the dispatch
-                // never unwinds.
-                unsafe { (cupti.subscribe)(&mut handle, dispatch, std::ptr::null_mut()) },
-                "cuptiSubscribe",
-            )?;
+            // SAFETY: `dispatch` matches CUPTI's callback prototype and never unwinds.
+            let handle = unsafe { cupti.subscribe(dispatch) }?;
             let guard = UnsubscribeGuard::new(|| {
-                // SAFETY: `handle` came from `cuptiSubscribe` above and
-                // initialization failed before publishing the subscription;
-                // unsubscribing releases the process-wide CUPTI subscriber slot.
-                let _ = unsafe { (cupti.unsubscribe)(handle) };
+                // SAFETY: `handle` came from `cupti.subscribe` above and initialization failed
+                // before publishing the subscription; unsubscribing releases the subscriber slot.
+                unsafe { cupti.unsubscribe(handle) };
             });
-            let subscription = Subscription {
-                handle: handle as usize,
-            };
-            check(
-                // SAFETY: both callbacks match CUPTI's prototypes and never
-                // unwind.
-                unsafe { (cupti.register_buffers)(on_buffer_requested, on_buffer_completed) },
-                "cuptiActivityRegisterCallbacks",
-            )?;
+            let subscription = Subscription(handle);
+            // SAFETY: both callbacks match CUPTI's prototypes and never unwind.
+            unsafe { cupti.register_buffer_callbacks(on_buffer_requested, on_buffer_completed) }?;
             // The flush thread lives until process exit (`shutdown`), asking
             // CUPTI to deliver completed buffers every `FLUSH_PERIOD`. Spawn and
             // store its handle under `FLUSH_LIFECYCLE` so concurrent `shutdown()`
@@ -284,9 +277,9 @@ pub fn subscribed() -> bool {
     matches!(SUBSCRIPTION.get(), Some(Ok(_)))
 }
 
-fn handle() -> Result<*mut c_void> {
+fn handle() -> Result<NonNull<c_void>> {
     match SUBSCRIPTION.get() {
-        Some(Ok(subscription)) => Ok(subscription.handle as *mut c_void),
+        Some(Ok(subscription)) => Ok(subscription.0),
         Some(Err(error)) => Err(error.clone()),
         None => Err(Error::InvalidArgument(
             "the process has not subscribed to CUPTI".into(),
@@ -301,13 +294,7 @@ pub(crate) fn enable_kind(kind: u32) -> Result<()> {
     let enabled = enabled
         .as_mut()
         .ok_or_else(|| Error::InvalidArgument("the process has not subscribed to CUPTI".into()))?;
-    enabled.enable_kind_with(kind, || {
-        check(
-            // SAFETY: the kind is a `CUpti_ActivityKind`.
-            unsafe { (cupti.activity_enable)(kind) },
-            "cuptiActivityEnable",
-        )
-    })
+    enabled.enable_kind_with(kind, || cupti.enable_activity_kind(kind))
 }
 
 /// Release one collector's enabling of the activity `kind`; the last
@@ -320,10 +307,7 @@ pub(crate) fn disable_kind(kind: u32) {
     let Some(enabled) = enabled.as_mut() else {
         return;
     };
-    enabled.disable_kind_with(kind, || {
-        // SAFETY: disabling a kind is harmless.
-        let _ = unsafe { (cupti.activity_disable)(kind) };
-    });
+    enabled.disable_kind_with(kind, || cupti.disable_activity_kind(kind));
 }
 
 /// Enable the callback `cbid` of `domain` for one more collector.
@@ -334,11 +318,8 @@ pub(crate) fn enable_callback(domain: sys::CUpti_CallbackDomain, cbid: u32) -> R
         .as_mut()
         .ok_or_else(|| Error::InvalidArgument("the process has not subscribed to CUPTI".into()))?;
     enabled.enable_callback_with((domain, cbid), || {
-        check(
-            // SAFETY: the subscriber is live; the domain and id are CUPTI's.
-            unsafe { (cupti.enable_callback)(1, subscriber, domain, cbid) },
-            "cuptiEnableCallback",
-        )
+        // SAFETY: `subscriber` is the process-wide live handle from `SUBSCRIPTION`.
+        unsafe { cupti.set_callback_enabled(subscriber, true, domain, cbid) }
     })
 }
 
@@ -352,8 +333,8 @@ pub(crate) fn disable_callback(domain: sys::CUpti_CallbackDomain, cbid: u32) {
         return;
     };
     enabled.disable_callback_with((domain, cbid), || {
-        // SAFETY: as in `enable_callback`.
-        let _ = unsafe { (cupti.enable_callback)(0, subscriber, domain, cbid) };
+        // SAFETY: `subscriber` is the process-wide live handle from `SUBSCRIPTION`.
+        let _ = unsafe { cupti.set_callback_enabled(subscriber, false, domain, cbid) };
     });
 }
 
@@ -361,14 +342,7 @@ pub(crate) fn disable_callback(domain: sys::CUpti_CallbackDomain, cbid: u32) {
 /// delivers the records of operations in flight, whose end is unknown.
 pub(crate) fn flush(forced: bool) {
     if let Ok(cupti) = cupti() {
-        let flags = if forced {
-            sys::CUPTI_ACTIVITY_FLAG_FLUSH_FORCED
-        } else {
-            0
-        };
-        // SAFETY: the buffer callbacks stay registered for the process's
-        // life.
-        let _ = unsafe { (cupti.flush_all)(flags) };
+        cupti.flush_all(forced);
     }
 }
 
@@ -390,13 +364,12 @@ unsafe extern "C" fn dispatch(
     if data.is_null() {
         return;
     }
-    // The driver API domain supplies `CUpti_CallbackData`; no other domain is enabled.
-    let data = data.cast::<sys::CUpti_CallbackData>();
     if domain == DRIVER_DOMAIN
         && let Some(handler) = DRIVER_HANDLER.get()
     {
-        // SAFETY: CUPTI supplies CUpti_CallbackData for this API domain.
-        unsafe { handler(cbid, data) };
+        // SAFETY: CUPTI supplies a valid `CUpti_CallbackData` for `DRIVER_DOMAIN` during this call.
+        let site = unsafe { (*data.cast::<sys::CUpti_CallbackData>()).callbackSite };
+        handler(cbid, site);
     }
 }
 
@@ -406,10 +379,12 @@ unsafe extern "C" fn on_buffer_requested(
     size: *mut usize,
     records: *mut usize,
 ) {
-    // SAFETY: the layout has a nonzero size.
+    if buffer.is_null() || size.is_null() || records.is_null() {
+        return;
+    }
+    // SAFETY: `BUFFER` has a non-zero size and valid power-of-two alignment.
     let allocated = unsafe { std::alloc::alloc(BUFFER) };
-    // SAFETY: CUPTI passes valid out-pointers; zero records means as many
-    // as fit.
+    // SAFETY: out-pointers were checked non-null and are provided by CUPTI for writing.
     unsafe {
         *buffer = allocated;
         *size = if allocated.is_null() {
@@ -427,7 +402,7 @@ unsafe extern "C" fn on_buffer_completed(
     context: *mut c_void,
     stream: u32,
     buffer: *mut u8,
-    _size: usize,
+    size: usize,
     valid: usize,
 ) {
     if buffer.is_null() {
@@ -435,17 +410,18 @@ unsafe extern "C" fn on_buffer_completed(
     }
     if let Ok(cupti) = cupti() {
         if let Some(handler) = ACTIVITY_HANDLER.get() {
-            // SAFETY: CUPTI hands over `valid` readable bytes of its completed activity buffer.
-            unsafe { handler(buffer, valid) };
+            let valid_len = valid.min(size).min(BUFFER.size());
+            // SAFETY: `buffer` came from `on_buffer_requested` with `BUFFER` size and is
+            // exclusively owned by this callback for `valid_len <= BUFFER.size()` bytes.
+            let slice = unsafe { std::slice::from_raw_parts_mut(buffer, valid_len) };
+            handler(slice);
         }
-        let mut dropped = 0;
-        // SAFETY: the context and stream are those CUPTI passed; it writes
-        // one count.
-        if unsafe { (cupti.dropped_records)(context, stream, &mut dropped) } == 0 {
-            DROPPED.fetch_add(dropped as u64, Ordering::AcqRel);
+        // SAFETY: `context` and `stream` are forwarded directly from CUPTI's callback.
+        if let Some(dropped) = unsafe { cupti.dropped_records(context, stream) } {
+            DROPPED.fetch_add(dropped, Ordering::AcqRel);
         }
     }
-    // SAFETY: the buffer came from `on_buffer_requested` with this layout.
+    // SAFETY: `buffer` was allocated by `on_buffer_requested` with `BUFFER` layout.
     unsafe { std::alloc::dealloc(buffer, BUFFER) };
 }
 

@@ -52,9 +52,9 @@ use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::cupti;
 pub use super::subscriber::FLUSH_PERIOD;
 use super::subscriber::{self, GRAPH_TRACE};
-use super::{check, cupti};
 use crate::sys::cupti as sys;
 use crate::{Error, Result, Stream, lock};
 
@@ -322,19 +322,7 @@ impl StreamActivity {
         let mut registered = Vec::new();
         let mut timelines = HashMap::new();
         for (name, stream) in streams {
-            let (mut context, mut id) = (0, 0);
-            // SAFETY: the stream and its context are live handles; CUPTI
-            // writes one id to each local.
-            unsafe {
-                check(
-                    (cupti.context_id)(stream.context(), &mut context),
-                    "cuptiGetContextId",
-                )?;
-                check(
-                    (cupti.stream_id)(stream.context(), stream.handle(), 0, &mut id),
-                    "cuptiGetStreamIdEx",
-                )?;
-            }
+            let (context, id) = cupti.stream_ids(stream)?;
             let counters = Arc::new(Counters::default());
             timelines.insert((context, id), Timeline::new(Arc::clone(&counters)));
             registered.push((name.to_owned(), counters));
@@ -376,22 +364,125 @@ impl Drop for StreamActivity {
     }
 }
 
-/// Deliver one completed CUPTI activity buffer to the active stream timelines.
+/// Safe decoded fields of one CUPTI activity interval record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActivitySpan {
+    start: u64,
+    end: u64,
+    context: u32,
+    stream: u32,
+}
+
+/// Safe decoded fields of one `CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL` record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelRecord<'a> {
+    start: u64,
+    end: u64,
+    device: u32,
+    stream: u32,
+    correlation: u32,
+    name: Option<&'a CStr>,
+    node: u64,
+    graph: u32,
+    grid: [i32; 3],
+    block: [i32; 3],
+}
+
+/// Decodes one raw CUPTI activity record pointer into safe typed fields, isolating all
+/// unaligned FFI struct reads and `CStr::from_ptr` conversions to this single boundary.
 ///
 /// # Safety
-/// `buffer` points to `valid` readable bytes of a buffer completed by CUPTI.
-unsafe fn on_activity_buffer(buffer: *mut u8, valid: usize) {
+/// Either `record` is null, or it points to a complete CUPTI 13 activity record inside a live
+/// buffer handed to `BufferCompleted`, whose lifetime covers `'a`.
+unsafe fn decode_activity_record<'a>(
+    record: *const u8,
+) -> (Option<ActivitySpan>, Option<KernelRecord<'a>>) {
+    macro_rules! read_span {
+        ($ptr:expr, $ty:ty) => {{
+            let rec = $ptr.cast::<$ty>();
+            // SAFETY: caller guarantees `$ptr` points to a whole `$ty` (or ABI-preserving CUDA 13
+            // prefix extension); every field is read unaligned.
+            unsafe {
+                ActivitySpan {
+                    start: std::ptr::addr_of!((*rec).start).read_unaligned(),
+                    end: std::ptr::addr_of!((*rec).end).read_unaligned(),
+                    context: std::ptr::addr_of!((*rec).contextId).read_unaligned(),
+                    stream: std::ptr::addr_of!((*rec).streamId).read_unaligned(),
+                }
+            }
+        }};
+    }
+
+    if record.is_null() {
+        return (None, None);
+    }
+    // SAFETY: every CUPTI activity record begins with its `CUpti_ActivityKind`.
+    let kind = unsafe { record.cast::<sys::CUpti_ActivityKind>().read_unaligned() };
+    match kind {
+        sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL => {
+            let span = read_span!(record, sys::CUpti_ActivityKernel10);
+            let rec = record.cast::<sys::CUpti_ActivityKernel10>();
+            // SAFETY: `kind == CONCURRENT_KERNEL` identifies `CUpti_ActivityKernel10` (or
+            // ABI-preserving CUDA 13 prefix extension); `name`, when non-null, is a NUL-terminated
+            // string valid for the buffer callback's lifetime `'a`.
+            let kernel = unsafe {
+                let raw_name = std::ptr::addr_of!((*rec).name).read_unaligned();
+                let name = (!raw_name.is_null()).then(|| CStr::from_ptr(raw_name));
+                KernelRecord {
+                    start: span.start,
+                    end: span.end,
+                    device: std::ptr::addr_of!((*rec).deviceId).read_unaligned(),
+                    stream: span.stream,
+                    correlation: std::ptr::addr_of!((*rec).correlationId).read_unaligned(),
+                    name,
+                    node: std::ptr::addr_of!((*rec).graphNodeId).read_unaligned(),
+                    graph: std::ptr::addr_of!((*rec).graphId).read_unaligned(),
+                    grid: [
+                        std::ptr::addr_of!((*rec).gridX).read_unaligned(),
+                        std::ptr::addr_of!((*rec).gridY).read_unaligned(),
+                        std::ptr::addr_of!((*rec).gridZ).read_unaligned(),
+                    ],
+                    block: [
+                        std::ptr::addr_of!((*rec).blockX).read_unaligned(),
+                        std::ptr::addr_of!((*rec).blockY).read_unaligned(),
+                        std::ptr::addr_of!((*rec).blockZ).read_unaligned(),
+                    ],
+                }
+            };
+            (Some(span), Some(kernel))
+        }
+        sys::CUPTI_ACTIVITY_KIND_MEMCPY => {
+            (Some(read_span!(record, sys::CUpti_ActivityMemcpy6)), None)
+        }
+        sys::CUPTI_ACTIVITY_KIND_MEMCPY2 => (
+            Some(read_span!(record, sys::CUpti_ActivityMemcpyPtoP4)),
+            None,
+        ),
+        sys::CUPTI_ACTIVITY_KIND_MEMSET => {
+            (Some(read_span!(record, sys::CUpti_ActivityMemset4)), None)
+        }
+        GRAPH_TRACE => (
+            Some(read_span!(record, sys::CUpti_ActivityGraphTrace2)),
+            None,
+        ),
+        _ => (None, None),
+    }
+}
+
+/// Deliver one completed CUPTI activity buffer to the active stream timelines.
+fn on_activity_buffer(buffer: &mut [u8]) {
     let Ok(cupti) = cupti() else {
         return;
     };
     let mut accounting = Delivery::begin();
     let mut record = std::ptr::null_mut();
-    // SAFETY: CUPTI traverses the valid bytes of its own buffer and points
-    // `record` at each record, until it reports none left.
-    while unsafe { (cupti.next_record)(buffer, valid, &mut record) } == 0 {
-        // SAFETY: the record lies in the buffer and starts with its
-        // kind; its kind gives its layout.
-        unsafe { accounting.record(record) };
+    // SAFETY: `buffer` is the bounded valid slice from `on_buffer_completed`; CUPTI advances
+    // `record` through complete activity records lying inside `buffer`.
+    while unsafe { cupti.next_activity_record(buffer, &mut record) } {
+        // SAFETY: `record` was returned non-null by `cuptiActivityGetNextRecord` for `buffer`,
+        // which stays live for the duration of this iteration.
+        let (span, kernel) = unsafe { decode_activity_record(record) };
+        accounting.record(span, kernel);
     }
     accounting.end();
 }
@@ -413,19 +504,14 @@ impl Delivery {
         }
     }
 
-    /// Merge one record of the buffer, and write it when it is a kernel's
+    /// Merge one decoded record of the buffer, and write it when it is a kernel's
     /// and [`record_kernels`] names a file.
-    ///
-    /// # Safety
-    /// `record` points at a whole activity record.
-    unsafe fn record(&mut self, record: *const u8) {
-        if let Some(timelines) = self.timelines.as_mut() {
-            // SAFETY: forwarded from the caller.
-            unsafe { merge(timelines, record) };
+    fn record(&mut self, span: Option<ActivitySpan>, kernel: Option<KernelRecord<'_>>) {
+        if let (Some(timelines), Some(span)) = (self.timelines.as_mut(), span) {
+            merge(timelines, span);
         }
-        if let Some(kernels) = self.kernels.as_mut() {
-            // SAFETY: forwarded from the caller.
-            unsafe { kernels.write(record) };
+        if let (Some(kernels), Some(kernel)) = (self.kernels.as_mut(), kernel) {
+            kernels.write(kernel);
         }
     }
 
@@ -439,72 +525,15 @@ impl Delivery {
     }
 }
 
-/// Merge one record into the timeline of its stream, if registered.
-///
-/// # Safety
-/// `record` points at a whole activity record returned by `cuptiActivityGetNextRecord`.
-unsafe fn merge(timelines: &mut HashMap<(u32, u32), Timeline>, record: *const u8) {
-    // SAFETY: every CUPTI activity record begins with its `CUpti_ActivityKind`.
-    let kind = unsafe { record.cast::<sys::CUpti_ActivityKind>().read_unaligned() };
-    // SAFETY: each branch casts to the exact bindgen-generated CUPTI 13 struct for `kind`
-    // (or an ABI-preserving prefix extension in the CUDA 13 series) and reads fields unaligned.
-    let (start, end, context, stream) = unsafe {
-        match kind {
-            sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL => {
-                let rec = record.cast::<sys::CUpti_ActivityKernel10>();
-                (
-                    std::ptr::addr_of!((*rec).start).read_unaligned(),
-                    std::ptr::addr_of!((*rec).end).read_unaligned(),
-                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
-                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
-                )
-            }
-            sys::CUPTI_ACTIVITY_KIND_MEMCPY => {
-                let rec = record.cast::<sys::CUpti_ActivityMemcpy6>();
-                (
-                    std::ptr::addr_of!((*rec).start).read_unaligned(),
-                    std::ptr::addr_of!((*rec).end).read_unaligned(),
-                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
-                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
-                )
-            }
-            sys::CUPTI_ACTIVITY_KIND_MEMCPY2 => {
-                let rec = record.cast::<sys::CUpti_ActivityMemcpyPtoP4>();
-                (
-                    std::ptr::addr_of!((*rec).start).read_unaligned(),
-                    std::ptr::addr_of!((*rec).end).read_unaligned(),
-                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
-                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
-                )
-            }
-            sys::CUPTI_ACTIVITY_KIND_MEMSET => {
-                let rec = record.cast::<sys::CUpti_ActivityMemset4>();
-                (
-                    std::ptr::addr_of!((*rec).start).read_unaligned(),
-                    std::ptr::addr_of!((*rec).end).read_unaligned(),
-                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
-                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
-                )
-            }
-            GRAPH_TRACE => {
-                let rec = record.cast::<sys::CUpti_ActivityGraphTrace2>();
-                (
-                    std::ptr::addr_of!((*rec).start).read_unaligned(),
-                    std::ptr::addr_of!((*rec).end).read_unaligned(),
-                    std::ptr::addr_of!((*rec).contextId).read_unaligned(),
-                    std::ptr::addr_of!((*rec).streamId).read_unaligned(),
-                )
-            }
-            _ => return,
-        }
-    };
+/// Merge one decoded activity span into the timeline of its stream, if registered.
+fn merge(timelines: &mut HashMap<(u32, u32), Timeline>, span: ActivitySpan) {
     // A record a forced flush delivered before its operation ended has no
     // end; it is not counted.
-    if start == 0 || end <= start {
+    if span.start == 0 || span.end <= span.start {
         return;
     }
-    if let Some(timeline) = timelines.get_mut(&(context, stream)) {
-        timeline.add(start, end);
+    if let Some(timeline) = timelines.get_mut(&(span.context, span.stream)) {
+        timeline.add(span.start, span.end);
     }
 }
 
@@ -537,81 +566,44 @@ struct KernelFile {
 }
 
 impl KernelFile {
-    /// Write one record when it is a kernel's.
-    ///
-    /// # Safety
-    /// `record` points at a whole activity record returned by `cuptiActivityGetNextRecord`.
-    unsafe fn write(&mut self, record: *const u8) {
-        // SAFETY: every record starts with its `CUpti_ActivityKind`.
-        let kind = unsafe { record.cast::<sys::CUpti_ActivityKind>().read_unaligned() };
-        if kind != sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL
-            || self.written >= KERNEL_RECORD_LIMIT
-            || self.failed.is_some()
-        {
+    /// Write one decoded kernel record.
+    fn write(&mut self, rec: KernelRecord<'_>) {
+        if self.written >= KERNEL_RECORD_LIMIT || self.failed.is_some() {
             return;
         }
-        let rec = record.cast::<sys::CUpti_ActivityKernel10>();
-        // SAFETY: `kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL` identifies a
-        // `CUpti_ActivityKernel10` (or ABI-preserving CUDA 13 prefix extension).
-        let (start, end, device, stream, correlation, name, node, graph, grid, block) = unsafe {
-            (
-                std::ptr::addr_of!((*rec).start).read_unaligned(),
-                std::ptr::addr_of!((*rec).end).read_unaligned(),
-                std::ptr::addr_of!((*rec).deviceId).read_unaligned(),
-                std::ptr::addr_of!((*rec).streamId).read_unaligned(),
-                std::ptr::addr_of!((*rec).correlationId).read_unaligned(),
-                std::ptr::addr_of!((*rec).name).read_unaligned(),
-                std::ptr::addr_of!((*rec).graphNodeId).read_unaligned(),
-                std::ptr::addr_of!((*rec).graphId).read_unaligned(),
-                [
-                    std::ptr::addr_of!((*rec).gridX).read_unaligned(),
-                    std::ptr::addr_of!((*rec).gridY).read_unaligned(),
-                    std::ptr::addr_of!((*rec).gridZ).read_unaligned(),
-                ],
-                [
-                    std::ptr::addr_of!((*rec).blockX).read_unaligned(),
-                    std::ptr::addr_of!((*rec).blockY).read_unaligned(),
-                    std::ptr::addr_of!((*rec).blockZ).read_unaligned(),
-                ],
-            )
-        };
 
         let result = (|| {
-            let text = if name.is_null() {
-                ""
-            } else {
-                // SAFETY: CUPTI's name is a NUL-terminated string valid for the
-                // lifetime of this buffer callback.
-                unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("")
-            };
-            let kernel = if let Some(&existing) = self.names.get(text) {
+            let name = rec
+                .name
+                .map_or(std::borrow::Cow::Borrowed(""), CStr::to_string_lossy);
+            let kernel = if let Some(&existing) = self.names.get(name.as_ref()) {
                 existing
             } else {
-                let text_owned = if name.is_null() {
-                    String::new()
-                } else {
-                    // SAFETY: valid NUL-terminated string from CUPTI record above.
-                    unsafe { CStr::from_ptr(name) }
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                if let Some(&existing) = self.names.get(&text_owned) {
-                    existing
-                } else {
-                    let id = self.names.len() as u32;
-                    writeln!(
-                        self.out,
-                        r#"{{"kernel_id":{id},"name":"{}"}}"#,
-                        escape(&text_owned)
-                    )?;
-                    self.names.insert(text_owned, id);
-                    id
-                }
+                let id = self.names.len() as u32;
+                writeln!(
+                    self.out,
+                    r#"{{"kernel_id":{id},"name":"{}"}}"#,
+                    escape(name.as_ref())
+                )?;
+                self.names.insert(name.into_owned(), id);
+                id
             };
             writeln!(
                 self.out,
-                r#"{{"device":{device},"stream":{stream},"start":{start},"end":{end},"correlation":{correlation},"graph":{graph},"node":{node},"grid":[{},{},{}],"block":[{},{},{}],"kernel":{kernel}}}"#,
-                grid[0], grid[1], grid[2], block[0], block[1], block[2],
+                r#"{{"device":{},"stream":{},"start":{},"end":{},"correlation":{},"graph":{},"node":{},"grid":[{},{},{}],"block":[{},{},{}],"kernel":{kernel}}}"#,
+                rec.device,
+                rec.stream,
+                rec.start,
+                rec.end,
+                rec.correlation,
+                rec.graph,
+                rec.node,
+                rec.grid[0],
+                rec.grid[1],
+                rec.grid[2],
+                rec.block[0],
+                rec.block[1],
+                rec.block[2],
             )
         })();
         match result {
@@ -782,6 +774,109 @@ pub(crate) mod tests {
         );
         assert!(res.is_err());
         assert!(!*lock(&held_fail));
+    }
+
+    #[test]
+    fn decode_activity_record_parses_kernel_memcpy_graph_and_rejects_null_or_unknown() {
+        // Null record pointer is safely ignored.
+        // SAFETY: `decode_activity_record` explicitly checks for null before dereferencing.
+        let decoded_null = unsafe { decode_activity_record(std::ptr::null()) };
+        assert_eq!(decoded_null, (None, None));
+
+        // Unknown kind yields no span or kernel.
+        let unknown: sys::CUpti_ActivityKind = 0xDEAD_BEEF;
+        let unknown_ptr = std::ptr::from_ref(&unknown).cast::<u8>();
+        // SAFETY: `unknown_ptr` points to a valid aligned `CUpti_ActivityKind` tag.
+        let decoded_unknown = unsafe { decode_activity_record(unknown_ptr) };
+        assert_eq!(decoded_unknown, (None, None));
+
+        // Concurrent kernel record decodes both span and full kernel metadata (including CStr name).
+        let name = c"fused_flash_attn";
+        // SAFETY: `CUpti_ActivityKernel10` is a C POD struct whose all-zero representation is valid.
+        let mut kern = unsafe { std::mem::zeroed::<sys::CUpti_ActivityKernel10>() };
+        kern.kind = sys::CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
+        kern.start = 100;
+        kern.end = 250;
+        kern.contextId = 3;
+        kern.streamId = 7;
+        kern.deviceId = 1;
+        kern.correlationId = 42;
+        kern.graphId = 9;
+        kern.graphNodeId = 11;
+        kern.gridX = 16;
+        kern.gridY = 2;
+        kern.gridZ = 1;
+        kern.blockX = 128;
+        kern.blockY = 1;
+        kern.blockZ = 1;
+        kern.name = name.as_ptr();
+        // SAFETY: `kern` is a live `CUpti_ActivityKernel10` matching its `kind` tag, with a valid NUL-terminated `name`.
+        let (span, decoded) =
+            unsafe { decode_activity_record(std::ptr::from_ref(&kern).cast::<u8>()) };
+        assert_eq!(
+            span,
+            Some(ActivitySpan {
+                start: 100,
+                end: 250,
+                context: 3,
+                stream: 7,
+            })
+        );
+        let decoded = decoded.expect("kernel record decoded");
+        assert_eq!(decoded.name, Some(name));
+        assert_eq!(decoded.device, 1);
+        assert_eq!(decoded.correlation, 42);
+        assert_eq!(decoded.graph, 9);
+        assert_eq!(decoded.node, 11);
+        assert_eq!(decoded.grid, [16, 2, 1]);
+        assert_eq!(decoded.block, [128, 1, 1]);
+
+        // Memcpy and graph-trace records decode spans without emitting kernel records.
+        // SAFETY: `CUpti_ActivityMemcpy6` is a C POD struct whose all-zero representation is valid.
+        let mut copy = unsafe { std::mem::zeroed::<sys::CUpti_ActivityMemcpy6>() };
+        copy.kind = sys::CUPTI_ACTIVITY_KIND_MEMCPY;
+        copy.start = 300;
+        copy.end = 500;
+        copy.contextId = 2;
+        copy.streamId = 4;
+        // SAFETY: `copy` is a live `CUpti_ActivityMemcpy6` matching its `kind` tag.
+        let decoded_copy =
+            unsafe { decode_activity_record(std::ptr::from_ref(&copy).cast::<u8>()) };
+        assert_eq!(
+            decoded_copy,
+            (
+                Some(ActivitySpan {
+                    start: 300,
+                    end: 500,
+                    context: 2,
+                    stream: 4,
+                }),
+                None,
+            )
+        );
+
+        // SAFETY: `CUpti_ActivityGraphTrace2` is a C POD struct whose all-zero representation is valid.
+        let mut graph = unsafe { std::mem::zeroed::<sys::CUpti_ActivityGraphTrace2>() };
+        graph.kind = GRAPH_TRACE;
+        graph.start = 600;
+        graph.end = 900;
+        graph.contextId = 5;
+        graph.streamId = 8;
+        // SAFETY: `graph` is a live `CUpti_ActivityGraphTrace2` matching its `kind` tag.
+        let decoded_graph =
+            unsafe { decode_activity_record(std::ptr::from_ref(&graph).cast::<u8>()) };
+        assert_eq!(
+            decoded_graph,
+            (
+                Some(ActivitySpan {
+                    start: 600,
+                    end: 900,
+                    context: 5,
+                    stream: 8,
+                }),
+                None,
+            )
+        );
     }
 
     /// The time of the stream registered as `name` that [`take`] reports once

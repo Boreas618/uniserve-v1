@@ -464,6 +464,10 @@ impl FabricState {
     }
 }
 
+/// Newly imported remote fabric handles `(rank, granule, handle)` returned alongside a carve step
+/// so both success and error paths register or drop them deterministically.
+type ImportedGranules = Vec<(usize, usize, OwnedAllocationHandle)>;
+
 /// Process-shared MNNVL fabric multicast arena backing all local ranks of a multi-process
 /// communicator.
 pub(super) struct FabricTeam {
@@ -675,7 +679,6 @@ impl FabricTeam {
 
     /// Carves `[first_granule .. first_granule + granules)` OUTSIDE `self.state`, returning any
     /// newly imported remote fabric handles on both `Ok` and `Err` so they are never leaked.
-    #[allow(clippy::type_complexity)]
     fn carve_unlocked(
         &self,
         mut handles: Vec<Vec<u64>>,
@@ -683,10 +686,7 @@ impl FabricTeam {
         granules: usize,
         reused: bool,
         reservation: Reservation,
-    ) -> std::result::Result<
-        (CarvedBuffer, Vec<(usize, usize, OwnedAllocationHandle)>),
-        (Error, Vec<(usize, usize, OwnedAllocationHandle)>),
-    > {
+    ) -> std::result::Result<(CarvedBuffer, ImportedGranules), (Error, ImportedGranules)> {
         let gran = self.granularity;
         let bytes = granules * gran;
         let Some(team_bytes) = bytes.checked_mul(self.ranks) else {

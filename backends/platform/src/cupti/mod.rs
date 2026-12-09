@@ -33,6 +33,7 @@ pub mod blocking;
 pub mod subscriber;
 
 use std::ffi::{c_int, c_void};
+use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
@@ -82,16 +83,17 @@ pub(crate) type Callback = unsafe extern "C" fn(*mut c_void, u32, u32, *const c_
 pub(crate) type BufferRequested = unsafe extern "C" fn(*mut *mut u8, *mut usize, *mut usize);
 pub(crate) type BufferCompleted = unsafe extern "C" fn(*mut c_void, u32, *mut u8, usize, usize);
 
-/// Declares the CUPTI table: one typed field per entry point, every one
+/// Declares the CUPTI table: one private typed field per entry point, every one
 /// resolved at load (each is an entry point of every release from
-/// [`MINIMUM_VERSION`] on).
+/// [`MINIMUM_VERSION`] on). Raw C function pointers stay private to this module;
+/// callers use the checked methods on [`Cupti`] below.
 macro_rules! cupti_table {
     (
         api { $($field:ident = $symbol:literal: fn($($arg:ty),* $(,)?);)* }
     ) => {
         /// The `libcupti.so.13` entry points this crate calls.
         pub(crate) struct Cupti {
-            $(pub(crate) $field: unsafe extern "C" fn($($arg),*) -> CuptiResult,)*
+            $($field: unsafe extern "C" fn($($arg),*) -> CuptiResult,)*
             /// `InitializeInjectionNvtx2`, NVTX's injection entry.
             nvtx_injection: unsafe extern "C" fn(*const c_void) -> c_int,
             // Declared last: the library outlives every copied function pointer.
@@ -137,6 +139,142 @@ unsafe impl Send for Cupti {}
 // SAFETY: as above.
 unsafe impl Sync for Cupti {}
 
+impl Cupti {
+    fn version(&self) -> Result<u32> {
+        let mut version = 0;
+        // SAFETY: CUPTI writes one `u32` version value to the local `version`.
+        check(unsafe { (self.version)(&mut version) }, "cuptiGetVersion")?;
+        Ok(version)
+    }
+
+    /// Registers `callback` as the process's CUPTI subscriber and returns its opaque handle.
+    ///
+    /// # Safety
+    /// `callback` must conform to CUPTI's callback prototype and never unwind across FFI.
+    pub(crate) unsafe fn subscribe(&self, callback: Callback) -> Result<NonNull<c_void>> {
+        let mut handle = std::ptr::null_mut();
+        check(
+            // SAFETY: caller upholds `callback` FFI invariants; CUPTI writes `handle`.
+            unsafe { (self.subscribe)(&mut handle, callback, std::ptr::null_mut()) },
+            "cuptiSubscribe",
+        )?;
+        NonNull::new(handle).ok_or_else(|| Error::invalid("cuptiSubscribe returned a null handle"))
+    }
+
+    /// Releases a live `subscriber` handle obtained from [`Self::subscribe`].
+    ///
+    /// # Safety
+    /// `subscriber` must be a live handle returned by [`Self::subscribe`] and unsubscribed once.
+    pub(crate) unsafe fn unsubscribe(&self, subscriber: NonNull<c_void>) {
+        // SAFETY: forwarded from caller.
+        let _ = unsafe { (self.unsubscribe)(subscriber.as_ptr()) };
+    }
+
+    /// Enables or disables callback `cbid` in `domain` on `subscriber`.
+    ///
+    /// # Safety
+    /// `subscriber` must be a live handle returned by [`Self::subscribe`].
+    pub(crate) unsafe fn set_callback_enabled(
+        &self,
+        subscriber: NonNull<c_void>,
+        enable: bool,
+        domain: sys::CUpti_CallbackDomain,
+        cbid: u32,
+    ) -> Result<()> {
+        check(
+            // SAFETY: caller guarantees `subscriber` is live.
+            unsafe { (self.enable_callback)(u32::from(enable), subscriber.as_ptr(), domain, cbid) },
+            "cuptiEnableCallback",
+        )
+    }
+
+    /// Registers CUPTI's activity buffer request/completion callbacks.
+    ///
+    /// # Safety
+    /// Both callbacks must conform to CUPTI's prototypes and never unwind across FFI.
+    pub(crate) unsafe fn register_buffer_callbacks(
+        &self,
+        requested: BufferRequested,
+        completed: BufferCompleted,
+    ) -> Result<()> {
+        check(
+            // SAFETY: forwarded from caller.
+            unsafe { (self.register_buffers)(requested, completed) },
+            "cuptiActivityRegisterCallbacks",
+        )
+    }
+
+    pub(crate) fn enable_activity_kind(&self, kind: u32) -> Result<()> {
+        check(
+            // SAFETY: `kind` is passed by value to CUPTI's thread-safe activity registry.
+            unsafe { (self.activity_enable)(kind) },
+            "cuptiActivityEnable",
+        )
+    }
+
+    pub(crate) fn disable_activity_kind(&self, kind: u32) {
+        // SAFETY: disabling an activity kind is idempotent and thread-safe.
+        let _ = unsafe { (self.activity_disable)(kind) };
+    }
+
+    pub(crate) fn flush_all(&self, forced: bool) {
+        let flags = if forced {
+            sys::CUPTI_ACTIVITY_FLAG_FLUSH_FORCED
+        } else {
+            0
+        };
+        // SAFETY: buffer callbacks stay registered for the process's life.
+        let _ = unsafe { (self.flush_all)(flags) };
+    }
+
+    /// Advances `cursor` to the next CUPTI activity record inside `buffer`.
+    ///
+    /// Returns `true` when `cursor` now points to a valid non-null activity record inside
+    /// `buffer`, and `false` when no records remain.
+    ///
+    /// # Safety
+    /// `buffer` must be the exact readable slice handed to `BufferCompleted`, and `cursor` must be
+    /// null on the first call or the pointer written by the previous call for the same `buffer`.
+    pub(crate) unsafe fn next_activity_record(
+        &self,
+        buffer: &mut [u8],
+        cursor: &mut *mut u8,
+    ) -> bool {
+        // SAFETY: forwarded from caller; CUPTI walks within `[buffer.as_mut_ptr(), +buffer.len())`.
+        let status = unsafe { (self.next_record)(buffer.as_mut_ptr(), buffer.len(), cursor) };
+        status == sys::CUPTI_SUCCESS && !cursor.is_null()
+    }
+
+    /// Resolves `(cupti_context_id, cupti_stream_id)` for a live [`crate::Stream`].
+    pub(crate) fn stream_ids(&self, stream: &crate::Stream) -> Result<(u32, u32)> {
+        let (mut context, mut id) = (0, 0);
+        // SAFETY: `stream` owns a live CUDA stream and retained primary context; CUPTI writes one
+        // `u32` id into each local out-parameter.
+        unsafe {
+            check(
+                (self.context_id)(stream.context(), &mut context),
+                "cuptiGetContextId",
+            )?;
+            check(
+                (self.stream_id)(stream.context(), stream.handle(), 0, &mut id),
+                "cuptiGetStreamIdEx",
+            )?;
+        }
+        Ok((context, id))
+    }
+
+    /// Queries how many activity records CUPTI dropped for `(context, stream)`.
+    ///
+    /// # Safety
+    /// `context` must be the exact context handle passed by CUPTI to `BufferCompleted` (or null).
+    pub(crate) unsafe fn dropped_records(&self, context: *mut c_void, stream: u32) -> Option<u64> {
+        let mut dropped = 0;
+        // SAFETY: caller forwards CUPTI's `(context, stream)` and CUPTI writes one `usize`.
+        let status = unsafe { (self.dropped_records)(context, stream, &mut dropped) };
+        (status == sys::CUPTI_SUCCESS).then_some(dropped as u64)
+    }
+}
+
 static CUPTI: OnceLock<Result<Cupti>> = OnceLock::new();
 
 /// The process's CUPTI table, loading the library and checking its version on
@@ -150,11 +288,7 @@ pub(crate) fn cupti() -> Result<&'static Cupti> {
                 source: Arc::new(source),
             })?;
             let cupti = Cupti::resolve(library)?;
-
-            let mut version = 0;
-            // SAFETY: CUPTI writes one value.
-            check(unsafe { (cupti.version)(&mut version) }, "cuptiGetVersion")?;
-            require_version(version)?;
+            require_version(cupti.version()?)?;
             Ok(cupti)
         })
         .as_ref()
