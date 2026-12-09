@@ -101,7 +101,10 @@ impl Runner for Stub {
         batch: &ScheduleOutput,
         _: &PageTable,
     ) -> crate::worker::Result<Bucket> {
-        Ok(Bucket::decode(batch.shape.rows, batch.shape.mode.greedy))
+        Ok(Bucket::decode(
+            batch.shape.rows,
+            batch.shape.mode.is_greedy(),
+        ))
     }
 
     /// The configured held batch's work runs on until its test ends it; every other batch's runs

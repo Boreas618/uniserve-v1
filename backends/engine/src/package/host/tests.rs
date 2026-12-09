@@ -359,8 +359,12 @@ fn rank_objects() -> (
     registry::Objects,
     std::sync::Arc<std::sync::Mutex<TensorHost>>,
 ) {
-    let (mut objects, host) =
-        super::tensor_objects(TensorHost::new(Files::at(PathBuf::from("/nonexistent"))));
+    let store = std::sync::Arc::new(crate::stats::Store::new());
+    let (mut objects, host) = super::tensor_objects(
+        TensorHost::new(Files::at(PathBuf::from("/nonexistent"))),
+        &store,
+        std::sync::Arc::new(registry::Unreachable),
+    );
     // The calls run in an instance of their own, lent the rank's services when it started.
     let instance = objects.instantiate().unwrap();
     objects.enter(instance);
@@ -736,8 +740,12 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         let _guard = ctx.enter();
 
         let loader = CheckpointLoader::new(&checkpoint, store, None);
-        let (mut objects, host) =
-            super::tensor_objects(TensorHost::new(Files::at(dir.path().to_path_buf())));
+        let stats_store = std::sync::Arc::new(crate::stats::Store::new());
+        let (mut objects, host) = super::tensor_objects(
+            TensorHost::new(Files::at(dir.path().to_path_buf())),
+            &stats_store,
+            std::sync::Arc::new(registry::Unreachable),
+        );
         let instance = objects.instantiate().unwrap();
         objects.enter(instance);
         let device = objects.startup("Device").unwrap();
@@ -1040,7 +1048,9 @@ fn reopened_and_cloned_host_preserve_blocks_and_end_lending_clears_transient_sta
 fn shape_host_abi_supports_normal_and_start_along_and_files_reject_overflow() {
     let checkpoint =
         std::sync::Arc::new(weights::Checkpoint::config_only(std::path::Path::new(".")));
-    let (mut objects, _) = super::ShapeHost::new(checkpoint).into_objects();
+    let store = std::sync::Arc::new(crate::stats::Store::new());
+    let (mut objects, _) = super::ShapeHost::new(checkpoint)
+        .into_objects(&store, std::sync::Arc::new(registry::Unreachable));
     let instance = objects.instantiate().unwrap();
     objects.enter(instance);
     let device_handle = objects.startup("Device").expect("Device service handle");

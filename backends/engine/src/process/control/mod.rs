@@ -116,18 +116,17 @@ pub fn run(launch: EngineArgs) -> Result<()> {
 /// [`host::SlotDone`] outcome to the host event loop.
 ///
 /// Connects (or reuses pre-connected) daemon request and process interfaces, runs the claim
-/// handshake, enters an isolated [`host::SlotContext`] binding `source_scope`, `runtime`, and this
-/// slot's [`egress::Relay`], and drives [`MainProcess::serve`] to completion.
+/// handshake, enters an isolated [`host::SlotContext`] binding `source_scope` and `runtime`, and
+/// drives [`MainProcess::serve`] to completion.
 pub(super) fn run_slot(
     launch: EngineArgs,
     preconnected: (Option<Connection>, Option<Connection>),
-    mut slot_ctx: host::SlotContext,
+    slot_ctx: host::SlotContext,
     inbox: (Sender<Input>, Receiver<Input>),
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 ) -> host::SlotDone {
     let engine_id = launch.engine;
     let epoch = launch.epoch;
-    slot_ctx.egress = None;
     let _base_ctx = slot_ctx.enter();
 
     let (req_conn, proc_conn) = preconnected;
@@ -227,9 +226,6 @@ pub(super) fn run_slot(
                 };
             }
         };
-    // Bind this slot's outbound egress relay alongside its isolated source scope and host context.
-    slot_ctx.egress = Some(Arc::clone(&main.egress_relay));
-    let _slot_ctx = slot_ctx.enter();
     main.storage = Some(storage.clone());
     let lost = main.link_closed();
     let start_store = Arc::clone(&main.store);
@@ -443,9 +439,6 @@ pub(crate) struct MainProcess {
     /// Outbound egress relay shared with every process-link command reader.
     pub(in crate::process) egress_relay: Arc<egress::Relay>,
     pub(in crate::process) store: Arc<crate::stats::Store>,
-    /// Keeps this epoch slot's egress relay registered in the process-wide egress multiplexer
-    /// until the slot shuts down.
-    pub(in crate::process) _egress_registration: egress::EgressRegistration,
     /// Reader threads owned by this process (request fronts and process links), joined on clean
     /// exit after their sockets are shut down.
     pub(in crate::process) readers: Vec<std::thread::JoinHandle<()>>,
@@ -641,15 +634,12 @@ impl MainProcess {
         let writer = egress::ProcessLink::new(writer)
             .context("starting the process interface writer thread")?;
         let relay = Arc::new(egress::Relay::new(writer.clone(), agreed));
-        let egress_registration = egress::register(Arc::clone(&relay));
         let readers = vec![
             daemon::read_requests(0, requests, inbox.0.clone())?,
             daemon::read_commands(0, process, inbox.0.clone(), Arc::clone(&relay))?,
         ];
 
-        let mut job_ctx = host::SlotContext::current();
-        job_ctx.egress = Some(Arc::clone(&relay));
-        let jobs = JobQueue::with_context(job_ctx)?;
+        let jobs = JobQueue::with_context(host::SlotContext::current())?;
 
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
@@ -684,7 +674,6 @@ impl MainProcess {
             process_link: 0,
             egress_relay: relay,
             store: Arc::clone(&store),
-            _egress_registration: egress_registration,
             readers,
             watchdog: Watchdog::new(launch.engine_config.worker.watchdog_timeout)?,
             launch,

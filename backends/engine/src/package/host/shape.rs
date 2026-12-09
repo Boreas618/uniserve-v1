@@ -414,9 +414,13 @@ impl ShapeHost {
     /// The device is a service every module instance of the store is lent when it starts; the
     /// checkpoint is lent to a model for the call that opens it, as it is on the rank
     /// ([`super::backends::tensor_objects`]).
-    pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
+    pub(crate) fn into_objects(
+        self,
+        store: &Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+    ) -> (Objects, Arc<Mutex<Self>>) {
         let host = Arc::new(Mutex::new(self));
-        let mut objects = crate::stats::objects();
+        let mut objects = store.objects(egress);
         // The checkpoint is lent to a model for the call that opens it.
         objects.register_backend(CheckpointBackend(Arc::clone(&host)));
         objects.register_backend(ShapeTensorBackend(Arc::clone(&host)));

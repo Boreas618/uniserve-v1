@@ -191,6 +191,8 @@ impl Next {
         module: Option<&Module>,
         checkpoint: Arc<weights::Checkpoint>,
         drafts: u32,
+        store: &Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
     ) -> weights::Result<Option<Self>> {
         let architecture = architecture(checkpoint.root())?;
         if !serves_architecture(builtins, module, &architecture)? {
@@ -207,7 +209,7 @@ impl Next {
         let (objects, host) = ShapeHost::new(Arc::clone(&checkpoint))
             .with_format(load_format)
             .with_drafts(drafts)
-            .into_objects();
+            .into_objects(store, egress);
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
         if !registry.resolves(MODEL, &architecture) {
@@ -512,7 +514,9 @@ pub(crate) fn blocks(
         )));
     }
     let opened = Arc::new(weights::Checkpoint::config_only(checkpoint.root()));
-    let (objects, _host) = ShapeHost::new(opened).into_objects();
+    let store = Arc::new(crate::stats::Store::new());
+    let (objects, _host) =
+        ShapeHost::new(opened).into_objects(&store, Arc::new(registry::Unreachable));
     let mut registry =
         Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
     let lent = lend_checkpoint(&mut registry, &architecture)?;
@@ -779,7 +783,9 @@ pub(crate) fn open_with_format(
         true => tensor_host,
         false => tensor_host.placed_in(blocks.clone()),
     };
-    let (tensor_objects, tensor_host) = host::tensor_objects(tensor_host);
+    let store = Arc::new(crate::stats::Store::new());
+    let (tensor_objects, tensor_host) =
+        host::tensor_objects(tensor_host, &store, Arc::new(registry::Unreachable));
     let mut registry =
         Registry::with_builtins(builtins, served.as_ref(), tensor_objects, Budget::MODEL)
             .map_err(refused)?;
@@ -1307,7 +1313,8 @@ impl PackageModel {
         host: TensorHost,
         taken_down: &[(String, String)],
     ) -> weights::Result<LoadedState> {
-        let (objects, host) = host::tensor_objects(host);
+        let store = Arc::new(crate::stats::Store::new());
+        let (objects, host) = host::tensor_objects(host, &store, Arc::new(registry::Unreachable));
         let mut registry =
             Registry::with_builtins(&self.builtins, self.module.as_ref(), objects, Budget::MODEL)
                 .map_err(refused)?;
@@ -1849,7 +1856,9 @@ mod tests {
 
         let files = super::host::Files::at(dir.path().to_path_buf());
         let host = super::host::TensorHost::new(files);
-        let (objects, host) = super::host::tensor_objects(host);
+        let store = std::sync::Arc::new(crate::stats::Store::new());
+        let (objects, host) =
+            super::host::tensor_objects(host, &store, std::sync::Arc::new(registry::Unreachable));
         let mut reg = registry::Registry::with_builtins(
             builtins,
             Some(&deployment),

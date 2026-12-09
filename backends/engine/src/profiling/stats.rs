@@ -1,10 +1,10 @@
 //! What every package of the engine process reads and writes of the deployment's metrics
-//! (`hlse::stats`): the deployment's time series, which the leader daemon hands the process
-//! ([`feed`]), and the metrics its packages write, which leave with the next statistics of a
-//! scheduler ([`take`]) for the daemon's observation store.
+//! (`hlse::stats`): the deployment's time series, which the leader daemon hands each epoch
+//! ([`Store::feed`]), and the metrics its packages write, which leave with the next statistics of
+//! a scheduler ([`Store::take`]) for the daemon's observation store.
 //!
-//! Every host of the process lends a package the same services through one object table
-//! ([`objects`]): the base's clock, the log, outbound connections, and these.
+//! Every host of an epoch lends its packages the same services through one object table
+//! ([`Store::objects`]): the base's clock, the log, outbound connections, and these.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,8 +36,7 @@ struct Metric {
 }
 
 /// Per-slot store of deployment time series, buffered package/probe metric samples, and drop
-/// counters. Can be owned explicitly per `EpochSlot` / `Engine` or accessed through the
-/// process-default [`store`] singleton during staged migration.
+/// counters owned explicitly by each `MainProcess` / epoch slot.
 pub(crate) struct Store {
     metrics: RwLock<HashMap<String, Metric>>,
     written: Mutex<Vec<Sample>>,
@@ -331,13 +330,6 @@ fn monotonic_now_ns() -> u64 {
     elapsed.saturating_add(1)
 }
 
-/// The process's fallback store of deployment series and buffered samples, retained solely for
-/// out-of-scope callers in `package/host/{backends,shape}.rs` and `runner/policy.rs`.
-fn store() -> &'static Arc<Store> {
-    static STORE: OnceLock<Arc<Store>> = OnceLock::new();
-    STORE.get_or_init(|| Arc::new(Store::new()))
-}
-
 /// Default thresholds (`us`) for GPU 3-stage slow-step warnings (`HLSE_STALL_GPU_*_US`).
 const DEFAULT_GPU_QUEUE_WARN_US: u64 = 50_000;
 const DEFAULT_GPU_EXEC_WARN_US: u64 = 500_000;
@@ -462,28 +454,6 @@ impl Dropped {
             value: dropped as f64,
         })
     }
-}
-
-/// The process's fallback egress, retained solely for `crate::stats::objects()` callers in
-/// `package/host/{backends,shape}.rs` and `runner/policy.rs`.
-static EGRESS: OnceLock<Arc<dyn registry::Egress>> = OnceLock::new();
-
-fn egress() -> Arc<dyn registry::Egress> {
-    EGRESS
-        .get()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(registry::Unreachable))
-}
-
-/// Makes `relay` the fallback egress of [`objects`].
-pub(crate) fn install_egress(relay: Arc<dyn registry::Egress>) {
-    let _ = EGRESS.set(relay);
-}
-
-/// Fallback object table retained solely for the four out-of-scope callers in
-/// `package/host/{backends,shape}.rs` and `runner/policy.rs`.
-pub(crate) fn objects() -> Objects {
-    store().objects(egress())
 }
 
 #[cfg(test)]
