@@ -479,10 +479,150 @@ impl Arenas {
             return None;
         }
 
+        let mut all_flight_pages: DenseMap<(u32, u64, u64), u8> = DenseMap::new();
+        let mut external_flight_pages: DenseMap<(u32, u64, u64), u8> = DenseMap::new();
+        let mut fi: usize = 0;
+        while fi < flights.len()
+            invariant
+                0 <= fi <= flights@.len(),
+                all_flight_pages.wf(),
+                external_flight_pages.wf(),
+                forall|k: (u32, u64, u64)| #[trigger] all_flight_pages.map_view().dom().contains(k) <==> (
+                    exists|j: int| 0 <= j < fi && spec_page_key((#[trigger] flights@[j]).from) == k
+                ),
+                forall|k: (u32, u64, u64)| #[trigger] external_flight_pages.map_view().dom().contains(k) <==> (
+                    exists|j: int| 0 <= j < fi && (#[trigger] flights@[j]).external && spec_page_key(flights@[j].from) == k
+                ),
+            decreases flights@.len() - fi,
+        {
+            let k = page_key(flights[fi].from);
+            let ext = flights[fi].external;
+            let _ = all_flight_pages.insert(k, 1u8);
+            if ext {
+                let _ = external_flight_pages.insert(k, 1u8);
+            }
+            proof {
+                assert forall|x: (u32, u64, u64)| #[trigger] all_flight_pages.map_view().dom().contains(x) <==> (
+                    exists|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights@[j]).from) == x
+                ) by {
+                    if x == k {
+                        assert(flights@[fi as int].from == flights@[fi as int].from);
+                    } else if exists|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights@[j]).from) == x {
+                        let j = choose|j: int| 0 <= j < fi + 1 && spec_page_key((#[trigger] flights@[j]).from) == x;
+                        assert(j < fi);
+                    }
+                };
+                assert forall|x: (u32, u64, u64)| #[trigger] external_flight_pages.map_view().dom().contains(x) <==> (
+                    exists|j: int| 0 <= j < fi + 1 && (#[trigger] flights@[j]).external && spec_page_key(flights@[j].from) == x
+                ) by {
+                    if ext && x == k {
+                        assert(flights@[fi as int].external);
+                    } else if exists|j: int| 0 <= j < fi + 1 && (#[trigger] flights@[j]).external && spec_page_key(flights@[j].from) == x {
+                        let j = choose|j: int| 0 <= j < fi + 1 && (#[trigger] flights@[j]).external && spec_page_key(flights@[j].from) == x;
+                        assert(j < fi);
+                    }
+                };
+            }
+            fi = fi + 1;
+        }
+
+        let mut publish_demand_counts: DenseMap<(u32, u64, u64), u64> = DenseMap::new();
+        proof {
+            reveal(spec_publish_index_wf);
+            assert(pending_publishes.view().subrange(0, 0) =~= Seq::<Vec<Demand>>::empty());
+        }
+        if let Question::Publish { demands, .. } = &question {
+            super::publish::index_demands_into(
+                &mut publish_demand_counts,
+                demands,
+                Ghost(Question::Idle),
+                Ghost(Seq::empty()),
+            );
+            proof {
+                reveal(spec_publish_index_wf);
+                assert forall|k: (u32, u64, u64)| {
+                    let c = spec_question_page_count(question, k)
+                        + spec_batches_page_count(pending_publishes.view().subrange(0, 0), k);
+                    &&& (c > 0 ==> #[trigger] publish_demand_counts.map_view().dom().contains(k))
+                    &&& (publish_demand_counts.map_view().dom().contains(k) ==> publish_demand_counts.map_view()[k] > 0)
+                    &&& (publish_demand_counts.map_view().dom().contains(k) && publish_demand_counts.map_view()[k] < u64::MAX ==> publish_demand_counts.map_view()[k] as nat == c)
+                    &&& (!publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                } by {
+                    assert(spec_question_page_count(Question::Idle, k) == 0);
+                    assert(spec_question_page_count(question, k) == spec_demands_page_count(demands@, k));
+                    assert(spec_batches_page_count(pending_publishes.view().subrange(0, 0), k) == 0);
+                };
+            }
+        } else {
+            proof {
+                reveal(spec_publish_index_wf);
+                assert forall|k: (u32, u64, u64)| {
+                    let c = spec_question_page_count(question, k)
+                        + spec_batches_page_count(pending_publishes.view().subrange(0, 0), k);
+                    &&& (c > 0 ==> #[trigger] publish_demand_counts.map_view().dom().contains(k))
+                    &&& (publish_demand_counts.map_view().dom().contains(k) ==> publish_demand_counts.map_view()[k] > 0)
+                    &&& (publish_demand_counts.map_view().dom().contains(k) && publish_demand_counts.map_view()[k] < u64::MAX ==> publish_demand_counts.map_view()[k] as nat == c)
+                    &&& (!publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                } by {
+                    assert(spec_question_page_count(question, k) == 0);
+                    assert(spec_batches_page_count(pending_publishes.view().subrange(0, 0), k) == 0);
+                };
+            }
+        }
+        let pp_len = pending_publishes.len();
+        let mut ppi: usize = 0;
+        while ppi < pp_len
+            invariant
+                0 <= ppi <= pp_len,
+                pp_len == pending_publishes.view().len(),
+                pending_publishes.wf(),
+                publish_demand_counts.wf(),
+                spec_publish_index_wf(
+                    question,
+                    pending_publishes.view().subrange(0, ppi as int),
+                    publish_demand_counts.map_view(),
+                ),
+            decreases pp_len - ppi,
+        {
+            if let Some(batch) = pending_publishes.get(ppi) {
+                let ghost prefix = pending_publishes.view().subrange(0, ppi as int);
+                super::publish::index_demands_into(
+                    &mut publish_demand_counts,
+                    batch,
+                    Ghost(question),
+                    Ghost(prefix),
+                );
+                proof {
+                    reveal(spec_publish_index_wf);
+                    let next_prefix = pending_publishes.view().subrange(0, ppi as int + 1);
+                    assert(next_prefix =~= prefix.push(*batch));
+                    assert forall|k: (u32, u64, u64)| {
+                        let c = spec_question_page_count(question, k)
+                            + spec_batches_page_count(next_prefix, k);
+                        &&& (c > 0 ==> #[trigger] publish_demand_counts.map_view().dom().contains(k))
+                        &&& (publish_demand_counts.map_view().dom().contains(k) ==> publish_demand_counts.map_view()[k] > 0)
+                        &&& (publish_demand_counts.map_view().dom().contains(k) && publish_demand_counts.map_view()[k] < u64::MAX ==> publish_demand_counts.map_view()[k] as nat == c)
+                        &&& (!publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                    } by {
+                        lemma_batches_page_count_push(prefix, *batch, k);
+                    };
+                }
+            }
+            ppi = ppi + 1;
+        }
+        proof {
+            assert(pending_publishes.view().subrange(0, pp_len as int) =~= pending_publishes.view());
+            reveal(spec_flight_index_wf);
+        }
+
         let m = Arenas {
             owner,
             lessee: image.lessee,
             names,
+            page_pins: DenseMap::new(),
+            all_flight_pages,
+            external_flight_pages,
+            publish_demand_counts,
             lessee_open: image.lessee_open,
             late: copy_blocks(&image.late),
             late_retired: copy_pages(&image.late_retired),
@@ -494,6 +634,7 @@ impl Arenas {
             question,
             pending,
             pending_publishes,
+            pending_migrate: false,
             fresh: image.fresh,
             next_id: image.next_id,
             refusals: image.refusals,
@@ -650,11 +791,26 @@ impl Arenas {
         requires
             spec_arenas_wf(self.view()),
         ensures
-            yes ==> holds(self.view(), p, hold),
+            yes == holds(self.view(), p, hold),
     {
         let a = match position(&self.arenas, p.arena) {
             Some(a) => a,
-            None => return false,
+            None => {
+                proof {
+                    if holds(self.view(), p, hold) {
+                        let (c, k) = choose|c: int, k: int|
+                            #![trigger self.view().arenas[c].held[k]]
+                            at_arena(self.view(), c, p.arena)
+                                && 0 <= k < self.view().arenas[c].held.len()
+                                && self.view().arenas[c].held[k].offset == p.offset
+                                && self.view().arenas[c].held[k].bytes == p.bytes
+                                && self.view().arenas[c].held[k].hold == hold;
+                        assert(self.arenas@[c].view() == self.view().arenas[c]);
+                        assert(self.arenas@[c].index == p.arena);
+                    }
+                }
+                return false;
+            },
         };
         proof {
             assert(self.view().arenas[a as int] == self.arenas@[a as int].view());
@@ -671,10 +827,51 @@ impl Arenas {
                     }
                     true
                 } else {
+                    proof {
+                        let v = self.view();
+                        if holds(v, p, hold) {
+                            let (c, k) = choose|c: int, k: int|
+                                #![trigger v.arenas[c].held[k]]
+                                at_arena(v, c, p.arena)
+                                    && 0 <= k < v.arenas[c].held.len()
+                                    && v.arenas[c].held[k].offset == p.offset
+                                    && v.arenas[c].held[k].bytes == p.bytes
+                                    && v.arenas[c].held[k].hold == hold;
+                            assert(at_arena(v, a as int, p.arena));
+                            lemma_arena_unique(v, a as int, c, p.arena);
+                            let idx = extents::place(v.arenas[a as int].held, p.offset);
+                            assert(v.arenas[a as int].held[idx] == h);
+                            if k != idx {
+                                assert(ordered(v.arenas[a as int].held));
+                                if k < idx {
+                                    assert(held_end(v.arenas[a as int].held[k]) <= v.arenas[a as int].held[idx].offset as int);
+                                } else {
+                                    assert(held_end(v.arenas[a as int].held[idx]) <= v.arenas[a as int].held[k].offset as int);
+                                }
+                            }
+                        }
+                    }
                     false
                 }
             },
-            None => false,
+            None => {
+                proof {
+                    let v = self.view();
+                    if holds(v, p, hold) {
+                        let (c, k) = choose|c: int, k: int|
+                            #![trigger v.arenas[c].held[k]]
+                            at_arena(v, c, p.arena)
+                                && 0 <= k < v.arenas[c].held.len()
+                                && v.arenas[c].held[k].offset == p.offset
+                                && v.arenas[c].held[k].bytes == p.bytes
+                                && v.arenas[c].held[k].hold == hold;
+                        assert(at_arena(v, a as int, p.arena));
+                        lemma_arena_unique(v, a as int, c, p.arena);
+                        assert(starts_in(v.arenas[a as int].held, p.offset));
+                    }
+                }
+                false
+            },
         }
     }
 

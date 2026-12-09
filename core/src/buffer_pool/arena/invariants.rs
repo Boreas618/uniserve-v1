@@ -690,10 +690,34 @@ pub open spec fn named(v: ArenasView, b: BlockId, q: QueueId) -> bool {
     names_has(v.names, b, q)
 }
 
-/// Synthetic pin namer held on a block in its epoch-private mutable ledger while a cross-ledger
-/// publish copy into the shared immutable ledger is pending or in flight, preventing compaction
-/// from relocating the source page mid-copy. Released via [`Input::Unpin`] once publish ends.
-pub(crate) const PUBLISH_PIN: QueueId = (0, 0xfffe);
+/// Bijective hash key for [`Page`] inside verified O(1) page indices.
+pub open spec fn spec_page_key(p: Page) -> (u32, u64, u64) {
+    (p.arena, p.offset, p.bytes)
+}
+
+/// Runtime bijective key for [`Page`].
+pub(super) fn page_key(p: Page) -> (k: (u32, u64, u64))
+    ensures
+        k == spec_page_key(p),
+{
+    (p.arena, p.offset, p.bytes)
+}
+
+/// [`spec_page_key`] is injective on [`Page`].
+pub(super) proof fn lemma_page_key_injective(a: Page, b: Page)
+    requires
+        spec_page_key(a) == spec_page_key(b),
+    ensures
+        a == b,
+{
+    assert(a.arena == b.arena && a.offset == b.offset && a.bytes == b.bytes);
+}
+
+/// Whether page `p` is individually pinned against compaction while an active cross-ledger publish
+/// copy is queued or in flight.
+pub open spec fn page_pinned(v: ArenasView, p: Page) -> bool {
+    v.page_pins.dom().contains(spec_page_key(p))
+}
 
 /// The name of queue pair `q` fixes a block while `lessee` holds the lease: `q` is not the
 /// lessee, whose workers alone repoint tables at a move's end.
@@ -720,22 +744,354 @@ pub open spec fn fixed(v: ArenasView, b: BlockId) -> bool {
 }
 
 /// Whether held page `p` is unmovable in `v`: a live page of a fixed block, a live page
-/// currently moving as a flight's source, a retired page awaiting readers, or a flight's moving
-/// destination.
+/// currently moving as a flight's source, a live page individually pinned for cross-ledger
+/// publish, a retired page awaiting readers, or a flight's moving destination.
 pub open spec fn page_fixed(v: ArenasView, p: Page) -> bool {
-    ||| (exists|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p)))
+    ||| (exists|b: BlockId| #[trigger] holds(v, p, Hold::Live(b))
+        && (fixed_by(v.names, v.lessee, b) || moving_from(v, p) || page_pinned(v, p)))
     ||| (exists|r: u64| #[trigger] holds(v, p, Hold::Retired { retirement: r }))
     ||| (exists|m: u64| #[trigger] holds(v, p, Hold::Moving { move_id: m }))
 }
 
 /// The page `p`'s fixity in `v` is `fixed`: what an [`Output::Fixed`] states of each of its
 /// pages. `fixed == true` holds for any unmovable held page ([`page_fixed`]); `fixed == false`
-/// holds for a live page whose block is not fixed by another queue pair and which is not moving.
+/// holds for a live page whose block is not fixed by another queue pair, which is not moving, and
+/// which is not individually publish-pinned.
 pub open spec fn stated_fixity(v: ArenasView, p: Page, fixed: bool) -> bool {
     if fixed {
         page_fixed(v, p)
     } else {
-        exists|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && !fixed_by(v.names, v.lessee, b) && !moving_from(v, p)
+        exists|b: BlockId| #[trigger] holds(v, p, Hold::Live(b))
+            && !fixed_by(v.names, v.lessee, b)
+            && !moving_from(v, p)
+            && !page_pinned(v, p)
+    }
+}
+
+/// Opaque O(1) index invariant tying `all_flight_pages` and `external_flight_pages` to `flights`.
+#[verifier::opaque]
+pub(super) open spec fn spec_flight_index_wf(
+    flights: Seq<Flight>,
+    all_flight_pages: Map<(u32, u64, u64), u8>,
+    external_flight_pages: Map<(u32, u64, u64), u8>,
+) -> bool {
+    &&& forall|k: (u32, u64, u64)| #[trigger] all_flight_pages.dom().contains(k) <==> (
+        exists|j: int| 0 <= j < flights.len() && spec_page_key((#[trigger] flights[j]).from) == k
+    )
+    &&& forall|k: (u32, u64, u64)| #[trigger] external_flight_pages.dom().contains(k) <==> (
+        exists|j: int| 0 <= j < flights.len() && (#[trigger] flights[j]).external
+            && spec_page_key(flights[j].from) == k
+    )
+}
+
+/// Count of demands in `ds` whose `copy_of` references page key `k`.
+pub(super) open spec fn spec_demands_page_count(ds: Seq<Demand>, k: (u32, u64, u64)) -> nat
+    decreases ds.len(),
+{
+    if ds.len() == 0 {
+        0
+    } else {
+        let hit: nat = match ds.last().copy_of {
+            Some(Location::Page(p)) if spec_page_key(p) == k => 1,
+            _ => 0,
+        };
+        spec_demands_page_count(ds.drop_last(), k) + hit
+    }
+}
+
+/// Count of queued publish demands across `batches` whose `copy_of` references page key `k`.
+pub(super) open spec fn spec_batches_page_count(bs: Seq<Vec<Demand>>, k: (u32, u64, u64)) -> nat
+    decreases bs.len(),
+{
+    if bs.len() == 0 {
+        0
+    } else {
+        spec_demands_page_count(bs[0]@, k) + spec_batches_page_count(bs.subrange(1, bs.len() as int), k)
+    }
+}
+
+/// Count of open `Question::Publish` demands whose `copy_of` references page key `k`.
+pub(super) open spec fn spec_question_page_count(q: Question, k: (u32, u64, u64)) -> nat {
+    match q {
+        Question::Publish { demands, .. } => spec_demands_page_count(demands@, k),
+        _ => 0,
+    }
+}
+
+/// Opaque O(1) index invariant tying `publish_demand_counts` to `question` and `pending_publishes`.
+/// Counts stay exact below `u64::MAX` and saturate soundly at `u64::MAX` (never false-negative).
+#[verifier::opaque]
+pub(super) open spec fn spec_publish_index_wf(
+    q: Question,
+    pending_publishes: Seq<Vec<Demand>>,
+    counts: Map<(u32, u64, u64), u64>,
+) -> bool {
+    forall|k: (u32, u64, u64)| {
+        let c = spec_question_page_count(q, k) + spec_batches_page_count(pending_publishes, k);
+        &&& (c > 0 ==> #[trigger] counts.dom().contains(k))
+        &&& (counts.dom().contains(k) ==> counts[k] > 0)
+        &&& (counts.dom().contains(k) && counts[k] < u64::MAX ==> counts[k] as nat == c)
+        &&& (!counts.dom().contains(k) ==> c == 0)
+    }
+}
+
+/// Adding a batch at the tail of `bs` adds its page counts cleanly.
+pub(super) proof fn lemma_batches_page_count_push(
+    bs: Seq<Vec<Demand>>,
+    batch: Vec<Demand>,
+    k: (u32, u64, u64),
+)
+    ensures
+        spec_batches_page_count(bs.push(batch), k)
+            == spec_batches_page_count(bs, k) + spec_demands_page_count(batch@, k),
+    decreases bs.len(),
+{
+    if bs.len() == 0 {
+        let p = bs.push(batch);
+        assert(p.len() == 1);
+        assert(p[0] == batch);
+        assert(p.subrange(1, 1) =~= Seq::<Vec<Demand>>::empty());
+        assert(spec_batches_page_count(Seq::<Vec<Demand>>::empty(), k) == 0);
+        assert(spec_batches_page_count(p, k) == spec_demands_page_count(p[0]@, k) + spec_batches_page_count(p.subrange(1, 1), k));
+    } else {
+        let p = bs.push(batch);
+        assert(p.len() == bs.len() + 1);
+        assert(p[0] == bs[0]);
+        assert(p.subrange(1, p.len() as int) =~= bs.subrange(1, bs.len() as int).push(batch));
+        lemma_batches_page_count_push(bs.subrange(1, bs.len() as int), batch, k);
+    }
+}
+
+/// Preserves [`spec_flight_index_wf`] across pushing a new flight `fl` and updating the maps.
+pub(super) proof fn lemma_flight_index_push(
+    pre_flights: Seq<Flight>,
+    post_flights: Seq<Flight>,
+    pre_all: Map<(u32, u64, u64), u8>,
+    post_all: Map<(u32, u64, u64), u8>,
+    pre_ext: Map<(u32, u64, u64), u8>,
+    post_ext: Map<(u32, u64, u64), u8>,
+    fl: Flight,
+)
+    requires
+        spec_flight_index_wf(pre_flights, pre_all, pre_ext),
+        post_flights == pre_flights.push(fl),
+        post_all == pre_all.insert(spec_page_key(fl.from), 1u8),
+        fl.external ==> post_ext == pre_ext.insert(spec_page_key(fl.from), 1u8),
+        !fl.external ==> post_ext == pre_ext,
+    ensures
+        spec_flight_index_wf(post_flights, post_all, post_ext),
+{
+    reveal(spec_flight_index_wf);
+    let fl_key = spec_page_key(fl.from);
+    assert forall|k: (u32, u64, u64)| #[trigger] post_all.dom().contains(k) <==> (
+        exists|f: int| 0 <= f < post_flights.len() && spec_page_key((#[trigger] post_flights[f]).from) == k
+    ) by {
+        if k == fl_key {
+            assert(post_flights[pre_flights.len() as int] == fl);
+        } else {
+            assert(post_all.dom().contains(k) == pre_all.dom().contains(k));
+            if pre_all.dom().contains(k) {
+                let f = choose|f: int| 0 <= f < pre_flights.len() && spec_page_key((#[trigger] pre_flights[f]).from) == k;
+                assert(post_flights[f] == pre_flights[f]);
+            }
+            if exists|f: int| 0 <= f < post_flights.len() && spec_page_key((#[trigger] post_flights[f]).from) == k {
+                let f = choose|f: int| 0 <= f < post_flights.len() && spec_page_key((#[trigger] post_flights[f]).from) == k;
+                assert(f < pre_flights.len());
+                assert(pre_flights[f] == post_flights[f]);
+            }
+        }
+    };
+    assert forall|k: (u32, u64, u64)| #[trigger] post_ext.dom().contains(k) <==> (
+        exists|f: int| 0 <= f < post_flights.len() && (#[trigger] post_flights[f]).external && spec_page_key(post_flights[f].from) == k
+    ) by {
+        if fl.external && k == fl_key {
+            assert(post_flights[pre_flights.len() as int] == fl);
+        } else {
+            assert(post_ext.dom().contains(k) == pre_ext.dom().contains(k));
+            if pre_ext.dom().contains(k) {
+                let f = choose|f: int| 0 <= f < pre_flights.len() && (#[trigger] pre_flights[f]).external && spec_page_key(pre_flights[f].from) == k;
+                assert(post_flights[f] == pre_flights[f]);
+            }
+            if exists|f: int| 0 <= f < post_flights.len() && (#[trigger] post_flights[f]).external && spec_page_key(post_flights[f].from) == k {
+                let f = choose|f: int| 0 <= f < post_flights.len() && (#[trigger] post_flights[f]).external && spec_page_key(post_flights[f].from) == k;
+                assert(f < pre_flights.len());
+                assert(pre_flights[f] == post_flights[f]);
+            }
+        }
+    };
+}
+
+/// Preserves [`spec_flight_index_wf`] across removing flight `j` (with unique `from` pages).
+pub(super) proof fn lemma_flight_index_remove(
+    pre_flights: Seq<Flight>,
+    post_flights: Seq<Flight>,
+    pre_all: Map<(u32, u64, u64), u8>,
+    post_all: Map<(u32, u64, u64), u8>,
+    pre_ext: Map<(u32, u64, u64), u8>,
+    post_ext: Map<(u32, u64, u64), u8>,
+    j: int,
+)
+    requires
+        spec_flight_index_wf(pre_flights, pre_all, pre_ext),
+        0 <= j < pre_flights.len(),
+        post_flights == pre_flights.remove(j),
+        forall|a: int, b: int|
+            0 <= a < pre_flights.len() && 0 <= b < pre_flights.len() && a != b
+            ==> (#[trigger] pre_flights[a]).from != (#[trigger] pre_flights[b]).from,
+        post_all == pre_all.remove(spec_page_key(pre_flights[j].from)),
+        pre_flights[j].external ==> post_ext == pre_ext.remove(spec_page_key(pre_flights[j].from)),
+        !pre_flights[j].external ==> post_ext == pre_ext,
+    ensures
+        spec_flight_index_wf(post_flights, post_all, post_ext),
+{
+    reveal(spec_flight_index_wf);
+    let fl = pre_flights[j];
+    let fl_key = spec_page_key(fl.from);
+    assert forall|k: (u32, u64, u64)| #[trigger] post_all.dom().contains(k) <==> (
+        exists|i: int| 0 <= i < post_flights.len() && spec_page_key((#[trigger] post_flights[i]).from) == k
+    ) by {
+        if k == fl_key {
+            assert(!post_all.dom().contains(k));
+            assert forall|i: int| 0 <= i < post_flights.len() implies spec_page_key((#[trigger] post_flights[i]).from) != k by {
+                let orig = if i < j { i } else { i + 1 };
+                assert(post_flights[i] == pre_flights[orig]);
+                if spec_page_key(post_flights[i].from) == k {
+                    lemma_page_key_injective(pre_flights[orig].from, fl.from);
+                }
+            };
+        } else {
+            assert(post_all.dom().contains(k) == pre_all.dom().contains(k));
+            if pre_all.dom().contains(k) {
+                let orig = choose|orig: int| 0 <= orig < pre_flights.len() && spec_page_key((#[trigger] pre_flights[orig]).from) == k;
+                assert(orig != j);
+                let idx = if orig < j { orig } else { orig - 1 };
+                assert(post_flights[idx] == pre_flights[orig]);
+            }
+            if exists|i: int| 0 <= i < post_flights.len() && spec_page_key((#[trigger] post_flights[i]).from) == k {
+                let i = choose|i: int| 0 <= i < post_flights.len() && spec_page_key((#[trigger] post_flights[i]).from) == k;
+                let orig = if i < j { i } else { i + 1 };
+                assert(pre_flights[orig] == post_flights[i]);
+            }
+        }
+    };
+    assert forall|k: (u32, u64, u64)| #[trigger] post_ext.dom().contains(k) <==> (
+        exists|i: int| 0 <= i < post_flights.len() && (#[trigger] post_flights[i]).external && spec_page_key(post_flights[i].from) == k
+    ) by {
+        if k == fl_key {
+            assert forall|i: int| 0 <= i < post_flights.len() implies !(#[trigger] post_flights[i]).external || spec_page_key(post_flights[i].from) != k by {
+                let orig = if i < j { i } else { i + 1 };
+                assert(post_flights[i] == pre_flights[orig]);
+                if spec_page_key(post_flights[i].from) == k {
+                    lemma_page_key_injective(pre_flights[orig].from, fl.from);
+                }
+            };
+            if !fl.external && pre_ext.dom().contains(k) {
+                let orig = choose|orig: int| 0 <= orig < pre_flights.len() && (#[trigger] pre_flights[orig]).external && spec_page_key(pre_flights[orig].from) == k;
+                assert(orig != j);
+                lemma_page_key_injective(pre_flights[orig].from, fl.from);
+            }
+        } else {
+            assert(post_ext.dom().contains(k) == pre_ext.dom().contains(k));
+            if pre_ext.dom().contains(k) {
+                let orig = choose|orig: int| 0 <= orig < pre_flights.len() && (#[trigger] pre_flights[orig]).external && spec_page_key(pre_flights[orig].from) == k;
+                assert(orig != j);
+                let idx = if orig < j { orig } else { orig - 1 };
+                assert(post_flights[idx] == pre_flights[orig]);
+            }
+            if exists|i: int| 0 <= i < post_flights.len() && (#[trigger] post_flights[i]).external && spec_page_key(post_flights[i].from) == k {
+                let i = choose|i: int| 0 <= i < post_flights.len() && (#[trigger] post_flights[i]).external && spec_page_key(post_flights[i].from) == k;
+                let orig = if i < j { i } else { i + 1 };
+                assert(pre_flights[orig] == post_flights[i]);
+            }
+        }
+    };
+}
+
+/// Preserves [`spec_flight_index_wf`] when flight metadata (such as `released`) changes while
+/// every flight keeps its `from` page and `external` bit.
+pub(super) proof fn lemma_flight_index_same_sources(
+    pre_flights: Seq<Flight>,
+    post_flights: Seq<Flight>,
+    all: Map<(u32, u64, u64), u8>,
+    ext: Map<(u32, u64, u64), u8>,
+)
+    requires
+        spec_flight_index_wf(pre_flights, all, ext),
+        post_flights.len() == pre_flights.len(),
+        forall|i: int| 0 <= i < pre_flights.len() ==> (
+            (#[trigger] post_flights[i]).from == pre_flights[i].from
+            && post_flights[i].external == pre_flights[i].external
+        ),
+    ensures
+        spec_flight_index_wf(post_flights, all, ext),
+{
+    reveal(spec_flight_index_wf);
+    assert forall|k: (u32, u64, u64)| #[trigger] all.dom().contains(k) <==> (
+        exists|j: int| 0 <= j < post_flights.len() && spec_page_key((#[trigger] post_flights[j]).from) == k
+    ) by {
+        if all.dom().contains(k) {
+            let j = choose|j: int| 0 <= j < pre_flights.len() && spec_page_key((#[trigger] pre_flights[j]).from) == k;
+            assert(post_flights[j].from == pre_flights[j].from);
+        }
+        if exists|j: int| 0 <= j < post_flights.len() && spec_page_key((#[trigger] post_flights[j]).from) == k {
+            let j = choose|j: int| 0 <= j < post_flights.len() && spec_page_key((#[trigger] post_flights[j]).from) == k;
+            assert(pre_flights[j].from == post_flights[j].from);
+        }
+    };
+    assert forall|k: (u32, u64, u64)| #[trigger] ext.dom().contains(k) <==> (
+        exists|j: int| 0 <= j < post_flights.len() && (#[trigger] post_flights[j]).external && spec_page_key(post_flights[j].from) == k
+    ) by {
+        if ext.dom().contains(k) {
+            let j = choose|j: int| 0 <= j < pre_flights.len() && (#[trigger] pre_flights[j]).external && spec_page_key(pre_flights[j].from) == k;
+            assert(post_flights[j].from == pre_flights[j].from && post_flights[j].external == pre_flights[j].external);
+        }
+        if exists|j: int| 0 <= j < post_flights.len() && (#[trigger] post_flights[j]).external && spec_page_key(post_flights[j].from) == k {
+            let j = choose|j: int| 0 <= j < post_flights.len() && (#[trigger] post_flights[j]).external && spec_page_key(post_flights[j].from) == k;
+            assert(pre_flights[j].from == post_flights[j].from && pre_flights[j].external == post_flights[j].external);
+        }
+    };
+}
+
+/// A demand slice whose `spec_demands_page_count(ds, k) == 0` contains no demand referencing `k`.
+pub(super) proof fn lemma_demands_page_count_zero(
+    ds: Seq<Demand>,
+    k: (u32, u64, u64),
+    i: int,
+)
+    requires
+        spec_demands_page_count(ds, k) == 0,
+        0 <= i < ds.len(),
+    ensures
+        match ds[i].copy_of {
+            Some(Location::Page(p)) => spec_page_key(p) != k,
+            _ => true,
+        },
+    decreases ds.len(),
+{
+    if i == ds.len() - 1 {
+        assert(ds.last() == ds[i]);
+    } else {
+        assert(ds.drop_last()[i] == ds[i]);
+        lemma_demands_page_count_zero(ds.drop_last(), k, i);
+    }
+}
+
+/// A batch queue whose `spec_batches_page_count(bs, k) == 0` has count 0 in every batch.
+pub(super) proof fn lemma_batches_page_count_zero(
+    bs: Seq<Vec<Demand>>,
+    k: (u32, u64, u64),
+    b: int,
+)
+    requires
+        spec_batches_page_count(bs, k) == 0,
+        0 <= b < bs.len(),
+    ensures
+        spec_demands_page_count(bs[b]@, k) == 0,
+    decreases bs.len(),
+{
+    if b > 0 {
+        assert(bs.subrange(1, bs.len() as int)[b - 1] == bs[b]);
+        lemma_batches_page_count_zero(bs.subrange(1, bs.len() as int), k, b - 1);
     }
 }
 
@@ -988,13 +1344,17 @@ pub open spec fn spec_flights(pre: ArenasView, post: ArenasView, input: Input) -
         Input::Migrated(_) => {
             &&& forall|i: int| 0 <= i < pre.flights.len() ==> post.flights.contains(#[trigger] pre.flights[i])
             &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
-            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !fixed(pre, post.flights[k].block)
+            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none()
+                && !fixed(pre, post.flights[k].block)
+                && !page_pinned(pre, post.flights[k].from)
                 && post.flights[k].owner == pre.lessee)
         },
         Input::Answered(_) if is_publish_question(pre.question) => {
             &&& forall|i: int| 0 <= i < pre.flights.len() ==> post.flights.contains(#[trigger] pre.flights[i])
             &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
-            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !fixed(pre, post.flights[k].block)
+            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none()
+                && !fixed(pre, post.flights[k].block)
+                && !page_pinned(pre, post.flights[k].from)
                 && post.flights[k].owner == pre.lessee)
         },
         Input::Finished(f) => {
@@ -1040,12 +1400,22 @@ pub open spec fn pin_named(pre: ArenasView, post: ArenasView, queue: QueueId, bl
         && queue != pre.lessee)
 }
 
-/// The names after an unpin of `block` by queue pair `queue`: `queue`'s name on `block` is gone,
-/// and every other name is kept.
+/// Per-page publish pins after `PinPages { block, pages }`: every previously pinned page stays
+/// pinned, every live page of `block` in `pages` becomes pinned, and no other page is pinned.
 #[verifier::opaque]
-pub open spec fn unpin_named(pre: ArenasView, post: ArenasView, queue: QueueId, block: BlockId) -> bool {
-    forall|b: BlockId, q: QueueId|
-        #[trigger] named(post, b, q) <==> (named(pre, b, q) && !(b == block && q == queue))
+pub open spec fn pin_pages_updated(pre: ArenasView, post: ArenasView, block: BlockId, pages: Seq<Page>) -> bool {
+    forall|p: Page|
+        #[trigger] page_pinned(post, p) <==> (
+            page_pinned(pre, p) || (pages.contains(p) && holds(pre, p, Hold::Live(block)))
+        )
+}
+
+/// Per-page publish pins after `UnpinPages { pages }`: every page in `pages` is unpinned, and
+/// every other pinned page stays pinned.
+#[verifier::opaque]
+pub open spec fn unpin_pages_updated(pre: ArenasView, post: ArenasView, pages: Seq<Page>) -> bool {
+    forall|p: Page|
+        #[trigger] page_pinned(post, p) <==> (page_pinned(pre, p) && !pages.contains(p))
 }
 
 /// The names after a lease passes from `pre.lessee`: every name is kept, and while the previous
@@ -1073,14 +1443,22 @@ pub open spec fn spec_frame(pre: ArenasView, post: ArenasView, input: Input) -> 
     &&& match input {
         Input::Lease { .. } => true,
         Input::Step { stamp, queue, demands } => post.lessee == pre.lessee && post.lessee_open == pre.lessee_open
-            && step_named(pre, post, stamp, queue, demands@),
-        Input::Pin { queue, block } | Input::PinPages { queue, block, .. } => post.lessee == pre.lessee
-            && post.lessee_open == pre.lessee_open && pin_named(pre, post, queue, block),
-        Input::Unpin { queue, block, .. } => post.lessee == pre.lessee && post.lessee_open == pre.lessee_open
-            && unpin_named(pre, post, queue, block),
+            && step_named(pre, post, stamp, queue, demands@)
+            && post.page_pins == pre.page_pins,
+        Input::Pin { queue, block } => post.lessee == pre.lessee
+            && post.lessee_open == pre.lessee_open && pin_named(pre, post, queue, block)
+            && post.page_pins == pre.page_pins,
+        Input::PinPages { block, pages } => post.lessee == pre.lessee
+            && post.lessee_open == pre.lessee_open && post.names == pre.names
+            && pin_pages_updated(pre, post, block, pages@),
+        Input::UnpinPages { pages, .. } => post.lessee == pre.lessee
+            && post.lessee_open == pre.lessee_open && post.names == pre.names
+            && unpin_pages_updated(pre, post, pages@),
         Input::Close { client } => post.lessee == pre.lessee && post.lessee_open == (pre.lessee_open && client
-            != pre.lessee.0) && close_named(pre, post, client),
-        _ => post.lessee == pre.lessee && post.lessee_open == pre.lessee_open && post.names == pre.names,
+            != pre.lessee.0) && close_named(pre, post, client)
+            && post.page_pins == pre.page_pins,
+        _ => post.lessee == pre.lessee && post.lessee_open == pre.lessee_open && post.names == pre.names
+            && post.page_pins == pre.page_pins,
     }
     &&& post.arenas.len() == pre.arenas.len()
     &&& forall|a: int| 0 <= a < pre.arenas.len() ==> {
@@ -2308,21 +2686,22 @@ pub(super) proof fn lemma_end_fixed(
     }
 }
 
-/// The fixity stated of a page holds of every ledger with the same arenas, names, lessee and
-/// flights.
+/// The fixity stated of a page holds of every ledger with the same arenas, names, page pins,
+/// lessee and flights.
 pub(super) proof fn lemma_stated_same(v: ArenasView, w: ArenasView, p: Page, fixed: bool)
     requires
         stated_fixity(v, p, fixed),
         w.arenas == v.arenas,
         w.names == v.names,
+        w.page_pins == v.page_pins,
         w.lessee == v.lessee,
         w.flights == v.flights,
     ensures
         stated_fixity(w, p, fixed),
 {
     if fixed {
-        if exists|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p)) {
-            let b = choose|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p));
+        if exists|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p) || page_pinned(v, p)) {
+            let b = choose|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p) || page_pinned(v, p));
             let (a, k) = choose|a: int, k: int|
                 #![trigger v.arenas[a].held[k]]
                 at_arena(v, a, p.arena) && 0 <= k < v.arenas[a].held.len() && v.arenas[a].held[k].offset == p.offset
@@ -2355,7 +2734,7 @@ pub(super) proof fn lemma_stated_same(v: ArenasView, w: ArenasView, p: Page, fix
             assert(holds(w, p, Hold::Moving { move_id: m }));
         }
     } else {
-        let b = choose|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && !fixed_by(v.names, v.lessee, b) && !moving_from(v, p);
+        let b = choose|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && !fixed_by(v.names, v.lessee, b) && !moving_from(v, p) && !page_pinned(v, p);
         let (a, k) = choose|a: int, k: int|
             #![trigger v.arenas[a].held[k]]
             at_arena(v, a, p.arena) && 0 <= k < v.arenas[a].held.len() && v.arenas[a].held[k].offset == p.offset
@@ -2377,6 +2756,7 @@ pub(super) proof fn lemma_stated_fixed_preserved_by_move(v: ArenasView, w: Arena
         stated_fixity(v, p, true),
         w.arenas.len() == v.arenas.len(),
         w.names == v.names,
+        w.page_pins == v.page_pins,
         w.lessee == v.lessee,
         forall|a: int| 0 <= a < v.arenas.len() ==> (#[trigger] w.arenas[a]).index == v.arenas[a].index,
         forall|a: int, x: Held| 0 <= a < v.arenas.len() && v.arenas[a].held.contains(x) ==> #[trigger] w.arenas[a].held.contains(x),
@@ -2384,8 +2764,8 @@ pub(super) proof fn lemma_stated_fixed_preserved_by_move(v: ArenasView, w: Arena
     ensures
         stated_fixity(w, p, true),
 {
-    if exists|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p)) {
-        let b = choose|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p));
+    if exists|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p) || page_pinned(v, p)) {
+        let b = choose|b: BlockId| #[trigger] holds(v, p, Hold::Live(b)) && (fixed_by(v.names, v.lessee, b) || moving_from(v, p) || page_pinned(v, p));
         let (a, k) = choose|a: int, k: int|
             #![trigger v.arenas[a].held[k]]
             at_arena(v, a, p.arena) && 0 <= k < v.arenas[a].held.len() && v.arenas[a].held[k].offset == p.offset
@@ -2497,6 +2877,7 @@ pub(super) proof fn lemma_fixity_emitted(v0: ArenasView, v: ArenasView, s: Arena
         super::seq_extends(v.outputs, post.outputs),
         post.arenas == s.arenas,
         post.names == s.names,
+        post.page_pins == s.page_pins,
         post.lessee == s.lessee,
         post.flights == s.flights,
     ensures
@@ -2654,107 +3035,6 @@ pub(super) fn name_block(names: &mut DenseMap<BlockId, Vec<QueueId>>, block: Blo
                 assert(m.dom().contains(b) == m0.dom().contains(b));
                 if m0.dom().contains(b) {
                     assert(m[b] == m0[b]);
-                }
-            }
-        };
-    }
-}
-
-/// Removes `queue`'s name on `block` from `names`.
-pub(super) fn unname_block(names: &mut DenseMap<BlockId, Vec<QueueId>>, block: BlockId, queue: QueueId)
-    requires
-        old(names).wf(),
-    ensures
-        final(names).wf(),
-        forall|b: BlockId, q: QueueId| #[trigger] names_has(final(names).map_view(), b, q) <==> (names_has(
-            old(names).map_view(),
-            b,
-            q,
-        ) && !(b == block && q == queue)),
-{
-    let ghost m0 = names.map_view();
-    let queues = match names.remove(&block) {
-        Some(queues) => queues,
-        None => {
-            proof {
-                assert(!m0.dom().contains(block));
-            }
-            return;
-        },
-    };
-    let ghost m1 = names.map_view();
-    proof {
-        assert(m1 == m0.remove(block));
-        assert forall|q: QueueId| queues@.contains(q) <==> names_has(m0, block, q) by {};
-    }
-    let mut left: Vec<QueueId> = Vec::new();
-    let mut k: usize = 0;
-    while k < queues.len()
-        invariant
-            0 <= k <= queues@.len(),
-            forall|q: QueueId| left@.contains(q) <==> (exists|j: int| 0 <= j < k && queues@[j] == q) && q != queue,
-        decreases queues@.len() - k,
-    {
-        let q = queues[k];
-        let ghost before = left@;
-        if q.0 != queue.0 || q.1 != queue.1 {
-            left.push(q);
-        }
-        proof {
-            assert forall|x: QueueId| left@.contains(x) <==> (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && x != queue by {
-                if left@.contains(x) && !before.contains(x) {
-                    let j = choose|j: int| 0 <= j < left@.len() && left@[j] == x;
-                    assert(j == before.len());
-                    assert(queues@[k as int] == x);
-                }
-                if before.contains(x) {
-                    let j = choose|j: int| 0 <= j < before.len() && before[j] == x;
-                    assert(left@[j] == x);
-                }
-                if (exists|j: int| 0 <= j < k + 1 && queues@[j] == x) && x != queue {
-                    let j = choose|j: int| 0 <= j < k + 1 && queues@[j] == x;
-                    if j == k {
-                        assert(left@[left@.len() - 1] == x);
-                    } else {
-                        assert(before.contains(x));
-                        let m = choose|m: int| 0 <= m < before.len() && before[m] == x;
-                        assert(left@[m] == x);
-                    }
-                }
-            };
-        }
-        k = k + 1;
-    }
-    let ghost listed = left@;
-    proof {
-        assert forall|q: QueueId| listed.contains(q) <==> (names_has(m0, block, q) && q != queue) by {
-            if queues@.contains(q) {
-                let j = choose|j: int| 0 <= j < queues@.len() && queues@[j] == q;
-            }
-        };
-    }
-    if left.len() > 0 {
-        let _ = names.insert(block, left);
-    }
-    proof {
-        let m = names.map_view();
-        assert forall|b: BlockId, q: QueueId| #[trigger] names_has(m, b, q) <==> (names_has(m0, b, q) && !(b == block
-            && q == queue)) by {
-            if b != block {
-                assert(m.dom().contains(b) == m0.dom().contains(b));
-                if m0.dom().contains(b) {
-                    assert(m[b] == m0[b]);
-                }
-            } else {
-                if listed.len() > 0 {
-                    assert(m == m1.insert(block, m[block]));
-                    assert(m[block]@ == listed);
-                } else {
-                    assert(m == m1);
-                    assert(!m.dom().contains(block));
-                    if names_has(m0, block, q) && q != queue {
-                        assert(listed.contains(q));
-                    }
                 }
             }
         };

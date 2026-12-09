@@ -66,7 +66,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::collections::spec_mix64;
-use crate::collections::{DenseMap, TableKey, mix64};
+use crate::collections::{DenseMap, FifoQueue, TableKey, mix64};
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
     lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_swap_remove,
@@ -186,8 +186,9 @@ pub(crate) enum Effect {
     /// Publish relocation demands that found no room in their destination arena and will be
     /// retried once the destination arena grows or frees pages.
     Unpublished { ledger: LedgerId, demands: Vec<arena::Demand> },
-    /// Arena regions that had pages freed so waiting publish relocations targeting them retry.
-    Freed { arenas: Vec<u8> },
+    /// Arena regions that had pages freed (with total freed bytes per arena) so waiting publish
+    /// relocations targeting them retry in bounded `O(k)` work (`#1433` A2).
+    Freed { freed: Vec<(u8, u64)> },
 }
 
 /// The question `allocate`, put to a queue pair's allocator. Answering it consumes it
@@ -397,6 +398,30 @@ fn last_position(table: &Vec<(u32, Held)>) -> Option<u32> {
     }
 }
 
+/// Opaque well-formedness predicate for the derived per-arena FIFO retry queues on [`Paging`].
+#[verifier::opaque]
+pub(crate) open spec fn unpublished_queues_wf(
+    queues: DenseMap<u32, FifoQueue<UnpublishedKey>>,
+) -> bool {
+    &&& queues.wf()
+    &&& forall|a: u32|
+        #[trigger] queues.dom_spec().contains(a) ==> queues.map_view()[a].wf()
+}
+
+/// Temporarily swapped-out `unpublished` map and its derived per-arena FIFO queues, preserving
+/// O(1) save/restore across shrink and maintenance `return_due` flushes.
+pub(crate) struct SavedUnpublished {
+    pub(crate) map: DenseMap<UnpublishedKey, UnpublishedItem>,
+    pub(crate) queues: DenseMap<u32, FifoQueue<UnpublishedKey>>,
+}
+
+impl SavedUnpublished {
+    pub(crate) open spec fn wf(&self) -> bool {
+        &&& self.map.wf()
+        &&& unpublished_queues_wf(self.queues)
+    }
+}
+
 /// Arena ledgers, dirty-retirement set, in-flight page placements, place ownership index, and
 /// dual-arena publish retry map owned by [`BufferPool`].
 pub(crate) struct Paging {
@@ -414,6 +439,11 @@ pub(crate) struct Paging {
     /// room and waits for `arena_ro` to grow or free pages, keyed by `(block, page_index, arena)`
     /// for O(1) lookup, update, deduplication, and removal.
     pub(crate) unpublished: DenseMap<UnpublishedKey, UnpublishedItem>,
+    /// Derived per-target-arena FIFO retry queues indexing [`Self::unpublished`] keys so
+    /// `Effect::Freed` retries only `O(k)` entries fitting `freed_bytes` instead of scanning the
+    /// entire `unpublished` map (`#1433` A2). Stale keys removed from `unpublished` are lazily
+    /// skipped on pop. Rebuilt from `unpublished` on snapshot restore (`FORMATS` stays 17).
+    pub(crate) unpublished_queues: DenseMap<u32, FifoQueue<UnpublishedKey>>,
 }
 
 impl Paging {
@@ -427,6 +457,7 @@ impl Paging {
         &&& self.placing.wf()
         &&& self.places.wf()
         &&& self.unpublished.wf()
+        &&& unpublished_queues_wf(self.unpublished_queues)
     }
 
     pub(crate) fn new() -> (res: Self)
@@ -448,11 +479,114 @@ impl Paging {
             places: DenseMap::new(),
             next_set: 0,
             unpublished: DenseMap::new(),
+            unpublished_queues: DenseMap::new(),
         };
         proof {
             reveal(super::dirty_ledgers_wf);
+            reveal(unpublished_queues_wf);
         }
         res
+    }
+
+    /// Inserts `(key, item)` into `self.unpublished` and appends `key` to its target arena's
+    /// derived FIFO retry queue if `key` was not already present (preserving `self.wf()`).
+    pub(crate) fn insert_unpublished(&mut self, key: UnpublishedKey, item: UnpublishedItem)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).ledgers == old(self).ledgers,
+            final(self).dirty_ledgers == old(self).dirty_ledgers,
+            final(self).placing == old(self).placing,
+            final(self).places == old(self).places,
+            final(self).next_set == old(self).next_set,
+    {
+        let existed = self.unpublished.insert(key, item).is_some();
+        if !existed {
+            self.enqueue_unpublished_key(key.2, key);
+        }
+    }
+
+    /// Appends `key` to the derived FIFO retry queue for target arena `arena`.
+    pub(crate) fn enqueue_unpublished_key(&mut self, arena: u32, key: UnpublishedKey)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).ledgers == old(self).ledgers,
+            final(self).dirty_ledgers == old(self).dirty_ledgers,
+            final(self).placing == old(self).placing,
+            final(self).places == old(self).places,
+            final(self).next_set == old(self).next_set,
+            final(self).unpublished == old(self).unpublished,
+    {
+        proof {
+            reveal(unpublished_queues_wf);
+        }
+        let mut q = match self.unpublished_queues.remove(&arena) {
+            Some(existing) => existing,
+            None => FifoQueue::new(),
+        };
+        q.push_back(key);
+        let _ = self.unpublished_queues.insert(arena, q);
+        proof {
+            assert forall|a: u32| #[trigger] self.unpublished_queues.dom_spec().contains(a)
+                implies self.unpublished_queues.map_view()[a].wf() by {
+                if a != arena {
+                    assert(old(self).unpublished_queues.dom_spec().contains(a));
+                }
+            };
+        }
+    }
+
+    /// Builds derived per-target-arena FIFO retry queues from `unpublished` (used by snapshot
+    /// restore).
+    pub(crate) fn build_unpublished_queues(
+        unpublished: &DenseMap<UnpublishedKey, UnpublishedItem>,
+    ) -> (queues: DenseMap<u32, FifoQueue<UnpublishedKey>>)
+        requires
+            unpublished.wf(),
+        ensures
+            unpublished_queues_wf(queues),
+    {
+        let mut queues: DenseMap<u32, FifoQueue<UnpublishedKey>> = DenseMap::new();
+        proof {
+            reveal(unpublished_queues_wf);
+        }
+        let n = unpublished.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                unpublished.wf(),
+                n == unpublished.keys_spec().len(),
+                0 <= i <= n,
+                unpublished_queues_wf(queues),
+            decreases n - i,
+        {
+            let key = *unpublished.key_at(i);
+            let arena = key.2;
+            let ghost pre_queues = queues;
+            proof {
+                reveal(unpublished_queues_wf);
+            }
+            let mut q = match queues.remove(&arena) {
+                Some(existing) => existing,
+                None => FifoQueue::new(),
+            };
+            q.push_back(key);
+            let _ = queues.insert(arena, q);
+            proof {
+                reveal(unpublished_queues_wf);
+                assert forall|a: u32| #[trigger] queues.dom_spec().contains(a)
+                    implies queues.map_view()[a].wf() by {
+                    if a != arena {
+                        assert(pre_queues.dom_spec().contains(a));
+                    }
+                };
+            }
+            i = i + 1;
+        }
+        queues
     }
 
     /// The ledger named `ledger`, if it exists.
@@ -1141,7 +1275,7 @@ impl BufferPool {
                             }
                         },
                         None => {
-                            let mut arenas: Vec<u8> = Vec::new();
+                            let mut freed: Vec<(u8, u64)> = Vec::new();
                             let mut pi: usize = 0;
                             while pi < pages.len()
                                 invariant
@@ -1149,13 +1283,32 @@ impl BufferPool {
                                 decreases pages@.len() - pi,
                             {
                                 let a = pages[pi].arena;
-                                if a <= 255 && !contains_u8(arenas.as_slice(), a as u8) {
-                                    arenas.push(a as u8);
+                                let b = pages[pi].bytes;
+                                if a <= 255 {
+                                    let region = a as u8;
+                                    let mut found = false;
+                                    let mut fi: usize = 0;
+                                    while fi < freed.len()
+                                        invariant
+                                            0 <= fi <= freed@.len(),
+                                        decreases freed@.len() - fi,
+                                    {
+                                        if freed[fi].0 == region {
+                                            let next = super::util::sat_add_u64(freed[fi].1, b);
+                                            freed.set(fi, (region, next));
+                                            found = true;
+                                            break;
+                                        }
+                                        fi = fi + 1;
+                                    }
+                                    if !found {
+                                        freed.push((region, b));
+                                    }
                                 }
                                 pi = pi + 1;
                             }
-                            if arenas.len() > 0 {
-                                effects.push(Effect::Freed { arenas });
+                            if freed.len() > 0 {
+                                effects.push(Effect::Freed { freed });
                             }
                             forward.push(Output::Freed { queue: lessee, pages });
                         },
@@ -1297,9 +1450,9 @@ impl BufferPool {
                 }
                 Effect::Short { demands } => self.short(demands),
                 Effect::Unpublished { ledger, demands } => self.record_unpublished(ledger, demands),
-                Effect::Freed { arenas } => {
+                Effect::Freed { freed } => {
                     let mut ai: usize = 0;
-                    while ai < arenas.len()
+                    while ai < freed.len()
                         invariant
                             self.inv(),
                             held_eq(self._ghost_held@, old(self)._ghost_held@),
@@ -1318,10 +1471,10 @@ impl BufferPool {
                                 old(self).workload.copies.dom_spec().contains(t)
                                 && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                             ),
-                            0 <= ai <= arenas@.len(),
-                        decreases arenas@.len() - ai,
+                            0 <= ai <= freed@.len(),
+                        decreases freed@.len() - ai,
                     {
-                        self.retry_unpublished(arenas[ai]);
+                        self.retry_unpublished(freed[ai].0, Some(freed[ai].1));
                         ai = ai + 1;
                     }
                 }
@@ -1722,14 +1875,14 @@ impl BufferPool {
         }
     }
 
-    /// Unpins [`arena::PUBLISH_PIN`] on `set` in `rw_ledger` once `ro_ledger` holds no remaining
-    /// external flights or open/pending publish demands for `set`.
+    /// Removes the per-page publish pin on `page` in `rw_ledger` once `ro_ledger` holds no
+    /// remaining external flights or open/pending publish demands sourcing `page` (`#1433` A1).
     fn maybe_unpin_publish(
         &mut self,
         rw_ledger: LedgerId,
         ro_ledger: LedgerId,
         set: usize,
-        rw_pages: Vec<Page>,
+        page: Page,
     )
         requires
             old(self).inv(),
@@ -1763,18 +1916,16 @@ impl BufferPool {
                 proof {
                     self.paging.ledgers.lemma_map_view_at(lidx as int);
                 }
-                self.paging.ledgers.val_at(lidx).has_external_publish_for(set)
+                self.paging.ledgers.val_at(lidx).has_external_publish_for_page(page)
             }
             None => false,
         };
         if !still_pending {
+            let mut pages: Vec<Page> = Vec::new();
+            pages.push(page);
             let _ = self.ledger_take(
                 rw_ledger,
-                arena::Input::Unpin {
-                    queue: arena::PUBLISH_PIN,
-                    block: set,
-                    pages: rw_pages,
-                },
+                arena::Input::UnpinPages { block: set, pages },
             );
         }
     }
@@ -1809,7 +1960,7 @@ impl BufferPool {
         proof {
             self.paging.ledgers.lemma_map_view_at(lidx as int);
         }
-        if !self.paging.ledgers.val_at(lidx).has_publish_work() {
+        if !self.paging.ledgers.val_at(lidx).has_publish_demand_for_page(page) {
             return;
         }
         let mut ledger = match self.paging.ledgers.remove(&ro_ledger) {
@@ -1833,7 +1984,7 @@ impl BufferPool {
 
     /// An external cross-ledger publish move in `ro_ledger` ended without repointing (copy failed
     /// or block released in flight): if `released`, releases `from` in its owning ledger under
-    /// `after`, then unpins [`arena::PUBLISH_PIN`] once no publish remains for `set`.
+    /// `after`, then clears the per-page publish pin on `from` once no publish remains for it.
     fn external_ended(
         &mut self,
         ro_ledger: LedgerId,
@@ -1872,12 +2023,8 @@ impl BufferPool {
                 rw_ledger,
                 arena::Input::Release { block: set, pages: rel, after },
             );
-            self.maybe_unpin_publish(rw_ledger, ro_ledger, set, Vec::new());
-        } else {
-            let mut unpin_pages: Vec<Page> = Vec::new();
-            unpin_pages.push(from);
-            self.maybe_unpin_publish(rw_ledger, ro_ledger, set, unpin_pages);
         }
+        self.maybe_unpin_publish(rw_ledger, ro_ledger, set, from);
     }
 
     /// A page of page set `set` moved from `from` to `to` in `ro_ledger`: the block that held it
@@ -1966,7 +2113,7 @@ impl BufferPool {
         let _ = self.paging.places.remove(&(from.arena, from.offset));
         let ghost pre_blocks = self.store.blocks@;
         let mut republish: Option<u8> = None;
-        let mut cross_release: Option<(LedgerId, Vec<Page>)> = None;
+        let mut cross_release: Option<(LedgerId, bool)> = None;
         let mut moved_indices: Vec<usize> = Vec::new();
         let mut num_pages: usize = 0;
         let mut rw_region: u8 = 0;
@@ -1998,7 +2145,7 @@ impl BufferPool {
                         || old_ledger.0.1 != ro_ledger.0.1
                         || old_ledger.1 != ro_ledger.1;
                     if cross {
-                        let mut remaining_rw: Vec<Page> = Vec::new();
+                        let mut has_remaining_rw = false;
                         let mut k: usize = 0;
                         while k < paged.pages.len()
                             invariant
@@ -2007,16 +2154,16 @@ impl BufferPool {
                         {
                             if let Location::Page(p) = paged.pages[k] {
                                 if p.arena == paged.arena as u32 {
-                                    remaining_rw.push(p);
+                                    has_remaining_rw = true;
                                 }
                             }
                             k = k + 1;
                         }
-                        if remaining_rw.len() == 0 {
+                        if !has_remaining_rw {
                             paged.ledger = ro_ledger.0;
                             paged.tag = ro_ledger.1;
                         }
-                        cross_release = Some((old_ledger, remaining_rw));
+                        cross_release = Some((old_ledger, has_remaining_rw));
                     } else if let Location::Page(q) = to {
                         // If compaction moved a cached non-trial block within `rw` while its
                         // initial `Publish` used the old source offset, re-queue publish from the
@@ -2081,7 +2228,7 @@ impl BufferPool {
                 self.topology.sessions.map_view(),
             );
         }
-        if let Some((rw_ledger, remaining_rw)) = cross_release {
+        if let Some((rw_ledger, has_remaining_rw)) = cross_release {
             // Cancel any duplicate queued publish referencing `from` before releasing `from` back
             // to `rw_ledger`, so a stale publish cannot later copy from a freed or reused offset.
             self.cancel_external_publish_in(ro_ledger, from);
@@ -2094,7 +2241,7 @@ impl BufferPool {
                 _ => None,
             };
             if let Some(dst_arena) = dst_arena_opt {
-                if remaining_rw.len() == 0 {
+                if !has_remaining_rw {
                     self.remove_unpublished_for_block_pages(bid, dst_arena, num_pages);
                 } else {
                     self.remove_unpublished_for_block_indices(bid, dst_arena, &moved_indices);
@@ -2106,7 +2253,7 @@ impl BufferPool {
                 rw_ledger,
                 arena::Input::Release { block: set, pages: rel, after },
             );
-            self.maybe_unpin_publish(rw_ledger, ro_ledger, set, remaining_rw);
+            self.maybe_unpin_publish(rw_ledger, ro_ledger, set, from);
         } else {
             // Compaction moved `from` within `rw_ledger`: cancel any unstarted external publish in
             // the paired immutable ledger that still names the old source offset `from`.
@@ -2729,6 +2876,11 @@ impl BufferPool {
                 class as int,
                 position,
             );
+            assert(super::owner_tables_wf(self.workload.owners.map_view()));
+            assert(self.workload.wf());
+            assert(self.struct_inv());
+            assert(self.refs_balanced());
+            assert(self.roles_inv());
         }
         self.disown_block(bid);
         self.reclaim(bid);
@@ -3489,28 +3641,37 @@ impl BufferPool {
             return;
         }
         let saved = self.take_unpublished();
-        let mut kept: DenseMap<UnpublishedKey, UnpublishedItem> = DenseMap::new();
-        let n = saved.len();
+        let n = saved.map.len();
         let mut i: usize = 0;
         while i < n
             invariant
+                self.inv(),
                 saved.wf(),
-                kept.wf(),
-                n == saved.keys_spec().len(),
+                n == saved.map.keys_spec().len(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
                 0 <= i <= n,
             decreases n - i,
         {
-            let key = *saved.key_at(i);
-            let item = *saved.val_at(i);
+            let key = *saved.map.key_at(i);
+            let item = *saved.map.val_at(i);
             if item.ledger.0.0 != ledger.0.0
                 || item.ledger.0.1 != ledger.0.1
                 || item.ledger.1 != ledger.1
             {
-                let _ = kept.insert(key, item);
+                self.paging.insert_unpublished(key, item);
             }
             i = i + 1;
         }
-        self.paging.unpublished = kept;
     }
 
     /// Removes any queued unpublished publish retry items belonging to `bid` across page indices
@@ -3564,6 +3725,12 @@ impl BufferPool {
             let key: UnpublishedKey = (bid, k, dst_arena);
             let _ = self.paging.unpublished.remove(&key);
             k = k + 1;
+        }
+        if self.paging.unpublished.len() == 0 {
+            self.paging.unpublished_queues = DenseMap::new();
+            proof {
+                reveal(unpublished_queues_wf);
+            }
         }
     }
 
@@ -3623,6 +3790,12 @@ impl BufferPool {
             let key: UnpublishedKey = (bid, indices[i], dst_arena);
             let _ = self.paging.unpublished.remove(&key);
             i = i + 1;
+        }
+        if self.paging.unpublished.len() == 0 {
+            self.paging.unpublished_queues = DenseMap::new();
+            proof {
+                reveal(unpublished_queues_wf);
+            }
         }
     }
 
@@ -4182,7 +4355,12 @@ impl BufferPool {
             }
             let rw_moving = if cross {
                 match rw_lidx {
-                    Some(ri) => self.paging.ledgers.val_at(ri).has_flight_from(p),
+                    Some(ri) => {
+                        proof {
+                            self.paging.ledgers.lemma_map_view_at(ri as int);
+                        }
+                        self.paging.ledgers.val_at(ri).has_flight_from(p)
+                    }
                     None => false,
                 }
             } else {
@@ -4231,7 +4409,7 @@ impl BufferPool {
         {
             let item = deferred[di];
             let key: UnpublishedKey = (item.block, item.page_index, item.demand.arena);
-            let _ = self.paging.unpublished.insert(key, item);
+            self.paging.insert_unpublished(key, item);
             di = di + 1;
         }
         if demands.len() == 0 {
@@ -4240,11 +4418,7 @@ impl BufferPool {
         if cross {
             let _ = self.ledger_take(
                 rw_ledger,
-                arena::Input::PinPages {
-                    queue: arena::PUBLISH_PIN,
-                    block: set,
-                    pages: pin_pages,
-                },
+                arena::Input::PinPages { block: set, pages: pin_pages },
             );
         }
         // `arena::Input::Publish` only queues or emits `Output::Allocate` (no pool effects).
@@ -4309,9 +4483,7 @@ impl BufferPool {
                             || rw_ledger.1 != ro_ledger.1
                         {
                             is_cross = true;
-                            let mut up: Vec<Page> = Vec::new();
-                            up.push(src);
-                            self.maybe_unpin_publish(rw_ledger, ro_ledger, d.block, up);
+                            self.maybe_unpin_publish(rw_ledger, ro_ledger, d.block, src);
                         }
                     }
                 }
@@ -4354,7 +4526,7 @@ impl BufferPool {
                             if lessee_ok {
                                 let key: UnpublishedKey = (bid, page_index, d.arena);
                                 if self.paging.unpublished.find(&key).is_none() {
-                                    let _ = self.paging.unpublished.insert(
+                                    self.paging.insert_unpublished(
                                         key,
                                         UnpublishedItem {
                                             ledger: ro_ledger,
@@ -4376,8 +4548,13 @@ impl BufferPool {
 
     /// Retries queued publish relocations targeting `dst_region` after that arena grows or frees
     /// pages, refreshing each page's current source offset in case it compacted while waiting and
-    /// re-pinning cross-ledger sources with [`arena::PUBLISH_PIN`].
-    pub(crate) fn retry_unpublished(&mut self, dst_region: u8)
+    /// re-pinning cross-ledger sources per page (`#1433` A1 + A2).
+    ///
+    /// When `max_bytes` is `Some(budget)` (an `Effect::Freed` retry), pops from the per-arena FIFO
+    /// queue in `O(k)` until `budget_used >= budget` (and skips when `dst_ledger` has a deferred
+    /// step-end `Migrate`, `#1440` T3). When `max_bytes` is `None` (a growing `Resize`), drains
+    /// all queued items targeting `dst_region` in one batch.
+    pub(crate) fn retry_unpublished(&mut self, dst_region: u8, max_bytes: Option<u64>)
         requires
             old(self).inv(),
         ensures
@@ -4407,37 +4584,75 @@ impl BufferPool {
             Some(lidx) => Some(*self.paging.ledgers.key_at(lidx)),
             None => None,
         };
-        let saved = self.take_unpublished();
-        let n = saved.len();
-        let mut kept: DenseMap<UnpublishedKey, UnpublishedItem> = DenseMap::new();
+        if max_bytes.is_some() {
+            if let Some(lidx) = dst_lidx {
+                if self.paging.ledgers.val_at(lidx).has_pending_migrate() {
+                    return;
+                }
+            }
+        }
+        proof {
+            reveal(unpublished_queues_wf);
+        }
+        let mut queue = match self.paging.unpublished_queues.remove(&target) {
+            Some(q) => q,
+            None => return,
+        };
+        let mut deferred_keys: Vec<UnpublishedKey> = Vec::new();
+        let mut deferred_seen: DenseMap<UnpublishedKey, u8> = DenseMap::new();
         let mut seen_src: DenseMap<(u32, u64), u8> = DenseMap::new();
         let mut demands: Vec<arena::Demand> = Vec::new();
         let mut pins: Vec<(LedgerId, usize, Page)> = Vec::new();
-        let mut i: usize = 0;
-        while i < n
+        let mut budget_used: u64 = 0;
+        while !queue.is_empty()
             invariant
                 self.inv(),
                 self.paging.ledgers == old(self).paging.ledgers,
-                saved.wf(),
-                kept.wf(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
+                queue.wf(),
+                deferred_seen.wf(),
                 seen_src.wf(),
-                n == saved.keys_spec().len(),
-                0 <= i <= n,
                 match dst_lidx {
                     Some(lidx) => lidx < self.paging.ledgers.keys_spec().len(),
                     None => true,
                 },
-            decreases n - i,
+            decreases queue.view().len(),
         {
-            let key = *saved.key_at(i);
-            let item = *saved.val_at(i);
+            if let Some(budget) = max_bytes {
+                if budget_used >= budget {
+                    break;
+                }
+            }
+            let key = match queue.pop_front() {
+                Some(k) => k,
+                None => break,
+            };
+            if deferred_seen.find(&key).is_some() {
+                continue;
+            }
+            let item = match self.paging.unpublished.remove(&key) {
+                Some(it) => it,
+                None => continue,
+            };
             if item.demand.arena != target {
-                let _ = kept.insert(key, item);
-                i = i + 1;
+                self.paging.insert_unpublished(key, item);
                 continue;
             }
             if item.block >= self.store.blocks.len() {
-                i = i + 1;
                 continue;
             }
             let ro_lidx = match (dst_lidx, dst_ledger) {
@@ -4449,7 +4664,6 @@ impl BufferPool {
                     lidx
                 }
                 _ => {
-                    i = i + 1;
                     continue;
                 }
             };
@@ -4479,11 +4693,15 @@ impl BufferPool {
                 }
                 if cross {
                     if self.paging.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {
-                        i = i + 1;
                         continue;
                     }
                     let rw_moving = match self.paging.ledger_find(rw_ledger) {
-                        Some(rw_lidx) => self.paging.ledgers.val_at(rw_lidx).has_flight_from(src),
+                        Some(rw_lidx) => {
+                            proof {
+                                self.paging.ledgers.lemma_map_view_at(rw_lidx as int);
+                            }
+                            self.paging.ledgers.val_at(rw_lidx).has_flight_from(src)
+                        }
                         None => false,
                     };
                     if rw_moving {
@@ -4492,20 +4710,21 @@ impl BufferPool {
                         // from the new offset, or keeps it queued if compaction fails.
                         let mut deferred_item = item;
                         deferred_item.retry_pending = true;
-                        let _ = kept.insert(key, deferred_item);
-                        i = i + 1;
+                        let _ = self.paging.unpublished.insert(key, deferred_item);
+                        let _ = deferred_seen.insert(key, 1u8);
+                        deferred_keys.push(key);
                         continue;
                     }
                 } else {
                     if self.paging.ledgers.val_at(ro_lidx).has_flight_from(src) {
                         let mut deferred_item = item;
                         deferred_item.retry_pending = true;
-                        let _ = kept.insert(key, deferred_item);
-                        i = i + 1;
+                        let _ = self.paging.unpublished.insert(key, deferred_item);
+                        let _ = deferred_seen.insert(key, 1u8);
+                        deferred_keys.push(key);
                         continue;
                     }
                     if self.paging.ledgers.val_at(ro_lidx).has_publish_from_page(src) {
-                        i = i + 1;
                         continue;
                     }
                 }
@@ -4513,7 +4732,6 @@ impl BufferPool {
                 // in this retry pass.
                 let src_key = (src.arena, src.offset);
                 if seen_src.find(&src_key).is_some() {
-                    i = i + 1;
                     continue;
                 }
                 let _ = seen_src.insert(src_key, 1u8);
@@ -4524,10 +4742,40 @@ impl BufferPool {
                 demand.bytes = src.bytes;
                 demand.copy_of = Some(Location::Page(src));
                 demands.push(demand);
+                budget_used = super::util::sat_add_u64(budget_used, src.bytes);
             }
-            i = i + 1;
         }
-        self.paging.unpublished = kept;
+        let mut di: usize = 0;
+        while di < deferred_keys.len()
+            invariant
+                queue.wf(),
+                0 <= di <= deferred_keys@.len(),
+            decreases deferred_keys@.len() - di,
+        {
+            queue.push_back(deferred_keys[di]);
+            di = di + 1;
+        }
+        if !queue.is_empty() && self.paging.unpublished.len() > 0 {
+            let ghost pre_queues = self.paging.unpublished_queues;
+            proof {
+                reveal(unpublished_queues_wf);
+            }
+            let _ = self.paging.unpublished_queues.insert(target, queue);
+            proof {
+                reveal(unpublished_queues_wf);
+                assert forall|a: u32| #[trigger] self.paging.unpublished_queues.dom_spec().contains(a)
+                    implies self.paging.unpublished_queues.map_view()[a].wf() by {
+                    if a != target {
+                        assert(pre_queues.dom_spec().contains(a));
+                    }
+                };
+            }
+        } else if self.paging.unpublished.len() == 0 {
+            self.paging.unpublished_queues = DenseMap::new();
+            proof {
+                reveal(unpublished_queues_wf);
+            }
+        }
         let mut pi: usize = 0;
         while pi < pins.len()
             invariant
@@ -4555,11 +4803,7 @@ impl BufferPool {
             one.push(src);
             let _ = self.ledger_take(
                 rw_ledger,
-                arena::Input::PinPages {
-                    queue: arena::PUBLISH_PIN,
-                    block: set,
-                    pages: one,
-                },
+                arena::Input::PinPages { block: set, pages: one },
             );
             pi = pi + 1;
         }
@@ -4570,8 +4814,9 @@ impl BufferPool {
         }
     }
 
-    /// Removes and returns every queued unpublished publish item in O(1).
-    pub(crate) fn take_unpublished(&mut self) -> (out: DenseMap<UnpublishedKey, UnpublishedItem>)
+    /// Removes and returns every queued unpublished publish item and its derived per-arena FIFO
+    /// queues in O(1).
+    pub(crate) fn take_unpublished(&mut self) -> (out: SavedUnpublished)
         requires
             old(self).inv(),
         ensures
@@ -4594,13 +4839,18 @@ impl BufferPool {
             final(self).topology.trial == old(self).topology.trial,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
-        let mut out: DenseMap<UnpublishedKey, UnpublishedItem> = DenseMap::new();
-        core::mem::swap(&mut self.paging.unpublished, &mut out);
-        out
+        let mut map: DenseMap<UnpublishedKey, UnpublishedItem> = DenseMap::new();
+        let mut queues: DenseMap<u32, FifoQueue<UnpublishedKey>> = DenseMap::new();
+        core::mem::swap(&mut self.paging.unpublished, &mut map);
+        core::mem::swap(&mut self.paging.unpublished_queues, &mut queues);
+        proof {
+            reveal(unpublished_queues_wf);
+        }
+        SavedUnpublished { map, queues }
     }
 
     /// Re-appends previously saved unpublished publish items in O(1) when empty, or O(U) otherwise.
-    pub(crate) fn restore_unpublished(&mut self, items: DenseMap<UnpublishedKey, UnpublishedItem>)
+    pub(crate) fn restore_unpublished(&mut self, items: SavedUnpublished)
         requires
             old(self).inv(),
             items.wf(),
@@ -4623,16 +4873,17 @@ impl BufferPool {
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if self.paging.unpublished.len() == 0 {
-            self.paging.unpublished = items;
+            self.paging.unpublished = items.map;
+            self.paging.unpublished_queues = items.queues;
             return;
         }
-        let n = items.len();
+        let n = items.map.len();
         let mut i: usize = 0;
         while i < n
             invariant
                 self.inv(),
                 items.wf(),
-                n == items.keys_spec().len(),
+                n == items.map.keys_spec().len(),
                 self._ghost_held@ == old(self)._ghost_held@,
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
@@ -4651,9 +4902,9 @@ impl BufferPool {
                 0 <= i <= n,
             decreases n - i,
         {
-            let key = *items.key_at(i);
-            let item = *items.val_at(i);
-            let _ = self.paging.unpublished.insert(key, item);
+            let key = *items.map.key_at(i);
+            let item = *items.map.val_at(i);
+            self.paging.insert_unpublished(key, item);
             i = i + 1;
         }
     }
@@ -4859,7 +5110,7 @@ impl BufferPool {
             self.complete(queue, id, Completion::Resized { bytes: bytes_now });
             let ghost after_resized = self.outbox.completions.view();
             if grown > 0 {
-                self.retry_unpublished(region);
+                self.retry_unpublished(region, None);
             }
             proof {
                 assert(old(self).outbox.completions.view().len() <= before_resized);
@@ -5528,7 +5779,12 @@ impl BufferPool {
                     if let Some(ro_ledger) = ro_partner {
                         self.cancel_external_publish_in(ro_ledger, p);
                         let in_flight = match self.paging.ledger_find(ro_ledger) {
-                            Some(ro_lidx) => self.paging.ledgers.val_at(ro_lidx).has_flight_from(p),
+                            Some(ro_lidx) => {
+                                proof {
+                                    self.paging.ledgers.lemma_map_view_at(ro_lidx as int);
+                                }
+                                self.paging.ledgers.val_at(ro_lidx).has_flight_from(p)
+                            }
                             None => false,
                         };
                         if in_flight {
@@ -5545,7 +5801,7 @@ impl BufferPool {
                                 owner_ledger,
                                 arena::Input::Release { block: set, pages: one, after: Vec::new() },
                             );
-                            self.maybe_unpin_publish(owner_ledger, ro_ledger, set, Vec::new());
+                            self.maybe_unpin_publish(owner_ledger, ro_ledger, set, p);
                         }
                     } else {
                         let mut one: Vec<Page> = Vec::new();
