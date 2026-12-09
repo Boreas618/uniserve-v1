@@ -97,7 +97,9 @@ fn step_and_check(
             Output::Close(close) => {
                 PEEKED.with(|peeked| peeked.borrow_mut().remove(&close.connection()));
             }
-            Output::EngineLost { .. } => PEEKED.with(|peeked| peeked.borrow_mut().clear()),
+            Output::Handover(_) | Output::EngineLost { .. } => {
+                PEEKED.with(|peeked| peeked.borrow_mut().clear())
+            }
             Output::Delivered(delivered) => {
                 PEEKED.with(|peeked| peeked.borrow_mut().remove(&delivered.connection()));
                 obs_delivered
@@ -186,12 +188,19 @@ fn step_and_check(
         }
     }
 
-    // C4_HandoverHoldsTaken: an exec holds the machine only with the intake stopped and every
-    // take and dial settled.
-    if m.execing() && (m.intake_open() || m.taking() != 0 || m.dialing() != 0) {
+    // C4_HandoverHoldsTaken: an exec holds the machine only with the intake stopped, every
+    // take and dial settled, and no accept call or peek offset active.
+    if m.execing()
+        && (m.intake_open()
+            || m.taking() != 0
+            || m.dialing() != 0
+            || conns
+                .iter()
+                .any(|&cid| m.accept_flight(cid).is_some() || m.peek_off(cid) != 0))
+    {
         fail(
             "C4_HandoverHoldsTaken",
-            "an exec holds the machine with the intake open or a take or dial outstanding",
+            "an exec holds the machine with intake open, take/dial outstanding, or accept/peek active",
         );
     }
 
@@ -419,6 +428,41 @@ fn main() {
     step_and_check(
         &mut m,
         recorded::dial_failed("127.0.0.1:4317".to_owned()),
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+    // An in-flight accept call when exec starts must refuse the exec until settled
+    // (covers ExecWhileAcceptInFlight).
+    step_and_check(
+        &mut m,
+        Input::AcceptStart {
+            connection: 1,
+            len: 3,
+        },
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        Input::DaemonExecStart,
+        &init_listeners,
+        &conns,
+        &mut obs_read,
+        &mut obs_delivered,
+        &mut obs_responded,
+        &mut obs_written,
+    );
+    step_and_check(
+        &mut m,
+        recorded::need_more(1, 0),
         &init_listeners,
         &conns,
         &mut obs_read,

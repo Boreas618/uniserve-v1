@@ -150,6 +150,7 @@ impl Connections {
     fn close_open_at(&mut self, c_idx: usize, connection: ConnId)
         requires
             old(self).inv(),
+            !old(self).execing,
             c_idx < old(self).connections@.len(),
             old(self).connections@[c_idx as int].0 == connection,
         ensures
@@ -447,6 +448,10 @@ impl Connections {
             Self::spec_stutter_fault(*old(self), *final(self))
                 || Self::spec_accept_start(*old(self), *final(self), connection, len),
     {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
         if !self.engine_alive {
             self.fault(ConnectionFault::EngineNotAlive);
             return;
@@ -590,6 +595,10 @@ impl Connections {
             Self::spec_stutter_fault(*old(self), *final(self))
                 || Self::spec_accept_need_more(*old(self), *final(self), connection, generation),
     {
+        if self.execing {
+            self.fault(ConnectionFault::ExecInProgress);
+            return;
+        }
         if !self.engine_alive {
             self.fault(ConnectionFault::EngineNotAlive);
             return;
@@ -1133,6 +1142,44 @@ impl Connections {
         self.intake_open = true;
     }
 
+    /// Returns the first connection with an active in-flight `Handler::accept` call (`peek_off < len`),
+    /// or `None` when every entry in `accept_flight` is a settled `NeedMore` peek.
+    fn find_active_accept_flight(&self) -> (res: Option<ConnId>)
+        requires
+            self.inv(),
+        ensures
+            res.is_none() ==> forall|c: ConnId| self.spec_flight(c).is_none(),
+    {
+        let mut f: usize = 0;
+        while f < self.accept_flight.len()
+            invariant
+                f <= self.accept_flight@.len(),
+                self.inv(),
+                forall|k: int| 0 <= k < f ==>
+                    self.accept_flight@[k].1.peek_off >= self.accept_flight@[k].1.len,
+            decreases self.accept_flight@.len() - f,
+        {
+            let cid = self.accept_flight[f].0;
+            let flight = self.accept_flight[f].1;
+            if flight.peek_off < flight.len {
+                return Some(cid);
+            }
+            f += 1;
+        }
+        proof {
+            assert forall|c: ConnId| self.spec_flight(c).is_none() by {
+                if entries_to_map(self.accept_flight@).dom().contains(c) {
+                    lemma_entries_dom_index(self.accept_flight@, c);
+                    let k = choose|k: int| 0 <= k < self.accept_flight@.len()
+                        && self.accept_flight@[k].0 == c;
+                    lemma_entries_map_at(self.accept_flight@, k);
+                    assert(self.accept_flight@[k].1.peek_off >= self.accept_flight@[k].1.len);
+                }
+            };
+        }
+        None
+    }
+
     pub(super) fn handle_daemon_exec_start(&mut self)
         requires
             old(self).inv(),
@@ -1151,12 +1198,24 @@ impl Connections {
             self.fault(ConnectionFault::IntakeOpen);
             return;
         }
+        // C4/C5: refuse exec while any Handler::accept call is still in flight; completed
+        // NeedMore peek offsets clear below so snapshot/restore and in-place handover agree.
+        if let Some(cid) = self.find_active_accept_flight() {
+            self.fault(ConnectionFault::AcceptAlreadyInFlight(cid));
+            return;
+        }
         // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
         self.execing = true;
         self.exec_count = self.exec_count.saturating_add(1);
+        self.accept_flight.clear();
         self.outputs.push_back(Output::Handover(Handover {
             exec_count: self.exec_count,
         }));
+        proof {
+            assert forall|c: ConnId| !entries_to_map(self.accept_flight@).dom().contains(c) by {
+                lemma_entries_map_absent(self.accept_flight@, c);
+            };
+        }
     }
 
     pub(super) fn handle_daemon_exec_finish(&mut self, exec_count: u64)
