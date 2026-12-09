@@ -226,7 +226,11 @@ pub fn pick_class<'s, C: SchedClass>(
 
     if class.decodes_first() {
         let (decodes, prefills) = running.partition(|request| request.generated() > 0);
-        for (pick, request) in decodes.split() {
+        let mut decodes = decodes.split();
+        decodes.sort_by_key(|(_, request)| {
+            (request.emitted_at(), request.arrived_at(), request.id().0)
+        });
+        for (pick, request) in decodes {
             let wanted = class.cap_running(&request, &budget, u32::MAX);
             if let Some(taken) = step.run(pick, &request, wanted) {
                 class.on_scheduled(&request, taken);
@@ -239,7 +243,11 @@ pub fn pick_class<'s, C: SchedClass>(
             }
         }
     } else {
-        for (pick, request) in running.split() {
+        let mut running = running.split();
+        running.sort_by_key(|(_, request)| {
+            (request.emitted_at(), request.arrived_at(), request.id().0)
+        });
+        for (pick, request) in running {
             let wanted = class.cap_running(&request, &budget, chunk.get());
             if let Some(taken) = step.run(pick, &request, wanted) {
                 class.on_scheduled(&request, taken);

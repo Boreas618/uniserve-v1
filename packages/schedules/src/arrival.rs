@@ -38,6 +38,7 @@ use hlse::decision::{Candidates, Pick};
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::time::Instant;
 use serde::{Deserialize, Serialize};
 
 /// First come first served.
@@ -50,13 +51,16 @@ pub struct Arrival {
 }
 
 /// A running request with tokens pending, as a step reads it: its pick, the position of the group
-/// that holds it among the step's groups, its pending tokens and whether it decodes (it has
-/// generated a token) rather than computes its prompt.
+/// that holds it among the step's groups, its pending tokens, whether it decodes (it has
+/// generated a token) rather than computes its prompt, and its fairness ordering key.
 struct Running<'s> {
     pick: Pick<'s, Request>,
     index: usize,
     pending: u32,
     decodes: bool,
+    emitted_at: Instant,
+    arrived_at: Instant,
+    id: u64,
 }
 
 impl Schedule for Arrival {
@@ -88,6 +92,9 @@ impl Schedule for Arrival {
                     index,
                     pending,
                     decodes,
+                    emitted_at: request.emitted_at(),
+                    arrived_at: request.arrived_at(),
+                    id: request.id().0,
                 })
             })
             .collect();
@@ -112,6 +119,12 @@ impl Schedule for Arrival {
             (true, false) => (true, u32::MAX, u32::MAX),
         };
         running.retain(|running| running.decodes == decodes);
+        if decodes {
+            // Serve the decode that has waited longest since its last token first so that when
+            // running concurrency exceeds a step's batch budget (`running > max_batch`), newly
+            // prefilled requests rotate fairly instead of starving behind earlier arrivals.
+            running.sort_by_key(|running| (running.emitted_at, running.arrived_at, running.id));
+        }
         for running in running {
             if step_cap == 0 {
                 break;
@@ -387,5 +400,44 @@ mod tests {
             named,
             ["block 8", "block 7", "request 2", "request 3", "request 1"]
         );
+    }
+
+    #[test]
+    fn running_decodes_rotate_fairly_when_concurrency_exceeds_batch_budget() {
+        let mut base = Base::default();
+        // 64 earlier-arriving streams that just emitted at t=100, plus 4 newer streams that
+        // finished prefill earlier (emitted_at=50) and have been waiting longer for their next
+        // decode token. Under a 64-request step budget, the 4 longest-waiting streams must run
+        // immediately rather than starving behind the 64 earlier arrivals.
+        for id in 1..=64 {
+            base.record(
+                id,
+                Record {
+                    arrived_at: id,
+                    emitted_at: 100,
+                    ..running(id, 1, 20)
+                },
+            );
+        }
+        for id in 65..=68 {
+            base.record(
+                id,
+                Record {
+                    arrived_at: id,
+                    emitted_at: 50,
+                    ..running(id, 1, 1)
+                },
+            );
+        }
+
+        let work = base.pick(&mut Arrival::default(), &[1 << 20], budget(8192, 64));
+        assert_eq!(work.len(), 64);
+        let picked_ids: Vec<u64> = work.iter().map(|&(_, id, _)| id).collect();
+        for newer in 65..=68 {
+            assert!(
+                picked_ids.contains(&newer),
+                "newly prefilled decode {newer} must not starve when running=68 > budget=64"
+            );
+        }
     }
 }
