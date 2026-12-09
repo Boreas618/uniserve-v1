@@ -33,13 +33,22 @@ use std::time::Instant;
 
 use crate::batch::{BatchId, BatchOutput, ScheduleOutput};
 use crate::runner::buckets::Bucket;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use storage::runtime::{Request, RequestId};
 
 use super::Job;
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::{Error, Result};
 use service::lock;
+
+/// Disjoint key identifying a parked job waiting for off-thread completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParkKey {
+    /// A numbered batch waiting for overlapped device or host-pool landing.
+    Batch(u64),
+    /// A [`Job::Stamp`] waiting for its state-ring settle event to pass on the device.
+    Stamp(u64),
+}
 
 /// The jobs of one worker, in submission order.
 pub(crate) struct Queue {
@@ -49,6 +58,10 @@ pub(crate) struct Queue {
     /// ([`Queue::set_functions`]): the batches of either shape reach the worker in order around
     /// the switch. Stored in an [`ArcSwap`] for lock-free reads on `submit`.
     functions: ArcSwap<Vec<String>>,
+    /// Lock-free mirror of `longest(&state).map(|w| (w.since, w.batch))`, updated under `state`
+    /// only when the oldest in-flight job changes so the control watchdog reads [`Queue::in_flight`]
+    /// without contending on `state`.
+    oldest: ArcSwapOption<(Instant, Option<BatchId>)>,
     state: Mutex<State>,
     /// Signalled when a job is queued or the queue closes: what an idle worker blocks on.
     ready: Condvar,
@@ -60,12 +73,11 @@ struct State {
     pending: VecDeque<Entry>,
     in_flight: Option<InFlight>,
     closed: bool,
-    /// The remainders of batches whose work runs on another thread, each under the batch's
-    /// number, which stays open until the remainder ran, with the batch's first turn as it was
-    /// in flight: the batch stays in flight until its work ended.
-    parked: Vec<(u64, Entry, InFlight)>,
-    /// The numbers of batches whose host work ended before their remainder was held aside.
-    resumed: Vec<u64>,
+    /// The remainders of jobs whose work runs on another thread, each under its [`ParkKey`],
+    /// with the job's first turn as it was in flight: the job stays in flight until its work ended.
+    parked: Vec<(ParkKey, Entry, InFlight)>,
+    /// Keys whose off-thread work ended before their remainder was held aside.
+    resumed: Vec<ParkKey>,
 }
 
 /// One job in the queue, with the completion its submitter waits on.
@@ -97,6 +109,7 @@ enum Activity {
     Pass(u64),
     Map(RequestId),
     Stamp(usize),
+    FinishStamp(usize),
     AttachHostRegions(usize),
     DetachHostRegions(usize),
     Capture,
@@ -119,6 +132,7 @@ impl Activity {
             Job::Pass { sequence, .. } => Self::Pass(*sequence),
             Job::Map { id, .. } => Self::Map(*id),
             Job::Stamp(requests) => Self::Stamp(requests.len()),
+            Job::FinishStamp { requests, .. } => Self::FinishStamp(requests.len()),
             Job::AttachHostRegions { regions, .. } => Self::AttachHostRegions(regions.len()),
             Job::DetachHostRegions(regions) => Self::DetachHostRegions(regions.len()),
             Job::Capture { .. } => Self::Capture,
@@ -151,6 +165,9 @@ impl Activity {
                 id.0
             ),
             Self::Stamp(count) => format!("applying and stamping {count} requests"),
+            Self::FinishStamp(count) => {
+                format!("finishing settle for {count} stamped requests")
+            }
             Self::AttachHostRegions(count) => {
                 format!("registering {count} temporary host regions on the block tables")
             }
@@ -212,6 +229,7 @@ impl Queue {
     pub(super) fn new(functions: Vec<String>) -> Arc<Self> {
         Arc::new(Self {
             functions: ArcSwap::from_pointee(functions),
+            oldest: ArcSwapOption::empty(),
             state: Mutex::new(State {
                 next: 0,
                 pending: VecDeque::new(),
@@ -222,6 +240,16 @@ impl Queue {
             }),
             ready: Condvar::new(),
         })
+    }
+
+    /// Publishes the oldest in-flight job's `(since, batch)` to the lock-free [`Self::oldest`]
+    /// mirror while holding `state`. Avoids allocating when the oldest entry is unchanged.
+    fn sync_oldest(&self, state: &State) {
+        let next = longest(state).map(|in_flight| (in_flight.since, in_flight.batch));
+        let current = self.oldest.load().as_deref().copied();
+        if current != next {
+            self.oldest.store(next.map(Arc::new));
+        }
     }
 
     /// The function names the worker's runners serve, in the runners' order.
@@ -286,6 +314,7 @@ impl Queue {
         loop {
             if let Some(entry) = state.pending.pop_front() {
                 state.in_flight = Some(InFlight::from_job(&entry.job));
+                self.sync_oldest(&state);
                 return Some(entry);
             }
             if state.closed {
@@ -298,88 +327,116 @@ impl Queue {
 
     /// States what the job in flight is at: the bucket it captures, the operator it compares.
     pub(super) fn note(&self, activity: String) {
-        if let Some(in_flight) = lock(&self.state).in_flight.as_mut() {
-            in_flight.activity = Activity::Note(activity);
-            in_flight.waiting = false;
-        }
+        let replaced = {
+            let mut state = lock(&self.state);
+            state.in_flight.as_mut().map(|in_flight| {
+                in_flight.waiting = false;
+                std::mem::replace(&mut in_flight.activity, Activity::Note(activity))
+            })
+        };
+        drop(replaced);
     }
 
     /// Ends the turn of the job in flight and puts `entry`, the job's remainder, at the tail: its
     /// submission completes with a later turn. In a queue closed meanwhile the job ends as
     /// cancelled.
     pub(super) fn requeue(&self, entry: Entry) {
-        let mut state = lock(&self.state);
-        state.in_flight = None;
+        let prev = {
+            let mut state = lock(&self.state);
+            let prev = state.in_flight.take();
 
-        if state.closed {
-            drop(state);
-            entry.submission.finish(Status::Cancelled);
-            return;
-        }
+            if state.closed {
+                self.sync_oldest(&state);
+                drop(state);
+                drop(prev);
+                entry.submission.finish(Status::Cancelled);
+                return;
+            }
 
-        state.pending.push_back(entry);
-        drop(state);
+            state.pending.push_back(entry);
+            self.sync_oldest(&state);
+            prev
+        };
+        drop(prev);
         self.ready.notify_one();
     }
 
-    /// Ends the turn of the job in flight, which started the work of the batch numbered
-    /// `sequence` on another thread, and holds `entry`, the batch's remainder, aside until that
-    /// work ended ([`Queue::resume`]): it then takes its place by its submission. Until then the
-    /// batch stays in flight, since its first turn was taken. In a queue closed meanwhile the job
-    /// ends as cancelled.
-    pub(super) fn park(&self, sequence: u64, entry: Entry) {
-        let mut state = lock(&self.state);
-        let turn = state.in_flight.take();
+    /// Ends the turn of the job in flight, which started off-thread work keyed by `key`, and holds
+    /// `entry`, the job's remainder, aside until that work ended ([`Queue::resume`]): it then
+    /// takes its place by its submission. Until then the job stays in flight, since its first turn
+    /// was taken. In a queue closed meanwhile the job ends as cancelled.
+    pub(super) fn park(&self, key: ParkKey, entry: Entry) {
+        let mut notify = false;
+        let dropped_turn = {
+            let mut state = lock(&self.state);
+            let turn = state.in_flight.take();
 
-        if state.closed {
-            drop(state);
-            entry.submission.finish(Status::Cancelled);
-            return;
-        }
-
-        // The work may have ended before its batch's turn did.
-        match state
-            .resumed
-            .iter()
-            .position(|resumed| *resumed == sequence)
-        {
-            Some(at) => {
-                state.resumed.swap_remove(at);
-                state.take_back(entry);
+            if state.closed {
+                self.sync_oldest(&state);
                 drop(state);
-                self.ready.notify_one();
+                drop(turn);
+                entry.submission.finish(Status::Cancelled);
+                return;
             }
-            None => {
-                // The worker took the batch's first turn, so its statement exists; the instant
-                // stands in only for a park no turn preceded.
-                let mut work = turn.unwrap_or_else(|| InFlight::from_job(&entry.job));
-                work.waiting = true;
-                state.parked.push((sequence, entry, work));
+
+            // The work may have ended before its first turn did.
+            match state.resumed.iter().position(|resumed| *resumed == key) {
+                Some(at) => {
+                    state.resumed.swap_remove(at);
+                    state.take_back(entry);
+                    self.sync_oldest(&state);
+                    notify = true;
+                    turn
+                }
+                None => {
+                    // The worker took the job's first turn, so its statement exists; the instant
+                    // stands in only for a park no turn preceded.
+                    let mut work = turn.unwrap_or_else(|| InFlight::from_job(&entry.job));
+                    work.waiting = true;
+                    state.parked.push((key, entry, work));
+                    self.sync_oldest(&state);
+                    None
+                }
             }
+        };
+        drop(dropped_turn);
+        if notify {
+            self.ready.notify_one();
         }
     }
 
-    /// The work of the batch numbered `sequence` ended: the batch's remainder takes its place
-    /// among the jobs by its submission (module documentation), now or when its turn holds it
-    /// aside. The thread the work ended on calls it.
-    pub(super) fn resume(&self, sequence: u64) {
-        let mut state = lock(&self.state);
-        if state.closed {
-            return;
-        }
-
-        match state
-            .parked
-            .iter()
-            .position(|(parked, _, _)| *parked == sequence)
-        {
-            Some(at) => {
-                let (_, entry, _) = state.parked.swap_remove(at);
-                state.take_back(entry);
-                drop(state);
-                self.ready.notify_one();
+    /// The off-thread work keyed by `key` ended: the job's remainder takes its place among the
+    /// jobs by its submission (module documentation), now or when its turn holds it aside. The
+    /// thread the work ended on calls it.
+    pub(super) fn resume(&self, key: ParkKey) {
+        let mut notify = false;
+        let dropped_work = {
+            let mut state = lock(&self.state);
+            if state.closed {
+                return;
             }
-            None => state.resumed.push(sequence),
+
+            match state
+                .parked
+                .iter()
+                .position(|(parked, _, _)| *parked == key)
+            {
+                Some(at) => {
+                    let (_, entry, work) = state.parked.swap_remove(at);
+                    state.take_back(entry);
+                    self.sync_oldest(&state);
+                    notify = true;
+                    Some(work)
+                }
+                None => {
+                    state.resumed.push(key);
+                    None
+                }
+            }
+        };
+        drop(dropped_work);
+        if notify {
+            self.ready.notify_one();
         }
     }
 
@@ -388,10 +445,13 @@ impl Queue {
     /// worker immediately resumes serving batches. Returns the in-flight description for error
     /// context on asynchronous completion.
     pub(super) fn take_in_flight(&self) -> Option<String> {
-        lock(&self.state)
-            .in_flight
-            .take()
-            .map(|in_flight| in_flight.describe())
+        let in_flight = {
+            let mut state = lock(&self.state);
+            let prev = state.in_flight.take();
+            self.sync_oldest(&state);
+            prev
+        };
+        in_flight.map(|in_flight| in_flight.describe())
     }
 
     /// Posts the completion of the job in flight, whose submission is `submission`. A failure is
@@ -401,7 +461,12 @@ impl Queue {
         submission: Arc<SubmissionState>,
         result: Result<(BatchOutput, Vec<Request>)>,
     ) {
-        let in_flight = lock(&self.state).in_flight.take();
+        let in_flight = {
+            let mut state = lock(&self.state);
+            let prev = state.in_flight.take();
+            self.sync_oldest(&state);
+            prev
+        };
 
         let status = match result {
             Ok(returned) => Status::Success(returned),
@@ -418,12 +483,12 @@ impl Queue {
     }
 
     /// When the job in flight longest was taken and the batch it belongs to; `None` while
-    /// nothing is in flight. A job is in flight while the worker performs it and, for a batch
-    /// held aside for its work on another thread, until that work ended: a step whose device
+    /// nothing is in flight. A job is in flight while the worker performs it and, for a job held
+    /// aside for its work on another thread, until that work ended: a step or settle whose device
     /// work never completes stays in flight although the worker went on to other jobs or to none.
-    /// This is what the watchdog reads.
+    /// This is what the watchdog reads, wait-free via [`Self::oldest`].
     pub(crate) fn in_flight(&self) -> Option<(Instant, Option<BatchId>)> {
-        longest(&lock(&self.state)).map(|in_flight| (in_flight.since, in_flight.batch))
+        self.oldest.load().as_deref().copied()
     }
 
     /// What the job in flight longest ([`Queue::in_flight`]) is, in words; `None` while nothing
@@ -441,14 +506,24 @@ impl Queue {
     /// Closes the queue: no further job is taken, the queued jobs and the batches held aside for
     /// their host work end as cancelled, and the worker returns once the job in flight ended.
     pub(crate) fn close(&self) {
-        let cancelled: Vec<Entry> = {
+        let (cancelled, dropped_work): (Vec<Entry>, Vec<InFlight>) = {
             let mut state = lock(&self.state);
             state.closed = true;
             state.resumed.clear();
 
-            let parked: Vec<Entry> = state.parked.drain(..).map(|(_, entry, _)| entry).collect();
-            state.pending.drain(..).chain(parked).collect()
+            let mut parked = Vec::with_capacity(state.parked.len());
+            let mut dropped_work = Vec::with_capacity(state.parked.len());
+            for (_, entry, work) in state.parked.drain(..) {
+                parked.push(entry);
+                dropped_work.push(work);
+            }
+            self.sync_oldest(&state);
+            (
+                state.pending.drain(..).chain(parked).collect(),
+                dropped_work,
+            )
         };
+        drop(dropped_work);
         self.ready.notify_all();
 
         for entry in cancelled {

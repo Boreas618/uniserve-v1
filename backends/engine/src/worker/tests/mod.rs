@@ -1290,12 +1290,12 @@ fn a_resumed_batch_settles_before_the_jobs_submitted_after_it() {
     let _first = queue.submit(execute(1)).unwrap();
     let _before = queue.submit(execute(2)).unwrap();
     let entry = queue.next().unwrap();
-    queue.park(1, entry);
+    queue.park(super::queue::ParkKey::Batch(1), entry);
     // ScheduleOutput 2 was submitted after batch 1 and is taken while batch 1's work runs.
     assert_eq!(taken(&queue), 2);
 
     let _after = queue.submit(execute(3)).unwrap();
-    queue.resume(1);
+    queue.resume(super::queue::ParkKey::Batch(1));
     assert_eq!(taken(&queue), 1, "the settling turn waits for no later job");
     assert_eq!(taken(&queue), 3);
 }
@@ -1965,4 +1965,213 @@ fn commit_drops_replaced_model_off_worker_without_stalling_batches() {
     worker.close_queue();
 }
 
+#[test]
+fn unchanged_model_switch_preserves_unused_serving_graphs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["TestkitPlannedMedia"]}"#,
+    )
+    .unwrap();
+    let deployment_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/crates/testkit/tests/deployment");
+    let deployment = crate::package::module(&proto::config::Package {
+        directory: deployment_dir.to_string_lossy().into_owned(),
+        digest: String::new(),
+        kernels: proto::config::Kernels::new(),
+    })
+    .unwrap();
+    let builtins = registry::tree_builtins().unwrap();
+    let checkpoint = Arc::new(crate::package::config_checkpoint(dir.path(), None).unwrap());
+    let store = weights::MetaWeights::new();
+    let loader = crate::package::loader(&checkpoint, &store).unwrap();
+    let blocks =
+        std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
+    let package_model = crate::package::load_with_format(
+        (builtins, Some(&deployment)),
+        "TestkitPlannedMedia",
+        (
+            &checkpoint,
+            hlse::mesh::DeviceMesh::WHOLE,
+            (&blocks, &[]),
+            &ops::family::ExpertOrder::new(),
+        ),
+        &loader,
+        &[],
+        "safetensors",
+        (0, &hlse::progress::Acceptance::default()),
+    )
+    .unwrap();
+    let model = crate::runner::model::Model::from_text(package_model);
+
+    let log = Log::default();
+    let gen1 = serving();
+    let gen2 = Arc::new(gen1.next(2));
+
+    let mut runner = LoggingRunner::new("serving", "decode", Arc::clone(&gen1), &log);
+    runner.buckets = vec![
+        Bucket::decode(16, true),
+        Bucket::decode(8, true),
+        Bucket::decode(4, true),
+    ];
+    runner.accept_model = true;
+    runner.graphs.profile_run(&runner).unwrap();
+    for bucket in runner.buckets.clone() {
+        let graph = runner.graphs.capture(&runner, &bucket, &gen1).unwrap();
+        runner.graphs.install_on_demand(&bucket, 1, graph).unwrap();
+    }
+    let worker = Worker::spawn(
+        None,
+        vec![Box::new(runner)],
+        Arc::clone(&gen1),
+        PageTable::new(GROUP, &[(DEVICE, UNIT)], &[0; 4]),
+        Watermark::new(GROUP, 1, Vec::new()),
+        0,
+    )
+    .unwrap();
+
+    // Replay only `decode/4` so `decode/8` and `decode/16` remain at `uses == 0` (mirroring a
+    // P-card whose decode graphs or a D-card whose prefill graphs have never been replayed yet).
+    output_of(&worker.submit(1, batch(1, "decode", 4)).unwrap());
+
+    // Profile an unchanged candidate model (same launches for every bucket) and switch to gen 2.
+    let mut candidate = LoggingRunner::new("cand", "decode", Arc::clone(&gen1), &log);
+    candidate.buckets = vec![
+        Bucket::decode(16, true),
+        Bucket::decode(8, true),
+        Bucket::decode(4, true),
+    ];
+    candidate.accept_model = true;
+    candidate.graphs.profile_run(&candidate).unwrap();
+    let capture_inst = candidate
+        .capturer(Graphs::meta(Arc::clone(&gen1), INPUTS))
+        .unwrap();
+    let plan_inst = candidate
+        .capturer(Graphs::meta(Arc::clone(&gen1), INPUTS))
+        .unwrap();
+    let profiled = super::profiled(
+        (capture_inst, plan_inst),
+        (u64::MAX, u64::MAX),
+        (&gen1, false),
+    )
+    .unwrap();
+    assert!(profiled.fits);
+
+    output_of(
+        &worker
+            .prepare(
+                Arc::clone(&gen2),
+                Change::Model(Box::new(Replacement {
+                    model,
+                    runners: vec![Some(profiled)],
+                    recapture: false,
+                })),
+            )
+            .unwrap(),
+    );
+    assert!(
+        worker.order(2).unwrap().0.is_empty(),
+        "unchanged model must queue zero recaptures"
+    );
+    output_of(&worker.ready(2, None));
+    output_of(&worker.switch(2).unwrap());
+    output_of(&worker.commit(2).unwrap());
+
+    // Every unused bucket must remain held and hot (`needs_capture == None`) so a later role
+    // switch never triggers foreground on-demand captures.
+    for bucket in [
+        Bucket::decode(16, true),
+        Bucket::decode(8, true),
+        Bucket::decode(4, true),
+    ] {
+        let b = bucket.clone();
+        let (has_graph, needs) = worker
+            .call("check unchanged bucket stays hot", move |runners| {
+                let graphs = runners[0].graphs();
+                graphs.stamp(2);
+                Ok((
+                    graphs.served_launches(&b).is_some(),
+                    graphs.needs_capture(&b),
+                ))
+            })
+            .unwrap();
+        assert!(
+            has_graph,
+            "bucket {bucket} must stay held after no-op switch"
+        );
+        assert_eq!(
+            needs, None,
+            "bucket {bucket} must not require on-demand capture"
+        );
+    }
+    worker.close_queue();
+}
+
+#[test]
+fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
+    use super::queue::{ParkKey, Queue};
+
+    let queue = Queue::new(vec!["decode".to_owned()]);
+    assert_eq!(queue.in_flight(), None);
+
+    let _sub1 = queue
+        .submit(super::Job::Execute {
+            batch: Arc::new(batch(10, "decode", 2)),
+            sequence: Some(1),
+            guard: None,
+        })
+        .unwrap();
+    let _sub2 = queue.submit(super::Job::Stamp(Vec::new())).unwrap();
+
+    // Take batch 10 and park it under `ParkKey::Batch(1)`.
+    let entry1 = queue.next().unwrap();
+    let (since1, batch1) = queue.in_flight().expect("batch 10 in flight");
+    assert_eq!(batch1, Some(crate::batch::BatchId(10)));
+    queue.park(ParkKey::Batch(1), entry1);
+    assert_eq!(
+        queue.in_flight(),
+        Some((since1, Some(crate::batch::BatchId(10)))),
+        "parked batch stays oldest in-flight"
+    );
+
+    // Take the stamp and park it under `ParkKey::Stamp(1)` (same numeric id as `Batch(1)`).
+    let entry2 = queue.next().unwrap();
+    assert_eq!(
+        queue.in_flight(),
+        Some((since1, Some(crate::batch::BatchId(10)))),
+        "older parked batch remains oldest while newer stamp runs"
+    );
+    queue.park(ParkKey::Stamp(1), entry2);
+
+    // Resuming `Stamp(1)` must NOT resume `Batch(1)`.
+    queue.resume(ParkKey::Stamp(1));
+    let resumed_stamp = queue.next().unwrap();
+    assert!(matches!(resumed_stamp.job, super::Job::Stamp(_)));
+    queue.complete(
+        resumed_stamp.submission,
+        Ok((BatchOutput::default(), Vec::new())),
+    );
+
+    // `Batch(1)` is still parked and reported as oldest in-flight.
+    assert_eq!(
+        queue.in_flight(),
+        Some((since1, Some(crate::batch::BatchId(10))))
+    );
+
+    // Resuming and completing `Batch(1)` clears `in_flight()`.
+    queue.resume(ParkKey::Batch(1));
+    let resumed_batch = queue.next().unwrap();
+    assert!(matches!(
+        resumed_batch.job,
+        super::Job::Execute {
+            sequence: Some(1),
+            ..
+        }
+    ));
+    queue.complete(
+        resumed_batch.submission,
+        Ok((BatchOutput::default(), Vec::new())),
+    );
+    assert_eq!(queue.in_flight(), None);
+}
 mod group;

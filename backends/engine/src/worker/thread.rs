@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hlse_core::executor::Rank;
@@ -14,7 +14,7 @@ use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, SubmissionState, Waker, add_stamp};
-use super::queue::{Entry, Queue};
+use super::queue::{Entry, ParkKey, Queue};
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
     Result, Started, Watermark, admitted, alone, empty, forwards,
@@ -45,6 +45,15 @@ type PreparedRunner = (
     Option<capture::Pair>,
     (usize, usize),
 );
+
+/// Off-worker completion task for a [`Job::Stamp`] whose state-ring settle event is still in
+/// flight on the device stream.
+struct StampLanding {
+    id: u64,
+    settled: Event<Pending>,
+    outcome: Arc<Mutex<Option<Result<()>>>>,
+    queue: Arc<Queue>,
+}
 
 /// The worker thread's state: the runners and the tables nothing else touches, and what the
 /// thread keeps between two jobs.
@@ -101,6 +110,12 @@ pub(super) struct Thread {
     markers: Option<Arc<profiling::markers::Markers>>,
     /// Slot-owned NVTX range switch updated on retune.
     nvtx_ranges: Arc<AtomicBool>,
+    /// Dedicated background thread waiting on blocking-sync state-ring settle events for
+    /// [`Job::Stamp`] so lends never spin or stall the worker thread behind an in-flight forward.
+    /// Spawned lazily on the first pending settle event.
+    stamp_lander: Option<crate::runner::Lander<StampLanding>>,
+    /// Monotonic key assigned to parked [`Job::FinishStamp`] jobs.
+    next_stamp: u64,
 }
 
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
@@ -192,6 +207,8 @@ impl Thread {
             moved: BTreeMap::new(),
             markers,
             nvtx_ranges,
+            stamp_lander: None,
+            next_stamp: 0,
         }
     }
 
@@ -374,6 +391,7 @@ impl Thread {
         let mut runners = std::mem::take(&mut self.runners);
         let groups = std::mem::take(&mut self.groups);
         let capturer = self.capturer.take();
+        let stamp_lander = self.stamp_lander.take();
         let readiness = Arc::clone(&self.readiness);
         let mut sticky = self.sticky.take();
 
@@ -397,7 +415,14 @@ impl Thread {
                 "the device's work cannot be observed ended: the runners, transports and \
                  communicators are kept for the process's life"
             );
-            platform::reclaim::quarantine((runners, capturer, members, groups, readiness));
+            platform::reclaim::quarantine((
+                runners,
+                capturer,
+                stamp_lander,
+                members,
+                groups,
+                readiness,
+            ));
             return;
         }
 
@@ -406,6 +431,7 @@ impl Thread {
         // `Arc<Readiness>`, so any stashed `CUgraph` left in it would outlive `retire()` and
         // block `ncclCommDestroy` waiting for its NCCL graph user-object callback.
         readiness.shutdown();
+        drop(stamp_lander);
         drop(capturer);
         drop(runners);
 
@@ -633,10 +659,21 @@ impl Thread {
                 self.tables.map(slot, id, request.as_ref(), &completion)?;
                 Ok(done)
             }
-            Job::Stamp(requests) => Ok(ControlFlow::Break(Ended::value((
-                BatchOutput::default(),
-                self.stamp(requests)?,
-            )))),
+            Job::Stamp(requests) => self.stamp(requests),
+            Job::FinishStamp {
+                id: _,
+                requests,
+                outcome,
+            } => {
+                let result = service::lock(&outcome).take().ok_or_else(|| {
+                    Error::Invariant("stamp resumed before its settle event completed".into())
+                })?;
+                result?;
+                Ok(ControlFlow::Break(Ended::value((
+                    BatchOutput::default(),
+                    requests,
+                ))))
+            }
             Job::AttachHostRegions { regions, parts } => {
                 self.tables.attach_host_regions(&regions, &parts);
                 Ok(done)
@@ -705,16 +742,17 @@ impl Thread {
     }
 
     /// Applies `requests` to the tables and stamps each with the number of the last job the rank
-    /// launched, as this group's stamp. Any lends in `requests` have their request slots settled
-    /// first in a single batched settle + wait so their live blocks hold the requests' state on
-    /// the device before the pool copies them ([`Runner::settle_slot`]).
-    fn stamp(&mut self, mut requests: Vec<Request>) -> Result<Vec<Request>> {
+    /// launched, as this group's stamp. Any lends in `requests` have their rotated request slots
+    /// settled on the stream ahead of table updates ([`Runner::settle_slot`]); if the settle event
+    /// is still pending on the device, its wait runs off the worker thread on
+    /// [`Self::stamp_lander`] so subsequent batches execute without queueing behind it.
+    fn stamp(&mut self, mut requests: Vec<Request>) -> Result<ControlFlow<Ended, Job>> {
         let group = self.tables.group();
 
         // Batch state-ring settling across all `Request::Lend`s in this stamp call: a single
         // lend settles its one slot (`Some(slot)`), while a multi-request cutover lend wave
-        // settles all active slots in one pre-compiled launch (`None`) and one event wait instead
-        // of `N` sequential settle launches + `N` `cuEventSynchronize` stalls.
+        // settles all rotated slots in one pre-compiled launch (`None`). Unrotated slots (such as
+        // prefill-only PD cards) return an empty event immediately.
         let mut single_slot: Option<u32> = None;
         let mut lend_slots = 0usize;
         for request in &requests {
@@ -726,20 +764,61 @@ impl Thread {
                 lend_slots += 1;
             }
         }
+        let mut settled = Event::empty();
         if lend_slots > 0 {
             let target = (lend_slots == 1).then_some(single_slot).flatten();
-            let mut settled = Event::empty();
             for runner in &mut self.runners {
                 settled.join(runner.settle_slot(target)?);
             }
-            settled.wait()?;
         }
 
+        // Apply table updates and stamps immediately in queue submission order: `settle_slot` is
+        // already enqueued on the runner's stream ahead of any subsequent batch's `sync_tables` or
+        // slot reuse, and `Request::Lend` is only returned to the pool once `settled` completes.
         for request in &mut requests {
             self.tables.apply_request(request)?;
             add_stamp(request, group, self.numbered.launched());
         }
-        Ok(requests)
+
+        if settled.is_complete()? {
+            return Ok(ControlFlow::Break(Ended::value((
+                BatchOutput::default(),
+                requests,
+            ))));
+        }
+
+        let id = self.next_stamp;
+        self.next_stamp += 1;
+        let outcome: Arc<Mutex<Option<Result<()>>>> = Arc::new(Mutex::new(None));
+        let lander = match self.stamp_lander.as_ref() {
+            Some(lander) => lander,
+            None => {
+                let name = format!("worker-{}-stamp", self.rank);
+                let spawned = crate::runner::Lander::spawn(
+                    &name,
+                    "starting the worker's stamp settle thread",
+                    |landing: StampLanding| {
+                        let result = landing.settled.wait().map(|_| ()).map_err(Error::from);
+                        *service::lock(&landing.outcome) = Some(result);
+                        landing.queue.resume(ParkKey::Stamp(landing.id));
+                    },
+                )?;
+                self.stamp_lander.insert(spawned)
+            }
+        };
+        lander
+            .submit(StampLanding {
+                id,
+                settled,
+                outcome: Arc::clone(&outcome),
+                queue: Arc::clone(&self.queue),
+            })
+            .map_err(|_| Error::State("the worker's stamp settle thread has stopped"))?;
+        Ok(ControlFlow::Continue(Job::FinishStamp {
+            id,
+            requests,
+            outcome,
+        }))
     }
 
     /// Executes `batch`, numbered `sequence` unless it is an expert join, through the runner that
@@ -828,7 +907,7 @@ impl Thread {
             && !empty(&batch)
         {
             let queue = Arc::clone(&self.queue);
-            let resume: Waker = Arc::new(move || queue.resume(sequence));
+            let resume: Waker = Arc::new(move || queue.resume(ParkKey::Batch(sequence)));
 
             match self.runners[index].start(&batch, &self.tables, &mut copies.copied, resume) {
                 Ok(false) => {}
@@ -1622,7 +1701,6 @@ impl Thread {
         let mut planned = Vec::with_capacity(self.runners.len());
         for runner in &self.runners {
             let graphs = runner.graphs();
-            let _ = graphs.evict_unused();
             let held: BTreeMap<Bucket, crate::runner::graphs::Launches> = graphs
                 .held()
                 .into_iter()
@@ -1647,7 +1725,18 @@ impl Thread {
         let mut retargets = Vec::new();
         let mut copies = Vec::with_capacity(self.runners.len());
         let mut foreground = 0_usize;
-        for (index, (mut held, captured, copied)) in planned.into_iter().enumerate() {
+        for (index, (mut held, mut captured, copied)) in planned.into_iter().enumerate() {
+            // Only evict unused (`uses == 0`) buckets that genuinely require full recapture,
+            // preserving unchanged (`Kept`) and zero-recapture (`Nodes`) graphs hot.
+            if !captured.is_empty() {
+                let evicted = self.runners[index]
+                    .graphs()
+                    .evict_unused_matching(|bucket| captured.contains(bucket));
+                for bucket in &evicted {
+                    captured.remove(bucket);
+                    held.remove(bucket);
+                }
+            }
             let uses = self.runners[index].graphs().uses_snapshot();
             let begun = (|| -> Result<(Vec<Bucket>, Retargets)> {
                 let graphs = self.runners[index].graphs();
@@ -1764,23 +1853,44 @@ impl Thread {
                      compute with it"
                 )));
             }
-            let _ = runner.graphs().evict_unused();
-            let uses = runner.graphs().uses_snapshot();
+            let graphs = runner.graphs();
             // Reconcile the candidate profile against the runner's live serving graphs right at
             // the `Steady -> Preparing` transition rather than a snapshot taken during
             // `Worker::profile`, so any cold bucket captured on demand between profiling and
             // preparing is recaptured or retargeted instead of silently keeping its old graph.
-            let live_held: BTreeMap<Bucket, crate::runner::graphs::Launches> = runner
-                .graphs()
+            let live_held: BTreeMap<Bucket, crate::runner::graphs::Launches> = graphs
                 .held()
                 .into_iter()
                 .map(|(bucket, launches, _)| (bucket, launches))
                 .collect();
-            let (mut changed, retarget_maps) = profiled.diff_held(&live_held);
-            let order = runner
-                .graphs()
-                .prepare(changed.keys().cloned().collect(), Arc::clone(next))?;
-            let graphs = runner.graphs();
+            let (mut changed, mut retarget_maps) = profiled.diff_held(&live_held);
+
+            // Evict unused (`uses == 0`) graphs only when they genuinely require full recapture:
+            // unchanged buckets and ABI-compatible `Graph::with_functions` retargets stay warm and
+            // instantiated across generation switches (e.g., PD <-> unified transitions).
+            let needs_recapture: BTreeSet<Bucket> = changed
+                .keys()
+                .filter(|bucket| {
+                    recapture
+                        || !retarget_maps.get(*bucket).is_some_and(|replaced| {
+                            matches!(
+                                graphs.retargets(bucket, next, replaced),
+                                Ok(Retargeted::Nodes(_))
+                            )
+                        })
+                })
+                .cloned()
+                .collect();
+            if !needs_recapture.is_empty() {
+                let evicted =
+                    graphs.evict_unused_matching(|bucket| needs_recapture.contains(bucket));
+                for bucket in &evicted {
+                    changed.remove(bucket);
+                    retarget_maps.remove(bucket);
+                }
+            }
+            let uses = graphs.uses_snapshot();
+            let order = graphs.prepare(changed.keys().cloned().collect(), Arc::clone(next))?;
             let mut sent = Vec::new();
             let mut retargets = Vec::new();
             for bucket in order {

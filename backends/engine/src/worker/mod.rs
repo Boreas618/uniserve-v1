@@ -504,6 +504,13 @@ pub(crate) enum Job {
     /// Apply requests to the rank's device block tables ([`PageTable::apply_request`]) and return them
     /// stamped with the number of the last job the rank launched.
     Stamp(Vec<Request>),
+    /// Complete a [`Job::Stamp`] after its state-ring settle event finished on the device off the
+    /// worker thread (`Thread::stamp_lander`).
+    FinishStamp {
+        id: u64,
+        requests: Vec<Request>,
+        outcome: Arc<Mutex<Option<Result<()>>>>,
+    },
     /// Register temporary switch-time host regions and their host-part copy bits on the rank's
     /// [`PageTable`] so `Store` and `Load` copies over those regions execute on this worker.
     AttachHostRegions {
@@ -572,10 +579,11 @@ impl Job {
         }
     }
 
-    /// The number of the batch whose remainder the job is, which waits for its host work.
-    fn waits(&self) -> Option<u64> {
+    /// The key of the job whose remainder this is, waiting for off-thread work to end.
+    fn waits(&self) -> Option<queue::ParkKey> {
         match self {
-            Self::Resume { sequence, .. } => Some(*sequence),
+            Self::Resume { sequence, .. } => Some(queue::ParkKey::Batch(*sequence)),
+            Self::FinishStamp { id, .. } => Some(queue::ParkKey::Stamp(*id)),
             _ => None,
         }
     }
@@ -589,6 +597,7 @@ impl Job {
             Self::Pass { .. } => c"hlse.worker.pass",
             Self::Map { .. } => c"hlse.worker.map",
             Self::Stamp(_) => c"hlse.worker.stamp",
+            Self::FinishStamp { .. } => c"hlse.worker.finish_stamp",
             Self::AttachHostRegions { .. } => c"hlse.worker.attach_host_regions",
             Self::DetachHostRegions(_) => c"hlse.worker.detach_host_regions",
             Self::Capture { .. } => c"hlse.worker.capture",
@@ -630,6 +639,11 @@ impl std::fmt::Display for Job {
             Self::Stamp(requests) => write!(
                 formatter,
                 "applying and stamping {} requests",
+                requests.len()
+            ),
+            Self::FinishStamp { requests, .. } => write!(
+                formatter,
+                "finishing settle for {} stamped requests",
                 requests.len()
             ),
             Self::AttachHostRegions { regions, .. } => write!(

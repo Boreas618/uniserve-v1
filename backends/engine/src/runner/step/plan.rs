@@ -633,6 +633,27 @@ pub(crate) mod experts {
         }
 
         #[test]
+        fn a_member_captures_strided_verify_buckets_cut_and_whole_beside_join() {
+            let class = |bucket: Bucket| bucket.at_capacity(1024);
+            let verify64 = Bucket::step("verify", crate::batch::StepMode::DECODE_GREEDY, 64, 256);
+            let verify8 = Bucket::step("verify", crate::batch::StepMode::DECODE_GREEDY, 8, 32);
+            let planned = Buckets::new([
+                class(verify64.clone().in_parts(2)),
+                class(verify8.clone()),
+                class(Bucket::expert_join()),
+            ]);
+            let captured = union_buckets(&planned).unwrap();
+
+            for parts in [1, 2] {
+                assert!(captured.contains(&class(verify64.clone()).in_parts(parts)));
+                assert!(captured.contains(&class(Bucket::expert_join()).in_parts(parts)));
+            }
+            assert!(!captured.contains(&class(verify8.clone()).in_parts(2)));
+            assert_eq!(asked_parts(&captured, &class(verify64)), 2);
+            assert_eq!(asked_parts(&captured, &class(verify8)), 1);
+        }
+
+        #[test]
         fn a_shape_cut_otherwise_at_another_capacity_class_is_refused() {
             let planned = Buckets::new([
                 Bucket::decode(64, true).at_capacity(1024).in_parts(2),

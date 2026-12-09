@@ -440,66 +440,34 @@ pub(super) fn reclaim_oversized_ranks(
     meta_caches: &[Arc<Mutex<KvStorage>>],
     base_model_runners: &[ModelRunner],
 ) {
-    let pending = Mutex::new(
-        ranks
-            .into_iter()
-            .zip(loaded.iter_mut())
-            .zip(meta_caches.iter().zip(base_model_runners.iter()))
-            .enumerate()
-            .collect::<VecDeque<_>>(),
-    );
-    let reclaim_one =
-        |(mut rank, loaded_rank): (GoldenRank, &mut LoadedRank),
-         (meta_cache, base_mr): (&Arc<Mutex<KvStorage>>, &ModelRunner)| {
-            let _ = rank.stream.synchronize();
-            let member = rank.runner.leave_union();
-            drop(rank.runner);
-            drop(rank.cache);
-            drop(rank.region);
-            drop(rank.readback);
-            let Loaded::Text(text) = &mut loaded_rank.loaded;
-            text.cache = Arc::clone(meta_cache);
-            loaded_rank.model_runner = base_mr.clone();
-            if let Some(member) = member {
-                let _ = member.release();
-            }
-            drop(rank.stream);
-        };
-    std::thread::scope(|scope| {
-        let count = service::lock(&pending).len();
-        let mut handles = Vec::with_capacity(count);
-        for index in 0..count {
-            let pending = &pending;
-            let reclaim_one = &reclaim_one;
-            match spawn_rank(scope, index, move || {
-                if let Some((_, (pair, bases))) = service::lock(pending).pop_front() {
-                    reclaim_one(pair, bases);
-                }
-            }) {
-                Ok(handle) => handles.push(handle),
-                Err(error) => {
-                    tracing::warn!(
-                        rank = index,
-                        %error,
-                        "spawning sanitizer reclaim thread failed; reclaiming inline"
-                    );
-                }
-            }
+    let items: Vec<_> = ranks
+        .into_iter()
+        .zip(loaded.iter_mut())
+        .zip(meta_caches.iter().zip(base_model_runners.iter()))
+        .collect();
+    run_rank_tasks(items, "reclaim", |(pair, bases)| {
+        let (mut rank, loaded_rank) = pair;
+        let (meta_cache, base_mr) = bases;
+        let _ = rank.stream.synchronize();
+        let member = rank.runner.leave_union();
+        drop(rank.runner);
+        drop(rank.cache);
+        drop(rank.region);
+        drop(rank.readback);
+        let Loaded::Text(text) = &mut loaded_rank.loaded;
+        text.cache = Arc::clone(meta_cache);
+        loaded_rank.model_runner = base_mr.clone();
+        if let Some(member) = member {
+            let _ = member.release();
         }
-        while let Some((_, (pair, bases))) = service::lock(&pending).pop_front() {
-            reclaim_one(pair, bases);
-        }
-        for handle in handles {
-            let _ = handle.join();
-        }
+        drop(rank.stream);
     });
 }
 
 /// Tears down every rank's GPU resources in parallel because `UnionMember::release` and
 /// `ops::Group::destroy` (`ncclCommDestroy`) are collective across ranks.
 pub(super) fn teardown_ranks(ranks: Vec<GoldenRank>, memory_limit: u64, poisoned: bool) {
-    let pending = Mutex::new(ranks.into_iter().collect::<VecDeque<_>>());
-    let tear_one = |mut rank: GoldenRank| {
+    run_rank_tasks(ranks, "teardown", |mut rank| {
         let device = rank.device;
         if !poisoned {
             let _ = rank.stream.synchronize();
@@ -544,16 +512,25 @@ pub(super) fn teardown_ranks(ranks: Vec<GoldenRank>, memory_limit: u64, poisoned
         drop(rank.stream);
         let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
         drop(rank.client);
-    };
+    });
+}
+
+/// Executes `work` over every item in `items` on one scoped rank thread per item, always dropping
+/// the queue mutex guard before invoking `work` so collective calls across ranks run concurrently
+/// without serializing or deadlocking on the work queue mutex.
+fn run_rank_tasks<T: Send>(items: Vec<T>, verb: &str, work: impl Fn(T) + Sync) {
+    let pending = Mutex::new(VecDeque::from(items));
     std::thread::scope(|scope| {
         let count = service::lock(&pending).len();
         let mut handles = Vec::with_capacity(count);
         for index in 0..count {
             let pending = &pending;
-            let tear_one = &tear_one;
+            let work = &work;
             match spawn_rank(scope, index, move || {
-                if let Some(rank) = service::lock(pending).pop_front() {
-                    tear_one(rank);
+                // Bind outside `if let` so the temporary `MutexGuard` drops before `work` runs.
+                let next = service::lock(pending).pop_front();
+                if let Some(item) = next {
+                    work(item);
                 }
             }) {
                 Ok(handle) => handles.push(handle),
@@ -561,13 +538,17 @@ pub(super) fn teardown_ranks(ranks: Vec<GoldenRank>, memory_limit: u64, poisoned
                     tracing::warn!(
                         rank = index,
                         %error,
-                        "spawning sanitizer teardown thread failed; tearing down inline"
+                        "spawning sanitizer {verb} thread failed; running inline"
                     );
                 }
             }
         }
-        while let Some(rank) = service::lock(&pending).pop_front() {
-            tear_one(rank);
+        loop {
+            let next = service::lock(&pending).pop_front();
+            let Some(item) = next else {
+                break;
+            };
+            work(item);
         }
         for handle in handles {
             let _ = handle.join();
@@ -581,4 +562,27 @@ pub(super) fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()>
         .wait()
         .context("waiting for the sanitizer rank's activation region clear")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::run_rank_tasks;
+
+    #[test]
+    fn run_rank_tasks_runs_all_ranks_in_parallel_without_holding_queue_mutex() {
+        const RANKS: usize = 4;
+        let barrier = Barrier::new(RANKS);
+        let done = AtomicUsize::new(0);
+
+        // If any worker held the `pending` mutex guard across `work`, the remaining ranks could
+        // never pop their item and reach `barrier.wait()`, deadlocking immediately.
+        run_rank_tasks((0..RANKS).collect(), "test", |_| {
+            barrier.wait();
+            done.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(done.load(Ordering::Relaxed), RANKS);
+    }
 }
