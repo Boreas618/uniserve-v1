@@ -277,7 +277,7 @@ pub(crate) fn restore_format(
     limits: (u64, u64),
 ) -> Result<(BufferPool, Held), String> {
     let (mut pool, outstanding) = match format {
-        16 if super::FORMATS.speaks(format) => {
+        17 if super::FORMATS.speaks(format) => {
             super::serde_image::from_slice(image).map_err(|error| error.to_string())?
         }
         other => {
