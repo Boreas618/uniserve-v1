@@ -156,7 +156,14 @@ struct PrivateSegment {
 }
 
 struct AccountingState {
-    total_bytes: u64,
+    /// Exact cumulative bytes of already-committed live reservations on this device.
+    /// Uncommitted in-flight `reserve` deltas are never added until `StorageAccounting::charge`
+    /// succeeds with no intervening drop or backend change.
+    committed_bytes: u64,
+    /// Monotonically advanced before and after every lowering `StorageAccounting::charge` in
+    /// `PrivateReservation::drop`, allowing `reserve` and `register` to detect overlapping drops
+    /// and reconcile before committing.
+    drop_epoch: u64,
     token: u64,
     backend: Option<Arc<dyn StorageAccounting>>,
 }
@@ -180,7 +187,16 @@ struct DeviceEntry {
     /// `MeasuredWindow` settlement so worker, capture, and retarget threads share one
     /// authoritative figure).
     process_bytes: AtomicU64,
-    /// Short-lived lock protecting cumulative private VMM budget state and registered backend
+    /// Serializes raising `StorageAccounting::charge` calls (`reserve` and initial `register`) per
+    /// device. Never acquired by `PrivateReservation::drop`.
+    ///
+    /// Strict lock order across this module: `reserve_gate` -> `lower_gate` -> `accounting`.
+    reserve_gate: Mutex<()>,
+    /// Serializes non-blocking lowering `StorageAccounting::charge` calls (`PrivateReservation::drop`
+    /// and commit-time epoch checks) so concurrent drops never reorder upward on the wire. Never
+    /// held across a raising `charge`.
+    lower_gate: Mutex<()>,
+    /// Short-lived leaf lock protecting cumulative private VMM budget state and registered backend
     /// handle (never held across `StorageAccounting` RPCs).
     accounting: Mutex<AccountingState>,
     /// Owned per-device window lock (eliminates `Box::leak` static mutexes while keeping
@@ -197,8 +213,11 @@ impl DeviceEntry {
             active_windows: AtomicUsize::new(0),
             nvml_counted_bytes: AtomicU64::new(0),
             process_bytes: AtomicU64::new(0),
+            reserve_gate: Mutex::new(()),
+            lower_gate: Mutex::new(()),
             accounting: Mutex::new(AccountingState {
-                total_bytes: 0,
+                committed_bytes: 0,
+                drop_epoch: 0,
                 token: 0,
                 backend: None,
             }),
@@ -280,6 +299,64 @@ impl Drop for AccountingGuard {
         let mut accounting = lock(&entry.accounting);
         if accounting.token == self.token {
             accounting.backend = None;
+            accounting.token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Installs `backend` on `entry`, charging any pre-existing `committed_bytes` before publishing
+/// `backend` to concurrent callers. Retries if a concurrent drop lowers `committed_bytes` while
+/// the initial charge is in flight so the newly installed backend always starts exact.
+fn install_backend(
+    entry: &DeviceEntry,
+    device: DeviceId,
+    backend: Arc<dyn StorageAccounting>,
+    only_if_unregistered: bool,
+) -> Result<Option<AccountingGuard>> {
+    let _reserve_guard = lock(&entry.reserve_gate);
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut charged_ok = false;
+
+    loop {
+        let (initial_total, epoch) = {
+            let _lower_guard = lock(&entry.lower_gate);
+            let mut state = lock(&entry.accounting);
+            if only_if_unregistered && state.backend.is_some() {
+                drop(state);
+                drop(_lower_guard);
+                if charged_ok {
+                    let _ = backend.charge(device, 0);
+                }
+                return Ok(None);
+            }
+            if state.committed_bytes == 0 && !charged_ok {
+                state.token = token;
+                state.backend = Some(Arc::clone(&backend));
+                return Ok(Some(AccountingGuard { device, token }));
+            }
+            (state.committed_bytes, state.drop_epoch)
+        };
+
+        if let Err(err) = backend.charge(device, initial_total) {
+            if charged_ok {
+                let _ = backend.charge(device, 0);
+            }
+            return Err(err);
+        }
+        charged_ok = true;
+
+        let _lower_guard = lock(&entry.lower_gate);
+        let mut state = lock(&entry.accounting);
+        if only_if_unregistered && state.backend.is_some() {
+            drop(state);
+            drop(_lower_guard);
+            let _ = backend.charge(device, 0);
+            return Ok(None);
+        }
+        if state.drop_epoch == epoch {
+            state.token = token;
+            state.backend = Some(Arc::clone(&backend));
+            return Ok(Some(AccountingGuard { device, token }));
         }
     }
 }
@@ -290,24 +367,9 @@ impl Drop for AccountingGuard {
 /// [`StorageAccounting::charge`] is invoked outside the accounting lock with the current
 /// cumulative total so the ledger starts exact without blocking concurrent readers on RPC.
 pub fn register(device: DeviceId, backend: Arc<dyn StorageAccounting>) -> Result<AccountingGuard> {
-    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let entry = entry_for(device);
-    let initial_total = {
-        let mut state = lock(&entry.accounting);
-        state.token = token;
-        state.backend = Some(Arc::clone(&backend));
-        state.total_bytes
-    };
-    if initial_total > 0
-        && let Err(err) = backend.charge(device, initial_total)
-    {
-        let mut state = lock(&entry.accounting);
-        if state.token == token {
-            state.backend = None;
-        }
-        return Err(err);
-    }
-    Ok(AccountingGuard { device, token })
+    install_backend(&entry, device, backend, false)?
+        .ok_or_else(|| Error::invalid("unconditional accounting registration unexpectedly skipped"))
 }
 
 /// Registers `device`'s [`StorageAccounting`] backend only if no backend is currently active on
@@ -330,26 +392,7 @@ where
     }
     // Construct the backend outside `entry.accounting` so connection setup never blocks readers.
     let backend = make_backend()?;
-    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let initial_total = {
-        let mut state = lock(&entry.accounting);
-        if state.backend.is_some() {
-            return Ok(None);
-        }
-        state.token = token;
-        state.backend = Some(Arc::clone(&backend));
-        state.total_bytes
-    };
-    if initial_total > 0
-        && let Err(err) = backend.charge(device, initial_total)
-    {
-        let mut state = lock(&entry.accounting);
-        if state.token == token {
-            state.backend = None;
-        }
-        return Err(err);
-    }
-    Ok(Some(AccountingGuard { device, token }))
+    install_backend(&entry, device, backend, true)
 }
 
 /// Returns whether `device` has a registered [`StorageAccounting`] backend in this process.
@@ -409,7 +452,7 @@ pub fn nvml_counted_bytes(device: DeviceId) -> u64 {
 /// Exact cumulative private bytes currently booked in `device`'s budget (sum of all live
 /// `PrivateRegion` segments and [`PrivateReservation`] guards).
 pub fn reserved_bytes(device: DeviceId) -> u64 {
-    lock(&entry_for(device).accounting).total_bytes
+    lock(&entry_for(device).accounting).committed_bytes
 }
 
 /// Last settled [`StorageTag::Process`] total tracked for `device`.
@@ -504,13 +547,23 @@ impl Drop for PrivateReservation {
         if crate::reclaim::discarding() {
             return;
         }
-        let (total, backend) = {
+        // Serialize lowering RPCs on `lower_gate` (never `reserve_gate`) so a drop never waits
+        // on a blocked raising `reserve` and never reorders behind a smaller concurrent drop.
+        // Because `committed_bytes` excludes uncommitted in-flight `reserve` deltas, `target` is
+        // guaranteed <= the Storage Server's booked total (`raises_bytes == 0`).
+        let _lower_guard = lock(&entry.lower_gate);
+        let (target, backend) = {
             let mut state = lock(&entry.accounting);
-            state.total_bytes = state.total_bytes.saturating_sub(self.bytes);
-            (state.total_bytes, state.backend.clone())
+            state.committed_bytes = state.committed_bytes.saturating_sub(self.bytes);
+            state.drop_epoch = state.drop_epoch.wrapping_add(1);
+            (state.committed_bytes, state.backend.clone())
         };
         if let Some(backend) = backend {
-            let _ = backend.charge(self.device, total);
+            let _ = backend.charge(self.device, target);
+            // Advance `drop_epoch` again once the lowering RPC returns so an in-flight `reserve`
+            // whose snapshot overlapped this RPC always reconciles before committing.
+            let mut state = lock(&entry.accounting);
+            state.drop_epoch = state.drop_epoch.wrapping_add(1);
         }
     }
 }
@@ -531,29 +584,59 @@ pub fn reserve(device: DeviceId, bytes: u64, nvml: NvmlPresence) -> Result<Priva
         });
     }
     let entry = entry_for(device);
-    let (next, backend) = {
+    let _reserve_guard = lock(&entry.reserve_gate);
+    // Track an earlier iteration's successful charge so we lower the server back to
+    // `committed_bytes` if a post-drop reconciliation charge subsequently fails.
+    let mut charged_backend: Option<(u64, Arc<dyn StorageAccounting>)> = None;
+
+    loop {
+        let (target, epoch, token, backend) = {
+            let mut state = lock(&entry.accounting);
+            let target = state
+                .committed_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| Error::invalid("private device budget overflow"))?;
+            let Some(backend) = state.backend.clone() else {
+                state.committed_bytes = target;
+                return Ok(PrivateReservation {
+                    device,
+                    bytes,
+                    nvml,
+                    nvml_live_bytes: AtomicU64::new(0),
+                    released: false,
+                });
+            };
+            (target, state.drop_epoch, state.token, backend)
+        };
+
+        if let Err(err) = backend.charge(device, target) {
+            if let Some((prev_token, prev_backend)) = charged_backend {
+                let _lower_guard = lock(&entry.lower_gate);
+                let rollback_target = {
+                    let state = lock(&entry.accounting);
+                    (state.token == prev_token).then_some(state.committed_bytes)
+                };
+                if let Some(committed) = rollback_target {
+                    let _ = prev_backend.charge(device, committed);
+                }
+            }
+            return Err(err);
+        }
+        charged_backend = Some((token, Arc::clone(&backend)));
+
+        let _lower_guard = lock(&entry.lower_gate);
         let mut state = lock(&entry.accounting);
-        let next = state
-            .total_bytes
-            .checked_add(bytes)
-            .ok_or_else(|| Error::invalid("private device budget overflow"))?;
-        state.total_bytes = next;
-        (next, state.backend.clone())
-    };
-    if let Some(backend) = backend
-        && let Err(err) = backend.charge(device, next)
-    {
-        let mut state = lock(&entry.accounting);
-        state.total_bytes = state.total_bytes.saturating_sub(bytes);
-        return Err(err);
+        if state.drop_epoch == epoch && state.token == token {
+            state.committed_bytes = target;
+            return Ok(PrivateReservation {
+                device,
+                bytes,
+                nvml,
+                nvml_live_bytes: AtomicU64::new(0),
+                released: false,
+            });
+        }
     }
-    Ok(PrivateReservation {
-        device,
-        bytes,
-        nvml,
-        nvml_live_bytes: AtomicU64::new(0),
-        released: false,
-    })
 }
 
 /// Allocation granularity for `CU_MEM_HANDLE_TYPE_NONE` local VMM segments on `device`.
@@ -1193,5 +1276,205 @@ mod tests {
                 "end:Process:500",
             ]
         );
+    }
+
+    /// Mock `StorageAccounting` that models a Storage Server's scalar booked total and lets a
+    /// test pause one targeted raising `charge` either before server admission (simulating
+    /// queuing behind reclaim) or immediately after server admission (simulating a drop racing the
+    /// RPC reply).
+    struct BlockingLedgerAccounting {
+        server_bytes: Mutex<u64>,
+        /// `(server_before, requested_total)` observed by every `charge` call.
+        history: Mutex<Vec<(u64, u64)>>,
+        block_target: u64,
+        /// When `true`, apply `total_bytes` to `server_bytes` before pausing; when `false`, pause
+        /// before mutating `server_bytes` (so `server_bytes` stays at the prior committed level).
+        apply_before_block: bool,
+        block_outcome: Mutex<Option<Result<()>>>,
+        entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        unblock_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl BlockingLedgerAccounting {
+        fn new(
+            block_target: u64,
+            apply_before_block: bool,
+            block_outcome: Result<()>,
+        ) -> (
+            Arc<Self>,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::SyncSender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::sync_channel(1);
+            let mock = Arc::new(Self {
+                server_bytes: Mutex::new(0),
+                history: Mutex::new(Vec::new()),
+                block_target,
+                apply_before_block,
+                block_outcome: Mutex::new(Some(block_outcome)),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                unblock_rx: Mutex::new(Some(unblock_rx)),
+            });
+            (mock, entered_rx, unblock_tx)
+        }
+
+        fn server_bytes(&self) -> u64 {
+            *self.server_bytes.lock().unwrap()
+        }
+    }
+
+    impl StorageAccounting for BlockingLedgerAccounting {
+        fn charge(&self, _device: DeviceId, total_bytes: u64) -> Result<()> {
+            let mut should_block = false;
+            if total_bytes == self.block_target
+                && let Some(entered_tx) = self.entered_tx.lock().unwrap().take()
+            {
+                should_block = true;
+                if self.apply_before_block {
+                    let mut server = self.server_bytes.lock().unwrap();
+                    self.history.lock().unwrap().push((*server, total_bytes));
+                    *server = total_bytes;
+                }
+                let _ = entered_tx.send(());
+            }
+
+            if should_block {
+                let unblock_rx = self.unblock_rx.lock().unwrap().take().unwrap();
+                unblock_rx.recv().unwrap();
+                let outcome = self.block_outcome.lock().unwrap().take().unwrap();
+                if !self.apply_before_block {
+                    let mut server = self.server_bytes.lock().unwrap();
+                    self.history.lock().unwrap().push((*server, total_bytes));
+                    if outcome.is_ok() {
+                        *server = total_bytes;
+                    }
+                }
+                return outcome;
+            }
+
+            let mut server = self.server_bytes.lock().unwrap();
+            self.history.lock().unwrap().push((*server, total_bytes));
+            *server = total_bytes;
+            Ok(())
+        }
+
+        fn begin_window(&self, _device: DeviceId) -> Result<()> {
+            Ok(())
+        }
+
+        fn end_window(&self, _device: DeviceId, _tag: StorageTag, _bytes: u64) -> Result<()> {
+            Ok(())
+        }
+
+        fn reclaim(&self, _device: DeviceId, _bytes: u64) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn concurrent_drop_during_blocked_reserve_never_raises_and_reconciles_on_success() {
+        let dev = DeviceId(9_004);
+        let (backend, entered_rx, unblock_tx) = BlockingLedgerAccounting::new(6144, false, Ok(()));
+        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+
+        let r1 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+        let r2 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+        assert_eq!(reserved_bytes(dev), 2048);
+        assert_eq!(backend.server_bytes(), 2048);
+
+        let reserver = std::thread::spawn(move || reserve(dev, 4096, NvmlPresence::Counted));
+        // Wait until Thread A is actively blocked inside `backend.charge(dev, 6144)`.
+        entered_rx.recv().unwrap();
+
+        // Uncommitted in-flight `reserve` bytes must not inflate `reserved_bytes`.
+        assert_eq!(reserved_bytes(dev), 2048);
+
+        // Concurrent drop while Thread A is blocked completes immediately and sends `1024 <= 2048`
+        // (`raises_bytes == 0`), never `6144 - 1024 = 5120 > 2048`.
+        drop(r1);
+        assert_eq!(reserved_bytes(dev), 1024);
+        assert_eq!(backend.server_bytes(), 1024);
+        let drop_record = *backend.history.lock().unwrap().last().unwrap();
+        assert_eq!(drop_record, (2048, 1024));
+        assert!(drop_record.1 <= drop_record.0);
+
+        // Unblock Thread A's raise; it must detect the overlapping drop and lower the server back
+        // down to the exact live total (`5120`), not leave `6144` booked.
+        unblock_tx.send(()).unwrap();
+        let r3 = reserver.join().unwrap().unwrap();
+        assert_eq!(reserved_bytes(dev), 5120);
+        assert_eq!(backend.server_bytes(), 5120);
+
+        drop(r2);
+        drop(r3);
+        assert_eq!(reserved_bytes(dev), 0);
+        assert_eq!(backend.server_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_drop_during_blocked_reserve_stays_exact_on_reserve_failure() {
+        let dev = DeviceId(9_005);
+        let (backend, entered_rx, unblock_tx) =
+            BlockingLedgerAccounting::new(6144, false, Err(Error::invalid("quota exceeded")));
+        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+
+        let r1 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+        let r2 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+        assert_eq!(reserved_bytes(dev), 2048);
+        assert_eq!(backend.server_bytes(), 2048);
+
+        let reserver = std::thread::spawn(move || reserve(dev, 4096, NvmlPresence::Counted));
+        entered_rx.recv().unwrap();
+
+        drop(r1);
+        assert_eq!(reserved_bytes(dev), 1024);
+        assert_eq!(backend.server_bytes(), 1024);
+        let drop_record = *backend.history.lock().unwrap().last().unwrap();
+        assert_eq!(drop_record, (2048, 1024));
+        assert!(drop_record.1 <= drop_record.0);
+
+        unblock_tx.send(()).unwrap();
+        assert!(reserver.join().unwrap().is_err());
+
+        // Refused reserve must not alter `committed_bytes` or under-subtract the surviving `r2`.
+        assert_eq!(reserved_bytes(dev), 1024);
+        assert_eq!(backend.server_bytes(), 1024);
+
+        drop(r2);
+        assert_eq!(reserved_bytes(dev), 0);
+        assert_eq!(backend.server_bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_drop_after_server_accepts_raise_reconciles_without_underbooking() {
+        let dev = DeviceId(9_006);
+        // Simulate server accepting `6144`, followed immediately by a concurrent `drop(r1)`
+        // sending `1024` before Thread A observes the `Ok(())` reply.
+        let (backend, entered_rx, unblock_tx) = BlockingLedgerAccounting::new(6144, true, Ok(()));
+        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+
+        let r1 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+        let r2 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+
+        let reserver = std::thread::spawn(move || reserve(dev, 4096, NvmlPresence::Counted));
+        entered_rx.recv().unwrap();
+
+        drop(r1);
+        assert_eq!(reserved_bytes(dev), 1024);
+        assert_eq!(backend.server_bytes(), 1024);
+        let drop_record = *backend.history.lock().unwrap().last().unwrap();
+        assert_eq!(drop_record, (6144, 1024));
+        assert!(drop_record.1 <= drop_record.0);
+
+        unblock_tx.send(()).unwrap();
+        let r3 = reserver.join().unwrap().unwrap();
+        assert_eq!(reserved_bytes(dev), 5120);
+        assert_eq!(backend.server_bytes(), 5120);
+
+        drop(r2);
+        drop(r3);
+        assert_eq!(reserved_bytes(dev), 0);
+        assert_eq!(backend.server_bytes(), 0);
     }
 }
