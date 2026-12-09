@@ -180,6 +180,27 @@ impl Scheduler {
                 .worker_forward_stats
                 .get_or_insert_with(ForwardStats::default)
                 .merge(forward);
+            if let Some(page) = &self.obs.live_page {
+                for (slot, delta) in [
+                    (
+                        live::SPEC_VERIFY_COMMITTED_TOKENS,
+                        forward.spec_verify_committed_tokens,
+                    ),
+                    (live::SPEC_VERIFY_ROWS, forward.spec_verify_rows),
+                    (
+                        live::SPEC_VERIFY_ACCEPTED_TOKENS,
+                        forward.spec_verify_accepted_tokens,
+                    ),
+                    (
+                        live::SPEC_VERIFY_DRAFT_TOKENS,
+                        forward.spec_verify_draft_tokens,
+                    ),
+                ] {
+                    if delta > 0 {
+                        page.fetch_add(slot, delta, Ordering::Relaxed);
+                    }
+                }
+            }
         }
     }
 
@@ -211,6 +232,7 @@ impl Scheduler {
 
         let drafts = drafts.len() as u64;
         let accepted = (call.tokens.len() as u64).saturating_sub(1).min(drafts);
+        let committed = call.tokens.len() as u64;
 
         let forward = self
             .obs
@@ -221,10 +243,21 @@ impl Scheduler {
         add(&mut forward.spec_verify_draft_tokens, drafts);
         add(&mut forward.spec_verify_accepted_tokens, accepted);
         add(&mut forward.spec_verify_rejected_tokens, drafts - accepted);
-        add(
-            &mut forward.spec_verify_committed_tokens,
-            call.tokens.len() as u64,
-        );
+        add(&mut forward.spec_verify_committed_tokens, committed);
+        if let Some(page) = &self.obs.live_page {
+            page.fetch_add(
+                live::SPEC_VERIFY_COMMITTED_TOKENS,
+                committed,
+                Ordering::Relaxed,
+            );
+            page.fetch_add(live::SPEC_VERIFY_ROWS, 1, Ordering::Relaxed);
+            page.fetch_add(
+                live::SPEC_VERIFY_ACCEPTED_TOKENS,
+                accepted,
+                Ordering::Relaxed,
+            );
+            page.fetch_add(live::SPEC_VERIFY_DRAFT_TOKENS, drafts, Ordering::Relaxed);
+        }
     }
 
     /// Counts `calls` rows set aside from the step's answer because the buffer pool had not
