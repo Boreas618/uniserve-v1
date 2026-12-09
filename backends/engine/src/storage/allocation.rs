@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use platform::private::{self, PrivateAllocation, PrivateReservation};
 use platform::runtime::{EpochId, SlabLease};
 use platform::{
-    DeviceAllocation, DeviceId, DeviceRange, DualMapping, HostRegistration, Lease, PeerMapping,
-    Protection, Quiet, ReadWrite, SegmentKind, SegmentedMapping,
+    DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration, Lease,
+    PeerMapping, Protection, Quiet, ReadWrite, SegmentKind, SegmentedMapping,
 };
 use tensor::{DType, Shape, Tensor};
 
@@ -91,6 +91,10 @@ enum Kind {
         /// The reserved kernel-facing range (including guard holes), as the mapping stated it at
         /// its reservation; the reservation never moves, so it is read without the mapping's lock.
         range: DeviceRange,
+        /// Lock-free read view of immutable VA layout and atomic per-segment residency so
+        /// foreground `write_lease_at` and `segment_mapped` never block behind background VMM
+        /// calls holding `mapping`.
+        view: DualView,
         mapping: Mutex<DualMappingState>,
     },
 }
@@ -517,11 +521,13 @@ impl Storage {
     ) -> Result<Arc<Self>> {
         let mapping = DualMapping::reserve(device, segments, access)?;
         let range = DeviceRange::from(&mapping);
+        let view = mapping.view();
 
         Ok(Arc::new(Self {
             kind: Kind::DualSegmented {
                 device,
                 range,
+                view,
                 mapping: Mutex::new(DualMappingState::new(mapping, segments.len())),
             },
         }))
@@ -830,22 +836,19 @@ impl Storage {
 
     /// Base-private `Lease<ReadWrite>` corresponding to kernel-range span
     /// `[kernel_offset, kernel_offset + bytes)` inside mapped contiguous `DualReadOnly` segments.
+    ///
+    /// Resolves lock-free through [`DualView`] so foreground `worker.execute` publish copies never
+    /// contend with background VMM driver calls holding `mapping`.
     pub(crate) fn write_lease_at(
         self: &Arc<Self>,
         kernel_offset: u64,
         bytes: u64,
     ) -> Result<Lease<ReadWrite>> {
         match &self.kind {
-            Kind::DualSegmented { mapping, .. } => {
+            Kind::DualSegmented { view, .. } => {
                 // SAFETY: `Arc<Self>` keeps `DualMapping` and both of its VA reservations alive
                 // until every write lease drops.
-                Ok(unsafe {
-                    lock(mapping).mapping.write_lease_at_with(
-                        Arc::clone(self),
-                        kernel_offset,
-                        bytes,
-                    )
-                }?)
+                Ok(unsafe { view.write_lease_at_with(Arc::clone(self), kernel_offset, bytes) }?)
             }
             _ => Err(Error::State(
                 "the storage has no base-private dual write alias",
@@ -857,7 +860,7 @@ impl Storage {
     pub(crate) fn segment_mapped(&self, index: usize) -> Result<bool> {
         match &self.kind {
             Kind::Segmented { mapping, .. } => Ok(lock(mapping).is_mapped(index)),
-            Kind::DualSegmented { mapping, .. } => Ok(lock(mapping).mapping.is_mapped(index)),
+            Kind::DualSegmented { view, .. } => Ok(view.is_mapped(index)),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }

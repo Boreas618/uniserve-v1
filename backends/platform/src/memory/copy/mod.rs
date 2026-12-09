@@ -145,6 +145,32 @@ pub fn copy<A: Access>(to: &Lease<A>, from: &Lease, stream: &Stream) -> Result<E
     Ok(recording)
 }
 
+/// Maximum pageable host-to-device copy length CUDA stages asynchronously into its internal
+/// pinned buffer (`64 KiB`); larger pageable `cuMemcpyAsync` transfers synchronize `stream` inside
+/// the driver while busy-spinning in userspace unless `stream` is drained first via a blocking
+/// event wait.
+const PAGEABLE_ASYNC_STAGE_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes transferred in one synchronous pageable `cuMemcpyAsync` slice (`4 MiB`), keeping
+/// multi-MiB pageable host uploads and readbacks bounded so no single driver call monopolizes
+/// internal CUDA transfer/context locks for tens of milliseconds.
+const PAGEABLE_COPY_CHUNK_BYTES: usize = 4 << 20;
+
+/// Yields `(offset, len)` slices partitioning `total_bytes` into chunks of at most `chunk_bytes`.
+fn pageable_chunks(total_bytes: usize, chunk_bytes: usize) -> impl Iterator<Item = (usize, usize)> {
+    let step = chunk_bytes.max(1);
+    let mut offset = 0usize;
+    std::iter::from_fn(move || {
+        if offset >= total_bytes {
+            return None;
+        }
+        let len = (total_bytes - offset).min(step);
+        let at = offset;
+        offset += len;
+        Some((at, len))
+    })
+}
+
 /// Copies the pageable host bytes `from` into the bytes `to` lends (whether kernel-facing
 /// [`Lease`] or base-private [`Lease<crate::ReadWrite>`]), behind the work `stream` holds
 /// (`cuMemcpyAsync`): the driver stages the bytes before the call returns, so `from` may be
@@ -170,9 +196,34 @@ pub fn copy_from_host<A: Access>(
         return Ok(recording);
     }
     trace_fill(stream, to, true)?;
-    // SAFETY: the destination is leased by `recording`; a pageable source is staged before the call
-    // returns, within the borrow of `from`.
-    unsafe { memcpy_async(to.raw_address(), from.as_ptr() as u64, from.len(), stream) }?;
+    if from.len() <= PAGEABLE_ASYNC_STAGE_BYTES {
+        // SAFETY: the destination is leased by `recording`; CUDA stages small pageable sources
+        // (`<= 64 KiB`) before `cuMemcpyAsync` returns, within the borrow of `from`.
+        unsafe { memcpy_async(to.raw_address(), from.as_ptr() as u64, from.len(), stream) }?;
+    } else {
+        // Drain preceding GPU work on `stream` via an OS-blocking event wait BEFORE issuing large
+        // pageable `cuMemcpyAsync`: CUDA executes pageable H2D copies above 64 KiB synchronously
+        // while busy-spinning in userspace, which would otherwise stall co-resident serving ranks
+        // whenever `stream` waits behind an active kernel.
+        Point::record_blocking(stream)?.wait()?;
+        let base_dst = to.raw_address();
+        let base_src = from.as_ptr();
+        for (offset, len) in pageable_chunks(from.len(), PAGEABLE_COPY_CHUNK_BYTES) {
+            // SAFETY: `[offset, offset + len)` lies within both `to` (held by `recording`) and
+            // `from`, and each pageable chunk is staged before `cuMemcpyAsync` returns.
+            unsafe {
+                memcpy_async(
+                    base_dst + offset as u64,
+                    base_src.wrapping_add(offset) as u64,
+                    len,
+                    stream,
+                )
+            }?;
+            if offset + len < from.len() {
+                std::thread::yield_now();
+            }
+        }
+    }
     recording.hold(to.clone());
     Ok(recording)
 }
@@ -199,9 +250,23 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
     // otherwise stall co-resident serving threads on the same GPU whenever `stream` waits behind
     // an active kernel or collective.
     Point::record_blocking(stream)?.wait()?;
-    // SAFETY: the source is leased for the call; the destination is borrowed until the blocking
-    // point below is observed behind the copy.
-    unsafe { memcpy_async(to.as_mut_ptr() as u64, from.address(), to.len(), stream) }?;
+    let base_dst = to.as_mut_ptr();
+    let base_src = from.address();
+    for (offset, len) in pageable_chunks(to.len(), PAGEABLE_COPY_CHUNK_BYTES) {
+        // SAFETY: `[offset, offset + len)` lies within `from` (leased for the call) and `to`
+        // (borrowed until the blocking point below completes).
+        unsafe {
+            memcpy_async(
+                base_dst.wrapping_add(offset) as u64,
+                base_src + offset as u64,
+                len,
+                stream,
+            )
+        }?;
+        if offset + len < to.len() {
+            std::thread::yield_now();
+        }
+    }
     Point::record_blocking(stream)?.wait()?;
     Ok(())
 }
@@ -210,16 +275,35 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
 /// `stream` (`cuMemcpyAsync`; direction inferred from unified addresses).
 ///
 /// # Safety
-/// Both ranges stay valid until the copy completes, and a host range that is
-/// not page-locked makes the call synchronous with respect to the host.
-unsafe fn memcpy_async(destination: u64, source: u64, bytes: usize, stream: &Stream) -> Result<()> {
-    let _scope = stream.enter()?;
+/// Both ranges stay valid until the copy completes, the stream's context is
+/// already current on this thread, and a host range that is not page-locked
+/// makes the call synchronous with respect to the host.
+#[track_caller]
+unsafe fn memcpy_async_in_context(
+    destination: u64,
+    source: u64,
+    bytes: usize,
+    stream: &Stream,
+) -> Result<()> {
     let driver = driver()?;
     // SAFETY: forwarded from the caller.
     driver.check(
         unsafe { driver.memcpy_async(destination, source, bytes, stream.handle()) },
         ENTRY_CALL,
     )
+}
+
+/// Copies `bytes` from `source` to `destination` after preceding work on
+/// `stream` (`cuMemcpyAsync`; direction inferred from unified addresses).
+///
+/// # Safety
+/// Both ranges stay valid until the copy completes, and a host range that is
+/// not page-locked makes the call synchronous with respect to the host.
+#[track_caller]
+unsafe fn memcpy_async(destination: u64, source: u64, bytes: usize, stream: &Stream) -> Result<()> {
+    let _scope = stream.enter()?;
+    // SAFETY: context is entered above; remaining preconditions forwarded from caller.
+    unsafe { memcpy_async_in_context(destination, source, bytes, stream) }
 }
 
 /// A value a fill repeats: one byte, or a 16- or 32-bit word.
@@ -567,8 +651,11 @@ impl CopyBatch {
             trace_copy_raw(stream, to.address(), to.trace_id(), from, true)?;
             recording.hold_erased(to.clone().into_held());
             recording.hold(from.clone());
-            // SAFETY: both ends are leased, and `recording` holds them from here on.
-            unsafe { memcpy_async(to.address(), from.address(), to.bytes() as usize, stream) }?;
+            // SAFETY: both ends are leased, `recording` holds them from here on, and `_scope`
+            // already made `stream`'s context current above.
+            unsafe {
+                memcpy_async_in_context(to.address(), from.address(), to.bytes() as usize, stream)
+            }?;
         }
 
         for chunk in self.device.chunks(MAX_BATCH_COPIES) {
@@ -706,5 +793,38 @@ mod tests {
         batch.push(pitched(224 + 16)).unwrap();
         assert!(batch.push(pitched(224 + 15)).is_err());
         assert_eq!(batch.len(), 1);
+    }
+
+    #[test]
+    fn pageable_chunks_partitions_transfers_without_gaps_or_overlap() {
+        assert!(
+            pageable_chunks(0, PAGEABLE_COPY_CHUNK_BYTES)
+                .next()
+                .is_none()
+        );
+
+        let exact: Vec<_> =
+            pageable_chunks(2 * PAGEABLE_COPY_CHUNK_BYTES, PAGEABLE_COPY_CHUNK_BYTES).collect();
+        assert_eq!(
+            exact,
+            vec![
+                (0, PAGEABLE_COPY_CHUNK_BYTES),
+                (PAGEABLE_COPY_CHUNK_BYTES, PAGEABLE_COPY_CHUNK_BYTES),
+            ]
+        );
+
+        let uneven: Vec<_> = pageable_chunks(
+            2 * PAGEABLE_COPY_CHUNK_BYTES + 123,
+            PAGEABLE_COPY_CHUNK_BYTES,
+        )
+        .collect();
+        assert_eq!(
+            uneven,
+            vec![
+                (0, PAGEABLE_COPY_CHUNK_BYTES),
+                (PAGEABLE_COPY_CHUNK_BYTES, PAGEABLE_COPY_CHUNK_BYTES),
+                (2 * PAGEABLE_COPY_CHUNK_BYTES, 123),
+            ]
+        );
     }
 }

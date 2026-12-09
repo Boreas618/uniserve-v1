@@ -8,13 +8,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
+use crossbeam_channel::{Receiver, Sender};
 use proto::request::wire;
 use proto::series::{Instrument, Value, Window};
 use registry::{Objects, Sample};
-use service::lock;
 
 /// How long the process keeps a bucket of a series after it began: a reading of a longer window
 /// reads the buckets of its last `RETENTION`.
@@ -30,17 +31,58 @@ const WRITTEN: usize = 1 << 16;
 const REQUEST_WRITTEN: usize = WRITTEN;
 
 /// One metric's buckets, by start (nanoseconds since the UNIX epoch).
+#[derive(Clone)]
 struct Metric {
     instrument: Instrument,
     buckets: BTreeMap<i64, Value>,
 }
 
-/// Per-slot store of deployment time series, buffered package/probe metric samples, and drop
-/// counters owned explicitly by each `MainProcess` / epoch slot.
+/// Lock-free bounded MPMC ring buffer (`crossbeam_channel::bounded`) keeping diagnostic metric
+/// writes strictly outside the control path: online workers (`worker.execute`),
+/// `scheduler::apply`, and the `probes` thread never acquire a mutex or block behind a preempted
+/// holder or slow caller iterator.
+struct SampleQueue {
+    tx: Sender<Sample>,
+    rx: Receiver<Sample>,
+}
+
+impl SampleQueue {
+    fn new(limit: usize) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(limit);
+        Self { tx, rx }
+    }
+
+    /// Enqueues samples non-blockingly via `try_send` and returns the count dropped when full.
+    fn push_all(&self, samples: impl IntoIterator<Item = Sample>) -> u64 {
+        let mut dropped = 0u64;
+        for sample in samples {
+            if self.tx.try_send(sample).is_err() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    /// Drains up to one ring capacity of queued samples into `out` without blocking writers or
+    /// allowing a high-rate producer to livelock [`Store::take`].
+    fn drain_into(&self, out: &mut Vec<Sample>) {
+        let limit = self.rx.capacity().unwrap_or(WRITTEN);
+        for _ in 0..limit {
+            let Ok(sample) = self.rx.try_recv() else {
+                break;
+            };
+            out.push(sample);
+        }
+    }
+}
+
+/// Per-slot lock-free store of deployment time series (`ArcSwap` wait-free reads / RCU updates),
+/// bounded MPMC sample rings (`crossbeam_channel::bounded`), and atomic drop counters owned
+/// explicitly by each `MainProcess` / epoch slot.
 pub(crate) struct Store {
-    metrics: RwLock<HashMap<String, Metric>>,
-    written: Mutex<Vec<Sample>>,
-    request_written: Mutex<Vec<Sample>>,
+    metrics: ArcSwap<HashMap<String, Metric>>,
+    written: SampleQueue,
+    request_written: SampleQueue,
     spans_dropped: Arc<Dropped>,
     values_dropped: Dropped,
     last_gpu_warn_ns: AtomicU64,
@@ -58,9 +100,9 @@ impl Store {
     /// counters.
     pub(crate) fn new() -> Self {
         Self {
-            metrics: RwLock::new(HashMap::new()),
-            written: Mutex::new(Vec::new()),
-            request_written: Mutex::new(Vec::new()),
+            metrics: ArcSwap::from_pointee(HashMap::new()),
+            written: SampleQueue::new(WRITTEN),
+            request_written: SampleQueue::new(REQUEST_WRITTEN),
             spans_dropped: Arc::new(Dropped::new(
                 "hlse_probe_spans_dropped_total",
                 "the probe thread is behind: probe spans were dropped",
@@ -74,20 +116,6 @@ impl Store {
         }
     }
 
-    /// Acquires the metrics map for reading, matching [`service::lock`]'s poison-panic contract.
-    fn read_metrics(&self) -> RwLockReadGuard<'_, HashMap<String, Metric>> {
-        self.metrics
-            .read()
-            .unwrap_or_else(|_| panic!("a lock is poisoned"))
-    }
-
-    /// Acquires the metrics map for writing, matching [`service::lock`]'s poison-panic contract.
-    fn write_metrics(&self) -> RwLockWriteGuard<'_, HashMap<String, Metric>> {
-        self.metrics
-            .write()
-            .unwrap_or_else(|_| panic!("a lock is poisoned"))
-    }
-
     /// Returns the shared probe-span drop counter owned by this store.
     pub(crate) fn spans_dropped(&self) -> Arc<Dropped> {
         Arc::clone(&self.spans_dropped)
@@ -95,72 +123,62 @@ impl Store {
 
     /// Takes the buckets of `series`, each replacing the one held of its metric and start, and
     /// drops every bucket that began more than [`RETENTION`] before `now` (nanoseconds since the
-    /// UNIX epoch).
+    /// UNIX epoch), publishing the new snapshot lock-free via RCU swap.
     pub(crate) fn feed(&self, series: wire::Series, now: u64) {
         let horizon = nanos(now).saturating_sub(nanos_of(RETENTION));
-        let mut metrics = self.write_metrics();
+        self.metrics.rcu(|current| {
+            let mut next = (**current).clone();
 
-        for metric in series.metrics {
-            let instrument = Instrument::from(metric.instrument());
-            let held = metrics.entry(metric.name).or_insert_with(|| Metric {
-                instrument,
-                buckets: BTreeMap::new(),
-            });
-            // A metric's instrument is fixed by its first write in the store; a change of it
-            // restarts its buckets as the store states them now.
-            if held.instrument != instrument {
-                held.instrument = instrument;
-                held.buckets.clear();
-            }
-            for bucket in metric.buckets {
-                if let Some(value) = bucket.value {
-                    held.buckets.insert(bucket.start_ns, Value::from(value));
+            for metric in &series.metrics {
+                let instrument = Instrument::from(metric.instrument());
+                let held = next.entry(metric.name.clone()).or_insert_with(|| Metric {
+                    instrument,
+                    buckets: BTreeMap::new(),
+                });
+                // A metric's instrument is fixed by its first write in the store; a change of it
+                // restarts its buckets as the store states them now.
+                if held.instrument != instrument {
+                    held.instrument = instrument;
+                    held.buckets.clear();
+                }
+                for bucket in &metric.buckets {
+                    if let Some(value) = bucket.value.clone() {
+                        held.buckets.insert(bucket.start_ns, Value::from(value));
+                    }
                 }
             }
-        }
 
-        for metric in metrics.values_mut() {
-            metric.buckets = metric.buckets.split_off(&horizon);
-        }
-        metrics.retain(|_, metric| !metric.buckets.is_empty());
+            for metric in next.values_mut() {
+                metric.buckets = metric.buckets.split_off(&horizon);
+            }
+            next.retain(|_, metric| !metric.buckets.is_empty());
+            next
+        });
     }
 
     /// Buffers `samples` written by packages or step probes for the next report, dropping values
     /// past [`WRITTEN`] and recording them in `values_dropped`.
     pub(crate) fn write(&self, samples: impl IntoIterator<Item = Sample>) {
-        self.push_bounded(&self.written, WRITTEN, samples);
+        self.push_bounded(&self.written, samples);
     }
 
     /// Buffers request-lane probe `samples` in a dedicated queue bounded by [`REQUEST_WRITTEN`]
     /// so step-loop traffic cannot starve request observations while reporting stalls still stay
     /// memory-bounded.
     pub(crate) fn write_requests(&self, samples: impl IntoIterator<Item = Sample>) {
-        self.push_bounded(&self.request_written, REQUEST_WRITTEN, samples);
+        self.push_bounded(&self.request_written, samples);
     }
 
-    fn push_bounded(
-        &self,
-        queue: &Mutex<Vec<Sample>>,
-        limit: usize,
-        samples: impl IntoIterator<Item = Sample>,
-    ) {
-        let mut held = lock(queue);
-        let mut dropped = 0u64;
-        for sample in samples {
-            if held.len() < limit {
-                held.push(sample);
-            } else {
-                dropped += 1;
-            }
-        }
-        drop(held);
+    fn push_bounded(&self, queue: &SampleQueue, samples: impl IntoIterator<Item = Sample>) {
+        let dropped = queue.push_all(samples);
         self.values_dropped.add(dropped);
     }
 
     /// Drains all buffered request and step metric samples along with any non-zero drop counters.
     pub(crate) fn take(&self) -> Vec<Sample> {
-        let mut taken = std::mem::take(&mut *lock(&self.request_written));
-        taken.extend(std::mem::take(&mut *lock(&self.written)));
+        let mut taken = Vec::new();
+        self.request_written.drain_into(&mut taken);
+        self.written.drain_into(&mut taken);
         taken.extend(
             [self.spans_dropped.as_ref(), &self.values_dropped]
                 .into_iter()
@@ -260,7 +278,7 @@ impl Store {
     /// the UNIX epoch): the empty window of no instrument when the store holds none.
     fn window(&self, name: &str, span: Duration, now: u64) -> Window {
         let start = nanos(now).saturating_sub(nanos_of(span));
-        let metrics = self.read_metrics();
+        let metrics = self.metrics.load();
         let Some(metric) = metrics.get(name) else {
             return Window::new(None, span);
         };
@@ -636,5 +654,143 @@ mod tests {
         let sample = dropped.sample().expect("accumulated drops reported");
         assert_eq!(sample.value, 7.0);
         assert!(dropped.sample().is_none());
+    }
+
+    /// Concurrent writers and `take()` never block behind another thread's slow or preempted
+    /// sample iterator, and exact counts + overflow drops are preserved across threads.
+    #[test]
+    fn concurrent_writers_and_take_never_block_behind_slow_iterator() {
+        struct BlockingIter {
+            stage: u8,
+            entered_tx: Option<std::sync::mpsc::SyncSender<()>>,
+            release_rx: Option<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl Iterator for BlockingIter {
+            type Item = Sample;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        Some(Sample {
+                            kind: registry::Kind::Counter,
+                            name: "slow_before".to_owned(),
+                            labels: Vec::new(),
+                            value: 1.0,
+                        })
+                    }
+                    1 => {
+                        self.stage = 2;
+                        if let Some(tx) = self.entered_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = self.release_rx.take() {
+                            let _ = rx.recv();
+                        }
+                        Some(Sample {
+                            kind: registry::Kind::Counter,
+                            name: "slow_after".to_owned(),
+                            labels: Vec::new(),
+                            value: 2.0,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let store = Arc::new(Store::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+
+        let slow_store = Arc::clone(&store);
+        let slow_writer = std::thread::spawn(move || {
+            slow_store.write(BlockingIter {
+                stage: 0,
+                entered_tx: Some(entered_tx),
+                release_rx: Some(release_rx),
+            });
+        });
+        // Wait until the slow writer has pushed one sample and is parked inside `Iterator::next`.
+        entered_rx.recv().unwrap();
+
+        // Foreground writer and `take()` must complete immediately while the slow writer is parked.
+        let fast_store = Arc::clone(&store);
+        let (fast_tx, fast_rx) = std::sync::mpsc::sync_channel(1);
+        let fast_thread = std::thread::spawn(move || {
+            fast_store.write([Sample {
+                kind: registry::Kind::Counter,
+                name: "fast_step".to_owned(),
+                labels: Vec::new(),
+                value: 3.0,
+            }]);
+            let drained = fast_store.take();
+            fast_tx.send(drained).unwrap();
+        });
+        let first_batch = fast_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("foreground Store::write and Store::take must never block on another writer");
+        fast_thread.join().unwrap();
+
+        let first_names: Vec<&str> = first_batch.iter().map(|s| s.name.as_str()).collect();
+        assert!(first_names.contains(&"slow_before"));
+        assert!(first_names.contains(&"fast_step"));
+
+        // Release the slow writer and verify its trailing sample lands cleanly on the next `take()`.
+        release_tx.send(()).unwrap();
+        slow_writer.join().unwrap();
+        let second_batch = store.take();
+        assert_eq!(second_batch.len(), 1);
+        assert_eq!(second_batch[0].name, "slow_after");
+    }
+
+    /// Concurrent `Store::feed` RCU updates and wait-free `Series` reads observe consistent
+    /// snapshots without blocking or losing earlier buckets.
+    #[test]
+    fn concurrent_feed_and_window_reads_stay_wait_free_and_consistent() {
+        let store = Arc::new(Store::new());
+        let now = registry::clock::now();
+        let base_ts = nanos(now) - 5 * SECOND;
+
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    for i in 0..16_i64 {
+                        let name = format!("series_{w}");
+                        store.feed(
+                            wire::Series {
+                                id: 0,
+                                metrics: vec![counter(&name, &[(base_ts + i * 1_000, 1.0)])],
+                            },
+                            now,
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        let reader_store = Arc::clone(&store);
+        let reader = std::thread::spawn(move || {
+            for _ in 0..64 {
+                for w in 0..4 {
+                    let sum = reader_store.sum(&format!("series_{w}"), Duration::from_secs(60));
+                    assert!(sum.is_finite() && sum >= 0.0);
+                }
+            }
+        });
+
+        for handle in writers {
+            handle.join().unwrap();
+        }
+        reader.join().unwrap();
+
+        for w in 0..4 {
+            assert_eq!(
+                store.sum(&format!("series_{w}"), Duration::from_secs(60)),
+                16.0
+            );
+        }
     }
 }

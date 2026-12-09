@@ -88,6 +88,59 @@ fn driver_gate_wait_threshold_us() -> u64 {
     *VAL.get_or_init(|| env_threshold("HLSE_STALL_GATE_WAIT_US", DEFAULT_DRIVER_GATE_WAIT_US))
 }
 
+#[cold]
+#[inline(never)]
+fn snapshot_active_driver_holder_from(gate: &Gate, bg_lane: &BackgroundLane) -> String {
+    // Never attribute the calling thread's own `driver_op` hold as an external blocker.
+    if LOCK_STATE.get().driver_op_depth > 0 {
+        return String::new();
+    }
+    let now = Instant::now();
+    let blocker = gate
+        .state
+        .try_lock()
+        .ok()
+        .and_then(|state| GateState::oldest_holder(&state.holders_b));
+    let bg = bg_lane.active.try_lock().ok().and_then(|active| *active);
+    let mut out = String::new();
+    if let Some(info) = blocker {
+        let held_us = u64::try_from(now.saturating_duration_since(info.since).as_micros())
+            .unwrap_or(u64::MAX);
+        out = format!(
+            "{}@{}:{} (held {held_us}us)",
+            info.tag,
+            info.loc.file(),
+            info.loc.line()
+        );
+    }
+    if let Some(bg_info) = bg {
+        let bg_held_us = u64::try_from(now.saturating_duration_since(bg_info.since).as_micros())
+            .unwrap_or(u64::MAX);
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&format!(
+            "bg={}@{}:{} (held {bg_held_us}us)",
+            bg_info.tag,
+            bg_info.loc.file(),
+            bg_info.loc.line()
+        ));
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn report_slow_cuda_call(
+    sink: SlowOpSink,
+    op: &'static str,
+    wall_us: u64,
+    caller: &'static Location<'static>,
+) {
+    let holder = snapshot_active_driver_holder_from(&GATE, &BACKGROUND_LANE);
+    sink(op, wall_us, &holder, caller);
+}
+
 #[inline]
 fn timed_cuda_call_with<T>(
     sink: Option<SlowOpSink>,
@@ -103,7 +156,7 @@ fn timed_cuda_call_with<T>(
     let out = f();
     let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     if wall_us >= threshold_us {
-        sink(op, wall_us, "", caller);
+        report_slow_cuda_call(sink, op, wall_us, caller);
     }
     out
 }
@@ -1672,5 +1725,37 @@ mod tests {
         assert!(recorded[0].1 >= 5_000);
         assert_eq!(recorded[1].0, "cuStreamSynchronize");
         assert!(recorded[1].1 >= 5_000);
+    }
+
+    #[test]
+    fn slow_cuda_call_attributes_concurrent_driver_op_holder_without_self_attribution() {
+        let gate = Arc::new(test_gate());
+        let bg_lane = Arc::new(super::BackgroundLane::new());
+
+        // When no holder is active, snapshot is empty.
+        assert!(super::snapshot_active_driver_holder_from(&gate, &bg_lane).is_empty());
+
+        // Simulate another thread holding Side B (`cuLibraryUnload`) on the isolated gate.
+        let tok = gate.enter_b_prefer_a("cuLibraryUnload", Location::caller());
+        let attributed = super::snapshot_active_driver_holder_from(&gate, &bg_lane);
+        assert!(
+            attributed.contains("cuLibraryUnload@"),
+            "expected concurrent driver_op holder attribution, got {attributed:?}"
+        );
+
+        // When the calling thread itself holds `driver_op`, self-attribution is suppressed.
+        let prev = super::LOCK_STATE.get();
+        let mut inside = prev;
+        inside.driver_op_depth = 1;
+        super::LOCK_STATE.set(inside);
+        let self_check = super::snapshot_active_driver_holder_from(&gate, &bg_lane);
+        super::LOCK_STATE.set(prev);
+        assert!(
+            self_check.is_empty(),
+            "holder thread must not self-attribute: {self_check:?}"
+        );
+
+        gate.exit_b(tok);
+        assert!(super::snapshot_active_driver_holder_from(&gate, &bg_lane).is_empty());
     }
 }
