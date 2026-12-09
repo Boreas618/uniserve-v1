@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use super::vmm::{Protection, VirtualRange, import_descriptor};
 use crate::driver::{driver, in_context};
@@ -12,6 +13,64 @@ use crate::{
     DeviceId, DevicePtr, DeviceRange, Error, HandleType, PrimaryContext, Quiet, Result,
     ShareableHandle, reclaim,
 };
+
+/// Process-wide leaf serializer for host page-pinning CUDA calls (`cuMemHostRegister_v2`,
+/// `cuMemHostUnregister`, `cuMemHostAlloc`, `cuMemFreeHost`).
+///
+/// Lock order is strictly acyclic:
+/// `background_lane < capture_plan_gate < private::lock_device_window(device) < HOST_PIN_DRIVER_LOCK < driver_gate < CUDA driver locks`.
+///
+/// Unregistration and `cuMemFreeHost` never acquire `background_lane` (preventing allocation-vs-reclaim
+/// AB-BA deadlocks), while sharing `HOST_PIN_DRIVER_LOCK` outside `driver_gate` prevents multiple
+/// ranks dropping host slices simultaneously from piling up on Linux `mm->mmap_lock` + NVIDIA RM
+/// inside `driver_gate` (`active_b > 1`) and stalling foreground `collective_submit`.
+static HOST_PIN_DRIVER_LOCK: Mutex<()> = Mutex::new(());
+
+#[track_caller]
+fn enter_host_pin_op(tag: &'static str) -> impl Drop {
+    VirtualRange::enter_serialized(&HOST_PIN_DRIVER_LOCK, tag)
+}
+
+/// Non-destructively faults physical pages and installs PTEs for `[pointer, pointer + len)`
+/// BEFORE entering `background_lane`, `HOST_PIN_DRIVER_LOCK`, or `driver_gate`.
+///
+/// On Linux `memfd` mappings (e.g. `TransferServer` host transfers or calibration), newly extended
+/// pages are sparse holes until first fault; faulting them outside `driver_gate` prevents kernel
+/// page allocation and zero-fill from holding `driver_gate` across tens of milliseconds.
+/// When `read_only` is false, tries `MADV_POPULATE_WRITE` first so writable `memfd` pages allocate
+/// on the caller's NUMA node, falling back to `MADV_POPULATE_READ` when the underlying `mmap` is
+/// `PROT_READ` (e.g. read-only mappings registered via [`HostRegistration::new`] on GPUs whose
+/// driver reports `ReadOnlyHostRegisterSupported == 0`).
+fn prefault_host_range(pointer: *mut u8, len: usize, read_only: bool) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if read_only {
+            // SAFETY: `[pointer, pointer + len)` is a live mapping owned by the caller;
+            // `MADV_POPULATE_READ` is non-destructive and best-effort.
+            unsafe {
+                let _ = libc::madvise(pointer.cast(), len, libc::MADV_POPULATE_READ);
+            }
+        } else {
+            // SAFETY: `[pointer, pointer + len)` is a live mapping owned by the caller;
+            // `MADV_POPULATE_WRITE` is non-destructive and falls back to `MADV_POPULATE_READ`
+            // if the mapping is `PROT_READ`.
+            let status = unsafe { libc::madvise(pointer.cast(), len, libc::MADV_POPULATE_WRITE) };
+            if status != 0 {
+                // SAFETY: same live range; `MADV_POPULATE_READ` is non-destructive and best-effort.
+                unsafe {
+                    let _ = libc::madvise(pointer.cast(), len, libc::MADV_POPULATE_READ);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pointer, len, read_only);
+    }
+}
 
 /// Device storage owned by the worker.
 ///
@@ -82,11 +141,13 @@ impl Drop for LinearMemory {
             if reclaim::discarding() {
                 return Ok(());
             }
-            let _gate = crate::driver_gate::enter_driver_op("cuMemFree_v2");
-            in_context(context.raw(), |driver| {
+            let result = in_context(context.raw(), |driver| {
+                let _op = VirtualRange::enter_vmm_op("cuMemFree_v2");
                 // SAFETY: the allocation is owned and freed once.
                 driver.check(unsafe { driver.mem_free(address) }, "cuMemFree_v2")
-            })
+            });
+            std::thread::yield_now();
+            result
         });
     }
 }
@@ -108,7 +169,7 @@ impl DeviceAllocation {
 
         let mut address = 0;
         {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemAlloc_v2");
+            let _op = VirtualRange::enter_vmm_op("cuMemAlloc_v2");
             driver.check(
                 // SAFETY: the driver writes the base of a new allocation to the local
                 // `address`, in the context the guard made current.
@@ -327,7 +388,7 @@ impl PinnedBuffer {
 
         let mut pointer = std::ptr::null_mut();
         {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemHostAlloc");
+            let _op = enter_host_pin_op("cuMemHostAlloc");
             driver.check(
                 // SAFETY: the driver writes the base of a new host allocation to the
                 // local `pointer`.
@@ -356,7 +417,7 @@ impl PinnedBuffer {
             },
             "cuMemHostGetDevicePointer_v2",
         ) {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
+            let _op = enter_host_pin_op("cuMemFreeHost");
             // SAFETY: release the allocation we just created before propagating the error.
             let _ = unsafe { driver.mem_free_host(pointer.as_ptr().cast()) };
             return Err(error);
@@ -432,14 +493,16 @@ impl Drop for PinnedBuffer {
             if reclaim::discarding() {
                 return Ok(());
             }
-            let _gate = crate::driver_gate::enter_driver_op("cuMemFreeHost");
-            in_context(context.raw(), |driver| {
+            let result = in_context(context.raw(), |driver| {
+                let _op = enter_host_pin_op("cuMemFreeHost");
                 // SAFETY: `pointer.0` is owned and freed once without stripping pointer provenance.
                 driver.check(
                     unsafe { driver.mem_free_host(pointer.0.as_ptr().cast()) },
                     "cuMemFreeHost",
                 )
-            })
+            });
+            std::thread::yield_now();
+            result
         });
     }
 }
@@ -528,8 +591,13 @@ impl HostRegistration {
         let _guard = context.enter()?;
         let driver = driver()?;
 
+        let read_only = (flags & sys::CU_MEMHOSTREGISTER_READ_ONLY) != 0;
+        // Pre-fault backing host pages outside `background_lane`, `HOST_PIN_DRIVER_LOCK`, and
+        // `driver_gate` so sparse memfd allocations never hold `driver_gate` across OS page faults.
+        prefault_host_range(pointer.as_ptr(), bytes, read_only);
+
         let _bg = crate::driver_gate::enter_background("cuMemHostRegister_v2");
-        let _gate = crate::driver_gate::enter_driver_op("cuMemHostRegister_v2");
+        let _op = enter_host_pin_op("cuMemHostRegister_v2");
         driver.check(
             // SAFETY: the caller guarantees `[pointer, pointer + bytes)` is mapped and stays
             // mapped until unregistered. Pinning the whole range in one `cuMemHostRegister_v2`
@@ -567,14 +635,17 @@ impl Drop for HostRegistration {
             return;
         }
         let pointer = self.pointer.as_ptr();
-        let _gate = crate::driver_gate::enter_driver_op("cuMemHostUnregister");
         let _ = in_context(self.context.raw(), |driver| {
+            let _op = enter_host_pin_op("cuMemHostUnregister");
             // SAFETY: `pointer` was registered by this owner and is still mapped.
             driver.check(
                 unsafe { driver.mem_host_unregister(pointer.cast()) },
                 "cuMemHostUnregister",
             )
         });
+        // Cooperatively yield after releasing `driver_gate` and `HOST_PIN_DRIVER_LOCK` so tight
+        // slice-teardown loops (`HostMapping::drop`) let waiting collectives run between slices.
+        std::thread::yield_now();
     }
 }
 
@@ -790,17 +861,20 @@ impl PeerMapping {
         let mut handles = Vec::with_capacity(parts.len());
         for part in parts {
             let mut handle = 0;
-            driver.check(
-                // SAFETY: the part's base address is a live VMM mapping; the
-                // driver writes one new reference to its physical allocation.
-                unsafe {
-                    (driver.mem_retain_allocation_handle)(
-                        &mut handle,
-                        part.address() as *mut c_void,
-                    )
-                },
-                "cuMemRetainAllocationHandle",
-            )?;
+            {
+                let _op = VirtualRange::enter_vmm_op("cuMemRetainAllocationHandle");
+                driver.check(
+                    // SAFETY: the part's base address is a live VMM mapping; the
+                    // driver writes one new reference to its physical allocation.
+                    unsafe {
+                        (driver.mem_retain_allocation_handle)(
+                            &mut handle,
+                            part.address() as *mut c_void,
+                        )
+                    },
+                    "cuMemRetainAllocationHandle",
+                )?;
+            }
             range.adopt(handle);
             handles.push((handle, part.len()));
         }
@@ -873,5 +947,67 @@ impl From<&HostRegistration> for DeviceRange {
 impl From<&PeerMapping> for DeviceRange {
     fn from(mapping: &PeerMapping) -> Self {
         Self::new(DevicePtr::from_address(mapping.address()), mapping.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{enter_host_pin_op, prefault_host_range};
+
+    #[test]
+    fn host_pin_driver_op_serializes_concurrent_pin_and_unpin_ops() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..40 {
+                    let _op = enter_host_pin_op("cuMemHostUnregister");
+                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(now, Ordering::AcqRel);
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+        for w in workers {
+            w.join().ok();
+        }
+        assert_eq!(peak.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefault_host_range_handles_writable_and_read_only_mappings() {
+        let len = 64 * 1024;
+        // SAFETY: anonymous private mapping owned solely by this test and unmapped below.
+        let rw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(rw, libc::MAP_FAILED);
+        prefault_host_range(rw.cast::<u8>(), len, false);
+        prefault_host_range(rw.cast::<u8>(), len, true);
+        // SAFETY: `rw` was mapped with length `len` above.
+        unsafe {
+            assert_eq!(libc::mprotect(rw, len, libc::PROT_READ), 0);
+        }
+        // Must fall back cleanly from `MADV_POPULATE_WRITE` to `MADV_POPULATE_READ` on `PROT_READ`.
+        prefault_host_range(rw.cast::<u8>(), len, false);
+        // SAFETY: `rw` was mapped with length `len` above.
+        unsafe {
+            assert_eq!(libc::munmap(rw, len), 0);
+        }
     }
 }

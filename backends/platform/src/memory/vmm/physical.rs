@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::sync::{LazyLock, Mutex};
 
 use super::handle::{HandleType, ShareableHandle, allocation_granularity};
+use super::release::enter_vmm_driver_op;
 use crate::driver::driver;
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, PrimaryContext, Result, lock, reclaim};
@@ -121,7 +122,7 @@ impl PhysicalAllocation {
         let driver = driver()?;
         let mut handle = 0;
         {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
+            let _op = enter_vmm_driver_op("cuMemCreate");
             driver.check(
                 // SAFETY: the driver reads the borrowed properties and writes one fresh handle.
                 unsafe { driver.mem_create(&mut handle, bytes, &properties, 0) },
@@ -168,7 +169,7 @@ impl PhysicalAllocation {
         // in-process NVML window sampling so `nvml - created_bytes` never observes an uncounted
         // handle.
         {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
+            let _op = enter_vmm_driver_op("cuMemCreate");
             driver.check(
                 // SAFETY: the driver reads the borrowed properties and writes one
                 // handle to the local `handle`.
@@ -257,11 +258,13 @@ impl PhysicalAllocation {
         // Serialize `cuMemRelease` + `count_created` against in-process NVML window sampling so
         // `nvml.process_storage(device) - created_bytes(device)` never skews mid-release.
         let _local = crate::memory::private::lock_device_window(self.device);
-        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-        // SAFETY: the creating handle is this value's own reference, taken out
-        // above so that the drop releases nothing more; `cuMemRelease` needs no
-        // current context.
-        let released = driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease");
+        let released = {
+            let _op = enter_vmm_driver_op("cuMemRelease");
+            // SAFETY: the creating handle is this value's own reference, taken out
+            // above so that the drop releases nothing more; `cuMemRelease` needs no
+            // current context.
+            driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease")
+        };
         // As in the drop, the count follows the release attempt so that it
         // stays aligned with NVML.
         count_created(self.device, bytes, false);
@@ -297,13 +300,16 @@ impl Drop for PhysicalAllocation {
                 return Ok(());
             }
             let driver = driver()?;
-            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-            // SAFETY: the creating handle is this value's own reference,
-            // released once; `cuMemRelease` needs no current context.
-            let released = driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease");
+            let released = {
+                let _op = enter_vmm_driver_op("cuMemRelease");
+                // SAFETY: the creating handle is this value's own reference,
+                // released once; `cuMemRelease` needs no current context.
+                driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease")
+            };
             // As in `VirtualRange`'s teardown, the count follows the release
             // attempt so that it stays aligned with NVML.
             count_created(device, bytes, false);
+            std::thread::yield_now();
             released
         });
     }
