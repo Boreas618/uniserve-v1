@@ -325,23 +325,46 @@ impl Scheduler {
     /// Adds a bounded sliding window of active `Message::Bound` tail pages past each bound to
     /// `need` for every matching page size present in `classes`, keeping `Slabs::evacuate_tail`
     /// continuously fed without dumping thousands of blocks into a single-step burst.
+    ///
+    /// Queries only bound arenas that actually appear in `classes` and passes each page size's
+    /// sliding window cap to [`Allocator::tail_pages_past_bound_capped`] so scanning stops after
+    /// at most `window` unfixed pages per size (`O(window)` instead of scanning tens of thousands
+    /// of tail pages on every decode step).
     fn add_bound_tail_need(&self, need: &mut Places, classes: &[ClassRoom], horizon: u64) {
         for (bound_arena, bound_bytes) in self.active_bounds() {
-            let tail_counts = self
-                .allocator
-                .tail_pages_past_bound(bound_arena, bound_bytes);
-            if tail_counts.is_empty() {
+            let mut targets: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+            for class in classes {
+                for &(arena, page_bytes, align) in class.places.iter().map(|(size, _)| size) {
+                    if arena != bound_arena {
+                        continue;
+                    }
+                    let window = self.bound_tail_evac_window(bound_arena, page_bytes, horizon);
+                    if window == 0 {
+                        continue;
+                    }
+                    targets
+                        .entry(page_bytes)
+                        .and_modify(|(best_align, _)| {
+                            if align > *best_align {
+                                *best_align = align;
+                            }
+                        })
+                        .or_insert((align, window));
+                }
+            }
+            if targets.is_empty() {
                 continue;
             }
+            let size_caps: BTreeMap<u64, u64> = targets
+                .iter()
+                .map(|(&page_bytes, &(_, window))| (page_bytes, window))
+                .collect();
+            let tail_counts =
+                self.allocator
+                    .tail_pages_past_bound_capped(bound_arena, bound_bytes, &size_caps);
             for (page_bytes, count) in tail_counts {
-                let target_size = classes
-                    .iter()
-                    .flat_map(|class| class.places.iter().map(|(&size, _)| size))
-                    .filter(|&(arena, bytes, _)| arena == bound_arena && bytes == page_bytes)
-                    .max_by_key(|&(_, _, align)| align);
-                if let Some(size) = target_size {
-                    let window = self.bound_tail_evac_window(page_bytes, horizon);
-                    need.add(size, count.min(window));
+                if let Some(&(align, window)) = targets.get(&page_bytes) {
+                    need.add((bound_arena, page_bytes, align), count.min(window));
                 }
             }
         }
@@ -538,6 +561,19 @@ impl Scheduler {
             // Step 2 (steady state `free_pool == 0`, or active shrinking bound on `ro`): recycle
             // cold unheld cached blocks in `ro` via pure in-place LRU eviction (zero VMM calls).
             let evicted = self.evict_in(index, &ro_wanted, &ro_classes, completed);
+            if ro_bounded {
+                let returning_after = self.blocks.reserve.returning(index, completed);
+                let cross_wanted = self.bounded_cross_class_cell_need(
+                    index,
+                    ro,
+                    &ro_wanted,
+                    &ro_classes,
+                    &returning_after,
+                );
+                if !cross_wanted.is_empty() {
+                    let _ = self.evict_in(index, &cross_wanted, &ro_classes, completed);
+                }
+            }
             // Step 3: only if `ro` is not actively shrinking and has neither unheld cached blocks
             // nor in-flight returning frees (100% pinned by active requests) AND `rw` sits above
             // its high-watermark hysteresis band (enforced by verified `DualExpandPolicy`), shift
@@ -610,18 +646,103 @@ impl Scheduler {
     }
 
     /// Sliding per-size page window below a shrinking `Message::Bound` kept ready for periodic
-    /// `migrate(&[])` (`Slabs::evacuate_tail`): bounded to one modest host-offload wave
-    /// (`copy_budget / 8` bytes, clamped to `[horizon, 64]` pages) so large switch reclaims
-    /// replenish room incrementally as compaction advances instead of dumping thousands of blocks
-    /// into `pending_stores` in one step.
-    fn bound_tail_evac_window(&self, page_bytes: u64, horizon: u64) -> u64 {
-        const MAX_BOUND_TAIL_WINDOW_PAGES: u64 = 64;
+    /// `migrate(&[])` (`Slabs::evacuate_tail`): sized to `max(copy_budget / 8, part(arena))` bytes
+    /// (clamped to `[horizon, 1024]` pages) so large switch reclaims can free at least one whole
+    /// slab cell per wave (e.g. 99 Class-0 pages or 992 Class-2 pages in a 62 MiB cell) without
+    /// dumping tens of thousands of blocks into `pending_stores` in one step.
+    fn bound_tail_evac_window(&self, arena: u32, page_bytes: u64, horizon: u64) -> u64 {
+        const MAX_BOUND_TAIL_WINDOW_PAGES: u64 = 1024;
 
         let page = page_bytes.max(1);
-        let target_bytes = (self.policy.budget.copy_budget / 8).max(page);
+        let cell = self.part(arena);
+        let target_bytes = (self.policy.budget.copy_budget / 8).max(cell).max(page);
         let by_bytes = target_bytes / page;
         let min_pages = horizon.clamp(1, MAX_BOUND_TAIL_WINDOW_PAGES);
         by_bytes.clamp(min_pages, MAX_BOUND_TAIL_WINDOW_PAGES)
+    }
+
+    /// Computes whole-cell cross-class eviction demand on bounded immutable arena `ro` when one or
+    /// more lacking page sizes in `ro_wanted` have zero same-class unheld cached blocks (e.g. live
+    /// GDN snapshot pages stranded past `bound` while Class 0 holds gigabytes of cold prefix
+    /// cache). Evicts at least one full `part(ro)` cell's worth of blocks from the coarsest
+    /// unheld donor class(es) on `ro` (net of bytes already returning or demoting) so `Slabs` can
+    /// compact and convert a whole cell for the starved tail class.
+    fn bounded_cross_class_cell_need(
+        &self,
+        index: usize,
+        ro: u32,
+        ro_wanted: &Places,
+        ro_classes: &[ClassRoom],
+        returning: &Places,
+    ) -> Places {
+        const MAX_CROSS_CLASS_CELLS_PER_WAVE: u64 = 2;
+
+        let cell_bytes = self.part(ro).max(1);
+        let mut starved_bytes: u64 = 0;
+        for (&size @ (arena, page_bytes, _), &pages) in ro_wanted.iter() {
+            if arena != ro || pages == 0 {
+                continue;
+            }
+            let has_same_class_unheld = ro_classes.iter().any(|class| {
+                class.places.get(&size) > 0 && self.unheld_named_for_class(index, class.class) > 0
+            });
+            if !has_same_class_unheld {
+                starved_bytes = starved_bytes.saturating_add(pages.saturating_mul(page_bytes));
+            }
+        }
+        if starved_bytes == 0 {
+            return Places::default();
+        }
+
+        let target_cells = starved_bytes
+            .div_ceil(cell_bytes)
+            .clamp(1, MAX_CROSS_CLASS_CELLS_PER_WAVE);
+        let target_bytes = target_cells.saturating_mul(cell_bytes);
+        let returning_ro = returning.bytes().get(&ro).copied().unwrap_or(0);
+        let demoting_ro = self
+            .in_flight_eviction_demote_places_for_group(index)
+            .bytes()
+            .get(&ro)
+            .copied()
+            .unwrap_or(0);
+        let mut remaining_bytes = target_bytes
+            .saturating_sub(returning_ro)
+            .saturating_sub(demoting_ro);
+        if remaining_bytes == 0 {
+            return Places::default();
+        }
+
+        // Collect donor classes on `ro` that have unheld cached blocks, preferring coarser blocks
+        // first so emptying one whole slab cell takes the fewest evictions/copies.
+        let mut donors: Vec<(&ClassRoom, u64, u64)> = ro_classes
+            .iter()
+            .filter_map(|class| {
+                let unheld = self.unheld_named_for_class(index, class.class) as u64;
+                if unheld == 0 {
+                    return None;
+                }
+                let block_ro_bytes = class.places.bytes().get(&ro).copied().unwrap_or(0);
+                (block_ro_bytes > 0).then_some((class, unheld, block_ro_bytes))
+            })
+            .collect();
+        donors.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| (b.1.saturating_mul(b.2)).cmp(&(a.1.saturating_mul(a.2))))
+        });
+
+        let mut cross_wanted = Places::default();
+        for (donor, unheld, block_ro_bytes) in donors {
+            let blocks = remaining_bytes.div_ceil(block_ro_bytes).min(unheld);
+            if blocks == 0 {
+                continue;
+            }
+            cross_wanted.add_all(&donor.places, blocks);
+            remaining_bytes = remaining_bytes.saturating_sub(blocks.saturating_mul(block_ro_bytes));
+            if remaining_bytes == 0 {
+                break;
+            }
+        }
+        cross_wanted
     }
 
     /// Whether immutable arena `ro` is still waiting on initial or cross-layout post-switch
@@ -1085,7 +1206,7 @@ impl Scheduler {
 
     /// The context classes group `index` places pages of, with their pages per size and the
     /// blocks the next `horizon` steps may place; a class of none is left out.
-    fn class_rooms(&self, index: usize, horizon: usize) -> Vec<ClassRoom> {
+    pub(super) fn class_rooms(&self, index: usize, horizon: usize) -> Vec<ClassRoom> {
         let mut classes: Vec<u8> = self.arenas.contexts.clone();
         classes.sort_unstable();
         classes.dedup();

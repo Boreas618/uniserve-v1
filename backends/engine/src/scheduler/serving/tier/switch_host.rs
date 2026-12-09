@@ -1,19 +1,29 @@
 //! Event-driven temporary switch-host reload and detach state machine.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use hlse_core::serving::Input;
 use storage::Key;
 use storage::runtime::{self, OwnerId};
 
+use super::PendingCatalogue;
 use crate::scheduler::serving::StoreEnd;
 use crate::scheduler::{Listing, Scheduler};
 
 /// Upper bound on keys submitted in a single pre-detach Host->Device reload wave so each wave
 /// fits cleanly inside `copy_budget` and any slot page table.
 const MAX_RELOAD_WAVE_KEYS: usize = 64;
+
+/// Wall-clock budget for best-effort cold (non-`priority_shared`) pre-detach host reloads while
+/// live serving requests are active, preventing post-switch or rollback detach from stalling
+/// steady-state serving for tens of seconds.
+const ACTIVE_SERVING_COLD_RELOAD_BUDGET: Duration = Duration::from_millis(50);
+
+/// Maximum cold (non-`priority_shared`) host blocks submitted for pre-detach reload while live
+/// serving requests are active, bounding H2D traffic and `Request::Load` wave fanout.
+const MAX_ACTIVE_SERVING_COLD_RELOAD_BLOCKS: usize = 256;
 
 /// Event-driven Host->Device reload executed during `Message::DetachHost` before dropping
 /// temporary switch-time host regions, restoring surviving host-only prefix blocks (prioritizing
@@ -42,6 +52,8 @@ pub(in crate::scheduler) struct SwitchHostDetach {
     /// Remaining `Listing::Catalogue` completions before finalizing detach after reload so
     /// `Serving` learns every reloaded device block before `ForgetTier` drops the host tier.
     awaiting_catalogue: Option<usize>,
+    /// Cold (non-`priority_shared`) blocks submitted for reload during this detach.
+    cold_submitted: usize,
     reloaded: usize,
     skipped: usize,
     stopped_short: usize,
@@ -117,6 +129,7 @@ impl Scheduler {
             in_flight: HashMap::new(),
             pending_releases: 0,
             awaiting_catalogue: None,
+            cold_submitted: 0,
             reloaded: 0,
             skipped: 0,
             stopped_short: 0,
@@ -147,14 +160,42 @@ impl Scheduler {
         }
     }
 
+    /// Whether group `home` currently has at least one active serving request.
+    fn has_active_requests(&self, home: usize) -> bool {
+        self.requests
+            .homes
+            .iter()
+            .any(|(req, &group)| group == home && self.serving.view(req.0).is_some())
+    }
+
+    /// Whether cold (non-`priority_shared`) host-only snapshots and appended prefixes should be
+    /// reloaded on `Message::DetachHost`.
+    ///
+    /// Skips cold blocks when observed prefix sharing is negligible (`< 1%` hit rate) or when
+    /// live requests are actively serving with zero observed prefix hits (e.g. unique-prompt
+    /// workloads after switch promotion or rollback), while preserving full cold reload on idle
+    /// schedulers and genuine shared-prefix workloads (`>= 1%` hit rate).
+    fn should_reload_cold_on_detach(&self, home: usize) -> bool {
+        let stats = &self.obs.stats.prefix_cache_stats;
+        let hits = stats.base.hits.saturating_add(stats.host_hits);
+        let queries = stats.base.queries;
+        if queries > 0 {
+            hits.saturating_mul(100) >= queries
+        } else {
+            !self.has_active_requests(home) || hits > 0
+        }
+    }
+
     /// Collects host-tier blocks of `detaching` classes that are not currently resident on GPU in
     /// `home`, ordered with anchored shared-prefix overwritten snapshots first (`holders(anchor)
-    /// >= 2`), then ordinary overwritten `KeyForm::Snapshot` checkpoints, then appended KV blocks.
+    /// >= 2`), followed (when [`Self::should_reload_cold_on_detach`] holds) by ordinary
+    /// overwritten `KeyForm::Snapshot` checkpoints, then appended KV blocks.
     fn host_only_blocks_for_detach(
         &self,
         home: usize,
         detaching: &[u8],
     ) -> VecDeque<(u8, Key, bool)> {
+        let reload_cold = self.should_reload_cold_on_detach(home);
         let contexts = self.serving.contexts();
         let mut seen = HashSet::new();
         let mut shared_snapshots = Vec::new();
@@ -188,10 +229,10 @@ impl Scheduler {
                     });
                 if is_shared {
                     shared_snapshots.push((class, key, true));
-                } else {
+                } else if reload_cold {
                     snapshots.push((class, key, false));
                 }
-            } else {
+            } else if reload_cold {
                 prefixes.push((class, key, false));
             }
         }
@@ -212,12 +253,7 @@ impl Scheduler {
         rw_arena: u32,
         ro_arena: u32,
     ) -> u64 {
-        let has_active_requests = self
-            .requests
-            .homes
-            .iter()
-            .any(|(req, &group)| group == home && self.serving.view(req.0).is_some());
-        if !has_active_requests {
+        if !self.has_active_requests(home) {
             return 0;
         }
         let step_reserve: u64 = self
@@ -234,6 +270,37 @@ impl Scheduler {
             })
             .fold(0u64, u64::saturating_add);
         step_reserve.max(self.dual_low_watermark_bytes(rw_arena))
+    }
+
+    /// Bytes of free mutable-arena (`rw`) headroom reserved for active decode growth on group
+    /// `home` so best-effort cold pre-detach host reloads never starve live decode steps into
+    /// compaction stalls or preemptions. Returns `0` when no serving requests are active on `home`.
+    pub(super) fn switch_host_detach_rw_reserve(&self, home: usize, rw_arena: u32) -> u64 {
+        if !self.has_active_requests(home) {
+            return 0;
+        }
+        let horizon = self
+            .groups
+            .get(home)
+            .map_or(2, |group| group.config.queue_depth.max(1) + 1);
+        let step_reserve: u64 = self
+            .class_rooms(home, horizon)
+            .into_iter()
+            .map(|class| {
+                class
+                    .places
+                    .bytes()
+                    .get(&rw_arena)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_mul(class.demand)
+            })
+            .fold(0u64, u64::saturating_add);
+        if self.dual_pair(rw_arena).is_some() {
+            step_reserve.max(self.dual_steady_rw_headroom_bytes(rw_arena))
+        } else {
+            step_reserve
+        }
     }
 
     /// Drives the next Host->Device reload wave for an active [`SwitchHostDetach`], bounded by
@@ -270,6 +337,8 @@ impl Scheduler {
         let group_id = self.groups[home].id();
         let group_busy =
             self.groups[home].in_flight > 0 || self.exec.pending_carriers.contains_key(&group_id);
+        let has_active_requests = self.has_active_requests(home);
+        let now = self.clock.now();
 
         loop {
             let next = {
@@ -293,6 +362,33 @@ impl Scheduler {
             let Some((class, priority_shared)) = next else {
                 self.finish_switch_host_detach_loads();
                 return;
+            };
+
+            // Cap best-effort cold reloads by wall time and total block budget whenever live
+            // serving requests are active (`priority_shared` anchored snapshots stay exempt).
+            let cold_remaining = if !priority_shared && has_active_requests {
+                let Some(detach) = self.tier.detaching_host.as_mut() else {
+                    return;
+                };
+                let time_exceeded = now.saturating_duration_since(detach.started)
+                    >= ACTIVE_SERVING_COLD_RELOAD_BUDGET;
+                let rem =
+                    MAX_ACTIVE_SERVING_COLD_RELOAD_BLOCKS.saturating_sub(detach.cold_submitted);
+                if time_exceeded || rem == 0 {
+                    let mut kept = VecDeque::new();
+                    while let Some(item) = detach.queue.pop_front() {
+                        if item.2 {
+                            kept.push_back(item);
+                        } else {
+                            detach.stopped_short += 1;
+                        }
+                    }
+                    detach.queue = kept;
+                    continue;
+                }
+                rem
+            } else {
+                usize::MAX
             };
 
             let block_bytes = self.class_block_bytes(class).max(1);
@@ -329,7 +425,13 @@ impl Scheduler {
 
             let (rw_held, rw_cap) = self.allocator.usage(rw_arena);
             let rw_free = rw_cap.saturating_sub(rw_held);
-            if rw_free < block_bytes {
+            let rw_reserve = if priority_shared {
+                0
+            } else {
+                self.switch_host_detach_rw_reserve(home, rw_arena)
+            };
+            let rw_avail = rw_free.saturating_sub(rw_reserve);
+            if rw_avail < block_bytes {
                 // In dual-arena mode, a previous wave's `publish_block_if_dual` `Move` may still
                 // be draining `rw -> ro` on the active/pending carrier batch; wait for its `Freed`
                 // or batch completion before giving up on `class`.
@@ -340,13 +442,14 @@ impl Scheduler {
                 continue;
             }
 
-            let by_rw = usize::try_from(rw_free / block_bytes).unwrap_or(usize::MAX);
+            let by_rw = usize::try_from(rw_avail / block_bytes).unwrap_or(usize::MAX);
             let by_budget = usize::try_from(self.policy.budget.copy_budget / block_bytes)
                 .unwrap_or(usize::MAX)
                 .max(1);
             let limit = by_budget
                 .min(by_rw)
                 .min(by_ro)
+                .min(cold_remaining)
                 .min(max_blocks)
                 .min(MAX_RELOAD_WAVE_KEYS);
 
@@ -361,6 +464,9 @@ impl Scheduler {
                     if let Some((_, key, _)) = detach.queue.pop_front() {
                         wave.push(key);
                     }
+                }
+                if !priority_shared {
+                    detach.cold_submitted = detach.cold_submitted.saturating_add(wave.len());
                 }
             }
             if wave.is_empty() {
@@ -571,7 +677,13 @@ impl Scheduler {
                 .listing
                 .iter()
                 .filter(|listing| matches!(listing, Listing::Catalogue { .. }))
-                .count();
+                .count()
+                + self
+                    .tier
+                    .pending_catalogue
+                    .iter()
+                    .filter(|item| matches!(item, PendingCatalogue::Catalogue { .. }))
+                    .count();
             if let Some(detach) = self.tier.detaching_host.as_mut() {
                 detach.awaiting_catalogue = Some(prior_catalogues + 1);
             }

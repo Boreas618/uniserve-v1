@@ -2326,3 +2326,664 @@ fn live_relist_streams_large_catalogue_in_waves_and_delta_skips_known_blocks() {
     assert!(sched.blocks.evicts.pending_forgets.is_empty());
     assert_eq!(sched.blocks.catalogue.len(), 9_000);
 }
+
+/// Regression for `#1423(b)`: when a `Message::DemoteUnheld` host-tier `Request::Store` wave fails
+/// with `Completion::Shortage` (e.g. a saturated shared switch-host region), Wave 1 must fall back
+/// to direct GPU reclaim (`PoolRequest::Evict`) instead of leaving unheld blocks leaked in the GPU
+/// tail, and subsequent waves of that full class must fast-circuit directly to `PoolRequest::Evict`
+/// with zero redundant `PoolRequest::Store` RPCs.
+#[test]
+fn demote_unheld_falls_back_to_reclaim_on_host_shortage_and_fast_circuits_class() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    // Catalogue 70 unheld cold blocks (> 1 wave of `DEMOTE_UNHELD_WAVE_BLOCKS = 64`).
+    let keys: Vec<Key> = (1..=70u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+    assert_eq!(sched.blocks.catalogue.len(), 70);
+
+    let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(0, keys, demote_tx));
+    sched.pair.post().unwrap();
+
+    // Wave 1 (issued by `apply`) submits `Request::Store` for 64 keys; simulate a 100%-full host
+    // region (`Shortage`).
+    let wave1 = drain_requests(&mut pool);
+    let mut wave1_store_ids = Vec::new();
+    let mut wave1_stored_keys = 0usize;
+    for (id, req) in wave1 {
+        if let PoolRequest::Store {
+            keys,
+            tier: Medium::Host,
+            ..
+        } = req
+        {
+            wave1_stored_keys += keys.len();
+            wave1_store_ids.push(id);
+        }
+    }
+    assert_eq!(wave1_stored_keys, 64, "Wave 1 must submit 64 store keys");
+    for id in wave1_store_ids {
+        push_completion(&mut pool, id, Completion::Shortage { owner: None });
+    }
+
+    // Drain remaining waves: every Wave 1 key must fall back to `PoolRequest::Evict`, and the
+    // remaining 6 keys in Wave 2 must fast-circuit directly to `PoolRequest::Evict` with ZERO
+    // additional `PoolRequest::Store` submissions.
+    let mut total_evicted = 0usize;
+    let mut extra_stores = 0usize;
+    let mut replied = None;
+    for _ in 0..8 {
+        sched.step();
+        for (_, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Evict { keys } => total_evicted += keys.len(),
+                PoolRequest::Store { keys, .. } => extra_stores += keys.len(),
+                _ => {}
+            }
+        }
+        if let Ok(done) = demote_rx.try_recv() {
+            replied = Some(done);
+            break;
+        }
+    }
+    let done = replied.expect("DemoteUnheld must reply once all fallback evictions settle");
+    assert_eq!(done.blocks, 0);
+    assert_eq!(done.bytes, 0);
+    assert_eq!(
+        extra_stores, 0,
+        "full host class must fast-circuit remaining waves directly to Evict without extra Store RPCs"
+    );
+    assert_eq!(
+        total_evicted, 70,
+        "all 70 unheld tail blocks must fall back to GPU Evict instead of leaking in tail"
+    );
+    assert_eq!(
+        sched.blocks.catalogue.len(),
+        0,
+        "reclaimed unheld tail blocks must be removed from GPU catalogue"
+    );
+}
+
+/// Regressions for `#1423(c)` and `#1432(2)`:
+/// (a) On active serving workloads with `< 1%` prefix hit rate (e.g. `1 / 4000 = 0.025%`),
+///     `Message::DetachHost` must skip cold snapshots and prefixes completely (0 `Attach`/`Load`/`List`).
+/// (b) On active serving workloads with `>= 1%` hit rate, `DetachHost` respects `rw` active
+///     headroom reserve (`switch_host_detach_rw_reserve`), caps cold reloads to
+///     `MAX_ACTIVE_SERVING_COLD_RELOAD_BLOCKS`, and wave-streams large post-reload `Listing`
+///     completions (`> CATALOGUE_WAVE_KEYS`) without blocking a single step.
+#[test]
+fn detach_host_skips_cold_on_low_hit_rate_enforces_rw_reserve_and_streams_large_catalogue() {
+    // (a) Low hit rate (`0.025% < 1%`) with active request: cold blocks skip immediately.
+    let (mut sched, mut pool, _, _) = make_dual_hybrid_scheduler(32, 32);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let req = GenerationRequest {
+        request_id: ProtoRequestId(1),
+        trace: 0,
+        prompt_token_ids: vec![7; 24],
+        multimodal_inputs: MultimodalInputs::default(),
+        sampling: SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: CachePolicy {
+            read: false,
+            write: false,
+            ..CachePolicy::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(req)),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.admit();
+    assert!(sched.serving.view(1).is_some());
+    let _ = drain_requests(&mut pool);
+
+    // Record `0.025%` prefix hit rate (`1 / 4000`).
+    sched.obs.stats.prefix_cache_stats.base.queries = 4_000;
+    sched.obs.stats.prefix_cache_stats.base.hits = 1;
+
+    let cold_snap = Key([0xA1; 32]);
+    let cold_pref = Key([0xA2; 32]);
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(cold_snap, 1, 16, 0, 0, 1), (cold_pref, 0, 16, 0, 0, 1)],
+    );
+
+    let (detach_tx, detach_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DetachHost(vec![0, 1], detach_tx));
+    sched.step();
+    assert_eq!(
+        detach_rx.try_recv(),
+        Ok(()),
+        "DetachHost must reply immediately when hit rate < 1% skips all cold host blocks"
+    );
+    let post = drain_requests(&mut pool);
+    assert!(
+        !post.iter().any(|(_, r)| matches!(
+            r,
+            PoolRequest::Attach { .. } | PoolRequest::Load { .. } | PoolRequest::List
+        )),
+        "0.025% hit rate DetachHost must emit zero Attach/Load/List requests: {post:?}"
+    );
+    assert!(
+        sched.serving.contexts().tier_blocks().next().is_none(),
+        "detached host tier blocks must be forgotten"
+    );
+
+    // (b) High hit rate (`50%`) with active request: `rw_reserve > 0` blocks cold reload when
+    // `rw_free <= rw_reserve`, and when `rw` has room, large post-reload `Listing` (> 4096)
+    // streams across `PendingCatalogue` waves before replying to `DetachHost`.
+    let (mut sched2, mut pool2, _, stamped2) = make_dual_hybrid_scheduler(32, 32);
+    finish_listing(&mut sched2, &mut pool2, Vec::new());
+
+    let (tx2, rx2) = crossbeam_channel::bounded(1);
+    sched2.apply(Message::AttachHost(vec![0], None, tx2));
+    sched2.step();
+    assert_eq!(rx2.try_recv(), Ok(()));
+
+    let req2 = GenerationRequest {
+        request_id: ProtoRequestId(2),
+        trace: 0,
+        prompt_token_ids: vec![9; 24],
+        multimodal_inputs: MultimodalInputs::default(),
+        sampling: SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: CachePolicy {
+            read: false,
+            write: false,
+            ..CachePolicy::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched2.apply(Message::AddRequest(
+        Request::Generation(Box::new(req2)),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    for _ in 0..4 {
+        sched2.step();
+        let batch = drain_requests(&mut pool2);
+        let mut progressed = false;
+        for (id, req) in batch {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool2, id, Completion::Attached { slot: 0 });
+                    progressed = true;
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                            .iter()
+                            .flat_map(|&(class, through)| {
+                                (0..through).map(move |at| {
+                                    (
+                                        class,
+                                        at,
+                                        vec![Page {
+                                            arena: 0,
+                                            offset: u64::from(at) * DUAL_SEG,
+                                            bytes: DUAL_SEG,
+                                        }],
+                                    )
+                                })
+                            })
+                            .collect();
+                        push_completion(
+                            &mut pool2,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                    progressed = true;
+                }
+                PoolRequest::Instance | PoolRequest::Lease { .. } => {
+                    push_completion(&mut pool2, id, Completion::Done);
+                    progressed = true;
+                }
+                _ => {}
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    assert!(sched2.serving.view(2).is_some());
+    assert!(sched2.switch_host_detach_rw_reserve(0, 0) > 0);
+    sched2.obs.stats.prefix_cache_stats.base.queries = 1_000;
+    sched2.obs.stats.prefix_cache_stats.base.hits = 500;
+
+    let hot_pref = Key([0xB1; 32]);
+    sched2.apply(Message::Relist);
+    finish_listing(&mut sched2, &mut pool2, vec![(hot_pref, 0, 16, 0, 0, 1)]);
+
+    let (detach_tx2, detach_rx2) = crossbeam_channel::bounded(1);
+    sched2.apply(Message::DetachHost(vec![0], detach_tx2));
+    sched2.step();
+
+    let mut reqs2 = drain_requests(&mut pool2);
+    let temp_owner = reqs2
+        .iter()
+        .find_map(|(id, req)| match *req {
+            PoolRequest::Attach { owner, .. } => {
+                push_completion(&mut pool2, *id, Completion::Attached { slot: 1 });
+                Some(owner)
+            }
+            _ => None,
+        })
+        .expect("50% hit rate DetachHost attaches temporary reload owner");
+    sched2.step();
+    reqs2.extend(drain_requests(&mut pool2));
+    let load_id = reqs2
+        .iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Load { owner, keys, .. }
+                if *owner == temp_owner && *keys == vec![hot_pref] =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("50% hit rate DetachHost reloads hot_pref");
+    push_completion(
+        &mut pool2,
+        load_id,
+        Completion::Copy {
+            group: GroupId(0),
+            keys: vec![hot_pref],
+            from: Vec::new(),
+            to: Vec::new(),
+            encodings: None,
+            parts: Vec::new(),
+        },
+    );
+    sched2.step();
+    let _ = drain_requests(&mut pool2);
+    sched2.apply(Message::Submit(vec![PoolRequest::Finish {
+        copy: load_id,
+        ok: true,
+        after: Vec::new(),
+    }]));
+    sched2.step();
+    let finish_id = drain_requests(&mut pool2)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::Finish { .. }).then_some(id))
+        .expect("Finish submitted");
+    push_completion(&mut pool2, finish_id, Completion::Loaded);
+    sched2.step();
+    flush_stamped(&mut sched2, &stamped2);
+    let rel_id = drain_requests(&mut pool2)
+        .into_iter()
+        .find_map(|(id, req)| {
+            matches!(req, PoolRequest::Release { owner, .. } if owner == temp_owner).then_some(id)
+        })
+        .expect("Release submitted");
+    push_completion(&mut pool2, rel_id, Completion::Done);
+    sched2.step();
+    let post_rel = drain_requests(&mut pool2);
+    let list_id = post_rel
+        .iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(*id))
+        .expect("post-reload List submitted");
+
+    // Answer with `9,000 > 2 * CATALOGUE_WAVE_KEYS (8192)` keys: must stream via
+    // `PendingCatalogue` across multiple scheduler steps (not synchronously blocking one step)
+    // and finalize `DetachHost` ONLY once the final wave completes.
+    let mut large_listing: Vec<(Key, u8, u16, u8, u64, u64)> = (0..9_000u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            (Key(raw), 0, 16, 0, 1, 0)
+        })
+        .collect();
+    large_listing[0] = (hot_pref, 0, 16, 0, 1, 1);
+    push_completion(
+        &mut pool2,
+        list_id,
+        Completion::Listing {
+            keys: large_listing,
+        },
+    );
+    sched2.step();
+    assert!(
+        sched2.tier.has_pending_catalogue(),
+        "9,000-key post-reload DetachHost listing must remain wave-streamed after 1 step"
+    );
+    assert!(
+        detach_rx2.try_recv().is_err(),
+        "DetachHost must wait until wave-streamed post-reload catalogue finishes all waves"
+    );
+    let mut finalized = false;
+    for _ in 0..8 {
+        sched2.step();
+        if detach_rx2.try_recv().is_ok() {
+            finalized = true;
+            break;
+        }
+    }
+    assert!(
+        finalized,
+        "wave-streamed post-reload catalogue must finalize DetachHost cleanly"
+    );
+    assert!(
+        !sched2.tier.has_pending_catalogue(),
+        "post-reload catalogue must drain cleanly"
+    );
+    assert!(sched2.blocks.catalogue.id_of(&hot_pref).is_some());
+}
+
+/// Regression for `#1441` T4: on a bounded dual-arena `kv_ro` with mixed page sizes (`SMALL = 1/4`
+/// cell for Class 0, `CELL = 1` whole cell for Class 1), when a live Class-1 page is stranded past
+/// `bound` and Class 1 has zero unheld blocks while Class 0 holds cold unheld cache, `refill()`
+/// must evict at least one whole cell (`CELL / SMALL = 4` blocks) from Class 0 so `Slabs` can
+/// compact and free a whole cell for Class 1, without double-evicting while that wave returns.
+#[test]
+fn bounded_immutable_evicts_cross_class_whole_cell_when_tail_class_has_no_unheld() {
+    const CELL: u64 = 16 * 1024;
+    const SMALL: u64 = 4 * 1024;
+
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: CELL,
+                part_bytes: CELL,
+                reserved: 0,
+                units: 8,
+                limit: 32,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: CELL,
+                part_bytes: CELL,
+                reserved: 0,
+                units: 8,
+                limit: 32,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(SMALL, 64)],
+            },
+            Class {
+                units: 1,
+                host: None,
+                tensors: [1; 32],
+                encoding: [1; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(CELL, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0, 1], vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 8), (1, 8), (2, 4)],
+        segments: vec![
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+        ],
+        limits: vec![32, 32, 4],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(storage::runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.kv_cache = Some(KvCacheConfig {
+        block_size: NonZeroU32::new(16),
+        host_tier: false,
+        ..KvCacheConfig::default()
+    });
+    cap.cache_groups = vec![
+        (ContextPolicy::append(), 16),
+        (ContextPolicy::overwrite(), 16),
+    ];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+        Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+        Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+        Shape::decode(16, true),
+        Shape::decode(16, false),
+    ]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let executor = TestExecutor::default();
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits {
+            features: GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(executor),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("mixed-size dual hybrid scheduler builds on CPU");
+
+    // Catalogue 10 unheld cold Class-0 blocks and ZERO unheld Class-1 blocks.
+    let class0_keys: Vec<Key> = (1..=10u8).map(|i| Key([i; 32])).collect();
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        class0_keys.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+    assert_eq!(sched.unheld_named_for_class(0, 0), 10);
+    assert_eq!(sched.unheld_named_for_class(0, 1), 0);
+
+    // Admit one active running request so `refill_group()` runs `refill_immutable()` with live
+    // decode demand (Class 0 demand = 1 block, Class 1 demand = 1 block + 1 stranded tail page).
+    let active_req = GenerationRequest {
+        request_id: ProtoRequestId(1),
+        trace: 0,
+        prompt_token_ids: vec![7; 32],
+        multimodal_inputs: MultimodalInputs::default(),
+        sampling: SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: CachePolicy {
+            read: false,
+            write: false,
+            ..CachePolicy::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(active_req)),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.admit();
+    let _ = drain_requests(&mut pool);
+
+    // Populate `kv_ro` (arena 1, 8 cells): fill cells 0..4 below `bound = 4 * CELL` with 16
+    // SMALL pages (Class 0, leaving 1 free SMALL slot if needed? Fill all 16 slots so no free
+    // cells remain below `bound`), and place 1 live Class-1 `CELL` page at offset `5 * CELL`
+    // strictly past `bound`.
+    let mut held_pages: Vec<Page> = (0..16u64)
+        .map(|i| Page {
+            arena: 1,
+            offset: i * SMALL,
+            bytes: SMALL,
+        })
+        .collect();
+    held_pages.push(Page {
+        arena: 1,
+        offset: 5 * CELL,
+        bytes: CELL,
+    });
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(held_pages),
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    let _ = drain_requests(&mut pool);
+
+    // Activate shrinking bound on `kv_ro` (`8 -> 4` cells): Class 1 has 1 live page past `bound`
+    // and ZERO unheld Class-1 blocks; Class 0 has 10 unheld cold blocks.
+    let (bound_tx, _bound_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Bound(
+        1,
+        4,
+        Instant::now() + std::time::Duration::from_secs(30),
+        false,
+        bound_tx,
+    ));
+    let _ = drain_requests(&mut pool);
+
+    // Wave 1: cross-class whole-cell fallback must evict at least 1 whole cell (`CELL / SMALL = 4`
+    // blocks) of Class 0 to free room for Class 1's stranded tail page!
+    sched.refill();
+    sched.flush_evicts();
+    sched.pair.post().unwrap();
+    let wave1_evicted: usize = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(_, r)| match r {
+            PoolRequest::Evict { keys } => Some(keys.len()),
+            _ => None,
+        })
+        .sum();
+    assert!(
+        wave1_evicted >= 4,
+        "cross-class bounded refill must evict at least 1 whole cell (4 Class-0 blocks) for starved Class-1 tail page, got {wave1_evicted}"
+    );
+
+    // Wave 2 immediately after (while Wave 1 evictions are still returning): must NOT
+    // double-evict another full cell on top of the returning Class-0 blocks.
+    sched.refill();
+    sched.flush_evicts();
+    sched.pair.post().unwrap();
+    let wave2_evicted: usize = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(_, r)| match r {
+            PoolRequest::Evict { keys } => Some(keys.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        wave2_evicted, 0,
+        "second refill must not double-evict while Wave 1's cross-class cell is still returning"
+    );
+}
