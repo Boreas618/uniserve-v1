@@ -476,3 +476,54 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
     assert_eq!(sched.refusals(), 1);
     assert!(sched.check_invariants().is_ok());
 }
+
+#[test]
+fn scheduler_tracks_more_than_256_concurrent_requests_accurately() {
+    let budget = Budget {
+        tokens: 512,
+        requests: 512,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    let mut sched = Scheduler::new(2, budget, 1);
+    let total: u64 = 300;
+    for id in 1..=total {
+        sched.take(Input::Demand {
+            request: id,
+            pending: 1,
+        });
+    }
+    // Schedule boundary requests across 64-bit word boundaries (1, 64, 65, 256, 257, 300) and
+    // leave the rest ready; the scheduled ones reset idle while unscheduled ones advance toward
+    // the stall bound.
+    let picked: Vec<(RequestId, u32)> =
+        vec![(1, 1), (64, 1), (65, 1), (256, 1), (257, 1), (300, 1)];
+    sched.dispatch(|requests, groups| named(requests, groups, &[(0, &picked)]));
+    assert!(matches!(
+        drain(&mut sched).as_slice(),
+        [Output::Launch(launch)] if launch.batch().work.len() == picked.len()
+    ));
+    assert!(sched.check_invariants().is_ok());
+
+    // Restate the scheduled requests and pass over all others once more: request 2 (smallest
+    // unscheduled ready id) stalls, whereas request 1 was just scheduled so it does not.
+    for &(id, _) in &picked {
+        sched.take(Input::Demand {
+            request: id,
+            pending: 1,
+        });
+    }
+    sched.dispatch(|requests, groups| named(requests, groups, &[(0, &[(300, 1)])]));
+    let outputs = drain(&mut sched);
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            Output::Fault(Fault::Stalled {
+                request: 2,
+                steps: 2
+            })
+        )),
+        "expected smallest unscheduled request 2 to stall: {outputs:?}"
+    );
+    assert!(sched.check_invariants().is_ok());
+}

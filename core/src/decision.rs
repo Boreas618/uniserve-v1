@@ -275,6 +275,37 @@ impl<'s> Brand<'s> {
         Candidates { views: lent_views, brand: self.copy() }
     }
 
+    /// Lends `views` as candidates of this decision from a borrowed slice without taking
+    /// ownership of a `Vec`: candidate `i` is `views[i]`, at index `i`.
+    pub fn lease_from_slice<T: Copy>(&self, views: &[T]) -> (res: Candidates<'s, T>)
+        ensures
+            res@.len() == views@.len(),
+            forall|i: int| 0 <= i < views@.len() ==> {
+                &&& (#[trigger] res@[i]).0 as int == i
+                &&& res@[i].1 == views@[i]
+            },
+    {
+        let total = views.len();
+        let mut lent_views: Vec<(usize, T)> = Vec::with_capacity(total);
+        let mut i: usize = 0;
+        while i < total
+            invariant
+                i <= total,
+                total == views@.len(),
+                lent_views@.len() == i,
+                forall|j: int| 0 <= j < i ==> {
+                    &&& (#[trigger] lent_views@[j]).0 as int == j
+                    &&& lent_views@[j].1 == views@[j]
+                },
+            decreases total - i,
+        {
+            lent_views.push((i, views[i]));
+            i += 1;
+        }
+
+        Candidates { views: lent_views, brand: self.copy() }
+    }
+
     /// The index of the candidate `pick` names, in the set it was lent in. Only a pick of this
     /// decision is accepted: the brand makes any other a type error.
     pub fn integer<T>(&self, pick: Pick<'s, T>) -> (res: usize)
@@ -361,63 +392,41 @@ impl<'s, T> Candidates<'s, T> {
         let ghost lent = self@;
         let mut by = by;
         let brand = self.brand;
-        let mut views = self.views;
-
-        // Taken from the back, then put back in order.
-        let mut held_reversed: Vec<(usize, T)> = Vec::new();
-        let mut rest_reversed: Vec<(usize, T)> = Vec::new();
-        while views.len() > 0
+        let total = self.views.len();
+        let mut held: Vec<(usize, T)> = Vec::new();
+        let mut rest: Vec<(usize, T)> = Vec::new();
+        let mut iter = self.views.into_iter();
+        proof {
+            assert(lent.subrange(0, lent.len() as int) =~= lent);
+        }
+        while held.len() + rest.len() < total
             invariant
                 forall|view: &T| by.requires((view,)),
-                views@.len() + held_reversed@.len() + rest_reversed@.len() == lent.len(),
-                views@ == lent.subrange(0, views@.len() as int),
-                forall|k: int| 0 <= k < held_reversed@.len() ==>
-                    lent.contains(#[trigger] held_reversed@[k]),
-                forall|k: int| 0 <= k < rest_reversed@.len() ==>
-                    lent.contains(#[trigger] rest_reversed@[k]),
-            decreases views@.len(),
+                iter.obeys_prophetic_iter_laws(),
+                total == lent.len(),
+                held@.len() + rest@.len() <= lent.len(),
+                iter.remaining() =~= lent.subrange((held@.len() + rest@.len()) as int, lent.len() as int),
+                forall|k: int| 0 <= k < held@.len() ==>
+                    lent.contains(#[trigger] held@[k]),
+                forall|k: int| 0 <= k < rest@.len() ==>
+                    lent.contains(#[trigger] rest@[k]),
+            decreases total - (held@.len() + rest@.len()),
         {
-            let ghost last = views@.len() - 1;
-            if let Some((index, view)) = views.pop() {
+            let ghost idx = (held@.len() + rest@.len()) as int;
+            if let Some((index, view)) = iter.next() {
                 proof {
-                    assert(lent[last] == (index, view));
+                    assert(lent[idx] == (index, view));
+                    assert(lent.contains((index, view)));
                 }
                 if by(&view) {
-                    held_reversed.push((index, view));
+                    held.push((index, view));
                 } else {
-                    rest_reversed.push((index, view));
+                    rest.push((index, view));
                 }
             }
         }
 
-        let held = Self::reversed(held_reversed);
-        let rest = Self::reversed(rest_reversed);
         (Candidates { views: held, brand: brand.copy() }, Candidates { views: rest, brand })
-    }
-
-    /// `views` in reverse order.
-    fn reversed(views: Vec<(usize, T)>) -> (res: Vec<(usize, T)>)
-        ensures
-            res@.len() == views@.len(),
-            forall|k: int| 0 <= k < res@.len() ==>
-                #[trigger] res@[k] == views@[views@.len() - 1 - k],
-    {
-        let ghost from = views@;
-        let mut views = views;
-        let mut res: Vec<(usize, T)> = Vec::with_capacity(views.len());
-        while views.len() > 0
-            invariant
-                views@.len() + res@.len() == from.len(),
-                views@ == from.subrange(0, views@.len() as int),
-                forall|k: int| 0 <= k < res@.len() ==>
-                    #[trigger] res@[k] == from[from.len() - 1 - k],
-            decreases views@.len(),
-        {
-            if let Some(entry) = views.pop() {
-                res.push(entry);
-            }
-        }
-        res
     }
 }
 
@@ -479,5 +488,20 @@ mod tests {
         });
 
         assert_eq!(indices, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn lease_from_slice_borrows_views_and_preserves_indices() {
+        let requests = vec![10_u64, 20, 30, 40];
+        let picked: Vec<u64> = Brand::new(|brand| {
+            let candidates = brand.lease_from_slice(&requests);
+            candidates
+                .split()
+                .into_iter()
+                .filter(|(_, view)| *view >= 20)
+                .map(|(pick, _)| requests[brand.integer(pick)])
+                .collect()
+        });
+        assert_eq!(picked, [20, 30, 40]);
     }
 }
