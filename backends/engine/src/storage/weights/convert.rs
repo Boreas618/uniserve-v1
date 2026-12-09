@@ -263,10 +263,16 @@ mod tests {
         let device = DeviceId(0);
         let mut launch = testkit::serving::launch();
         launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
-        let compiler =
-            crate::modules::kernels::start(&launch, false, crate::modules::kernels::environment)
-                .unwrap()
-                .expect("a start of devices makes a compiler");
+        let source_scope = ops::SourceScope::new();
+        let _source_guard = source_scope.enter();
+        let compiler = crate::modules::kernels::start_in(
+            &source_scope,
+            &launch,
+            false,
+            crate::modules::kernels::environment,
+        )
+        .unwrap()
+        .expect("a start of devices makes a compiler");
         let sources = crate::modules::sources(&launch.engine_config.builtins, None, None).unwrap();
         let converter = Converter::new(&compiler, &sources, device).unwrap();
         let stream = Stream::with_least_priority(device).unwrap();

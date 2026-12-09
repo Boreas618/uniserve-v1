@@ -57,7 +57,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 
 use hlse::probe::Function;
@@ -250,11 +250,7 @@ struct Instances {
     numbers: HashMap<(String, String), u32>,
 }
 
-/// Where the spans of the process's stamps go: the probe runtime's queue.
-pub(crate) type Sink = fn(Closed);
-
-/// Shared callable span sink supporting both per-slot closures (e.g. `Arc<Probing>::close`) and
-/// legacy function-pointer sinks.
+/// Shared callable span sink delivering closed device spans to the owning [`crate::probes::Probing`].
 type DynSink = Arc<dyn Fn(Closed) + Send + Sync>;
 
 type CalibratorWorker = (
@@ -262,11 +258,9 @@ type CalibratorWorker = (
     JoinHandle<()>,
 );
 
-/// Range markers for a set of devices and the probe points each generation places.
-///
-/// Can be owned explicitly per `EpochSlot` via [`Markers::new`] or shared through the
-/// process-default [`Markers::install`] / [`Markers::installed`] singleton during staged
-/// migration. Dropping an owned [`Markers`] stops and joins its background calibration thread.
+/// Range markers for a set of devices and the probe points each generation places, owned per
+/// `Engine` / `EpochSlot`. Dropping a [`Markers`] stops and joins its background calibration
+/// thread.
 pub(crate) struct Markers {
     /// Per-device marker resources; newly added devices (such as layout expansions) install
     /// incrementally.
@@ -295,24 +289,7 @@ impl Drop for Markers {
     }
 }
 
-static MARKERS: OnceLock<Arc<Markers>> = OnceLock::new();
-
-/// The profiler of a context on `stream` that captures a forward of generation `generation`
-/// replayed on `replay`: the process's markers with the generation's points while the stream
-/// captures, because a graph is what runs them at every step; none for a forward run once, a
-/// generation that places no point or a process without markers.
-///
-/// A runner gives the result to `ops::Context::set_profiler` before it runs the forward it
-/// captures.
-pub(crate) fn profiler(
-    stream: &Stream,
-    replay: &Stream,
-    generation: u64,
-) -> Option<Arc<dyn ops::Profiler>> {
-    MARKERS.get()?.profiler(stream, replay, generation)
-}
-
-/// The profiler of one capture: the process's markers, with the capture's generation's points.
+/// The profiler of one capture: the slot's markers, with the capture's generation's points.
 struct Capture {
     markers: Arc<Markers>,
     /// The handle of the stream the captured graph is replayed on, whose step cell its stamps
@@ -403,18 +380,11 @@ fn install_missing<I, T>(
 
 impl Markers {
     /// Creates an isolated [`Markers`] instance owning per-device buffers for `kernels` and
-    /// delivering completed spans to `sink`, without touching the process-global singleton.
+    /// delivering completed spans to `sink`.
     ///
     /// # Errors
     ///
     /// Fails when a device cannot allocate its marker buffers.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to per-slot EpochSlot ownership in post-Wave-2 convergence"
-        )
-    )]
     pub(crate) fn new(
         kernels: Vec<(DeviceId, Kernels)>,
         sink: Arc<dyn Fn(Closed) + Send + Sync>,
@@ -435,44 +405,6 @@ impl Markers {
             DeviceMarkers::new,
         )?;
         Ok(markers)
-    }
-
-    /// Installs or extends the process's markers on every device of `kernels`, each with its
-    /// loaded stamp and clock modules (`sequence/range_marker` of `builtin-kernels`), handing the
-    /// spans of their stamps to `sink`. Devices already installed in this process reuse their
-    /// existing buffers without duplicating GPU allocations, while new devices (for example when
-    /// a successor epoch slot expands to more GPUs) are installed incrementally. A graph captured
-    /// from here on carries the points its generation places ([`profiler`]).
-    ///
-    /// # Errors
-    ///
-    /// Fails when a newly installed device cannot allocate its buffers.
-    pub(crate) fn install(kernels: Vec<(DeviceId, Kernels)>, sink: Sink) -> Result<Arc<Self>> {
-        let dyn_sink: DynSink = Arc::new(sink);
-        let markers = Arc::clone(MARKERS.get_or_init(|| {
-            Arc::new(Self {
-                devices: RwLock::new(BTreeMap::new()),
-                install_gate: Mutex::new(()),
-                points: Mutex::new(BTreeMap::new()),
-                instances: Mutex::default(),
-                recording: AtomicBool::new(false),
-                sink: RwLock::new(Arc::clone(&dyn_sink)),
-                calibrator: Mutex::new(None),
-            })
-        }));
-        *markers.sink.write().unwrap_or_else(PoisonError::into_inner) = dyn_sink;
-        install_missing(
-            &markers.devices,
-            &markers.install_gate,
-            kernels,
-            DeviceMarkers::new,
-        )?;
-        Ok(markers)
-    }
-
-    /// The process's markers, once installed.
-    pub(crate) fn installed() -> Option<&'static Arc<Self>> {
-        MARKERS.get()
     }
 
     /// Returns an [`ops::Profiler`] bound to this [`Markers`] instance for a capture on `stream`
@@ -502,10 +434,6 @@ impl Markers {
     /// Releases the dedicated step cell and any unclosed step state tracked for `stream` on
     /// `device` when a runner stream is destroyed, preventing cell exhaustion and `CUstream`
     /// handle ABA reuse.
-    #[expect(
-        dead_code,
-        reason = "wired to Cuda::drop in runner/graphs/update.rs in post-Wave-2 convergence"
-    )]
     pub(crate) fn unregister_stream(&self, device: DeviceId, stream: usize) {
         if let Ok(markers) = self.device(device) {
             markers.unregister_stream(stream);

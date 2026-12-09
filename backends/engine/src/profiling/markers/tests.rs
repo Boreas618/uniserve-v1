@@ -195,17 +195,14 @@ fn owned_markers_isolate_points_and_unregister_stream_clears_abandoned_state() {
     assert!(open_steps.contains_key(&12));
 }
 
-/// Repeated `Markers::install` calls in co-resident epoch slots return the same process-wide
-/// `Markers` singleton without failing on the second slot.
+/// Calling [`Markers::unregister_stream`] on a device without markers is a safe no-op, while
+/// distinct owned [`Markers::new`] instances remain completely independent.
 #[test]
-fn markers_install_is_idempotent_across_co_resident_slots() {
-    let first = Markers::install(Vec::new(), collect).expect("first slot install succeeds");
-    let second = Markers::install(Vec::new(), collect).expect("second slot install succeeds");
-    assert!(Arc::ptr_eq(&first, &second));
-    assert!(
-        Markers::installed().is_some_and(|installed| Arc::ptr_eq(installed, &first)),
-        "Markers::installed() must expose the shared process singleton"
-    );
+fn owned_markers_unregister_stream_is_isolated_and_safe_without_device() {
+    let first = Markers::new(Vec::new(), Arc::new(collect)).expect("first markers succeeds");
+    let second = Markers::new(Vec::new(), Arc::new(collect)).expect("second markers succeeds");
+    assert!(!Arc::ptr_eq(&first, &second));
+    first.unregister_stream(DeviceId(0), 0x100);
 }
 
 /// Multi-slot device installation reuses existing per-device resources across same-layout and
@@ -440,7 +437,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     const ROWS: usize = 4;
     const HIDDEN: usize = 64;
     let device = DeviceId(0);
-    let markers = Markers::install(vec![(device, kernels(device))], collect).unwrap();
+    let markers = Markers::new(vec![(device, kernels(device))], Arc::new(collect)).unwrap();
     let points: BTreeSet<String> = [
         "kernel::elementwise_binary".to_owned(),
         "toy::Layer::forward".to_owned(),
@@ -484,7 +481,7 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
 
     // A forward run once carries no stamp, and a generation that places none neither.
     let stream = Stream::with_least_priority(device).unwrap();
-    assert!(profiler(&stream, &stream, 1).is_none());
+    assert!(markers.profiler(&stream, &stream, 1).is_none());
 
     // The capture, on a stream of its own beside the one the graph replays on.
     let beside = Stream::with_least_priority(device).unwrap();
@@ -497,8 +494,8 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
     let context = ops::Context::new(0, beside.clone(), generation, region.lease());
     context.record_launches();
     let capture = platform::Capture::begin(&beside, platform::CaptureMode::Relaxed).unwrap();
-    assert!(profiler(&beside, &stream, 2).is_none());
-    context.set_profiler(profiler(&beside, &stream, 1));
+    assert!(markers.profiler(&beside, &stream, 2).is_none());
+    context.set_profiler(markers.profiler(&beside, &stream, 1));
     {
         let _guard = context.enter();
         forward(

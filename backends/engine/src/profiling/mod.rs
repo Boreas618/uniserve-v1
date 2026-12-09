@@ -114,23 +114,6 @@ pub(crate) fn forward_stats(
     blocking: &mut Calls,
     forwards: (u64, u64),
     step_us: u64,
-) -> Option<proto::report::ForwardStats> {
-    forward_stats_with_markers(
-        device,
-        blocking,
-        forwards,
-        step_us,
-        markers::Markers::installed().map(std::sync::Arc::as_ref),
-    )
-}
-
-/// Same as [`forward_stats`], reading device stamps from an explicitly owned `markers` handle
-/// rather than the process-global singleton.
-pub(crate) fn forward_stats_with_markers(
-    device: DeviceId,
-    blocking: &mut Calls,
-    forwards: (u64, u64),
-    step_us: u64,
     markers: Option<&markers::Markers>,
 ) -> Option<proto::report::ForwardStats> {
     let mut stats = proto::report::ForwardStats::default();
@@ -222,7 +205,7 @@ mod tests {
 
     /// The modes and time of a batch's forwards as one result reports them.
     fn modes(forwards: (u64, u64), step_us: u64) -> Option<proto::report::ForwardStats> {
-        forward_stats(DeviceId(0), &mut Calls::default(), forwards, step_us)
+        forward_stats(DeviceId(0), &mut Calls::default(), forwards, step_us, None)
     }
 
     #[test]

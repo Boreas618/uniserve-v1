@@ -159,7 +159,10 @@ fn computes(pooled: &mut PooledHandler<'_>, bytes: &[u8]) -> bool {
 fn a_handler_that_faulted_in_one_instance_serves_no_instance_after() {
     let builtins = testkit::serving::launch().engine_config.builtins;
     let deployment = handler_trap();
-    let pool = HandlerPool::new();
+    let pool = HandlerPool::new(
+        std::sync::Arc::new(crate::stats::Store::new()),
+        std::sync::Arc::new(registry::Unreachable),
+    );
     let checkout = || {
         // The built-in chat endpoint computes a request only for a model the engine serves.
         let context = handlers::HandlerContext {

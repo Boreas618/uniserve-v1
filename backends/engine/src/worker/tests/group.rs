@@ -762,9 +762,7 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
             let (ranks, _, _) = group(peer_ranks, Vec::new());
             let liveness = Liveness::new(Arc::new(|| {}));
             // This test's scheduler node runs no operation of the data plane.
-            let operate: crate::executor::upstream::Operate =
-                Box::new(|_| Err("this peer runs no operation".to_owned()));
-            let upstream = Upstream::serve(channel, Arc::new(ranks), liveness, operate).unwrap();
+            let upstream = Upstream::serve_jobs(channel, Arc::new(ranks), liveness).unwrap();
 
             let _ = released.recv();
             upstream.close();

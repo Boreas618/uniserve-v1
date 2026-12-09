@@ -848,6 +848,10 @@ pub struct Scheduler {
     index: u32,
     /// Its number across the deployment.
     ordinal: u32,
+    /// Slot-owned metrics store drained into periodic statistics reports.
+    store: Arc<crate::stats::Store>,
+    /// Slot-owned probe runtime observing `Schedule::pick`, `Runner::run`, and `kv.block_event`.
+    probing: Option<Arc<crate::probes::Probing>>,
 }
 
 impl Scheduler {
@@ -880,11 +884,57 @@ impl Scheduler {
         scheduler: usize,
         queue: QueuePair,
         groups: Vec<(WorkerGroupConfig, Capacity)>,
+        modules: (registry::Module, Option<registry::Module>, Numerics),
+        executor: Box<dyn Executor>,
+        output: Sender<Output>,
+        generations: Arc<Generations>,
+        tuning: Arc<ArcSwap<Tuning>>,
+    ) -> Result<Self, Error> {
+        Self::new_with_observability(
+            config,
+            limits,
+            layout,
+            opened,
+            scheduler,
+            queue,
+            groups,
+            modules,
+            executor,
+            output,
+            generations,
+            tuning,
+            (
+                Arc::new(crate::stats::Store::new()),
+                Arc::new(registry::Unreachable),
+                None,
+            ),
+        )
+    }
+
+    /// Like [`Self::new`], wiring the scheduler's schedule, allocator, probe emissions, and
+    /// statistics drain directly to the slot-owned `(store, egress, probing)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends Scheduler::new with explicit slot observability handles"
+    )]
+    pub(crate) fn new_with_observability(
+        config: SchedulerConfig,
+        limits: GenerationLimits,
+        layout: &runtime::Open,
+        opened: &runtime::Opened,
+        scheduler: usize,
+        queue: QueuePair,
+        groups: Vec<(WorkerGroupConfig, Capacity)>,
         (builtins, module, numerics): (registry::Module, Option<registry::Module>, Numerics),
         executor: Box<dyn Executor>,
         output: Sender<Output>,
         generations: Arc<Generations>,
         tuning: Arc<ArcSwap<Tuning>>,
+        (store, egress, probing): (
+            Arc<crate::stats::Store>,
+            Arc<dyn registry::Egress>,
+            Option<Arc<crate::probes::Probing>>,
+        ),
     ) -> Result<Self, Error> {
         let stated = layout.schedulers.get(scheduler).ok_or_else(|| {
             Error::Storage(format!("the session states no scheduler {scheduler}"))
@@ -911,8 +961,14 @@ impl Scheduler {
         let bounds = ceilings(workers.iter().map(|worker| &worker.capacity));
         let budget = Budget::of(&tuning.load(), &bounds, &config);
         let fuel = config.schedule_fuel.get();
-        let schedule =
-            Schedule::new(builtins.clone(), module.clone(), fuel).map_err(Error::Schedule)?;
+        let schedule = Schedule::with_store(
+            builtins.clone(),
+            module.clone(),
+            fuel,
+            Arc::clone(&store),
+            Arc::clone(&egress),
+        )
+        .map_err(Error::Schedule)?;
 
         // The model's contexts: the session's context classes, each with the workers' policy of
         // its cache group.
@@ -1015,6 +1071,8 @@ impl Scheduler {
             fuel,
             partitions,
             class_contexts,
+            Arc::clone(&store),
+            egress,
         )
         .map_err(Error::Schedule)?;
 
@@ -1277,6 +1335,8 @@ impl Scheduler {
             step: 0,
             index,
             ordinal: index,
+            store,
+            probing,
         };
         // The scheduler asks the pool's catalogue before anything else: every group's machine
         // then knows the blocks the pool holds there, those a predecessor of the same layout
@@ -1846,8 +1906,9 @@ impl Scheduler {
         if self.stopped {
             return false;
         }
-        let _range = crate::profiling::ranges::range(c"hlse.scheduler.step", None);
         let tuning = self.tuning.load_full();
+        let _range =
+            crate::profiling::ranges::range_if(tuning.nvtx_ranges, c"hlse.scheduler.step", None);
         self.budget = Budget::of(&tuning, &self.ceilings, &self.config);
         self.retune(&tuning);
         self.seen = self.pair.signals();
@@ -1926,7 +1987,7 @@ impl Scheduler {
             self.admit();
             // A `Schedule::pick` span is a call of the schedule's pick: a step that asked the
             // schedule nothing closes none.
-            let picked = Self::picks_observed().then(registry::clock::now);
+            let picked = self.picks_observed().then(registry::clock::now);
             let asked = self.dispatch();
             if let Some(start) = picked
                 && asked

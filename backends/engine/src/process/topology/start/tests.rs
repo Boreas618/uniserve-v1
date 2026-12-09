@@ -79,6 +79,10 @@ fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
         &storage_launch(server, launch),
         built_in_schedule(),
         liveness,
+        (
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        ),
     )
     .unwrap()
 }
@@ -341,7 +345,17 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
 
     // One scheduler over the one group of the one rank, assembling batches for the start's
     // generation.
-    let engine = start(&launch, &storage, built_in_schedule(), liveness).unwrap();
+    let engine = start(
+        &launch,
+        &storage,
+        built_in_schedule(),
+        liveness,
+        (
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        ),
+    )
+    .unwrap();
     assert_eq!(engine.served.kernels(), FIRST_GENERATION);
     assert_eq!(engine.schedulers.len(), 1);
     assert_eq!(engine.workers.len(), 1);
@@ -443,7 +457,17 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     let session = |engine: &super::Engine| engine.head.as_ref().unwrap().session().unwrap();
 
     let liveness = Liveness::new(Arc::new(|| {}));
-    let serving = start(&launch, &storage, built_in_schedule(), liveness).unwrap();
+    let serving = start(
+        &launch,
+        &storage,
+        built_in_schedule(),
+        liveness,
+        (
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        ),
+    )
+    .unwrap();
     let (open, opened) = session(&serving);
     let kv = kv_regions(&open)[0];
     let kv_ro = kv_regions(&open)[1];
@@ -455,7 +479,17 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
         ..Default::default()
     });
     let liveness = Liveness::new(Arc::new(|| {}));
-    let standby = start(&parked, &storage, built_in_schedule(), liveness).unwrap();
+    let standby = start(
+        &parked,
+        &storage,
+        built_in_schedule(),
+        liveness,
+        (
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        ),
+    )
+    .unwrap();
     let (standby_open, standby_opened) = session(&standby);
     assert_eq!(standby_open.regions[kv].name, open.regions[kv].name);
     assert_eq!(standby_opened.regions[kv].0, opened.regions[kv].0);
@@ -576,7 +610,17 @@ fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefill
         standby_storage: Default::default(),
     };
     let liveness = Liveness::new(Arc::new(|| {}));
-    let engine = start(&launch, &storage, built_in_schedule(), liveness).unwrap();
+    let engine = start(
+        &launch,
+        &storage,
+        built_in_schedule(),
+        liveness,
+        (
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        ),
+    )
+    .unwrap();
 
     // The rank's one worker serves the prefills and the image encodings, which a prefill
     // computes into its runner's content staging before its forward. A row of an encoder output

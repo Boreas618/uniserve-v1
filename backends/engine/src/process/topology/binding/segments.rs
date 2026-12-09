@@ -147,11 +147,14 @@ impl WeightBinding {
         // the Storage Server in parallel across ranks under relaxed capture mode so concurrent
         // graph capture on worker threads is unaffected.
         let mut failure = None;
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = pending
                 .into_iter()
                 .map(|(client, cache, gauge, works)| {
+                    let slot_ctx = slot_ctx.clone();
                     scope.spawn(move || {
+                        let _ctx = slot_ctx.enter();
                         let result = platform::reclaim::relaxed(|| {
                             for work in &works {
                                 work.run(&*client)?;
@@ -217,14 +220,21 @@ impl WeightBinding {
             OperatedReply::Places(places) => Ok(places),
             other => Err(other),
         })?;
-        for (endpoint, (region, memory, part, runs, layout)) in replies.into_iter().flatten() {
-            head.place_remote(&region, &memory, part, (&endpoint, layout), &runs)
-                .map_err(|error| {
-                    Error::Invariant(format!(
-                        "stating where a peer's rank keeps its units of region {region}: \
-                         {error:#}"
-                    ))
-                })?;
+        for (endpoint, place) in replies.into_iter().flatten() {
+            head.place_remote(
+                &place.region,
+                &place.memory,
+                place.part,
+                (&endpoint, place.layout),
+                &place.runs,
+            )
+            .map_err(|error| {
+                Error::Invariant(format!(
+                    "stating where a peer's rank keeps its units of region {}: \
+                     {error:#}",
+                    place.region
+                ))
+            })?;
         }
         Ok(())
     }
@@ -249,13 +259,13 @@ impl WeightBinding {
                     .filter_map(|&(subregion, ref placement)| {
                         let endpoint = placement.remote.clone()?;
                         let runs = unit_runs(cache.plane_runs_of(subregion));
-                        let place = (
-                            placement.region.clone(),
-                            placement.memory.clone(),
-                            placement.part,
+                        let place = Place {
+                            region: placement.region.clone(),
+                            memory: placement.memory.clone(),
+                            part: placement.part,
                             runs,
-                            cache.unit_layout_of(subregion),
-                        );
+                            layout: cache.unit_layout_of(subregion),
+                        };
                         Some((endpoint, place))
                     })
                     .collect()
@@ -392,11 +402,14 @@ impl WeightBinding {
         // Phase 1: run Storage Server allocation and CUDA VMM mapping across all ranks without
         // committing `DualPool` state yet, so a mid-round `Quota` deferral on any rank can
         // atomically roll back every peer rank without introducing cross-rank ownership skew.
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = selected
                 .into_iter()
                 .map(|(cache, client, stream, gauge)| {
+                    let slot_ctx = slot_ctx.clone();
                     scope.spawn(move || -> Result<_> {
+                        let _ctx = slot_ctx.enter();
                         let Some(cache) = cache else {
                             return Ok(None);
                         };
@@ -430,7 +443,9 @@ impl WeightBinding {
             std::thread::scope(|scope| {
                 for entry in staged {
                     if let Some((_, client, _, Some(restore))) = entry {
+                        let slot_ctx = slot_ctx.clone();
                         scope.spawn(move || {
+                            let _ctx = slot_ctx.enter();
                             if let Err(undo) =
                                 platform::reclaim::relaxed(|| restore.rollback(&*client))
                             {
@@ -455,7 +470,9 @@ impl WeightBinding {
             let handles: Vec<_> = staged
                 .into_iter()
                 .map(|entry| {
+                    let slot_ctx = slot_ctx.clone();
                     scope.spawn(move || -> Result<Option<CacheTable>> {
+                        let _ctx = slot_ctx.enter();
                         let Some((cache, client, gauge, restore)) = entry else {
                             return Ok(None);
                         };
@@ -546,11 +563,14 @@ impl WeightBinding {
 
         let mut tables = Vec::with_capacity(selected.len());
         let mut failure = None;
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = selected
                 .into_iter()
                 .map(|(cache, client, gauge)| {
+                    let slot_ctx = slot_ctx.clone();
                     scope.spawn(move || -> Result<Option<CacheTable>> {
+                        let _ctx = slot_ctx.enter();
                         let Some(cache) = cache else {
                             return Ok(None);
                         };
@@ -1005,6 +1025,7 @@ impl WeightBinding {
             .collect();
         let host_parts = &self.arenas.host_parts;
         let map_entries = &map_entries;
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         let results: Vec<Result<()>> = std::thread::scope(|scope| {
             let handles: Vec<_> = targets
                 .into_iter()
@@ -1019,7 +1040,9 @@ impl WeightBinding {
                         needs_stream,
                         all_installed,
                     )| {
+                        let slot_ctx = slot_ctx.clone();
                         scope.spawn(move || -> Result<()> {
+                            let _ctx = slot_ctx.enter();
                             let mapped = crate::storage::pool::HostCache::map_temporary(
                                 (host_parts, &client),
                                 device,
@@ -1650,12 +1673,17 @@ impl WeightBinding {
     {
         let mut results = Vec::with_capacity(selected.len());
         let mut failure = None;
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = selected
                 .into_iter()
                 .map(|(cache, client, gauge)| {
                     let op = &op;
-                    scope.spawn(move || op(&cache, &client, gauge.as_deref()))
+                    let slot_ctx = slot_ctx.clone();
+                    scope.spawn(move || {
+                        let _ctx = slot_ctx.enter();
+                        op(&cache, &client, gauge.as_deref())
+                    })
                 })
                 .collect();
             for handle in handles {

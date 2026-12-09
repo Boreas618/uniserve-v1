@@ -278,6 +278,8 @@ struct LedgerAllocator {
     /// arena and offset, with their bytes: from the `Fixed` that fixes one until the `Fixed` that
     /// releases it or the `Freed` that frees it. The serving instance has been told each.
     fixed: BTreeMap<(u32, u64), u64>,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
 }
 
 /// The queue pair's allocator host, holding one [`LedgerAllocator`] per pool ledger (one shared
@@ -302,7 +304,15 @@ impl Allocator {
         arenas: Vec<Arena>,
         contexts: Vec<Option<usize>>,
     ) -> Result<Self, Fault> {
-        Self::new_partitioned(modules, records, fuel, vec![arenas], contexts)
+        Self::new_partitioned(
+            modules,
+            records,
+            fuel,
+            vec![arenas],
+            contexts,
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        )
     }
 
     /// Multi-ledger allocator over `partitions`: each non-empty partition gets its own isolated
@@ -317,6 +327,8 @@ impl Allocator {
         fuel: u64,
         partitions: Vec<Vec<Arena>>,
         contexts: Vec<Option<usize>>,
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
     ) -> Result<Self, Fault> {
         let partitions = if partitions.is_empty() {
             vec![Vec::new()]
@@ -335,6 +347,8 @@ impl Allocator {
                 fuel,
                 arenas,
                 contexts.clone(),
+                Arc::clone(&store),
+                Arc::clone(&egress),
             )?);
         }
         Ok(Self {
@@ -622,6 +636,8 @@ impl LedgerAllocator {
         fuel: u64,
         arenas: Vec<Arena>,
         contexts: Vec<Option<usize>>,
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
     ) -> Result<Self, Fault> {
         let host = Host(Arc::new(Mutex::new(Places {
             arenas,
@@ -632,7 +648,14 @@ impl LedgerAllocator {
             owners: BTreeMap::new(),
             fetched: BTreeMap::new(),
         })));
-        let registry = instance((&builtins, module.as_ref()), &host, &records, fuel)?;
+        let registry = instance(
+            (&builtins, module.as_ref()),
+            &host,
+            &records,
+            fuel,
+            &store,
+            &egress,
+        )?;
         Ok(Self {
             registry,
             builtins,
@@ -648,6 +671,8 @@ impl LedgerAllocator {
             unplaced_places: BTreeMap::new(),
             compacting: false,
             fixed: BTreeMap::new(),
+            store,
+            egress,
         })
     }
 
@@ -858,6 +883,8 @@ impl LedgerAllocator {
                     &self.host,
                     &self.records,
                     self.fuel,
+                    &self.store,
+                    &self.egress,
                 )?;
                 self.called = false;
                 self.indexed.clear();
@@ -1406,7 +1433,14 @@ impl LedgerAllocator {
     /// A module that no longer instantiates; the built-in allocator's fault, which nothing
     /// answers in its place.
     fn fall_back(&mut self) -> Result<(), Fault> {
-        self.registry = instance((&self.builtins, None), &self.host, &self.records, self.fuel)?;
+        self.registry = instance(
+            (&self.builtins, None),
+            &self.host,
+            &self.records,
+            self.fuel,
+            &self.store,
+            &self.egress,
+        )?;
         self.module = None;
         self.called = false;
         self.indexed.clear();
@@ -1431,15 +1465,15 @@ fn instance(
     host: &Host,
     records: &Records,
     fuel: u64,
+    store: &Arc<crate::stats::Store>,
+    egress: &Arc<dyn registry::Egress>,
 ) -> Result<Registry, Fault> {
     let budget = registry::Budget {
         fuel,
         memory: MEMORY,
         deadline_ms: registry::Budget::SCHEDULE.deadline_ms,
     };
-    // What every host lends (`crate::stats::objects`), with the allocator's arenas, the
-    // scheduler's request fields (`Scheduler`), and the step's frozen clock.
-    let mut objects = crate::stats::objects();
+    let mut objects = store.objects(Arc::clone(egress));
     objects.register_service::<dyn Scheduler>(
         Box::new(AllocatorScheduler {
             host: host.clone(),
@@ -2400,6 +2434,8 @@ mod tests {
             proto::config::DEFAULT_SCHEDULE_FUEL.get(),
             vec![vec![ro_arena], vec![rw_arena]],
             Vec::new(),
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
         )
         .expect("partitioned allocator instantiates");
 

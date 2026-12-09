@@ -33,8 +33,10 @@ const RUN: &str = "Runner::run";
 
 impl Scheduler {
     /// Whether a probe attached to `Schedule::pick`: the step then records its decision's span.
-    pub(super) fn picks_observed() -> bool {
-        crate::probes::attached(PICK)
+    pub(super) fn picks_observed(&self) -> bool {
+        self.probing
+            .as_ref()
+            .is_some_and(|probing| probing.attached(PICK))
     }
 
     /// Closes the span of the step's decision, which began at `start` (nanoseconds since the
@@ -72,13 +74,18 @@ impl Scheduler {
             groups,
             At::from_nanos(start),
         ));
-        crate::probes::close(closed);
+        if let Some(probing) = &self.probing {
+            probing.close(closed);
+        }
     }
 
     /// Closes the span of `batch`'s execution, which `output` ended now: from its submission, its
     /// output's roundtrip before now, to now, with the batch's work.
     pub(super) fn close_run(&self, batch: &ScheduleOutput, output: &BatchOutput) {
-        if !crate::probes::attached(RUN) {
+        let Some(probing) = &self.probing else {
+            return;
+        };
+        if !probing.attached(RUN) {
             return;
         }
         let timing = output.timing;
@@ -132,7 +139,7 @@ impl Scheduler {
             work,
             prefill,
         ));
-        crate::probes::close(closed);
+        probing.close(closed);
     }
 
     /// What the base records of request `id`, as a probe reads it: its clocks from its entry, its
@@ -245,11 +252,18 @@ impl Scheduler {
     /// `kv_events_config.endpoint` and a probe attached to `kv.block_event`, so a deployment
     /// that asks for no KV events spends nothing on them.
     pub(super) fn block_events_observed(&self) -> bool {
-        self.kv_events.is_some() && crate::probes::attached(crate::probes::BLOCK_EVENT)
+        self.kv_events.is_some()
+            && self
+                .probing
+                .as_ref()
+                .is_some_and(|probing| probing.attached(crate::probes::BLOCK_EVENT))
     }
 
     /// Closes the span of `event`, now.
     pub(super) fn close_block_event(&self, event: &BlockEvent) {
+        let Some(probing) = &self.probing else {
+            return;
+        };
         let now = registry::clock::now();
         let mut closed = Closed::new(
             Function::new(crate::probes::BLOCK_EVENT, false),
@@ -258,7 +272,7 @@ impl Scheduler {
             self.step,
         );
         closed.record = event.record(self.ordinal, self.kv_events.as_ref());
-        crate::probes::close(closed);
+        probing.close(closed);
     }
 }
 

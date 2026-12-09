@@ -149,6 +149,8 @@ pub(crate) struct Processors {
     /// How the deployment renders and parses chat requests, which every processor's checkpoint
     /// states (`chat_config`, as the engine configuration carries it).
     chat: Arc<ChatOptions>,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
     /// The open pools, the most recently used first.
     pools: Mutex<VecDeque<(Modules, Arc<Pool>)>>,
 }
@@ -166,12 +168,34 @@ impl Processors {
         video: bool,
         chat: &ChatOptions,
     ) -> Self {
+        Self::with_store(
+            checkpoint,
+            base,
+            video,
+            chat,
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        )
+    }
+
+    /// Like [`Self::new`], wiring each instantiated processor registry to the slot-owned `store`
+    /// and `egress`.
+    pub(crate) fn with_store(
+        checkpoint: &Path,
+        base: Option<&Path>,
+        video: bool,
+        chat: &ChatOptions,
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+    ) -> Self {
         Self {
             checkpoint: checkpoint.to_path_buf(),
             base: base.map(Path::to_path_buf),
             architecture: super::architecture(checkpoint).ok(),
             vocabulary: video.then(|| Vocabulary::of(checkpoint, base)).flatten(),
             chat: Arc::new(chat.clone()),
+            store,
+            egress,
             pools: Mutex::new(VecDeque::new()),
         }
     }
@@ -393,6 +417,8 @@ impl Processors {
             base: self.base.clone(),
             vocabulary: self.vocabulary.clone(),
             chat: Arc::clone(&self.chat),
+            store: Arc::clone(&self.store),
+            egress: Arc::clone(&self.egress),
             idle: Mutex::new(Vec::new()),
             delimiters: OnceLock::new(),
         }))
@@ -411,6 +437,8 @@ struct Pool {
     vocabulary: Option<Vocabulary>,
     /// The deployment's chat options each instance's checkpoint states ([`Processors::new`]).
     chat: Arc<ChatOptions>,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
     idle: Mutex<Vec<Instance>>,
     /// The identifiers of the processor's delimiter tokens, once a caller resolved them
     /// ([`Processors::delimiters`]).
@@ -487,7 +515,7 @@ impl Pool {
     /// Instantiates a fresh [`Registry`] populated with this checkpoint's file, chat, vocabulary,
     /// and media host services.
     fn build_registry(&self) -> Result<Registry, String> {
-        let mut objects = crate::stats::objects();
+        let mut objects = self.store.objects(Arc::clone(&self.egress));
         // A processor that tokenizes prompts of its own (`Processor::process`) reads the
         // checkpoint's tokenizer, or its base's, parsed once for every instance and exposed on
         // the `Checkpoint` startup service alongside the per-call lent handle.

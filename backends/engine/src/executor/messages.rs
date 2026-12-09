@@ -218,7 +218,7 @@ pub(crate) struct FromPeer {
 /// ([`MainProcessResponse::Operated`]) is the method's typed [`OperatedReply`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DataOperation {
+pub(crate) enum DataOperation {
     /// Releases the segments of device region `region` (the buffer pool's number of a KV region)
     /// from segment `from` on, on every rank of `groups`, enforcing that `region` is already
     /// bounded down to `bounded_mapped` mapped segments (defaults to `from` when `None`).
@@ -380,7 +380,7 @@ pub enum DataOperation {
 /// boundary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RankOperation {
+pub(crate) enum RankOperation {
     /// Prepares the copies that put each named routed-expert layer's experts in its order.
     /// Responds with [`RankReports::ExpertAllocations`].
     PrepareExperts { orders: BTreeMap<String, Vec<u32>> },
@@ -707,13 +707,14 @@ pub(crate) fn decode_requests(records: &[Vec<u8>]) -> storage::Result<Vec<Reques
 /// Where one rank's part of a region's units lies, as it states it (`Place`): the region, the
 /// device memory, the part (the rank's index in its worker group), the runs of its fields and,
 /// for its KV region, how it lays its part of a unit out.
-pub(crate) type Place = (
-    String,
-    String,
-    u32,
-    Vec<storage::protocol::UnitRun>,
-    Option<storage::protocol::UnitLayout>,
-);
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Place {
+    pub(crate) region: String,
+    pub(crate) memory: String,
+    pub(crate) part: u32,
+    pub(crate) runs: Vec<storage::protocol::UnitRun>,
+    pub(crate) layout: Option<storage::protocol::UnitLayout>,
+}
 
 /// The first frame a main process sends a peer of its epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -812,7 +813,7 @@ mod link_tests {
 
     use super::{
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
-        OperatedReply, RankOperation, RankReports, ResponseKind, ToPeer, decode_requests,
+        OperatedReply, Place, RankOperation, RankReports, ResponseKind, ToPeer, decode_requests,
     };
     use crate::batch::cache::ContextPolicy;
     use crate::batch::{self, Capacity, ErrorCode, TimingCounters};
@@ -1114,13 +1115,13 @@ mod link_tests {
             MainProcessResponse::Placed {
                 endpoint: "10.0.0.3:7000".to_owned(),
                 created: vec![(open.regions[0].name.clone(), opened.segments[0].clone())],
-                places: vec![(
-                    open.regions[0].name.clone(),
-                    "a/0,b/0".to_owned(),
-                    1,
+                places: vec![Place {
+                    region: open.regions[0].name.clone(),
+                    memory: "a/0,b/0".to_owned(),
+                    part: 1,
                     runs,
-                    None,
-                )],
+                    layout: None,
+                }],
                 capacities: vec![(storage::runtime::GroupId(2), group_capacity())],
             },
             MainProcessResponse::Result {

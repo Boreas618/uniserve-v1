@@ -121,19 +121,14 @@ pub fn run(launch: EngineArgs) -> Result<()> {
 pub(super) fn run_slot(
     launch: EngineArgs,
     preconnected: (Option<Connection>, Option<Connection>),
-    runtime: Arc<dyn platform::runtime::DeviceRuntime>,
-    source_scope: ops::SourceScope,
+    mut slot_ctx: host::SlotContext,
     inbox: (Sender<Input>, Receiver<Input>),
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
 ) -> host::SlotDone {
     let engine_id = launch.engine;
     let epoch = launch.epoch;
-    let _base_ctx = host::SlotContext {
-        source_scope: Some(source_scope.clone()),
-        egress: None,
-        runtime: Some(Arc::clone(&runtime)),
-    }
-    .enter();
+    slot_ctx.egress = None;
+    let _base_ctx = slot_ctx.enter();
 
     let (req_conn, proc_conn) = preconnected;
     let mut requests = match req_conn {
@@ -232,15 +227,14 @@ pub(super) fn run_slot(
                 };
             }
         };
-    // Bind this slot's outbound egress relay alongside its isolated source scope and runtime.
-    let _slot_ctx = host::SlotContext {
-        source_scope: Some(source_scope),
-        egress: Some(Arc::clone(&main.egress_relay)),
-        runtime: Some(runtime),
-    }
-    .enter();
+    // Bind this slot's outbound egress relay alongside its isolated source scope and host context.
+    slot_ctx.egress = Some(Arc::clone(&main.egress_relay));
+    let _slot_ctx = slot_ctx.enter();
     main.storage = Some(storage.clone());
     let lost = main.link_closed();
+    let start_store = Arc::clone(&main.store);
+    let start_egress: Arc<dyn registry::Egress> =
+        Arc::clone(&main.egress_relay) as Arc<dyn registry::Egress>;
     let start: Start = Box::new(move |launch| {
         let slot_ctx = host::SlotContext::current();
         // Load the schedule wasm module on a background thread while the ranks initialize their
@@ -271,7 +265,13 @@ pub(super) fn run_slot(
             .context("starting the device slices' build")?;
         let liveness = Liveness::with_shutdown(lost, Arc::clone(&shutting_down));
 
-        start::start(launch, &storage, (schedule, slices), liveness)
+        start::start(
+            launch,
+            &storage,
+            (schedule, slices),
+            liveness,
+            (Arc::clone(&start_store), Arc::clone(&start_egress)),
+        )
     });
 
     match main.serve(start, filed) {
@@ -442,6 +442,7 @@ pub(crate) struct MainProcess {
     pub(in crate::process) process_link: u64,
     /// Outbound egress relay shared with every process-link command reader.
     pub(in crate::process) egress_relay: Arc<egress::Relay>,
+    pub(in crate::process) store: Arc<crate::stats::Store>,
     /// Keeps this epoch slot's egress relay registered in the process-wide egress multiplexer
     /// until the slot shuts down.
     pub(in crate::process) _egress_registration: egress::EgressRegistration,
@@ -653,10 +654,16 @@ impl MainProcess {
         let report_period = launch.engine_config.worker.report_period;
         let options = launch.engine_config.graph_options();
 
+        let store = Arc::new(crate::stats::Store::new());
+        let egress: Arc<dyn registry::Egress> = Arc::clone(&relay) as Arc<dyn registry::Egress>;
         // The chat engine is loaded before the control thread serves anything, so no request's
         // handling reads the tokenizer: the first response an epoch update's target formats is a
         // migrated request's, on the client's stream.
-        let chat = Arc::new(chat::ChatEngine::of(&launch.engine_config));
+        let chat = Arc::new(chat::ChatEngine::of(
+            &launch.engine_config,
+            Arc::clone(&store),
+            Arc::clone(&egress),
+        ));
         let incompatible_predecessor = match launch
             .predecessor
             .as_ref()
@@ -676,6 +683,7 @@ impl MainProcess {
             process: writer,
             process_link: 0,
             egress_relay: relay,
+            store: Arc::clone(&store),
             _egress_registration: egress_registration,
             readers,
             watchdog: Watchdog::new(launch.engine_config.worker.watchdog_timeout)?,
@@ -717,10 +725,10 @@ impl MainProcess {
             tuned: None,
             announced: None,
             prepared_experts: BTreeMap::new(),
-            handlers: Arc::new(HandlerPool::new()),
+            handlers: Arc::new(HandlerPool::new(Arc::clone(&store), Arc::clone(&egress))),
             fetches: Arc::default(),
             controller: Arc::new(std::sync::Mutex::new(None)),
-            router: Arc::new(std::sync::Mutex::new(router::Router::default())),
+            router: Arc::new(std::sync::Mutex::new(router::Router::new(store, egress))),
             kept_program: None,
             changes: 0,
             chat,
@@ -1414,7 +1422,7 @@ impl MainProcess {
             Kind::ReadTargetLost(read) => self.read_target_lost(front, read.id),
             Kind::Series(series) => {
                 let id = series.id;
-                crate::stats::feed(series);
+                self.store.feed(series, registry::clock::now());
                 self.operated(front, id, Ok(None));
             }
             Kind::Tune(tune) => self.tune(front, &tune),
@@ -1518,8 +1526,12 @@ impl MainProcess {
             }
         }
         self.next_metrics = self.next_metrics.min(Instant::now() + tuning.report_period);
-        crate::profiling::ranges::set_enabled(tuning.nvtx_ranges);
-        crate::profiling::kernel_records::set(tuning.kernel_records.as_deref());
+        if let Some(engine) = self.engine.as_ref() {
+            engine
+                .nvtx_ranges
+                .store(tuning.nvtx_ranges, std::sync::atomic::Ordering::Release);
+            engine.kernel_records.set(tuning.kernel_records.as_deref());
+        }
         self.tuned = Some(tuning);
     }
 }

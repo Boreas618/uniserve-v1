@@ -19,126 +19,14 @@ use super::route::Route;
 use crate::worker::completion::{Status, Submission};
 use crate::worker::{Error, Result};
 
-/// What a peer runs a data plane's operation with: the operation's MessagePack-encoded value,
-/// or its failure in words. It runs on the peer's operations thread, one operation at a time, and
-/// [`Upstream`] materializes it into a typed [`OperatedReply`] before framing [`FromPeer`].
-pub type Operate = Box<dyn FnMut(DataOperation) -> std::result::Result<Vec<u8>, String> + Send>;
+/// What a peer runs a data plane's operation with: its typed [`OperatedReply`], or its failure in
+/// words. It runs on the peer's operations thread, one operation at a time, and [`Upstream`]
+/// frames the reply directly into [`MainProcessResponse::Operated`].
+pub(crate) type Operate =
+    Box<dyn FnMut(DataOperation) -> std::result::Result<OperatedReply, String> + Send>;
 
 /// A data plane's operation, with the number of the request that carried it.
 type Operation = (u64, DataOperation);
-
-/// Expected [`OperatedReply`] variant for a [`DataOperation`], recorded before dispatching the
-/// operation so the handler's bytes decode directly into the typed wire enum.
-#[derive(Clone, Copy)]
-enum ReplyKind {
-    Unit,
-    Bool,
-    Devices,
-    Tables,
-    Places,
-    Reach,
-    DeviceRooms,
-    LoweredLimits,
-    WeightsUpdated,
-    ServingOrder,
-    DualPool,
-    ReclaimGpuInfo,
-    DualReclaim,
-    Rank,
-}
-
-impl ReplyKind {
-    const fn of(operation: &DataOperation) -> Self {
-        match operation {
-            DataOperation::ReleaseSegments { .. } => Self::Devices,
-            DataOperation::CreateSegments { .. }
-            | DataOperation::ImportSegments { .. }
-            | DataOperation::SegmentTables { .. }
-            | DataOperation::Sleep => Self::Tables,
-            DataOperation::Places { .. } => Self::Places,
-            DataOperation::FittingSegments { .. } => Self::Reach,
-            DataOperation::DeviceRooms { .. } => Self::DeviceRooms,
-            DataOperation::DualPoolUnits { .. }
-            | DataOperation::PremapDualBuffers { .. }
-            | DataOperation::MapFreeSegments { .. }
-            | DataOperation::MigrateDualSegments { .. }
-            | DataOperation::ParkDualSegments { .. }
-            | DataOperation::RehomeDualSegments { .. } => Self::DualPool,
-            DataOperation::DualReclaimInfo { .. } => Self::DualReclaim,
-            DataOperation::LoweredLimits { .. } => Self::LoweredLimits,
-            DataOperation::SetFractions { .. }
-            | DataOperation::SetDualRwDemand { .. }
-            | DataOperation::SuspendGraphs
-            | DataOperation::RestoreGraphs
-            | DataOperation::ReserveServing
-            | DataOperation::SettleProcess
-            | DataOperation::WarmUpCold
-            | DataOperation::ServingIdle { .. }
-            | DataOperation::InstantiateGraphs
-            | DataOperation::LoadModules { .. }
-            | DataOperation::Reclaim
-            | DataOperation::StartSanitizerMember(_)
-            | DataOperation::EndSanitizerMember { .. }
-            | DataOperation::AttachHost { .. }
-            | DataOperation::DetachHost { .. }
-            | DataOperation::ReportReclaimed { .. } => Self::Unit,
-            DataOperation::AwaitModules { .. } => Self::Bool,
-            DataOperation::CommitExperts { .. } => Self::WeightsUpdated,
-            DataOperation::ServingOrder => Self::ServingOrder,
-            DataOperation::ReclaimGpuInfo { .. } => Self::ReclaimGpuInfo,
-            DataOperation::Rank(_) => Self::Rank,
-        }
-    }
-
-    fn decode(self, bytes: &[u8]) -> std::result::Result<OperatedReply, String> {
-        let decode_err = |error: std::io::Error| format!("decoding operation reply: {error}");
-        match self {
-            Self::Unit => {
-                let (): () = service::msgpack::decode(bytes).map_err(decode_err)?;
-                Ok(OperatedReply::Unit)
-            }
-            Self::Bool => service::msgpack::decode(bytes)
-                .map(OperatedReply::Bool)
-                .map_err(decode_err),
-            Self::Devices => service::msgpack::decode(bytes)
-                .map(OperatedReply::Devices)
-                .map_err(decode_err),
-            Self::Tables => service::msgpack::decode(bytes)
-                .map(OperatedReply::Tables)
-                .map_err(decode_err),
-            Self::Places => service::msgpack::decode(bytes)
-                .map(OperatedReply::Places)
-                .map_err(decode_err),
-            Self::Reach => service::msgpack::decode(bytes)
-                .map(OperatedReply::Reach)
-                .map_err(decode_err),
-            Self::DeviceRooms => service::msgpack::decode(bytes)
-                .map(OperatedReply::DeviceRooms)
-                .map_err(decode_err),
-            Self::LoweredLimits => service::msgpack::decode(bytes)
-                .map(OperatedReply::LoweredLimits)
-                .map_err(decode_err),
-            Self::WeightsUpdated => service::msgpack::decode(bytes)
-                .map(OperatedReply::WeightsUpdated)
-                .map_err(decode_err),
-            Self::ServingOrder => service::msgpack::decode(bytes)
-                .map(OperatedReply::ServingOrder)
-                .map_err(decode_err),
-            Self::DualPool => service::msgpack::decode(bytes)
-                .map(OperatedReply::DualPool)
-                .map_err(decode_err),
-            Self::ReclaimGpuInfo => service::msgpack::decode(bytes)
-                .map(OperatedReply::ReclaimGpuInfo)
-                .map_err(decode_err),
-            Self::DualReclaim => service::msgpack::decode(bytes)
-                .map(OperatedReply::DualReclaim)
-                .map_err(decode_err),
-            Self::Rank => service::msgpack::decode(bytes)
-                .map(OperatedReply::Rank)
-                .map_err(decode_err),
-        }
-    }
-}
 
 /// One job of this process's ranks the responder waits for, in the order it was passed: the
 /// number of the frame that carried it, the group whose ended sequence its response states (none
@@ -163,6 +51,25 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    /// Serves the scheduler node's jobs arriving on `channel` with `route` while refusing
+    /// data-plane operations.
+    ///
+    /// # Errors
+    ///
+    /// When a thread cannot start.
+    pub fn serve_jobs(
+        channel: Connection,
+        route: Arc<Route>,
+        liveness: Arc<Liveness>,
+    ) -> Result<Self> {
+        Self::serve(
+            channel,
+            route,
+            liveness,
+            Box::new(|_| Err("this peer runs no operation".to_owned())),
+        )
+    }
+
     /// Serves the scheduler node's requests arriving on `channel` with `route`, this process's
     /// ranks, running each data plane's operation with `operate`; a close of the connection
     /// marks `liveness` lost, and the scheduler node's orderly close marks it closed.
@@ -182,7 +89,7 @@ impl Upstream {
     /// # Errors
     ///
     /// When a thread cannot start.
-    pub fn serve(
+    pub(crate) fn serve(
         channel: Connection,
         route: Arc<Route>,
         liveness: Arc<Liveness>,
@@ -234,17 +141,17 @@ impl Upstream {
         let operator = {
             let responses = responses.clone();
             let wake = wake.clone();
+            let slot_ctx = crate::process::control::host::SlotContext::current();
 
             std::thread::Builder::new()
                 .name("peer-operations".into())
                 .spawn(move || {
+                    let _ctx = slot_ctx.enter();
                     for (id, operation) in operating {
-                        let kind = ReplyKind::of(&operation);
-                        let response =
-                            match operate(operation).and_then(|bytes| kind.decode(&bytes)) {
-                                Ok(reply) => MainProcessResponse::Operated { reply },
-                                Err(reason) => MainProcessResponse::failed(reason, &[], 0),
-                            };
+                        let response = match operate(operation) {
+                            Ok(reply) => MainProcessResponse::Operated { reply },
+                            Err(reason) => MainProcessResponse::failed(reason, &[], 0),
+                        };
                         if responses.send(FromPeer { id, response }).is_err() {
                             return;
                         }
@@ -829,11 +736,11 @@ mod tests {
                 33,
             )],
         )];
-        let places = vec![(
-            "kv 0 ab".to_owned(),
-            "a/0,b/0".to_owned(),
-            1,
-            vec![UnitRun {
+        let places = vec![messages::Place {
+            region: "kv 0 ab".to_owned(),
+            memory: "a/0,b/0".to_owned(),
+            part: 1,
+            runs: vec![UnitRun {
                 field: "prefix_cache.key.values/0".to_owned(),
                 key: storage::Key([9; 32]),
                 location: Location::Device { gpu: [7; 16] },
@@ -842,8 +749,8 @@ mod tests {
                 offset: 0,
                 bytes: 32,
             }],
-            Some(storage::protocol::UnitLayout { paged: Vec::new() }),
-        )];
+            layout: Some(storage::protocol::UnitLayout { paged: Vec::new() }),
+        }];
         let capacities = vec![(GROUP, capacity())];
 
         let (liveness, _called) = liveness();
@@ -1077,8 +984,7 @@ mod tests {
                 lock(&log).push(operation.clone());
                 match operation {
                     DataOperation::AwaitModules { generation } => {
-                        service::msgpack::encode(&(generation % 2 == 1))
-                            .map_err(|error| error.to_string())
+                        Ok(OperatedReply::Bool(generation % 2 == 1))
                     }
                     _ => Err("this peer refuses the operation".to_owned()),
                 }
@@ -1233,14 +1139,8 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let channel = register(&address, 1, 3, LONG).expect("the peer registers");
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Box::new(|_| Ok(Vec::new()));
-            Upstream::serve(
-                channel,
-                Arc::new(route),
-                Arc::clone(&peer_liveness),
-                operate,
-            )
-            .expect("the peer serves")
+            Upstream::serve_jobs(channel, Arc::new(route), Arc::clone(&peer_liveness))
+                .expect("the peer serves")
         });
         let (_, mut channel) = accept(&listener, 1, 3, LONG)
             .expect("the peer registers")
@@ -1285,7 +1185,7 @@ mod tests {
             let channel = register(&address, 4, 7, LONG).expect("the peer registers");
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
             let operate: Operate = Box::new(|op| match op {
-                DataOperation::ReportReclaimed { .. } => Ok(rmp_serde::to_vec(&()).unwrap()),
+                DataOperation::ReportReclaimed { .. } => Ok(OperatedReply::Unit),
                 other => Err(format!("unexpected op {other:?}")),
             });
             Upstream::serve(channel, Arc::new(route), peer_liveness, operate)
@@ -1352,9 +1252,7 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let channel = register(&address, 4, 8, LONG).expect("the peer registers");
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Box::new(|_| Ok(Vec::new()));
-            Upstream::serve(channel, Arc::new(route), peer_liveness, operate)
-                .expect("the peer serves")
+            Upstream::serve_jobs(channel, Arc::new(route), peer_liveness).expect("the peer serves")
         });
 
         let (accepted, channel) = accept(&listener, 1, 8, LONG)

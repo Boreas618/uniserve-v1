@@ -1343,13 +1343,10 @@ impl Group {
         let (far, far_ends) = worker(PEER, 0, &held, &watch, turns);
         let ranks = Route::new(vec![held], vec![far], Vec::new()).unwrap();
         // The scheduler node runs no operation of the data plane here.
-        let operate: engine::executor::upstream::Operate =
-            Box::new(|_| Err("this peer runs no operation".to_owned()));
-        let upstream = Upstream::serve(
+        let upstream = Upstream::serve_jobs(
             dialling.join().unwrap(),
             Arc::new(ranks),
             Arc::clone(&peers.liveness),
-            operate,
         )
         .unwrap();
 

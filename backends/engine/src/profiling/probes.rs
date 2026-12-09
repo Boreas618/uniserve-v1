@@ -31,7 +31,7 @@
 //! with no stamp.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -246,13 +246,30 @@ impl Probing {
         )
     }
 
-    /// Returns the module functions of `builtins` and `package` that probes attach to.
-    pub(crate) fn module_functions(
-        &self,
+    /// Computes the device functions that `builtins` and `package` attach probes to without an
+    /// active [`Probing`] instance (for callers before probe startup or during meta runs).
+    pub(crate) fn device_points(
         builtins: &Package,
         package: Option<&Package>,
+        store: &Arc<Store>,
+        egress: &Arc<dyn registry::Egress>,
+    ) -> Arc<BTreeSet<String>> {
+        Arc::new(
+            loaded(builtins, package, store, egress)
+                .map(|runtime| points(&runtime))
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Computes the module functions of `builtins` and `package` that probes attach to without an
+    /// active [`Probing`] instance.
+    pub(crate) fn module_functions_for(
+        builtins: &Package,
+        package: Option<&Package>,
+        store: &Arc<Store>,
+        egress: &Arc<dyn registry::Egress>,
     ) -> Vec<String> {
-        module_functions_from(&self.device(builtins, package))
+        module_functions_from(&Self::device_points(builtins, package, store, egress))
     }
 }
 
@@ -304,34 +321,6 @@ enum Message {
     /// A request's span whose samples the caller waits for: they leave with its response, so the
     /// daemon records them before the client reads the response's end.
     CloseSync(Box<Closed>, std::sync::mpsc::SyncSender<Vec<Sample>>),
-}
-
-static PROBING: OnceLock<Probing> = OnceLock::new();
-
-/// Starts the process's default probe runtime over `builtins` and `package`: built-in probes
-/// attach immediately, and deployment probes compile off-thread.
-pub(crate) fn start(builtins: &Package, package: Option<&Package>) {
-    let mut initialized_here = false;
-    let probing = PROBING.get_or_init(|| {
-        initialized_here = true;
-        Probing::start(
-            builtins,
-            package,
-            Arc::clone(crate::stats::store()),
-            crate::stats::egress(),
-        )
-    });
-    if !initialized_here {
-        probing.serve(builtins, package);
-    }
-}
-
-/// Loads the runtime again from `builtins` and `package`, the built-in packages and the package
-/// of the generation that serves from now on.
-pub(crate) fn serve(builtins: &Package, package: Option<&Package>) {
-    if let Some(probing) = PROBING.get() {
-        probing.serve(builtins, package);
-    }
 }
 
 impl Lanes {
@@ -398,43 +387,6 @@ impl Lanes {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
         }
     }
-}
-
-/// Whether a probe of the serving runtime attached to `function`: a caller records a span only
-/// then.
-pub(crate) fn attached(function: &str) -> bool {
-    PROBING
-        .get()
-        .is_some_and(|probing| probing.attached(function))
-}
-
-/// Hands `closed`, a span of the step loop, to the probe thread, or drops it, counted, when the
-/// thread is behind by [`QUEUE`] step spans.
-pub(crate) fn close(closed: Closed) {
-    if let Some(probing) = PROBING.get() {
-        probing.close(closed);
-    }
-}
-
-/// Hands `closed`, a request's span (`Handler::respond`), to the probe thread, which observes
-/// every one; the caller does not wait for it. Its samples leave with the next report.
-pub(crate) fn close_request(closed: Closed) {
-    if let Some(probing) = PROBING.get() {
-        probing.close_request(closed);
-    }
-}
-
-/// Closes `closed`, a request's span, on the probe thread and returns the samples it produced,
-/// after every request span handed before it.
-///
-/// A request's last span (its end, which `request_success_total` and the request latencies
-/// observe) closes so: its samples leave with the response, so the daemon records them before
-/// the client reads the response's end. Empty while the probe runtime has not started (a unit
-/// test of a handler).
-pub(crate) fn close_sync(closed: Closed) -> Vec<Sample> {
-    PROBING
-        .get()
-        .map_or_else(Vec::new, |probing| probing.close_sync(closed))
 }
 
 /// The probe thread: closes the spans of the lanes `received`, loads the runtime again when the
@@ -688,25 +640,6 @@ fn cached_device_points(
     computed
 }
 
-/// The device functions the probes of the built-in packages `builtins` and of `package` attach
-/// to: the kernels, the built-in module's functions, and the deployment module's functions whose
-/// calls inside `forward` a generation of those packages captures with stamps. Empty when their
-/// probes attach to none.
-pub(crate) fn device(builtins: &Package, package: Option<&Package>) -> Arc<BTreeSet<String>> {
-    if let Some(probing) = PROBING.get() {
-        return probing.device(builtins, package);
-    }
-    static DEVICE: OnceLock<Mutex<DevicePointsCache>> = OnceLock::new();
-    let cache = DEVICE.get_or_init(Mutex::default);
-    cached_device_points(
-        cache,
-        builtins,
-        package,
-        crate::stats::store(),
-        &crate::stats::egress(),
-    )
-}
-
 /// The functions `runtime`'s probes attach to that no interface the loop calls by clock holds:
 /// the device functions a capture stamps.
 fn points(runtime: &Runtime) -> BTreeSet<String> {
@@ -729,16 +662,6 @@ fn module_functions_from(points: &BTreeSet<String>) -> Vec<String> {
         .filter(|function| !function.starts_with(kernel_prefix.name()))
         .cloned()
         .collect()
-}
-
-/// The functions of the deployment's module or of the built-in packages' module that the probes
-/// of `builtins` and `package` attach to, in the order a probed copy numbers them: what a rank's
-/// instance runs bracketed.
-pub(crate) fn module_functions(builtins: &Package, package: Option<&Package>) -> Vec<String> {
-    match PROBING.get() {
-        Some(probing) => probing.module_functions(builtins, package),
-        None => module_functions_from(&device(builtins, package)),
-    }
 }
 
 #[cfg(test)]

@@ -969,6 +969,11 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
         (Arc::clone(&peer_binding), Vec::new()),
         (peer_modules, peer_sanitizer, peer_hosts_for_op),
         peer_tuning,
+        (
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(crate::profiling::kernel_records::KernelRecords::new()),
+            None,
+        ),
         Duration::from_secs(30),
     );
 
