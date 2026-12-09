@@ -439,8 +439,7 @@ impl Scheduler {
     }
 
     /// Processes all remaining queued unlisted blocks in `pending_forgets` before a
-    /// synchronization boundary (`admit` with waiting arrivals, `InspectTail`, `DemoteUnheld`, or
-    /// `respond_to_drain`).
+    /// synchronization boundary (`admit` with waiting arrivals, `InspectTail`, or `DemoteUnheld`).
     pub(in crate::scheduler) fn flush_pending_forgets_all(&mut self) {
         let len = self.blocks.evicts.pending_forgets.len();
         if len > 0 {
