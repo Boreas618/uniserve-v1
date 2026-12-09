@@ -50,7 +50,9 @@ media = { workspace = true, optional = true }
 # The connections of a fake engine's request and process interfaces.
 service = { workspace = true, optional = true }
 storage = { workspace = true, optional = true }
-storage-server = { workspace = true, optional = true }
+# Test harness inspects `BufferPool::counts()` and verification helpers without exposing them to
+# production serving builds (`testkit` is never a dependency of a serving build).
+storage-server = { workspace = true, optional = true, features = ["verification"] }
 # The video pipeline and KV handoff vocabulary (`hlse::video`, `hlse::kv`).
 hlse = { workspace = true, optional = true }
 # The kernel a test's generation holds and never launches (`serving::unlaunched_kernel`).
