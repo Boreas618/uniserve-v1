@@ -1,0 +1,236 @@
+//! Daemon connection transport, front windowing, egress relay, pending handler fetches, and reader
+//! thread lifecycle owned by [`MainProcess`](super::MainProcess).
+
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use anyhow::{Context as _, Result};
+use crossbeam_channel::Sender;
+use proto::request::ArtifactMedia;
+use proto::request::wire::{self, from_engine};
+use service::Connection;
+
+use super::{Input, daemon};
+use crate::process::ingress::{IngressAnswer, egress};
+
+/// Waiting handler's `(front_index, answer_channel)` registered under a daemon fetch command id.
+pub(in crate::process) type FetchWaiter = (usize, Sender<IngressAnswer>);
+
+/// Daemon request fronts, active process interface link, outbound egress relay, pending handler
+/// fetches, and socket reader threads owned by the control loop.
+pub(in crate::process) struct ControlLinks {
+    /// The write half of each daemon front's request connection, by front: the launching
+    /// daemon's first, then each that attached; `None` once it closed.
+    pub(in crate::process) fronts: Vec<Option<Connection>>,
+    /// The event window each front stated in its welcome, by front: a request it submits is sent
+    /// no more events ahead of its consumption reports.
+    pub(in crate::process) windows: Vec<NonZeroU32>,
+    /// The version of the engine interface this process speaks on every link: the one its
+    /// request link agreed on, which every daemon it attaches to serves it in.
+    pub(in crate::process) agreed: proto::Version,
+    /// The write half of the process interface, shared with the packages' outbound connection
+    /// asks ([`egress::Relay`]); `None` once the daemon closed it.
+    pub(in crate::process) process: egress::ProcessLink,
+    /// Generation id of the active process interface reader, incremented when a leader handover
+    /// attaches a new process link so closing the superseded link does not clear `process`.
+    pub(in crate::process) process_link: u64,
+    /// Outbound egress relay shared with every process-link command reader.
+    pub(in crate::process) egress_relay: Arc<egress::Relay>,
+    /// Reader threads owned by this process (request fronts and process links), joined on clean
+    /// exit after their sockets are shut down.
+    pub(in crate::process) readers: Vec<JoinHandle<()>>,
+    /// What the engine last announced it serves, which an attaching daemon is told.
+    pub(in crate::process) announced: Option<wire::EngineInfo>,
+    /// Handlers waiting for what they asked the daemon (`wire::Fetch` / `wire::FetchMedia`),
+    /// keyed by command id.
+    pub(in crate::process) fetches: Arc<Mutex<HashMap<u64, FetchWaiter>>>,
+}
+
+impl ControlLinks {
+    /// Starts the launching daemon's request and process reader threads and initializes the
+    /// outbound egress relay.
+    pub(in crate::process) fn new(
+        requests: Connection,
+        window: NonZeroU32,
+        agreed: proto::Version,
+        process: Connection,
+        inbox: Sender<Input>,
+    ) -> Result<Self> {
+        let front = requests
+            .writer()
+            .context("a write half of the request connection")?;
+        let writer = process
+            .writer()
+            .context("a write half of the process interface")?;
+        let writer = egress::ProcessLink::new(writer)
+            .context("starting the process interface writer thread")?;
+        let relay = Arc::new(egress::Relay::new(writer.clone(), agreed));
+        let readers = vec![
+            daemon::read_requests(0, requests, inbox.clone())?,
+            daemon::read_commands(0, process, inbox, Arc::clone(&relay))?,
+        ];
+        Ok(Self {
+            fronts: vec![Some(front)],
+            windows: vec![window],
+            agreed,
+            process: writer,
+            process_link: 0,
+            egress_relay: relay,
+            readers,
+            announced: None,
+            fetches: Arc::default(),
+        })
+    }
+
+    /// Returns the shared outbound egress interface passed to Wasm runtimes.
+    pub(in crate::process) fn egress(&self) -> Arc<dyn registry::Egress> {
+        Arc::clone(&self.egress_relay) as Arc<dyn registry::Egress>
+    }
+
+    /// Writes one frame to front `front`, with optional artifact media.
+    pub(in crate::process) fn send(
+        &mut self,
+        front: usize,
+        kind: from_engine::Kind,
+        media: Option<&Arc<dyn ArtifactMedia>>,
+    ) {
+        let Some(Some(connection)) = self.fronts.get_mut(front) else {
+            return;
+        };
+        if let Err(error) = daemon::send(connection, kind, media) {
+            tracing::warn!(%error, front, "writing to a daemon front failed");
+        }
+    }
+
+    /// Queues one frame for front `front` without blocking to flush the whole write buffer.
+    pub(in crate::process) fn queue(
+        &mut self,
+        front: usize,
+        kind: from_engine::Kind,
+        media: Option<&Arc<dyn ArtifactMedia>>,
+    ) {
+        let Some(Some(connection)) = self.fronts.get_mut(front) else {
+            return;
+        };
+        if let Err(error) = daemon::queue(connection, kind, media) {
+            tracing::warn!(%error, front, "writing to a daemon front failed");
+        }
+    }
+
+    /// Flushes every queued frame on front `front`.
+    pub(in crate::process) fn flush_front(&mut self, front: usize) {
+        let Some(Some(connection)) = self.fronts.get_mut(front) else {
+            return;
+        };
+        if let Err(error) = connection.flush() {
+            tracing::warn!(%error, front, "writing to a daemon front failed");
+        }
+    }
+
+    /// Sends one frame to every live front.
+    pub(in crate::process) fn broadcast(&mut self, kind: &from_engine::Kind) {
+        for front in 0..self.fronts.len() {
+            self.send(front, kind.clone(), None);
+        }
+    }
+
+    /// Sends an `Operated` response on `front`, turning `InvalidInput` (oversized message) into a
+    /// structured refusal frame so the daemon never hangs waiting for a reply.
+    pub(in crate::process) fn send_operated(
+        &mut self,
+        front: usize,
+        id: u64,
+        operated: wire::Operated,
+    ) {
+        let Some(Some(connection)) = self.fronts.get_mut(front) else {
+            return;
+        };
+        let sent = daemon::send(connection, from_engine::Kind::Operated(operated), None);
+        let refused = match sent {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => error,
+            Err(error) => {
+                tracing::warn!(%error, front, "writing to a daemon front failed");
+                return;
+            }
+        };
+        let operated = wire::Operated {
+            id,
+            error: format!("the response cannot be sent: {refused}"),
+            reports: None,
+        };
+        self.send(front, from_engine::Kind::Operated(operated), None);
+    }
+
+    /// Closes front `front`'s connection and drops any pending handler fetch waiting on it.
+    pub(in crate::process) fn close_front(&mut self, front: usize) {
+        if let Some(slot) = self.fronts.get_mut(front)
+            && let Some(connection) = slot.take()
+        {
+            connection.shutdown();
+        }
+        // A handler waiting for rows from this front fails its fetch: none will come.
+        service::lock(&self.fetches).retain(|_, (from, _)| *from != front);
+    }
+
+    /// Whether every daemon request front has closed.
+    pub(in crate::process) fn all_fronts_closed(&self) -> bool {
+        self.fronts.iter().all(Option::is_none)
+    }
+
+    /// Whether neither the process link nor any request front remains connected.
+    pub(in crate::process) fn is_unserved(&self) -> bool {
+        !self.process.is_connected() && self.all_fronts_closed()
+    }
+
+    /// Replaces the active process interface link with `connection` (cross-host leader handover).
+    pub(in crate::process) fn attach_process(
+        &mut self,
+        connection: Connection,
+        inbox: Sender<Input>,
+    ) -> Result<u64> {
+        let next_link = self.process_link + 1;
+        let writer = connection.writer()?;
+        let reader =
+            daemon::read_commands(next_link, connection, inbox, Arc::clone(&self.egress_relay))?;
+        self.process_link = next_link;
+        self.readers.push(reader);
+        self.process.replace(writer);
+        Ok(next_link)
+    }
+
+    /// Registers an additional daemon request front and spawns its reader thread.
+    pub(in crate::process) fn attach_front(
+        &mut self,
+        connection: Connection,
+        window: NonZeroU32,
+        inbox: Sender<Input>,
+    ) -> Result<usize> {
+        let front = self.fronts.len();
+        let writer = connection.writer()?;
+        let reader = daemon::read_requests(front, connection, inbox)?;
+        self.readers.push(reader);
+        self.fronts.push(Some(writer));
+        self.windows.push(window);
+        Ok(front)
+    }
+
+    /// Non-blocking fault shutdown: closes only the process link without waiting on reader joins.
+    pub(in crate::process) fn shutdown_fault(&self) {
+        self.process.shutdown();
+    }
+
+    /// Orderly shutdown: shuts down every live front and the process link, then joins all reader
+    /// threads.
+    pub(in crate::process) fn shutdown_orderly(&mut self) {
+        for connection in self.fronts.iter().flatten() {
+            connection.shutdown();
+        }
+        self.process.shutdown();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}

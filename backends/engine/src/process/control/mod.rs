@@ -39,42 +39,38 @@ pub(in crate::process) mod daemon;
 pub(crate) mod host;
 pub(crate) mod jobs;
 pub(in crate::process) mod lifecycle;
+pub(in crate::process) mod links;
 pub(in crate::process) mod program;
 pub(in crate::process) mod reports;
+pub(in crate::process) mod telemetry;
 
 pub use host::run_host;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::{Receiver, Select, Sender};
-use proto::config::{EngineArgs, Tuning};
+use proto::config::EngineArgs;
+use proto::request::ArtifactMedia;
 use proto::request::wire::{self, engine_command, from_engine};
-use proto::request::{ArtifactMedia, RequestId};
 use service::Connection;
 
-use crate::batch::Numerics;
 use crate::executor::messages::RankOperation;
 use crate::executor::peers::Liveness;
 use crate::scheduler::Output;
-use crate::worker::watchdog::Watchdog;
 
 use daemon::connect;
 use jobs::{Job, JobQueue, Lane, OperatedJob, SilentJob};
-use lifecycle::{Lifecycle, Update};
+use lifecycle::Lifecycle;
 use reports::{starting, weight_reports};
 
-use super::ingress::requests::RequestStream;
-use super::ingress::{HandlerPool, IngressAnswer, chat, egress, router};
-use super::sanitizer;
-use super::topology::ranks;
+use super::ingress::chat;
 use super::topology::start::{self, Engine};
-use super::updates::{Prepared, Shaped, controllers, epoch, generation, operations};
+use super::updates::{epoch, generation, operations};
 
 /// Builds the started epoch from the launch: the binary's rank start, or a test's fakes. It
 /// runs on a thread of its own while the control thread serves.
@@ -226,11 +222,11 @@ pub(super) fn run_slot(
                 };
             }
         };
-    main.storage = Some(storage.clone());
+    main.storage.launch = Some(storage.clone());
     let lost = main.link_closed();
-    let start_store = Arc::clone(&main.store);
+    let start_store = Arc::clone(&main.telemetry.store);
     let start_egress: Arc<dyn registry::Egress> =
-        Arc::clone(&main.egress_relay) as Arc<dyn registry::Egress>;
+        Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
     let start: Start = Box::new(move |launch| {
         let slot_ctx = host::SlotContext::current();
         // Load the schedule wasm module on a background thread while the ranks initialize their
@@ -421,184 +417,29 @@ pub(crate) struct MainProcess {
     /// Background job dispatcher owning the serialized operations lane, persistent RPC/admin/query
     /// pools, and completion channel watched by `MainProcess::serve`.
     pub(in crate::process) jobs: JobQueue,
-    /// The write half of each daemon front's request connection, by front: the launching
-    /// daemon's first, then each that attached; `None` once it closed.
-    pub(in crate::process) fronts: Vec<Option<Connection>>,
-    /// The event window each front stated in its welcome, by front: a request it submits is sent
-    /// no more events ahead of its consumption reports.
-    pub(in crate::process) windows: Vec<NonZeroU32>,
-    /// The version of the engine interface this process speaks on every link: the one its
-    /// request link agreed on, which every daemon it attaches to serves it in.
-    pub(in crate::process) agreed: proto::Version,
-    /// The write half of the process interface, shared with the packages' outbound connection
-    /// asks ([`egress::Relay`]); `None` once the daemon closed it.
-    pub(in crate::process) process: egress::ProcessLink,
-    /// Generation id of the active process interface reader, incremented when a leader handover
-    /// attaches a new process link so closing the superseded link does not clear `process`.
-    pub(in crate::process) process_link: u64,
-    /// Outbound egress relay shared with every process-link command reader.
-    pub(in crate::process) egress_relay: Arc<egress::Relay>,
-    pub(in crate::process) store: Arc<crate::stats::Store>,
-    /// Reader threads owned by this process (request fronts and process links), joined on clean
-    /// exit after their sockets are shut down.
-    pub(in crate::process) readers: Vec<std::thread::JoinHandle<()>>,
     pub(in crate::process) launch: EngineArgs,
     pub(in crate::process) lifecycle: Lifecycle,
-    pub(in crate::process) update: Update,
-    /// The number of the daemon's update the generation update in flight (`update`) is for, which
-    /// every report of it names (`proto::UPDATE_TAGS`); the last such update once none is in
-    /// flight.
-    pub(in crate::process) updating: u64,
-    /// The generation that executes; the one a trial keeps, once a switch took effect; and what a
-    /// preparation made ready.
-    pub(in crate::process) generation: u64,
-    /// The highest generation number the engine prepared or executes: a `Prepare` of a number not
-    /// above it is refused, so no number names two generations on this engine.
-    pub(in crate::process) numbered: u64,
-    pub(in crate::process) kept: Option<u64>,
-    pub(in crate::process) prepared: Option<Prepared>,
-    /// The next update's `Prepare`, which arrived while the commit in flight still released the
-    /// generation its trial kept (`Update::Committing`): taken once that commit ended
-    /// ([`MainProcess::end_commit`]).
-    pub(in crate::process) waiting_prepare: Option<proto::process::Prepare>,
-    /// The graph options the executing generation's graphs are captured for, and those a trial
-    /// of a generation of other options keeps, with the bounds they held the engine to.
-    pub(in crate::process) options: proto::config::GraphOptions,
-    pub(in crate::process) kept_options: Option<Shaped>,
-    /// What the generation a trial keeps computes with, which its rollback keys the schedulers'
-    /// blocks by again (`Engine::numerics` holds the executing generation's).
-    pub(in crate::process) kept_numerics: Option<Numerics>,
-    /// The kernel sources of the generation switched to on trial, which the slot scope takes once
-    /// it commits (`crate::modules::kernels::set_slot_sources`).
-    pub(in crate::process) trial_sources: Option<Arc<ops::compute::Sources>>,
-    /// The switch of the trial's buckets after its hottest group, which goes on while the
-    /// generation is on trial ([`generation::Switching`]): the commit waits for it, and a
-    /// rollback stops it.
-    pub(in crate::process) switching: Option<generation::Switching>,
     /// The started epoch; `None` while starting.
     pub(in crate::process) engine: Option<Engine>,
-    /// The admitted requests' streams, by the engine's identity of each request.
-    pub(in crate::process) streams: HashMap<RequestId, RequestStream>,
-    /// Recently completed requests' event journals retained across a daemon `execve` handoff
-    /// (and any rollback `execve`) so a `Takeover` arriving after the terminal event left the
-    /// old front still replays every unconsumed token and the terminal event cleanly.
-    pub(in crate::process) finished: HashMap<RequestId, RequestStream>,
-    /// Insertion order of `finished`, bounded so completed journals never grow without bound.
-    pub(in crate::process) finished_order: VecDeque<RequestId>,
-    /// The engine's identity of each admitted request, by its stream's front and the identity
-    /// that front gives it: each front numbers its own requests.
-    pub(in crate::process) named: HashMap<(usize, RequestId), RequestId>,
-    /// The engine identity the next admitted request takes, and the identity the next choice
-    /// that `HandleBytes` lowers names its probe spans by: one sequence, so no two collide.
-    pub(in crate::process) next_request: Arc<AtomicU64>,
-    /// The requests the pause gate holds, in arrival order, each with its front and the media of
-    /// its conditions.
-    pub(in crate::process) held: VecDeque<(usize, wire::Request, Vec<Arc<proto::MappedMedia>>)>,
-    pub(in crate::process) paused: bool,
-    /// Whether requests carried from another epoch compute their state again
-    /// (`Promote.recompute`).
-    pub(in crate::process) recompute: bool,
-    /// Whether admission opened once and the serving path's warm-up ran.
-    pub(in crate::process) warmed: bool,
-    /// A grow that arrived while the engine could not apply it (`lifecycle::grow`): during its
-    /// start, while it is parked, or during a drain; applied once a promotion makes the engine
-    /// serve.
-    pub(in crate::process) grow: bool,
-    /// Whether an incremental self-requeueing `GrowRoundJob` chain is currently running on the
-    /// serial operations queue.
-    pub(in crate::process) grow_in_flight: bool,
-    /// Whether another `Grow` command arrived while `grow_in_flight` was active and should start a
-    /// fresh round-1 pass once the current chain yields/ends. Shared with the active
-    /// `GrowRoundJob` so a pending retrigger continues directly without transiently clearing
-    /// `Message::Growing` on the schedulers.
-    pub(in crate::process) grow_retrigger: Arc<AtomicBool>,
-    /// Last idle-gate value pushed to workers' background cold-capture threads (`None` before the
-    /// first sync once `engine` is installed).
-    pub(in crate::process) cold_capture_allowed: Option<bool>,
-    /// Predecessor epoch whose retirement triggers a `Message::Relist` on every scheduler so
-    /// shared-region blocks published during the predecessor's drain become visible.
-    pub(in crate::process) relist_predecessor: Arc<std::sync::Mutex<Option<u64>>>,
-    /// When the last promotion opened admission (`open_admission`), until the opening ended:
-    /// the start of the admission pause `opened` states.
-    pub(in crate::process) promoted: Option<Instant>,
-    /// What readying the start for its promotion took, while the start that parked is readied
-    /// and not yet promoted ([`epoch::ready_promotion`]): its promotion resizes and admits alone.
-    pub(in crate::process) readied: Option<epoch::Opening>,
-    pub(in crate::process) watchdog: Watchdog,
-    /// The metrics' running sums since the start, and each scheduler's lifetime counts as its
-    /// last statistics stated them (steps, batches, schedule calls).
-    pub(in crate::process) metrics: wire::Metrics,
-    pub(in crate::process) lifetime: Vec<[u64; 3]>,
-    pub(in crate::process) next_metrics: Instant,
-    /// The step values this control thread last took from the engine's snapshot
-    /// ([`MainProcess::retune`]).
-    pub(in crate::process) tuned: Option<Arc<Tuning>>,
-    /// What the engine last announced it serves, which an attaching daemon is told.
-    pub(in crate::process) announced: Option<wire::EngineInfo>,
-    /// Per-GPU bytes reported by `PrepareExperts`, shrunk from the KV tail before `StartExperts`.
-    pub(in crate::process) prepared_experts: BTreeMap<[u8; 16], u64>,
-    /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
-    /// host), lazily instantiated over `hlse-builtins` and the deployment's module.
-    pub(in crate::process) handlers: Arc<HandlerPool>,
-    /// The handlers waiting for what they asked the daemon (the rows of a `wire::Fetch`, the
-    /// media of a `wire::FetchMedia`), by the id of the command whose response was their ask,
-    /// each with the front the answer comes from: a `FetchResponse` or `MediaFetched` naming that
-    /// id resumes the handler, and the front's close fails it.
-    #[expect(
-        clippy::type_complexity,
-        reason = "each waiting handler's front and the channel its answer arrives on, by command id"
-    )]
-    pub(in crate::process) fetches:
-        Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<IngressAnswer>)>>>,
-    /// Engine-hosted wasm `Controller` runtime, lazily opened over
-    /// `hlse-builtins` and the deployment's module when `TuneControllers` arrives.
-    pub(in crate::process) controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
-    /// Engine-hosted wasm `Schedule::pick` replica router.
-    pub(in crate::process) router: Arc<std::sync::Mutex<router::Router>>,
-    /// The program the last program swap replaced, prepared again beside serving and kept so
-    /// that a swap back to it (an operator's undo, or the update's own restore) takes it at the
-    /// next step with nothing to build, compile or instantiate. Dropped by any other change.
-    pub(in crate::process) kept_program: Option<Box<reports::ProgramReady>>,
-    /// The changes of what the engine executes so far, program swaps and generations' starts:
-    /// a program kept for a swap back is of the change it was kept at, and none after it.
-    pub(in crate::process) changes: u64,
-    /// The checkpoint's tokenizer, chat template renderer, image processor and output parser for
-    /// `HandleBytes` / `FormatEvents` chat requests, loaded as the process is made, before it
-    /// serves any request ([`chat::ChatEngine::of`]).
-    pub(in crate::process) chat: Arc<chat::ChatEngine>,
-    /// The predecessor's processor modules when its SDK ABI identity did not match this engine's
-    /// (`PredecessorModules::Incompatible`): skipped during start precompilation, and used by
-    /// `FormatEvents` to immediately switch legacy pre-fix continuation sessions onto this
-    /// engine's own already-loaded processor.
-    pub(in crate::process) incompatible_predecessor: Option<crate::package::processor::Modules>,
-    /// The Storage Server the engine's ranks map their storage from, which its shadow sandbox
-    /// maps the serving weights from too.
-    pub(in crate::process) storage: Option<crate::storage::client::StorageLaunch>,
-    /// The engine's colocated sanitizer, which verifies every generation update before the
-    /// engine prepares it (`sanitizer`); `None` before the engine serves, and for an engine of
-    /// ranks on a peer or media-only deployments. Hold/run/parked invariants are owned by
-    /// [`hlse_core::updater::sanitizer::SanitizerMachine`] inside `Sanitizer`.
-    pub(in crate::process) sanitizer: Option<Arc<sanitizer::Sanitizer>>,
-    /// What an epoch update's target could not compare with the epoch it succeeds, with the
-    /// reason, which its `Parked` report states (`shadowed`); empty once its sandbox judged it,
-    /// and for any other start.
-    pub(in crate::process) succession_uncompared: Vec<String>,
-    /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-read rings or
-    /// chase newly appended spans on every page.
-    pub(in crate::process) span_pager: Arc<std::sync::Mutex<service::span::Pager>>,
-    /// Background watcher polling the head Storage Server connection for unsolicited
-    /// `Event::Reclaim` / `Event::LiftReclaim` messages.
-    pub(in crate::process) reclaim_watch: Option<operations::reclaim::ReclaimWatch>,
-    /// Tracks active GPU reclaim pressure and temporary switch-time host regions attached while
-    /// `host_tier = false`.
-    pub(in crate::process) switch_host: Arc<std::sync::Mutex<operations::reclaim::SwitchHostState>>,
-    /// Why the control thread ends: a shutdown or the daemon gone (`Ok`), or a failure.
-    pub(in crate::process) ending: Option<Result<()>>,
-    /// Whether the supervising daemon ended this process with `SIGTERM`: its requests then leave
-    /// as lost ([`MainProcess::end`]), for the daemon to continue elsewhere.
-    pub(in crate::process) terminated: bool,
-    /// Whether this slot observed a sticky device fault (`Input::Faulted` / `FaultKind::Device`).
-    pub(in crate::process) sticky_fault: bool,
+    /// Daemon request fronts, process interface link, outbound egress relay, reader threads, and
+    /// pending handler fetch waiters.
+    pub(in crate::process) links: links::ControlLinks,
+    /// Admitted request streams, takeover replay journals, front-to-engine request ids, and
+    /// admission pause gate.
+    pub(in crate::process) requests: crate::process::ingress::requests::ServingStreams,
+    /// Executing/prepared/trial generation state and undo-program retention.
+    pub(in crate::process) generations: crate::process::updates::state::GenerationState,
+    /// Storage growth, epoch promotion readiness, expert allocation room, reclaim watch, and
+    /// temporary switch-host DRAM state.
+    pub(in crate::process) storage: crate::process::updates::state::EpochStorage,
+    /// Colocated sanitizer handle and uncompared cross-epoch succession notes.
+    pub(in crate::process) sanitizer: crate::process::updates::state::SanitizerState,
+    /// Stats store, stall watchdog, running metrics aggregation, tuning snapshot, and span pager.
+    pub(in crate::process) telemetry: telemetry::Telemetry,
+    /// Engine-hosted Wasm/processor runtimes (handlers, controller, router, chat engine).
+    pub(in crate::process) services: telemetry::HostServices,
+    /// Control-loop termination and sticky-fault status.
+    pub(in crate::process) shutdown: telemetry::ShutdownState,
 }
 
 impl MainProcess {
@@ -625,114 +466,32 @@ impl MainProcess {
         launch: EngineArgs,
         inbox: (Sender<Input>, Receiver<Input>),
     ) -> Result<Self> {
-        let front = requests
-            .writer()
-            .context("a write half of the request connection")?;
-        let writer = process
-            .writer()
-            .context("a write half of the process interface")?;
-        let writer = egress::ProcessLink::new(writer)
-            .context("starting the process interface writer thread")?;
-        let relay = Arc::new(egress::Relay::new(writer.clone(), agreed));
-        let readers = vec![
-            daemon::read_requests(0, requests, inbox.0.clone())?,
-            daemon::read_commands(0, process, inbox.0.clone(), Arc::clone(&relay))?,
-        ];
-
+        let links = links::ControlLinks::new(requests, window, agreed, process, inbox.0.clone())?;
         let jobs = JobQueue::with_context(host::SlotContext::current())?;
 
         let report_period = launch.engine_config.worker.report_period;
+        let watchdog_timeout = launch.engine_config.worker.watchdog_timeout;
         let options = launch.engine_config.graph_options();
 
         let store = Arc::new(crate::stats::Store::new());
-        let egress: Arc<dyn registry::Egress> = Arc::clone(&relay) as Arc<dyn registry::Egress>;
-        // The chat engine is loaded before the control thread serves anything, so no request's
-        // handling reads the tokenizer: the first response an epoch update's target formats is a
-        // migrated request's, on the client's stream.
-        let chat = Arc::new(chat::ChatEngine::of(
-            &launch.engine_config,
-            Arc::clone(&store),
-            Arc::clone(&egress),
-        ));
-        let incompatible_predecessor = match launch
-            .predecessor
-            .as_ref()
-            .and_then(crate::package::processor::Modules::classify_predecessor)
-        {
-            Some(crate::package::processor::PredecessorModules::Incompatible(modules)) => {
-                Some(modules)
-            }
-            Some(crate::package::processor::PredecessorModules::Compatible(_)) | None => None,
-        };
+        let egress = links.egress();
+        let services = telemetry::HostServices::load(&launch, Arc::clone(&store), egress);
+        let telemetry = telemetry::Telemetry::new(store, watchdog_timeout, report_period)?;
+
         Ok(Self {
             inbox,
             jobs,
-            fronts: vec![Some(front)],
-            windows: vec![window],
-            agreed,
-            process: writer,
-            process_link: 0,
-            egress_relay: relay,
-            store: Arc::clone(&store),
-            readers,
-            watchdog: Watchdog::new(launch.engine_config.worker.watchdog_timeout)?,
             launch,
             lifecycle: Lifecycle::Starting,
-            update: Update::Steady,
-            updating: 0,
-            // A start installs the epoch's module set as its first generation, with nothing kept.
-            generation: ranks::FIRST_GENERATION,
-            numbered: ranks::FIRST_GENERATION,
-            kept: None,
-            prepared: None,
-            waiting_prepare: None,
-            options,
-            kept_options: None,
-            kept_numerics: None,
-            trial_sources: None,
-            switching: None,
             engine: None,
-            streams: HashMap::new(),
-            finished: HashMap::new(),
-            finished_order: VecDeque::new(),
-            named: HashMap::new(),
-            next_request: Arc::new(AtomicU64::new(1)),
-            held: VecDeque::new(),
-            paused: false,
-            recompute: false,
-            warmed: false,
-            grow: false,
-            grow_in_flight: false,
-            grow_retrigger: Arc::new(AtomicBool::new(false)),
-            cold_capture_allowed: None,
-            relist_predecessor: Arc::new(std::sync::Mutex::new(None)),
-            promoted: None,
-            readied: None,
-            metrics: wire::Metrics::default(),
-            lifetime: Vec::new(),
-            next_metrics: Instant::now() + report_period,
-            tuned: None,
-            announced: None,
-            prepared_experts: BTreeMap::new(),
-            handlers: Arc::new(HandlerPool::new(Arc::clone(&store), Arc::clone(&egress))),
-            fetches: Arc::default(),
-            controller: Arc::new(std::sync::Mutex::new(None)),
-            router: Arc::new(std::sync::Mutex::new(router::Router::new(store, egress))),
-            kept_program: None,
-            changes: 0,
-            chat,
-            incompatible_predecessor,
-            storage: None,
-            sanitizer: None,
-            succession_uncompared: Vec::new(),
-            span_pager: Arc::new(std::sync::Mutex::new(service::span::Pager::new())),
-            reclaim_watch: None,
-            switch_host: Arc::new(std::sync::Mutex::new(
-                operations::reclaim::SwitchHostState::default(),
-            )),
-            ending: None,
-            terminated: false,
-            sticky_fault: false,
+            links,
+            requests: crate::process::ingress::requests::ServingStreams::new(),
+            generations: crate::process::updates::state::GenerationState::initial(options),
+            storage: crate::process::updates::state::EpochStorage::new(),
+            sanitizer: crate::process::updates::state::SanitizerState::default(),
+            telemetry,
+            services,
+            shutdown: telemetry::ShutdownState::default(),
         })
     }
 
@@ -758,7 +517,7 @@ impl MainProcess {
         filed: Vec<proto::process::Command>,
     ) -> std::result::Result<(), Failed> {
         let launch = self.launch.clone();
-        let chat = Arc::clone(&self.chat);
+        let chat = Arc::clone(&self.services.chat);
         let predecessor = match launch
             .predecessor
             .as_ref()
@@ -803,17 +562,13 @@ impl MainProcess {
 
         loop {
             self.retune();
-            if let Some(ending) = self.ending.take() {
+            if let Some(ending) = self.shutdown.take_ending() {
                 return self.end(ending);
             }
 
             // Sleep until the earliest stall deadline or the metrics second.
             self.fill_in_flight(&mut in_flight);
-            let deadline = self
-                .watchdog
-                .deadline(&in_flight)
-                .unwrap_or(self.next_metrics)
-                .min(self.next_metrics);
+            let deadline = self.telemetry.deadline(&in_flight);
             self.fill_outputs(&mut outputs);
             let mut select = Select::new();
             select.recv(&inbox);
@@ -876,39 +631,29 @@ impl MainProcess {
             Input::FrontClosed(front) => {
                 // A hot restart's successor may have taken every stream of the front over
                 // already: only the streams still written to it wait for a takeover.
-                let streamed = self
-                    .streams
-                    .values()
-                    .filter(|stream| stream.front() == front)
-                    .count();
+                let streamed = self.requests.front_stream_count(front);
                 tracing::warn!(
                     front,
                     streamed,
                     "a daemon front closed; the requests it still streams wait for a takeover"
                 );
-                if let Some(slot) = self.fronts.get_mut(front)
-                    && let Some(connection) = slot.take()
-                {
-                    connection.shutdown();
-                }
-                // A handler waiting for rows from this front fails its fetch: none will come.
-                service::lock(&self.fetches).retain(|_, (from, _)| *from != front);
+                self.links.close_front(front);
                 self.end_when_unserved();
             }
             Input::Command(link, Some(command)) => {
-                if link == self.process_link {
+                if link == self.links.process_link {
                     self.command(*command);
                 }
             }
             Input::Command(link, None) => {
-                if link == self.process_link {
+                if link == self.links.process_link {
                     tracing::warn!("the daemon closed this engine's process interface");
-                    self.process.close();
+                    self.links.process.close();
                     self.end_when_unserved();
                 } else {
                     tracing::info!(
                         link,
-                        active = self.process_link,
+                        active = self.links.process_link,
                         "a superseded daemon process interface closed"
                     );
                 }
@@ -919,20 +664,18 @@ impl MainProcess {
                 if let Some(liveness) = self
                     .engine
                     .as_ref()
-                    .and_then(|engine| engine.liveness.as_ref())
+                    .and_then(|engine| engine.peers.liveness.as_ref())
                 {
                     liveness.begin_shutdown();
                 }
-                self.terminated = true;
-                self.ending.get_or_insert(Ok(()));
+                self.shutdown.request_terminate();
             }
             Input::LinkClosed(reason) => {
                 let liveness = self
                     .engine
                     .as_ref()
-                    .and_then(|engine| engine.liveness.as_ref());
-                if self.terminated
-                    || self.ending.is_some()
+                    .and_then(|engine| engine.peers.liveness.as_ref());
+                if self.shutdown.is_ending()
                     || liveness.is_some_and(|liveness| liveness.is_shutting_down())
                 {
                     tracing::info!(
@@ -946,20 +689,20 @@ impl MainProcess {
                 // (`Parked`) with every request front closed, awaiting its own `StopEpoch`.
                 if liveness.is_some_and(|liveness| liveness.peer_closed_in_order())
                     && self.lifecycle == Lifecycle::Parked
-                    && self.fronts.iter().all(Option::is_none)
+                    && self.links.all_fronts_closed()
                 {
                     tracing::info!(
                         %reason,
                         "a peer engine closed its link in order while this parked epoch had no \
                          open front"
                     );
-                    self.ending.get_or_insert(Ok(()));
+                    self.shutdown.request_orderly();
                     return;
                 }
                 // The scheduler node's orderly end: this peer ends in order with it.
                 if liveness.is_some_and(|liveness| liveness.closed() && liveness.lost().is_none()) {
                     tracing::warn!("the scheduler node ended the epoch: this peer ends with it");
-                    self.ending.get_or_insert(Ok(()));
+                    self.shutdown.request_orderly();
                     return;
                 }
                 let reason = liveness
@@ -979,8 +722,8 @@ impl MainProcess {
     /// and every front closed. A hot restart closes the launching daemon's interfaces and leaves
     /// the attached front serving.
     fn end_when_unserved(&mut self) {
-        if !self.process.is_connected() && self.fronts.iter().all(Option::is_none) {
-            self.ending.get_or_insert(Ok(()));
+        if self.links.is_unserved() {
+            self.shutdown.request_orderly();
         }
     }
 
@@ -1017,12 +760,8 @@ impl MainProcess {
     /// Scheduler `scheduler` holds no request (`idle`) or holds one again: syncs background
     /// unplanned cold bucket planning ([`Self::sync_cold_capture_idle`]).
     fn scheduler_idle(&mut self, scheduler: usize, idle: bool) {
-        if let Some(thread) = self
-            .engine
-            .as_mut()
-            .and_then(|engine| engine.schedulers.get_mut(scheduler))
-        {
-            thread.idle = idle;
+        if let Some(engine) = self.engine.as_mut() {
+            engine.schedulers.set_idle(scheduler, idle);
         }
         self.sync_cold_capture_idle();
     }
@@ -1031,7 +770,7 @@ impl MainProcess {
     pub(in crate::process) fn serving_idle(&self) -> bool {
         self.engine
             .as_ref()
-            .is_some_and(|engine| engine.schedulers.iter().all(|scheduler| scheduler.idle))
+            .is_some_and(|engine| engine.schedulers.all_idle())
     }
 
     /// Whether background unplanned cold bucket planning (`ops::plan`) may run on this engine's
@@ -1050,13 +789,13 @@ impl MainProcess {
             return;
         };
         let allowed = self.cold_capture_idle();
-        if self.cold_capture_allowed == Some(allowed) {
+        if self.storage.cold_capture_allowed == Some(allowed) {
             return;
         }
-        self.cold_capture_allowed = Some(allowed);
-        engine.binding.set_serving_idle_local(allowed);
-        if !engine.remotes.is_empty() {
-            let binding = Arc::clone(&engine.binding);
+        self.storage.cold_capture_allowed = Some(allowed);
+        engine.execution.binding.set_serving_idle_local(allowed);
+        if !engine.peers.remotes.is_empty() {
+            let binding = Arc::clone(&engine.execution.binding);
             self.dispatch(SilentJob::serial(move || {
                 binding.set_serving_idle_peers(allowed);
             }));
@@ -1067,12 +806,7 @@ impl MainProcess {
     fn fill_outputs(&self, buf: &mut Vec<Receiver<Output>>) {
         buf.clear();
         if let Some(engine) = self.engine.as_ref() {
-            buf.extend(
-                engine
-                    .schedulers
-                    .iter()
-                    .map(|scheduler| scheduler.outputs.clone()),
-            );
+            engine.schedulers.fill_outputs(buf);
         }
     }
 
@@ -1094,7 +828,7 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        let binding = Arc::clone(&engine.binding);
+        let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(SilentJob::serial(move || binding.state_ledger(&ended)));
     }
 
@@ -1114,12 +848,7 @@ impl MainProcess {
         kind: from_engine::Kind,
         media: Option<&Arc<dyn ArtifactMedia>>,
     ) {
-        let Some(Some(connection)) = self.fronts.get_mut(front) else {
-            return;
-        };
-        if let Err(error) = daemon::send(connection, kind, media) {
-            tracing::warn!(%error, front, "writing to a daemon front failed");
-        }
+        self.links.send(front, kind, media);
     }
 
     /// Queues one frame for front `front`, as [`Self::send`] writes it, writing what its socket
@@ -1131,22 +860,12 @@ impl MainProcess {
         kind: from_engine::Kind,
         media: Option<&Arc<dyn ArtifactMedia>>,
     ) {
-        let Some(Some(connection)) = self.fronts.get_mut(front) else {
-            return;
-        };
-        if let Err(error) = daemon::queue(connection, kind, media) {
-            tracing::warn!(%error, front, "writing to a daemon front failed");
-        }
+        self.links.queue(front, kind, media);
     }
 
     /// Writes every frame queued for front `front`, waiting while its socket is full.
     pub(in crate::process) fn flush_front(&mut self, front: usize) {
-        let Some(Some(connection)) = self.fronts.get_mut(front) else {
-            return;
-        };
-        if let Err(error) = connection.flush() {
-            tracing::warn!(%error, front, "writing to a daemon front failed");
-        }
+        self.links.flush_front(front);
     }
 
     /// Ends the control thread: in order after a shutdown or once no daemon serves it; without
@@ -1155,61 +874,50 @@ impl MainProcess {
     pub(in crate::process) fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
         // Stop the head reclaim watcher before closing the engine so it releases its weak ref
         // and socket fd cleanly before `Engine::close` tears down the session.
-        drop(self.reclaim_watch.take());
+        self.storage.stop_reclaim_watch();
         // Only detach temporary switch-time host regions on orderly shutdown: on a failure or
         // sticky device fault, schedulers or workers may be wedged on a GPU/collective, so a
         // blocking pause+detach sequence would deadlock fast exit.
         if ending.is_ok()
-            && !self.sticky_fault
+            && !self.shutdown.sticky_fault
             && let Some(engine) = self.engine.as_ref()
-            && let Some(head) = engine.head.as_ref()
         {
-            let _ = operations::reclaim::detach_switch_host(
-                &engine.inboxes(),
-                head,
-                &engine.binding,
-                &self.switch_host,
-                true,
-            );
+            self.storage.detach_switch_host_orderly(engine);
         }
         // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
         // reports `Stopped`, after which its daemon ends the engine's session by signal: closed
         // explicitly, as a starting sandbox's thread still holds the handle, the sandbox is
         // reaped and its NCCL files removed here, starting or serving.
-        if let Some(sanitizer) = self.sanitizer.take() {
-            sanitizer.close();
-        }
+        self.sanitizer.close();
         // A peer's member of the scheduler node's sanitizer ends likewise.
         if let Some(member) = self
             .engine
             .as_ref()
-            .and_then(|engine| engine.sanitizer_member.as_ref())
+            .and_then(|engine| engine.peers.sanitizer_member.as_ref())
         {
             member.close();
         }
         if let Err(error) = ending {
             // Avoid blocking on a potentially wedged operations thread when unwinding a fault.
             self.jobs.detach();
-            self.process.shutdown();
+            self.links.shutdown_fault();
             return Err(Failed {
                 error,
                 engine: self.engine.take().map(Box::new),
-                sticky_fault: self.sticky_fault,
+                sticky_fault: self.shutdown.sticky_fault,
             });
         }
 
         self.lifecycle = Lifecycle::Stopped;
         self.sync_cold_capture_idle();
         self.refuse_held("the engine shut down");
-        if self.terminated {
+        if self.shutdown.terminated {
             self.lose_requests();
         }
         self.metrics();
         // Signal any in-flight trial bucket switcher before closing ranks so it wakes once workers
         // stop, then join its thread cleanly below after `engine.close` finishes.
-        if let Some(switching) = self.switching.as_ref() {
-            switching.stop();
-        }
+        self.generations.stop_switching();
         // Every scheduler ends the requests it holds as aborted and stops, and their events are
         // written before the engine states that it stopped.
         let closed = self.engine.take().map_or(Ok(()), |engine| {
@@ -1219,17 +927,9 @@ impl MainProcess {
                 }
             })
         });
-        if let Some(switching) = self.switching.take() {
-            let _ = switching.finish();
-        }
+        self.generations.finish_switching();
         self.announce(false);
-        for connection in self.fronts.iter().flatten() {
-            connection.shutdown();
-        }
-        self.process.shutdown();
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
-        }
+        self.links.shutdown_orderly();
         closed?;
         Ok(())
     }
@@ -1262,6 +962,7 @@ impl MainProcess {
         };
         let inboxes: Vec<Sender<crate::scheduler::Message>> = engine
             .schedulers
+            .threads
             .iter()
             .map(|scheduler| scheduler.inbox.clone())
             .collect();
@@ -1351,7 +1052,7 @@ impl MainProcess {
         }
         match kind {
             Kind::Shutdown(_) => {
-                self.ending.get_or_insert(Ok(()));
+                self.shutdown.ending.get_or_insert(Ok(()));
             }
             Kind::Attach(attach) => {
                 // The attach waits on another daemon, which welcomes this engine or closes the
@@ -1361,7 +1062,7 @@ impl MainProcess {
                 let job = AttachJob {
                     engine: self.launch.engine,
                     deployment: self.launch.deployment.clone(),
-                    agreed: self.agreed,
+                    agreed: self.links.agreed,
                     requests: attach.requests,
                     process: attach.process,
                 };
@@ -1383,7 +1084,7 @@ impl MainProcess {
             }
             Kind::StartExperts(start) => self.start_experts(front, start.id),
             Kind::AbortExperts(abort) => {
-                self.prepared_experts.clear();
+                self.storage.prepared_experts.clear();
                 self.on_ranks(front, abort.id, Ok(RankOperation::AbortExperts));
             }
             Kind::LoadAdapter(load) => {
@@ -1411,14 +1112,14 @@ impl MainProcess {
             Kind::ReadTargetLost(read) => self.read_target_lost(front, read.id),
             Kind::Series(series) => {
                 let id = series.id;
-                self.store.feed(series, registry::clock::now());
+                self.telemetry.store.feed(series, registry::clock::now());
                 self.operated(front, id, Ok(None));
             }
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::HoldSanitizer(hold) => self.hold_sanitizer(front, &hold),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
             Kind::CommitExperts(commit) => {
-                self.prepared_experts.clear();
+                self.storage.prepared_experts.clear();
                 let order: BTreeMap<String, Vec<u32>> = commit
                     .order
                     .into_iter()
@@ -1431,7 +1132,7 @@ impl MainProcess {
                     return self.operated(front, commit.id, Err(starting()));
                 };
                 let schedulers = engine.inboxes();
-                let binding = Arc::clone(&engine.binding);
+                let binding = Arc::clone(&engine.execution.binding);
                 self.dispatch(OperatedJob::new(
                     Lane::Serial,
                     front,
@@ -1464,18 +1165,15 @@ impl MainProcess {
     /// router, or the next generation preparation reads: watchdog bound, report period, comparison
     /// timeout/tolerance, NVTX ranges, kernel records, scheduler/KV limits, and per-group queue depths.
     fn retune(&mut self) {
-        let Some(tuning) = self.engine.as_ref().map(|engine| engine.tuning.load_full()) else {
+        let Some(tuning) = self
+            .engine
+            .as_ref()
+            .map(|engine| engine.schedulers.tuning.load_full())
+        else {
             return;
         };
-        if self
-            .tuned
-            .as_ref()
-            .is_some_and(|tuned| Arc::ptr_eq(tuned, &tuning))
-        {
+        if self.telemetry.is_tuned_to(&tuning) {
             return;
-        }
-        if let Err(error) = self.watchdog.set_bound(tuning.watchdog_timeout) {
-            tracing::warn!(%error, "the watchdog keeps its bound");
         }
         let config = &mut self.launch.engine_config;
         config.max_num_batched_tokens = tuning.max_num_batched_tokens;
@@ -1500,9 +1198,7 @@ impl MainProcess {
         config.worker.report_period = tuning.report_period;
         config.sanitizer = tuning.sanitizer;
         config.worker.copy_budget = tuning.copy_budget;
-        if let Some(sanitizer) = &self.sanitizer {
-            sanitizer.set_settings(sanitizer::SanitizerSettings::from_config(tuning.sanitizer));
-        }
+        self.sanitizer.apply_settings(tuning.sanitizer);
         config.profiling.nvtx_ranges = tuning.nvtx_ranges;
         config
             .profiling
@@ -1514,14 +1210,10 @@ impl MainProcess {
                 group.queue_depth = depth.get();
             }
         }
-        self.next_metrics = self.next_metrics.min(Instant::now() + tuning.report_period);
         if let Some(engine) = self.engine.as_ref() {
-            engine
-                .nvtx_ranges
-                .store(tuning.nvtx_ranges, std::sync::atomic::Ordering::Release);
-            engine.kernel_records.set(tuning.kernel_records.as_deref());
+            engine.observability.apply_tuning(&tuning);
         }
-        self.tuned = Some(tuning);
+        self.telemetry.record_tuning(tuning, Instant::now());
     }
 }
 
@@ -1548,9 +1240,10 @@ impl Job for StartJob {
             chat,
             predecessor,
         } = self;
+        let slot_ctx = host::SlotContext::current();
         std::thread::scope(|scope| {
             if let Some(modules) = &predecessor {
-                scope.spawn(|| open_predecessor_processor(&chat, modules));
+                slot_ctx.spawn_scoped(scope, || open_predecessor_processor(&chat, modules));
             }
             start(&launch)
         })
@@ -1642,7 +1335,7 @@ mod tests {
             testkit::serving::launch(),
         )
         .unwrap();
-        assert_eq!(main.readers.len(), 2);
+        assert_eq!(main.links.readers.len(), 2);
         assert!(main.end(Ok(())).is_ok(), "clean end succeeds");
 
         let mut daemon = Connection::new(daemon_requests).unwrap();
@@ -1669,7 +1362,7 @@ mod tests {
             testkit::serving::launch(),
         )
         .unwrap();
-        main.sticky_fault = true;
+        main.shutdown.sticky_fault = true;
         let failed = main
             .end(Err(anyhow::anyhow!("simulated sticky device fault")))
             .expect_err("fault end returns Err(Failed)");
