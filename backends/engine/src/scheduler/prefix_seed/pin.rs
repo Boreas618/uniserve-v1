@@ -13,12 +13,15 @@ use super::{
 };
 use crate::scheduler::Scheduler;
 
-/// Resolved device pin and host-tier load operations for one candidate shared prefix.
+/// Resolved device pin and host-tier load operations for one candidate trie prefix.
 struct ResidentPrefixOps {
     blocks: usize,
     pin_ops: Vec<(u8, u32, Vec<Key>)>,
     load_ops: Vec<(u8, u32, Key)>,
     tables: Vec<(u8, u32, u32)>,
+    /// Newly covered `(class, pred_digest)` blocks queued by this prefix so subsequent trie
+    /// branches and leaves on the same `home` skip re-pinning and re-importing shared ancestors.
+    covered: Vec<(u8, hlse_core::key::Key)>,
 }
 
 impl Scheduler {
@@ -62,6 +65,8 @@ impl Scheduler {
                     .collect()
             };
         let mut shared_sets: HashMap<usize, HashSet<hlse_core::key::Key>> = HashMap::new();
+        let mut covered_by_home: HashMap<usize, HashSet<(u8, hlse_core::key::Key)>> =
+            HashMap::new();
         let mut owners: HashMap<OwnerId, PinningOwner> = HashMap::new();
 
         for candidate in candidates {
@@ -103,22 +108,23 @@ impl Scheduler {
                     .map(|(k, _)| k)
                     .collect()
             });
+            let covered = covered_by_home.entry(home).or_default();
 
             // Select the deepest block depth `k <= candidate.blocks` where EVERY required block
             // (appended ranges + overwritten boundary snapshot) exists in either device or host
-            // tier on this predecessor.
+            // tier on this predecessor, emitting only delta blocks not already covered by a
+            // higher-priority trie branch on `home`.
             let Some(ResidentPrefixOps {
                 blocks,
                 pin_ops,
                 load_ops,
                 tables,
+                covered: new_covered,
             }) = self.resolve_resident_prefix_ops(
                 &chained,
-                &decls,
-                ver,
-                candidate.blocks,
-                shared_set,
-                &tier_set,
+                (&decls, ver, candidate.blocks),
+                (shared_set, &tier_set),
+                covered,
             )
             else {
                 tracing::info!(
@@ -129,10 +135,11 @@ impl Scheduler {
                     shared_blocks = shared_set.len(),
                     tier_blocks = tier_set.len(),
                     "predecessor cross-layout prefix pin skipped candidate: required blocks or \
-                     overwritten snapshot unavailable in device/host catalogue"
+                     overwritten snapshot unavailable or already covered"
                 );
                 continue;
             };
+            covered.extend(new_covered);
 
             let max_after = decls.iter().map(|d| d.after).max().unwrap_or(0);
             let trimmed_len = blocks
@@ -381,7 +388,12 @@ impl Scheduler {
         let decls = self.serving.contexts().decls().to_vec();
         let mut ready = Vec::new();
         let mut ready_owners = Vec::new();
-        for (_, state) in pin.owners {
+        // Emit pinned prefixes in monotonic `OwnerId` order (matching candidate priority:
+        // shared internal branches first, then active request leaves) so target seeding
+        // imports shared trunks first deterministically if slots or capacity tighten.
+        let mut ordered: Vec<PinningOwner> = pin.owners.into_values().collect();
+        ordered.sort_by_key(|state| state.owner.0);
+        for state in ordered {
             if state.failed {
                 self.exec.detaching.insert(state.owner, state.home);
                 self.pair.submit(runtime::Request::Detach {
@@ -431,16 +443,18 @@ impl Scheduler {
         let _ = pin.reply.send(Vec::new());
     }
 
-    /// Extracts up to [`MAX_SEED_PREFIXES`] deduplicated hot shared prefixes from active running
+    /// Extracts up to [`MAX_SEED_PREFIXES`] deduplicated prefix-trie nodes from active running
     /// requests on this predecessor scheduler, ranked by `(holders >= 2, holders * blocks, blocks)`.
     ///
     /// Within each `(home, isolation_key, adapter)` partition, prompts are sorted lexicographically
-    /// so every maximal multi-request prefix branch in the trie appears as an adjacent pair's LCP
-    /// (`adj_aligned[i]`) over a contiguous slice `[lo..=hi]`. This generalizes cleanly to
-    /// arbitrary multi-tenant, multi-document, and hierarchical prefix workloads while strictly
-    /// keeping multi-request shared prefixes at their true common boundary (never expanding into a
-    /// single request's cached private suffix, which would misplace hybrid `overwritten` boundary
-    /// snapshots for all other lanes sharing the prefix).
+    /// so every maximal multi-request internal branch in the trie appears as an adjacent pair's LCP
+    /// (`adj_aligned[i]`) over a contiguous slice `[lo..=hi]`. In addition to every shared internal
+    /// branch (preserving shared `overwritten` boundary snapshots for all lanes), each active
+    /// request whose prompt extends deeper than its deepest shared ancestor also emits a leaf
+    /// candidate (`holders = 1`); predecessor-side delta deduplication (`covered_by_home`) then
+    /// pins/imports only the uncovered suffix blocks and leaf `overwritten` snapshot so repeat
+    /// requests on active lanes hit their full prompt prefix immediately after cross-layout
+    /// cutover without duplicating shared trunk work.
     fn extract_candidate_prefixes(&self) -> Vec<CandidatePrefix> {
         let block_size = self.arenas.block_size;
         let max_after = self
@@ -479,107 +493,86 @@ impl Scheduler {
         for ((home, isolation_key, adapter), mut entries) in partitions {
             entries.sort_by(|a, b| a.prompt.as_slice().cmp(b.prompt.as_slice()));
 
-            if entries.len() >= 2 {
-                // Adjacent block-aligned LCPs (accounting for `max_after` lookahead tokens so every
-                // block in `0..blocks` — including `after > 0` contexts such as MTP — agrees across
-                // the entire contiguous holder range `[lo..=hi]`).
-                let adj_aligned: Vec<usize> = entries
-                    .windows(2)
-                    .map(|pair| {
-                        let lcp = common_prefix_len(&pair[0].prompt, &pair[1].prompt);
-                        lcp.saturating_sub(max_after) / block_size * block_size
-                    })
-                    .collect();
+            // Adjacent block-aligned LCPs (accounting for `max_after` lookahead tokens so every
+            // block in `0..blocks` — including `after > 0` contexts such as MTP — agrees across
+            // the entire contiguous holder range `[lo..=hi]`).
+            let adj_aligned: Vec<usize> = entries
+                .windows(2)
+                .map(|pair| {
+                    let lcp = common_prefix_len(&pair[0].prompt, &pair[1].prompt);
+                    lcp.saturating_sub(max_after) / block_size * block_size
+                })
+                .collect();
 
-                let mut seen_nodes: HashSet<(usize, usize, usize)> = HashSet::new();
-                for (i, &depth) in adj_aligned.iter().enumerate() {
-                    if depth < block_size {
-                        continue;
-                    }
-                    let mut lo = i;
-                    while lo > 0 && adj_aligned[lo - 1] >= depth {
-                        lo -= 1;
-                    }
-                    let mut hi = i + 1;
-                    while hi + 1 < entries.len() && adj_aligned[hi] >= depth {
-                        hi += 1;
-                    }
-                    if !seen_nodes.insert((lo, hi, depth)) {
-                        continue;
-                    }
-                    let blocks = depth / block_size;
-                    let slice_len = depth.saturating_add(max_after);
-                    let rep = entries[lo].prompt.as_slice();
-                    if rep.len() < slice_len {
-                        continue;
-                    }
-                    let holders = (hi - lo + 1) as u64;
-                    let score = holders.saturating_mul(blocks as u64);
-                    candidates.push(CandidatePrefix {
-                        home,
-                        prompt_prefix: rep[..slice_len].to_vec(),
-                        isolation_key,
-                        adapter,
-                        blocks,
-                        holders,
-                        score,
-                    });
+            let mut seen_nodes: HashSet<(usize, usize, usize)> = HashSet::new();
+            for (i, &depth) in adj_aligned.iter().enumerate() {
+                if depth < block_size {
+                    continue;
                 }
-
-                // Isolated requests sharing `< block_size` tokens with both sorted neighbors may
-                // still contribute lower-priority single-holder warm candidates without ever
-                // displacing or expanding multi-request shared prefixes.
-                for (idx, entry) in entries.iter().enumerate() {
-                    let shares_left = idx > 0 && adj_aligned[idx - 1] >= block_size;
-                    let shares_right = idx < adj_aligned.len() && adj_aligned[idx] >= block_size;
-                    if shares_left || shares_right {
-                        continue;
-                    }
-                    let cached_tokens = entry.binding.cached as usize;
-                    let depth = if cached_tokens >= block_size {
-                        cached_tokens / block_size * block_size
-                    } else if entry.binding.writes {
-                        entry.prompt.len().saturating_sub(max_after) / block_size * block_size
-                    } else {
-                        0
-                    };
-                    let blocks = depth / block_size;
-                    let slice_len = depth.saturating_add(max_after);
-                    if blocks == 0 || entry.prompt.len() < slice_len {
-                        continue;
-                    }
-                    candidates.push(CandidatePrefix {
-                        home,
-                        prompt_prefix: entry.prompt[..slice_len].to_vec(),
-                        isolation_key,
-                        adapter,
-                        blocks,
-                        holders: 1,
-                        score: blocks as u64,
-                    });
+                let mut lo = i;
+                while lo > 0 && adj_aligned[lo - 1] >= depth {
+                    lo -= 1;
                 }
-            } else if let Some(entry) = entries.first() {
-                let cached_tokens = entry.binding.cached as usize;
-                let depth = if cached_tokens >= block_size {
-                    cached_tokens / block_size * block_size
-                } else if entry.binding.writes {
-                    entry.prompt.len().saturating_sub(max_after) / block_size * block_size
-                } else {
-                    0
-                };
+                let mut hi = i + 1;
+                while hi + 1 < entries.len() && adj_aligned[hi] >= depth {
+                    hi += 1;
+                }
+                if !seen_nodes.insert((lo, hi, depth)) {
+                    continue;
+                }
                 let blocks = depth / block_size;
                 let slice_len = depth.saturating_add(max_after);
-                if blocks > 0 && entry.prompt.len() >= slice_len {
-                    candidates.push(CandidatePrefix {
-                        home,
-                        prompt_prefix: entry.prompt[..slice_len].to_vec(),
-                        isolation_key,
-                        adapter,
-                        blocks,
-                        holders: 1,
-                        score: blocks as u64,
-                    });
+                let rep = entries[lo].prompt.as_slice();
+                if rep.len() < slice_len {
+                    continue;
                 }
+                let holders = (hi - lo + 1) as u64;
+                let score = holders.saturating_mul(blocks as u64);
+                candidates.push(CandidatePrefix {
+                    home,
+                    prompt_prefix: rep[..slice_len].to_vec(),
+                    isolation_key,
+                    adapter,
+                    blocks,
+                    holders,
+                    score,
+                });
+            }
+
+            // Active request prompt leaves extending past their deepest shared internal branch
+            // (including isolated single-holder requests where `shared_depth == 0`). When a
+            // request writes to the prefix cache, its full block-aligned prompt may already be
+            // committed even if `entry.binding.cached` recorded a shallower admission hit;
+            // `resolve_resident_prefix_ops` verifies exact residency in `shared_set`/`tier_set`.
+            for (idx, entry) in entries.iter().enumerate() {
+                let left = idx.checked_sub(1).map_or(0, |prev| adj_aligned[prev]);
+                let right = adj_aligned.get(idx).copied().unwrap_or(0);
+                let shared_depth = left.max(right);
+                let max_prompt =
+                    entry.prompt.len().saturating_sub(max_after) / block_size * block_size;
+                let cached_aligned = (entry.binding.cached as usize) / block_size * block_size;
+                let depth = if entry.binding.writes {
+                    max_prompt
+                } else {
+                    cached_aligned.min(max_prompt)
+                };
+                if depth <= shared_depth || depth < block_size {
+                    continue;
+                }
+                let blocks = depth / block_size;
+                let slice_len = depth.saturating_add(max_after);
+                if entry.prompt.len() < slice_len {
+                    continue;
+                }
+                candidates.push(CandidatePrefix {
+                    home,
+                    prompt_prefix: entry.prompt[..slice_len].to_vec(),
+                    isolation_key,
+                    adapter,
+                    blocks,
+                    holders: 1,
+                    score: blocks as u64,
+                });
             }
         }
 
@@ -595,15 +588,14 @@ impl Scheduler {
 
     /// Resolves the deepest usable block depth `k <= max_blocks` for `chained` whose required
     /// appended blocks and overwritten boundary snapshot(s) are all present in `shared_set`
-    /// (device -> `Request::Pin`) or `tier_set` (host -> `Request::Load`).
+    /// (device -> `Request::Pin`) or `tier_set` (host -> `Request::Load`), omitting any
+    /// `(class, digest)` block already queued by a higher-priority candidate in `covered`.
     fn resolve_resident_prefix_ops(
         &self,
         chained: &Chained,
-        decls: &[ContextDecl],
-        ver: usize,
-        max_blocks: usize,
-        shared_set: &HashSet<hlse_core::key::Key>,
-        tier_set: &HashSet<hlse_core::key::Key>,
+        (decls, ver, max_blocks): (&[ContextDecl], usize, usize),
+        (shared_set, tier_set): (&HashSet<hlse_core::key::Key>, &HashSet<hlse_core::key::Key>),
+        covered: &HashSet<(u8, hlse_core::key::Key)>,
     ) -> Option<ResidentPrefixOps> {
         let block_digests = chained.block_digests();
         let has_overwritten = !self.arenas.overwritten.is_empty();
@@ -639,10 +631,11 @@ impl Scheduler {
             }
 
             // Check that every appended context's required blocks at `depth` are resident on
-            // device or loadable from host tier.
+            // device or loadable from host tier, emitting only uncovered delta blocks/runs.
             let mut pin_ops: Vec<(u8, u32, Vec<Key>)> = Vec::new();
             let mut load_ops: Vec<(u8, u32, Key)> = Vec::new();
             let mut tables: Vec<(u8, u32, u32)> = Vec::new();
+            let mut new_covered: Vec<(u8, hlse_core::key::Key)> = Vec::new();
             let mut all_ok = true;
 
             for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
@@ -655,20 +648,27 @@ impl Scheduler {
                         all_ok = false;
                         break;
                     };
-                    let at = u32::try_from(depth).ok()?;
-                    let key = Key(snap.0);
-                    if shared_set.contains(&snap) {
-                        pin_ops.push((class, at, vec![key]));
-                    } else if tier_set.contains(&snap)
+                    let in_device = shared_set.contains(&snap);
+                    let in_host = !in_device
+                        && tier_set.contains(&snap)
                         && (self.tier.hosted.contains(&class)
-                            || self.tier.switch_hosted.contains(&class))
-                    {
-                        load_ops.push((class, at, key));
-                    } else {
+                            || self.tier.switch_hosted.contains(&class));
+                    if !in_device && !in_host {
                         all_ok = false;
                         break;
                     }
+                    if covered.contains(&(class, snap)) {
+                        continue;
+                    }
+                    let at = u32::try_from(depth).ok()?;
+                    let key = Key(snap.0);
+                    if in_device {
+                        pin_ops.push((class, at, vec![key]));
+                    } else {
+                        load_ops.push((class, at, key));
+                    }
                     tables.push((class, at, 1));
+                    new_covered.push((class, snap));
                     continue;
                 }
 
@@ -686,22 +686,40 @@ impl Scheduler {
                     self.tier.hosted.contains(&class) || self.tier.switch_hosted.contains(&class);
                 let mut cur_pin_start: Option<u32> = None;
                 let mut cur_pin_keys: Vec<Key> = Vec::new();
+                let mut cur_table: Option<(u32, u32)> = None;
                 for (pos, digest) in digests.iter().enumerate().take(end).skip(start) {
                     let at = u32::try_from(pos).ok()?;
-                    if shared_set.contains(digest) {
+                    let in_device = shared_set.contains(digest);
+                    let in_host = !in_device && host_allowed && tier_set.contains(digest);
+                    if !in_device && !in_host {
+                        all_ok = false;
+                        break;
+                    }
+                    if covered.contains(&(class, *digest)) {
+                        if let Some(pin_start) = cur_pin_start.take() {
+                            pin_ops.push((class, pin_start, std::mem::take(&mut cur_pin_keys)));
+                        }
+                        if let Some((table_start, count)) = cur_table.take() {
+                            tables.push((class, table_start, count));
+                        }
+                        continue;
+                    }
+                    match &mut cur_table {
+                        Some((_, count)) => *count = count.saturating_add(1),
+                        None => cur_table = Some((at, 1)),
+                    }
+                    if in_device {
                         if cur_pin_start.is_none() {
                             cur_pin_start = Some(at);
                         }
                         cur_pin_keys.push(Key(digest.0));
-                    } else if host_allowed && tier_set.contains(digest) {
+                    } else {
                         if let Some(pin_start) = cur_pin_start.take() {
                             pin_ops.push((class, pin_start, std::mem::take(&mut cur_pin_keys)));
                         }
                         load_ops.push((class, at, Key(digest.0)));
-                    } else {
-                        all_ok = false;
-                        break;
                     }
+                    new_covered.push((class, *digest));
                 }
                 if !all_ok {
                     break;
@@ -709,17 +727,23 @@ impl Scheduler {
                 if let Some(pin_start) = cur_pin_start {
                     pin_ops.push((class, pin_start, cur_pin_keys));
                 }
-                let start_u32 = u32::try_from(start).ok()?;
-                let count_u32 = u32::try_from(end - start).ok()?;
-                tables.push((class, start_u32, count_u32));
+                if let Some((table_start, count)) = cur_table {
+                    tables.push((class, table_start, count));
+                }
             }
 
-            if all_ok && !tables.is_empty() {
+            if all_ok {
+                if tables.is_empty() {
+                    // Every block and boundary snapshot at the deepest resident depth is already
+                    // queued by a higher-priority trie branch; shallower depths are subsets of it.
+                    return None;
+                }
                 return Some(ResidentPrefixOps {
                     blocks: depth,
                     pin_ops,
                     load_ops,
                     tables,
+                    covered: new_covered,
                 });
             }
             depth -= 1;
