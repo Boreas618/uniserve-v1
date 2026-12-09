@@ -28,7 +28,7 @@ use vstd::prelude::*;
 use crate::collections::DenseMap;
 use crate::key::Key;
 
-use super::keys::{block_digest, snap_digest, tail_digest};
+use super::keys::{DigestScope, RecordChain, block_digest, snap_digest, tail_digest};
 #[cfg(verus_keep_ghost)]
 use super::keys::{spec_block_digest, spec_chain, spec_snap_digest, spec_tail_digest};
 use super::ops_basic::vacant_request;
@@ -40,6 +40,44 @@ use super::spec::*;
 use super::types::*;
 
 verus! {
+
+/// Shared cells mapped, overwritten contexts made live, and tails cloned by admission.
+type MappedPrefix = (Vec<(usize, usize, Key)>, Vec<usize>, Vec<(usize, usize, Key)>);
+
+/// Target start depth, tail end depth, and group index for [`Contexts::admit_cells`].
+#[derive(Clone, Copy)]
+struct AdmitSpan {
+    d: usize,
+    e: usize,
+    g: usize,
+}
+
+/// Borrowed request slices, block digest memo, and ghost slot bounds for admission mapping.
+struct AdmitSource<'a> {
+    rec: &'a [Token],
+    inputs: &'a [Placeholder],
+    chain: &'a Vec<Key>,
+    memo: &'a Vec<Key>,
+    _salt: Ghost<Seq<u8>>,
+    _slot: Ghost<(int, int)>,
+}
+
+/// Context index and block/depth bounds for [`Contexts::appended_row`].
+#[derive(Clone, Copy)]
+struct AdmitRowSpan {
+    c: usize,
+    d: usize,
+    e: usize,
+    top: usize,
+}
+
+/// Context index and `[lo, top)` block range for [`Contexts::map_blocks`].
+#[derive(Clone, Copy)]
+struct MapBlocksSpan {
+    c: usize,
+    lo: usize,
+    top: usize,
+}
 
 // ---------------------------------------------------------------------------
 // Specification helpers
@@ -1894,7 +1932,19 @@ impl Contexts {
         let x = if k < memo.len() {
             memo[k]
         } else {
-            block_digest(self.ver, c, decl.by_content, decl.after, Ghost(req.salt@), rec, req.inputs.as_slice(), &req.chain, k, self.block_size)
+            let rec_chain = RecordChain {
+                tokens: rec,
+                inputs: req.inputs.as_slice(),
+                chain: &req.chain,
+                _salt: Ghost(req.salt@),
+            };
+            block_digest(
+                DigestScope { ver: self.ver, ctx: c, block_size: self.block_size },
+                decl.by_content,
+                decl.after,
+                &rec_chain,
+                k,
+            )
         };
         let known = self.shared[req.group].contains_key(&x);
         proof {
@@ -1958,7 +2008,12 @@ impl Contexts {
             decreases nc - c,
         {
             if matches!(self.decls[c].kind, Kind::Overwrite) {
-                let x = snap_digest(ver, c, Ghost(req.salt@), Ghost(rec), Ghost(req.inputs@), &req.chain, d, b);
+                let x = snap_digest(
+                    DigestScope { ver, ctx: c, block_size: b },
+                    &req.chain,
+                    d,
+                    Ghost((req.salt@, rec, req.inputs@)),
+                );
                 let known = self.shared[group].contains_key(&x);
                 proof {
                     lemma_found_key(s, g, x);
@@ -2048,7 +2103,17 @@ impl Contexts {
                 ),
             decreases nc - c,
         {
-            let x = tail_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, e, self.block_size);
+            let rec_chain = RecordChain {
+                tokens: req.rec.as_slice(),
+                inputs: req.inputs.as_slice(),
+                chain: &req.chain,
+                _salt: Ghost(req.salt@),
+            };
+            let x = tail_digest(
+                DigestScope { ver: self.ver, ctx: c, block_size: self.block_size },
+                &rec_chain,
+                e,
+            );
             let known = match self.shared[req.group].get(&x) {
                 Some(entry) => matches!(entry.form, KeyForm::Tail),
                 None => false,
@@ -2162,7 +2227,7 @@ impl Contexts {
     /// (`tail_end`): its cells become those `Admit` maps, in place. Returns the shared cells it
     /// maps (`(context, index, digest)`), the overwritten contexts whose private value it holds,
     /// and the tails it clones (`(context, index, digest)`).
-    fn map_prefix(&mut self, r: usize, d: usize, e: usize, memos: &Vec<Vec<Key>>) -> (res: (Vec<(usize, usize, Key)>, Vec<usize>, Vec<(usize, usize, Key)>))
+    fn map_prefix(&mut self, r: usize, d: usize, e: usize, memos: &Vec<Vec<Key>>) -> (res: MappedPrefix)
         requires
             block_memos(*old(self), old(self).reqs@[r as int].salt@, old(self).reqs@[r as int].rec@,
                 old(self).reqs@[r as int].inputs@, memos@),
@@ -2197,27 +2262,29 @@ impl Contexts {
             reveal(Contexts::held_inv);
             assert(pre.held_inv());
         }
-        let mut held_map: DenseMap<Key, u128> = DenseMap::new();
-        self.held.set_and_swap(g, &mut held_map);
-        let mut unheld_map: DenseMap<(usize, usize), usize> = DenseMap::new();
-        self.unheld_named.set_and_swap(g, &mut unheld_map);
-        let mut g_holders: Ghost<Map<Key, Set<(int, int, int)>>> = Ghost(self.holders@[g as int]);
+        let mut group = GroupHeld {
+            held: DenseMap::new(),
+            unheld: DenseMap::new(),
+            holders: Ghost(self.holders@[g as int]),
+        };
+        self.held.set_and_swap(g, &mut group.held);
+        self.unheld_named.set_and_swap(g, &mut group.unheld);
         proof {
             assert(Contexts::group_held_ok(
-                held_map,
-                g_holders@,
+                group.held,
+                group.holders@,
                 pre.reqs@.len() as int,
                 pre.decls@.len() as int,
                 pre.num_indices as int,
             ));
-            assert(pre.group_holders_match(g as int, g_holders@));
+            assert(pre.group_holders_match(g as int, group.holders@));
             assert(Contexts::group_unheld_ok(
-                unheld_map,
+                group.unheld,
                 self.shared@[g as int].map_view(),
-                held_map.map_view(),
+                group.held.map_view(),
             ));
             assert forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(g_holders@, d2, cell) implies cell.0 != r as int
+                #[trigger] has_holder(group.holders@, d2, cell) implies cell.0 != r as int
             by {
                 assert(pre.cell_holds_shared(g as int, d2, cell.0, cell.1, cell.2));
             };
@@ -2225,23 +2292,18 @@ impl Contexts {
 
         let res = self.admit_cells(
             &mut req,
-            d,
-            e,
-            g,
+            AdmitSpan { d, e, g },
             memos,
-            &mut held_map,
-            &mut unheld_map,
-            &mut g_holders,
-            Ghost(r as int),
-            Ghost(pre.reqs@.len() as int),
+            &mut group,
+            Ghost((r as int, pre.reqs@.len() as int)),
         );
         // The digests hashed beforehand served this admission; a later one is of another record.
         req.digests = None;
         req.state = RequestState::Running;
         req.n = e;
-        self.held.set_and_swap(g, &mut held_map);
-        self.unheld_named.set_and_swap(g, &mut unheld_map);
-        self.holders = Ghost(self.holders@.update(g as int, g_holders@));
+        self.held.set_and_swap(g, &mut group.held);
+        self.unheld_named.set_and_swap(g, &mut group.unheld);
+        self.holders = Ghost(self.holders@.update(g as int, group.holders@));
         self.reqs.set_and_swap(r, &mut req);
 
         proof {
@@ -2396,35 +2458,30 @@ impl Contexts {
     }
 
     /// Sets the cells of request `req` (taken out of its slot, waiting with no cell) to those
-    /// `Admit` gives it at the start depth `d`, continuing from tails to `e`, and its private
-    /// overwritten values. Touches only the cells it maps. Returns those cells (`(context,
+    /// `Admit` gives it at the start depth `span.d`, continuing from tails to `span.e`, and its
+    /// private overwritten values. Touches only the cells it maps. Returns those cells (`(context,
     /// index, digest)`), the overwritten contexts, and the tails each context's private block at
-    /// `d` clones (`(context, index, digest)`).
+    /// `span.d` clones (`(context, index, digest)`).
     fn admit_cells(
         &self,
         req: &mut Request,
-        d: usize,
-        e: usize,
-        g: usize,
+        span: AdmitSpan,
         memos: &Vec<Vec<Key>>,
-        held_map: &mut DenseMap<Key, u128>,
-        unheld_map: &mut DenseMap<(usize, usize), usize>,
-        g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
-        Ghost(r): Ghost<int>,
-        Ghost(reqs_len): Ghost<int>,
-    ) -> (res: (Vec<(usize, usize, Key)>, Vec<usize>, Vec<(usize, usize, Key)>))
+        group: &mut GroupHeld,
+        Ghost(slot): Ghost<(int, int)>,
+    ) -> (res: MappedPrefix)
         requires
             block_memos(*self, old(req).salt@, old(req).rec@, old(req).inputs@, memos@),
             self.block_size >= 1,
             (self.num_indices as int) * (self.block_size as int) >= self.max_len as int,
             forall|c: int| 0 <= c < self.decls@.len() ==> self.decl_ok(#[trigger] self.decls@[c]),
-            (g as int) < self.shared@.len(),
-            self.shared@[g as int].wf(),
-            0 <= r < reqs_len,
-            Contexts::group_held_ok(*old(held_map), old(g_holders)@, reqs_len, self.decls@.len() as int, self.num_indices as int),
-            Contexts::group_unheld_ok(*old(unheld_map), self.shared@[g as int].map_view(), old(held_map).map_view()),
+            (span.g as int) < self.shared@.len(),
+            self.shared@[span.g as int].wf(),
+            0 <= slot.0 < slot.1,
+            Contexts::group_held_ok(old(group).held, old(group).holders@, slot.1, self.decls@.len() as int, self.num_indices as int),
+            Contexts::group_unheld_ok(old(group).unheld, self.shared@[span.g as int].map_view(), old(group).held.map_view()),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(old(g_holders)@, d2, cell) ==> cell.0 != r,
+                #[trigger] has_holder(old(group).holders@, d2, cell) ==> cell.0 != slot.0,
             spec_req_shape(
                 *old(req),
                 self.decls@.len() as int,
@@ -2433,36 +2490,36 @@ impl Contexts {
             ),
             spec_chain_ok(*old(req), self.block_size as nat),
             spec_cells_released(*old(req), self.block_size as nat),
-            (d as int) < old(req).rec@.len(),
-            (d as int) < self.max_len as int,
-            (d as int) % (self.block_size as int) == 0,
-            d <= e,
-            (e as int) < old(req).rec@.len(),
-            (e as int) < (d as int) + (self.block_size as int),
-            e > d ==> spec_tail_capable(*self),
+            (span.d as int) < old(req).rec@.len(),
+            (span.d as int) < self.max_len as int,
+            (span.d as int) % (self.block_size as int) == 0,
+            span.d <= span.e,
+            (span.e as int) < old(req).rec@.len(),
+            (span.e as int) < (span.d as int) + (self.block_size as int),
+            span.e > span.d ==> spec_tail_capable(*self),
         ensures
             final(req).state == old(req).state,
             final(req).n == old(req).n,
             spec_same_record(*final(req), *old(req)),
             final(req).steps@ == old(req).steps@,
-            Contexts::group_held_ok(*final(held_map), final(g_holders)@, reqs_len, self.decls@.len() as int, self.num_indices as int),
-            Contexts::group_unheld_ok(*final(unheld_map), self.shared@[g as int].map_view(), final(held_map).map_view()),
+            Contexts::group_held_ok(final(group).held, final(group).holders@, slot.1, self.decls@.len() as int, self.num_indices as int),
+            Contexts::group_unheld_ok(final(group).unheld, self.shared@[span.g as int].map_view(), final(group).held.map_view()),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
-                has_holder(old(g_holders)@, d2, cell)
-                    || (cell.0 == r && 0 <= cell.1 < self.decls@.len() && 0 <= cell.2 < self.num_indices as int
+                #[trigger] has_holder(final(group).holders@, d2, cell) ==>
+                has_holder(old(group).holders@, d2, cell)
+                    || (cell.0 == slot.0 && 0 <= cell.1 < self.decls@.len() && 0 <= cell.2 < self.num_indices as int
                         && final(req).tab@[cell.1]@[cell.2] == Cell::Shared(d2)),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
-                has_holder(final(g_holders)@, d2, cell),
+                #[trigger] has_holder(old(group).holders@, d2, cell) ==>
+                has_holder(final(group).holders@, d2, cell),
             forall|cc: int, kk: int| 0 <= cc < self.decls@.len() && 0 <= kk < self.num_indices as int ==>
                 match #[trigger] final(req).tab@[cc]@[kk] {
-                    Cell::Shared(d2) => has_holder(final(g_holders)@, d2, (r, cc, kk)),
+                    Cell::Shared(d2) => has_holder(final(group).holders@, d2, (slot.0, cc, kk)),
                     _ => true,
                 },
             forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
-                #[trigger] final(req).pval@[c][k] == if e > d && k * (self.block_size as int) == d as int {
-                    tail_val(self.ver as nat, c as nat, old(req).rec@, d as int, e as int, self.block_size as nat)
+                #[trigger] final(req).pval@[c][k] == if span.e > span.d && k * (self.block_size as int) == span.d as int {
+                    tail_val(self.ver as nat, c as nat, old(req).rec@, span.d as int, span.e as int, self.block_size as nat)
                 } else {
                     old(req).pval@[c][k]
                 },
@@ -2473,12 +2530,12 @@ impl Contexts {
                 self.block_size as nat,
             ),
             forall|c: int, k: int| 0 <= c < self.decls@.len() && 0 <= k < self.num_indices as int ==>
-                admit_cell(*self, old(req).salt@, old(req).rec@, old(req).inputs@, c, k, d as int, e as int, #[trigger] final(req).tab@[c]@[k]),
+                admit_cell(*self, old(req).salt@, old(req).rec@, old(req).inputs@, c, k, span.d as int, span.e as int, #[trigger] final(req).tab@[c]@[k]),
             forall|c: int| 0 <= c < self.decls@.len() ==>
                 (#[trigger] final(req).live@[c]) == (self.decls@[c].kind == Kind::Overwrite),
             forall|c: int| 0 <= c < self.decls@.len() ==> #[trigger] final(req).lval@[c]
                 == if self.decls@[c].kind == Kind::Overwrite {
-                    Some(state_at(self.ver as nat, c as nat, old(req).rec@, d as int))
+                    Some(state_at(self.ver as nat, c as nat, old(req).rec@, span.d as int))
                 } else {
                     None
                 },
@@ -2490,9 +2547,14 @@ impl Contexts {
                 && (#[trigger] final(req).tab@[c]@[k]) != Cell::Empty
                 ==> final(req).snap_slot@[c] == Some(k as usize),
     {
+        let d = span.d;
+        let e = span.e;
+        let g = span.g;
+        let ghost r = slot.0;
+        let ghost reqs_len = slot.1;
         let ghost s = *self;
         let ghost p = *req;
-        let ghost h0 = g_holders@;
+        let ghost h0 = group.holders@;
         let ghost ni = self.num_indices as int;
         let b = self.block_size;
         let nc = self.decls.len();
@@ -2521,21 +2583,21 @@ impl Contexts {
                 *shared_g == self.shared@[g as int],
                 shared_g.wf(),
                 0 <= r < reqs_len,
-                Contexts::group_held_ok(*held_map, g_holders@, reqs_len, nc as int, ni),
-                Contexts::group_unheld_ok(*unheld_map, shared_g.map_view(), held_map.map_view()),
+                Contexts::group_held_ok(group.held, group.holders@, reqs_len, nc as int, ni),
+                Contexts::group_unheld_ok(group.unheld, shared_g.map_view(), group.held.map_view()),
                 forall|d2: Key, cell: (int, int, int)|
                     #[trigger] has_holder(h0, d2, cell) ==> cell.0 != r,
                 forall|d2: Key, cell: (int, int, int)|
-                    #[trigger] has_holder(g_holders@, d2, cell) ==>
+                    #[trigger] has_holder(group.holders@, d2, cell) ==>
                     has_holder(h0, d2, cell)
                         || (cell.0 == r && 0 <= cell.1 < c && 0 <= cell.2 < ni
                             && req.tab@[cell.1]@[cell.2] == Cell::Shared(d2)),
                 forall|d2: Key, cell: (int, int, int)|
                     #[trigger] has_holder(h0, d2, cell) ==>
-                    has_holder(g_holders@, d2, cell),
+                    has_holder(group.holders@, d2, cell),
                 forall|cc: int, kk: int| 0 <= cc < c && 0 <= kk < ni ==>
                     match #[trigger] req.tab@[cc]@[kk] {
-                        Cell::Shared(d2) => has_holder(g_holders@, d2, (r, cc, kk)),
+                        Cell::Shared(d2) => has_holder(group.holders@, d2, (r, cc, kk)),
                         _ => true,
                     },
                 forall|cc: int| 0 <= cc < nc ==> self.decl_ok(#[trigger] self.decls@[cc]),
@@ -2583,27 +2645,24 @@ impl Contexts {
             // Context `c`'s row leaves the table while its cells change.
             let mut row: Vec<Cell> = Vec::new();
             req.tab.set_and_swap(c, &mut row);
-            let ghost hc = g_holders@;
+            let ghost hc = group.holders@;
 
             if matches!(self.decls[c].kind, Kind::Append) {
+                let src = AdmitSource {
+                    rec: req.rec.as_slice(),
+                    inputs: req.inputs.as_slice(),
+                    chain: &req.chain,
+                    memo: &memos[c],
+                    _salt: Ghost(req.salt@),
+                    _slot: Ghost((r, reqs_len)),
+                };
                 let clone = self.appended_row(
-                    Ghost(req.salt@),
-                    req.rec.as_slice(),
-                    req.inputs.as_slice(),
-                    &req.chain,
-                    &memos[c],
-                    c,
-                    d,
-                    e,
-                    top,
+                    &src,
+                    AdmitRowSpan { c, d, e, top },
                     &mut row,
                     &mut mapped,
-                    held_map,
-                    unheld_map,
                     shared_g,
-                    g_holders,
-                    Ghost(r),
-                    Ghost(reqs_len),
+                    group,
                 );
                 if let Some(x) = clone {
                     cloned.push((c, top, x));
@@ -2624,13 +2683,16 @@ impl Contexts {
                         assert(top >= 1) by (nonlinear_arith)
                             requires (top as int) * (b as int) == d as int, d > 0;
                     }
-                    let x = snap_digest(self.ver, c, Ghost(req.salt@), Ghost(req.rec@), Ghost(req.inputs@), &req.chain, d, b);
+                    let x = snap_digest(
+                        DigestScope { ver: self.ver, ctx: c, block_size: b },
+                        &req.chain,
+                        d,
+                        Ghost((req.salt@, req.rec@, req.inputs@)),
+                    );
                     row.set(top - 1, Cell::Shared(x));
                     inc_held_cell(
-                        held_map,
-                        unheld_map,
+                        group,
                         shared_g,
-                        g_holders,
                         x,
                         Ghost((r, c as int, (top - 1) as int)),
                         Ghost((reqs_len, nc as int, ni)),
@@ -2668,7 +2730,7 @@ impl Contexts {
             proof {
                 assert(req.tab@[c as int]@ == done);
                 assert forall|d2: Key, cell: (int, int, int)|
-                    #[trigger] has_holder(g_holders@, d2, cell) implies
+                    #[trigger] has_holder(group.holders@, d2, cell) implies
                     has_holder(h0, d2, cell)
                         || (cell.0 == r && 0 <= cell.1 < c + 1 && 0 <= cell.2 < ni
                             && req.tab@[cell.1]@[cell.2] == Cell::Shared(d2))
@@ -2679,14 +2741,14 @@ impl Contexts {
                 };
                 assert forall|cc: int, kk: int| 0 <= cc < c + 1 && 0 <= kk < ni implies
                     match #[trigger] req.tab@[cc]@[kk] {
-                        Cell::Shared(d2) => has_holder(g_holders@, d2, (r, cc, kk)),
+                        Cell::Shared(d2) => has_holder(group.holders@, d2, (r, cc, kk)),
                         _ => true,
                     }
                 by {
                     if cc < c as int {
                         if let Cell::Shared(d2) = req.tab@[cc]@[kk] {
                             assert(has_holder(hc, d2, (r, cc, kk)));
-                            assert(has_holder(g_holders@, d2, (r, cc, kk)));
+                            assert(has_holder(group.holders@, d2, (r, cc, kk)));
                         }
                     } else {
                         assert(req.tab@[cc]@[kk] == done[kk]);
@@ -2716,75 +2778,71 @@ impl Contexts {
         (mapped, live, cloned)
     }
 
-    /// The row `Admit` gives appended context `c` of a request over the record `rec` with
-    /// placeholders `inputs`, chain values `chain` under `salt`, starting at the block-aligned
-    /// depth `d` (block `top`) and continuing from tails to `e`: the shared blocks below `d` the
-    /// window reads at `e` (recorded in `mapped`), and the private block at `d` when `e > d`,
-    /// whose tail digest it returns.
+    /// The row `Admit` gives appended context `span.c` of a request over `src`, starting at the
+    /// block-aligned depth `span.d` (block `span.top`) and continuing from tails to `span.e`: the
+    /// shared blocks below `span.d` the window reads at `span.e` (recorded in `mapped`), and the
+    /// private block at `span.d` when `span.e > span.d`, whose tail digest it returns.
     fn appended_row(
         &self,
-        Ghost(salt): Ghost<Seq<u8>>,
-        rec: &[Token],
-        inputs: &[Placeholder],
-        chain: &Vec<Key>,
-        memo: &Vec<Key>,
-        c: usize,
-        d: usize,
-        e: usize,
-        top: usize,
+        src: &AdmitSource<'_>,
+        span: AdmitRowSpan,
         row: &mut Vec<Cell>,
         mapped: &mut Vec<(usize, usize, Key)>,
-        held_map: &mut DenseMap<Key, u128>,
-        unheld_map: &mut DenseMap<(usize, usize), usize>,
         shared_g: &DenseMap<Key, Shared>,
-        g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
-        Ghost(r): Ghost<int>,
-        Ghost(reqs_len): Ghost<int>,
+        group: &mut GroupHeld,
     ) -> (clone: Option<Key>)
         requires
-            block_memo(self.ver as nat, c as nat, self.decls@[c as int], salt, rec@, inputs@, self.block_size as nat, memo@),
+            block_memo(self.ver as nat, span.c as nat, self.decls@[span.c as int], src._salt@, src.rec@, src.inputs@, self.block_size as nat, src.memo@),
             self.block_size >= 1,
-            (c as int) < self.decls@.len(),
-            self.decls@[c as int].kind == Kind::Append,
-            self.decls@[c as int].after <= 1,
-            (top as int) * (self.block_size as int) == d as int,
-            top as int == (e as int) / (self.block_size as int),
-            (top as int) < old(row)@.len(),
+            (span.c as int) < self.decls@.len(),
+            self.decls@[span.c as int].kind == Kind::Append,
+            self.decls@[span.c as int].after <= 1,
+            (span.top as int) * (self.block_size as int) == span.d as int,
+            span.top as int == (span.e as int) / (self.block_size as int),
+            (span.top as int) < old(row)@.len(),
             old(row)@.len() == self.num_indices as int,
             forall|k: int| 0 <= k < old(row)@.len() ==> #[trigger] old(row)@[k] == Cell::Empty,
-            d <= e,
-            (e as int) < rec@.len(),
-            (e as int) < (d as int) + (self.block_size as int),
-            chain@.len() == (rec@.len() as int) / (self.block_size as int) + 1,
-            forall|j: int| 0 <= j < chain@.len()
-                ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, rec@, inputs@, j as nat, self.block_size as nat),
-            0 <= r < reqs_len,
-            Contexts::group_held_ok(*old(held_map), old(g_holders)@, reqs_len, self.decls@.len() as int, self.num_indices as int),
-            Contexts::group_unheld_ok(*old(unheld_map), shared_g.map_view(), old(held_map).map_view()),
+            span.d <= span.e,
+            (span.e as int) < src.rec@.len(),
+            (span.e as int) < (span.d as int) + (self.block_size as int),
+            src.chain@.len() == (src.rec@.len() as int) / (self.block_size as int) + 1,
+            forall|j: int| 0 <= j < src.chain@.len()
+                ==> (#[trigger] src.chain@[j]).0@ == spec_chain(src._salt@, src.rec@, src.inputs@, j as nat, self.block_size as nat),
+            0 <= src._slot@.0 < src._slot@.1,
+            Contexts::group_held_ok(old(group).held, old(group).holders@, src._slot@.1, self.decls@.len() as int, self.num_indices as int),
+            Contexts::group_unheld_ok(old(group).unheld, shared_g.map_view(), old(group).held.map_view()),
             shared_g.wf(),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(old(g_holders)@, d2, cell) ==> !(cell.0 == r && cell.1 == c as int),
+                #[trigger] has_holder(old(group).holders@, d2, cell) ==> !(cell.0 == src._slot@.0 && cell.1 == span.c as int),
         ensures
             final(row)@.len() == old(row)@.len(),
             forall|k: int| 0 <= k < self.num_indices as int ==>
-                admit_cell(*self, salt, rec@, inputs@, c as int, k, d as int, e as int, #[trigger] final(row)@[k]),
-            (e > d) == clone.is_some(),
-            Contexts::group_held_ok(*final(held_map), final(g_holders)@, reqs_len, self.decls@.len() as int, self.num_indices as int),
-            Contexts::group_unheld_ok(*final(unheld_map), shared_g.map_view(), final(held_map).map_view()),
+                admit_cell(*self, src._salt@, src.rec@, src.inputs@, span.c as int, k, span.d as int, span.e as int, #[trigger] final(row)@[k]),
+            (span.e > span.d) == clone.is_some(),
+            Contexts::group_held_ok(final(group).held, final(group).holders@, src._slot@.1, self.decls@.len() as int, self.num_indices as int),
+            Contexts::group_unheld_ok(final(group).unheld, shared_g.map_view(), final(group).held.map_view()),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
-                has_holder(old(g_holders)@, d2, cell)
-                    || (cell.0 == r && cell.1 == c as int && 0 <= cell.2 < self.num_indices as int
+                #[trigger] has_holder(final(group).holders@, d2, cell) ==>
+                has_holder(old(group).holders@, d2, cell)
+                    || (cell.0 == src._slot@.0 && cell.1 == span.c as int && 0 <= cell.2 < self.num_indices as int
                         && final(row)@[cell.2] == Cell::Shared(d2)),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
-                has_holder(final(g_holders)@, d2, cell),
+                #[trigger] has_holder(old(group).holders@, d2, cell) ==>
+                has_holder(final(group).holders@, d2, cell),
             forall|kk: int| 0 <= kk < self.num_indices as int ==>
                 match #[trigger] final(row)@[kk] {
-                    Cell::Shared(d2) => has_holder(final(g_holders)@, d2, (r, c as int, kk)),
+                    Cell::Shared(d2) => has_holder(final(group).holders@, d2, (src._slot@.0, span.c as int, kk)),
                     _ => true,
                 },
     {
+        let c = span.c;
+        let d = span.d;
+        let e = span.e;
+        let top = span.top;
+        let rec = src.rec;
+        let inputs = src.inputs;
+        let chain = src.chain;
+        let ghost salt = src._salt@;
         let b = self.block_size;
         let ghost ni = self.num_indices as int;
         // The window reads block `k` at the request's committed positions `e` when
@@ -2797,27 +2855,27 @@ impl Contexts {
             }
         }
         self.map_blocks(
-            Ghost(salt),
-            rec,
-            inputs,
-            chain,
-            memo,
-            c,
-            lo,
-            top,
+            src,
+            MapBlocksSpan { c, lo, top },
             row,
             mapped,
-            held_map,
-            unheld_map,
             shared_g,
-            g_holders,
-            Ghost(r),
-            Ghost(reqs_len),
+            group,
         );
 
         let mut clone: Option<Key> = None;
         if e > d {
-            let x = tail_digest(self.ver, c, Ghost(salt), rec, inputs, chain, e, b);
+            let rec_chain = RecordChain {
+                tokens: rec,
+                inputs,
+                chain,
+                _salt: Ghost(salt),
+            };
+            let x = tail_digest(
+                DigestScope { ver: self.ver, ctx: c, block_size: b },
+                &rec_chain,
+                e,
+            );
             row.set(top, Cell::Own);
             clone = Some(x);
         }
@@ -2849,73 +2907,63 @@ impl Contexts {
         clone
     }
 
-    /// Maps blocks `lo .. top` of appended context `c` of a request over the record `rec` with
-    /// chain values `chain`: each cell of `row` becomes the shared block under its key's
-    /// digest, recorded in `mapped` as `(c, k, digest)`.
+    /// Maps blocks `span.lo .. span.top` of appended context `span.c` of a request over `src`:
+    /// each cell of `row` becomes the shared block under its key's digest, recorded in `mapped`
+    /// as `(c, k, digest)`.
     fn map_blocks(
         &self,
-        Ghost(salt): Ghost<Seq<u8>>,
-        rec: &[Token],
-        inputs: &[Placeholder],
-        chain: &Vec<Key>,
-        memo: &Vec<Key>,
-        c: usize,
-        lo: usize,
-        top: usize,
+        src: &AdmitSource<'_>,
+        span: MapBlocksSpan,
         row: &mut Vec<Cell>,
         mapped: &mut Vec<(usize, usize, Key)>,
-        held_map: &mut DenseMap<Key, u128>,
-        unheld_map: &mut DenseMap<(usize, usize), usize>,
         shared_g: &DenseMap<Key, Shared>,
-        g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
-        Ghost(r): Ghost<int>,
-        Ghost(reqs_len): Ghost<int>,
+        group: &mut GroupHeld,
     )
         requires
-            block_memo(self.ver as nat, c as nat, self.decls@[c as int], salt, rec@, inputs@, self.block_size as nat, memo@),
+            block_memo(self.ver as nat, span.c as nat, self.decls@[span.c as int], src._salt@, src.rec@, src.inputs@, self.block_size as nat, src.memo@),
             self.block_size >= 1,
-            (c as int) < self.decls@.len(),
-            self.decls@[c as int].after <= 1,
-            lo <= top,
-            (top as int) <= old(row)@.len(),
+            (span.c as int) < self.decls@.len(),
+            self.decls@[span.c as int].after <= 1,
+            span.lo <= span.top,
+            (span.top as int) <= old(row)@.len(),
             old(row)@.len() == self.num_indices as int,
-            (top as int) * (self.block_size as int) < rec@.len(),
-            chain@.len() == (rec@.len() as int) / (self.block_size as int) + 1,
-            forall|j: int| 0 <= j < chain@.len()
-                ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, rec@, inputs@, j as nat, self.block_size as nat),
-            0 <= r < reqs_len,
-            Contexts::group_held_ok(*old(held_map), old(g_holders)@, reqs_len, self.decls@.len() as int, self.num_indices as int),
-            Contexts::group_unheld_ok(*old(unheld_map), shared_g.map_view(), old(held_map).map_view()),
+            (span.top as int) * (self.block_size as int) < src.rec@.len(),
+            src.chain@.len() == (src.rec@.len() as int) / (self.block_size as int) + 1,
+            forall|j: int| 0 <= j < src.chain@.len()
+                ==> (#[trigger] src.chain@[j]).0@ == spec_chain(src._salt@, src.rec@, src.inputs@, j as nat, self.block_size as nat),
+            0 <= src._slot@.0 < src._slot@.1,
+            Contexts::group_held_ok(old(group).held, old(group).holders@, src._slot@.1, self.decls@.len() as int, self.num_indices as int),
+            Contexts::group_unheld_ok(old(group).unheld, shared_g.map_view(), old(group).held.map_view()),
             shared_g.wf(),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
-                !(cell.0 == r && cell.1 == c as int && lo <= cell.2 < top),
+                #[trigger] has_holder(old(group).holders@, d2, cell) ==>
+                !(cell.0 == src._slot@.0 && cell.1 == span.c as int && span.lo <= cell.2 < span.top),
         ensures
             final(row)@.len() == old(row)@.len(),
-            Contexts::group_held_ok(*final(held_map), final(g_holders)@, reqs_len, self.decls@.len() as int, self.num_indices as int),
-            Contexts::group_unheld_ok(*final(unheld_map), shared_g.map_view(), final(held_map).map_view()),
+            Contexts::group_held_ok(final(group).held, final(group).holders@, src._slot@.1, self.decls@.len() as int, self.num_indices as int),
+            Contexts::group_unheld_ok(final(group).unheld, shared_g.map_view(), final(group).held.map_view()),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
-                has_holder(old(g_holders)@, d2, cell)
-                    || (cell.0 == r && cell.1 == c as int && lo <= cell.2 < top
+                #[trigger] has_holder(final(group).holders@, d2, cell) ==>
+                has_holder(old(group).holders@, d2, cell)
+                    || (cell.0 == src._slot@.0 && cell.1 == span.c as int && span.lo <= cell.2 < span.top
                         && final(row)@[cell.2] == Cell::Shared(d2)),
             forall|d2: Key, cell: (int, int, int)|
-                #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
-                has_holder(final(g_holders)@, d2, cell),
-            forall|kk: int| lo <= kk < top ==>
+                #[trigger] has_holder(old(group).holders@, d2, cell) ==>
+                has_holder(final(group).holders@, d2, cell),
+            forall|kk: int| span.lo <= kk < span.top ==>
                 match #[trigger] final(row)@[kk] {
-                    Cell::Shared(d2) => has_holder(final(g_holders)@, d2, (r, c as int, kk)),
+                    Cell::Shared(d2) => has_holder(final(group).holders@, d2, (src._slot@.0, span.c as int, kk)),
                     _ => true,
                 },
-            forall|k: int| 0 <= k < old(row)@.len() ==> if lo <= k < top {
+            forall|k: int| 0 <= k < old(row)@.len() ==> if span.lo <= k < span.top {
                 shared_under(#[trigger] final(row)@[k], spec_block_digest(
                     self.ver as nat,
-                    c as nat,
-                    self.decls@[c as int].by_content,
-                    self.decls@[c as int].after as nat,
-                    salt,
-                    rec@,
-                    inputs@,
+                    span.c as nat,
+                    self.decls@[span.c as int].by_content,
+                    self.decls@[span.c as int].after as nat,
+                    src._salt@,
+                    src.rec@,
+                    src.inputs@,
                     k,
                     self.block_size as nat,
                 ))
@@ -2923,7 +2971,17 @@ impl Contexts {
                 final(row)@[k] == old(row)@[k]
             },
     {
-        let ghost h0 = g_holders@;
+        let c = span.c;
+        let lo = span.lo;
+        let top = span.top;
+        let rec = src.rec;
+        let inputs = src.inputs;
+        let chain = src.chain;
+        let memo = src.memo;
+        let ghost salt = src._salt@;
+        let ghost r = src._slot@.0;
+        let ghost reqs_len = src._slot@.1;
+        let ghost h0 = group.holders@;
         let b = self.block_size;
         let ver = self.ver;
         let by_content = self.decls[c].by_content;
@@ -2947,23 +3005,23 @@ impl Contexts {
                 chain@.len() == (rec@.len() as int) / (b as int) + 1,
                 forall|j: int| 0 <= j < chain@.len()
                     ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, rec@, inputs@, j as nat, b as nat),
-                Contexts::group_held_ok(*held_map, g_holders@, reqs_len, self.decls@.len() as int, self.num_indices as int),
-                Contexts::group_unheld_ok(*unheld_map, shared_g.map_view(), held_map.map_view()),
+                Contexts::group_held_ok(group.held, group.holders@, reqs_len, self.decls@.len() as int, self.num_indices as int),
+                Contexts::group_unheld_ok(group.unheld, shared_g.map_view(), group.held.map_view()),
                 shared_g.wf(),
                 forall|d2: Key, cell: (int, int, int)|
                     #[trigger] has_holder(h0, d2, cell) ==>
                     !(cell.0 == r && cell.1 == c as int && lo <= cell.2 < top),
                 forall|d2: Key, cell: (int, int, int)|
-                    #[trigger] has_holder(g_holders@, d2, cell) ==>
+                    #[trigger] has_holder(group.holders@, d2, cell) ==>
                     has_holder(h0, d2, cell)
                         || (cell.0 == r && cell.1 == c as int && lo <= cell.2 < k
                             && row@[cell.2] == Cell::Shared(d2)),
                 forall|d2: Key, cell: (int, int, int)|
                     #[trigger] has_holder(h0, d2, cell) ==>
-                    has_holder(g_holders@, d2, cell),
+                    has_holder(group.holders@, d2, cell),
                 forall|kk: int| lo <= kk < k ==>
                     match #[trigger] row@[kk] {
-                        Cell::Shared(d2) => has_holder(g_holders@, d2, (r, c as int, kk)),
+                        Cell::Shared(d2) => has_holder(group.holders@, d2, (r, c as int, kk)),
                         _ => true,
                     },
                 forall|kk: int| 0 <= kk < row@.len() ==> if lo <= kk < k {
@@ -2992,14 +3050,24 @@ impl Contexts {
             let x = if k < memo.len() {
                 memo[k]
             } else {
-                block_digest(ver, c, by_content, after, Ghost(salt), rec, inputs, chain, k, b)
+                let rec_chain = RecordChain {
+                    tokens: rec,
+                    inputs,
+                    chain,
+                    _salt: Ghost(salt),
+                };
+                block_digest(
+                    DigestScope { ver, ctx: c, block_size: b },
+                    by_content,
+                    after,
+                    &rec_chain,
+                    k,
+                )
             };
             row.set(k, Cell::Shared(x));
             inc_held_cell(
-                held_map,
-                unheld_map,
+                group,
                 shared_g,
-                g_holders,
                 x,
                 Ghost((r, c as int, k as int)),
                 Ghost((reqs_len, self.decls@.len() as int, self.num_indices as int)),
@@ -3347,7 +3415,17 @@ impl Contexts {
             decreases nc - c,
         {
             let req = &self.reqs[request];
-            let x = tail_digest(self.ver, c, Ghost(req.salt@), req.rec.as_slice(), req.inputs.as_slice(), &req.chain, n, b);
+            let rec_chain = RecordChain {
+                tokens: req.rec.as_slice(),
+                inputs: req.inputs.as_slice(),
+                chain: &req.chain,
+                _salt: Ghost(req.salt@),
+            };
+            let x = tail_digest(
+                DigestScope { ver: self.ver, ctx: c, block_size: b },
+                &rec_chain,
+                n,
+            );
             let ghost before = *self;
             let known = self.shared[group].contains_key(&x);
             proof {

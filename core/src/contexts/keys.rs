@@ -449,29 +449,47 @@ pub(crate) fn extend_chain(chain: &mut Vec<Key>, Ghost(salt): Ghost<Seq<u8>>, s:
     }
 }
 
-/// The digest of block `k` of an appended context over the record `s` with placeholders `x`,
-/// whose chain values under `salt` are `chain` (`spec_block_digest`). A `content` block is
-/// chained from `chain[0]`, the salt's root.
+/// Version, context index, and block size identifying a digest computation scope.
+#[derive(Clone, Copy)]
+pub(crate) struct DigestScope {
+    pub(crate) ver: usize,
+    pub(crate) ctx: usize,
+    pub(crate) block_size: usize,
+}
+
+/// Borrowed record slices, precomputed prefix chain, and ghost isolation salt for digesting.
+pub(crate) struct RecordChain<'a> {
+    pub(crate) tokens: &'a [Token],
+    pub(crate) inputs: &'a [Placeholder],
+    pub(crate) chain: &'a Vec<Key>,
+    pub(crate) _salt: Ghost<Seq<u8>>,
+}
+
+/// The digest of block `k` of an appended context over the record `rec.tokens` with placeholders
+/// `rec.inputs`, whose chain values under `rec._salt` are `rec.chain` (`spec_block_digest`). A
+/// `content` block is chained from `rec.chain[0]`, the salt's root.
 pub(crate) fn block_digest(
-    ver: usize,
-    c: usize,
+    scope: DigestScope,
     by_content: bool,
     after: usize,
-    Ghost(salt): Ghost<Seq<u8>>,
-    s: &[Token],
-    x: &[Placeholder],
-    chain: &Vec<Key>,
+    rec: &RecordChain<'_>,
     k: usize,
-    b: usize,
 ) -> (res: Key)
     requires
-        b >= 1,
-        (k + 1) * b + after <= s@.len(),
-        chain@.len() == (s@.len() as int) / (b as int) + 1,
-        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, s@, x@, j as nat, b as nat),
+        scope.block_size >= 1,
+        (k + 1) * scope.block_size + after <= rec.tokens@.len(),
+        rec.chain@.len() == (rec.tokens@.len() as int) / (scope.block_size as int) + 1,
+        forall|j: int| 0 <= j < rec.chain@.len() ==> (#[trigger] rec.chain@[j]).0@ == spec_chain(rec._salt@, rec.tokens@, rec.inputs@, j as nat, scope.block_size as nat),
     ensures
-        res.0@ == spec_block_digest(ver as nat, c as nat, by_content, after as nat, salt, s@, x@, k as int, b as nat),
+        res.0@ == spec_block_digest(scope.ver as nat, scope.ctx as nat, by_content, after as nat, rec._salt@, rec.tokens@, rec.inputs@, k as int, scope.block_size as nat),
 {
+    let ver = scope.ver;
+    let c = scope.ctx;
+    let b = scope.block_size;
+    let s = rec.tokens;
+    let x = rec.inputs;
+    let chain = rec.chain;
+    let ghost salt = rec._salt@;
     let _len = s.len();
     proof {
         assert(((k + 1) as int) <= (s@.len() as int) / (b as int)) by (nonlinear_arith)
@@ -497,26 +515,26 @@ pub(crate) fn block_digest(
     }
 }
 
-/// The digest of the tail at depth `e` of an appended context over the record `s` with
-/// placeholders `x`, whose chain values under `salt` are `chain` (`spec_tail_digest`).
+/// The digest of the tail at depth `e` of an appended context over `rec` (`spec_tail_digest`).
 pub(crate) fn tail_digest(
-    ver: usize,
-    c: usize,
-    Ghost(salt): Ghost<Seq<u8>>,
-    s: &[Token],
-    x: &[Placeholder],
-    chain: &Vec<Key>,
+    scope: DigestScope,
+    rec: &RecordChain<'_>,
     e: usize,
-    b: usize,
 ) -> (res: Key)
     requires
-        b >= 1,
-        e <= s@.len(),
-        chain@.len() == (s@.len() as int) / (b as int) + 1,
-        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, s@, x@, j as nat, b as nat),
+        scope.block_size >= 1,
+        e <= rec.tokens@.len(),
+        rec.chain@.len() == (rec.tokens@.len() as int) / (scope.block_size as int) + 1,
+        forall|j: int| 0 <= j < rec.chain@.len() ==> (#[trigger] rec.chain@[j]).0@ == spec_chain(rec._salt@, rec.tokens@, rec.inputs@, j as nat, scope.block_size as nat),
     ensures
-        res.0@ == spec_tail_digest(ver as nat, c as nat, salt, s@, x@, e as int, b as nat),
+        res.0@ == spec_tail_digest(scope.ver as nat, scope.ctx as nat, rec._salt@, rec.tokens@, rec.inputs@, e as int, scope.block_size as nat),
 {
+    let ver = scope.ver;
+    let c = scope.ctx;
+    let b = scope.block_size;
+    let s = rec.tokens;
+    let x = rec.inputs;
+    let chain = rec.chain;
     let full = e / b;
     proof {
         assert((full as int) <= (s@.len() as int) / (b as int)) by (nonlinear_arith)
@@ -530,26 +548,27 @@ pub(crate) fn tail_digest(
 }
 
 /// The digest of the snapshot at block-aligned depth `d` of an overwritten context over the
-/// record with placeholders `x` whose chain values under `salt` are `chain`
-/// (`spec_snap_digest`).
+/// record whose chain values under `salt` are `chain` (`spec_snap_digest`).
 pub(crate) fn snap_digest(
-    ver: usize,
-    c: usize,
-    Ghost(salt): Ghost<Seq<u8>>,
-    Ghost(s): Ghost<Seq<Token>>,
-    Ghost(x): Ghost<Seq<Placeholder>>,
+    scope: DigestScope,
     chain: &Vec<Key>,
     d: usize,
-    b: usize,
+    Ghost(rec): Ghost<(Seq<u8>, Seq<Token>, Seq<Placeholder>)>,
 ) -> (res: Key)
     requires
-        b >= 1,
-        d <= s.len(),
-        chain@.len() == (s.len() as int) / (b as int) + 1,
-        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(salt, s, x, j as nat, b as nat),
+        scope.block_size >= 1,
+        d <= rec.1.len(),
+        chain@.len() == (rec.1.len() as int) / (scope.block_size as int) + 1,
+        forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(rec.0, rec.1, rec.2, j as nat, scope.block_size as nat),
     ensures
-        res.0@ == spec_snap_digest(ver as nat, c as nat, salt, s, x, d as int, b as nat),
+        res.0@ == spec_snap_digest(scope.ver as nat, scope.ctx as nat, rec.0, rec.1, rec.2, d as int, scope.block_size as nat),
 {
+    let ver = scope.ver;
+    let c = scope.ctx;
+    let b = scope.block_size;
+    let ghost salt = rec.0;
+    let ghost s = rec.1;
+    let ghost x = rec.2;
     proof {
         assert((d as int) / (b as int) <= (s.len() as int) / (b as int)) by (nonlinear_arith)
             requires d <= s.len(), b >= 1;
@@ -792,8 +811,19 @@ impl Digests {
                                 b >= 1,
                                 decl.after <= len;
                     }
-                    let x = block_digest(ver, c, decl.by_content, decl.after, Ghost(salt), prompt.as_slice(),
-                        inputs.as_slice(), chain, k, b);
+                    let rec_chain = RecordChain {
+                        tokens: prompt.as_slice(),
+                        inputs: inputs.as_slice(),
+                        chain,
+                        _salt: Ghost(salt),
+                    };
+                    let x = block_digest(
+                        DigestScope { ver, ctx: c, block_size: b },
+                        decl.by_content,
+                        decl.after,
+                        &rec_chain,
+                        k,
+                    );
                     digests.push(x);
                     k = k + 1;
                 }
